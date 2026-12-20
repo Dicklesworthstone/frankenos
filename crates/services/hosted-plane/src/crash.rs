@@ -696,7 +696,8 @@ impl SealedCrashBlob {
     ) -> Result<CrashRecord, CrashError> {
         let (envelope, payload_len) = self.reassemble_envelope()?;
         let mut pt_bytes = vec![0u8; payload_len];
-        let opened = crash_seal::open_envelope(&envelope, recipient_sk, outer_mac_key, &mut pt_bytes);
+        let opened =
+            crash_seal::open_envelope(&envelope, recipient_sk, outer_mac_key, &mut pt_bytes);
         let Ok((_, written_len)) = opened else {
             wipe_bytes(&mut pt_bytes);
             return Err(CrashError::TamperedRecord);
@@ -728,7 +729,8 @@ impl SealedCrashBlob {
             if !cur.is_empty() {
                 return None;
             }
-            if self.nested_fault_metadata_only && (!frames.is_empty() || !private_payload.is_empty())
+            if self.nested_fault_metadata_only
+                && (!frames.is_empty() || !private_payload.is_empty())
             {
                 return None;
             }
@@ -925,16 +927,16 @@ impl LocalCrashStore {
         reader_clearance: ClearanceLevel,
         provided_key: Option<&str>,
     ) -> Result<CrashView, CrashError> {
-        let (_, blob) = self
-            .harvested_sealed
-            .get(crash_id)
-            .ok_or_else(|| CrashError::NotFound(crash_id.to_string()))?;
         if reader_clearance < ClearanceLevel::Operator {
             return Err(CrashError::UnauthorizedReader {
                 required: ClearanceLevel::Operator,
                 got: reader_clearance,
             });
         }
+        let (_, blob) = self
+            .harvested_sealed
+            .get(crash_id)
+            .ok_or_else(|| CrashError::NotFound(crash_id.to_string()))?;
         let Some(ref unlocked_key) = self.vault_unlocked_key else {
             return Err(CrashError::VaultLocked);
         };
@@ -1176,7 +1178,13 @@ pub fn run_rel06_integrated(
     let all_passed = fos_644h7 && fos_qzqix;
     Ok(JsonValue::obj(vec![
         ("run", JsonValue::str_val(run_id)),
-        ("attempt", JsonValue::Int(attempt as i64)),
+        (
+            "attempt",
+            JsonValue::Int(
+                i64::try_from(attempt)
+                    .map_err(|_| PlaneError::InvalidInput("attempt overflow".into()))?,
+            ),
+        ),
         ("embedding", JsonValue::str_val("Hosted")),
         ("fos_644h7", JsonValue::Bool(fos_644h7)),
         ("fos_qzqix", JsonValue::Bool(fos_qzqix)),

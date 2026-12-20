@@ -87,10 +87,7 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
         .expect("pre-unlock outer verify succeeds without recipient private key");
     assert_eq!(hdr.cpu_id, 3);
     assert_eq!(hdr.flags, 0);
-    assert_eq!(
-        asym_blob.open("key-alpha").expect("HPKE open"),
-        rec
-    );
+    assert_eq!(asym_blob.open("key-alpha").expect("HPKE open"), rec);
     assert_eq!(
         asym_blob.open("key-beta"),
         Err(hosted_plane::crash::CrashError::TamperedRecord)
@@ -202,6 +199,18 @@ fn fos_644h7_fos_qzqix_clearance_crash_views_and_fallback_harvest() {
         false,
     );
     assert_ne!(d1.record_digest, d2.record_digest);
+
+    // Batch N32: `Public` probe against a nonexistent harvested crash_id MUST return
+    // `UnauthorizedReader` (never `NotFound`), eliminating the existence oracle!
+    let oracle_store = hosted_plane::crash::LocalCrashStore::new();
+    assert!(matches!(
+        oracle_store.read_harvested_core_fault(
+            "nonexistent-crash-id-999",
+            hosted_plane::crash::ClearanceLevel::Public,
+            None
+        ),
+        Err(hosted_plane::crash::CrashError::UnauthorizedReader { .. })
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 

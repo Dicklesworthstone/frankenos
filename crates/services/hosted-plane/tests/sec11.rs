@@ -344,7 +344,8 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         AuditEffectKind::SendNetwork,
     );
     let c_del = w_del.create_checkpoint();
-    let allowed: std::collections::BTreeSet<String> = ["approved.sink".into()].into_iter().collect();
+    let allowed: std::collections::BTreeSet<String> =
+        ["approved.sink".into()].into_iter().collect();
     let use_del = w_del.build_use_certificate("root-delegator", allowed);
     assert_eq!(v.verify_use(&use_del, &c_del), CertificateVerdict::Verified);
     let nu_del = w_del.build_non_use_certificate("root-delegator", "/vault/secrets");
@@ -366,6 +367,37 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         v.verify_non_use(&nu_del2, &c_del2),
         CertificateVerdict::Refuted(ref m) if m.starts_with("subtree_touched:")
     ));
+
+    // Batch N32:
+    // (a) `verify_non_use` MUST withhold `truncated_history` whenever `checkpoint.start_seq > 1`,
+    //     even if `cert.observed_history_start == checkpoint.start_seq`!
+    let mut trunc_ckpt = c_del.clone();
+    trunc_ckpt.start_seq = 2;
+    trunc_ckpt.end_seq = 2;
+    trunc_ckpt.checkpoint_digest = trunc_ckpt.compute_digest();
+    let mut trunc_nu = nu_del.clone();
+    trunc_nu.start_seq = 2;
+    trunc_nu.end_seq = 2;
+    trunc_nu.observed_history_start = 2;
+    assert!(matches!(
+        v.verify_non_use(&trunc_nu, &trunc_ckpt),
+        CertificateVerdict::Withheld(ref m) if m.starts_with("truncated_history:")
+    ));
+
+    // (b) `rebuild_from_file` MUST reject `\r` carriage returns, and `save_to_file` MUST
+    //     refuse overwriting a symlink target.
+    let cr_log = dir.join("cr_audit.log");
+    w_del.save_to_file(&cr_log).expect("save clean audit");
+    let clean_raw = fs::read_to_string(&cr_log).expect("read clean audit");
+    let cr_raw = clean_raw.replace('\n', "\r\n");
+    fs::write(&cr_log, &cr_raw).expect("write crlf audit");
+    assert!(
+        AuditWitness::rebuild_from_file(&cr_log).is_err(),
+        "CRLF carriage return must be rejected by rebuild_from_file"
+    );
+    let sym_audit = dir.join("sym_audit.log");
+    std::os::unix::fs::symlink(&cr_log, &sym_audit).expect("symlink audit");
+    assert!(w_del.save_to_file(&sym_audit).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }

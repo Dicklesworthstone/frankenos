@@ -169,6 +169,58 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
         Err(PlaneError::ChainTampered(ref m)) if m.contains("hash chain discontinuity")
     ));
 
+    // Batch N32: direct `HostedAtlas::apply` MUST reject tampered record hashes and
+    // `OpCommit` principal/method mismatches, and `persist`/`reset_view_file` MUST refuse symlinks.
+    let mut bad_hash = witness.records().to_vec();
+    bad_hash[0].record_hash =
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111".into();
+    assert!(matches!(
+        HostedAtlas::rebuild_from_records(&bad_hash),
+        Err(PlaneError::ChainTampered(_))
+    ));
+    let sym_atlas_root = temp_profile("sta10-atlas-symlink");
+    let sym_jail = ProfileJail::open(&sym_atlas_root).unwrap();
+    let outside_target = sym_atlas_root.with_extension("outside.txt");
+    fs::write(&outside_target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside_target, sym_atlas_root.join("atlas.view")).unwrap();
+    let empty_atlas = HostedAtlas::empty();
+    assert!(matches!(
+        empty_atlas.persist(&sym_jail, "atlas.view"),
+        Err(PlaneError::PathEscape(_) | PlaneError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        HostedAtlas::reset_view_file(&sym_jail, "atlas.view"),
+        Err(PlaneError::PathEscape(_) | PlaneError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read(&outside_target).unwrap(), b"keep");
+    let _ = fs::remove_file(&outside_target);
+    let _ = fs::remove_dir_all(&sym_atlas_root);
+
+    let mismatch_root = temp_profile("sta10-opcommit-mismatch");
+    let mismatch_jail = ProfileJail::open(&mismatch_root).unwrap();
+    let mut mismatch_w = HostedWitness::open(&mismatch_jail, "witness.log").unwrap();
+    mismatch_w
+        .append(
+            WitnessKind::OpIntent,
+            "alice",
+            "op-mismatch-1",
+            JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
+        )
+        .unwrap();
+    mismatch_w
+        .append(
+            WitnessKind::OpCommit,
+            "mallory",
+            "op-mismatch-1",
+            JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
+        )
+        .unwrap();
+    assert!(matches!(
+        HostedAtlas::rebuild_from_records(mismatch_w.records()),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("mismatch")
+    ));
+    let _ = fs::remove_dir_all(&mismatch_root);
+
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&div_root);
 }

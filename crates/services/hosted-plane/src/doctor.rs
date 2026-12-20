@@ -115,6 +115,28 @@ impl ReadOnlyObserver {
             .is_some()
     }
 
+    pub fn is_symlink(&mut self, rel: &str) -> bool {
+        self.reads_performed = self.reads_performed.saturating_add(1);
+        let p = Path::new(rel);
+        if p.is_absolute() || rel.contains('\0') {
+            return false;
+        }
+        let mut cur = self.root.clone();
+        for comp in p.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                        return true;
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+        false
+    }
+
     pub fn list_dir_files(&mut self, rel: &str) -> Result<Vec<String>, PlaneError> {
         self.reads_performed = self.reads_performed.saturating_add(1);
         let Ok(dir) = self.safe_join(rel) else {
@@ -305,7 +327,21 @@ pub fn diagnose_profile_readonly(
     let mut witness_count = 0usize;
     let mut verified_records: Vec<WitnessRecord> = Vec::new();
     let witness_file = "witness.log";
-    if !obs.exists(witness_file) {
+    if obs.is_symlink(witness_file) {
+        findings.push(CheckFinding {
+            check_id: "witness_chain_integrity".into(),
+            invariant: "FOS-INV-14".into(),
+            status: CheckStatus::Failed,
+            severity: "critical".into(),
+            detail: "witness log symlink refused".into(),
+            repair_action: Some("restore_witness_from_verified_backup".into()),
+            missing_prerequisites: if obs.exists("repair/witness_backup.anchor") {
+                Vec::new()
+            } else {
+                vec!["repair/witness_backup.anchor".into()]
+            },
+        });
+    } else if !obs.exists(witness_file) {
         findings.push(CheckFinding {
             check_id: "witness_chain_integrity".into(),
             invariant: "FOS-INV-14".into(),
@@ -331,8 +367,16 @@ pub fn diagnose_profile_readonly(
             Ok(text) if !text.is_empty() && !text.ends_with('\n') => {
                 chain_err = Some("unterminated trailing witness record".into());
             }
+            Ok("") => {}
             Ok(text) => {
-                for (idx, line) in text.lines().enumerate() {
+                for (idx, line) in text[..text.len() - 1].split('\n').enumerate() {
+                    if line.contains('\r') {
+                        chain_err = Some(format!(
+                            "carriage return refused at witness line {}",
+                            idx + 1
+                        ));
+                        break;
+                    }
                     if line.trim().is_empty() {
                         chain_err = Some(format!("blank line at witness line {}", idx + 1));
                         break;
@@ -341,6 +385,13 @@ pub fn diagnose_profile_readonly(
                         chain_err = Some(format!("malformed json at line {}", idx + 1));
                         break;
                     };
+                    if doc.to_canonical_string() != line {
+                        chain_err = Some(format!(
+                            "non-canonical witness json line at line {}",
+                            idx + 1
+                        ));
+                        break;
+                    }
                     let rec = match WitnessRecord::from_json(&doc) {
                         Ok(r) => r,
                         Err(e) => {
@@ -407,6 +458,16 @@ pub fn diagnose_profile_readonly(
             repair_action: None,
             missing_prerequisites: vec!["valid_witness_chain".into()],
         });
+    } else if obs.is_symlink("atlas/projection.json") || obs.is_symlink("atlas.view") {
+        findings.push(CheckFinding {
+            check_id: "atlas_witness_agreement".into(),
+            invariant: "FOS-INV-15".into(),
+            status: CheckStatus::Failed,
+            severity: "critical".into(),
+            detail: "atlas projection symlink refused".into(),
+            repair_action: Some("rebuild_atlas_from_witness".into()),
+            missing_prerequisites: Vec::new(),
+        });
     } else if obs.exists("atlas/projection.json") {
         let raw = obs.read_bytes("atlas/projection.json")?;
         let parsed = std::str::from_utf8(&raw)
@@ -462,29 +523,16 @@ pub fn diagnose_profile_readonly(
         let parsed = std::str::from_utf8(&raw)
             .ok()
             .and_then(|text| parse_json(text).ok());
-        let view_head = parsed
-            .as_ref()
-            .and_then(|v| v.get("witness_head_hash"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         let view_seq = parsed
             .as_ref()
             .and_then(|v| v.get("applied_seq"))
             .and_then(|v| v.as_i64())
             .unwrap_or(-1);
-        let view_cut = parsed
+        let rebuilt = HostedAtlas::rebuild_from_records(&verified_records).ok();
+        let exact_match = rebuilt
             .as_ref()
-            .and_then(|v| v.get("cut_digest"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let rebuilt_cut = HostedAtlas::rebuild_from_records(&verified_records)
-            .map(|a| a.cut_digest)
-            .unwrap_or_default();
-        if view_head == witness_head
-            && view_seq == witness_count as i64
-            && !rebuilt_cut.is_empty()
-            && view_cut == rebuilt_cut
-        {
+            .is_some_and(|atlas| parsed.as_ref() == Some(&atlas.to_query_json()));
+        if exact_match {
             findings.push(CheckFinding {
                 check_id: "atlas_witness_agreement".into(),
                 invariant: "FOS-INV-15".into(),

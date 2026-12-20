@@ -13,6 +13,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_AUDIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditEffectKind {
@@ -299,32 +302,45 @@ impl AuditWitness {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), PlaneError> {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PlaneError::InvalidInput(format!(
+                "refusing to overwrite symlink audit log `{}`",
+                path.display()
+            )));
+        }
         let mut content = String::new();
         for rec in &self.records {
             content.push_str(&rec.to_line());
             content.push('\n');
         }
+        let seq = NEXT_AUDIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            "{}.tmp.{}",
+            "{}.tmp.{}.{seq}",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("audit.log"),
             std::process::id()
         );
         let tmp_path = path.with_file_name(tmp_name);
-        OpenOptions::new()
+        let write_res = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp_path)
             .and_then(|mut f| {
                 f.write_all(content.as_bytes())?;
                 f.sync_all()
             })
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
+            .map_err(|e| PlaneError::Io(e.to_string()));
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp_path, path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PlaneError::Io(e.to_string()));
+        }
         if let Some(dir) = path.parent()
             && let Ok(d) = fs::File::open(dir)
         {
@@ -335,13 +351,22 @@ impl AuditWitness {
 
     pub fn rebuild_from_file(path: &Path) -> Result<Self, PlaneError> {
         let raw = fs::read_to_string(path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        if !raw.is_empty() && !raw.ends_with('\n') {
+        if raw.is_empty() {
+            return Ok(Self::new());
+        }
+        if !raw.ends_with('\n') {
             return Err(PlaneError::InvalidInput(
                 "unterminated trailing audit log line".into(),
             ));
         }
         let mut w = Self::new();
-        for (line_idx, line) in raw.lines().enumerate() {
+        for (line_idx, line) in raw[..raw.len() - 1].split('\n').enumerate() {
+            if line.contains('\r') {
+                return Err(PlaneError::InvalidInput(format!(
+                    "carriage return refused in audit log at line {}",
+                    line_idx + 1
+                )));
+            }
             if line.trim().is_empty() {
                 return Err(PlaneError::InvalidInput(format!(
                     "blank line in audit log at line {}",
@@ -587,8 +612,10 @@ impl AuditVerifier for WitnessAuditVerifier {
         ) {
             return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
         }
-        if !ct_eq(cert.merkle_root.as_bytes(), checkpoint.merkle_root.as_bytes())
-            || cert.start_seq != checkpoint.start_seq
+        if !ct_eq(
+            cert.merkle_root.as_bytes(),
+            checkpoint.merkle_root.as_bytes(),
+        ) || cert.start_seq != checkpoint.start_seq
             || cert.end_seq != checkpoint.end_seq
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());
@@ -689,14 +716,22 @@ impl AuditVerifier for WitnessAuditVerifier {
         ) {
             return CertificateVerdict::Refuted("tampered_checkpoint_digest".into());
         }
+        if checkpoint.start_seq > 1 {
+            return CertificateVerdict::Withheld(format!(
+                "truncated_history:checkpoint_starts_at_seq={}",
+                checkpoint.start_seq
+            ));
+        }
         if cert.observed_history_start != checkpoint.start_seq {
             return CertificateVerdict::Withheld(format!(
                 "truncated_history:expected_start={},observed={}",
                 checkpoint.start_seq, cert.observed_history_start
             ));
         }
-        if !ct_eq(cert.merkle_root.as_bytes(), checkpoint.merkle_root.as_bytes())
-            || cert.start_seq != checkpoint.start_seq
+        if !ct_eq(
+            cert.merkle_root.as_bytes(),
+            checkpoint.merkle_root.as_bytes(),
+        ) || cert.start_seq != checkpoint.start_seq
             || cert.end_seq != checkpoint.end_seq
         {
             return CertificateVerdict::Refuted("scope_or_root_mismatch".into());

@@ -2,13 +2,17 @@
 //! (`FOS-INV-15`, `FOS-INV-32`, `fos-b327`, `fos-go0s`).
 
 use crate::json::JsonValue;
-use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use crate::witness::{
+    GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ATLAS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionProjection {
@@ -131,10 +135,13 @@ impl HostedAtlas {
     }
 
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
-        if rec.seq != self.applied_seq.saturating_add(1) {
+        let expected_seq = self
+            .applied_seq
+            .checked_add(1)
+            .ok_or_else(|| PlaneError::ChainTampered("atlas sequence overflow".into()))?;
+        if rec.seq != expected_seq {
             return Err(PlaneError::ChainTampered(format!(
-                "atlas sequence discontinuity: expected {}, got {}",
-                self.applied_seq + 1,
+                "atlas sequence discontinuity: expected {expected_seq}, got {}",
                 rec.seq
             )));
         }
@@ -144,6 +151,9 @@ impl HostedAtlas {
                 rec.seq, self.witness_head_hash, rec.prev_hash
             )));
         }
+        // Verify canonical record integrity & hash binding even when `apply` is invoked directly
+        // without passing through `HostedWitness::verify_and_read_all`.
+        let _ = WitnessRecord::from_json(&rec.to_json())?;
         match rec.kind {
             WitnessKind::SessionRegister => {
                 let session_id = req_str(&rec.payload, "session_id")?;
@@ -268,19 +278,27 @@ impl HostedAtlas {
             WitnessKind::OpCommit => {
                 let method = req_str(&rec.payload, "method")?;
                 let receipt = rec.payload.get("receipt").cloned();
-                let entry = self
-                    .operations
-                    .entry(rec.op_id.clone())
-                    .or_insert_with(|| OpProjection {
-                        op_id: rec.op_id.clone(),
-                        principal: rec.principal.clone(),
-                        method,
-                        state: OpLifecycle::IntentOnly,
-                        intent_seq: rec.seq,
-                        commit_seq: None,
-                        execution_count: 0,
-                        receipt: None,
-                    });
+                if let Some(existing) = self.operations.get(&rec.op_id)
+                    && (existing.principal != rec.principal || existing.method != method)
+                {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "op_commit `{}` principal/method mismatch against op_intent",
+                        rec.op_id
+                    )));
+                }
+                let entry =
+                    self.operations
+                        .entry(rec.op_id.clone())
+                        .or_insert_with(|| OpProjection {
+                            op_id: rec.op_id.clone(),
+                            principal: rec.principal.clone(),
+                            method,
+                            state: OpLifecycle::IntentOnly,
+                            intent_seq: rec.seq,
+                            commit_seq: None,
+                            execution_count: 0,
+                            receipt: None,
+                        });
                 entry.state = OpLifecycle::Committed;
                 entry.commit_seq = Some(rec.seq);
                 entry.execution_count = entry.execution_count.saturating_add(1);
@@ -419,24 +437,37 @@ impl HostedAtlas {
 
     pub fn persist(&self, jail: &ProfileJail, atlas_file: &str) -> Result<(), PlaneError> {
         let final_path = jail.resolve_rel(atlas_file)?;
-        let tmp_name = format!("{atlas_file}.tmp");
+        if fs::symlink_metadata(&final_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(PlaneError::InvalidInput(format!(
+                "refusing to overwrite symlink atlas target `{atlas_file}`"
+            )));
+        }
+        let seq = NEXT_ATLAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{atlas_file}.tmp.{}.{seq}", std::process::id());
         let tmp_path = jail.resolve_rel(&tmp_name)?;
         let mut encoded = self.to_query_json().to_canonical_string();
         encoded.push('\n');
-        {
+        let write_res = (|| -> Result<(), PlaneError> {
             let mut f = OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             f.write_all(encoded.as_bytes())
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
             f.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp_path, &final_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PlaneError::Io(e.to_string()));
+        }
         if let Some(parent) = final_path.parent()
             && let Ok(dir) = File::open(parent)
         {
@@ -448,7 +479,12 @@ impl HostedAtlas {
     /// Zero out `atlas.view` on disk to simulate starting with an empty Atlas view (`fos-b327`).
     pub fn reset_view_file(jail: &ProfileJail, atlas_file: &str) -> Result<(), PlaneError> {
         let path = jail.resolve_rel(atlas_file)?;
-        if Path::new(&path).exists() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(PlaneError::InvalidInput(format!(
+                    "refusing to reset symlink atlas target `{atlas_file}`"
+                )));
+            }
             let f = File::create(&path).map_err(|e| PlaneError::Io(e.to_string()))?;
             f.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
         }
