@@ -110,24 +110,25 @@ def observe(directory, code, output):
 def run():
     members = inspect(ROOT, cargo.metadata(ROOT / "Cargo.toml"))
     run_id = str(uuid.UUID(os.environ["FOS_GOV01_RUN"])) if "FOS_GOV01_RUN" in os.environ else str(uuid.uuid4())
-    work = Path(tempfile.mkdtemp(prefix="gov01-", dir=os.getenv("BIG_SCRATCH"))).resolve()
-    for step, (case, source) in enumerate((
-        ("safe", b"pub fn gov01_probe() {}\n"),
-        ("unsafe", b"pub unsafe fn gov01_probe() {}\n"),
-    ), 1):
-        directory = work / case
-        fixture(ROOT, directory, members, source)
-        proc = subprocess.run(COMMAND, cwd=directory, capture_output=True, timeout=90)
-        result = observe(directory, proc.returncode, proc.stdout)
-        if (directory / PROBE).read_bytes() != source:
-            raise ValueError("changed probe")
-        row = dict(run=run_id, step=step, case=case, target=PROBE, embedding="Static",
-                   fixture=hashlib.sha256(source).hexdigest(), observed=result)
-        print("row=gov01 " + json.dumps(row, sort_keys=True), flush=True)
-        expected = (dict(exit=0, artifacts=[PROBE], errors=[]) if step == 1 else
-                    dict(exit=101, artifacts=[], errors=[dict(lint="unsafe_code", line=1, forbid=True)]))
-        if result != expected:
-            return 1
+    with tempfile.TemporaryDirectory(prefix="gov01-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+        work = Path(td).resolve()
+        for step, (case, source) in enumerate((
+            ("safe", b"pub fn gov01_probe() {}\n"),
+            ("unsafe", b"pub unsafe fn gov01_probe() {}\n"),
+        ), 1):
+            directory = work / case
+            fixture(ROOT, directory, members, source)
+            proc = subprocess.run(COMMAND, cwd=directory, capture_output=True, timeout=90)
+            result = observe(directory, proc.returncode, proc.stdout)
+            if (directory / PROBE).read_bytes() != source:
+                raise ValueError("changed probe")
+            row = dict(run=run_id, step=step, case=case, target=PROBE, embedding="Static",
+                       fixture=hashlib.sha256(source).hexdigest(), observed=result)
+            print("row=gov01 " + json.dumps(row, sort_keys=True), flush=True)
+            expected = (dict(exit=0, artifacts=[PROBE], errors=[]) if step == 1 else
+                        dict(exit=101, artifacts=[], errors=[dict(lint="unsafe_code", line=1, forbid=True)]))
+            if result != expected:
+                return 1
     return 0
 
 

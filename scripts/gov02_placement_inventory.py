@@ -47,6 +47,8 @@ HOSTED_SERVICE_MANIFESTS = (
 
 LAB_MANIFESTS = (
     ("Cargo.toml", "Simulated", "host"),
+    ("crates/nucleus/fos-nucleus-vm/Cargo.toml", "Simulated", "host"),
+    ("crates/drivers/fos-drv-virtio/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-fuzz/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-refine/Cargo.toml", "Simulated", "host"),
     ("crates/lab/fos-mir-gate/Cargo.toml", "Static", "host"),
@@ -117,7 +119,7 @@ def extract_closure_rows(
     else:
         start_ids = sorted(members)
 
-    # Traverse resolved normal dependencies from start_ids
+    # Traverse resolved normal and build dependencies from start_ids
     reachable: set[str] = set()
     stack = list(start_ids)
     while stack:
@@ -129,7 +131,7 @@ def extract_closure_rows(
         if not node:
             continue
         for dep in node.get("deps", []):
-            if any(k.get("kind") is None for k in dep.get("dep_kinds", [])):
+            if any(k.get("kind") in (None, "build") for k in dep.get("dep_kinds", [])):
                 stack.append(dep["pkg"])
 
     rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
@@ -141,21 +143,22 @@ def extract_closure_rows(
         if pkg.get("source") is not None:
             continue
         node = nodes[pid]
-        direct_normal_deps = sorted(
-            {
-                packages[d["pkg"]]["name"].replace("-", "_")
-                for d in node.get("deps", [])
-                if d["pkg"] in packages
-                and any(k.get("kind") is None for k in d.get("dep_kinds", []))
-            }
-        )
-        direct_all_deps = sorted(
-            {
-                packages[d["pkg"]]["name"].replace("-", "_")
-                for d in node.get("deps", [])
-                if d["pkg"] in packages
-            }
-        )
+        direct_normal_deps_set: set[str] = set()
+        direct_all_deps_set: set[str] = set()
+        for d in node.get("deps", []):
+            if d["pkg"] not in packages:
+                continue
+            pkg_ident = packages[d["pkg"]]["name"].replace("-", "_")
+            ext_ident = d.get("name")
+            direct_all_deps_set.add(pkg_ident)
+            if isinstance(ext_ident, str) and ext_ident:
+                direct_all_deps_set.add(ext_ident)
+            if any(k.get("kind") in (None, "build") for k in d.get("dep_kinds", [])):
+                direct_normal_deps_set.add(pkg_ident)
+                if isinstance(ext_ident, str) and ext_ident:
+                    direct_normal_deps_set.add(ext_ident)
+        direct_normal_deps = sorted(direct_normal_deps_set)
+        direct_all_deps = sorted(direct_all_deps_set)
         closure_summary.append(
             {
                 "package": pkg["name"],
@@ -165,8 +168,10 @@ def extract_closure_rows(
 
         for tgt in pkg["targets"]:
             kinds = tgt.get("kind", [])
-            if "lib" in kinds or "rlib" in kinds:
+            if any(k in kinds for k in ("lib", "rlib", "proc-macro", "cdylib", "dylib", "staticlib")):
                 tkind = "lib"
+            elif "custom-build" in kinds:
+                tkind = "custom-build"
             elif "bin" in kinds:
                 tkind = "bin"
             elif include_non_production and "test" in kinds:
@@ -179,15 +184,17 @@ def extract_closure_rows(
             if (
                 root_package is not None
                 and pkg["name"] != root_package
-                and tkind != "lib"
+                and tkind not in ("lib", "custom-build")
             ):
                 continue
 
             src_abs = Path(tgt["src_path"]).resolve()
             try:
                 src_rel = src_abs.relative_to(root_resolved).as_posix()
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"out-of-tree local path dependency target {pkg['name']} at {src_abs} escapes {root_resolved}"
+                ) from exc
 
             deps_for_target = direct_all_deps if tkind == "test" else direct_normal_deps
             deps_csv = ",".join(deps_for_target) if deps_for_target else "-"
@@ -217,16 +224,21 @@ def extract_closure_rows(
 def collect_workspace_placement_rows(
     root: Path, profile: str
 ) -> tuple[list[tuple[str, str, str, str, str, str, str, str, str]], list[dict]]:
-    all_rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
+    rows_by_key: dict[tuple[str, str, str, str, str, str], tuple[str, str, str, str, str, str, str, str, str]] = {}
     closures: list[dict] = []
-    seen_keys: set[tuple[str, str, str, str, str, str]] = set()
 
     def add_rows(rows: list[tuple[str, str, str, str, str, str, str, str, str]]) -> None:
         for r in rows:
             key = (r[0], r[1], r[2], r[3], r[4], r[8])
-            if key not in seen_keys:
-                seen_keys.add(key)
-                all_rows.append(r)
+            if key not in rows_by_key:
+                rows_by_key[key] = r
+            else:
+                prev = rows_by_key[key]
+                prev_deps = set() if prev[6] == "-" else {d for d in prev[6].split(",") if d}
+                new_deps = set() if r[6] == "-" else {d for d in r[6].split(",") if d}
+                merged = sorted(prev_deps | new_deps)
+                merged_csv = ",".join(merged) if merged else "-"
+                rows_by_key[key] = (prev[0], prev[1], prev[2], prev[3], prev[4], prev[5], merged_csv, prev[7], prev[8])
 
     if profile in ("all", "native"):
         for manifest_rel, pkg, emb, triple in NATIVE_GUEST_SPECS:
@@ -248,7 +260,7 @@ def collect_workspace_placement_rows(
             add_rows(rows)
             closures.append(meta)
 
-    all_rows.sort()
+    all_rows = sorted(rows_by_key.values())
     return all_rows, closures
 
 
@@ -412,8 +424,14 @@ def run_inventory_rows(
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
         combined = (proc.stdout + proc.stderr).strip()
         if not json_out.is_file():
+            if proc.returncode == 1:
+                return (
+                    1,
+                    {"status": "failed", "checker_verdict": "failed", "diagnostic": combined},
+                    combined,
+                )
             return (
-                2 if proc.returncode == 2 else 1,
+                2,
                 {"status": "unavailable", "checker_verdict": "unavailable", "diagnostic": combined},
                 combined,
             )
@@ -493,6 +511,24 @@ def run_inventory(
     require_expanded: bool = False,
 ) -> tuple[int, dict, str]:
     rows, closures = collect_workspace_placement_rows(root, profile)
+    missing_manifests = [
+        c["manifest"]
+        for c in closures
+        if c.get("status") == "missing" or not c.get("packages")
+    ]
+    if missing_manifests:
+        return (
+            2,
+            {
+                "status": "unavailable",
+                "checker_verdict": "unavailable",
+                "reason": "MissingManifest",
+                "missing_manifests": missing_manifests,
+                "profile": profile,
+                "closures": closures,
+            },
+            f"registry-check status=unavailable reason=MissingManifest missing={','.join(missing_manifests)}",
+        )
     if expanded_tsv is not None:
         if not expanded_tsv.is_file():
             return (

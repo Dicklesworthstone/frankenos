@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import hashlib
 import json
+import math
 import os
+import posixpath
+import re
 import shlex
 import shutil
 import socket
@@ -541,18 +545,75 @@ def analyze_gop_ppm(data: bytes) -> dict[str, object]:
     }
 
 
+def _validate_ssh_host(host: str) -> str:
+    if (
+        not isinstance(host, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?", host)
+    ):
+        raise ValueError(f"invalid SSH host specification: {host!r}")
+    return host
+
+
+def _validate_esp_path(esp: str) -> str:
+    if not isinstance(esp, str) or not esp.startswith("/") or any(c.isspace() or c == "\x00" for c in esp):
+        raise ValueError(f"invalid ESP mount path: {esp!r}")
+    raw_parts = [p for p in esp.split("/") if p]
+    if any(p == ".." for p in raw_parts):
+        raise ValueError(f"ESP path must not contain '..': {esp!r}")
+    norm = posixpath.normpath(esp)
+    if norm == "/" or not norm.startswith("/"):
+        raise ValueError(f"refusing root or non-absolute ESP mount path: {esp!r}")
+    return norm
+
+
+def _validate_esp_disk(disk: str) -> str:
+    if (
+        not isinstance(disk, str)
+        or not re.fullmatch(r"/dev/[A-Za-z0-9._/-]+", disk)
+        or ".." in disk.split("/")
+    ):
+        raise ValueError(f"invalid ESP disk device path: {disk!r}")
+    return disk
+
+
+def _validate_esp_part(part: str) -> str:
+    if not isinstance(part, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", part):
+        raise ValueError(f"invalid ESP partition number: {part!r}")
+    return part
+
+
+def _validate_out_file(out_path: Path) -> Path:
+    resolved_out = out_path.resolve()
+    if (
+        str(out_path).startswith("/dev/")
+        or str(resolved_out).startswith("/dev/")
+        or out_path.is_symlink()
+    ):
+        raise ValueError(f"refusing to write to a /dev/* or symlink path: {out_path}")
+    return resolved_out
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
-    ts = subprocess.run(
-        ["tailscale", "status"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    ts_line = next(
-        (ln.strip() for ln in ts.stdout.splitlines() if "omarchy" in ln.lower()),
-        None,
-    )
+    try:
+        host = _validate_ssh_host(args.host)
+    except ValueError as exc:
+        print(json.dumps({"host": args.host, "reachable": False, "error": str(exc)}, indent=2))
+        return 2
+    ts_line: str | None = None
+    try:
+        ts = subprocess.run(
+            ["tailscale", "status"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        ts_line = next(
+            (ln.strip() for ln in ts.stdout.splitlines() if "omarchy" in ln.lower()),
+            None,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        ts_line = None
     remote_script = r"""
 set -u
 echo "HOST=$(hostname)"
@@ -580,23 +641,39 @@ if [ -r /sys/firmware/efi/efivars/FosOq60-464f5330-0060-4f51-6672-616e6b656e30 ]
   base64 -w0 /sys/firmware/efi/efivars/FosOq60-464f5330-0060-4f51-6672-616e6b656e30 2>/dev/null || true
 fi
 """
-    ssh = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            f"ConnectTimeout={int(args.timeout)}",
-            "-o",
-            "BatchMode=yes",
-            args.host,
-            remote_script,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(10, int(args.timeout) + 5),
-    )
+    connect_timeout = max(1, math.ceil(float(args.timeout)))
+    try:
+        ssh = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                f"ConnectTimeout={connect_timeout}",
+                "-o",
+                "BatchMode=yes",
+                "--",
+                host,
+                remote_script,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(10, connect_timeout + 5),
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            json.dumps(
+                {
+                    "host": host,
+                    "tailscale": ts_line,
+                    "reachable": False,
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 2
     out: dict[str, object] = {
-        "host": args.host,
+        "host": host,
         "tailscale": ts_line,
         "reachable": ssh.returncode == 0,
         "ssh_exit": ssh.returncode,
@@ -619,26 +696,47 @@ fi
 
 
 def cmd_read_nvram(args: argparse.Namespace) -> int:
-    ssh = subprocess.run(
-        [
-            "ssh",
-            "-o",
-            f"ConnectTimeout={int(args.timeout)}",
-            "-o",
-            "BatchMode=yes",
-            args.host,
-            f"base64 -w0 {shlex.quote(OQ60_EFIVAR)}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(10, int(args.timeout) + 5),
-    )
+    try:
+        host = _validate_ssh_host(args.host)
+    except ValueError as exc:
+        print(json.dumps({"host": args.host, "efivar": OQ60_EFIVAR, "status": "unavailable", "error": str(exc)}, indent=2))
+        return 2
+    connect_timeout = max(1, math.ceil(float(args.timeout)))
+    try:
+        ssh = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                f"ConnectTimeout={connect_timeout}",
+                "-o",
+                "BatchMode=yes",
+                "--",
+                host,
+                f"base64 -w0 {shlex.quote(OQ60_EFIVAR)}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(10, connect_timeout + 5),
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            json.dumps(
+                {
+                    "host": host,
+                    "efivar": OQ60_EFIVAR,
+                    "status": "unavailable",
+                    "error": str(exc),
+                },
+                indent=2,
+            )
+        )
+        return 2
     if ssh.returncode != 0:
         print(
             json.dumps(
                 {
-                    "host": args.host,
+                    "host": host,
                     "efivar": OQ60_EFIVAR,
                     "status": "unavailable",
                     "ssh_exit": ssh.returncode,
@@ -648,12 +746,34 @@ def cmd_read_nvram(args: argparse.Namespace) -> int:
             )
         )
         return 2
-    decoded = decode_efivar_bytes(base64.b64decode(ssh.stdout.strip()))
-    print(json.dumps({"host": args.host, "efivar": OQ60_EFIVAR, **decoded}, indent=2))
+    try:
+        decoded = decode_efivar_bytes(base64.b64decode(ssh.stdout.strip(), validate=True))
+    except (ValueError, KeyError, binascii.Error) as exc:
+        print(
+            json.dumps(
+                {
+                    "host": host,
+                    "efivar": OQ60_EFIVAR,
+                    "status": "failed",
+                    "error": f"corrupt NVRAM payload: {exc}",
+                },
+                indent=2,
+            )
+        )
+        return 1
+    print(json.dumps({"host": host, "efivar": OQ60_EFIVAR, **decoded}, indent=2))
     return 0
 
 
 def cmd_plan_stage(args: argparse.Namespace) -> int:
+    try:
+        host = _validate_ssh_host(args.host)
+        esp = _validate_esp_path(args.esp)
+        esp_disk = _validate_esp_disk(args.esp_disk)
+        esp_part = _validate_esp_part(args.esp_part)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     efi_path = Path(args.efi)
     if not efi_path.is_file():
         print(f"error: EFI binary not found: {efi_path}", file=sys.stderr)
@@ -668,10 +788,9 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
         )
         return 1
     attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt)
-    esp = args.esp.rstrip("/")
-    esp_disk = args.esp_disk
-    esp_part = args.esp_part
-    q_host = shlex.quote(args.host)
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    q_host = shlex.quote(host)
+    q_esp = shlex.quote(esp)
     q_esp_efi = shlex.quote(f"{esp}/EFI/FOS/fos-boot.efi")
     q_esp_cfg = shlex.quote(f"{esp}/EFI/FOS/BOOT.CFG")
     q_disk = shlex.quote(esp_disk)
@@ -680,12 +799,13 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
     plan = {
         "dry_run": True,
         "mutated_remote": False,
-        "host": args.host,
+        "host": host,
         "mode": args.mode,
         "attempt": attempt,
         "efi_local": str(efi_path.resolve()),
         "efi_bytes": len(efi_bytes),
         "efi_sha256": efi_sha,
+        "boot_cfg_sha256": cfg_sha,
         "stack_depth": depth,
         "stack_budget": frame_evidence.STACK_BUDGET,
         "stack_chain": [f"{rva:#x}:{sz}" for rva, sz in chain[:8]],
@@ -696,30 +816,41 @@ def cmd_plan_stage(args: argparse.Namespace) -> int:
             "UEFI NVRAM BootXXXX entry (label: FrankenOS-Test) + BootNext (one-shot only)",
         ],
         "verbatim_commands_requiring_owner_approval": [
-            f"scp {shlex.quote(str(efi_path.resolve()))} {q_host}:/tmp/fos-boot.efi",
+            f"scp -- {shlex.quote(str(efi_path.resolve()))} {q_host}:/tmp/fos-boot.efi",
             (
-                f"ssh {q_host} "
+                f"ssh -- {q_host} "
                 + shlex.quote(
-                    f"sudo install -D -m 0644 /tmp/fos-boot.efi {q_esp_efi}"
-                    f" && echo {shlex.quote(cfg_b64)} | base64 -d | sudo tee {q_esp_cfg} >/dev/null"
-                    f" && sha256sum {q_esp_efi}"
+                    f"set -eu"
+                    f" && mountpoint -q {q_esp}"
+                    f" && printf '%s  /tmp/fos-boot.efi\\n' {shlex.quote(efi_sha)} | sha256sum -c -"
+                    f" && CFG_TMP=$(mktemp /tmp/fos-boot-cfg.XXXXXX)"
+                    f" && trap 'rm -f \"$CFG_TMP\"' EXIT"
+                    f" && printf '%s' {shlex.quote(cfg_b64)} | base64 -d > \"$CFG_TMP\""
+                    f" && printf '%s  %s\\n' {shlex.quote(cfg_sha)} \"$CFG_TMP\" | sha256sum -c -"
+                    f" && sudo install -D -m 0644 /tmp/fos-boot.efi {q_esp_efi}"
+                    f" && sudo install -D -m 0644 \"$CFG_TMP\" {q_esp_cfg}"
+                    f" && printf '%s  %s\\n%s  %s\\n' {shlex.quote(efi_sha)} {q_esp_efi} {shlex.quote(cfg_sha)} {q_esp_cfg} | sha256sum -c -"
                     f" && sync"
                 )
             ),
             (
-                f"ssh {q_host} "
+                f"ssh -- {q_host} "
                 + shlex.quote(
-                    f"if ! efibootmgr | grep -q 'FrankenOS-Test'; then"
+                    "set -eu"
+                    " && EBM=$(sudo efibootmgr -v)"
+                    " && BOOTNUM=$(printf '%s\\n' \"$EBM\" | awk '/^Boot[0-9A-Fa-f]{4}\\*?[ \\t]+FrankenOS-Test[ \\t]/ && index(tolower($0), \"\\\\efi\\\\fos\\\\fos-boot.efi\") {sub(/^Boot/,\"\",$1); sub(/\\*$/,\"\",$1); print $1; exit}')"
+                    f" && if [ -z \"$BOOTNUM\" ]; then"
                     f" sudo efibootmgr --create-only --disk {q_disk} --part {q_part}"
-                    f" --label 'FrankenOS-Test' --loader '\\EFI\\FOS\\fos-boot.efi';"
-                    f" fi"
-                    f" && BOOTNUM=$(efibootmgr | awk '/FrankenOS-Test/{{sub(/^Boot/,\"\",$1); sub(/\\*$/,\"\",$1); print $1; exit}}')"
-                    f" && test -n \"$BOOTNUM\""
-                    f" && sudo efibootmgr --bootnext \"$BOOTNUM\""
-                    f" && efibootmgr -v"
+                    f" --label 'FrankenOS-Test' --loader '\\EFI\\FOS\\fos-boot.efi'"
+                    " && EBM=$(sudo efibootmgr -v)"
+                    " && BOOTNUM=$(printf '%s\\n' \"$EBM\" | awk '/^Boot[0-9A-Fa-f]{4}\\*?[ \\t]+FrankenOS-Test[ \\t]/ && index(tolower($0), \"\\\\efi\\\\fos\\\\fos-boot.efi\") {sub(/^Boot/,\"\",$1); sub(/\\*$/,\"\",$1); print $1; exit}');"
+                    " fi"
+                    " && printf '%s\\n' \"$BOOTNUM\" | grep -Eq '^[0-9A-Fa-f]{4}$'"
+                    " && sudo efibootmgr --bootnext \"$BOOTNUM\""
+                    " && sudo efibootmgr -v"
                 )
             ),
-            f"ssh {q_host} 'sudo systemctl reboot'",
+            f"ssh -- {q_host} 'sudo systemctl reboot'",
         ],
     }
     print(json.dumps(plan, indent=2))
@@ -780,6 +911,14 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         )
         return 1
 
+    out_ppm_dest: Path | None = None
+    if args.out_ppm is not None:
+        try:
+            out_ppm_dest = _validate_out_file(Path(args.out_ppm))
+        except ValueError as exc:
+            print(json.dumps({"status": "did-not-run", "error": str(exc)}, indent=2))
+            return 2
+
     attempt, cfg_bytes = make_boot_cfg(args.mode, args.attempt or f"qemu-gop-{args.mode}")
     with tempfile.TemporaryDirectory(prefix="fos-gop-", dir="/tmp") as td:
         tdir = Path(td)
@@ -794,8 +933,9 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         vars_args = frm02.firmware_vars("x86_64", fw_path, img)
         mon_sock = tdir / "mon.sock"
         serial_log = tdir / "serial.log"
-        ppm_path = Path(args.out_ppm).resolve() if args.out_ppm else (tdir / "screen.ppm")
-        ppm_path.parent.mkdir(parents=True, exist_ok=True)
+        # Always capture into a fresh, ASCII, whitespace-free scratch file inside tdir so
+        # HMP screendump cannot be injected via --out-ppm and stale PPMs can never be graded.
+        tmp_ppm = tdir / "screen.ppm"
 
         smp = max(1, int(getattr(args, "smp", 1)))
         bus = getattr(args, "bus", "virtio")
@@ -879,9 +1019,11 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         )
         deadline = time.monotonic() + float(args.timeout)
         serial_text = ""
+        timed_out = False
         try:
             if args.mode == "full":
                 # Wait for terminal `FOS_BOOT:ready` (or any ` fail`) then capture GOP screendump!
+                saw_terminal = False
                 while time.monotonic() < deadline:
                     if serial_log.is_file():
                         serial_text = serial_log.read_text(encoding="utf-8", errors="replace")
@@ -890,24 +1032,39 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                             or (ln.startswith("FOS_BOOT:") and ln.rstrip().endswith(" fail"))
                             for ln in serial_text.splitlines()
                         ):
+                            saw_terminal = True
                             time.sleep(0.4)
                             break
                     if proc.poll() is not None:
                         break
                     time.sleep(0.2)
-                if mon_sock.exists():
-                    send_hmp(mon_sock, f"screendump {ppm_path}")
-                    time.sleep(0.3)
-                    send_hmp(mon_sock, "quit")
-                proc.wait(timeout=10)
+                if not saw_terminal and proc.poll() is None:
+                    timed_out = True
+                if proc.poll() is None and mon_sock.exists():
+                    try:
+                        send_hmp(mon_sock, f"screendump {tmp_ppm}")
+                        time.sleep(0.3)
+                        send_hmp(mon_sock, "quit")
+                    except (OSError, TimeoutError):
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
             else:
-                proc.wait(timeout=float(args.timeout))
+                try:
+                    proc.wait(timeout=float(args.timeout))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
             if serial_log.is_file():
                 serial_text = serial_log.read_text(encoding="utf-8", errors="replace")
         finally:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=5)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
 
         stderr_text = proc.stderr.read() if proc.stderr else ""
         if args.mode == "oq60":
@@ -929,11 +1086,16 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             nvram_lines = [ln for ln in snippet.splitlines() if ln.strip()]
             parsed = parse_oq60_lines(nvram_lines)
             readiness = parsed["phase2_readiness"]
+            probe_kv = parsed.get("probe") or {}
             ok = (
-                has_probe
+                not timed_out
+                and has_probe
                 and has_gop
                 and has_cpu
                 and has_mem
+                and bool(readiness["gop_valid"])
+                and probe_kv.get("attempt") == attempt
+                and probe_kv.get("arch") == "x86_64"
                 and bool(readiness["ready_for_phase2"])
                 and int(readiness["acpi_count"]) >= 1
             )
@@ -943,6 +1105,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                         "status": "passed" if ok else "failed",
                         "mode": "oq60",
                         "attempt": attempt,
+                        "timed_out": timed_out,
                         "nvram_has_probe": has_probe,
                         "nvram_has_gop": has_gop,
                         "nvram_has_cpu": has_cpu,
@@ -961,7 +1124,8 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_BOOT:")
         ]
         required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
-        stages_ok = all(
+        has_fail_marker = any(ln.rstrip().endswith(" fail") for ln in marker_lines)
+        stages_ok = not has_fail_marker and all(
             any(
                 ln.startswith(f"FOS_BOOT:{st} arch=x86_64 attempt={attempt} ")
                 and ln.rstrip().endswith(" ok")
@@ -1042,15 +1206,20 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
             nvme_ok = len(nvme_lines) == 0
             nvme_report["ok"] = nvme_ok
         ppm_report: dict[str, object] = {"captured": False}
-        if ppm_path.is_file():
-            ppm_report = {"captured": True, **analyze_gop_ppm(ppm_path.read_bytes())}
-        ok = stages_ok and smp_ok and nvme_ok and bool(ppm_report.get("rendered_ok"))
+        if tmp_ppm.is_file():
+            ppm_bytes = tmp_ppm.read_bytes()
+            ppm_report = {"captured": True, **analyze_gop_ppm(ppm_bytes)}
+            if out_ppm_dest is not None:
+                out_ppm_dest.parent.mkdir(parents=True, exist_ok=True)
+                out_ppm_dest.write_bytes(ppm_bytes)
+        ok = (not timed_out) and stages_ok and smp_ok and nvme_ok and bool(ppm_report.get("rendered_ok"))
         print(
             json.dumps(
                 {
                     "status": "passed" if ok else "failed",
                     "mode": "full",
                     "attempt": attempt,
+                    "timed_out": timed_out,
                     "smp": smp,
                     "bus": bus,
                     "stages_ok": stages_ok,
@@ -1059,7 +1228,7 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
                     "smp_lines": smp_lines,
                     "marker_lines": marker_lines,
                     "ppm": ppm_report,
-                    "out_ppm": str(ppm_path) if args.out_ppm else None,
+                    "out_ppm": str(out_ppm_dest) if out_ppm_dest is not None and tmp_ppm.is_file() else None,
                     "qemu_rc": proc.returncode,
                     "stderr": stderr_text.strip(),
                 },
@@ -1115,38 +1284,57 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
         nvme_img = tdir / "nvme.img"
         shutil.copyfile(boot_img, nvme_img)
         nvme_meta = append_linux_ext4_partition(nvme_img)
-        res = subprocess.run(
-            [
-                qemu_bin,
-                "-machine",
-                "virt",
-                "-cpu",
-                "max",
-                "-m",
-                "512M",
-                "-display",
-                "none",
-                "-no-reboot",
-                "-drive",
-                f"if=pflash,format=raw,readonly=on,file={fw_path}",
-                "-drive",
-                f"if=virtio,format=raw,file={boot_img}",
-                "-drive",
-                f"if=none,id=nv1,format=raw,file={nvme_img}",
-                "-device",
-                "nvme,serial=fos-nvme-arm64,drive=nv1",
-                "-serial",
-                "stdio",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=float(args.timeout),
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [
+                    qemu_bin,
+                    "-machine",
+                    "virt",
+                    "-cpu",
+                    "max",
+                    "-m",
+                    "512M",
+                    "-display",
+                    "none",
+                    "-no-reboot",
+                    "-drive",
+                    f"if=pflash,format=raw,readonly=on,file={fw_path}",
+                    "-drive",
+                    f"if=virtio,format=raw,file={boot_img}",
+                    "-drive",
+                    f"if=none,id=nv1,format=raw,file={nvme_img}",
+                    "-device",
+                    "nvme,serial=fos-nvme-arm64,drive=nv1",
+                    "-serial",
+                    "stdio",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=float(args.timeout),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            print(
+                json.dumps(
+                    {
+                        "status": "failed",
+                        "arch": "aarch64",
+                        "attempt": attempt,
+                        "timed_out": True,
+                        "marker_lines": [ln for ln in out_s.splitlines() if ln.lstrip(" \t").startswith("FOS_BOOT:")],
+                        "stderr": err_s.strip(),
+                    },
+                    indent=2,
+                )
+            )
+            return 1
         lines = res.stdout.splitlines()
         marker_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_BOOT:")]
         required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
-        stages_ok = all(
+        has_fail_marker = any(ln.rstrip().endswith(" fail") for ln in marker_lines)
+        stages_ok = not has_fail_marker and all(
             any(
                 ln.startswith(f"FOS_BOOT:{st} arch=aarch64 attempt={attempt} ")
                 and ln.rstrip().endswith(" ok")
