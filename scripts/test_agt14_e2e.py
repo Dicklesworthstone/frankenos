@@ -587,6 +587,92 @@ class Agt14UnitTests(unittest.TestCase):
         bad_int = [r | ({"manual_repairs": 1} if r["task_id"] == "agt14-t04-coordination" else {}) for r in good_rows]
         self.assertEqual(agt14.verify_lab_family_rows(bad_int)["code"], "INTERVENTION_CEILING_EXCEEDED")
 
+    def test_fos_78ntp_connected_component_independence_and_retained_correlated_failures(self) -> None:
+        def mk_blk(i: int, sess: str | None, scen: str | None, *, cand_ok: bool = True, complete: bool = True,
+                   extra_deps: list[str] | None = None, reset_match: bool = True) -> dict[str, Any]:
+            b: dict[str, Any] = {
+                "block_id": f"blk-{i}",
+                "order": "ABBA" if i % 2 == 0 else "BAAB",
+                "complete": complete,
+                "baseline_arm": {"actual_tokens": 1000, "provider_cost_usd": 0.05, "mechanically_passed": True},
+                "candidate_arm": {
+                    "actual_tokens": 800,
+                    "provider_cost_usd": 0.04,
+                    "mechanically_passed": cand_ok,
+                    "failure_reason": None if cand_ok else "SEEDED_CORRELATED_FAIL",
+                },
+                "reset_evidence": {
+                    "reset_id": f"reset-{i}",
+                    "baseline_start_digest": "a" * 64,
+                    "candidate_start_digest": ("a" * 64) if reset_match else ("b" * 64),
+                },
+            }
+            if sess is not None:
+                b["session_id"] = sess
+            if scen is not None:
+                b["scenario_instance_id"] = scen
+            if extra_deps is not None:
+                b["extra_dependencies"] = extra_deps
+            return b
+
+        # 1) Exact fos-78ntp counterexample: 6 distinct (session, scenario) pairs forming ONE chain!
+        #    (0,0), (0,1), (1,1), (1,2), (2,2), (2,3) -> 6 nominal blocks, 1 connected component!
+        chain_pairs = [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2), (2, 3)]
+        chain_blocks = [mk_blk(i, f"sess-{s}", f"scen-{sc}") for i, (s, sc) in enumerate(chain_pairs)]
+        res_chain = agt14.evaluate_abba_block_independence(chain_blocks)
+        self.assertEqual(res_chain["status"], "failed")
+        self.assertEqual(res_chain["code"], "INSUFFICIENT_INDEPENDENT_GROUPS")
+        self.assertEqual(res_chain["nominal_blocks"], 6)
+        self.assertEqual(res_chain["independent_groups"], 1)
+        self.assertEqual(res_chain["components"], [[f"blk-{i}" for i in range(6)]])
+        self.assertFalse(res_chain["qualifies_claim"])
+        self.assertEqual(res_chain["retained_exposures"], 12)
+        self.assertEqual(res_chain["retained_total_tokens"], 10800)
+        self.assertAlmostEqual(res_chain["retained_provider_cost_usd"], 0.54, places=6)
+
+        # 2) Six genuinely independent complete ABBA blocks pass cleanly!
+        indep_blocks = [mk_blk(i, f"sess-{i}", f"scen-{i}") for i in range(6)]
+        res_ok = agt14.evaluate_abba_block_independence(indep_blocks)
+        self.assertEqual(res_ok["status"], "passed")
+        self.assertEqual(res_ok["independent_groups"], 6)
+        self.assertTrue(res_ok["qualifies_claim"])
+
+        # 3) Other registered dependency reduces connected component count below 6!
+        shared_extra = [
+            mk_blk(i, f"sess-{i}", f"scen-{i}", extra_deps=["shared-cache-0"] if i in (0, 5) else None)
+            for i in range(6)
+        ]
+        res_extra = agt14.evaluate_abba_block_independence(shared_extra)
+        self.assertEqual(res_extra["status"], "failed")
+        self.assertEqual(res_extra["independent_groups"], 5)
+
+        # 4) Unknown lineage (missing scenario_instance_id) withholds independence credit as did-not-run
+        #    while retaining every exposure and bill!
+        unk_blocks = [mk_blk(i, f"sess-{i}", None if i == 5 else f"scen-{i}") for i in range(6)]
+        res_unk = agt14.evaluate_abba_block_independence(unk_blocks)
+        self.assertEqual(res_unk["status"], "did-not-run")
+        self.assertEqual(res_unk["code"], "UNKNOWN_LINEAGE_WITHHOLDS_INDEPENDENCE")
+        self.assertEqual(res_unk["unknown_lineage_blocks"], ["blk-5"])
+        self.assertEqual(res_unk["independent_groups"], 5)
+        self.assertEqual(res_unk["retained_exposures"], 12)
+        self.assertEqual(res_unk["retained_total_tokens"], 10800)
+
+        # 5) Failure inside a correlated block is NEVER discarded!
+        corr_fail = list(indep_blocks) + [mk_blk(6, "sess-0", "scen-0", cand_ok=False)]
+        res_cf = agt14.evaluate_abba_block_independence(corr_fail)
+        self.assertEqual(res_cf["status"], "failed")
+        self.assertEqual(res_cf["code"], "RETAINED_CORRELATED_OR_ARM_FAILURE")
+        self.assertEqual(res_cf["independent_groups"], 6)
+        self.assertEqual(len(res_cf["retained_failures"]), 1)
+        self.assertEqual(res_cf["retained_failures"][0]["block_id"], "blk-6")
+        self.assertEqual(res_cf["retained_exposures"], 14)
+
+        # 6) Unmatched reset start digest fails closed!
+        bad_reset = [mk_blk(i, f"sess-{i}", f"scen-{i}", reset_match=(i != 2)) for i in range(6)]
+        res_br = agt14.evaluate_abba_block_independence(bad_reset)
+        self.assertEqual(res_br["status"], "failed")
+        self.assertEqual(res_br["code"], "MATCHED_RESET_VIOLATION")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AGT.14 paired evaluation and recovery")

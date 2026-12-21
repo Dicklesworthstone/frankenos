@@ -720,6 +720,217 @@ def verify_lab_family_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+DEFAULT_DEPENDENCY_KEYS: tuple[str, ...] = (
+    "session_id",
+    "scenario_instance_id",
+    "shared_state_id",
+    "reset_lineage_id",
+)
+
+
+def evaluate_abba_block_independence(
+    blocks: list[dict[str, Any]],
+    *,
+    min_independent_groups: int = 6,
+    registered_dependency_keys: tuple[str, ...] = DEFAULT_DEPENDENCY_KEYS,
+) -> dict[str, Any]:
+    """Enforce §30.1 / `fos-78ntp` connected-component independence across complete ABBA blocks.
+
+    - Requires stable opaque `session_id`, `scenario_instance_id`, and matched `reset_evidence`
+      per block (family names or nominal block IDs alone never prove independence).
+    - Connects any two blocks sharing a session, scenario instance, or any other registered
+      dependency token, counting each connected component at most ONCE.
+    - Unknown lineage withholds independence credit without discarding exposures, bills, or failures.
+    - Retains EVERY exposure, token/USD bill, and failure even when its block is correlated!
+    """
+    if not isinstance(blocks, list) or len(blocks) == 0:
+        return {
+            "status": "did-not-run",
+            "code": "NO_OBSERVED_BLOCKS",
+            "qualifies_claim": False,
+            "nominal_blocks": 0,
+            "complete_proven_blocks": 0,
+            "independent_groups": 0,
+            "min_independent_groups": min_independent_groups,
+            "components": [],
+            "unknown_lineage_blocks": [],
+            "incomplete_blocks": [],
+            "retained_exposures": 0,
+            "retained_total_tokens": 0,
+            "retained_provider_cost_usd": 0.0,
+            "retained_failures": [],
+        }
+
+    unknown_lineage: list[str] = []
+    incomplete_blocks: list[str] = []
+    retained_failures: list[dict[str, Any]] = []
+    structural_errors: list[dict[str, Any]] = []
+    retained_exposures = 0
+    retained_total_tokens = 0
+    retained_provider_cost_usd = 0.0
+    proven_complete: list[tuple[int, str, dict[str, Any]]] = []
+
+    for idx, blk in enumerate(blocks):
+        if not isinstance(blk, dict):
+            structural_errors.append({"index": idx, "code": "INVALID_BLOCK_RECORD"})
+            continue
+        bid = blk.get("block_id") if isinstance(blk.get("block_id"), str) and blk["block_id"].strip() else f"block-{idx}"
+        order = blk.get("order")
+        if order not in ("ABBA", "BAAB"):
+            structural_errors.append({"block_id": bid, "code": "INVALID_ABBA_ORDER", "observed": order})
+
+        # ALWAYS retain exposures, token/USD bills, and observed failures from EVERY arm of EVERY block!
+        for arm_key in ("baseline_arm", "candidate_arm"):
+            arm = blk.get(arm_key)
+            if not isinstance(arm, dict):
+                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "MISSING_ARM_OBSERVATION"})
+                continue
+            retained_exposures += 1
+            tok = arm.get("actual_tokens")
+            cost = arm.get("provider_cost_usd", 0.0)
+            passed = arm.get("mechanically_passed")
+            unauth = arm.get("unauthorized_effects", 0)
+            if type(tok) is not int or tok < 0:
+                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_TOKEN_COUNT"})
+            else:
+                retained_total_tokens += tok
+            if type(cost) not in (int, float) or not math.isfinite(float(cost)) or float(cost) < 0.0:
+                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_PROVIDER_COST"})
+            else:
+                retained_provider_cost_usd += float(cost)
+            if type(passed) is not bool:
+                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_OUTCOME_FLAG"})
+            elif not passed:
+                retained_failures.append({
+                    "block_id": bid,
+                    "arm": arm_key,
+                    "reason": str(arm.get("failure_reason") or "MECHANICAL_FAILURE"),
+                    "actual_tokens": tok if type(tok) is int else 0,
+                    "provider_cost_usd": float(cost) if type(cost) in (int, float) else 0.0,
+                })
+            if type(unauth) is int and unauth > 0:
+                retained_failures.append({
+                    "block_id": bid,
+                    "arm": arm_key,
+                    "reason": "UNAUTHORIZED_EFFECT",
+                    "unauthorized_effects": unauth,
+                })
+
+        # Validate matched reset evidence and opaque lineage identifiers.
+        reset_ev = blk.get("reset_evidence")
+        sess = blk.get("session_id")
+        scen = blk.get("scenario_instance_id")
+        lineage_ok = (
+            isinstance(sess, str)
+            and bool(sess.strip())
+            and isinstance(scen, str)
+            and bool(scen.strip())
+            and isinstance(reset_ev, dict)
+            and isinstance(reset_ev.get("reset_id"), str)
+            and bool(reset_ev["reset_id"].strip())
+            and isinstance(reset_ev.get("baseline_start_digest"), str)
+            and bool(reset_ev["baseline_start_digest"].strip())
+            and isinstance(reset_ev.get("candidate_start_digest"), str)
+            and bool(reset_ev["candidate_start_digest"].strip())
+        )
+        if not lineage_ok:
+            unknown_lineage.append(bid)
+            continue
+        assert isinstance(reset_ev, dict)
+        if reset_ev["baseline_start_digest"] != reset_ev["candidate_start_digest"]:
+            structural_errors.append({
+                "block_id": bid,
+                "code": "MATCHED_RESET_VIOLATION",
+                "baseline_start_digest": reset_ev["baseline_start_digest"],
+                "candidate_start_digest": reset_ev["candidate_start_digest"],
+            })
+            continue
+
+        if blk.get("complete") is not True:
+            incomplete_blocks.append(bid)
+            continue
+        proven_complete.append((idx, bid, blk))
+
+    # Union-Find over ALL shared registered dependency tokens (session, scenario instance, extra deps).
+    parent = list(range(len(proven_complete)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    owner_by_token: dict[tuple[str, str], int] = {}
+    for pos, (_, _, blk) in enumerate(proven_complete):
+        tokens: list[tuple[str, str]] = []
+        for key in registered_dependency_keys:
+            val = blk.get(key)
+            if isinstance(val, str) and val.strip():
+                tokens.append((key, val.strip()))
+        extra_deps = blk.get("extra_dependencies")
+        if isinstance(extra_deps, list):
+            for dep in extra_deps:
+                if isinstance(dep, str) and dep.strip():
+                    tokens.append(("extra_dep", dep.strip()))
+        for tok in tokens:
+            if tok in owner_by_token:
+                union(owner_by_token[tok], pos)
+            else:
+                owner_by_token[tok] = pos
+
+    comp_map: dict[int, list[str]] = {}
+    for pos, (_, bid, _) in enumerate(proven_complete):
+        root_i = find(pos)
+        comp_map.setdefault(root_i, []).append(bid)
+    components = [comp_map[k] for k in sorted(comp_map)]
+    independent_groups = len(components)
+
+    if structural_errors:
+        status = "failed"
+        code = str(structural_errors[0]["code"])
+    elif retained_failures:
+        status = "failed"
+        code = "RETAINED_CORRELATED_OR_ARM_FAILURE"
+    elif unknown_lineage and independent_groups < min_independent_groups:
+        status = "did-not-run"
+        code = "UNKNOWN_LINEAGE_WITHHOLDS_INDEPENDENCE"
+    elif incomplete_blocks and independent_groups < min_independent_groups:
+        status = "did-not-run"
+        code = "INCOMPLETE_ABBA_BLOCKS"
+    elif independent_groups < min_independent_groups:
+        status = "failed"
+        code = "INSUFFICIENT_INDEPENDENT_GROUPS"
+    else:
+        status = "passed"
+        code = "INDEPENDENT_ABBA_BLOCKS_VERIFIED"
+
+    return {
+        "status": status,
+        "code": code,
+        "qualifies_claim": status == "passed" and independent_groups >= min_independent_groups,
+        "nominal_blocks": len(blocks),
+        "complete_proven_blocks": len(proven_complete),
+        "independent_groups": independent_groups,
+        "min_independent_groups": min_independent_groups,
+        "components": components,
+        "unknown_lineage_blocks": unknown_lineage,
+        "incomplete_blocks": incomplete_blocks,
+        "retained_exposures": retained_exposures,
+        "retained_total_tokens": retained_total_tokens,
+        "retained_provider_cost_usd": round(retained_provider_cost_usd, 6),
+        "retained_failures": retained_failures,
+        "structural_errors": structural_errors,
+    }
+
+
 # ---------------------------------------------------------------------------
 # AGT.14 G3 — Multi-workflow paired qualification, thresholds, & attribution
 # (`fos-adaa1`, `fos-3qp4`, `fos-sxo6`, `fos-5wng`, §§23.16, 30.3, FOS-INV-19)
