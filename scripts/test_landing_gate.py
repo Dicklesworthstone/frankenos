@@ -2844,6 +2844,71 @@ class Landing(unittest.TestCase):
             results = gate.judge(expected, dict(manifest=expected, receipts=receipts))
             self.assertEqual((results["efi-" + arch], results[name]), (build_verdict, lane_verdict))
 
+    def test_rel01_program_selection_and_guest_denominator(self):
+        """fos-g7zzo. Inspect the CLI dispatch without executing or crediting any workload."""
+        import io
+        import test_frm02_e2e as frame
+        import test_rel01_e2e as rel
+
+        # Distinct, existing paths stand in for the files. Stop before any builder or QEMU call.
+        x86, arm = Path(rel.__file__), Path(frame.__file__)
+        pair = ["--efi-x86_64", str(x86), "--efi-aarch64", str(arm)]
+        one = ["--arch", "aarch64", "--efi", str(arm)]
+        px, pa = ["--program-x86_64", str(x86)], ["--program-aarch64", str(arm)]
+        common = ["--program", str(arm)]
+        plan = (*rel.GUEST_CASES, *rel.DEV_ROOT_CASES, *rel.PROGRAM_CASES)
+
+        def dispatch(flags, expected):
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["rel01", "--bin", str(x86), *flags]),
+                mock.patch.object(sys, "stdout", stdout),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+                mock.patch.dict(os.environ, {"FOS_FRAME_RUN": ""}),
+                mock.patch.object(frame, "current_git_tree", return_value="1" * 40),
+                mock.patch.object(rel, "planned_cases", return_value=plan),
+                mock.patch.object(rel, "run_bin", side_effect=FileNotFoundError),
+                mock.patch.object(rel, "run_cli_disposable_suite", side_effect=FileNotFoundError),
+                mock.patch.object(rel, "boot_generated", side_effect=FileNotFoundError) as boot,
+            ):
+                if expected is None:
+                    with self.assertRaises(SystemExit) as error:
+                        rel.main()
+                    self.assertEqual(error.exception.code, 2)
+                    boot.assert_not_called()
+                    return
+                self.assertEqual(rel.main(), 2)
+            native = json.loads(stdout.getvalue())["native"]
+            self.assertEqual((native["status"], native["passed"], native["unrun"]),
+                             ("did-not-run", 0, len(expected) * len(plan)))
+            actual = [(call.args[2]["arch"], call.args[2]["case"], call.args[5])
+                      for call in boot.call_args_list if call.args[2]["case"] in rel.PROGRAM_CASES]
+            self.assertEqual(actual, [(arch, case, program) for arch, program in expected.items()
+                                      for case in rel.PROGRAM_CASES])
+
+        for flags, expected in (
+            (pair + px + pa, {"x86_64": x86, "aarch64": arm}),
+            (pair + pa, {"x86_64": None, "aarch64": arm}),
+            (pair + px, {"x86_64": x86, "aarch64": None}),
+            (pair, {"x86_64": None, "aarch64": None}),
+            (one + common, {"aarch64": arm}),
+            (one + px, None), (pair + common, None), (pa, None), (common, None),
+        ):
+            with self.subTest(flags=flags):
+                dispatch(flags, expected)
+
+        for arches, status in (
+            ((), "did-not-run"), (("arm",), "failed"), (("aarch64", "aarch64"), "failed"),
+            (("x86_64",), "passed"), (("aarch64",), "passed"), (("x86_64", "aarch64"), "passed"),
+        ):
+            with self.subTest(arches=arches):
+                rows = [dict(arch=arch, case=case, status="passed")
+                        for arch in arches for case in rel.planned_cases()]
+                self.assertEqual(rel.guest_verdict(rows, arches)["status"], status)
+                if status == "passed":
+                    self.assertEqual(rel.guest_verdict(rows + rows[:1], arches)["status"], "failed")
+                    self.assertEqual(rel.guest_verdict(rows[:-1], arches)["status"], "failed")
+
     def test_rel01_lanes_bind_the_esp_loader_builder_and_frame_suite(self):
         import test_frm02_e2e
         import test_rel01_e2e
