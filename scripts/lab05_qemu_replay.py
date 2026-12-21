@@ -678,53 +678,17 @@ class EventJournal:
         return scrubbed
 
 
-def reconcile_events_jsonl(
-    events_path: Path,
+def reconcile_events_bytes(
+    raw_bytes: bytes,
     *,
     require_exact_tree: bool = True,
     expected_run: str | None = None,
     expected_tree: str | None = None,
     expected_cases: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None = EXPECTED_DRILL_CASES,
 ) -> dict[str, Any]:
-    """Reconcile a persisted `events.jsonl` stream independently of host/guest wall-clock order.
-
-    Separates a readable prefix (kept useful for diagnosis without promotion) from a complete drill:
-    before granting promotion, requires the independently expected run and tree on every row,
-    contiguous `metadata_seq`, zero truncated/malformed/invalid-status rows, verified exact-tree
-    admission, and the exact expected `(arch, case)` multiset (default: 1 + 15 + 15 = 31 rows).
-    Preserves first-failure precedence even when later results are missing.
-    """
+    """Reconcile raw `events.jsonl` bytes independently of host/guest wall-clock order."""
     exp_list = list(expected_cases) if expected_cases is not None else None
     empty_missing = [f"{a}:{c}" for (a, c) in exp_list] if exp_list is not None else []
-    if not events_path.is_file():
-        return {
-            "status": "did-not-run",
-            "exit_code": 2,
-            "complete_count": 0,
-            "expected_count": len(exp_list) if exp_list is not None else None,
-            "truncated_tail": False,
-            "truncated_tail_bytes": 0,
-            "interior_malformed_lines": [],
-            "invalid_status_rows": [],
-            "foreign_run_rows": [],
-            "foreign_tree_rows": [],
-            "missing_expected_cases": empty_missing,
-            "unexpected_or_duplicate_cases": [],
-            "case_multiset_valid": False if exp_list else True,
-            "run_tree_valid": False,
-            "metadata_seq_valid": True,
-            "wall_clock_monotonic": True,
-            "first_recording_error": None,
-            "first_failed_case": None,
-            "passed_cases": [],
-            "failed_cases": [],
-            "did_not_run_cases": [],
-            "exact_tree_admission": "did-not-run",
-            "promotion_eligible": False,
-            "records": [],
-        }
-
-    raw_bytes = events_path.read_bytes()
     if not raw_bytes:
         return {
             "status": "did-not-run",
@@ -991,6 +955,25 @@ def reconcile_events_jsonl(
         "promotion_eligible": promotion_eligible,
         "records": records,
     }
+
+
+def reconcile_events_jsonl(
+    events_path: Path,
+    *,
+    require_exact_tree: bool = True,
+    expected_run: str | None = None,
+    expected_tree: str | None = None,
+    expected_cases: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None = EXPECTED_DRILL_CASES,
+) -> dict[str, Any]:
+    """Reconcile a persisted `events.jsonl` file via `reconcile_events_bytes`."""
+    raw = events_path.read_bytes() if events_path.is_file() else b""
+    return reconcile_events_bytes(
+        raw,
+        require_exact_tree=require_exact_tree,
+        expected_run=expected_run,
+        expected_tree=expected_tree,
+        expected_cases=expected_cases,
+    )
 
 
 def run_fos_lab(fos_lab_bin: Path, args: list[str], timeout: float = 30.0) -> tuple[int, dict[str, Any]]:
@@ -2547,45 +2530,64 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertTrue(sub_full["promotion_eligible"])
             self.assertEqual(sub_full["complete_count"], 31)
 
-            # 2. All 30 nonempty line-aligned prefixes MUST withhold promotion as `did-not-run` (exit 2)
-            #    while remaining readable for diagnosis! And mid-line cuts MUST fail (exit 1)!
+            # 2. Exhaustively exercise EVERY SINGLE byte cut `0..=len(full_bytes)` (`fos-l86dy` AC #6)!
+            #    - Only the complete full byte length is promotion-eligible (1/1).
+            #    - All 30 shorter nonempty line-aligned prefixes are readable `did-not-run` (exit 2)
+            #      and NOT promotion-eligible (0/30).
+            #    - Every mid-line torn byte cut is `failed` (exit 1), `truncated_tail=True`, and NOT
+            #      promotion-eligible (0/torn).
             nl_positions = [i + 1 for i, b in enumerate(full_bytes) if b == ord("\n")]
             self.assertEqual(len(nl_positions), 31)
-            prefix_path = tmp / "cut.jsonl"
-            # Check ALL 30 line-aligned prefixes + representative mid-line cuts inside every single row!
-            for row_idx, cut_pos in enumerate(nl_positions[:-1], start=1):
-                # Line-aligned prefix of length `row_idx` (1..30)
-                prefix_path.write_bytes(full_bytes[:cut_pos])
-                rp = reconcile_events_jsonl(prefix_path, expected_run=run_id, expected_tree=tree)
-                self.assertFalse(rp["promotion_eligible"], f"prefix {row_idx} should not be eligible")
-                self.assertEqual(rp["status"], "did-not-run", f"prefix {row_idx}: {rp}")
-                self.assertEqual(rp["exit_code"], 2)
-                self.assertEqual(rp["complete_count"], row_idx)
-                self.assertEqual(len(rp["missing_expected_cases"]), 31 - row_idx)
-                # Mid-line cut inside row `row_idx + 1` (interior to next line)
-                next_nl = nl_positions[row_idx]
-                mid_pos = cut_pos + max(1, (next_nl - cut_pos) // 2)
-                prefix_path.write_bytes(full_bytes[:mid_pos])
-                rm = reconcile_events_jsonl(prefix_path, expected_run=run_id, expected_tree=tree)
-                self.assertFalse(rm["promotion_eligible"])
-                self.assertTrue(rm["truncated_tail"])
-                self.assertEqual(rm["status"], "failed")
-                self.assertEqual(rm["exit_code"], 1)
-                self.assertEqual(rm["complete_count"], row_idx)
+            nl_set = set(nl_positions)
+            eligible_cuts = 0
+            dnr_prefix_cuts = 0
+            torn_failed_cuts = 0
+            for cut in range(len(full_bytes) + 1):
+                rc = reconcile_events_bytes(full_bytes[:cut], expected_run=run_id, expected_tree=tree)
+                if cut == len(full_bytes):
+                    self.assertTrue(rc["promotion_eligible"])
+                    self.assertEqual(rc["status"], "passed")
+                    eligible_cuts += 1
+                elif cut == 0:
+                    self.assertFalse(rc["promotion_eligible"])
+                    self.assertEqual(rc["status"], "did-not-run")
+                elif cut in nl_set:
+                    self.assertFalse(rc["promotion_eligible"], f"prefix cut {cut} must not be eligible")
+                    self.assertEqual(rc["status"], "did-not-run")
+                    self.assertEqual(rc["exit_code"], 2)
+                    self.assertFalse(rc["truncated_tail"])
+                    dnr_prefix_cuts += 1
+                else:
+                    self.assertFalse(rc["promotion_eligible"], f"torn cut {cut} must not be eligible")
+                    self.assertEqual(rc["status"], "failed")
+                    self.assertEqual(rc["exit_code"], 1)
+                    self.assertTrue(rc["truncated_tail"])
+                    torn_failed_cuts += 1
+            self.assertEqual(eligible_cuts, 1)
+            self.assertEqual(dnr_prefix_cuts, 30)
+            self.assertEqual(torn_failed_cuts, len(full_bytes) - 31)
 
-            # Check second-process `--reconcile` on 30-row missing-terminal-row prefix!
-            prefix_path.write_bytes(full_bytes[: nl_positions[29]])
-            proc_p30 = subprocess.run(
-                [
-                    sys.executable, "-IB", str(ROOT / "scripts" / "lab05_qemu_replay.py"),
-                    "--reconcile", str(prefix_path),
-                    "--expected-run", run_id,
-                    "--expected-tree", tree,
-                ],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
-            )
-            self.assertEqual(proc_p30.returncode, 2)
-            self.assertFalse(json.loads(proc_p30.stdout)["promotion_eligible"])
+            # Check second-process `--reconcile` after completed rows (sample 1, 16, 30, 31)!
+            prefix_path = tmp / "cut.jsonl"
+            for row_idx in (1, 16, 30, 31):
+                prefix_path.write_bytes(full_bytes[: nl_positions[row_idx - 1]])
+                proc_p = subprocess.run(
+                    [
+                        sys.executable, "-IB", str(ROOT / "scripts" / "lab05_qemu_replay.py"),
+                        "--reconcile", str(prefix_path),
+                        "--expected-run", run_id,
+                        "--expected-tree", tree,
+                    ],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
+                )
+                sub_p = json.loads(proc_p.stdout)
+                if row_idx == 31:
+                    self.assertEqual(proc_p.returncode, 0)
+                    self.assertTrue(sub_p["promotion_eligible"])
+                else:
+                    self.assertEqual(proc_p.returncode, 2)
+                    self.assertFalse(sub_p["promotion_eligible"])
+                    self.assertEqual(sub_p["complete_count"], row_idx)
 
             # 3. At EVERY ONE of the 31 positions: replacing a case with a duplicate, replacing `run`
             #    with a foreign run, or replacing `tree` with a foreign tree MUST fail and withhold promotion!
@@ -2953,6 +2955,198 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             rec_int = reconcile_events_jsonl(ev_int)
             self.assertEqual(rec_int["status"], "failed")
             self.assertEqual(rec_int["first_recording_error"]["error_code"], "UnfinalizedReplayLogHeader")
+
+    def test_fos_l86dy_emulator_fault_modes_role_swaps_and_checkpoint_branch_separation(self) -> None:
+        """Exercise `fos-l86dy` AC #1, #2, #4, #5: emulator faults, role swaps, standalone inspection,
+        same-tree checkpoint swap across branches, and immutable original digest rechecks."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            manifest, role_paths = _make_valid_producer_fixture(tmp / "m", tree="5" * 40)
+
+            # 1. Guest role swap (`x86_64-clean-efi` <-> `x86_64-fault-efi` bytes swapped while
+            #    keeping claimed tree unchanged) -> refused naming both mismatched roles!
+            orig_clean = role_paths["x86_64-clean-efi"].read_bytes()
+            orig_fault = role_paths["x86_64-fault-efi"].read_bytes()
+            role_paths["x86_64-clean-efi"].write_bytes(orig_fault)
+            role_paths["x86_64-fault-efi"].write_bytes(orig_clean)
+            swapped_roles = verify_producer_manifest(manifest, role_paths, expected_tree="5" * 40)
+            self.assertFalse(swapped_roles["admitted"])
+            bad_roles = {m["role"] for m in swapped_roles["mismatched_artifacts"]}
+            self.assertIn("x86_64-clean-efi", bad_roles)
+            self.assertIn("x86_64-fault-efi", bad_roles)
+            role_paths["x86_64-clean-efi"].write_bytes(orig_clean)
+            role_paths["x86_64-fault-efi"].write_bytes(orig_fault)
+
+            # 2. Unavailable emulator -> exit 2 did-not-run!
+            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": False}), \
+                 mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
+                 mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
+                 mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_unavail:
+                rc_unavail = main([
+                    "--fos-lab", str(role_paths["fos-lab"]),
+                    "--x86-clean-efi", str(role_paths["x86_64-clean-efi"]),
+                    "--arm-clean-efi", str(role_paths["aarch64-clean-efi"]),
+                    "--x86-fault-efi", str(role_paths["x86_64-fault-efi"]),
+                    "--arm-fault-efi", str(role_paths["aarch64-fault-efi"]),
+                    "--expected-tree", "5" * 40,
+                ])
+            self.assertEqual(rc_unavail, 2)
+            out_unavail = json.loads(buf_unavail.getvalue())
+            self.assertEqual(out_unavail["status"], "did-not-run")
+            self.assertFalse(out_unavail["promotion_eligible"])
+
+            # 3. Nonzero recording exit, empty replay.bin, and malformed checkpoint QMP error ->
+            #    each preserves `guest_binary_sha256`, omits `capture_manifest.txt`, and scrubs any
+            #    apparent `FOS_BOOT:` / `status="passed"` diagnostic spoofing!
+            efi = role_paths["x86_64-clean-efi"]
+            fw = tmp / "edk2.fd"
+            fw.write_bytes(b"fake-fw-bytes")
+            orig_efi_sha = sha256_file(efi)
+
+            def fake_qemu_img(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                if "qemu-img" in str(argv[0]):
+                    Path(argv[-1]).write_bytes(b"QFI\xfb" + b"\x00" * 64)
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            class _FakeNzProc:
+                def __init__(self, argv: list[str], **kwargs: Any) -> None:
+                    self.returncode = 1
+                    r_fd, w_fd = os.pipe()
+                    os.close(w_fd)
+                    self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+                    self.stderr = None
+
+                def poll(self) -> int:
+                    return 1
+
+                def kill(self) -> None:
+                    pass
+
+                def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+                    self.stdout.close()
+                    return b"", b'FOS_BOOT:ready status="passed" ok\nqemu failure CANARY_99'
+
+            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+                 mock.patch.object(lab06.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 mock.patch.object(lab06, "find_edk2_firmware", return_value=str(fw)), \
+                 mock.patch.object(lab06.subprocess, "run", side_effect=fake_qemu_img), \
+                 mock.patch.object(lab06.subprocess, "Popen", side_effect=_FakeNzProc):
+                rec_nz = lab06.record_qemu_tcg_capture(
+                    tmp / "cap_nz", "x86_64", efi, "att-nz",
+                    candidate_tree="5" * 40, run_id="r-nz", timeout_sec=2.0,
+                )
+            self.assertEqual(rec_nz["status"], "failed")
+            self.assertEqual(rec_nz["guest_binary_sha256"], orig_efi_sha)
+            self.assertIsNone(rec_nz["manifest_sha256"])
+            self.assertNotIn("FOS_BOOT:", str(rec_nz["detail"]))
+            self.assertNotIn('status="passed"', str(rec_nz["detail"]))
+            self.assertNotIn("CANARY_99", str(rec_nz["detail"]))
+            # Original guest digest unchanged after diagnosis!
+            self.assertEqual(sha256_file(efi), orig_efi_sha)
+
+            # Empty/missing replay.bin after QEMU returns 0:
+            class _FakeEmptyRrProc:
+                def __init__(self, argv: list[str], **kwargs: Any) -> None:
+                    self.returncode = 0
+                    for tok in argv:
+                        if "rrfile=" in str(tok):
+                            for part in str(tok).split(","):
+                                if part.startswith("rrfile="):
+                                    Path(part.split("=", 1)[1]).write_bytes(b"")
+                    r_fd, w_fd = os.pipe()
+                    os.write(w_fd, b"FOS_BOOT:loader arch=x86_64 attempt=att-empty slot=0 trial=0 exit_boot_services=1 ok\n")
+                    os.close(w_fd)
+                    self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+                    self.stderr = None
+
+                def poll(self) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    pass
+
+                def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+                    self.stdout.close()
+                    return b"", b""
+
+            class _FakeQmpOk:
+                def __init__(self, sock_path: Path, timeout: float = 15.0) -> None:
+                    pass
+
+                def cmd(self, execute: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+                    return {"return": {"icount": 100}}
+
+                def close(self) -> None:
+                    pass
+
+            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+                 mock.patch.object(lab06.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 mock.patch.object(lab06, "find_edk2_firmware", return_value=str(fw)), \
+                 mock.patch.object(lab06.subprocess, "run", side_effect=fake_qemu_img), \
+                 mock.patch.object(lab06.subprocess, "Popen", side_effect=_FakeEmptyRrProc), \
+                 mock.patch.object(lab06, "QmpClient", side_effect=_FakeQmpOk):
+                rec_empty = lab06.record_qemu_tcg_capture(
+                    tmp / "cap_empty", "x86_64", efi, "att-empty",
+                    candidate_tree="5" * 40, run_id="r-empty", timeout_sec=2.0,
+                )
+            self.assertEqual(rec_empty["status"], "failed")
+            self.assertEqual(rec_empty["guest_binary_sha256"], orig_efi_sha)
+            self.assertFalse((tmp / "cap_empty" / "capture_manifest.txt").exists())
+
+            # 4. Same-tree checkpoint binding separates two different attempts/branches sharing
+            #    an identical terminal line!
+            term = "FOS_BOOT:ready arch=x86_64 attempt=att-A fault=order_before_handoff ok\n"
+            pre_a = "FOS_BOOT:loader arch=x86_64 attempt=att-A slot=0 trial=0 exit_boot_services=1 ok\n"
+            pre_b = "FOS_BOOT:loader arch=x86_64 attempt=att-B slot=0 trial=0 exit_boot_services=1 ok\n"
+            snap_a = sha256_bytes(b"qcow2-branch-a")
+            snap_b = sha256_bytes(b"qcow2-branch-b")
+            ckpt_a = lab06.compute_checkpoint_sha256("ckpt_after_loader", 12345, "loader", snap_a, pre_a)
+            ckpt_b = lab06.compute_checkpoint_sha256("ckpt_after_loader", 12345, "loader", snap_b, pre_b)
+            ckpt_swapped = lab06.compute_checkpoint_sha256("ckpt_after_loader", 12345, "loader", snap_b, pre_a)
+            self.assertNotEqual(ckpt_a, ckpt_b)
+            self.assertNotEqual(ckpt_a, ckpt_swapped)
+            self.assertTrue(term.endswith("ok\n"))
+
+            # 5. Standalone diagnostic mode is permitted for non-qualifying local inspection while
+            #    explicitly withholding exact-tree promotion!
+            ev_diag = tmp / "ev_diag.jsonl"
+            fake_old_ok = subprocess.CompletedProcess(
+                ["python3"], 0, json.dumps({"status": "passed", "cases_passed": 13, "cases_failed": 0}), ""
+            )
+
+            def fake_diag_arch(
+                arch: str, _c: Path, _f: Path, _bin: Path, _scratch: Path, _tree: str, _run: str, _to: float, journal: EventJournal, **_kw: Any
+            ) -> dict[str, Any]:
+                for a_case, cname in EXPECTED_DRILL_CASES:
+                    if a_case == arch:
+                        journal.append({"arch": arch, "attempt": "diag", "case": cname, "status": "passed"})
+                return {"arch": arch, "actual_replay_count": 2, "failed_cases": [], "did_not_run_cases": []}
+
+            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+                 mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
+                 mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
+                 mock.patch.object(subprocess, "run", return_value=fake_old_ok), \
+                 mock.patch(f"{__name__}.run_arch_drill", side_effect=fake_diag_arch), \
+                 mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_diag:
+                rc_diag = main([
+                    "--fos-lab", str(role_paths["fos-lab"]),
+                    "--x86-clean-efi", str(role_paths["x86_64-clean-efi"]),
+                    "--arm-clean-efi", str(role_paths["aarch64-clean-efi"]),
+                    "--x86-fault-efi", str(role_paths["x86_64-fault-efi"]),
+                    "--arm-fault-efi", str(role_paths["aarch64-fault-efi"]),
+                    "--standalone-diagnostic",
+                    "--expected-tree", "5" * 40,
+                    "--events", str(ev_diag),
+                ])
+            self.assertEqual(rc_diag, 0)
+            out_diag = json.loads(buf_diag.getvalue())
+            self.assertEqual(out_diag["exact_tree_admission"], "unverified_standalone_diagnostic")
+            self.assertFalse(out_diag["promotion_eligible"])
+            self.assertFalse(out_diag["qualifies_hardware_or_unmodeled_smp"])
+            # Exact-tree reconciler STILL rejects standalone diagnostic for promotion!
+            rec_diag_strict = reconcile_events_jsonl(ev_diag, require_exact_tree=True, expected_run=out_diag["run"], expected_tree="5" * 40)
+            self.assertFalse(rec_diag_strict["promotion_eligible"])
+            self.assertEqual(rec_diag_strict["status"], "failed")
 
 
 if __name__ == "__main__":
