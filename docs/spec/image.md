@@ -111,6 +111,26 @@ or unavailable evidence leaves the correlation unresolved. Missing,
 ill-typed, foreign, truncated or contradictory observations never earn a
 positive correlation. A recorded failure takes precedence over a gap.
 
+Exercise the existing serial wait loop under a virtual clock before
+enabling live observation (`fos-g7zzo`). Cross each serial schedule with
+the observer disabled, a constant console, early progress and progress
+immediately before the stop. Keep the same child status, captured serial
+bytes and stop decision. Serial growth visible on a sampled quiet boundary
+resets silence. The absolute cap still ends the run. An exit returned by
+the preceding wait retains its status. In the full 1,201-poll control,
+unchanged lengths must consume no additional observation records.
+
+Accept only integer budgets within the existing 1,024-record, 4,096-byte
+and 120-second bounds. A poll must start and finish within its budget.
+Count the host interval around file operations even for unchanged sizes,
+an absent file or an I/O error. A missing or unordered clock leaves
+coverage incomplete. This interval cannot measure the effect of enabling
+the observer on a running guest. Admit bytes only from a regular file
+whose device and inode match the inspected path, including the first
+open. Losing that file or reading no bytes despite reported growth
+ends observation without inventing progress. Preserve the earlier prefix
+and the primary watchdog decision.
+
 ## Objects and transitions
 
 Ordinary boot uses the [published cold selector](boot.md#cold-selector-recovery-ucr-20-fos-8anmv)

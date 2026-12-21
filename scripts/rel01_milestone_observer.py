@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -134,7 +135,7 @@ class ConsoleSample:
 
 
 class ConsoleSampleRecorder:
-    """Non-blocking, O(1)-unchanged-poll bounded sampler for the virtio-console file.
+    """Bounded sampler for the virtio-console file with O(1) space for unchanged polls.
 
     Only reads raw bounded chunks via `os.pread` during polling; performs zero milestone
     decoding on the timing path. Any observer I/O error records an unresolved status
@@ -153,12 +154,12 @@ class ConsoleSampleRecorder:
         cap_ns: int = DEFAULT_CAP_NS,
     ) -> None:
         binding.validate()
-        if max_observations < 1 or max_observations > MAX_OBSERVATIONS:
+        if type(max_observations) is not int or not 1 <= max_observations <= MAX_OBSERVATIONS:
             raise ValueError(f"max_observations must be in 1..={MAX_OBSERVATIONS}")
-        if max_sample_bytes < 1 or max_sample_bytes > MAX_SAMPLE_BYTES:
+        if type(max_sample_bytes) is not int or not 1 <= max_sample_bytes <= MAX_SAMPLE_BYTES:
             raise ValueError(f"max_sample_bytes must be in 1..={MAX_SAMPLE_BYTES}")
-        if cap_ns <= 0:
-            raise ValueError("cap_ns must be positive")
+        if type(cap_ns) is not int or not 1 <= cap_ns <= DEFAULT_CAP_NS:
+            raise ValueError(f"cap_ns must be in 1..={DEFAULT_CAP_NS}")
         self.console_path = Path(console_path)
         self.binding = binding
         self.enabled = observer_enabled_from_env() if enabled is None else bool(enabled)
@@ -190,8 +191,10 @@ class ConsoleSampleRecorder:
 
     def _safe_clock(self) -> int | None:
         try:
-            t = int(self._clock_ns())
+            t = self._clock_ns()
         except Exception:
+            t = None
+        if type(t) is not int:
             self.clock_unordered = True
             if self.capture_status == "ok":
                 self.capture_status = "did-not-run"
@@ -228,22 +231,16 @@ class ConsoleSampleRecorder:
         if now_ns is not None and not self.clock_unordered:
             self._last_verified_poll_ns = now_ns
 
-    def poll(self, watchdog_state: dict[str, Any]) -> None:
-        """Observe current console file length and capture at most one bounded chunk via `os.pread`."""
-        if not self.enabled:
-            return
-        if self.capture_status != "ok":
-            return
-        t_enter = self._safe_clock()
-        if t_enter is None:
-            return
-        self._poll_seq += 1
-        if self._start_ns is not None and (t_enter - self._start_ns) > self.cap_ns:
+    def _past_ceiling(self, now: int) -> bool:
+        if self._start_ns is not None and now - self._start_ns > self.cap_ns:
             self.truncated = True
             self.capture_status = "did-not-run"
             self.capture_reason = "AbsoluteCeilingExceeded"
-            return
+            return True
+        return False
 
+    def _read_chunk(self) -> bytes | None:
+        """Return bytes, an empty unchanged poll, or None after recording a capture loss."""
         # Re-stat the path to detect unlinking/vanishing even when an earlier fd was opened.
         try:
             st_path = os.stat(self.console_path)
@@ -253,55 +250,60 @@ class ConsoleSampleRecorder:
                 self.capture_status = "did-not-run"
                 self.capture_reason = "ConsoleFileVanished"
                 self._close_fd()
-            else:
-                self._record_unchanged(t_enter, watchdog_state)
-            return
+                return None
+            return b""
         except OSError:
             self.capture_status = "did-not-run"
             self.capture_reason = "ConsoleStatError"
-            return
+            return None
 
+        if not stat.S_ISREG(st_path.st_mode):
+            self.capture_status = "did-not-run"
+            self.capture_reason = "ConsoleNotRegular"
+            return None
         if self._fd is None:
             try:
-                self._fd = os.open(self.console_path, os.O_RDONLY)
+                self._fd = os.open(self.console_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
                 self._seen_file = True
             except FileNotFoundError:
-                self._record_unchanged(t_enter, watchdog_state)
-                return
+                self.file_vanished = True
+                self.capture_status = "did-not-run"
+                self.capture_reason = "ConsoleFileVanished"
+                return None
             except OSError:
                 self.capture_status = "did-not-run"
                 self.capture_reason = "ConsoleOpenError"
-                return
-        else:
-            try:
-                st_fd = os.fstat(self._fd)
-                if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
-                    self.file_vanished = True
-                    self.capture_status = "did-not-run"
-                    self.capture_reason = "ConsoleFileReplaced"
-                    self._close_fd()
-                    return
-            except OSError:
-                self.capture_status = "did-not-run"
-                self.capture_reason = "ConsoleStatError"
-                self._close_fd()
-                return
+                return None
+        # The path can change between the initial stat and open, even on the first poll.
+        try:
+            st_fd = os.fstat(self._fd)
+        except OSError:
+            self.capture_status = "did-not-run"
+            self.capture_reason = "ConsoleStatError"
+            self._close_fd()
+            return None
+        if (not stat.S_ISREG(st_fd.st_mode)
+                or (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino)):
+            self.file_vanished = True
+            self.capture_status = "did-not-run"
+            self.capture_reason = "ConsoleFileReplaced"
+            self._close_fd()
+            return None
 
         size = st_path.st_size
-        if size < self._cursor:
+        if size < self._cursor or st_fd.st_size < size:
             self.file_shrank = True
             self.capture_status = "contradiction"
             self.capture_reason = "ConsoleFileShrankOrReordered"
-            return
+            return None
         if size == self._cursor:
-            self._record_unchanged(t_enter, watchdog_state)
-            return
+            return b""
 
         if len(self.records) >= self.max_observations:
             self.truncated = True
             self.capture_status = "did-not-run"
             self.capture_reason = "ObservationCapReached"
-            return
+            return None
 
         to_read = min(size - self._cursor, self.max_sample_bytes)
         try:
@@ -309,15 +311,34 @@ class ConsoleSampleRecorder:
         except OSError:
             self.capture_status = "did-not-run"
             self.capture_reason = "ConsoleReadError"
-            return
+            return None
+        if not chunk:
+            self.capture_status = "did-not-run"
+            self.capture_reason = "ConsoleReadIncomplete"
+            return None
+        return chunk
 
+    def poll(self, watchdog_state: dict[str, Any]) -> None:
+        """Observe at most one bounded chunk wholly within the capture interval."""
+        if not self.enabled or self.capture_status != "ok":
+            return
+        t_enter = self._safe_clock()
+        if t_enter is None or self._past_ceiling(t_enter):
+            return
+        self._poll_seq += 1
+
+        # Measure file inspection whether it produced bytes, was idle, or failed.
+        # These intervals do not measure the scheduling effect on a live guest.
+        chunk = self._read_chunk()
         t_exit = self._safe_clock()
         if t_exit is None:
             return
-        self.total_poll_overhead_ns += max(0, t_exit - t_enter)
-
+        self.total_poll_overhead_ns += t_exit - t_enter
+        if chunk is None or self._past_ceiling(t_exit):
+            return
         if not chunk:
-            self._record_unchanged(t_exit, watchdog_state)
+            # Growth could have raced the stat. The start is the conservative lower bound.
+            self._record_unchanged(t_enter, watchdog_state)
             return
 
         lower = self._last_verified_poll_ns if self._last_verified_poll_ns is not None else t_enter

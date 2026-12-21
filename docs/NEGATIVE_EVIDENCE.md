@@ -56,6 +56,22 @@
 
 ## REL.01 console observation
 
+- C5 / C8 / `fos-55nt7`. On the recorder in `2852e75` a synthetic
+  read that ended at tick 11 against a ceiling of 10 earned a record.
+  Two unchanged polls charged zero for file access. A different inode
+  on first open supplied bytes before its identity was checked. Include
+  the ending clock sample and idle polls, verify the first descriptor
+  and keep late or foreign bytes out of the transcript. This is a host
+  diagnostic control. It provides no guest timing evidence.
+
+- C5 / `fos-g7zzo`. At `8f15167` the two-guest command parsed both
+  program paths and forwarded neither. With the development root embedded,
+  that left four program cases per ISA without their input. Separately,
+  the summary helper could credit an empty selection, an unknown ISA or
+  a repeated ISA. Keep each program with its matching image and require
+  a nonempty, distinct, supported inventory. An unavailable program
+  leaves the affected cases unrun. Routing alone earns no boot credit.
+
 - C5 / C8 / `fos-55nt7`. At `edf57c3` the diagnostic could pair a
   complete transcript with another attempt's terminal evidence. It also
   treated the string `"false"` as success, accepted a boolean exit status

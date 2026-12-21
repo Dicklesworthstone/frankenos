@@ -71,11 +71,6 @@ def rust_code(text):
     """Blank comments, string and character literals so braces and keywords are real tokens."""
     out, i, n = list(text), 0, len(text)
 
-    def blank(start, end):
-        for k in range(start, min(end, n)):
-            if out[k] != "\n":
-                out[k] = " "
-
     def starts_token(k):
         return k == 0 or not (text[k - 1].isalnum() or text[k - 1] == "_")
 
@@ -105,7 +100,9 @@ def rust_code(text):
         else:
             i += 1
             continue
-        blank(i, end)
+        for k in range(i, min(end, n)):
+            if out[k] != "\n":
+                out[k] = " "
         i = end
     return "".join(out)
 
@@ -2890,12 +2887,18 @@ class Landing(unittest.TestCase):
             (pair + px + pa, {"x86_64": x86, "aarch64": arm}),
             (pair + pa, {"x86_64": None, "aarch64": arm}),
             (pair + px, {"x86_64": x86, "aarch64": None}),
+            (pair + px + ["--program-aarch64", str(arm.parent)], {"x86_64": x86, "aarch64": None}),
             (pair, {"x86_64": None, "aarch64": None}),
             (one + common, {"aarch64": arm}),
             (one + px, None), (pair + common, None), (pa, None), (common, None),
         ):
             with self.subTest(flags=flags):
                 dispatch(flags, expected)
+
+        with self.assertRaises(ValueError):
+            rel.run_guests(x86, {"arm": arm}, "unsupported", "test")
+        with self.assertRaises(ValueError):
+            rel.run_guests(x86, {"x86_64": x86}, "mismatch", "test", programs={"aarch64": arm})
 
         for arches, status in (
             ((), "did-not-run"), (("arm",), "failed"), (("aarch64", "aarch64"), "failed"),

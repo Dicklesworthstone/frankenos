@@ -1879,6 +1879,240 @@ class Lab06UnitTests(unittest.TestCase):
         comma_res = lab06.run_qemu_boot_attempt("x86_64", "att-2", image_path="/tmp/a,format=qcow2", require_image=False)
         self.assertEqual((comma_res["verdict"], comma_res["error_code"]), ("failed", "InvalidImagePath"))
 
+    def test_console_poll_limits_cover_the_entire_read_and_unchanged_polls(self) -> None:
+        """fos-55nt7. Bound both ends of real, read-only file operations with a virtual clock."""
+        from unittest.mock import patch
+
+        import rel01_milestone_observer as console
+
+        binding = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, "aarch64", "run", "poll")
+        path = Path(__file__)
+        stop = {"stop": "quiet", "returncode": None}
+
+        def capture(ticks, count=1, *, source=path):
+            reader = console.ConsoleSampleRecorder(source, binding, enabled=True, cap_ns=10,
+                                                    clock_ns=iter(ticks).__next__, max_sample_bytes=1)
+            try:
+                for _ in range(count):
+                    reader.poll({"stop": None})
+            finally:
+                reader.finalize(stop)
+            self.assertIsNone(reader._fd)
+            self.assertEqual(reader.terminal_watchdog_state, stop)
+            return reader
+
+        for at, records, status in ((9, 1, "ok"), (10, 1, "ok"), (11, 0, "did-not-run")):
+            with self.subTest(end=at):
+                rec = capture((100, 100 + at))
+                self.assertEqual((len(rec.records), rec.capture_status), (records, status))
+                self.assertEqual(rec.total_poll_overhead_ns, at)
+                self.assertEqual(rec.truncated, at > 10)
+        with self.subTest(prior="retained"):
+            rec = capture((100, 102, 109, 111), 2)
+            self.assertEqual(rec.capture_reason, "AbsoluteCeilingExceeded")
+            self.assertEqual([r.data for r in rec.records], [path.read_bytes()[:1]])
+            self.assertEqual(rec.total_poll_overhead_ns, 4)
+        with self.subTest(unchanged="missing"):
+            with patch.object(console.os, "stat", side_effect=FileNotFoundError):
+                rec = capture((100, 108, 109, 110), 2)
+            self.assertEqual((rec.unchanged_polls, rec.total_poll_overhead_ns), (2, 9))
+            self.assertEqual((rec.prev_unchanged_poll["observed_ns"], rec.last_unchanged_poll["observed_ns"]),
+                             (100, 109))
+        with self.subTest(identity="first open"):
+            other = Path(console.__file__).stat()
+            self.assertFalse(path.samefile(console.__file__))
+            with patch.object(console.os, "stat", return_value=other):
+                rec = capture((100, 108))
+            self.assertEqual((rec.capture_reason, rec.records), ("ConsoleFileReplaced", []))
+            self.assertEqual(rec.total_poll_overhead_ns, 8)
+        with self.subTest(source="directory"):
+            rec = capture((100, 101), source=path.parent)
+            self.assertEqual((rec.capture_reason, rec.records), ("ConsoleNotRegular", []))
+        for effect, value, reason in ((OSError, None, "ConsoleReadError"),
+                                      (None, b"", "ConsoleReadIncomplete")):
+            with self.subTest(read=reason):
+                with patch.object(console.os, "pread", side_effect=effect, return_value=value):
+                    rec = capture((100, 105))
+                self.assertEqual((rec.capture_reason, rec.records, rec.unchanged_polls), (reason, [], 0))
+                self.assertEqual(rec.total_poll_overhead_ns, 5)
+        for invalid in (False, 1.0, "1", None):
+            with self.subTest(clock=invalid):
+                rec = capture((invalid, 2))
+                self.assertTrue(rec.clock_unordered)
+                self.assertEqual((rec.capture_status, rec.records), ("did-not-run", []))
+        for field, limit in (("cap_ns", console.DEFAULT_CAP_NS), ("max_sample_bytes", console.MAX_SAMPLE_BYTES),
+                             ("max_observations", console.MAX_OBSERVATIONS)):
+            for invalid in (True, 1.5, 0, limit + 1):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    console.ConsoleSampleRecorder(path, binding, **{field: invalid})
+
+    def test_console_progress_cannot_buy_time_from_the_serial_watchdog(self) -> None:
+        """fos-g7zzo. Drive the real wait loop and recorder with independent virtual inputs."""
+        import io
+        import stat
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import rel01_milestone_observer as console
+        import test_rel01_e2e as rel
+
+        binding = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, "x86_64", "run", "watch")
+        content = binding.expected_handoff + rel.PROGRAM_OUTPUT
+
+        def observe(growth, exit_tick, code, reveal):
+            # Each tick is one 100 ms wait. Only fstat of the serial descriptor
+            # feeds the primary clock. Pread sees a separate console file.
+            tick = 0
+            killed = False
+            closed = []
+            serial_fd, console_fd = 10, 11
+
+            def wait(timeout=None):
+                nonlocal tick
+                if timeout is None:
+                    self.assertTrue(killed)
+                    return -9
+                self.assertTrue(0 < timeout <= 0.1 and tick < 1200)
+                tick += 1
+                if tick == exit_tick:
+                    return code
+                raise subprocess.TimeoutExpired(["virtual"], timeout)
+
+            def kill():
+                nonlocal killed
+                self.assertFalse(killed)
+                killed = True
+
+            child = SimpleNamespace(wait=wait, kill=kill)
+            proc = SimpleNamespace(DEVNULL=-1, TimeoutExpired=subprocess.TimeoutExpired,
+                                   Popen=lambda *args, **kw: child)
+            reader = console.ConsoleSampleRecorder(Path("virtual-console"), binding,
+                                                    enabled=reveal is not None,
+                                                    clock_ns=lambda: tick * 100_000_000)
+
+            def serial_bytes():
+                return bytes(sum(t <= tick for t in growth))
+
+            class Serial(io.BytesIO):
+                def fileno(self):
+                    return serial_fd
+
+                def read(self):
+                    return serial_bytes()
+
+            def serial_stat(fd):
+                self.assertEqual(fd, serial_fd)
+                size = len(serial_bytes())
+                reader.poll({"tick": tick, "serial_seen": size})
+                return SimpleNamespace(st_size=size)
+
+            def console_stat(_):
+                size = len(content) if tick >= reveal else len(binding.expected_handoff)
+                return SimpleNamespace(st_dev=1, st_ino=2, st_size=size, st_mode=stat.S_IFREG)
+
+            def pread(fd, count, offset):
+                self.assertEqual(fd, console_fd)
+                return content[offset:offset + count]
+
+            file_api = SimpleNamespace(stat=console_stat, fstat=console_stat, O_RDONLY=0,
+                                       O_NONBLOCK=os.O_NONBLOCK, O_NOFOLLOW=os.O_NOFOLLOW,
+                                       open=lambda *_: console_fd, pread=pread, close=closed.append)
+            with (
+                patch.object(console, "os", file_api),
+                patch.multiple(lab06, os=SimpleNamespace(fstat=serial_stat),
+                               time=SimpleNamespace(monotonic=lambda: tick / 10),
+                               tempfile=SimpleNamespace(TemporaryFile=Serial), subprocess=proc),
+            ):
+                rc, raw, stop = lab06.watch_qemu_serial(["virtual"], 120, 20)
+                reader.finalize({"stop": stop, "returncode": rc})
+            self.assertEqual(closed, [console_fd] if reveal is not None else [])
+            self.assertEqual(killed, rc is None)
+            self.assertEqual(raw, serial_bytes())
+            kind = rel.stop_kind({"timed_out": stop is not None, "returncode": rc})
+            diag = console.decode_milestone_samples(binding, rel.PROGRAM_OUTPUT, reader.records,
+                                                    capture_meta=reader.capture_meta())
+            self.assertEqual(diag["terminal_watchdog_state"], {"stop": stop, "returncode": rc})
+            for field in ("qualifies_deadline_pass", "extends_deadline", "resets_watchdog"):
+                self.assertIs(diag[field], False)
+            if reveal is None:
+                self.assertEqual(diag["diagnosis_status"], "disabled")
+                self.assertEqual(reader.records, [])
+            else:
+                self.assertEqual(diag["diagnosis_status"], "observed")
+                self.assertEqual(diag["complete_lines"], rel.PROGRAM_OUTPUT.count(b"\n"))
+                self.assertEqual(diag["milestones"][-1]["observed_interval_ns"][1], reveal * 100_000_000)
+                self.assertEqual(len(reader.records), 1 if reveal == 0 else 2)
+                polls = tick + int(rc is None)
+                self.assertEqual(reader.unchanged_polls + len(reader.records), polls)
+                if polls == 1201 and reveal == 0:
+                    self.assertEqual(reader.unchanged_polls, 1200)
+                    self.assertEqual(reader.prev_unchanged_poll["poll_seq"], 1200)
+                    self.assertEqual(reader.last_unchanged_poll["poll_seq"], 1201)
+            return tick, rc, stop, kind, raw
+
+        busy = tuple(range(190, 1200, 190))
+        for growth, at, code, expected in (
+            ((), None, 0, (200, None, "quiet", "deadline")),
+            ((199,), None, 0, (399, None, "quiet", "deadline")),
+            ((200,), None, 0, (400, None, "quiet", "deadline")),
+            ((201,), None, 0, (200, None, "quiet", "deadline")),
+            ((), 199, 0, (199, 0, None, "exit")),
+            ((200,), 200, 7, (200, 7, None, "exit")),
+            ((), 201, 0, (200, None, "quiet", "deadline")),
+            ((), 199, -9, (199, -9, None, "host")),
+            (tuple(range(200, 1200, 200)), None, 0, (1200, None, "cap", "deadline")),
+            (busy + (1200,), None, 0, (1200, None, "cap", "deadline")),
+            (busy, 1199, 0, (1199, 0, None, "exit")),
+            (busy, 1200, 0, (1200, 0, None, "exit")),
+            (busy, 1201, 0, (1200, None, "cap", "deadline")),
+        ):
+            with self.subTest(growth=growth, at=at, code=code):
+                baseline = observe(growth, at, code, None)
+                self.assertEqual(baseline[:4], expected)
+                for reveal in (0, 1, expected[0] - 1):
+                    self.assertEqual(observe(growth, at, code, reveal), baseline)
+
+    def test_console_advance_requires_the_next_complete_line_from_this_attempt(self) -> None:
+        """fos-g7zzo. Compare four insufficient signals with the bound decoder."""
+        import rel01_milestone_observer as console
+        import test_rel01_e2e as rel
+
+        lines = rel.PROGRAM_OUTPUT.splitlines(keepends=True)
+        self.assertGreater(len(lines), 1)
+        for arch, other in (("x86_64", "aarch64"), ("aarch64", "x86_64")):
+            owner = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, arch, "run", "mine")
+            foreign = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, arch, "run", "other")
+            wrong = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, other, "run", "mine")
+            wrong_start = console.ConsoleSample(1, 0, wrong.expected_handoff + lines[0], 0, 1,
+                                               True, {}, owner.binding_digest)
+            out = console.decode_milestone_samples(owner, rel.PROGRAM_OUTPUT, [wrong_start])
+            self.assertEqual((out["reason"], out["complete_lines"]), ("ForeignConsoleHandoff", 0))
+            accepted, spurious = [0] * 5, [0] * 5
+            for i in range(1, len(lines)):
+                start = owner.expected_handoff + b"".join(lines[:i])
+                first = console.ConsoleSample(1, 0, start, 0, 1, True, {}, owner.binding_digest)
+                for data, source, advance in (
+                    (lines[i], owner, True),
+                    (lines[i-1], owner, False),
+                    (lines[i][:-1], owner, False),
+                    (lines[i], foreign, False),
+                    (b"unrelated\n", owner, False),
+                ):
+                    following = console.ConsoleSample(2, len(start), data, 1, 2, True, {}, source.binding_digest)
+                    out = console.decode_milestone_samples(owner, rel.PROGRAM_OUTPUT, [first, following])
+                    self.assertEqual(out["complete_lines"], i + int(advance))
+                    self.assertIs(out["qualifies_deadline_pass"], False)
+                    if source is foreign:
+                        self.assertEqual(out["reason"], "MixedBuildOrForeignSample")
+                    signals = (bool(data), b"\n" in data, data in lines, data == lines[i],
+                               out["complete_lines"] > i)
+                    counts = accepted if advance else spurious
+                    for index, signal in enumerate(signals):
+                        counts[index] += int(signal)
+            transitions = len(lines) - 1
+            self.assertEqual(accepted, [transitions] * 5)
+            self.assertEqual(spurious, [multiplier * transitions for multiplier in (4, 3, 2, 1, 0)])
+
     def test_serial_deadline_requires_observation_and_two_distinct_targets(self) -> None:
         # A guest must be able to write a burst without a scheduled pipe reader.
         # Keep binary data intact, and never judge the emulator's diagnostics.
