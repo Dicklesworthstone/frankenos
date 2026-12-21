@@ -1650,14 +1650,14 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         structural_valid: true,
         recovered_files: expected_files.clone(),
     };
-    let good_acks = vec![ClientAckRecord {
-        op_id: "op-wr-hello".to_owned(),
-        client_id: "c-live".to_owned(),
-        mount_gen: 4,
-        path: "/etc/hello.txt".to_owned(),
-        expected_content: Some(payload.to_vec()),
-        sync_acknowledged: true,
-    }];
+    let good_acks = vec![ClientAckRecord::file_write(
+        "op-wr-hello",
+        "c-live",
+        4,
+        "/etc/hello.txt",
+        payload.to_vec(),
+        true,
+    )];
     let all_cuts: Vec<usize> = (1..=total_events).collect();
     let good_receipt = compute_evidence_receipt_digest(
         &base_bytes,
@@ -1677,12 +1677,15 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         declared_geometry: served_det.geometry_tag(),
         declared_mount_gen: 4,
         declared_owner_pid: owner_pid,
+        declared_serving_instance_id: None,
+        declared_run_id: None,
         base_image_bytes: &base_bytes,
         cut_image_bytes: &cut_bytes,
         stream: &stream,
         cut_index: total_events,
         executed_cut_indices: Some(all_cuts.clone()),
         acknowledged_ops: good_acks,
+        independent_client_log: None,
         reader_report: Some(good_reader.clone()),
         replica: None,
         asserted_receipt_digest: Some(good_receipt.clone()),
@@ -1756,12 +1759,15 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         declared_geometry: model_det.geometry_tag(),
         declared_mount_gen: 4,
         declared_owner_pid: owner_pid,
+        declared_serving_instance_id: None,
+        declared_run_id: None,
         base_image_bytes: &model_bytes,
         cut_image_bytes: &model_bytes,
         stream: &model_stream,
         cut_index: 0,
         executed_cut_indices: None,
         acknowledged_ops: vec![],
+        independent_client_log: None,
         reader_report: Some(good_reader.clone()),
         replica: None,
         asserted_receipt_digest: None,
@@ -2014,6 +2020,872 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         Some(PersistenceProfile::SkipFlush)
     );
     assert_eq!(PersistenceProfile::parse("bogus"), None);
+}
+
+#[test]
+fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency() {
+    use depotd::blake3_hex;
+    use ffsd::device::TOTAL_BLOCKS;
+    use ffsd::ext4_fs::Ext4Volume;
+    use ffsd::recovery_binding::{
+        BackendEngine, CheckStatus, ClientAckRecord, ClientAttemptOutcome, EmbeddingKind,
+        IndependentClientLog, IndependentReaderReport, MAX_OFFLINE_ATTEMPTS, ReaderKind,
+        RecoveryEvidenceBundle, RejectionReason, compute_evidence_receipt_digest_v2,
+        evaluate_concurrent_partial_order, evaluate_recovery_evidence, inspect_block_boundary,
+    };
+    use ffsd::server::{Ext4SocketServer, ServeOptions, encode_hex};
+    use std::collections::BTreeMap;
+
+    fn collect_ext4_files(vol: &Ext4Volume) -> BTreeMap<String, Vec<u8>> {
+        fn walk(vol: &Ext4Volume, dir: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = vol.read_dir(dir) else {
+                return;
+            };
+            for ent in entries {
+                if ent.name == "." || ent.name == ".." {
+                    continue;
+                }
+                let path = if dir == "/" {
+                    format!("/{}", ent.name)
+                } else {
+                    format!("{dir}/{}", ent.name)
+                };
+                match ent.kind {
+                    ffsd::ext4_fs::EntryKind::File => {
+                        if let Ok(bytes) = vol.read_file(&path) {
+                            out.insert(path, bytes);
+                        }
+                    }
+                    ffsd::ext4_fs::EntryKind::Directory => walk(vol, &path, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(vol, "/", &mut out);
+        out
+    }
+
+    fn all_perms<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in all_perms(&rest) {
+                tail.insert(0, head.clone());
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    let owner_pid = std::process::id();
+    let match_bytes = b"match\n".to_vec();
+
+    // =========================================================================
+    // 1. Clean two-file trace: all 5 peer-review ack mutations + stale base +
+    //    embedding mismatch + future op at earlier cut (`fos-vptb5` AC #4)!
+    // =========================================================================
+    let img1 = CleanupFile(temp_img("vptb5-twofile"));
+    let base1 = Ext4Volume::create_file(&img1.0, TOTAL_BLOCKS as u32, "TWOFILE")
+        .expect("fmt1")
+        .to_bytes();
+    let det1 = inspect_block_boundary(&base1);
+    let mut opts1 = ServeOptions::default_for_mount(1);
+    opts1.device_id = Some("dev-twofile".to_owned());
+    opts1.source_revision = "rev-vptb5".to_owned();
+    let mut srv1 = Ext4SocketServer::open_with_options(&img1.0, opts1).expect("srv1");
+    let hello = b"NAME=FrankenOS\n".to_vec();
+    let second = b"SECOND-BYTES\n".to_vec();
+    assert!(
+        srv1.handle_line(
+            "{\"op\":\"mkdir\",\"client_id\":\"distinct-client\",\"mount_gen\":1,\"op_id\":\"op-mk-etc\",\"path\":\"/etc\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv1.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"distinct-client\",\"mount_gen\":1,\"op_id\":\"op-wr-hello\",\"path\":\"/etc/hello.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(&hello)
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv1.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"distinct-client\",\"mount_gen\":1,\"op_id\":\"op-wr-second\",\"path\":\"/etc/second.txt\",\"data_hex\":\"{}\"}}",
+            encode_hex(&second)
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv1.handle_line(
+            "{\"op\":\"mv\",\"client_id\":\"distinct-client\",\"mount_gen\":1,\"op_id\":\"op-mv-second\",\"path\":\"/etc/second.txt\",\"dst\":\"/etc/moved.txt\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv1.handle_line(
+            "{\"op\":\"fsync\",\"client_id\":\"distinct-client\",\"mount_gen\":1,\"op_id\":\"op-fsync-1\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    let stream1 = srv1.volume().trace_recorder().unwrap().stream().clone();
+    let cut1 = srv1.volume().snapshot_durable_bytes();
+    let files1 = collect_ext4_files(&Ext4Volume::open_bytes(&cut1).expect("open cut1"));
+    let reader1 = IndependentReaderReport {
+        reader_kind: ReaderKind::CrossProcessSpecObserver,
+        reader_tool: "sto_recovery_judge.py".to_owned(),
+        status: CheckStatus::Passed,
+        reason: None,
+        source_revision: "rev-vptb5".to_owned(),
+        image_digest: blake3_hex(&cut1),
+        detected_format: "ext4-extent-4k-0xef53".to_owned(),
+        structural_valid: true,
+        recovered_files: files1,
+    };
+    let mut mk_call = ClientAckRecord::fsync("op-mk-etc", "distinct-client", 1);
+    mk_call.op_name = Some("mkdir".to_owned());
+    mk_call.path = "/etc".to_owned();
+    let wr_hello = ClientAckRecord::file_write(
+        "op-wr-hello",
+        "distinct-client",
+        1,
+        "/etc/hello.txt",
+        hello.clone(),
+        true,
+    );
+    let wr_second = ClientAckRecord::file_write(
+        "op-wr-second",
+        "distinct-client",
+        1,
+        "/etc/second.txt",
+        second.clone(),
+        true,
+    );
+    let mv_second = ClientAckRecord::rename(
+        "op-mv-second",
+        "distinct-client",
+        1,
+        "/etc/second.txt",
+        "/etc/moved.txt",
+        true,
+    );
+    let fsync1 = ClientAckRecord::fsync("op-fsync-1", "distinct-client", 1);
+    let log1 = IndependentClientLog {
+        source_revision: "rev-vptb5".to_owned(),
+        run_id: "run-twofile-1".to_owned(),
+        serving_instance_id: "inst-twofile-1".to_owned(),
+        device_id: "dev-twofile".to_owned(),
+        mount_gen: 1,
+        owner_pid,
+        workload_boundary_complete: true,
+        enforce_bounded_caps: true,
+        calls: vec![
+            mk_call,
+            wr_hello.clone(),
+            wr_second.clone(),
+            mv_second.clone(),
+            fsync1,
+        ],
+    };
+    let true_acks1 = vec![wr_hello.clone(), wr_second.clone(), mv_second.clone()];
+    let mut b1 = RecoveryEvidenceBundle {
+        declared_source_revision: "rev-vptb5".to_owned(),
+        declared_engine: BackendEngine::ServedExt4Fs,
+        declared_features: det1.features_string(),
+        declared_transport: "unix-socket".to_owned(),
+        declared_embedding: EmbeddingKind::Hosted,
+        declared_format: "ext4-extent-4k-0xef53".to_owned(),
+        declared_geometry: det1.geometry_tag(),
+        declared_mount_gen: 1,
+        declared_owner_pid: owner_pid,
+        declared_serving_instance_id: Some("inst-twofile-1".to_owned()),
+        declared_run_id: Some("run-twofile-1".to_owned()),
+        base_image_bytes: &base1,
+        cut_image_bytes: &cut1,
+        stream: &stream1,
+        cut_index: stream1.events.len(),
+        executed_cut_indices: Some((1..=stream1.events.len()).collect()),
+        acknowledged_ops: true_acks1.clone(),
+        independent_client_log: Some(log1.clone()),
+        reader_report: Some(reader1.clone()),
+        replica: None,
+        asserted_receipt_digest: None,
+    };
+    let v2_rcpt1 = compute_evidence_receipt_digest_v2(&b1);
+    b1.asserted_receipt_digest = Some(v2_rcpt1);
+    let j1 = evaluate_recovery_evidence(&b1);
+    assert_eq!(j1.status, CheckStatus::Passed, "{j1:?}");
+    assert!(j1.all_calls_proven && j1.served_campaign_credit && !j1.g1_root_qualified);
+    assert_eq!(j1.historical_effect_count, 3);
+    assert_eq!(j1.historical_fsync_count, 1);
+    assert_eq!(j1.projected_visible_file_count, 2);
+
+    // 5 peer-review acknowledgement mutations (holding original V2 receipt fixed!):
+    // (a) foreign client on op-wr-hello
+    let mut m_client = b1.clone();
+    m_client.acknowledged_ops[0].client_id = "foreign-client".to_owned();
+    let jm_c = evaluate_recovery_evidence(&m_client);
+    assert_eq!(jm_c.status, CheckStatus::Failed, "foreign client must fail");
+    assert!(!jm_c.served_campaign_credit);
+    // (b) mkdir ID substituted for write
+    let mut m_mkdir = b1.clone();
+    m_mkdir.acknowledged_ops[0].op_id = "op-mk-etc".to_owned();
+    assert_eq!(evaluate_recovery_evidence(&m_mkdir).status, CheckStatus::Failed);
+    // (c) write & mv IDs swapped
+    let mut m_swap = b1.clone();
+    m_swap.acknowledged_ops[0].op_id = "op-mv-second".to_owned();
+    m_swap.acknowledged_ops[2].op_id = "op-wr-hello".to_owned();
+    assert_eq!(evaluate_recovery_evidence(&m_swap).status, CheckStatus::Failed);
+    // (d) empty acks
+    let mut m_empty = b1.clone();
+    m_empty.acknowledged_ops.clear();
+    assert_eq!(evaluate_recovery_evidence(&m_empty).status, CheckStatus::Failed);
+    // (e) duplicate first ack
+    let mut m_dup = b1.clone();
+    m_dup.acknowledged_ops = vec![wr_hello.clone(), wr_hello.clone()];
+    assert_eq!(evaluate_recovery_evidence(&m_dup).status, CheckStatus::Failed);
+
+    // Also test ALL 5 mutations WITHOUT `independent_client_log` and WITHOUT `op_name`!
+    let mut b1_nolog = b1.clone();
+    b1_nolog.independent_client_log = None;
+    b1_nolog.asserted_receipt_digest = None;
+    for mut_acks in [
+        {
+            let mut a = true_acks1.clone();
+            a[0].client_id = "foreign-client".to_owned();
+            a[0].op_name = None;
+            a
+        },
+        {
+            let mut a = true_acks1.clone();
+            a[0].op_id = "op-mk-etc".to_owned();
+            a[0].op_name = None;
+            a
+        },
+        {
+            let mut a = true_acks1.clone();
+            a[0].op_id = "op-mv-second".to_owned();
+            a[0].op_name = None;
+            a[2].op_id = "op-wr-hello".to_owned();
+            a[2].op_name = None;
+            a[2].dst_path = None;
+            a[2].path = "/etc/moved.txt".to_owned();
+            a[2].expected_content = Some(second.clone());
+            a
+        },
+        vec![],
+        vec![wr_hello.clone(), wr_hello.clone()],
+    ] {
+        let mut t = b1_nolog.clone();
+        t.acknowledged_ops = mut_acks;
+        let jt = evaluate_recovery_evidence(&t);
+        assert_eq!(jt.status, CheckStatus::Failed, "no-log mutation must fail: {jt:?}");
+        assert!(!jt.served_campaign_credit);
+    }
+
+    // Mismatched embedding & stale base digest & cross-run & reused PID & incomplete boundary!
+    let mut b_emb = b1.clone();
+    b_emb.declared_embedding = EmbeddingKind::Native;
+    b_emb.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&b_emb)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::EmbeddingMismatch { .. }))
+    );
+
+    let mut b_inst = b1.clone();
+    b_inst.declared_serving_instance_id = Some("reused-pid-other-instance".to_owned());
+    b_inst.asserted_receipt_digest = None;
+    assert!(
+        evaluate_recovery_evidence(&b_inst)
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::ServingInstanceOrRunMismatch { .. }))
+    );
+
+    let mut b_inc = b1.clone();
+    b_inc.asserted_receipt_digest = None;
+    b_inc.independent_client_log.as_mut().unwrap().workload_boundary_complete = false;
+    let j_inc = evaluate_recovery_evidence(&b_inc);
+    assert_eq!(j_inc.status, CheckStatus::DidNotRun);
+    assert!(j_inc.hosted_served_recovery_credit);
+    assert!(!j_inc.all_calls_proven && !j_inc.served_campaign_credit);
+    // Definite contradiction + incomplete boundary MUST stay Failed!
+    let mut b_inc_bad = b_inc.clone();
+    b_inc_bad.acknowledged_ops[0].client_id = "foreign-client".to_owned();
+    assert_eq!(evaluate_recovery_evidence(&b_inc_bad).status, CheckStatus::Failed);
+
+    // Bounded offline cap exceeded (`> 32` attempts) -> DidNotRun without silent truncation!
+    let mut b_cap = b1.clone();
+    b_cap.asserted_receipt_digest = None;
+    let cap_log = b_cap.independent_client_log.as_mut().unwrap();
+    for _ in 0..(MAX_OFFLINE_ATTEMPTS + 1) {
+        let mut r = wr_hello.clone();
+        r.outcome = ClientAttemptOutcome::ReplayedRetry;
+        cap_log.calls.push(r);
+    }
+    let j_cap = evaluate_recovery_evidence(&b_cap);
+    assert_eq!(j_cap.status, CheckStatus::DidNotRun);
+    assert!(!j_cap.all_calls_proven);
+    assert!(
+        j_cap
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::ResourceCapExceeded { .. }))
+    );
+
+    // =========================================================================
+    // 2. Shared local op_id across clients `a` and `b` + retry/conflict/stale +
+    //    exact 21-list (`2/21`) & 820-list (`6/820`) enumerations (`fos-vptb5` AC #5)!
+    // =========================================================================
+    let img2 = CleanupFile(temp_img("vptb5-shared-ab"));
+    let base2 = Ext4Volume::create_file(&img2.0, TOTAL_BLOCKS as u32, "SHAREDAB")
+        .expect("fmt2")
+        .to_bytes();
+    let det2 = inspect_block_boundary(&base2);
+    let mut opts2 = ServeOptions::default_for_mount(1);
+    opts2.device_id = Some("dev-ab".to_owned());
+    opts2.source_revision = "rev-vptb5".to_owned();
+    let mut srv2 = Ext4SocketServer::open_with_options(&img2.0, opts2).expect("srv2");
+    assert!(
+        srv2.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"op-shared\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+            encode_hex(&match_bytes)
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        srv2.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"b\",\"mount_gen\":1,\"op_id\":\"op-shared\",\"path\":\"/b\",\"data_hex\":\"{}\"}}",
+            encode_hex(&match_bytes)
+        ))
+        .contains("\"ok\":true")
+    );
+    let evs_before_noop = srv2.volume().trace_recorder().unwrap().stream().events.len();
+    // Exact retry -> replayed=true, ZERO event growth!
+    let retry_resp = srv2.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"op-shared\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+        encode_hex(&match_bytes)
+    ));
+    assert!(retry_resp.contains("\"ok\":true") && retry_resp.contains("\"replayed\":true"));
+    assert_eq!(
+        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        evs_before_noop
+    );
+    // Conflict on changed request -> IDEMPOTENCY_CONFLICT, ZERO event growth!
+    let conf_resp = srv2.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"op-shared\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+        encode_hex(b"other\n")
+    ));
+    assert!(conf_resp.contains("IDEMPOTENCY_CONFLICT"));
+    assert_eq!(
+        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        evs_before_noop
+    );
+    // Stale mount_gen -> STALE_GENERATION, ZERO event growth!
+    let stale_resp = srv2.handle_line(&format!(
+        "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":9,\"op_id\":\"op-stale\",\"path\":\"/z\",\"data_hex\":\"{}\"}}",
+        encode_hex(&match_bytes)
+    ));
+    assert!(stale_resp.contains("STALE_GENERATION"));
+    assert_eq!(
+        srv2.volume().trace_recorder().unwrap().stream().events.len(),
+        evs_before_noop
+    );
+    // Final explicit fsync -> retained in historical ledger even though dirty blocks == 0!
+    assert!(
+        srv2.handle_line(
+            "{\"op\":\"fsync\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"op-fsync\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    let stream2 = srv2.volume().trace_recorder().unwrap().stream().clone();
+    assert_eq!(stream2.events.len(), evs_before_noop + 1);
+    let cut2 = srv2.volume().snapshot_durable_bytes();
+    let reader2 = IndependentReaderReport {
+        reader_kind: ReaderKind::CrossProcessSpecObserver,
+        reader_tool: "sto_recovery_judge.py".to_owned(),
+        status: CheckStatus::Passed,
+        reason: None,
+        source_revision: "rev-vptb5".to_owned(),
+        image_digest: blake3_hex(&cut2),
+        detected_format: "ext4-extent-4k-0xef53".to_owned(),
+        structural_valid: true,
+        recovered_files: collect_ext4_files(&Ext4Volume::open_bytes(&cut2).expect("open cut2")),
+    };
+    let a_wr = ClientAckRecord::file_write("op-shared", "a", 1, "/a", match_bytes.clone(), true);
+    let b_wr = ClientAckRecord::file_write("op-shared", "b", 1, "/b", match_bytes.clone(), true);
+    let mut a_retry = a_wr.clone();
+    a_retry.outcome = ClientAttemptOutcome::ReplayedRetry;
+    let mut a_conf = ClientAckRecord::file_write("op-shared", "a", 1, "/a", b"other\n".to_vec(), false);
+    a_conf.outcome = ClientAttemptOutcome::Conflict;
+    let mut a_stale = ClientAckRecord::file_write("op-stale", "a", 9, "/z", match_bytes.clone(), false);
+    a_stale.outcome = ClientAttemptOutcome::StaleGeneration;
+    let log2 = IndependentClientLog {
+        source_revision: "rev-vptb5".to_owned(),
+        run_id: "run-ab".to_owned(),
+        serving_instance_id: "inst-ab".to_owned(),
+        device_id: "dev-ab".to_owned(),
+        mount_gen: 1,
+        owner_pid,
+        workload_boundary_complete: true,
+        enforce_bounded_caps: true,
+        calls: vec![
+            a_wr,
+            b_wr,
+            a_retry,
+            a_conf,
+            a_stale,
+            ClientAckRecord::fsync("op-fsync", "a", 1),
+        ],
+    };
+    let pairs4 = [("a", "/a"), ("a", "/b"), ("b", "/a"), ("b", "/b")];
+    let mut lists21: Vec<Vec<ClientAckRecord>> = vec![vec![]];
+    for &(c1, p1) in &pairs4 {
+        lists21.push(vec![ClientAckRecord::file_write(
+            "op-shared",
+            c1,
+            1,
+            p1,
+            match_bytes.clone(),
+            true,
+        )]);
+        for &(c2, p2) in &pairs4 {
+            lists21.push(vec![
+                ClientAckRecord::file_write("op-shared", c1, 1, p1, match_bytes.clone(), true),
+                ClientAckRecord::file_write("op-shared", c2, 1, p2, match_bytes.clone(), true),
+            ]);
+        }
+    }
+    assert_eq!(lists21.len(), 21);
+    let mut matched21 = 0usize;
+    for cand in lists21 {
+        let b_cand = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-vptb5".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: det2.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: "ext4-extent-4k-0xef53".to_owned(),
+            declared_geometry: det2.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: owner_pid,
+            declared_serving_instance_id: Some("inst-ab".to_owned()),
+            declared_run_id: Some("run-ab".to_owned()),
+            base_image_bytes: &base2,
+            cut_image_bytes: &cut2,
+            stream: &stream2,
+            cut_index: stream2.events.len(),
+            executed_cut_indices: Some((1..=stream2.events.len()).collect()),
+            acknowledged_ops: cand,
+            independent_client_log: Some(log2.clone()),
+            reader_report: Some(reader2.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        if evaluate_recovery_evidence(&b_cand).status == CheckStatus::Passed {
+            matched21 += 1;
+        }
+    }
+    assert_eq!(matched21, 2, "exactly 2 of 21 declarations must pass!");
+
+    // =========================================================================
+    // 3. 4-write swap `(a,/a),(a,/b),(b,/a),(b,/b)` with `x,y,y,x` vs `y,x,x,y`:
+    //    24/24 own-run match, 48/48 cross-run substitutions REJECTED (`fos-vptb5` AC #6)!
+    // =========================================================================
+    let run_4w = |tag: &str, ops: [(&str, &str, &str); 4]| {
+        let img = CleanupFile(temp_img(tag));
+        let base = Ext4Volume::create_file(&img.0, TOTAL_BLOCKS as u32, "FOURWR")
+            .expect("fmt4")
+            .to_bytes();
+        let det = inspect_block_boundary(&base);
+        let mut o = ServeOptions::default_for_mount(1);
+        o.device_id = Some(format!("dev-{tag}"));
+        o.source_revision = "rev-vptb5".to_owned();
+        let mut s = Ext4SocketServer::open_with_options(&img.0, o).expect("srv4");
+        let mut calls = Vec::new();
+        for (c, op_id, p) in ops {
+            assert!(
+                s.handle_line(&format!(
+                    "{{\"op\":\"write\",\"client_id\":\"{c}\",\"mount_gen\":1,\"op_id\":\"{op_id}\",\"path\":\"{p}\",\"data_hex\":\"{}\"}}",
+                    encode_hex(&match_bytes)
+                ))
+                .contains("\"ok\":true")
+            );
+            calls.push(ClientAckRecord::file_write(
+                op_id,
+                c,
+                1,
+                p,
+                match_bytes.clone(),
+                true,
+            ));
+        }
+        assert!(
+            s.handle_line("{\"op\":\"fsync\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"f1\"}")
+                .contains("\"ok\":true")
+        );
+        let mut log_calls = calls.clone();
+        log_calls.push(ClientAckRecord::fsync("f1", "a", 1));
+        let stream = s.volume().trace_recorder().unwrap().stream().clone();
+        let cut = s.volume().snapshot_durable_bytes();
+        let reader = IndependentReaderReport {
+            reader_kind: ReaderKind::CrossProcessSpecObserver,
+            reader_tool: "sto_recovery_judge.py".to_owned(),
+            status: CheckStatus::Passed,
+            reason: None,
+            source_revision: "rev-vptb5".to_owned(),
+            image_digest: blake3_hex(&cut),
+            detected_format: "ext4-extent-4k-0xef53".to_owned(),
+            structural_valid: true,
+            recovered_files: collect_ext4_files(&Ext4Volume::open_bytes(&cut).expect("open4")),
+        };
+        let log = IndependentClientLog {
+            source_revision: "rev-vptb5".to_owned(),
+            run_id: format!("run-{tag}"),
+            serving_instance_id: format!("inst-{tag}"),
+            device_id: format!("dev-{tag}"),
+            mount_gen: 1,
+            owner_pid,
+            workload_boundary_complete: true,
+            enforce_bounded_caps: true,
+            calls: log_calls,
+        };
+        (base, det, cut, stream, reader, log, calls)
+    };
+    let (b4a, d4a, c4a, s4a, r4a, l4a, calls4a) = run_4w(
+        "4w-xyyx",
+        [("a", "x", "/a"), ("a", "y", "/b"), ("b", "y", "/a"), ("b", "x", "/b")],
+    );
+    let (b4b, d4b, c4b, s4b, r4b, l4b, calls4b) = run_4w(
+        "4w-yxxy",
+        [("a", "y", "/a"), ("a", "x", "/b"), ("b", "x", "/a"), ("b", "y", "/b")],
+    );
+    let perms_a = all_perms(&calls4a);
+    let perms_b = all_perms(&calls4b);
+    assert_eq!(perms_a.len(), 24);
+    assert_eq!(perms_b.len(), 24);
+    for pa in &perms_a {
+        let ba_ok = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-vptb5".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: d4a.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: "ext4-extent-4k-0xef53".to_owned(),
+            declared_geometry: d4a.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: owner_pid,
+            declared_serving_instance_id: Some(l4a.serving_instance_id.clone()),
+            declared_run_id: Some(l4a.run_id.clone()),
+            base_image_bytes: &b4a,
+            cut_image_bytes: &c4a,
+            stream: &s4a,
+            cut_index: s4a.events.len(),
+            executed_cut_indices: Some((1..=s4a.events.len()).collect()),
+            acknowledged_ops: pa.clone(),
+            independent_client_log: Some(l4a.clone()),
+            reader_report: Some(r4a.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        assert_eq!(evaluate_recovery_evidence(&ba_ok).status, CheckStatus::Passed);
+        let ba_cross = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-vptb5".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: d4b.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: "ext4-extent-4k-0xef53".to_owned(),
+            declared_geometry: d4b.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: owner_pid,
+            declared_serving_instance_id: Some(l4b.serving_instance_id.clone()),
+            declared_run_id: Some(l4b.run_id.clone()),
+            base_image_bytes: &b4b,
+            cut_image_bytes: &c4b,
+            stream: &s4b,
+            cut_index: s4b.events.len(),
+            executed_cut_indices: Some((1..=s4b.events.len()).collect()),
+            acknowledged_ops: pa.clone(),
+            independent_client_log: Some(l4b.clone()),
+            reader_report: Some(r4b.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        assert_eq!(evaluate_recovery_evidence(&ba_cross).status, CheckStatus::Failed);
+    }
+    for pb in &perms_b {
+        let bb_ok = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-vptb5".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: d4b.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: "ext4-extent-4k-0xef53".to_owned(),
+            declared_geometry: d4b.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: owner_pid,
+            declared_serving_instance_id: Some(l4b.serving_instance_id.clone()),
+            declared_run_id: Some(l4b.run_id.clone()),
+            base_image_bytes: &b4b,
+            cut_image_bytes: &c4b,
+            stream: &s4b,
+            cut_index: s4b.events.len(),
+            executed_cut_indices: Some((1..=s4b.events.len()).collect()),
+            acknowledged_ops: pb.clone(),
+            independent_client_log: Some(l4b.clone()),
+            reader_report: Some(r4b.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        assert_eq!(evaluate_recovery_evidence(&bb_ok).status, CheckStatus::Passed);
+        let bb_cross = RecoveryEvidenceBundle {
+            declared_source_revision: "rev-vptb5".to_owned(),
+            declared_engine: BackendEngine::ServedExt4Fs,
+            declared_features: d4a.features_string(),
+            declared_transport: "unix-socket".to_owned(),
+            declared_embedding: EmbeddingKind::Hosted,
+            declared_format: "ext4-extent-4k-0xef53".to_owned(),
+            declared_geometry: d4a.geometry_tag(),
+            declared_mount_gen: 1,
+            declared_owner_pid: owner_pid,
+            declared_serving_instance_id: Some(l4a.serving_instance_id.clone()),
+            declared_run_id: Some(l4a.run_id.clone()),
+            base_image_bytes: &b4a,
+            cut_image_bytes: &c4a,
+            stream: &s4a,
+            cut_index: s4a.events.len(),
+            executed_cut_indices: Some((1..=s4a.events.len()).collect()),
+            acknowledged_ops: pb.clone(),
+            independent_client_log: Some(l4a.clone()),
+            reader_report: Some(r4a.clone()),
+            replica: None,
+            asserted_receipt_digest: None,
+        };
+        assert_eq!(evaluate_recovery_evidence(&bb_cross).status, CheckStatus::Failed);
+    }
+
+    // =========================================================================
+    // 4. Overwrite + rename history (`fos-vptb5` AC #7):
+    //    a writes /a (v1), b writes /a (v1), a writes /a (v2), a renames /a->/b.
+    //    Check earlier flush cut (future write rejected!), final projection = 1
+    //    visible /b (v2) + 4 historical effects, dropped history rejected!
+    // =========================================================================
+    let img_ow = CleanupFile(temp_img("vptb5-ow-rename"));
+    let base_ow = Ext4Volume::create_file(&img_ow.0, TOTAL_BLOCKS as u32, "OWREN")
+        .expect("fmt-ow")
+        .to_bytes();
+    let det_ow = inspect_block_boundary(&base_ow);
+    let mut o_ow = ServeOptions::default_for_mount(1);
+    o_ow.device_id = Some("dev-ow".to_owned());
+    o_ow.source_revision = "rev-vptb5".to_owned();
+    let mut s_ow = Ext4SocketServer::open_with_options(&img_ow.0, o_ow).expect("srv-ow");
+    let v1 = b"version-one\n".to_vec();
+    let v2 = b"version-two-updated\n".to_vec();
+    assert!(
+        s_ow.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"ow-1\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+            encode_hex(&v1)
+        ))
+        .contains("\"ok\":true")
+    );
+    let cut_after_op1 = s_ow.volume().trace_recorder().unwrap().stream().events.len();
+    assert!(
+        s_ow.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"b\",\"mount_gen\":1,\"op_id\":\"ow-2\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+            encode_hex(&v1)
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        s_ow.handle_line(&format!(
+            "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"ow-3\",\"path\":\"/a\",\"data_hex\":\"{}\"}}",
+            encode_hex(&v2)
+        ))
+        .contains("\"ok\":true")
+    );
+    assert!(
+        s_ow.handle_line(
+            "{\"op\":\"mv\",\"client_id\":\"a\",\"mount_gen\":1,\"op_id\":\"ow-4\",\"path\":\"/a\",\"dst\":\"/b\"}"
+        )
+        .contains("\"ok\":true")
+    );
+    let st_ow = s_ow.volume().trace_recorder().unwrap().stream().clone();
+    let c1 = ClientAckRecord::file_write("ow-1", "a", 1, "/a", v1.clone(), true);
+    let c2 = ClientAckRecord::file_write("ow-2", "b", 1, "/a", v1, true);
+    let c3 = ClientAckRecord::file_write("ow-3", "a", 1, "/a", v2.clone(), true);
+    let c4 = ClientAckRecord::rename("ow-4", "a", 1, "/a", "/b", true);
+    let log_ow = IndependentClientLog {
+        source_revision: "rev-vptb5".to_owned(),
+        run_id: "run-ow".to_owned(),
+        serving_instance_id: "inst-ow".to_owned(),
+        device_id: "dev-ow".to_owned(),
+        mount_gen: 1,
+        owner_pid,
+        workload_boundary_complete: true,
+        enforce_bounded_caps: true,
+        calls: vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()],
+    };
+    // Earlier cut after op1: offering future op `ow-2` MUST fail with FutureOperationAtEarlierCut!
+    let early_bytes = st_ow
+        .materialize_durable_cut(&base_ow, cut_after_op1)
+        .expect("early cut");
+    let early_reader = IndependentReaderReport {
+        reader_kind: ReaderKind::CrossProcessSpecObserver,
+        reader_tool: "sto_recovery_judge.py".to_owned(),
+        status: CheckStatus::Passed,
+        reason: None,
+        source_revision: "rev-vptb5".to_owned(),
+        image_digest: blake3_hex(&early_bytes),
+        detected_format: "ext4-extent-4k-0xef53".to_owned(),
+        structural_valid: true,
+        recovered_files: collect_ext4_files(&Ext4Volume::open_bytes(&early_bytes).expect("early")),
+    };
+    let b_early_ok = RecoveryEvidenceBundle {
+        declared_source_revision: "rev-vptb5".to_owned(),
+        declared_engine: BackendEngine::ServedExt4Fs,
+        declared_features: det_ow.features_string(),
+        declared_transport: "unix-socket".to_owned(),
+        declared_embedding: EmbeddingKind::Hosted,
+        declared_format: "ext4-extent-4k-0xef53".to_owned(),
+        declared_geometry: det_ow.geometry_tag(),
+        declared_mount_gen: 1,
+        declared_owner_pid: owner_pid,
+        declared_serving_instance_id: Some("inst-ow".to_owned()),
+        declared_run_id: Some("run-ow".to_owned()),
+        base_image_bytes: &base_ow,
+        cut_image_bytes: &early_bytes,
+        stream: &st_ow,
+        cut_index: cut_after_op1,
+        executed_cut_indices: Some((1..=st_ow.events.len()).collect()),
+        acknowledged_ops: vec![c1.clone()],
+        independent_client_log: Some(log_ow.clone()),
+        reader_report: Some(early_reader.clone()),
+        replica: None,
+        asserted_receipt_digest: None,
+    };
+    assert_eq!(evaluate_recovery_evidence(&b_early_ok).status, CheckStatus::Passed);
+    let mut b_future = b_early_ok;
+    b_future.acknowledged_ops = vec![c1.clone(), c2.clone()];
+    let j_future = evaluate_recovery_evidence(&b_future);
+    assert_eq!(j_future.status, CheckStatus::Failed);
+    assert!(
+        j_future
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::FutureOperationAtEarlierCut { op_id, .. } if op_id == "ow-2")),
+        "{j_future:?}"
+    );
+
+    // Final cut: 1 visible `/b` with v2 (NOT `/a`!) and 4 historical effects!
+    let final_ow = s_ow.volume().snapshot_durable_bytes();
+    let final_ow_files = collect_ext4_files(&Ext4Volume::open_bytes(&final_ow).expect("fin-ow"));
+    assert_eq!(final_ow_files.len(), 1);
+    assert_eq!(final_ow_files.get("/b"), Some(&v2));
+    let final_ow_reader = IndependentReaderReport {
+        reader_kind: ReaderKind::CrossProcessSpecObserver,
+        reader_tool: "sto_recovery_judge.py".to_owned(),
+        status: CheckStatus::Passed,
+        reason: None,
+        source_revision: "rev-vptb5".to_owned(),
+        image_digest: blake3_hex(&final_ow),
+        detected_format: "ext4-extent-4k-0xef53".to_owned(),
+        structural_valid: true,
+        recovered_files: final_ow_files,
+    };
+    let b_fin_ow = RecoveryEvidenceBundle {
+        declared_source_revision: "rev-vptb5".to_owned(),
+        declared_engine: BackendEngine::ServedExt4Fs,
+        declared_features: det_ow.features_string(),
+        declared_transport: "unix-socket".to_owned(),
+        declared_embedding: EmbeddingKind::Hosted,
+        declared_format: "ext4-extent-4k-0xef53".to_owned(),
+        declared_geometry: det_ow.geometry_tag(),
+        declared_mount_gen: 1,
+        declared_owner_pid: owner_pid,
+        declared_serving_instance_id: Some("inst-ow".to_owned()),
+        declared_run_id: Some("run-ow".to_owned()),
+        base_image_bytes: &base_ow,
+        cut_image_bytes: &final_ow,
+        stream: &st_ow,
+        cut_index: st_ow.events.len(),
+        executed_cut_indices: Some((1..=st_ow.events.len()).collect()),
+        acknowledged_ops: vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()],
+        independent_client_log: Some(log_ow),
+        reader_report: Some(final_ow_reader),
+        replica: None,
+        asserted_receipt_digest: None,
+    };
+    let j_fin_ow = evaluate_recovery_evidence(&b_fin_ow);
+    assert_eq!(j_fin_ow.status, CheckStatus::Passed, "{j_fin_ow:?}");
+    assert_eq!(j_fin_ow.historical_effect_count, 4);
+    assert_eq!(j_fin_ow.projected_visible_file_count, 1);
+
+    // Dropping one superseded historical effect (`ow-2`) MUST fail (`DroppedHistoricalEffect`)!
+    let mut b_drop_hist = b_fin_ow;
+    b_drop_hist.acknowledged_ops = vec![c1, c3, c4];
+    let j_drop = evaluate_recovery_evidence(&b_drop_hist);
+    assert_eq!(j_drop.status, CheckStatus::Failed);
+    assert!(
+        j_drop
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::DroppedHistoricalEffect { expected: 4, observed: 3 })),
+        "{j_drop:?}"
+    );
+
+    // =========================================================================
+    // 5. Concurrent partial-order lab test (`fos-vptb5` AC #9):
+    //    commuting disjoint pair vs overlapping same-path pair!
+    // =========================================================================
+    let mut px = ClientAckRecord::file_write("cx", "a", 1, "/x", b"x\n".to_vec(), true);
+    px.invoke_order = Some(1);
+    px.complete_order = Some(4);
+    let mut py = ClientAckRecord::file_write("cy", "b", 1, "/y", b"y\n".to_vec(), true);
+    py.invoke_order = Some(2);
+    py.complete_order = Some(3);
+    let mut ns_comm = BTreeMap::new();
+    ns_comm.insert("/x".to_owned(), b"x\n".to_vec());
+    ns_comm.insert("/y".to_owned(), b"y\n".to_vec());
+    let r_comm = evaluate_concurrent_partial_order(&[px, py], &ns_comm, None);
+    assert_eq!(r_comm.status, CheckStatus::Passed);
+    assert!(r_comm.commuted_independent_pair && !r_comm.overlapping_same_path);
+
+    // Overlapping same-path writes `[1..4]` & `[2..3]` to `/s`: without order witness -> DidNotRun;
+    // with trace witness -> Passed; violating completion-before-invocation -> Failed!
+    let mut ps1 = ClientAckRecord::file_write("s1", "a", 1, "/s", b"one".to_vec(), true);
+    ps1.invoke_order = Some(1);
+    ps1.complete_order = Some(4);
+    let mut ps2 = ClientAckRecord::file_write("s2", "b", 1, "/s", b"two".to_vec(), true);
+    ps2.invoke_order = Some(2);
+    ps2.complete_order = Some(3);
+    let mut ns_two = BTreeMap::new();
+    ns_two.insert("/s".to_owned(), b"two".to_vec());
+    let r_unres = evaluate_concurrent_partial_order(&[ps1.clone(), ps2.clone()], &ns_two, None);
+    assert_eq!(r_unres.status, CheckStatus::DidNotRun);
+    assert!(r_unres.overlapping_same_path);
+    let wit = vec![("a".to_owned(), "s1".to_owned()), ("b".to_owned(), "s2".to_owned())];
+    let r_wit = evaluate_concurrent_partial_order(&[ps1, ps2], &ns_two, Some(&wit));
+    assert_eq!(r_wit.status, CheckStatus::Passed);
+
+    // Completion-before-invocation (`c1=[1..2]` strictly before `c2=[3..4]`): observing `c1`'s
+    // stale bytes MUST fail `PartialOrderViolation`!
+    let mut seq1 = ClientAckRecord::file_write("q1", "a", 1, "/s", b"first".to_vec(), true);
+    seq1.invoke_order = Some(1);
+    seq1.complete_order = Some(2);
+    let mut seq2 = ClientAckRecord::file_write("q2", "b", 1, "/s", b"second".to_vec(), true);
+    seq2.invoke_order = Some(3);
+    seq2.complete_order = Some(4);
+    let mut ns_stale = BTreeMap::new();
+    ns_stale.insert("/s".to_owned(), b"first".to_vec());
+    let r_viol = evaluate_concurrent_partial_order(&[seq1, seq2], &ns_stale, None);
+    assert_eq!(r_viol.status, CheckStatus::Failed);
 }
 
 #[test]

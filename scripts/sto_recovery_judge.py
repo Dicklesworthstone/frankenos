@@ -9,7 +9,9 @@ system `e2fsck -fn` + `debugfs` whenever installed (honestly reporting `did_not_
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,11 @@ import sys
 import tempfile
 import uuid
 from typing import Any
+
+MAX_OFFLINE_ATTEMPTS = 32
+MAX_OFFLINE_TRACE_EVENTS = 64
+MAX_OFFLINE_PREFIXES = 64
+FILE_MUTATING_OPS = frozenset({"write", "append", "mv", "rm"})
 
 BLOCK_SIZE = 4096
 EXT4_SB_OFFSET = 1024
@@ -731,6 +738,73 @@ def materialize_durable_cut_from_trace(
     return bytes(durable)
 
 
+def _is_strict_int(val: Any) -> bool:
+    """True iff `val` is a real `int` and NOT a `bool` (rejects Boolean-as-count!)."""
+    return type(val) is int
+
+
+def _ack_content_digest_and_len(ack: dict[str, Any]) -> tuple[str, int]:
+    exp_hex = ack.get("expected_hex")
+    if isinstance(exp_hex, str):
+        try:
+            raw = bytes.fromhex(exp_hex)
+            dig = blake3_hex(raw)
+            ln = ack.get("byte_len")
+            if ln is not None and (not _is_strict_int(ln) or ln != len(raw)):
+                return ("invalid_byte_len", -1)
+            return (dig, len(raw))
+        except ValueError:
+            return ("invalid_hex", -1)
+    if "content_digest" in ack and isinstance(ack["content_digest"], str):
+        ln = ack.get("byte_len", 0)
+        if not _is_strict_int(ln) or ln < 0:
+            return ("invalid_byte_len", -1)
+        return (ack["content_digest"], ln)
+    ln = ack.get("byte_len", 0)
+    if not _is_strict_int(ln) or ln < 0:
+        return ("invalid_byte_len", -1)
+    return ("-", ln)
+
+
+def _canonical_joint_tuple(ack: dict[str, Any], resolved_op_name: str) -> str:
+    dig, ln = _ack_content_digest_and_len(ack)
+    dst = ack.get("dst_path") or "-"
+    flags = str(ack.get("flags", ""))
+    return "|".join(
+        [
+            str(ack.get("mount_gen")),
+            str(ack.get("client_id", "")),
+            str(ack.get("op_id", "")),
+            resolved_op_name,
+            str(ack.get("path", "")),
+            str(dst),
+            dig,
+            str(ln),
+            flags,
+        ]
+    )
+
+
+def _apply_effect_to_namespace(ns: dict[str, str], rec: dict[str, Any], op_name: str) -> None:
+    if op_name == "write":
+        if isinstance(rec.get("expected_hex"), str):
+            ns[str(rec["path"])] = rec["expected_hex"]
+    elif op_name == "append":
+        if isinstance(rec.get("expected_hex"), str):
+            p = str(rec["path"])
+            ns[p] = ns.get(p, "") + rec["expected_hex"]
+    elif op_name == "mv":
+        dst = rec.get("dst_path")
+        src = str(rec.get("path", ""))
+        if isinstance(dst, str) and dst:
+            if src in ns:
+                ns[dst] = ns.pop(src)
+            elif isinstance(rec.get("expected_hex"), str):
+                ns[dst] = rec["expected_hex"]
+    elif op_name == "rm":
+        ns.pop(str(rec.get("path", "")), None)
+
+
 def compute_receipt_digest(
     base_bytes: bytes,
     cut_bytes: bytes,
@@ -756,6 +830,230 @@ def compute_receipt_digest(
         ]
     ).encode("utf-8")
     return sha256_bytes(preimage)
+
+
+def compute_receipt_digest_v2(
+    *,
+    declared_source_revision: str,
+    declared_engine: str,
+    declared_features: str,
+    declared_transport: str,
+    declared_embedding: str,
+    declared_format: str,
+    declared_geometry: str,
+    declared_mount_gen: int,
+    declared_owner_pid: int,
+    device_id: Any,
+    base_bytes: bytes,
+    cut_bytes: bytes,
+    trace_header: dict[str, Any],
+    events: list[dict[str, Any]],
+    cut_index: int,
+    executed_cuts: list[int] | None,
+    acknowledged_ops: list[dict[str, Any]],
+    reader_obs: dict[str, Any] | None,
+) -> str:
+    """V2 receipt binding validated acknowledgements, backend, source, embedding, cuts, and reader."""
+    stream_canon = json.dumps({"header": trace_header, "events": events}, sort_keys=True).encode("utf-8")
+    reader_part = (
+        f"{reader_obs.get('reader_kind')}:{reader_obs.get('reader_tool')}:"
+        f"{reader_obs.get('source_revision')}:{reader_obs.get('status')}:"
+        f"{reader_obs.get('image_sha256')}:{reader_obs.get('structural_valid')}"
+        if reader_obs
+        else "none"
+    )
+    ack_tuples = sorted(
+        f"{_canonical_joint_tuple(a, str(a.get('op_name') or 'unspecified'))}|{a.get('sync_acknowledged')}|{a.get('outcome', 'applied')}"
+        for a in acknowledged_ops
+    )
+    cuts_part = (
+        ",".join(str(c) for c in sorted(executed_cuts))
+        if executed_cuts is not None and all(_is_strict_int(c) for c in executed_cuts)
+        else "none"
+    )
+    preimage = "|".join(
+        [
+            "FOS-STO-PY-RECEIPT-V2",
+            str(declared_source_revision),
+            str(declared_engine),
+            str(declared_features),
+            str(declared_transport),
+            str(declared_embedding),
+            str(declared_format),
+            str(declared_geometry),
+            str(declared_mount_gen),
+            str(declared_owner_pid),
+            str(device_id),
+            sha256_bytes(base_bytes),
+            sha256_bytes(cut_bytes),
+            sha256_bytes(stream_canon),
+            str(cut_index),
+            cuts_part,
+            reader_part,
+            ";".join(ack_tuples),
+        ]
+    ).encode("utf-8")
+    return sha256_bytes(preimage)
+
+
+def evaluate_concurrent_partial_order(
+    calls: list[dict[str, Any]],
+    observed_files_hex: dict[str, str],
+    trace_order: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Verify concurrent partial-order linearizations (`fos-0268x` Notes & `fos-vptb5` AC #9)."""
+    n = len(calls)
+    if n == 0:
+        ok = len(observed_files_hex) == 0
+        return {
+            "status": "passed" if ok else "failed",
+            "commuted_independent_pair": False,
+            "overlapping_same_path": False,
+            "legal_linearizations_matching": 1 if ok else 0,
+            "distinct_possible_namespaces": 1,
+            "chosen_order": [],
+            "reason": None if ok else "nonempty_namespace_with_zero_calls",
+        }
+    if n > 7:
+        return {
+            "status": "did_not_run",
+            "commuted_independent_pair": False,
+            "overlapping_same_path": False,
+            "legal_linearizations_matching": 0,
+            "distinct_possible_namespaces": 0,
+            "chosen_order": [],
+            "reason": "partial_order_enumeration_cap_exceeded",
+        }
+
+    must_precede = [[False] * n for _ in range(n)]
+    for i in range(n):
+        ci = calls[i].get("complete_order")
+        for j in range(n):
+            if i == j:
+                continue
+            ij = calls[j].get("invoke_order")
+            if _is_strict_int(ci) and _is_strict_int(ij) and ci < ij:
+                must_precede[i][j] = True
+
+    commuted = False
+    overlapping = False
+    for i in range(n):
+        pi = {p for p in (calls[i].get("path"), calls[i].get("dst_path")) if isinstance(p, str) and p}
+        for j in range(i + 1, n):
+            if must_precede[i][j] or must_precede[j][i]:
+                continue
+            pj = {p for p in (calls[j].get("path"), calls[j].get("dst_path")) if isinstance(p, str) and p}
+            if pi.isdisjoint(pj):
+                commuted = True
+            else:
+                overlapping = True
+
+    all_orders: list[list[int]] = []
+    used = [False] * n
+    cur: list[int] = []
+
+    def dfs() -> None:
+        if len(cur) == n:
+            all_orders.append(list(cur))
+            return
+        for idx in range(n):
+            if used[idx]:
+                continue
+            if any((not used[p]) and must_precede[p][idx] for p in range(n)):
+                continue
+            used[idx] = True
+            cur.append(idx)
+            dfs()
+            cur.pop()
+            used[idx] = False
+
+    dfs()
+
+    distinct_ns: set[tuple[tuple[str, str], ...]] = set()
+    matching_orders: list[list[int]] = []
+    for ord_idx in all_orders:
+        ns: dict[str, str] = {}
+        for idx in ord_idx:
+            op_n = str(calls[idx].get("op_name") or "write")
+            _apply_effect_to_namespace(ns, calls[idx], op_n)
+        distinct_ns.add(tuple(sorted(ns.items())))
+        if ns == observed_files_hex:
+            matching_orders.append(ord_idx)
+
+    if not matching_orders:
+        return {
+            "status": "failed",
+            "commuted_independent_pair": commuted,
+            "overlapping_same_path": overlapping,
+            "legal_linearizations_matching": 0,
+            "distinct_possible_namespaces": len(distinct_ns),
+            "chosen_order": [],
+            "reason": "partial_order_violation:observed_namespace_unreachable_under_legal_linearizations",
+        }
+
+    if trace_order is not None:
+        for ord_idx in matching_orders:
+            keys = [(str(calls[i]["client_id"]), str(calls[i]["op_id"])) for i in ord_idx]
+            if keys == trace_order:
+                return {
+                    "status": "passed",
+                    "commuted_independent_pair": commuted,
+                    "overlapping_same_path": overlapping,
+                    "legal_linearizations_matching": len(matching_orders),
+                    "distinct_possible_namespaces": len(distinct_ns),
+                    "chosen_order": keys,
+                    "reason": None,
+                }
+        return {
+            "status": "failed",
+            "commuted_independent_pair": commuted,
+            "overlapping_same_path": overlapping,
+            "legal_linearizations_matching": len(matching_orders),
+            "distinct_possible_namespaces": len(distinct_ns),
+            "chosen_order": [],
+            "reason": "trace_order_violates_partial_order_or_observed_namespace",
+        }
+
+    if len(distinct_ns) > 1 and overlapping:
+        return {
+            "status": "did_not_run",
+            "commuted_independent_pair": commuted,
+            "overlapping_same_path": overlapping,
+            "legal_linearizations_matching": len(matching_orders),
+            "distinct_possible_namespaces": len(distinct_ns),
+            "chosen_order": [],
+            "reason": "unresolved_concurrent_overlap_requires_independent_order_witness",
+        }
+
+    chosen = [(str(calls[i]["client_id"]), str(calls[i]["op_id"])) for i in matching_orders[0]]
+    return {
+        "status": "passed",
+        "commuted_independent_pair": commuted,
+        "overlapping_same_path": overlapping,
+        "legal_linearizations_matching": len(matching_orders),
+        "distinct_possible_namespaces": len(distinct_ns),
+        "chosen_order": chosen,
+        "reason": None,
+    }
+
+
+def evaluate_bound_evidence_legacy_3b95a3e(
+    *,
+    declared_mount_gen: int,
+    trace_events: list[dict[str, Any]],
+    acknowledged_ops: list[dict[str, Any]],
+    reader_obs: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Pre-fos-0268x-rev2 whole-stream op_id-only admission rule for old/new comparison."""
+    obs_ops = {ev.get("op_id") for ev in trace_events if isinstance(ev.get("op_id"), str)}
+    got_files = (reader_obs or {}).get("files_hex", {})
+    ok = True
+    for ack in acknowledged_ops:
+        if ack.get("mount_gen") != declared_mount_gen or ack.get("op_id") not in obs_ops:
+            ok = False
+        if ack.get("sync_acknowledged") and got_files.get(ack.get("path")) != ack.get("expected_hex"):
+            ok = False
+    return {"judge": "legacy_3b95a3e_whole_stream_op_id", "admitted": ok}
 
 
 def legacy_judge(report: dict[str, Any]) -> dict[str, Any]:
@@ -795,19 +1093,50 @@ def evaluate_bound_evidence(
     reader_obs: dict[str, Any] | None,
     replica: dict[str, Any] | None = None,
     asserted_receipt_digest: str | None = None,
+    declared_serving_instance_id: str | None = None,
+    declared_run_id: str | None = None,
+    independent_client_log: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed Python recovery judge enforcing every fos-0268x & fos-vptb5 binding predicate."""
+    """Fail-closed Python recovery judge enforcing every fos-0268x & fos-vptb5 two-view predicate."""
     rejections: list[str] = []
     cut_sha256 = sha256_bytes(cut_bytes)
     base_sha256 = sha256_bytes(base_bytes)
+    base_blake3 = blake3_hex(base_bytes)
+    device_id = trace_header.get("device_id")
+
+    # Reject Boolean-as-count immediately on every integer parameter!
+    if not _is_strict_int(declared_mount_gen) or not _is_strict_int(declared_owner_pid) or not _is_strict_int(cut_index):
+        rejections.append("boolean_or_invalid_integer_argument")
+
     computed_receipt = compute_receipt_digest(
         base_bytes, cut_bytes, trace_header, trace_events, cut_index, reader_obs
     )
+    computed_receipt_v2 = compute_receipt_digest_v2(
+        declared_source_revision=declared_source_revision,
+        declared_engine=declared_engine,
+        declared_features=declared_features,
+        declared_transport=declared_transport,
+        declared_embedding=declared_embedding,
+        declared_format=declared_format,
+        declared_geometry=declared_geometry,
+        declared_mount_gen=declared_mount_gen,
+        declared_owner_pid=declared_owner_pid,
+        device_id=device_id,
+        base_bytes=base_bytes,
+        cut_bytes=cut_bytes,
+        trace_header=trace_header,
+        events=trace_events,
+        cut_index=cut_index,
+        executed_cuts=executed_cuts,
+        acknowledged_ops=acknowledged_ops,
+        reader_obs=reader_obs,
+    )
 
-    if asserted_receipt_digest is not None and asserted_receipt_digest != computed_receipt:
-        rejections.append("tampered_receipt_digest")
+    if asserted_receipt_digest is not None:
+        if asserted_receipt_digest != computed_receipt_v2 and asserted_receipt_digest != computed_receipt:
+            rejections.append("tampered_receipt_digest")
 
-    # 1. Header provenance checks.
+    # 1. Header provenance checks (including base_image_digest and embedding parity with Rust!).
     if not declared_source_revision or trace_header.get("source_revision") != declared_source_revision:
         rejections.append("source_revision_mismatch")
     if trace_header.get("engine") != declared_engine:
@@ -816,10 +1145,14 @@ def evaluate_bound_evidence(
         rejections.append("feature_mismatch")
     if trace_header.get("transport") != declared_transport:
         rejections.append("transport_mismatch")
-    if trace_header.get("mount_gen") != declared_mount_gen:
+    if trace_header.get("embedding") != declared_embedding:
+        rejections.append("embedding_mismatch")
+    if not _is_strict_int(trace_header.get("mount_gen")) or trace_header.get("mount_gen") != declared_mount_gen:
         rejections.append("mount_generation_mismatch")
-    if trace_header.get("owner_pid") != declared_owner_pid:
+    if not _is_strict_int(trace_header.get("owner_pid")) or trace_header.get("owner_pid") != declared_owner_pid:
         rejections.append("owner_pid_mismatch")
+    if trace_header.get("base_image_digest") != base_blake3:
+        rejections.append("base_image_lineage_mismatch")
 
     # 2. Block-boundary independent format & geometry inspection on raw bytes!
     base_det = inspect_block_boundary_bytes(base_bytes)
@@ -843,31 +1176,70 @@ def evaluate_bound_evidence(
     if base_det["features"] != declared_features or cut_det["features"] != declared_features:
         rejections.append("feature_mismatch")
 
-    # 3. Observed block stream sequencing, attribution, and nonzero events check.
+    # 3. Observed block stream sequencing, attribution, and strict cut partition
+    #    (`observed_spans` in `events[0..cut_index]` vs `future_spans` in `events[cut_index..]`)
+    #    keyed by `(mount_gen, client_id, op_id)`!
     total_events = len(trace_events)
     if total_events == 0:
         rejections.append("zero_observed_events")
-    observed_ops: set[str] = set()
-    device_id = trace_header.get("device_id")
+    effective_cut = max(0, min(cut_index, total_events)) if _is_strict_int(cut_index) else 0
+    observed_spans: dict[tuple[int, str, str], dict[str, Any]] = {}
+    future_spans: dict[tuple[int, str, str], dict[str, Any]] = {}
+    last_durable_flush_seq = 0
+
     for idx, ev in enumerate(trace_events):
-        if ev.get("seq") != idx + 1:
+        seq = ev.get("seq")
+        if not _is_strict_int(seq) or seq != idx + 1:
             rejections.append("non_monotonic_trace_seq")
             break
-        if ev.get("mount_gen") != declared_mount_gen:
+        ev_mg = ev.get("mount_gen")
+        if not _is_strict_int(ev_mg) or ev_mg != declared_mount_gen:
             rejections.append("mount_generation_mismatch")
             break
-        if ev.get("owner_pid") != declared_owner_pid:
+        ev_pid = ev.get("owner_pid")
+        if not _is_strict_int(ev_pid) or ev_pid != declared_owner_pid:
             rejections.append("owner_pid_mismatch")
             break
         if ev.get("device_id") != device_id:
             rejections.append("block_owner_device_mismatch")
             break
-        oid = ev.get("op_id")
-        if isinstance(oid, str):
-            observed_ops.add(oid)
+        cid = str(ev.get("client_id", ""))
+        oid = str(ev.get("op_id", ""))
+        op_n = str(ev.get("op_name", ""))
+        key = (ev_mg, cid, oid)
+        if seq <= effective_cut:
+            if ev.get("kind") == "flush" and ev.get("flushed_durably") is True:
+                last_durable_flush_seq = seq
+            sp = observed_spans.get(key)
+            if sp is None:
+                observed_spans[key] = {
+                    "op_name": op_n,
+                    "first_seq": seq,
+                    "last_seq": seq,
+                    "write_count": 1 if ev.get("kind") == "write_block" else 0,
+                    "flush_count": 1 if ev.get("kind") == "flush" else 0,
+                }
+            else:
+                sp["last_seq"] = seq
+                if ev.get("kind") == "write_block":
+                    sp["write_count"] += 1
+                elif ev.get("kind") == "flush":
+                    sp["flush_count"] += 1
+        elif key not in observed_spans:
+            sp = future_spans.get(key)
+            if sp is None:
+                future_spans[key] = {
+                    "op_name": op_n,
+                    "first_seq": seq,
+                    "last_seq": seq,
+                    "write_count": 1 if ev.get("kind") == "write_block" else 0,
+                    "flush_count": 1 if ev.get("kind") == "flush" else 0,
+                }
+            else:
+                sp["last_seq"] = seq
 
     # 4. Replay exact durable prefix from base_bytes + trace_events[0..cut_index]!
-    if cut_index < 0 or cut_index > total_events:
+    if not _is_strict_int(cut_index) or cut_index < 0 or cut_index > total_events:
         rejections.append("invalid_cut_index")
     elif total_events > 0:
         try:
@@ -877,20 +1249,304 @@ def evaluate_bound_evidence(
         except Exception:  # noqa: BLE001
             rejections.append("durable_prefix_mismatch")
 
-    # 5. Every acknowledged client op_id must be present in the observed trace at matching mount_gen.
-    for ack in acknowledged_ops:
-        if ack.get("mount_gen") != declared_mount_gen:
+    # 5. Two-view historical logical ledger + ordered namespace projection (`fos-0268x` AC #4-#8)!
+    profile = trace_header.get("persistence_profile", "honest")
+    historical_ledger: list[dict[str, Any]] = []
+    expected_namespace: dict[str, str] = {}
+    historical_fsync_count = 0
+    use_projected_namespace = False
+    workload_boundary_complete = False
+    boundary_incomplete_dnr = False
+    cap_exceeded_dnr = False
+
+    if independent_client_log is not None:
+        if independent_client_log.get("source_revision") != declared_source_revision:
+            rejections.append("source_revision_mismatch")
+        if independent_client_log.get("device_id") != device_id:
+            rejections.append("block_owner_device_mismatch")
+        log_mg = independent_client_log.get("mount_gen")
+        if not _is_strict_int(log_mg) or log_mg != declared_mount_gen:
             rejections.append("mount_generation_mismatch")
-        if ack.get("op_id") not in observed_ops:
-            rejections.append(f"operation_id_unobserved:{ack.get('op_id')}")
+        log_pid = independent_client_log.get("owner_pid")
+        if not _is_strict_int(log_pid) or log_pid != declared_owner_pid:
+            rejections.append("owner_pid_mismatch")
+        if (
+            declared_serving_instance_id is not None
+            and independent_client_log.get("serving_instance_id") != declared_serving_instance_id
+        ):
+            rejections.append("serving_instance_mismatch")
+        if (
+            declared_run_id is not None
+            and independent_client_log.get("run_id") != declared_run_id
+        ):
+            rejections.append("cross_run_join_mismatch")
+
+        calls = independent_client_log.get("calls")
+        if not isinstance(calls, list):
+            rejections.append("invalid_independent_client_log")
+            calls = []
+
+        if independent_client_log.get("enforce_bounded_caps") is True:
+            if len(calls) > MAX_OFFLINE_ATTEMPTS:
+                cap_exceeded_dnr = True
+                rejections.append(f"resource_cap_exceeded:attempts={len(calls)}>{MAX_OFFLINE_ATTEMPTS}")
+            if total_events > MAX_OFFLINE_TRACE_EVENTS:
+                cap_exceeded_dnr = True
+                rejections.append(f"resource_cap_exceeded:trace_events={total_events}>{MAX_OFFLINE_TRACE_EVENTS}")
+            if executed_cuts is not None and len(executed_cuts) > MAX_OFFLINE_PREFIXES:
+                cap_exceeded_dnr = True
+                rejections.append(f"resource_cap_exceeded:prefixes={len(executed_cuts)}>{MAX_OFFLINE_PREFIXES}")
+
+        applied_by_partition: dict[tuple[str, str], tuple[str, str]] = {}
+        logged_span_keys: set[tuple[int, str, str]] = set()
+        ledger_with_rec: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        for call in calls:
+            op_n = str(call.get("op_name") or "write")
+            cid = str(call.get("client_id", ""))
+            oid = str(call.get("op_id", ""))
+            mg = call.get("mount_gen")
+            outcome = str(call.get("outcome") or "applied")
+            part_key = (cid, oid)
+            req_sig = _canonical_joint_tuple(call, op_n)
+
+            if not _is_strict_int(mg):
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+            dig, ln = _ack_content_digest_and_len(call)
+            if ln < 0:
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+
+            if outcome == "applied":
+                if mg != declared_mount_gen:
+                    rejections.append("mount_generation_mismatch")
+                    continue
+                if part_key in applied_by_partition:
+                    rejections.append(f"duplicate_acknowledged_operation:{cid}:{oid}")
+                    continue
+                applied_by_partition[part_key] = (op_n, req_sig)
+                span_key = (mg, cid, oid)
+                logged_span_keys.add(span_key)
+                span = observed_spans.get(span_key)
+                if span is not None:
+                    if span["op_name"] != op_n:
+                        rejections.append(f"operation_kind_mismatch:{cid}:{oid}:{op_n}!={span['op_name']}")
+                        continue
+                    durable_at_cut = (
+                        span["last_seq"] <= last_durable_flush_seq
+                        if profile == "honest"
+                        else True
+                    )
+                    if durable_at_cut:
+                        if op_n == "fsync":
+                            historical_fsync_count += 1
+                        eff = {
+                            "mount_gen": mg,
+                            "client_id": cid,
+                            "op_id": oid,
+                            "op_name": op_n,
+                            "path": str(call.get("path", "")),
+                            "dst_path": call.get("dst_path"),
+                            "content_digest": dig,
+                            "byte_len": ln,
+                            "flags": str(call.get("flags", "")),
+                            "first_seq": span["first_seq"],
+                            "last_seq": span["last_seq"],
+                            "tuple": req_sig,
+                            "sync_acknowledged": bool(call.get("sync_acknowledged", False)),
+                        }
+                        ledger_with_rec.append((eff, call))
+                elif span_key in future_spans:
+                    pass
+                else:
+                    rejections.append(f"client_operation_unobserved:{cid}:{oid}")
+            elif outcome == "replayed_retry":
+                prev = applied_by_partition.get(part_key)
+                if prev is None or prev[1] != req_sig:
+                    rejections.append(f"retry_or_refusal_mutated_state:{cid}:{oid}:replayed_retry")
+            elif outcome == "conflict":
+                prev = applied_by_partition.get(part_key)
+                if prev is None or prev[1] == req_sig:
+                    rejections.append(f"retry_or_refusal_mutated_state:{cid}:{oid}:conflict")
+            elif outcome == "stale_generation":
+                if mg == declared_mount_gen:
+                    rejections.append(f"retry_or_refusal_mutated_state:{cid}:{oid}:stale_gen_matches_current")
+                if (mg, cid, oid) in observed_spans or (mg, cid, oid) in future_spans:
+                    rejections.append(f"retry_or_refusal_mutated_state:{cid}:{oid}:stale_emitted_trace")
+            elif outcome == "refused":
+                if part_key not in applied_by_partition and (
+                    (mg, cid, oid) in observed_spans or (mg, cid, oid) in future_spans
+                ):
+                    rejections.append(f"retry_or_refusal_mutated_state:{cid}:{oid}:refused_emitted_trace")
+            else:
+                rejections.append(f"unknown_attempt_outcome:{outcome}")
+
+        ledger_with_rec.sort(key=lambda item: (item[0]["first_seq"], item[0]["last_seq"]))
+        for eff, rec in ledger_with_rec:
+            _apply_effect_to_namespace(expected_namespace, rec, eff["op_name"])
+            historical_ledger.append(eff)
+        use_projected_namespace = True
+
+        # Check for any unlogged extra mutating dispatches in the trace at `<= cut_index`!
+        for span_key, span in sorted(observed_spans.items()):
+            if span["op_name"] in FILE_MUTATING_OPS and span_key not in logged_span_keys:
+                rejections.append(f"unaccounted_observed_effect:{span_key[1]}:{span_key[2]}:{span['op_name']}")
+
+        # Validate the ENTIRE declared `acknowledged_ops` relation against View 1 as an exact
+        # full-joint-tuple multiset!
+        expected_file_tuples: Counter[str] = Counter()
+        expected_all_tuples: Counter[str] = Counter()
+        for eff in historical_ledger:
+            expected_all_tuples[eff["tuple"]] += 1
+            if eff["op_name"] in FILE_MUTATING_OPS:
+                expected_file_tuples[eff["tuple"]] += 1
+
+        declared_file_tuples: Counter[str] = Counter()
+        seen_ack_keys: set[tuple[int, str, str]] = set()
+        for ack in acknowledged_ops:
+            ack_mg = ack.get("mount_gen")
+            if not _is_strict_int(ack_mg):
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+            if ack_mg != declared_mount_gen:
+                rejections.append("mount_generation_mismatch")
+                continue
+            dig, ln = _ack_content_digest_and_len(ack)
+            if ln < 0:
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+            cid = str(ack.get("client_id", ""))
+            oid = str(ack.get("op_id", ""))
+            key = (ack_mg, cid, oid)
+            if key in seen_ack_keys:
+                rejections.append(f"duplicate_acknowledged_operation:{cid}:{oid}")
+                continue
+            seen_ack_keys.add(key)
+            if key in future_spans:
+                rejections.append(
+                    f"future_operation_at_earlier_cut:{cid}:{oid}:first_seq={future_spans[key]['first_seq']}:cut={cut_index}"
+                )
+                continue
+            span = observed_spans.get(key)
+            if span is None:
+                rejections.append(f"client_operation_unobserved:{cid}:{oid}")
+                continue
+            decl_op = str(ack.get("op_name") or span["op_name"])
+            if decl_op != span["op_name"]:
+                rejections.append(f"operation_kind_mismatch:{cid}:{oid}:{decl_op}!={span['op_name']}")
+                continue
+            tup = _canonical_joint_tuple(ack, decl_op)
+            if expected_all_tuples[tup] == 0:
+                rejections.append(f"joint_relation_mismatch:{cid}:{oid}:{decl_op}")
+                continue
+            if decl_op in FILE_MUTATING_OPS:
+                declared_file_tuples[tup] += 1
+
+        exp_cnt = sum(expected_file_tuples.values())
+        decl_cnt = sum(declared_file_tuples.values())
+        if declared_file_tuples != expected_file_tuples:
+            if decl_cnt < exp_cnt:
+                rejections.append(f"dropped_historical_effect:expected={exp_cnt}:observed={decl_cnt}")
+            else:
+                rejections.append(f"joint_relation_mismatch:expected_effects={exp_cnt}:declared_effects={decl_cnt}")
+
+        if independent_client_log.get("workload_boundary_complete") is True:
+            workload_boundary_complete = not cap_exceeded_dnr
+        else:
+            boundary_incomplete_dnr = True
+            rejections.append("workload_boundary_incomplete")
+    else:
+        # Strict fallback without `independent_client_log`: client-scoped span join, future-cut
+        # rejection, duplicate rejection, operation kind match, per-span block-effect verification,
+        # and full accounting of observed file-mutating spans!
+        seen_ack_keys = set()
+        for ack in acknowledged_ops:
+            ack_mg = ack.get("mount_gen")
+            if not _is_strict_int(ack_mg):
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+            if ack_mg != declared_mount_gen:
+                rejections.append("mount_generation_mismatch")
+                continue
+            dig, ln = _ack_content_digest_and_len(ack)
+            if ln < 0:
+                rejections.append("boolean_or_invalid_integer_argument")
+                continue
+            cid = str(ack.get("client_id", ""))
+            oid = str(ack.get("op_id", ""))
+            key = (ack_mg, cid, oid)
+            if key in seen_ack_keys:
+                rejections.append(f"duplicate_acknowledged_operation:{cid}:{oid}")
+                continue
+            seen_ack_keys.add(key)
+            if key in future_spans:
+                rejections.append(
+                    f"future_operation_at_earlier_cut:{cid}:{oid}:first_seq={future_spans[key]['first_seq']}:cut={cut_index}"
+                )
+                continue
+            span = observed_spans.get(key)
+            if span is None:
+                any_client_had_op = any(k[2] == oid for k in observed_spans) or any(k[2] == oid for k in future_spans)
+                if any_client_had_op:
+                    rejections.append(f"client_operation_unobserved:{cid}:{oid}")
+                else:
+                    rejections.append(f"operation_id_unobserved:{oid}")
+                continue
+            decl_op_opt = ack.get("op_name")
+            if decl_op_opt is not None:
+                if str(decl_op_opt) != span["op_name"]:
+                    rejections.append(f"operation_kind_mismatch:{cid}:{oid}:{decl_op_opt}!={span['op_name']}")
+            elif ack.get("expected_hex") is not None and span["op_name"] in {"mkdir", "fsync", "rm", "rmdir"}:
+                rejections.append(f"operation_kind_mismatch:{cid}:{oid}:file_write!={span['op_name']}")
+            if ack.get("dst_path") is not None and span["op_name"] != "mv":
+                rejections.append(f"operation_kind_mismatch:{cid}:{oid}:mv!={span['op_name']}")
+            # Verify per-span block-level effect right after the span's durable flush!
+            if (
+                declared_engine != "ffsd-model-frnkext4"
+                and profile == "honest"
+                and ack.get("sync_acknowledged")
+                and isinstance(ack.get("expected_hex"), str)
+                and _is_strict_int(cut_index)
+                and cut_index <= total_events
+            ):
+                fc = next(
+                    (
+                        e["seq"]
+                        for e in trace_events[:effective_cut]
+                        if e.get("seq", 0) >= span["last_seq"]
+                        and e.get("kind") == "flush"
+                        and e.get("flushed_durably") is True
+                    ),
+                    None,
+                )
+                if fc is not None:
+                    try:
+                        sb = materialize_durable_cut_from_trace(base_bytes, trace_events, fc, verify_block_digests=False)
+                        sp_parsed = parse_ext4_readonly(sb)
+                        if sp_parsed.get("files_hex", {}).get(ack.get("path")) != ack.get("expected_hex"):
+                            rejections.append(f"joint_relation_mismatch:span_block_effect:{cid}:{oid}:{ack.get('path')}")
+                    except Exception:  # noqa: BLE001
+                        rejections.append(f"joint_relation_mismatch:span_replay:{cid}:{oid}")
+
+        observed_file_spans = 0
+        for span_key, span in sorted(observed_spans.items()):
+            if span["op_name"] == "fsync":
+                historical_fsync_count += 1
+            if span["op_name"] in FILE_MUTATING_OPS:
+                observed_file_spans += 1
+                if span_key not in seen_ack_keys:
+                    rejections.append(f"unaccounted_observed_effect:{span_key[1]}:{span_key[2]}:{span['op_name']}")
+        if observed_file_spans > 0 and len(acknowledged_ops) == 0:
+            rejections.append(f"dropped_historical_effect:expected={observed_file_spans}:observed=0")
 
     # 6. Exhaustive cut coverage check against ACTUAL observed stream length N (never hardcoded 65!).
     cuts_complete = False
     if executed_cuts is not None and total_events > 0:
         seen: set[int] = set()
-        dupes: list[int] = []
+        dupes: list[Any] = []
         for c in executed_cuts:
-            if not isinstance(c, int) or c < 1 or c > total_events or c in seen:
+            if not _is_strict_int(c) or c < 1 or c > total_events or c in seen:
                 dupes.append(c)
             else:
                 seen.add(c)
@@ -903,23 +1559,29 @@ def evaluate_bound_evidence(
             cuts_complete = True
 
     # 7. Persistence profile, sync debt, and failure-domain replica audit.
-    profile = trace_header.get("persistence_profile", "honest")
     cut_sync_debt = (
         trace_events[cut_index - 1].get("sync_debt", 0)
-        if 0 < cut_index <= total_events
+        if _is_strict_int(cut_index) and 0 < cut_index <= total_events
         else 0
     )
+    if not _is_strict_int(cut_sync_debt):
+        rejections.append("boolean_or_invalid_integer_argument")
+        cut_sync_debt = 1
+
     replica_covered = False
     if replica is not None:
         if replica.get("device_id") == device_id:
             rejections.append("same_domain_replica_forbidden")
         elif replica.get("structural_valid") is True:
             r_files = replica.get("files_hex", {})
-            replica_covered = all(
-                (not ack.get("sync_acknowledged"))
-                or r_files.get(ack["path"]) == ack.get("expected_hex")
-                for ack in acknowledged_ops
-            )
+            if use_projected_namespace:
+                replica_covered = r_files == expected_namespace
+            else:
+                replica_covered = all(
+                    (not ack.get("sync_acknowledged"))
+                    or r_files.get(ack["path"]) == ack.get("expected_hex")
+                    for ack in acknowledged_ops
+                )
 
     if profile == "honest":
         if cut_sync_debt > 0 and any(a.get("sync_acknowledged") for a in acknowledged_ops):
@@ -956,34 +1618,66 @@ def evaluate_bound_evidence(
                 rejections.append("reader_structural_failure")
             else:
                 got_files = reader_obs.get("files_hex", {})
-                all_present = True
-                for ack in acknowledged_ops:
-                    if not ack.get("sync_acknowledged"):
-                        continue
-                    if got_files.get(ack["path"]) != ack.get("expected_hex") and not replica_covered:
-                        all_present = False
-                        rejections.append(f"lost_acknowledged_write:{ack['op_id']}:{ack['path']}")
-                if all_present:
-                    reader_indep_ok = True
-                    ext_e2 = reader_obs.get("external_e2fsprogs", {})
-                    external_e2_ok = ext_e2.get("status") == "passed"
+                if use_projected_namespace:
+                    ns_ok = True
+                    for path, exp_hex in sorted(expected_namespace.items()):
+                        if got_files.get(path) != exp_hex and not replica_covered:
+                            ns_ok = False
+                            rejections.append(f"lost_acknowledged_write:projected:{path}")
+                    for obs_path in sorted(got_files.keys()):
+                        if obs_path not in expected_namespace and not replica_covered:
+                            ns_ok = False
+                            rejections.append(f"lost_acknowledged_write:unexpected_visible:{obs_path}")
+                    if ns_ok:
+                        reader_indep_ok = True
+                        ext_e2 = reader_obs.get("external_e2fsprogs", {})
+                        external_e2_ok = ext_e2.get("status") == "passed"
+                else:
+                    all_present = True
+                    for ack in acknowledged_ops:
+                        if not ack.get("sync_acknowledged"):
+                            continue
+                        if got_files.get(ack["path"]) != ack.get("expected_hex") and not replica_covered:
+                            all_present = False
+                            rejections.append(f"lost_acknowledged_write:{ack['op_id']}:{ack['path']}")
+                    if all_present:
+                        reader_indep_ok = True
+                        ext_e2 = reader_obs.get("external_e2fsprogs", {})
+                        external_e2_ok = ext_e2.get("status") == "passed"
 
-    # 9. Subject & embedding ceilings: model-only NEVER grants real credit; hosted alone NEVER qualifies G1!
+    # 9. Subject & embedding ceilings + workload-boundary discipline!
     model_only = declared_engine == "ffsd-model-frnkext4"
     if model_only:
         rejections.append("model_only_subject_cannot_grant_real_credit")
     can_qualify_g1 = declared_engine == "ffs-core-ext4" and declared_embedding == "Native"
 
-    soft_reasons = {
-        "hosted_server_alone_cannot_qualify_g1_root",
-        "missing_independent_reader",
-        "zero_observed_events",
-    }
-    has_hard_violation = any(r not in soft_reasons for r in rejections)
+    def _is_soft(r: str) -> bool:
+        return (
+            r in {
+                "hosted_server_alone_cannot_qualify_g1_root",
+                "missing_independent_reader",
+                "zero_observed_events",
+                "workload_boundary_incomplete",
+            }
+            or r.startswith("resource_cap_exceeded:")
+        )
+
+    has_hard_violation = any(not _is_soft(r) for r in rejections)
 
     hosted_served_credit = (not model_only) and (not has_hard_violation) and total_events > 0
     indep_credit = hosted_served_credit and reader_indep_ok and (not reader_missing_dnr)
-    served_campaign_credit = indep_credit and cuts_complete
+    all_calls_proven = (
+        indep_credit
+        and workload_boundary_complete
+        and (not boundary_incomplete_dnr)
+        and (not cap_exceeded_dnr)
+    )
+    served_campaign_credit = (
+        indep_credit
+        and cuts_complete
+        and (not boundary_incomplete_dnr)
+        and (not cap_exceeded_dnr)
+    )
     g1_root_qualified = can_qualify_g1 and served_campaign_credit and external_e2_ok
 
     if not can_qualify_g1 and not model_only:
@@ -991,10 +1685,21 @@ def evaluate_bound_evidence(
 
     if has_hard_violation:
         status = "failed"
-    elif total_events == 0 or reader_missing_dnr:
+    elif total_events == 0 or reader_missing_dnr or boundary_incomplete_dnr or cap_exceeded_dnr:
         status = "did_not_run"
     else:
         status = "passed"
+
+    hist_eff_count = (
+        sum(1 for e in historical_ledger if e["op_name"] in FILE_MUTATING_OPS)
+        if use_projected_namespace
+        else sum(1 for sp in observed_spans.values() if sp["op_name"] in FILE_MUTATING_OPS)
+    )
+    vis_count = (
+        len(expected_namespace)
+        if use_projected_namespace
+        else len((reader_obs or {}).get("files_hex", {}))
+    )
 
     return {
         "status": status,
@@ -1003,12 +1708,18 @@ def evaluate_bound_evidence(
         "independent_recovery_credit": indep_credit,
         "external_e2fsprogs_credit": indep_credit and external_e2_ok,
         "served_campaign_credit": served_campaign_credit,
+        "all_calls_proven": all_calls_proven,
+        "workload_boundary_complete": workload_boundary_complete,
         "g1_root_qualified": g1_root_qualified,
         "observed_event_count": total_events,
+        "historical_effect_count": hist_eff_count,
+        "historical_fsync_count": historical_fsync_count,
+        "projected_visible_file_count": vis_count,
         "cut_index": cut_index,
         "base_sha256": base_sha256,
         "cut_sha256": cut_sha256,
         "computed_receipt_digest": computed_receipt,
+        "computed_receipt_v2_digest": computed_receipt_v2,
         "first_mismatch": rejections[0] if rejections else None,
         "rejections": rejections,
     }
@@ -1240,7 +1951,132 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
     ):
         raise RuntimeError(f"final cross-process read-only files mismatch: {final_obs['files_hex']}")
 
-    served_acks = [
+    served_calls = [
+        {
+            "op_id": "op-mk-etc",
+            "client_id": "distinct-client",
+            "mount_gen": 1,
+            "op_name": "mkdir",
+            "path": "/etc",
+            "byte_len": 0,
+            "flags": "parents=true",
+            "outcome": "applied",
+            "sync_acknowledged": True,
+        },
+        {
+            "op_id": "op-wr-hello",
+            "client_id": "distinct-client",
+            "mount_gen": 1,
+            "op_name": "write",
+            "path": "/etc/hello.txt",
+            "expected_hex": hello_bytes.hex(),
+            "byte_len": len(hello_bytes),
+            "outcome": "applied",
+            "sync_acknowledged": True,
+        },
+        {
+            "op_id": "op-wr-second",
+            "client_id": "distinct-client",
+            "mount_gen": 1,
+            "op_name": "write",
+            "path": "/etc/second.txt",
+            "expected_hex": second_bytes.hex(),
+            "byte_len": len(second_bytes),
+            "outcome": "applied",
+            "sync_acknowledged": True,
+        },
+        {
+            "op_id": "op-mv-second",
+            "client_id": "distinct-client",
+            "mount_gen": 1,
+            "op_name": "mv",
+            "path": "/etc/second.txt",
+            "dst_path": "/etc/moved.txt",
+            "byte_len": 0,
+            "outcome": "applied",
+            "sync_acknowledged": True,
+        },
+        {
+            "op_id": "op-fsync-1",
+            "client_id": "distinct-client",
+            "mount_gen": 1,
+            "op_name": "fsync",
+            "path": "",
+            "byte_len": 0,
+            "outcome": "applied",
+            "sync_acknowledged": True,
+        },
+    ]
+    served_client_log = {
+        "source_revision": source_revision,
+        "run_id": "run-twofile-clean",
+        "serving_instance_id": f"inst-twofile-{ready1['owner_pid']}",
+        "device_id": "hosted-primary-dev0",
+        "mount_gen": 1,
+        "owner_pid": ready1["owner_pid"],
+        "workload_boundary_complete": True,
+        "enforce_bounded_caps": True,
+        "calls": served_calls,
+    }
+    served_acks = [served_calls[1], served_calls[2], served_calls[3]]
+    base_kwargs: dict[str, Any] = dict(
+        declared_source_revision=source_revision,
+        declared_engine="ffsd-ext4-fs",
+        declared_features=trace_header["features"],
+        declared_transport="unix-socket",
+        declared_embedding="Hosted",
+        declared_format="ext4-extent-4k-0xef53",
+        declared_geometry=trace_header["geometry"],
+        declared_mount_gen=1,
+        declared_owner_pid=ready1["owner_pid"],
+        declared_serving_instance_id=served_client_log["serving_instance_id"],
+        declared_run_id=served_client_log["run_id"],
+        base_bytes=base_bytes,
+        cut_bytes=final_cut_bytes,
+        trace_header=trace_header,
+        trace_events=trace_events,
+        cut_index=total_events,
+        executed_cuts=cut_indices_executed,
+        acknowledged_ops=served_acks,
+        independent_client_log=served_client_log,
+        reader_obs=final_obs,
+    )
+    served_verdict = evaluate_bound_evidence(**base_kwargs)
+    if (
+        served_verdict["status"] != "passed"
+        or served_verdict["hosted_served_recovery_credit"] is not True
+        or served_verdict["independent_recovery_credit"] is not True
+        or served_verdict["served_campaign_credit"] is not True
+        or served_verdict["all_calls_proven"] is not True
+        or served_verdict["historical_effect_count"] != 3
+        or served_verdict["historical_fsync_count"] != 1
+        or served_verdict["projected_visible_file_count"] != 2
+        or served_verdict["g1_root_qualified"] is not False
+    ):
+        raise RuntimeError(f"clean served ext4 verdict wrong: {served_verdict}")
+    # Verify fixed V2 receipt passes clean check!
+    v2_clean = evaluate_bound_evidence(
+        **{**base_kwargs, "asserted_receipt_digest": served_verdict["computed_receipt_v2_digest"]}
+    )
+    assert v2_clean["status"] == "passed" and v2_clean["served_campaign_credit"] is True, v2_clean
+    transitions.append(
+        {
+            "step": "served_ext4_exhaustive_cuts_and_cross_process_ro",
+            "observed_cuts": total_events,
+            "historical_effects": served_verdict["historical_effect_count"],
+            "historical_fsyncs": served_verdict["historical_fsync_count"],
+            "visible_files": served_verdict["projected_visible_file_count"],
+            "external_e2fsprogs_status": final_obs["external_e2fsprogs"]["status"],
+            "g1_root_qualified": served_verdict["g1_root_qualified"],
+        }
+    )
+
+    # 3. Negative controls for EVERY join/swap/cut/reader/receipt/two-view rule!
+    neg_results: dict[str, str] = {}
+
+    # 3.0 Five peer-review acknowledgement mutations on the clean two-file trace with fixed receipt
+    #     (`fos-0268x` Notes & `fos-vptb5` AC #4), recording old (3b95a3e) vs new outcomes!
+    legacy_two_acks = [
         {
             "op_id": "op-wr-hello",
             "client_id": "distinct-client",
@@ -1258,45 +2094,111 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
             "sync_acknowledged": True,
         },
     ]
-    base_kwargs: dict[str, Any] = dict(
-        declared_source_revision=source_revision,
-        declared_engine="ffsd-ext4-fs",
-        declared_features=trace_header["features"],
-        declared_transport="unix-socket",
-        declared_embedding="Hosted",
-        declared_format="ext4-extent-4k-0xef53",
-        declared_geometry=trace_header["geometry"],
-        declared_mount_gen=1,
-        declared_owner_pid=ready1["owner_pid"],
-        base_bytes=base_bytes,
-        cut_bytes=final_cut_bytes,
-        trace_header=trace_header,
-        trace_events=trace_events,
-        cut_index=total_events,
-        executed_cuts=cut_indices_executed,
-        acknowledged_ops=served_acks,
-        reader_obs=final_obs,
+    five_ack_mutations: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = [
+        (
+            "ack_mut_foreign_client_on_write",
+            [{**served_acks[0], "client_id": "other-client"}, served_acks[1], served_acks[2]],
+            [{**legacy_two_acks[0], "client_id": "other-client"}, legacy_two_acks[1]],
+        ),
+        (
+            "ack_mut_mkdir_id_substituted_for_write",
+            [{**served_acks[0], "op_id": "op-mk-etc"}, served_acks[1], served_acks[2]],
+            [{**legacy_two_acks[0], "op_id": "op-mk-etc"}, legacy_two_acks[1]],
+        ),
+        (
+            "ack_mut_write_and_rename_ids_swapped",
+            [
+                {**served_acks[0], "op_id": "op-mv-second"},
+                served_acks[1],
+                {**served_acks[2], "op_id": "op-wr-hello"},
+            ],
+            [
+                {**legacy_two_acks[0], "op_id": "op-mv-second"},
+                {**legacy_two_acks[1], "op_id": "op-wr-hello"},
+            ],
+        ),
+        ("ack_mut_empty_acknowledgements", [], []),
+        (
+            "ack_mut_duplicate_first_acknowledgement",
+            [served_acks[0], served_acks[0]],
+            [legacy_two_acks[0], legacy_two_acks[0]],
+        ),
+    ]
+    for m_name, m_acks, m_legacy_acks in five_ack_mutations:
+        old_d = evaluate_bound_evidence_legacy_3b95a3e(
+            declared_mount_gen=1,
+            trace_events=trace_events,
+            acknowledged_ops=m_legacy_acks,
+            reader_obs=final_obs,
+        )
+        new_with_rcpt = evaluate_bound_evidence(
+            **{
+                **base_kwargs,
+                "acknowledged_ops": m_acks,
+                "asserted_receipt_digest": served_verdict["computed_receipt_v2_digest"],
+            }
+        )
+        new_nolog = evaluate_bound_evidence(
+            **{
+                **base_kwargs,
+                "acknowledged_ops": m_legacy_acks,
+                "independent_client_log": None,
+                "asserted_receipt_digest": None,
+            }
+        )
+        assert new_with_rcpt["status"] == "failed" and new_with_rcpt["served_campaign_credit"] is False, (m_name, new_with_rcpt)
+        assert new_nolog["status"] == "failed" and new_nolog["served_campaign_credit"] is False, (m_name, new_nolog)
+        neg_results[m_name] = str(new_with_rcpt["first_mismatch"])
+        deltas.append(
+            {
+                "case": m_name,
+                "old_3b95a3e_admitted": old_d["admitted"],
+                "new_status": new_with_rcpt["status"],
+                "new_nolog_status": new_nolog["status"],
+                "first_mismatch": new_with_rcpt["first_mismatch"],
+                "changed_admission": old_d["admitted"] is True,
+            }
+        )
+
+    # 3.0b Stale base digest, mismatched embedding, incomplete workload boundary, reused PID & cross-run!
+    bad_base_hdr = {**trace_header, "base_image_digest": blake3_hex(b"\x00" * len(base_bytes))}
+    v_stale_base = evaluate_bound_evidence(**{**base_kwargs, "trace_header": bad_base_hdr})
+    assert v_stale_base["status"] == "failed" and "base_image_lineage_mismatch" in v_stale_base["rejections"], v_stale_base
+    neg_results["stale_base_digest"] = str(v_stale_base["first_mismatch"])
+
+    v_bad_emb = evaluate_bound_evidence(**{**base_kwargs, "declared_embedding": "Native"})
+    assert v_bad_emb["status"] == "failed" and "embedding_mismatch" in v_bad_emb["rejections"], v_bad_emb
+    neg_results["mismatched_embedding"] = str(v_bad_emb["first_mismatch"])
+
+    v_reused_pid = evaluate_bound_evidence(
+        **{**base_kwargs, "declared_serving_instance_id": "other-instance-same-pid"}
     )
-    served_verdict = evaluate_bound_evidence(**base_kwargs)
-    if (
-        served_verdict["status"] != "passed"
-        or served_verdict["hosted_served_recovery_credit"] is not True
-        or served_verdict["independent_recovery_credit"] is not True
-        or served_verdict["served_campaign_credit"] is not True
-        or served_verdict["g1_root_qualified"] is not False
-    ):
-        raise RuntimeError(f"clean served ext4 verdict wrong: {served_verdict}")
-    transitions.append(
-        {
-            "step": "served_ext4_exhaustive_cuts_and_cross_process_ro",
-            "observed_cuts": total_events,
-            "external_e2fsprogs_status": final_obs["external_e2fsprogs"]["status"],
-            "g1_root_qualified": served_verdict["g1_root_qualified"],
+    assert v_reused_pid["status"] == "failed" and "serving_instance_mismatch" in v_reused_pid["rejections"], v_reused_pid
+    neg_results["reused_pid_different_instance"] = str(v_reused_pid["first_mismatch"])
+
+    v_cross_run = evaluate_bound_evidence(**{**base_kwargs, "declared_run_id": "foreign-run-id"})
+    assert v_cross_run["status"] == "failed" and "cross_run_join_mismatch" in v_cross_run["rejections"], v_cross_run
+    neg_results["cross_run_join"] = str(v_cross_run["first_mismatch"])
+
+    inc_log = {**served_client_log, "workload_boundary_complete": False}
+    v_inc_bound = evaluate_bound_evidence(**{**base_kwargs, "independent_client_log": inc_log})
+    assert (
+        v_inc_bound["status"] == "did_not_run"
+        and v_inc_bound["hosted_served_recovery_credit"] is True
+        and v_inc_bound["all_calls_proven"] is False
+        and v_inc_bound["served_campaign_credit"] is False
+    ), v_inc_bound
+    neg_results["incomplete_workload_boundary_withheld"] = str(v_inc_bound["first_mismatch"])
+
+    v_inc_plus_contradiction = evaluate_bound_evidence(
+        **{
+            **base_kwargs,
+            "independent_client_log": inc_log,
+            "acknowledged_ops": [{**served_acks[0], "client_id": "other-client"}, served_acks[1], served_acks[2]],
         }
     )
-
-    # 3. Negative controls for EVERY join/swap/cut/reader/receipt rule!
-    neg_results: dict[str, str] = {}
+    assert v_inc_plus_contradiction["status"] == "failed", v_inc_plus_contradiction
+    neg_results["contradiction_survives_incomplete_boundary"] = str(v_inc_plus_contradiction["first_mismatch"])
 
     # 3a. Same-size image swap: FRNKEXT4 substituted for served ext4!
     v_swap = evaluate_bound_evidence(**{**base_kwargs, "cut_bytes": model_bytes})
@@ -1383,7 +2285,14 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
 
     # 3i. Zero observed events -> `did_not_run`, denies all credit!
     v_zero = evaluate_bound_evidence(
-        **{**base_kwargs, "trace_events": [], "cut_index": 0, "executed_cuts": [], "acknowledged_ops": []}
+        **{
+            **base_kwargs,
+            "trace_events": [],
+            "cut_index": 0,
+            "executed_cuts": [],
+            "acknowledged_ops": [],
+            "independent_client_log": None,
+        }
     )
     assert (
         v_zero["status"] == "did_not_run"
@@ -1591,10 +2500,385 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
     ), v_skip
     neg_results["seeded_skipped_flush"] = v_skip["first_mismatch"]
 
+    # =========================================================================
+    # 5. `fos-vptb5` AC #5-#9 exhaustive combinatorial, 4-write swap, overwrite+
+    #    rename cut-by-cut, and concurrent partial-order live regressions!
+    # =========================================================================
+    match_bytes = b"match\n"
+    comb_summary: dict[str, Any] = {}
+
+    def _run_shared_id_server(
+        tag: str,
+        writes: list[tuple[str, str, str]],
+        *,
+        test_retry_conflict_stale: bool = False,
+    ) -> dict[str, Any]:
+        img = root / f"{tag}.ext4"
+        assert _run_ffsd(binary, ["ext4-format", "--image", str(img), "--blocks", "128", "--label", tag[:10].upper()]).returncode == 0
+        b_bytes = img.read_bytes()
+        sock = root / f"{tag}.sock"
+        tr = root / f"{tag}.trace.jsonl"
+        srv, rdy = _start_observed_server(
+            binary, img, sock, tr, mount_gen=1, device_id=f"dev-{tag}", source_revision=source_revision
+        )
+        calls: list[dict[str, Any]] = []
+        file_acks: list[dict[str, Any]] = []
+        try:
+            for cid, oid, path in writes:
+                rc_w, rw = _client_op(
+                    binary, sock, ["write", path, "--stdin"], client=cid, mount_gen=1, op_id=oid, stdin_bytes=match_bytes
+                )
+                assert rc_w == 0 and rw["ok"], rw
+                rec = {
+                    "op_id": oid,
+                    "client_id": cid,
+                    "mount_gen": 1,
+                    "op_name": "write",
+                    "path": path,
+                    "expected_hex": match_bytes.hex(),
+                    "byte_len": len(match_bytes),
+                    "outcome": "applied",
+                    "sync_acknowledged": True,
+                }
+                calls.append(rec)
+                file_acks.append(rec)
+            if test_retry_conflict_stale:
+                rc_ts0, ts0 = _client_op(binary, sock, ["trace-summary"], client="a", mount_gen=1)
+                assert rc_ts0 == 0 and ts0["ok"], ts0
+                ev_before = ts0["events"]
+                c0, o0, p0 = writes[0]
+                rc_r, rr = _client_op(
+                    binary, sock, ["write", p0, "--stdin"], client=c0, mount_gen=1, op_id=o0, stdin_bytes=match_bytes
+                )
+                assert rc_r == 0 and rr.get("ok") and rr.get("replayed") is True, rr
+                calls.append({**file_acks[0], "outcome": "replayed_retry"})
+                rc_c, rcf = _client_op(
+                    binary, sock, ["write", p0, "--stdin"], client=c0, mount_gen=1, op_id=o0, stdin_bytes=b"diff!\n"
+                )
+                assert rc_c != 0 or rcf.get("code") == "IDEMPOTENCY_CONFLICT", (rc_c, rcf)
+                calls.append(
+                    {
+                        "op_id": o0,
+                        "client_id": c0,
+                        "mount_gen": 1,
+                        "op_name": "write",
+                        "path": p0,
+                        "expected_hex": b"diff!\n".hex(),
+                        "byte_len": 6,
+                        "outcome": "conflict",
+                        "sync_acknowledged": False,
+                    }
+                )
+                rc_s, rst = _client_op(
+                    binary, sock, ["write", "/stale", "--stdin"], client=c0, mount_gen=9, op_id="op-stale", stdin_bytes=match_bytes
+                )
+                assert rc_s != 0 or rst.get("code") == "STALE_GENERATION", (rc_s, rst)
+                calls.append(
+                    {
+                        "op_id": "op-stale",
+                        "client_id": c0,
+                        "mount_gen": 9,
+                        "op_name": "write",
+                        "path": "/stale",
+                        "expected_hex": match_bytes.hex(),
+                        "byte_len": len(match_bytes),
+                        "outcome": "stale_generation",
+                        "sync_acknowledged": False,
+                    }
+                )
+                rc_ts1, ts1 = _client_op(binary, sock, ["trace-summary"], client="a", mount_gen=1)
+                assert rc_ts1 == 0 and ts1["events"] == ev_before, (ev_before, ts1)
+            rc_f, rf = _client_op(binary, sock, ["fsync"], client="a", mount_gen=1, op_id="op-final-fsync")
+            assert rc_f == 0 and rf["ok"], rf
+            calls.append(
+                {
+                    "op_id": "op-final-fsync",
+                    "client_id": "a",
+                    "mount_gen": 1,
+                    "op_name": "fsync",
+                    "path": "",
+                    "byte_len": 0,
+                    "outcome": "applied",
+                    "sync_acknowledged": True,
+                }
+            )
+            _client_op(binary, sock, ["shutdown"], client="admin", mount_gen=1)
+            assert srv.wait(timeout=10) == 0
+        finally:
+            if srv.poll() is None:
+                srv.kill()
+                srv.wait(timeout=5)
+        hdr, evs = load_trace_jsonl(tr)
+        c_bytes = img.read_bytes()
+        obs = observe_image_cross_process(img, source_revision)
+        clog = {
+            "source_revision": source_revision,
+            "run_id": f"run-{tag}",
+            "serving_instance_id": f"inst-{tag}-{rdy['owner_pid']}",
+            "device_id": f"dev-{tag}",
+            "mount_gen": 1,
+            "owner_pid": rdy["owner_pid"],
+            "workload_boundary_complete": True,
+            "enforce_bounded_caps": True,
+            "calls": calls,
+        }
+        kw = dict(
+            declared_source_revision=source_revision,
+            declared_engine="ffsd-ext4-fs",
+            declared_features=hdr["features"],
+            declared_transport="unix-socket",
+            declared_embedding="Hosted",
+            declared_format="ext4-extent-4k-0xef53",
+            declared_geometry=hdr["geometry"],
+            declared_mount_gen=1,
+            declared_owner_pid=rdy["owner_pid"],
+            declared_serving_instance_id=clog["serving_instance_id"],
+            declared_run_id=clog["run_id"],
+            base_bytes=b_bytes,
+            cut_bytes=c_bytes,
+            trace_header=hdr,
+            trace_events=evs,
+            cut_index=len(evs),
+            executed_cuts=list(range(1, len(evs) + 1)),
+            acknowledged_ops=file_acks,
+            independent_client_log=clog,
+            reader_obs=obs,
+        )
+        return {"kw": kw, "file_acks": file_acks, "evs": evs, "clog": clog}
+
+    # 5a. 2-client shared-op_id AB, BA, and owner-swap (`2/21` match in EVERY run)!
+    pairs4 = [("a", "/a"), ("a", "/b"), ("b", "/a"), ("b", "/b")]
+    all_21_specs: list[list[tuple[str, str]]] = [[]]
+    for p1 in pairs4:
+        all_21_specs.append([p1])
+        for p2 in pairs4:
+            all_21_specs.append([p1, p2])
+    assert len(all_21_specs) == 21
+    for run_tag, wlist in (
+        ("ab-shared", [("a", "op-shared", "/a"), ("b", "op-shared", "/b")]),
+        ("ba-shared", [("b", "op-shared", "/b"), ("a", "op-shared", "/a")]),
+        ("swap-owner", [("a", "op-shared", "/b"), ("b", "op-shared", "/a")]),
+    ):
+        info = _run_shared_id_server(run_tag, wlist, test_retry_conflict_stale=(run_tag == "ab-shared"))
+        base_ok = evaluate_bound_evidence(**info["kw"])
+        assert base_ok["status"] == "passed" and base_ok["historical_fsync_count"] == 1, base_ok
+        passed_21 = 0
+        for spec in all_21_specs:
+            cand = [
+                {
+                    "op_id": "op-shared",
+                    "client_id": c,
+                    "mount_gen": 1,
+                    "op_name": "write",
+                    "path": p,
+                    "expected_hex": match_bytes.hex(),
+                    "byte_len": len(match_bytes),
+                    "sync_acknowledged": True,
+                }
+                for (c, p) in spec
+            ]
+            if evaluate_bound_evidence(**{**info["kw"], "acknowledged_ops": cand})["status"] == "passed":
+                passed_21 += 1
+        assert passed_21 == 2, f"{run_tag}: expected 2/21 passed, got {passed_21}"
+        comb_summary[f"{run_tag}_21_lists"] = {"total": 21, "passed": passed_21, "rejected": 21 - passed_21}
+
+    # 5b. 3-client cycle `c->/a, a->/b, b->/c` with shared op_id: exact 820 lists (`6/820` match)!
+    info3 = _run_shared_id_server("cyc3-shared", [("c", "op-cyc", "/a"), ("a", "op-cyc", "/b"), ("b", "op-cyc", "/c")])
+    pairs9 = [(c, p) for c in ("a", "b", "c") for p in ("/a", "/b", "/c")]
+    total_820 = 0
+    passed_820 = 0
+    for length in range(4):
+        for combo in itertools.product(pairs9, repeat=length):
+            total_820 += 1
+            cand = [
+                {
+                    "op_id": "op-cyc",
+                    "client_id": c,
+                    "mount_gen": 1,
+                    "op_name": "write",
+                    "path": p,
+                    "expected_hex": match_bytes.hex(),
+                    "byte_len": len(match_bytes),
+                    "sync_acknowledged": True,
+                }
+                for (c, p) in combo
+            ]
+            if evaluate_bound_evidence(**{**info3["kw"], "acknowledged_ops": cand})["status"] == "passed":
+                passed_820 += 1
+    assert total_820 == 820 and passed_820 == 6, (total_820, passed_820)
+    comb_summary["cyc3_820_lists"] = {"total": total_820, "passed": passed_820, "rejected": total_820 - passed_820}
+
+    # 5c. 4-write swap `(a,/a),(a,/b),(b,/a),(b,/b)` with `x,y,y,x` vs `y,x,x,y` (`fos-vptb5` AC #6)!
+    w4_a = _run_shared_id_server(
+        "four-xyyx", [("a", "x", "/a"), ("a", "y", "/b"), ("b", "y", "/a"), ("b", "x", "/b")]
+    )
+    w4_b = _run_shared_id_server(
+        "four-yxxy", [("a", "y", "/a"), ("a", "x", "/b"), ("b", "x", "/a"), ("b", "y", "/b")]
+    )
+    # Confirm identical pairwise multisets `(client, op)`, `(client, path)`, `(op, path)`!
+    def _pairwise(acks: list[dict[str, Any]]) -> tuple[Counter[Any], Counter[Any], Counter[Any]]:
+        return (
+            Counter((a["client_id"], a["op_id"]) for a in acks),
+            Counter((a["client_id"], a["path"]) for a in acks),
+            Counter((a["op_id"], a["path"]) for a in acks),
+        )
+    assert _pairwise(w4_a["file_acks"]) == _pairwise(w4_b["file_acks"]), "4-write runs must share all 3 pairwise multisets!"
+    rcpt4_a = evaluate_bound_evidence(**w4_a["kw"])["computed_receipt_v2_digest"]
+    rcpt4_b = evaluate_bound_evidence(**w4_b["kw"])["computed_receipt_v2_digest"]
+    own_ok = 0
+    cross_rej = 0
+    for perm_a in itertools.permutations(w4_a["file_acks"]):
+        if evaluate_bound_evidence(**{**w4_a["kw"], "acknowledged_ops": list(perm_a), "asserted_receipt_digest": rcpt4_a})["status"] == "passed":
+            own_ok += 1
+        if evaluate_bound_evidence(**{**w4_b["kw"], "acknowledged_ops": list(perm_a), "asserted_receipt_digest": rcpt4_b})["status"] == "failed":
+            cross_rej += 1
+    for perm_b in itertools.permutations(w4_b["file_acks"]):
+        if evaluate_bound_evidence(**{**w4_b["kw"], "acknowledged_ops": list(perm_b), "asserted_receipt_digest": rcpt4_b})["status"] == "passed":
+            own_ok += 1
+        if evaluate_bound_evidence(**{**w4_a["kw"], "acknowledged_ops": list(perm_b), "asserted_receipt_digest": rcpt4_a})["status"] == "failed":
+            cross_rej += 1
+    assert own_ok == 48 and cross_rej == 48, (own_ok, cross_rej)
+    # Boolean-as-count, changed path, duplicate, missing, and independent-log omission on w4_a!
+    assert evaluate_bound_evidence(**{**w4_a["kw"], "declared_mount_gen": True})["status"] == "failed"  # type: ignore[arg-type]
+    assert evaluate_bound_evidence(**{**w4_a["kw"], "acknowledged_ops": [{**w4_a["file_acks"][0], "byte_len": True}, *w4_a["file_acks"][1:]]})["status"] == "failed"
+    assert evaluate_bound_evidence(**{**w4_a["kw"], "acknowledged_ops": [{**w4_a["file_acks"][0], "path": "/wrong"}, *w4_a["file_acks"][1:]]})["status"] == "failed"
+    assert evaluate_bound_evidence(**{**w4_a["kw"], "acknowledged_ops": w4_a["file_acks"][:3]})["status"] == "failed"
+    assert evaluate_bound_evidence(**{**w4_a["kw"], "independent_client_log": {**w4_a["clog"], "calls": w4_a["clog"]["calls"][1:]}})["status"] == "failed"
+    comb_summary["four_write_swap"] = {
+        "own_permutations_accepted": own_ok,
+        "cross_substitutions_rejected": cross_rej,
+        "pairwise_multisets_identical": True,
+    }
+
+    # 5d. Overwrite + rename cut-by-cut (`fos-vptb5` AC #7)!
+    ow_img = root / "ow-rename.ext4"
+    assert _run_ffsd(binary, ["ext4-format", "--image", str(ow_img), "--blocks", "128", "--label", "OWREN"]).returncode == 0
+    ow_base = ow_img.read_bytes()
+    ow_sock = root / "ow-rename.sock"
+    ow_tr = root / "ow-rename.trace.jsonl"
+    ow_srv, ow_rdy = _start_observed_server(
+        binary, ow_img, ow_sock, ow_tr, mount_gen=1, device_id="dev-ow", source_revision=source_revision
+    )
+    ow_v1 = b"first-ver\n"
+    ow_v2 = b"updated-ver2\n"
+    try:
+        assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="a", mount_gen=1, op_id="ow-1", stdin_bytes=ow_v1)[0] == 0
+        _, ow_s1 = _client_op(binary, ow_sock, ["trace-summary"], client="a", mount_gen=1)
+        cut_after_ow1 = ow_s1["events"]
+        assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="b", mount_gen=1, op_id="ow-2", stdin_bytes=ow_v1)[0] == 0
+        assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="a", mount_gen=1, op_id="ow-3", stdin_bytes=ow_v2)[0] == 0
+        assert _client_op(binary, ow_sock, ["mv", "/a", "/b"], client="a", mount_gen=1, op_id="ow-4")[0] == 0
+        _client_op(binary, ow_sock, ["shutdown"], client="admin", mount_gen=1)
+        assert ow_srv.wait(timeout=10) == 0
+    finally:
+        if ow_srv.poll() is None:
+            ow_srv.kill()
+            ow_srv.wait(timeout=5)
+    ow_hdr, ow_evs = load_trace_jsonl(ow_tr)
+    ow_calls = [
+        {"op_id": "ow-1", "client_id": "a", "mount_gen": 1, "op_name": "write", "path": "/a", "expected_hex": ow_v1.hex(), "byte_len": len(ow_v1), "outcome": "applied", "sync_acknowledged": True},
+        {"op_id": "ow-2", "client_id": "b", "mount_gen": 1, "op_name": "write", "path": "/a", "expected_hex": ow_v1.hex(), "byte_len": len(ow_v1), "outcome": "applied", "sync_acknowledged": True},
+        {"op_id": "ow-3", "client_id": "a", "mount_gen": 1, "op_name": "write", "path": "/a", "expected_hex": ow_v2.hex(), "byte_len": len(ow_v2), "outcome": "applied", "sync_acknowledged": True},
+        {"op_id": "ow-4", "client_id": "a", "mount_gen": 1, "op_name": "mv", "path": "/a", "dst_path": "/b", "byte_len": 0, "outcome": "applied", "sync_acknowledged": True},
+    ]
+    ow_clog = {
+        "source_revision": source_revision,
+        "run_id": "run-ow-rename",
+        "serving_instance_id": f"inst-ow-{ow_rdy['owner_pid']}",
+        "device_id": "dev-ow",
+        "mount_gen": 1,
+        "owner_pid": ow_rdy["owner_pid"],
+        "workload_boundary_complete": True,
+        "enforce_bounded_caps": True,
+        "calls": ow_calls,
+    }
+    ow_early_img = root / "ow-early-cut.ext4"
+    ow_early_bytes = materialize_durable_cut_from_trace(ow_base, ow_evs, cut_after_ow1)
+    ow_early_img.write_bytes(ow_early_bytes)
+    ow_early_obs = observe_image_cross_process(ow_early_img, source_revision)
+    ow_early_kw = dict(
+        declared_source_revision=source_revision,
+        declared_engine="ffsd-ext4-fs",
+        declared_features=ow_hdr["features"],
+        declared_transport="unix-socket",
+        declared_embedding="Hosted",
+        declared_format="ext4-extent-4k-0xef53",
+        declared_geometry=ow_hdr["geometry"],
+        declared_mount_gen=1,
+        declared_owner_pid=ow_rdy["owner_pid"],
+        declared_serving_instance_id=ow_clog["serving_instance_id"],
+        declared_run_id=ow_clog["run_id"],
+        base_bytes=ow_base,
+        cut_bytes=ow_early_bytes,
+        trace_header=ow_hdr,
+        trace_events=ow_evs,
+        cut_index=cut_after_ow1,
+        executed_cuts=list(range(1, len(ow_evs) + 1)),
+        acknowledged_ops=[ow_calls[0]],
+        independent_client_log=ow_clog,
+        reader_obs=ow_early_obs,
+    )
+    assert evaluate_bound_evidence(**ow_early_kw)["status"] == "passed"
+    v_fut = evaluate_bound_evidence(**{**ow_early_kw, "acknowledged_ops": [ow_calls[0], ow_calls[1]]})
+    assert v_fut["status"] == "failed" and any(r.startswith("future_operation_at_earlier_cut:") for r in v_fut["rejections"]), v_fut
+    neg_results["future_op_at_earlier_cut"] = str(v_fut["first_mismatch"])
+
+    ow_fin_bytes = ow_img.read_bytes()
+    ow_fin_obs = observe_image_cross_process(ow_img, source_revision)
+    assert ow_fin_obs["files_hex"] == {"/b": ow_v2.hex()}, ow_fin_obs["files_hex"]
+    ow_fin_kw = {
+        **ow_early_kw,
+        "cut_bytes": ow_fin_bytes,
+        "cut_index": len(ow_evs),
+        "acknowledged_ops": ow_calls,
+        "reader_obs": ow_fin_obs,
+    }
+    v_ow_fin = evaluate_bound_evidence(**ow_fin_kw)
+    assert (
+        v_ow_fin["status"] == "passed"
+        and v_ow_fin["historical_effect_count"] == 4
+        and v_ow_fin["projected_visible_file_count"] == 1
+    ), v_ow_fin
+    v_ow_drop_hist = evaluate_bound_evidence(**{**ow_fin_kw, "acknowledged_ops": [ow_calls[0], ow_calls[2], ow_calls[3]]})
+    assert v_ow_drop_hist["status"] == "failed" and any(r.startswith("dropped_historical_effect:") for r in v_ow_drop_hist["rejections"]), v_ow_drop_hist
+    neg_results["overwrite_rename_dropped_history"] = str(v_ow_drop_hist["first_mismatch"])
+    comb_summary["overwrite_rename"] = {
+        "cut_after_first_write": cut_after_ow1,
+        "total_events": len(ow_evs),
+        "historical_effects": v_ow_fin["historical_effect_count"],
+        "visible_files": v_ow_fin["projected_visible_file_count"],
+        "future_op_rejected_at_first_flush": True,
+    }
+
+    # 5e. Concurrent partial-order lab checks (`fos-vptb5` AC #9)!
+    c_comm = evaluate_concurrent_partial_order(
+        [
+            {"client_id": "a", "op_id": "x1", "op_name": "write", "path": "/x", "expected_hex": b"x".hex(), "invoke_order": 1, "complete_order": 4},
+            {"client_id": "b", "op_id": "y1", "op_name": "write", "path": "/y", "expected_hex": b"y".hex(), "invoke_order": 2, "complete_order": 3},
+        ],
+        {"/x": b"x".hex(), "/y": b"y".hex()},
+    )
+    assert c_comm["status"] == "passed" and c_comm["commuted_independent_pair"] is True, c_comm
+    c_ov_calls = [
+        {"client_id": "a", "op_id": "s1", "op_name": "write", "path": "/s", "expected_hex": b"1".hex(), "invoke_order": 1, "complete_order": 4},
+        {"client_id": "b", "op_id": "s2", "op_name": "write", "path": "/s", "expected_hex": b"2".hex(), "invoke_order": 2, "complete_order": 3},
+    ]
+    assert evaluate_concurrent_partial_order(c_ov_calls, {"/s": b"2".hex()})["status"] == "did_not_run"
+    assert evaluate_concurrent_partial_order(c_ov_calls, {"/s": b"2".hex()}, trace_order=[("a", "s1"), ("b", "s2")])["status"] == "passed"
+    assert evaluate_concurrent_partial_order(
+        [
+            {"client_id": "a", "op_id": "q1", "op_name": "write", "path": "/s", "expected_hex": b"1".hex(), "invoke_order": 1, "complete_order": 2},
+            {"client_id": "b", "op_id": "q2", "op_name": "write", "path": "/s", "expected_hex": b"2".hex(), "invoke_order": 3, "complete_order": 4},
+        ],
+        {"/s": b"1".hex()},
+    )["status"] == "failed"
+    comb_summary["concurrent_partial_order"] = {"commuting_passed": True, "overlap_unresolved_dnr": True, "overlap_witness_passed": True, "order_violation_failed": True}
+
     return {
         "status": "passed",
         "served_observed_cuts": total_events,
         "served_verdict": served_verdict,
+        "combinatorial_and_two_view": comb_summary,
         "external_e2fsprogs": final_obs["external_e2fsprogs"],
         "negative_controls_rejected": neg_results,
         "negative_control_count": len(neg_results),

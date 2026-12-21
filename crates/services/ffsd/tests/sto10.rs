@@ -134,14 +134,14 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
         structural_valid: true,
         recovered_files: BTreeMap::new(), // lost on durable primary!
     };
-    let acks = vec![ClientAckRecord {
-        op_id: "op-crit".to_owned(),
-        client_id: "c1".to_owned(),
-        mount_gen: 2,
-        path: "/crit.txt".to_owned(),
-        expected_content: Some(crit.to_vec()),
-        sync_acknowledged: true,
-    }];
+    let acks = vec![ClientAckRecord::file_write(
+        "op-crit",
+        "c1",
+        2,
+        "/crit.txt",
+        crit.to_vec(),
+        true,
+    )];
 
     // (a) Dishonest primary alone -> REJECTED (`DishonestFlushWithoutIndependentReplica` + `LostAcknowledgedWrite`).
     let bundle_alone = RecoveryEvidenceBundle {
@@ -154,12 +154,15 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
         declared_geometry: p_det.geometry_tag(),
         declared_mount_gen: 2,
         declared_owner_pid: std::process::id(),
+        declared_serving_instance_id: None,
+        declared_run_id: None,
         base_image_bytes: &p_base,
         cut_image_bytes: &p_durable,
         stream: &p_stream,
         cut_index: p_stream.events.len(),
         executed_cut_indices: Some((1..=p_stream.events.len()).collect()),
         acknowledged_ops: acks.clone(),
+        independent_client_log: None,
         reader_report: Some(p_reader.clone()),
         replica: None,
         asserted_receipt_digest: None,
@@ -258,19 +261,22 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
         declared_geometry: s_det.geometry_tag(),
         declared_mount_gen: 2,
         declared_owner_pid: std::process::id(),
+        declared_serving_instance_id: None,
+        declared_run_id: None,
         base_image_bytes: &s_base,
         cut_image_bytes: &s_durable,
         stream: &s_stream,
         cut_index: s_stream.events.len(),
         executed_cut_indices: Some((1..=s_stream.events.len()).collect()),
-        acknowledged_ops: vec![ClientAckRecord {
-            op_id: "op-skip".to_owned(),
-            client_id: "c1".to_owned(),
-            mount_gen: 2,
-            path: "/crit.txt".to_owned(),
-            expected_content: Some(crit.to_vec()),
-            sync_acknowledged: true,
-        }],
+        acknowledged_ops: vec![ClientAckRecord::file_write(
+            "op-skip",
+            "c1",
+            2,
+            "/crit.txt",
+            crit.to_vec(),
+            true,
+        )],
+        independent_client_log: None,
         reader_report: Some(s_reader),
         replica: None,
         asserted_receipt_digest: None,
