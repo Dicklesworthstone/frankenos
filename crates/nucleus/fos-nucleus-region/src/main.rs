@@ -1835,7 +1835,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                     "self-targeting CancelBySeq regression failed: out={out2:?} c0={c0:?} c1={c1:?}"
                 ));
             }
-            ring2.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
+            ring2
+                .verify_invariants(true)
+                .map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-hfgw\",\"case\":\"{case_id}\",\"pre_cancelled\":1,\"dispatched_target\":false,\"future_rejected\":true,\"stale_gen_rejected\":true}}"
             );
@@ -2265,17 +2267,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
 
             // Regression: cancelling a waiting middle op in a LINK chain BEFORE head fails/closes
             // must NOT fail `advance_clock` or `close_and_drain` with `AlreadyCompleted`!
-            let mut link_ring = CompletionRing::try_new(
-                default_ring_layout(4096),
-                8,
-                8,
-                3,
-                10,
-                1,
-                0,
-                &mut alloc,
-            )
-            .map_err(|e| format!("{e:?}"))?;
+            let mut link_ring =
+                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 3, 10, 1, 0, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
             let _ = link_ring
                 .user_publish_sqe(Sqe {
                     user_data: 10,
@@ -7220,7 +7214,9 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             let wb2 = pc2
                 .begin_writeback(v2, 1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let _ = pc2.truncate_via_handle(h2, 1).map_err(|e| format!("{e:?}"))?;
+            let _ = pc2
+                .truncate_via_handle(h2, 1)
+                .map_err(|e| format!("{e:?}"))?;
             let _ = pc2
                 .complete_writeback(wb2, false)
                 .map_err(|e| format!("{e:?}"))?;
@@ -7270,7 +7266,9 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("expected IssuePagerIpc for missing page 2".into());
             };
             // Shrink to 1 page: drops dirty page 1 and invalidates pending pager fill for page 2.
-            let _ = pc3.truncate_via_handle(h3, 1).map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .truncate_via_handle(h3, 1)
+                .map_err(|e| format!("{e:?}"))?;
             // Page 0 is still dirty so fsync MUST still wait on page 0 until page 0 is flushed.
             if pc3.sync_via_handle(h3, ep_p0) != Err(CacheError::PrefixNotYetDurable) {
                 return Err("truncate erroneously made surviving dirty page 0 durable".into());
@@ -7286,7 +7284,9 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("fsync deadlocked on truncated dirty page epoch".into());
             }
             // Extend back to 3 pages: pre-truncate pending pager fill for page 2 MUST stay rejected!
-            let _ = pc3.truncate_via_handle(h3, 3).map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .truncate_via_handle(h3, 3)
+                .map_err(|e| format!("{e:?}"))?;
             if pc3
                 .deliver_pager_fill(stale_req, 92, 1, mg3, [0xEE; CACHE_PAGE_BYTES])
                 .is_ok()
@@ -7326,8 +7326,12 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             let wb_old = pc3
                 .begin_writeback(v3, 1, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let _ = pc3.truncate_via_handle(h3, 1).map_err(|e| format!("{e:?}"))?;
-            let _ = pc3.truncate_via_handle(h3, 2).map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .truncate_via_handle(h3, 1)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = pc3
+                .truncate_via_handle(h3, 2)
+                .map_err(|e| format!("{e:?}"))?;
             let ep_new = pc3
                 .write_via_handle(h3, 1, 0, b"NEW-P1", &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -11035,7 +11039,9 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?
                 .suspended_for_vfork
             {
-                return Err("fos-zl1b exec_after_vfork prematurely resumed sibling vfork thread".into());
+                return Err(
+                    "fos-zl1b exec_after_vfork prematurely resumed sibling vfork thread".into(),
+                );
             }
             let _ = rt
                 .exec_after_vfork(13, 1, ProcessPersona::Hybrid, &mut alloc)
@@ -11060,7 +11066,10 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
             if rt.exec_after_vfork(21, 1, ProcessPersona::Hybrid, &mut alloc)
                 != Err(HybridError::PureLinuxGatewayDenied)
             {
-                return Err("fos-zl1b PureLinux vfork child escalated to Hybrid via exec_after_vfork".into());
+                return Err(
+                    "fos-zl1b PureLinux vfork child escalated to Hybrid via exec_after_vfork"
+                        .into(),
+                );
             }
             if !rt
                 .worker(20, 1)
@@ -11069,7 +11078,9 @@ fn cmd_rtm01(case_id: &str) -> Result<(), String> {
                 || rt.attempt_native_gateway(21, 1, pl_vf.control_gen)
                     != Err(HybridError::PureLinuxGatewayDenied)
             {
-                return Err("fos-zl1b failed PureLinux escalation corrupted parent/child state".into());
+                return Err(
+                    "fos-zl1b failed PureLinux escalation corrupted parent/child state".into(),
+                );
             }
             let pl_exec = rt
                 .exec_after_vfork(21, 1, ProcessPersona::PureLinux, &mut alloc)
@@ -13182,7 +13193,9 @@ fn cmd_gft07(case_id: &str) -> Result<(), String> {
                     != Some(GraftSockError::HttpMalformed)
                 || !lower_ok
             {
-                return Err("fos-p3cu HTTP header smuggling/case-insensitivity check failed".into());
+                return Err(
+                    "fos-p3cu HTTP header smuggling/case-insensitivity check failed".into(),
+                );
             }
 
             if !(echo_rc == 0
@@ -13418,33 +13431,6 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
         SockAddrIn, run_busybox_http_fetch, run_busybox_tcp_echo,
     };
     use fos_nucleus_region::init_supervisor::{InitSupervisor, RestartPolicy, ServiceManifest};
-
-    if argv.first().map(String::as_str) == Some("--self-test") {
-        let self_exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        for gran in ["4096", "16384"] {
-            let out = std::process::Command::new("python3")
-                .args([
-                    "-IB",
-                    "scripts/g1_first_breath_correlator.py",
-                    "--run-simulated",
-                    "--nucleus-bin",
-                ])
-                .arg(&self_exe)
-                .args(["--granule", gran])
-                .output()
-                .map_err(|e| format!("spawn correlator ({gran}): {e}"))?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if !out.status.success() {
-                return Err(format!(
-                    "first-breath correlator ({gran}) failed (rc={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-                    out.status.code()
-                ));
-            }
-            println!("=== first-breath granule={gran} ===\n{stdout}");
-        }
-        return Ok(());
-    }
 
     let mut boot_id = String::new();
     let mut nonce1 = String::new();
@@ -14047,6 +14033,30 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Preserve the correlator's one JSON report and its three-state verdict.
+fn first_breath_self_test() -> ExitCode {
+    let result = env::current_exe().and_then(|exe| {
+        std::process::Command::new("python3")
+            .args([
+                "-IB",
+                "scripts/g1_first_breath_correlator.py",
+                "--run-simulated-matrix",
+                "--nucleus-bin",
+            ])
+            .arg(exe)
+            .status()
+    });
+    match result {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) if status.code() == Some(2) => ExitCode::from(2),
+        Ok(_) => ExitCode::FAILURE,
+        Err(_) => {
+            eprintln!(r#"{{"status":"did_not_run","reason":"could not start correlator"}}"#);
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let res = match args.get(1).map(String::as_str) {
@@ -14186,6 +14196,9 @@ fn main() -> ExitCode {
             Some(c) => cmd_gft07(c),
             None => Err("usage: fos-nucleus-region gft07 <case>".into()),
         },
+        Some("first-breath") if args.get(2).is_some_and(|arg| arg == "--self-test") => {
+            return first_breath_self_test();
+        }
         Some("first-breath") => cmd_first_breath(&args[2..]),
         _ => Err(
             "usage: fos-nucleus-region <hand-worked|scenario|permit-matrix|nuc02|nuc13|nuc07|nuc08|nuc17|nuc11|nuc20|nuc12|sec02|sto02|nuc19|nuc16|sec04|nuc09|sec03|sto03|net01|gft02|sta01|rtm07|sto01|gft03|rtm01|net02|net03|sto04|sto06|drv01|sta03|agt04|agt06|agt05|gft07|first-breath>"

@@ -10,9 +10,10 @@ This specification covers work item `AGT.06`, design decision `DEC-10`, and firs
 
 ## Objects and transitions
 
-* **`Mailbox` & `MailEvent`:**
+* **`Mailbox`, `D2AdmissionKey` & `MailEvent`:**
   * Owned by a principal with durable `acked_cursor: u64`, `taint_label: u8`, and contact policy (`Open`, `ContactsOnly`, `BlockAll`).
-  * `send_message(cx_principal, claimed_sender, recipient, client_msg_key, label, body_hash)`: rejects `claimed_sender != cx_principal` (`ForgedSenderDenied`), deduplicates `(cx_principal, client_msg_key)` so retried/duplicated transport deliveries produce exactly one recipient event (`event_seq`).
+  * **Appendix D.2 admission boundary above the recipient cursor (`D2AdmissionKey`):** serializes admission by `(principal, session_id, idempotency_epoch, interface_major, method_id, mode, client_msg_key)` independently of `recipient_principal`. Within one scoped admission key, changing `recipient_principal`, `label`, or `body_hash` fails closed with `AdmissionConflict` (D.2 exit code `4`) and zero second enqueue. Distinguishes lost reply after possible dispatch (`UnknownOutcome`, exit code `11`, `wrote=unknown`, `retryable=false`, query by key without resend), accepted DB commit with deferred archive publication (`Pending`, exit code `12`), and terminal replay (`TerminalReplay`, exit code `0`, rechecking current caller disclosure rights and returning `TerminalReplayDisclosureWithheld`, exit code `5`, if authority narrowed). `Simulated` submissions never populate live mailbox state. Unresolved dispositions survive compaction; a bounded store refuses fresh admissions (`AdmissionStoreFull`, exit code `6`) before evicting required duplicate protection.
+  * `send_mail(cx_principal, claimed_sender, recipient, client_msg_key, label, body_hash)`: routes through the D.2 admission boundary above the recipient cursor, rejects `claimed_sender != cx_principal` (`ForgedSenderDenied`, exit code `5`), and rejects key reuse across different recipients, labels, or payloads (`AdmissionConflict`, exit code `4`).
   * `poll_inbox(recipient)` returns events strictly above `acked_cursor`; restarting after delivery before `ack_cursor(seq)` replays unacknowledged events from the durable cursor without re-delivering acknowledged events or losing unacknowledged ones.
 * **`PathAliasTable` & `ObjectLease`:**
   * Resolves distinct path hashes (aliases, hardlinks, bind mounts) to canonical `object_id: u64`.

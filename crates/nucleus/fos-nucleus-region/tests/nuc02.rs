@@ -6567,14 +6567,17 @@ fn verify_agt04_unit_suite() {
 
 fn verify_agt06_unit_suite() {
     use fos_nucleus_region::mail_leases::{
-        ContactPolicy, MailLeaseError, MailLeaseRuntime, MediationLevel,
+        AdmissionReply, ContactPolicy, D2AdmissionKey, MailLeaseError, MailLeaseRuntime,
+        MediationLevel, SemanticMailArgs, SubmissionMode,
     };
     let mut alloc = AllocBudget::unlimited();
     let mut rt = MailLeaseRuntime::new(MediationLevel::CooperativeGate);
     assert_eq!(rt.mediation(), MediationLevel::CooperativeGate);
-    rt.register_mailbox(1, 1, ContactPolicy::Open, &mut alloc)
+    rt.register_mailbox(1, 2, ContactPolicy::Open, &mut alloc)
         .unwrap();
     rt.register_mailbox(2, 1, ContactPolicy::ContactsOnly, &mut alloc)
+        .unwrap();
+    rt.register_mailbox(3, 1, ContactPolicy::Open, &mut alloc)
         .unwrap();
     assert_eq!(
         rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc),
@@ -6591,16 +6594,273 @@ fn verify_agt06_unit_suite() {
     );
     assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
     // Exact duplicate retry is idempotent, while reusing `client_msg_key` with different
-    // payload or higher taint label MUST fail closed rather than silently dropping it!
+    // payload, higher taint label, OR DIFFERENT RECIPIENT MUST fail closed with D.2 Conflict (4)
+    // and ZERO second enqueue (`fos-3a9uy` AC #4)!
     assert_eq!(rt.send_mail(1, 1, 2, 1, 0, 0x1, &mut alloc), Ok(1));
     assert_eq!(
         rt.send_mail(1, 1, 2, 1, 0, 0x2, &mut alloc),
-        Err(MailLeaseError::InvalidConfig)
+        Err(MailLeaseError::AdmissionConflict)
     );
+    assert_eq!(MailLeaseError::AdmissionConflict.exit_code(), 4);
     assert_eq!(
         rt.send_mail(1, 1, 2, 1, 2, 0x1, &mut alloc),
-        Err(MailLeaseError::InvalidConfig)
+        Err(MailLeaseError::AdmissionConflict)
     );
+    assert_eq!(
+        rt.send_mail(1, 1, 3, 1, 0, 0x1, &mut alloc),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(rt.event_count(), 1, "conflict must enqueue zero second events");
+
+    // Appendix D.2 full admission boundary (`fos-3a9uy` AC #4):
+    // 1. Simulated mode NEVER populates live mailbox or collides with Live key!
+    let sim_key = D2AdmissionKey {
+        principal: 1,
+        session_id: 7,
+        idempotency_epoch: 2,
+        interface_major: 1,
+        method_id: 1,
+        mode: SubmissionMode::Simulated,
+        client_msg_key: 77,
+    };
+    let live_key = D2AdmissionKey {
+        mode: SubmissionMode::Live,
+        ..sim_key
+    };
+    let args_a = SemanticMailArgs {
+        recipient_principal: 2,
+        label: 2,
+        body_hash: 0xABCD,
+    };
+    assert_eq!(
+        rt.submit_mail_d2(sim_key, 1, 3, args_a, false, false, &mut alloc),
+        Ok(AdmissionReply::SimulatedOnly {
+            replayed: false,
+            exit_code: 0
+        })
+    );
+    assert_eq!(rt.event_count(), 1, "simulated mode must not write live mailbox");
+
+    // 2. Live DB commit with deferred archive publication -> Pending (12), idempotent retry
+    //    stays Pending (12) with zero duplicate enqueue; different recipient -> Conflict (4)!
+    assert_eq!(
+        rt.submit_mail_d2(live_key, 1, 3, args_a, true, false, &mut alloc),
+        Ok(AdmissionReply::AcceptedFresh {
+            event_seq: 2,
+            archive_pending: true,
+            exit_code: 12,
+        })
+    );
+    assert_eq!(rt.event_count(), 2);
+    assert_eq!(
+        rt.submit_mail_d2(live_key, 1, 3, args_a, true, false, &mut alloc),
+        Ok(AdmissionReply::Pending {
+            db_receipt_seq: 2,
+            recipient_principal: 2,
+            exit_code: 12,
+        })
+    );
+    assert_eq!(
+        rt.submit_mail_d2(
+            live_key,
+            1,
+            3,
+            SemanticMailArgs {
+                recipient_principal: 3,
+                ..args_a
+            },
+            true,
+            false,
+            &mut alloc
+        ),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(rt.event_count(), 2);
+
+    // 3. Lost reply after possible dispatch -> UnknownOutcome (11, wrote=unknown, retryable=false)!
+    //    Varying ONLY target recipient (2 -> 3) under same D.2 key MUST return Conflict (4) with
+    //    zero event at 3 (`fos-q9ba0` AC #4)!
+    let lost_key = D2AdmissionKey {
+        client_msg_key: 78,
+        ..live_key
+    };
+    assert_eq!(
+        rt.submit_mail_d2(lost_key, 1, 3, args_a, false, true, &mut alloc),
+        Ok(AdmissionReply::UnknownOutcome {
+            probe_ref: 1,
+            wrote_unknown: true,
+            retryable: false,
+            exit_code: 11,
+        })
+    );
+    assert_eq!(
+        rt.submit_mail_d2(
+            lost_key,
+            1,
+            3,
+            SemanticMailArgs {
+                recipient_principal: 3,
+                ..args_a
+            },
+            false,
+            false,
+            &mut alloc
+        ),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(rt.poll_inbox_from_cursor(3, &mut alloc).unwrap().len(), 0);
+    assert_eq!(
+        rt.query_admission_by_key(lost_key, 1, 3),
+        Ok(Some(AdmissionReply::UnknownOutcome {
+            probe_ref: 1,
+            wrote_unknown: true,
+            retryable: false,
+            exit_code: 11,
+        }))
+    );
+
+    // 3b. Independent sender (4) with EQUAL local key (77) and identical body retains its own
+    //     valid operation; recipient 3 gets event_seq=1, and exchanging receipts between (1->2)
+    //     and (4->3) fails closed even when body hashes match (`fos-q9ba0` AC #4)!
+    rt.register_mailbox(4, 2, ContactPolicy::Open, &mut alloc)
+        .unwrap();
+    let indep_key = D2AdmissionKey {
+        principal: 4,
+        ..live_key
+    };
+    let args_indep = SemanticMailArgs {
+        recipient_principal: 3,
+        ..args_a
+    };
+    assert_eq!(
+        rt.submit_mail_d2(indep_key, 4, 3, args_indep, true, false, &mut alloc),
+        Ok(AdmissionReply::AcceptedFresh {
+            event_seq: 1,
+            archive_pending: true,
+            exit_code: 12,
+        })
+    );
+    assert_eq!(rt.pending_archive_count(), 2);
+    assert_eq!(rt.verify_receipt_binding(live_key, 2, 2), Ok(()));
+    assert_eq!(rt.verify_receipt_binding(indep_key, 3, 1), Ok(()));
+    assert_eq!(
+        rt.verify_receipt_binding(live_key, 3, 1),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(
+        rt.verify_receipt_binding(indep_key, 2, 2),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(rt.complete_pending_archive(indep_key), Ok(1));
+    assert_eq!(rt.pending_archive_count(), 1);
+
+    // 4. Compaction retains BOTH unresolved (`Pending`, `UnknownOutcome`) entries and terminal
+    //    entries above watermark!
+    let compacted = rt.compact_admissions(10);
+    assert!(compacted >= 1, "terminal entries <= watermark may compact");
+    assert!(rt.query_admission_by_key(live_key, 1, 3).unwrap().is_some());
+    assert!(rt.query_admission_by_key(lost_key, 1, 3).unwrap().is_some());
+
+    // 5. Bounded archive repair promotes Pending (12) -> TerminalCommitted (0) with zero dup event;
+    //    terminal replay rechecks current disclosure rights (clearance=3 ok; clearance=1 withheld)!
+    assert_eq!(rt.complete_pending_archive(live_key), Ok(2));
+    assert_eq!(rt.event_count(), 3);
+    assert_eq!(
+        rt.query_admission_by_key(live_key, 1, 3),
+        Ok(Some(AdmissionReply::TerminalReplay {
+            db_receipt_seq: 2,
+            recipient_principal: 2,
+            label: 2,
+            body_hash: 0xABCD,
+            replayed: true,
+            exit_code: 0,
+        }))
+    );
+    assert_eq!(
+        rt.query_admission_by_key(live_key, 1, 1),
+        Ok(Some(AdmissionReply::TerminalReplayDisclosureWithheld {
+            db_receipt_seq: 2,
+            replayed: true,
+            withheld: true,
+            exit_code: 5,
+        }))
+    );
+
+    // 5b. Restart (`reboot()`) preserves durable D.2 admission dispositions (Terminal + Pending +
+    //     UnknownOutcome) and conflict protection across recipients!
+    let pending_key = D2AdmissionKey {
+        client_msg_key: 79,
+        ..live_key
+    };
+    assert_eq!(
+        rt.submit_mail_d2(pending_key, 1, 3, args_a, true, false, &mut alloc),
+        Ok(AdmissionReply::AcceptedFresh {
+            event_seq: 3,
+            archive_pending: true,
+            exit_code: 12,
+        })
+    );
+    assert_eq!(rt.reboot(), 2);
+    assert_eq!(
+        rt.query_admission_by_key(pending_key, 1, 3),
+        Ok(Some(AdmissionReply::Pending {
+            db_receipt_seq: 3,
+            recipient_principal: 2,
+            exit_code: 12,
+        }))
+    );
+    assert_eq!(
+        rt.query_admission_by_key(lost_key, 1, 3),
+        Ok(Some(AdmissionReply::UnknownOutcome {
+            probe_ref: 1,
+            wrote_unknown: true,
+            retryable: false,
+            exit_code: 11,
+        }))
+    );
+    assert_eq!(
+        rt.submit_mail_d2(
+            pending_key,
+            1,
+            3,
+            SemanticMailArgs {
+                recipient_principal: 3,
+                ..args_a
+            },
+            true,
+            false,
+            &mut alloc
+        ),
+        Err(MailLeaseError::AdmissionConflict)
+    );
+    assert_eq!(rt.complete_pending_archive(pending_key), Ok(3));
+    assert_eq!(rt.event_count(), 4);
+
+    // 6. Bounded admission store refuses fresh admission BEFORE dropping required duplicate protection!
+    let current_adms = rt.admission_count();
+    rt.set_max_admission_entries(Some(current_adms));
+    let fresh_key = D2AdmissionKey {
+        client_msg_key: 99,
+        ..live_key
+    };
+    assert_eq!(
+        rt.submit_mail_d2(fresh_key, 1, 3, args_a, false, false, &mut alloc),
+        Err(MailLeaseError::AdmissionStoreFull)
+    );
+    assert_eq!(MailLeaseError::AdmissionStoreFull.exit_code(), 6);
+    rt.set_max_admission_entries(None);
+
+    // 7. Principal revocation blocks subsequent replay and fresh sends!
+    rt.revoke_principal(1, &mut alloc).unwrap();
+    assert_eq!(
+        rt.query_admission_by_key(live_key, 1, 3),
+        Err(MailLeaseError::PrincipalRevoked)
+    );
+    assert_eq!(
+        rt.submit_mail_d2(fresh_key, 1, 3, args_a, false, false, &mut alloc),
+        Err(MailLeaseError::PrincipalRevoked)
+    );
+
     // `acquire_lease` on OOM must NOT leak `next_lease_id` or `next_fence_token`, and
     // overflowing `now_tick + ttl_ticks` must fail closed instead of minting an expired lease!
     rt.bind_path_alias(0x5555, 55, &mut alloc).unwrap();
