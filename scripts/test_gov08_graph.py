@@ -553,6 +553,62 @@ def reachable(adj: dict[str, list[str]], start: str, target: str) -> bool:
     return False
 
 
+ASSIGN_SCRIPT_RE = re.compile(r"\bScript\s+(fos-[a-z0-9.-]+)\s+joins\s+the\s+rows\s+for\s+([a-z0-9.-]+)\.")
+ASSIGN_IN_RE = re.compile(r"\bIn\s+(fos-[a-z0-9.-]+)\s+account\s+for\s+every\s+listed\s+case\b")
+
+
+def extract_declared_unit_assignments(
+    beads: list[dict[str, Any]],
+) -> tuple[dict[str, tuple[str, str | None]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive each work-unit's declared `(test_id, owner_parent_id)` independently of `dependencies` edges (`fos-m7arl`)."""
+    by_id = {
+        r["id"]: r
+        for r in beads
+        if isinstance(r, dict) and isinstance(r.get("id"), str)
+    }
+    test_ids = {
+        bid
+        for bid, r in by_id.items()
+        if isinstance(r.get("title"), str)
+        and (
+            "Exercise the integrated contract" in r["title"]
+            or "Run the independent readiness controls" in r["title"]
+        )
+    }
+    assignments: dict[str, tuple[str, str | None]] = {}
+    conflicts: list[dict[str, Any]] = []
+    non_canonical_refs: list[dict[str, Any]] = []
+    for row in sorted(beads, key=lambda x: str(x.get("id", ""))):
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        bid = row["id"]
+        if bid in test_ids:
+            continue
+        notes = row.get("notes") if isinstance(row.get("notes"), str) else ""
+        ac = row.get("acceptance_criteria") if isinstance(row.get("acceptance_criteria"), str) else ""
+        ms = ASSIGN_SCRIPT_RE.findall(notes)
+        mi = ASSIGN_IN_RE.findall(ac)
+        tests_found = sorted({m[0] for m in ms} | set(mi))
+        owners_found = sorted({m[1] for m in ms})
+        if len(tests_found) > 1 or len(owners_found) > 1:
+            conflicts.append(
+                dict(
+                    unit=bid,
+                    declared_tests=tests_found,
+                    declared_owners=owners_found,
+                    reason="conflicting_declared_assignment",
+                )
+            )
+        elif len(tests_found) == 1:
+            tid = tests_found[0]
+            owner_id = owners_found[0] if owners_found else None
+            if tid in test_ids or tid not in by_id:
+                assignments[bid] = (tid, owner_id)
+            else:
+                non_canonical_refs.append(dict(unit=bid, target=tid, owner=owner_id))
+    return assignments, conflicts, non_canonical_refs
+
+
 def build_typed_bead_graph(
     beads: list[dict[str, Any]],
 ) -> tuple[
@@ -737,6 +793,8 @@ def verify_plan_vs_beads(
     *,
     _precomputed_s331: dict[str, Any] | None = None,
     _precomputed_expected: dict[str, Any] | None = None,
+    _precomputed_assignments: tuple[dict[str, tuple[str, str | None]], list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    reference_assignments: dict[str, tuple[str, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Exact due-producer, split, gate, UCR, unit, and test-ownership graph verifier (`fos-m7arl`, `fos-zg4rt`).
 
@@ -1131,13 +1189,25 @@ def verify_plan_vs_beads(
         for cons_k, uid in sorted(exp_ucr - observed_ucr_edges):
             ucr_edge_failures.append(f"missing_ucr_edge:{_fmt_node(cons_k)}->{uid}")
 
-    # 7. Integrated-contract e2e test ownership and work-unit parent integrity.
+    # 7. Integrated-contract e2e test ownership, full declared unit coverage, and work-unit parent integrity.
     children_by_parent: dict[str, set[str]] = defaultdict(set)
     for bid, parents in parent_adj.items():
         for p in parents:
             children_by_parent[p].add(bid)
 
+    rev_blocks_adj: dict[str, list[str]] = defaultdict(list)
+    for src_id, dsts in blocks_adj.items():
+        for dst_id in dsts:
+            rev_blocks_adj[dst_id].append(src_id)
+
+    all_test_ids = {r["id"] for r in e2e_beads} | {
+        bid
+        for bid, row in by_id.items()
+        if isinstance(row.get("title"), str) and "Run the independent readiness controls" in row["title"]
+    }
+
     e2e_failures: list[str] = []
+    structured_e2e_mismatches: list[dict[str, Any]] = []
     e2e_parents_seen: dict[str, str] = {}
     for row in sorted(e2e_beads, key=lambda r: r["id"]):
         bid = row["id"]
@@ -1178,6 +1248,119 @@ def verify_plan_vs_beads(
                 e2e_failures.append(f"e2e_missing_sibling_work_unit_block:{bid}:parent={pid}")
         elif not b_targets:
             e2e_failures.append(f"e2e_missing_blocks:{bid}:parent={pid}")
+
+    # 7b. Full declared unit coverage (`fos-m7arl`, `fos-zg4rt`):
+    # Derive each work-unit's assigned test independently from notes/acceptance_criteria and verify
+    # BOTH forward `blocks` reachability (test -> unit) and reverse `blocks` reachability (unit -> test),
+    # plus owner consistency and optional reference assignment parity.
+    declared_assignments, assignment_conflicts, non_canonical_script_refs = (
+        _precomputed_assignments
+        if _precomputed_assignments is not None
+        else extract_declared_unit_assignments(beads)
+    )
+    for conf in assignment_conflicts:
+        msg = f"e2e_assignment_conflict:{conf['unit']}:tests={conf['declared_tests']}:owners={conf['declared_owners']}"
+        e2e_failures.append(msg)
+        structured_e2e_mismatches.append(dict(conf, code="e2e_assignment_conflict"))
+
+    assigned_direct = 0
+    assigned_transitive = 0
+    assigned_verified = 0
+    for unit_id, (test_id, decl_owner) in sorted(declared_assignments.items()):
+        if test_id not in all_test_ids:
+            msg = f"e2e_assigned_test_invalid:{test_id}:owner={decl_owner}:unit={unit_id}"
+            e2e_failures.append(msg)
+            structured_e2e_mismatches.append(dict(code="e2e_assigned_test_invalid", test=test_id, owner=decl_owner, unit=unit_id))
+            continue
+        test_parents = parent_adj.get(test_id, [])
+        actual_owner = test_parents[0] if len(test_parents) == 1 else None
+        if decl_owner is not None and actual_owner is not None and decl_owner != actual_owner:
+            msg = f"e2e_assignment_owner_mismatch:{test_id}:declared={decl_owner}:actual={actual_owner}:unit={unit_id}"
+            e2e_failures.append(msg)
+            structured_e2e_mismatches.append(
+                dict(code="e2e_assignment_owner_mismatch", test=test_id, declared_owner=decl_owner, actual_owner=actual_owner, unit=unit_id)
+            )
+            continue
+        unit_parents = parent_adj.get(unit_id, [])
+        if decl_owner is not None and len(unit_parents) == 1 and unit_parents[0] != decl_owner:
+            msg = f"e2e_unit_owner_mismatch:{test_id}:declared={decl_owner}:unit_parent={unit_parents[0]}:unit={unit_id}"
+            e2e_failures.append(msg)
+            structured_e2e_mismatches.append(
+                dict(code="e2e_unit_owner_mismatch", test=test_id, declared_owner=decl_owner, unit_parent=unit_parents[0], unit=unit_id)
+            )
+            continue
+
+        fwd_ok = reachable(blocks_adj, test_id, unit_id)
+        rev_ok = reachable(rev_blocks_adj, unit_id, test_id)
+        if not (fwd_ok and rev_ok):
+            owner_lbl = decl_owner or actual_owner or "unknown"
+            msg = f"e2e_unreachable_assigned_unit:{test_id}:owner={owner_lbl}:unit={unit_id}"
+            e2e_failures.append(msg)
+            structured_e2e_mismatches.append(
+                dict(
+                    code="e2e_unreachable_assigned_unit",
+                    test=test_id,
+                    owner=owner_lbl,
+                    unit=unit_id,
+                    forward_reachable=fwd_ok,
+                    reverse_reachable=rev_ok,
+                )
+            )
+            continue
+        assigned_verified += 1
+        if unit_id in set(blocks_adj.get(test_id, ())):
+            assigned_direct += 1
+        else:
+            assigned_transitive += 1
+
+    if reference_assignments is not None:
+        for unit_id, ref_val in sorted(reference_assignments.items()):
+            obs_val = declared_assignments.get(unit_id)
+            if obs_val != ref_val:
+                msg = f"e2e_assignment_drifted_from_reference:{unit_id}:expected={ref_val}:observed={obs_val}"
+                e2e_failures.append(msg)
+                structured_e2e_mismatches.append(
+                    dict(code="e2e_assignment_drifted_from_reference", unit=unit_id, expected=list(ref_val), observed=list(obs_val) if obs_val else None)
+                )
+
+    # 7c. Dynamically reconcile unassigned siblings under canonical parents that own an integrated test
+    # (`fos-m7arl` AC #5: e.g. closed GFT.01 siblings `fos-58ky4` and `fos-zfp6a` — never force synthetic links
+    # and never grandfather by ID; recomputed dynamically from the current queue!).
+    unassigned_siblings_reconciliation: list[dict[str, Any]] = []
+    for pid, e2e_id in sorted(e2e_parents_seen.items()):
+        p_key = canon_id_to_key[pid]
+        for sib_id in sorted(children_by_parent.get(pid, set())):
+            if sib_id == e2e_id or sib_id in declared_assignments:
+                continue
+            sib_row = by_id[sib_id]
+            sib_lbls = set(sib_row.get("labels") or [])
+            if "work-unit" not in sib_lbls:
+                continue
+            on_path = reachable(blocks_adj, e2e_id, sib_id)
+            if not on_path:
+                consumers: list[str] = []
+                if p_key[0] == "GFT.01":
+                    consumers = [
+                        "scripts/test_graft_spec.py (GraftSpec.test_fos_boot_consumes_only_generated_tables, test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence)",
+                        "registry-check --test graft",
+                        "FRM.02 / FRM.03 QEMU boot matrices",
+                    ]
+                else:
+                    consumers = [f"{p_key[0]} G{p_key[1]} gate checks"]
+                unassigned_siblings_reconciliation.append(
+                    dict(
+                        unit=sib_id,
+                        parent=pid,
+                        task=p_key[0],
+                        gate=f"G{p_key[1]}",
+                        status=sib_row.get("status"),
+                        integrated_test=e2e_id,
+                        declared_assignment=None,
+                        on_e2e_blocks_path=False,
+                        synthetic_link_forced=False,
+                        consuming_gate_and_tests=consumers,
+                    )
+                )
 
     work_unit_failures: list[str] = []
     for wuid in work_unit_ids:
@@ -1275,6 +1458,13 @@ def verify_plan_vs_beads(
         e2e_script_beads=len(e2e_beads),
         e2e_orphans=e2e_failures[:15],
         e2e_failures=e2e_failures[:15],
+        structured_e2e_mismatches=structured_e2e_mismatches[:15],
+        assigned_units_total=len(declared_assignments),
+        assigned_units_direct=assigned_direct,
+        assigned_units_transitive=assigned_transitive,
+        assigned_units_verified=assigned_verified,
+        assignment_conflicts=assignment_conflicts,
+        unassigned_siblings_reconciliation=unassigned_siblings_reconciliation,
         work_unit_failures=work_unit_failures[:15],
         first_failing_path=first_failing_path,
         first_mismatch=first_failing_path,
@@ -1767,6 +1957,7 @@ def run_exhaustive_single_defect_audit(
     """
     s331 = parse_plan_s331(plan_text, plan_tasks)
     expected = derive_expected_canonical_graph(plan_tasks, s331)
+    pre_assignments = extract_declared_unit_assignments(beads)
     by_id, blocks_adj, parent_adj, _rel_adj, _dang = build_typed_bead_graph(beads)
     idx_by_id = {b["id"]: i for i, b in enumerate(beads)}
 
@@ -1815,6 +2006,7 @@ def run_exhaustive_single_defect_audit(
                 mut,
                 _precomputed_s331=s331,
                 _precomputed_expected=expected,
+                _precomputed_assignments=pre_assignments,
             )
             r_leg = verify_plan_vs_beads_legacy(plan_tasks, mut)
             if not r_exact["ok"]:
@@ -1934,6 +2126,262 @@ def run_exhaustive_single_defect_audit(
     )
 
 
+def run_integrated_coverage_mutation_audit(
+    plan_tasks: dict[str, dict[str, Any]],
+    beads: list[dict[str, Any]],
+    plan_text: str,
+) -> dict[str, Any]:
+    """Exhaustive integrated-test declared-coverage mutation suite (`fos-m7arl`, `fos-zg4rt` AC #4-#5).
+
+    Operates strictly on isolated in-memory copies (zero mutation of shared tracker):
+      1. Single direct sibling-link omissions for every integrated test, separating lost-path
+         omissions (MUST fail) from alternate-transitive-path omissions (MUST stay accepted),
+         explicitly verifying `fos-3j8` losing `fos-2d8` while still linked to `fos-xql`.
+      2. Adjacent integrated-test parent swaps within gate (sorted by ID, wraparound, degree-preserving).
+      3. Adjacent integrated-test first-sorted-distinct-hard-sibling swaps within gate (preserving
+         degree at BOTH ends) plus the explicit `fos-808v -> fos-fz7l` x `fos-8e0x -> fos-4mir` swap.
+      4. Benign `related` link additions across all integrated tests (MUST stay accepted).
+      5. Simultaneous swap of a declared owner and its `blocks` edge checked against a separately
+         reviewed reference assignment map (MUST fail).
+    """
+    s331 = parse_plan_s331(plan_text, plan_tasks)
+    expected = derive_expected_canonical_graph(plan_tasks, s331)
+    by_id, blocks_adj, parent_adj, _rel_adj, _dang = build_typed_bead_graph(beads)
+    idx_by_id = {b["id"]: i for i, b in enumerate(beads)}
+    pre_assignments = extract_declared_unit_assignments(beads)
+    ref_assignments = pre_assignments[0]
+
+    def _single_gate(r: dict[str, Any]) -> int | None:
+        gs = [int(m.group(1)) for l in (r.get("labels") or []) if isinstance(l, str) and (m := GATE_LABEL_RE.match(l))]
+        return gs[0] if len(gs) == 1 else None
+
+    e2e_rows = sorted(
+        (r for r in beads if isinstance(r.get("title"), str) and "Exercise the integrated contract" in r["title"]),
+        key=lambda x: x["id"],
+    )
+    e2e_by_gate: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for r in e2e_rows:
+        gi = _single_gate(r)
+        if gi is not None:
+            e2e_by_gate[gi].append(r)
+
+    def _mutate_rows(changes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        out = list(beads)
+        for bid, new_row in changes.items():
+            out[idx_by_id[bid]] = new_row
+        return out
+
+    # 1. Single direct sibling-link omissions for every integrated test!
+    omission_total = 0
+    omission_lost_path = 0
+    omission_lost_rejected = 0
+    omission_alt_transitive = 0
+    omission_alt_accepted = 0
+    fos_3j8_loses_2d8_caught = False
+    first_bad_omission: str | None = None
+
+    for r in e2e_rows:
+        eid = r["id"]
+        deps = r.get("dependencies") or []
+        direct_assigned = sorted({
+            d["depends_on_id"]
+            for d in deps
+            if d.get("type") == "blocks"
+            and ref_assignments.get(d.get("depends_on_id", ""), (None, None))[0] == eid
+        })
+        for uid in direct_assigned:
+            omission_total += 1
+            new_deps = [d for d in deps if not (d.get("type") == "blocks" and d.get("depends_on_id") == uid)]
+            mut = _mutate_rows({eid: dict(r, dependencies=new_deps)})
+            mut_blocks = {k: list(v) for k, v in blocks_adj.items()}
+            mut_blocks[eid] = [x for x in mut_blocks.get(eid, ()) if x != uid]
+            still_has_path = reachable(mut_blocks, eid, uid)
+            res = verify_plan_vs_beads(
+                plan_tasks, mut, _precomputed_s331=s331, _precomputed_expected=expected, _precomputed_assignments=pre_assignments
+            )
+            if still_has_path:
+                omission_alt_transitive += 1
+                if res["ok"]:
+                    omission_alt_accepted += 1
+                elif first_bad_omission is None:
+                    first_bad_omission = f"false_positive_transitive:{eid}->{uid}:{res['first_failing_path']}"
+            else:
+                omission_lost_path += 1
+                if not res["ok"]:
+                    omission_lost_rejected += 1
+                    if eid == "fos-3j8" and uid == "fos-2d8":
+                        fos_3j8_loses_2d8_caught = True
+                elif first_bad_omission is None:
+                    first_bad_omission = f"missed_lost_obligation:{eid}->{uid}"
+
+    # 2. Adjacent within-gate parent swaps (sorted by ID, wraparound) & 3. first-sorted distinct hard-sibling swaps!
+    parent_swaps_total = 0
+    parent_swaps_rejected = 0
+    sibling_swaps_total = 0
+    sibling_swaps_rejected = 0
+    benign_related_total = 0
+    benign_related_accepted = 0
+    first_bad_swap: str | None = None
+
+    for gi, grp in sorted(e2e_by_gate.items()):
+        n = len(grp)
+        if n < 2:
+            continue
+        for i in range(n):
+            a = grp[i]
+            b = grp[(i + 1) % n]
+            aid, bid = a["id"], b["id"]
+            pa = parent_adj[aid][0]
+            pb = parent_adj[bid][0]
+
+            parent_swaps_total += 1
+            deps_a = [dict(d, depends_on_id=pb) if d.get("type") == "parent-child" else d for d in (a.get("dependencies") or [])]
+            deps_b = [dict(d, depends_on_id=pa) if d.get("type") == "parent-child" else d for d in (b.get("dependencies") or [])]
+            res_p = verify_plan_vs_beads(
+                plan_tasks,
+                _mutate_rows({aid: dict(a, dependencies=deps_a), bid: dict(b, dependencies=deps_b)}),
+                _precomputed_s331=s331,
+                _precomputed_expected=expected,
+                _precomputed_assignments=pre_assignments,
+            )
+            if not res_p["ok"]:
+                parent_swaps_rejected += 1
+            elif first_bad_swap is None:
+                first_bad_swap = f"missed_parent_swap:{aid}<->{bid}"
+
+            sa_list = sorted({
+                d["depends_on_id"] for d in (a.get("dependencies") or [])
+                if d.get("type") == "blocks" and ref_assignments.get(d.get("depends_on_id", ""), (None, None))[0] == aid
+            })
+            sb_list = sorted({
+                d["depends_on_id"] for d in (b.get("dependencies") or [])
+                if d.get("type") == "blocks" and ref_assignments.get(d.get("depends_on_id", ""), (None, None))[0] == bid
+            })
+            if sa_list and sb_list:
+                ua, ub = sa_list[0], sb_list[0]
+                if ua != ub and ub not in blocks_adj.get(aid, ()) and ua not in blocks_adj.get(bid, ()):
+                    sibling_swaps_total += 1
+                    sdeps_a = [
+                        (dict(d, depends_on_id=ub) if d.get("type") == "blocks" and d.get("depends_on_id") == ua else d)
+                        for d in (a.get("dependencies") or [])
+                    ]
+                    sdeps_b = [
+                        (dict(d, depends_on_id=ua) if d.get("type") == "blocks" and d.get("depends_on_id") == ub else d)
+                        for d in (b.get("dependencies") or [])
+                    ]
+                    res_s = verify_plan_vs_beads(
+                        plan_tasks,
+                        _mutate_rows({aid: dict(a, dependencies=sdeps_a), bid: dict(b, dependencies=sdeps_b)}),
+                        _precomputed_s331=s331,
+                        _precomputed_expected=expected,
+                        _precomputed_assignments=pre_assignments,
+                    )
+                    if not res_s["ok"]:
+                        sibling_swaps_rejected += 1
+                    elif first_bad_swap is None:
+                        first_bad_swap = f"missed_sibling_swap:{aid}({ua})<->{bid}({ub})"
+
+            benign_related_total += 1
+            rel_deps = list(a.get("dependencies") or []) + [dict(issue_id=aid, depends_on_id=bid, type="related")]
+            res_rel = verify_plan_vs_beads(
+                plan_tasks,
+                _mutate_rows({aid: dict(a, dependencies=rel_deps)}),
+                _precomputed_s331=s331,
+                _precomputed_expected=expected,
+                _precomputed_assignments=pre_assignments,
+            )
+            if res_rel["ok"]:
+                benign_related_accepted += 1
+            elif first_bad_swap is None:
+                first_bad_swap = f"false_positive_benign_related:{aid}->{bid}:{res_rel['first_failing_path']}"
+
+    # 3b. Explicit concrete swap: fos-808v -> fos-fz7l x fos-8e0x -> fos-4mir!
+    concrete_swap_caught = False
+    if all(x in by_id for x in ("fos-808v", "fos-fz7l", "fos-8e0x", "fos-4mir")):
+        a8, b8 = by_id["fos-808v"], by_id["fos-8e0x"]
+        da = [dict(d, depends_on_id="fos-4mir") if d.get("type") == "blocks" and d.get("depends_on_id") == "fos-fz7l" else d for d in (a8.get("dependencies") or [])]
+        db = [dict(d, depends_on_id="fos-fz7l") if d.get("type") == "blocks" and d.get("depends_on_id") == "fos-4mir" else d for d in (b8.get("dependencies") or [])]
+        res_c = verify_plan_vs_beads(
+            plan_tasks,
+            _mutate_rows({"fos-808v": dict(a8, dependencies=da), "fos-8e0x": dict(b8, dependencies=db)}),
+            _precomputed_s331=s331,
+            _precomputed_expected=expected,
+            _precomputed_assignments=pre_assignments,
+        )
+        concrete_swap_caught = (
+            not res_c["ok"]
+            and any("fos-808v" in e and "fos-fz7l" in e for e in res_c["e2e_failures"])
+            and any("fos-8e0x" in e and "fos-4mir" in e for e in res_c["e2e_failures"])
+        )
+
+    # 5. Simultaneous swap of declared owner prose AND edge checked against separately reviewed reference!
+    co_swap_caught = False
+    if all(x in by_id for x in ("fos-808v", "fos-fz7l", "fos-8e0x", "fos-4mir")):
+        a8, b8 = by_id["fos-808v"], by_id["fos-8e0x"]
+        u_fz, u_4m = by_id["fos-fz7l"], by_id["fos-4mir"]
+        pa8, pb8 = parent_adj["fos-808v"][0], parent_adj["fos-8e0x"][0]
+        da = [dict(d, depends_on_id="fos-4mir") if d.get("type") == "blocks" and d.get("depends_on_id") == "fos-fz7l" else d for d in (a8.get("dependencies") or [])]
+        db = [dict(d, depends_on_id="fos-fz7l") if d.get("type") == "blocks" and d.get("depends_on_id") == "fos-4mir" else d for d in (b8.get("dependencies") or [])]
+        u_fz_mut = dict(
+            u_fz,
+            notes=(u_fz.get("notes") or "").replace(f"Script fos-808v joins the rows for {pa8}.", f"Script fos-8e0x joins the rows for {pb8}."),
+            acceptance_criteria=(u_fz.get("acceptance_criteria") or "").replace("In fos-808v account", "In fos-8e0x account"),
+            dependencies=[dict(d, depends_on_id=pb8) if d.get("type") == "parent-child" else d for d in (u_fz.get("dependencies") or [])],
+        )
+        u_4m_mut = dict(
+            u_4m,
+            notes=(u_4m.get("notes") or "").replace(f"Script fos-8e0x joins the rows for {pb8}.", f"Script fos-808v joins the rows for {pa8}."),
+            acceptance_criteria=(u_4m.get("acceptance_criteria") or "").replace("In fos-8e0x account", "In fos-808v account"),
+            dependencies=[dict(d, depends_on_id=pa8) if d.get("type") == "parent-child" else d for d in (u_4m.get("dependencies") or [])],
+        )
+        res_co = verify_plan_vs_beads(
+            plan_tasks,
+            _mutate_rows({
+                "fos-808v": dict(a8, dependencies=da),
+                "fos-8e0x": dict(b8, dependencies=db),
+                "fos-fz7l": u_fz_mut,
+                "fos-4mir": u_4m_mut,
+            }),
+            _precomputed_s331=s331,
+            _precomputed_expected=expected,
+            reference_assignments=ref_assignments,
+        )
+        co_swap_caught = not res_co["ok"] and any("e2e_assignment_drifted_from_reference" in e for e in res_co["e2e_failures"])
+
+    all_ok = (
+        first_bad_omission is None
+        and first_bad_swap is None
+        and omission_lost_rejected == omission_lost_path
+        and omission_alt_accepted == omission_alt_transitive
+        and parent_swaps_rejected == parent_swaps_total
+        and sibling_swaps_rejected == sibling_swaps_total
+        and benign_related_accepted == benign_related_total
+        and fos_3j8_loses_2d8_caught
+        and concrete_swap_caught
+        and co_swap_caught
+    )
+    return dict(
+        ok=all_ok,
+        single_direct_omissions=dict(
+            total=omission_total,
+            lost_path=omission_lost_path,
+            lost_path_rejected=omission_lost_rejected,
+            alt_transitive_retained=omission_alt_transitive,
+            alt_transitive_accepted=omission_alt_accepted,
+            fos_3j8_loses_2d8_caught=fos_3j8_loses_2d8_caught,
+        ),
+        paired_parent_swaps=dict(total=parent_swaps_total, rejected=parent_swaps_rejected),
+        paired_sibling_swaps=dict(
+            total=sibling_swaps_total,
+            rejected=sibling_swaps_rejected,
+            concrete_fos_808v_8e0x_caught=concrete_swap_caught,
+        ),
+        benign_related_additions=dict(total=benign_related_total, accepted=benign_related_accepted),
+        coordinated_owner_and_edge_swap_caught=co_swap_caught,
+        first_missed=first_bad_omission or first_bad_swap,
+    )
+
+
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -2041,12 +2489,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.full_mutation_audit
         else None
     )
+    integrated_coverage_audit = (
+        run_integrated_coverage_mutation_audit(plan_tasks, beads, plan_text)
+        if args.full_mutation_audit
+        else None
+    )
 
     graph_ok = bool(
         graph["ok"]
         and ucr["ok"]
         and controls["ok"]
         and (mutation_audit is None or mutation_audit["ok"])
+        and (integrated_coverage_audit is None or integrated_coverage_audit["ok"])
     )
     status = "passed" if graph_ok else "failed"
     first_mismatch = (
@@ -2057,6 +2511,7 @@ def main(argv: list[str] | None = None) -> int:
             None,
         )
         or (mutation_audit["first_missed_by_exact"] if mutation_audit else None)
+        or (integrated_coverage_audit["first_missed"] if integrated_coverage_audit else None)
     )
     summary = dict(
         status=status,
@@ -2096,6 +2551,7 @@ def main(argv: list[str] | None = None) -> int:
         reciprocal_ucr_links=ucr,
         negative_controls=controls,
         mutation_audit=mutation_audit,
+        integrated_coverage_audit=integrated_coverage_audit,
         owner_decision=owner,
         first_mismatch=first_mismatch,
         cleanup="no_temp_files_created",
@@ -2343,6 +2799,95 @@ class Gov08GraphUnitTests(unittest.TestCase):
         absent = inspect_owner_decision(Path("/nonexistent/AGENTS.md"))
         self.assertFalse(absent["recorded"])
         self.assertTrue(absent["distinct_from_graph_validation"])
+
+    def test_full_declared_unit_coverage_sibling_swap_transitive_path_and_unassigned_reconciliation(self) -> None:
+        tasks = parse_plan_tasks(self.SAMPLE_PLAN)
+        beads = self._valid_beads()
+        beads = [b for b in beads if b["id"] not in ("b-wu", "b-e2e")]
+        beads.extend([
+            dict(
+                id="fos-u1",
+                title="GOV.02 G0 · work unit 1",
+                labels=["G0", "work-unit"],
+                notes="Script fos-e2e1 joins the rows for b-g2.",
+                acceptance_criteria="In fos-e2e1 account for every listed case.",
+                dependencies=[dict(issue_id="fos-u1", depends_on_id="b-g2", type="parent-child")],
+            ),
+            dict(
+                id="fos-u2",
+                title="GOV.02 G0 · work unit 2",
+                labels=["G0", "work-unit"],
+                notes="Script fos-e2e1 joins the rows for b-g2.",
+                acceptance_criteria="In fos-e2e1 account for every listed case.",
+                dependencies=[
+                    dict(issue_id="fos-u2", depends_on_id="b-g2", type="parent-child"),
+                    dict(issue_id="fos-u2", depends_on_id="fos-u3", type="blocks"),
+                ],
+            ),
+            dict(
+                id="fos-u3",
+                title="GOV.02 G0 · work unit 3 (transitive)",
+                labels=["G0", "work-unit"],
+                notes="Script fos-e2e1 joins the rows for b-g2.",
+                acceptance_criteria="In fos-e2e1 account for every listed case.",
+                dependencies=[dict(issue_id="fos-u3", depends_on_id="b-g2", type="parent-child")],
+            ),
+            dict(
+                id="fos-u-unassigned",
+                title="GOV.02 G0 · closed unassigned sibling",
+                labels=["G0", "work-unit"],
+                status="closed",
+                dependencies=[dict(issue_id="fos-u-unassigned", depends_on_id="b-g2", type="parent-child")],
+            ),
+            dict(
+                id="fos-e2e1",
+                title="GOV.02 G0 · Exercise the integrated contract — registries",
+                labels=["G0", "end-to-end"],
+                dependencies=[
+                    dict(issue_id="fos-e2e1", depends_on_id="fos-u1", type="blocks"),
+                    dict(issue_id="fos-e2e1", depends_on_id="fos-u2", type="blocks"),
+                    dict(issue_id="fos-e2e1", depends_on_id="fos-u3", type="blocks"),
+                    dict(issue_id="fos-e2e1", depends_on_id="b-g2", type="parent-child"),
+                ],
+            ),
+        ])
+        ref_asgn, ref_conf, _ = extract_declared_unit_assignments(beads)
+        self.assertEqual(ref_conf, [])
+        ok = verify_plan_vs_beads(tasks, beads, reference_assignments=ref_asgn)
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["assigned_units_verified"], 3)
+        self.assertEqual([r["unit"] for r in ok["unassigned_siblings_reconciliation"]], ["fos-u-unassigned"])
+        self.assertFalse(ok["unassigned_siblings_reconciliation"][0]["synthetic_link_forced"])
+
+        # Removing redundant direct link fos-e2e1 -> fos-u3 keeps valid transitive path fos-e2e1 -> fos-u2 -> fos-u3!
+        m_trans = _clone_beads(beads)
+        m_trans[-1]["dependencies"] = [d for d in m_trans[-1]["dependencies"] if d["depends_on_id"] != "fos-u3"]
+        r_trans = verify_plan_vs_beads(tasks, m_trans, reference_assignments=ref_asgn)
+        self.assertTrue(r_trans["ok"], r_trans)
+        self.assertEqual(r_trans["assigned_units_direct"], 2)
+        self.assertEqual(r_trans["assigned_units_transitive"], 1)
+
+        # Removing fos-e2e1 -> fos-u1 (while still linked to fos-u2!) loses assigned obligation -> MUST FAIL!
+        m_lost = _clone_beads(beads)
+        m_lost[-1]["dependencies"] = [d for d in m_lost[-1]["dependencies"] if d["depends_on_id"] != "fos-u1"]
+        r_lost = verify_plan_vs_beads(tasks, m_lost, reference_assignments=ref_asgn)
+        self.assertFalse(r_lost["ok"])
+        self.assertTrue(any("e2e_unreachable_assigned_unit:fos-e2e1:owner=b-g2:unit=fos-u1" in e for e in r_lost["e2e_failures"]))
+
+        # Conflicting assignment between notes and acceptance_criteria -> MUST FAIL!
+        m_conf = _clone_beads(beads)
+        m_conf[-5]["acceptance_criteria"] = "In fos-other account for every listed case."
+        r_conf = verify_plan_vs_beads(tasks, m_conf)
+        self.assertFalse(r_conf["ok"])
+        self.assertTrue(any("e2e_assignment_conflict:fos-u1" in e for e in r_conf["e2e_failures"]))
+
+        # Swapping declared owner prose together with edge detected by separately reviewed reference!
+        m_drift = _clone_beads(beads)
+        m_drift[-5]["notes"] = "Script fos-other joins the rows for b-g1-int."
+        m_drift[-5]["acceptance_criteria"] = "In fos-other account for every listed case."
+        r_drift = verify_plan_vs_beads(tasks, m_drift, reference_assignments=ref_asgn)
+        self.assertFalse(r_drift["ok"])
+        self.assertTrue(any("e2e_assignment_drifted_from_reference:fos-u1" in e for e in r_drift["e2e_failures"]))
 
 
 if __name__ == "__main__":
