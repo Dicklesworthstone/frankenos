@@ -501,6 +501,8 @@ pub struct Claim {
     pub msix: Option<Msix>,
 }
 
+/// The MSI capability's ID (PCI Local Bus 3.0 §6.8.1).
+pub const CAP_MSI: u8 = 0x05;
 /// The MSI-X capability's ID.
 pub const CAP_MSIX: u8 = 0x11;
 /// Most entries a standard capability list can hold: one per dword from 0x40
@@ -535,7 +537,7 @@ impl Capabilities {
     }
 }
 
-/// Why [`capabilities`] or [`msix_placement`] refused a function.
+/// Why [`capabilities`], [`msi_capability`], or [`msix_placement`] refused a function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityError {
     /// A pointer, other than 0, into the 64-byte header.
@@ -553,6 +555,12 @@ pub enum CapabilityError {
     MsixOutside,
     /// The table and pending bits share bytes.
     MsixOverlap,
+    /// A second MSI capability, at this offset.
+    SecondMsi(u8),
+    /// The MSI capability at this offset runs past the 256 bytes.
+    MsiTruncated(u8),
+    /// The MSI Multiple Message Capable field encodes a reserved value (6 or 7).
+    MsiReservedCount(u8),
 }
 
 impl CapabilityError {
@@ -565,6 +573,9 @@ impl CapabilityError {
             Self::MsixBar(_) => "msix_bar",
             Self::MsixOutside => "msix_outside",
             Self::MsixOverlap => "msix_overlap",
+            Self::SecondMsi(_) => "msi_second",
+            Self::MsiTruncated(_) => "msi_truncated",
+            Self::MsiReservedCount(_) => "msi_vectors",
         }
     }
 }
@@ -704,6 +715,141 @@ fn place(bars: &[Option<Bar>; 6], word: u32, len: u32) -> Result<MsixRange, Capa
         return Err(CapabilityError::MsixOutside);
     }
     Ok(MsixRange { bar, offset, len })
+}
+
+/// A function's PCI MSI capability (`CAP_MSI = 0x05`, PCI Local Bus 3.0 §6.8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msi {
+    /// The capability's configuration offset.
+    pub at: u8,
+    /// Message control, as read.
+    pub control: u16,
+    /// Requested vector count: `1 << mmc` (`1`, `2`, `4`, `8`, `16`, or `32`).
+    pub vectors: u8,
+    /// True when bit 7 (64-bit address capable) is set.
+    pub addr64: bool,
+    /// True when bit 8 (per-vector masking capable) is set.
+    pub per_vector_mask: bool,
+    /// Message address with reserved low 2 bits masked to zero.
+    pub message_address: u64,
+    /// 16-bit message data.
+    pub message_data: u16,
+    /// Structure byte length in configuration space (`12`, `16`, `20`, or `24`).
+    pub len: u8,
+}
+
+/// Parse the unique MSI capability (`0x05`) in `caps`, if present.
+///
+/// Refuses a second MSI capability, a reserved Multiple Message Capable count
+/// (`mmc > 5`), or a structure whose required dwords run past byte 256.
+pub fn msi_capability(
+    config: &[u8; 256],
+    caps: &Capabilities,
+) -> Result<Option<Msi>, CapabilityError> {
+    let mut found = None;
+    for (at, _) in caps.iter().filter(|&(_, id)| id == CAP_MSI) {
+        if found.is_some() {
+            return Err(CapabilityError::SecondMsi(at));
+        }
+        if usize::from(at) + 12 > config.len() {
+            return Err(CapabilityError::MsiTruncated(at));
+        }
+        let control = (cfg_dword(config, at) >> 16) as u16;
+        let mmc = ((control >> 1) & 0x7) as u8;
+        if mmc > 5 {
+            return Err(CapabilityError::MsiReservedCount(at));
+        }
+        let vectors = 1u8 << mmc;
+        let addr64 = (control & (1 << 7)) != 0;
+        let per_vector_mask = (control & (1 << 8)) != 0;
+        let len: u8 = match (addr64, per_vector_mask) {
+            (false, false) => 12,
+            (true, false) => 16,
+            (false, true) => 20,
+            (true, true) => 24,
+        };
+        if usize::from(at) + usize::from(len) > config.len() {
+            return Err(CapabilityError::MsiTruncated(at));
+        }
+        let addr_lo = cfg_dword(config, at + 4) & !0x3;
+        let (addr_hi, data_off) = if addr64 {
+            (cfg_dword(config, at + 8), at + 12)
+        } else {
+            (0, at + 8)
+        };
+        let message_address = (u64::from(addr_hi) << 32) | u64::from(addr_lo);
+        let message_data = (cfg_dword(config, data_off) & 0xFFFF) as u16;
+        found = Some(Msi {
+            at,
+            control,
+            vectors,
+            addr64,
+            per_vector_mask,
+            message_address,
+            message_data,
+            len,
+        });
+    }
+    Ok(found)
+}
+
+/// Why [`allocate_vectors`] refused a vector allocation batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorAllocError<E> {
+    ZeroRequested,
+    ExceedsCapability { requested: usize, available: u16 },
+    ExceedsCapacity { requested: usize, capacity: usize },
+    Allocator(E),
+}
+
+/// Allocate `requested` interrupt vectors for an MSI or MSI-X capability
+/// supporting `available` vectors, invoking `allocate(ctx, index)` for each slot.
+///
+/// If any allocation fails partway through, every already-allocated handle is
+/// passed back to `release(ctx, v)` in reverse order before returning the error
+/// so no vector leaks.
+pub fn allocate_vectors<const N: usize, C, V: Copy, E>(
+    ctx: &mut C,
+    available: u16,
+    requested: usize,
+    mut allocate: impl FnMut(&mut C, usize) -> Result<V, E>,
+    mut release: impl FnMut(&mut C, V),
+) -> Result<([Option<V>; N], usize), VectorAllocError<E>> {
+    if requested == 0 {
+        return Err(VectorAllocError::ZeroRequested);
+    }
+    if requested > usize::from(available) {
+        return Err(VectorAllocError::ExceedsCapability {
+            requested,
+            available,
+        });
+    }
+    if requested > N {
+        return Err(VectorAllocError::ExceedsCapacity {
+            requested,
+            capacity: N,
+        });
+    }
+    let mut out = [None; N];
+    let mut allocated = 0usize;
+    while allocated < requested {
+        match allocate(ctx, allocated) {
+            Ok(v) => {
+                out[allocated] = Some(v);
+                allocated += 1;
+            }
+            Err(err) => {
+                while allocated > 0 {
+                    allocated -= 1;
+                    if let Some(v) = out[allocated].take() {
+                        release(ctx, v);
+                    }
+                }
+                return Err(VectorAllocError::Allocator(err));
+            }
+        }
+    }
+    Ok((out, allocated))
 }
 
 impl Claim {

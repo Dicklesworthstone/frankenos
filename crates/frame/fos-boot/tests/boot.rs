@@ -2110,3 +2110,96 @@ fn boot_data_write_holds_its_flush_until_the_block_is_on_disk() {
     );
     assert_eq!((failing.writes, torn.writes), (0, 0));
 }
+
+#[test]
+fn fos_bufr8_frm17_three_backend_conformance_and_seeded_divergences() {
+    use fos_frame_aarch64::seam::ArmFrameBackend;
+    use fos_frame_api::Provenance;
+    use fos_frame_api::seam::{
+        BackendKind, DivergenceReason, SEAM_VECTORS, SeamVector, SeededDefect,
+        SimulatedFrameBackend, compare_backends,
+    };
+    use fos_frame_x86_64::seam::X86FrameBackend;
+
+    // 1. Clean three-backend run: Simulated + x86_64 + aarch64 MUST agree on every
+    // supported & refused vector and classify 16K-on-x86_64 and MTE separately.
+    let mut sim = SimulatedFrameBackend::new();
+    let mut x86 = X86FrameBackend::new(Provenance::Simulated);
+    let mut arm = ArmFrameBackend::new(Provenance::Simulated);
+    let clean = compare_backends(&mut sim, &mut x86, &mut arm);
+    assert!(clean.is_conformant(), "clean report: {clean:?}");
+    assert_eq!(clean.total_vectors, SEAM_VECTORS.len());
+    assert_eq!(clean.identical_supported, 3);
+    assert_eq!(clean.identical_refused, 7);
+    assert_eq!(clean.classified_unsupported, 2);
+    assert_eq!(clean.first_divergence, None);
+
+    // 2. Seeded single-backend defects on EACH of the three backends MUST be caught
+    // at the exact first differing vector and backend.
+    let x86_wx = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut X86FrameBackend::with_seeded_defect(Provenance::Simulated, SeededDefect::AllowWx4K),
+        &mut ArmFrameBackend::new(Provenance::Simulated),
+    );
+    assert!(!x86_wx.is_conformant());
+    let div = x86_wx.first_divergence.expect("x86 wx divergence");
+    assert_eq!(div.vector, SeamVector::RefuseWx4K);
+    assert_eq!(div.right, BackendKind::X86_64);
+    assert_eq!(div.reason, DivergenceReason::BackendOutcomeMismatch);
+
+    let arm_mte = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut X86FrameBackend::new(Provenance::Simulated),
+        &mut ArmFrameBackend::with_seeded_defect(
+            Provenance::Simulated,
+            SeededDefect::ClaimMteSupported,
+        ),
+    );
+    assert!(!arm_mte.is_conformant());
+    let div = arm_mte.first_divergence.expect("arm mte divergence");
+    assert_eq!(div.vector, SeamVector::HardwareMteTagCheck);
+    assert_eq!(div.left, BackendKind::Aarch64);
+    assert_eq!(
+        div.reason,
+        DivergenceReason::UnimplementedVectorNotClassifiedUnsupported
+    );
+
+    let x86_16k = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut X86FrameBackend::with_seeded_defect(
+            Provenance::Simulated,
+            SeededDefect::Misclassify16K,
+        ),
+        &mut ArmFrameBackend::new(Provenance::Simulated),
+    );
+    assert!(!x86_16k.is_conformant());
+    let div = x86_16k.first_divergence.expect("x86 16k divergence");
+    assert_eq!(div.vector, SeamVector::Granule16KLeafRoExec);
+    assert_eq!(
+        div.reason,
+        DivergenceReason::UnimplementedVectorNotClassifiedUnsupported
+    );
+
+    let sim_own = compare_backends(
+        &mut SimulatedFrameBackend::with_seeded_defect(SeededDefect::MutateOwnershipOnRefusal),
+        &mut X86FrameBackend::new(Provenance::Simulated),
+        &mut ArmFrameBackend::new(Provenance::Simulated),
+    );
+    assert!(!sim_own.is_conformant());
+    let div = sim_own.first_divergence.expect("sim ownership divergence");
+    assert_eq!(div.vector, SeamVector::RefuseForbiddenFrameKind);
+    assert_eq!(div.reason, DivergenceReason::BackendOutcomeMismatch);
+
+    let arm_gw = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut X86FrameBackend::new(Provenance::Simulated),
+        &mut ArmFrameBackend::with_seeded_defect(
+            Provenance::Simulated,
+            SeededDefect::AllowOffGatewaySyscall,
+        ),
+    );
+    assert!(!arm_gw.is_conformant());
+    let div = arm_gw.first_divergence.expect("arm off-gateway divergence");
+    assert_eq!(div.vector, SeamVector::RefuseOffGatewaySyscall);
+    assert_eq!(div.right, BackendKind::Aarch64);
+}

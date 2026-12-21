@@ -4,15 +4,16 @@
 //! restored. Simulated evidence only.
 
 use fos_frame_pci::{
-    Arp, Bar, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, CONSOLE_PAGES,
-    Capabilities, CapabilityError, Claim, ClaimError, ConfigRead, ConfigSpace, Console, DISK_PAGES,
-    Delivered, Device, Disk, Ecam, Function, Isolation, Lent, LentConsole, LentNic,
-    MAX_CAPABILITIES, MAX_ECAM, MAX_FUNCTIONS, Msix, MsixRange, MsixRoute, NIC_PAGES, Nic,
-    PageAccess, PciError, Port, Present, Printed, QuiesceError, RouteError, SECTOR, VIRTIO_BLK,
-    VIRTIO_CONSOLE, VIRTIO_NET, Volume, Written, capabilities, claim, config_bytes, discover_mcfg,
-    enumerate, fnv1a64, isolation, msix_placement, parse_mcfg, quiesce, requester_id, set_command,
-    size_bars, write_arp, write_caps, write_claim, write_console_claim, write_data, write_irq,
-    write_nic, write_printed, write_quiesce, write_read, write_volume,
+    Arp, Bar, CAP_MSI, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY,
+    CONSOLE_PAGES, Capabilities, CapabilityError, Claim, ClaimError, ConfigRead, ConfigSpace,
+    Console, DISK_PAGES, Delivered, Device, Disk, Ecam, Function, Isolation, Lent, LentConsole,
+    LentNic, MAX_CAPABILITIES, MAX_ECAM, MAX_FUNCTIONS, Msi, Msix, MsixRange, MsixRoute, NIC_PAGES,
+    Nic, PageAccess, PciError, Port, Present, Printed, QuiesceError, RouteError, SECTOR,
+    VIRTIO_BLK, VIRTIO_CONSOLE, VIRTIO_NET, VectorAllocError, Volume, Written, allocate_vectors,
+    capabilities, claim, config_bytes, discover_mcfg, enumerate, fnv1a64, isolation,
+    msi_capability, msix_placement, parse_mcfg, quiesce, requester_id, set_command, size_bars,
+    write_arp, write_caps, write_claim, write_console_claim, write_data, write_irq, write_nic,
+    write_printed, write_quiesce, write_read, write_volume,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -5389,4 +5390,299 @@ fn verify_nvme_simulator_and_fault_controls() {
         assert_eq!(probe_readonly_bounded(&mut loan, 16), Err("nvme_msix"));
         assert_eq!(loan.close(), Err("nvme_msix"));
     }
+}
+
+#[test]
+fn frm10_msi_capability_parses_all_variants_and_refuses_hostile_configs() {
+    let make_msi = |at: u8, control: u16, addr: u64, data: u16| {
+        let mut cfg = [0u8; 256];
+        cfg[0x06] = 0x10; // Status: Capabilities List
+        cfg[0x34] = at;
+        let idx = usize::from(at);
+        cfg[idx] = CAP_MSI;
+        cfg[idx + 1] = 0;
+        cfg[idx + 2..idx + 4].copy_from_slice(&control.to_le_bytes());
+        if idx + 8 <= 256 {
+            cfg[idx + 4..idx + 8].copy_from_slice(&(addr as u32).to_le_bytes());
+        }
+        let addr64 = (control & (1 << 7)) != 0;
+        if addr64 {
+            if idx + 12 <= 256 {
+                cfg[idx + 8..idx + 12].copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
+            }
+            if idx + 14 <= 256 {
+                cfg[idx + 12..idx + 14].copy_from_slice(&data.to_le_bytes());
+            }
+        } else if idx + 10 <= 256 {
+            cfg[idx + 8..idx + 10].copy_from_slice(&data.to_le_bytes());
+        }
+        cfg
+    };
+
+    // Absent MSI capability returns Ok(None).
+    let mut no_msi = [0u8; 256];
+    qemu_caps(&mut no_msi, 4);
+    assert_eq!(
+        msi_capability(&no_msi, &capabilities(&no_msi).unwrap()),
+        Ok(None)
+    );
+
+    // All 4 structure layouts (32/64-bit x non-PVM/PVM) and all valid MMC counts (0..=5 -> 1..=32).
+    for (addr64, pvm, expected_len) in [
+        (false, false, 12u8),
+        (true, false, 16u8),
+        (false, true, 20u8),
+        (true, true, 24u8),
+    ] {
+        for mmc in 0u16..=5 {
+            let ctl =
+                (mmc << 1) | (if addr64 { 1 << 7 } else { 0 }) | (if pvm { 1 << 8 } else { 0 });
+            let raw_addr = if addr64 {
+                0x0000_0004_FEE0_0003u64
+            } else {
+                0xFEE0_0003u64
+            };
+            let cfg = make_msi(0x50, ctl, raw_addr, 0x4042);
+            let caps = capabilities(&cfg).unwrap();
+            let parsed = msi_capability(&cfg, &caps).unwrap().unwrap();
+            assert_eq!(
+                parsed,
+                Msi {
+                    at: 0x50,
+                    control: ctl,
+                    vectors: 1u8 << mmc,
+                    addr64,
+                    per_vector_mask: pvm,
+                    message_address: raw_addr & !0x3,
+                    message_data: 0x4042,
+                    len: expected_len,
+                }
+            );
+            // Exact end-of-config boundary fits; 4 bytes later is truncated.
+            let max_at = (256 - usize::from(expected_len)) as u8;
+            let exact = make_msi(max_at, ctl, raw_addr, 0x4042);
+            assert!(
+                msi_capability(&exact, &capabilities(&exact).unwrap())
+                    .unwrap()
+                    .is_some()
+            );
+            if max_at < 0xFC {
+                let over = make_msi(max_at + 4, ctl, raw_addr, 0x4042);
+                assert_eq!(
+                    msi_capability(&over, &capabilities(&over).unwrap()),
+                    Err(CapabilityError::MsiTruncated(max_at + 4))
+                );
+            }
+        }
+    }
+
+    // Reserved MMC values 6 and 7 are refused.
+    for mmc in [6u16, 7u16] {
+        let cfg = make_msi(0x60, mmc << 1, 0xFEE0_0000, 0x41);
+        assert_eq!(
+            msi_capability(&cfg, &capabilities(&cfg).unwrap()),
+            Err(CapabilityError::MsiReservedCount(0x60))
+        );
+    }
+
+    // Duplicate MSI capability is refused.
+    let mut dup = make_msi(0x50, 0, 0xFEE0_0000, 0x41);
+    dup[0x51] = 0x70;
+    dup[0x70] = CAP_MSI;
+    assert_eq!(
+        msi_capability(&dup, &capabilities(&dup).unwrap()),
+        Err(CapabilityError::SecondMsi(0x70))
+    );
+
+    // Verify all CapabilityError::reason() strings for MSI additions.
+    assert_eq!(CapabilityError::SecondMsi(0x70).reason(), "msi_second");
+    assert_eq!(
+        CapabilityError::MsiTruncated(0xF8).reason(),
+        "msi_truncated"
+    );
+    assert_eq!(
+        CapabilityError::MsiReservedCount(0x60).reason(),
+        "msi_vectors"
+    );
+
+    // allocate_vectors boundary checks and atomic reverse rollback on mid-batch error.
+    let mut released = Vec::new();
+    let res = allocate_vectors::<4, Vec<u16>, u16, &'static str>(
+        &mut released,
+        4,
+        4,
+        |_, idx| {
+            if idx == 3 {
+                Err("pool_exhausted")
+            } else {
+                Ok(0x40 + idx as u16)
+            }
+        },
+        |log, v| log.push(v),
+    );
+    assert_eq!(res, Err(VectorAllocError::Allocator("pool_exhausted")));
+    assert_eq!(released, vec![0x42, 0x41, 0x40]);
+
+    let mut unit_ctx = ();
+    assert_eq!(
+        allocate_vectors::<4, (), u16, ()>(&mut unit_ctx, 4, 0, |_, _| Ok(0), |_, _| {}),
+        Err(VectorAllocError::ZeroRequested)
+    );
+    assert_eq!(
+        allocate_vectors::<4, (), u16, ()>(&mut unit_ctx, 2, 3, |_, _| Ok(0), |_, _| {}),
+        Err(VectorAllocError::ExceedsCapability {
+            requested: 3,
+            available: 2
+        })
+    );
+    assert_eq!(
+        allocate_vectors::<2, (), u16, ()>(&mut unit_ctx, 8, 3, |_, _| Ok(0), |_, _| {}),
+        Err(VectorAllocError::ExceedsCapacity {
+            requested: 3,
+            capacity: 2
+        })
+    );
+}
+
+#[test]
+fn frm10_capabilities_msi_and_msix_parsers_are_fuzz_clean() {
+    // Deterministic xorshift64* PRNG fuzzing 16,384 adversarial 256-byte PCI configuration
+    // spaces and randomized BAR layouts across capabilities(), msi_capability(), and
+    // msix_placement(). Proves zero panics and structural postconditions on every Ok output.
+    let mut state: u64 = 0xF05F_0010_C0DE_CAFE;
+    let mut next_u64 = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+
+    let mut ok_caps = 0usize;
+    let mut err_caps = 0usize;
+    let mut ok_msi = 0usize;
+    let mut err_msi = 0usize;
+    let mut ok_msix = 0usize;
+    let mut err_msix = 0usize;
+
+    for iter in 0..16_384usize {
+        let mut cfg = [0u8; 256];
+        for chunk in cfg.as_chunks_mut::<8>().0 {
+            chunk.copy_from_slice(&next_u64().to_le_bytes());
+        }
+        // Bias half the iterations toward enabling the capability list and planting
+        // realistic MSI / MSI-X / cyclic / header-pointer structures so every error and
+        // success branch gets dense exercise.
+        if iter % 2 == 0 {
+            cfg[0x06] |= 0x10;
+            if iter % 4 == 0 {
+                let first = (0x40 + ((next_u64() as u8) % 44) * 4) & 0xFC;
+                cfg[0x34] = first;
+                let mut cur = first;
+                let hops = (next_u64() % 6) as usize;
+                for h in 0..hops {
+                    let id = match (next_u64() % 5) as u8 {
+                        0 => CAP_MSI,
+                        1 => 0x11,
+                        2 => 0x09,
+                        3 => 0x10,
+                        _ => (next_u64() & 0xFF) as u8,
+                    };
+                    let nxt = if h + 1 == hops {
+                        0
+                    } else {
+                        (next_u64() as u8) & 0xFC
+                    };
+                    cfg[usize::from(cur)] = id;
+                    cfg[usize::from(cur) + 1] = nxt;
+                    if iter % 8 == 0 && id == 0x11 && usize::from(cur) + 12 <= 256 {
+                        // Seed plausible MSI-X control/table/pba fields so both valid
+                        // placements and boundary overlap/outside faults get dense exercise.
+                        let vec_ctl = (next_u64() as u16) & 0x001F;
+                        cfg[usize::from(cur) + 2..usize::from(cur) + 4]
+                            .copy_from_slice(&vec_ctl.to_le_bytes());
+                        let tbar = (next_u64() as u32) % 6;
+                        let pbar = (next_u64() as u32) % 6;
+                        let toff = ((next_u64() as u32) & 0x07F8) | tbar;
+                        let poff = (0x0800 | ((next_u64() as u32) & 0x07F8)) | pbar;
+                        cfg[usize::from(cur) + 4..usize::from(cur) + 8]
+                            .copy_from_slice(&toff.to_le_bytes());
+                        cfg[usize::from(cur) + 8..usize::from(cur) + 12]
+                            .copy_from_slice(&poff.to_le_bytes());
+                    }
+                    if nxt < 0x40 {
+                        break;
+                    }
+                    cur = nxt;
+                }
+            }
+        }
+
+        // Build randomized BAR table (mix of absent, I/O, small and large memory BARs,
+        // occasionally aliased).
+        let mut bars = [None; 6];
+        for (i, slot) in bars.iter_mut().enumerate() {
+            let r = next_u64();
+            if r & 3 != 0 {
+                let len = 1u64 << (12 + (r >> 2) % 8);
+                let base = if r & (1 << 10) != 0 {
+                    0xFE00_0000 + (i as u64) * 0x0010_0000
+                } else {
+                    0xFE00_0000
+                };
+                *slot = Some(Bar {
+                    memory: (r & (1 << 11)) != 0,
+                    prefetchable: false,
+                    base,
+                    len,
+                });
+            }
+        }
+
+        match capabilities(&cfg) {
+            Ok(caps) => {
+                ok_caps += 1;
+                assert!(caps.len() <= MAX_CAPABILITIES);
+                let mut seen = BTreeSet::new();
+                for (at, _) in caps.iter() {
+                    assert!(at >= 0x40 && at % 4 == 0);
+                    assert!(seen.insert(at));
+                }
+                match msi_capability(&cfg, &caps) {
+                    Ok(Some(m)) => {
+                        ok_msi += 1;
+                        assert!(m.vectors.is_power_of_two() && m.vectors <= 32);
+                        assert!(matches!(m.len, 12 | 16 | 20 | 24));
+                        assert!(usize::from(m.at) + usize::from(m.len) <= 256);
+                        assert_eq!(m.message_address & 0x3, 0);
+                    }
+                    Ok(None) => {}
+                    Err(_) => err_msi += 1,
+                }
+                match msix_placement(&cfg, &caps, &bars) {
+                    Ok(Some(x)) => {
+                        ok_msix += 1;
+                        assert!((1..=2048).contains(&x.vectors));
+                        let tb = bars[usize::from(x.table.bar)].unwrap();
+                        let pb = bars[usize::from(x.pba.bar)].unwrap();
+                        assert!(tb.memory && pb.memory);
+                        assert!(u64::from(x.table.offset) + u64::from(x.table.len) <= tb.len);
+                        assert!(u64::from(x.pba.offset) + u64::from(x.pba.len) <= pb.len);
+                        let ts = u128::from(tb.base) + u128::from(x.table.offset);
+                        let te = ts + u128::from(x.table.len);
+                        let ps = u128::from(pb.base) + u128::from(x.pba.offset);
+                        let pe = ps + u128::from(x.pba.len);
+                        assert!(te <= ps || pe <= ts);
+                    }
+                    Ok(None) => {}
+                    Err(_) => err_msix += 1,
+                }
+            }
+            Err(_) => err_caps += 1,
+        }
+    }
+
+    // Ensure the fuzz corpus actually exercised both positive and negative paths of all 3 parsers.
+    assert!(ok_caps > 1000 && err_caps > 1000, "{ok_caps}/{err_caps}");
+    assert!(ok_msi > 100 && err_msi > 50, "{ok_msi}/{err_msi}");
+    assert!(ok_msix > 10 && err_msix > 100, "{ok_msix}/{err_msix}");
 }

@@ -20,6 +20,7 @@ pub mod fb;
 pub mod idt;
 pub mod markers;
 pub mod paging;
+pub mod seam;
 pub mod smp;
 pub mod topology;
 pub mod user;

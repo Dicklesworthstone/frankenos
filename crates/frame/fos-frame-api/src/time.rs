@@ -922,6 +922,25 @@ impl IrqController {
         Ok(IrqLine { vector, target_cpu })
     }
 
+    /// Release a previously allocated MSI/MSI-X vector back to the free pool (§6.12).
+    pub fn release_vector(&mut self, line: IrqLine) -> Result<(), TimeError> {
+        if line.vector == BROADCAST_VECTOR {
+            return Err(TimeError::ReservedBroadcastVector);
+        }
+        let slot = self
+            .slots
+            .get_mut(line.vector as usize)
+            .ok_or(TimeError::InvalidVector)?;
+        if !slot.allocated {
+            return Err(TimeError::VectorNotAllocated);
+        }
+        if line.target_cpu != slot.target_cpu {
+            return Err(TimeError::InvalidCpu);
+        }
+        *slot = IrqSlot::empty();
+        Ok(())
+    }
+
     pub fn mask(&mut self, line: IrqLine) -> Result<(), TimeError> {
         self.set_masked(line, true)
     }

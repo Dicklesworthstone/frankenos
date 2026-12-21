@@ -10,6 +10,14 @@
 //! - [`mm`]: `FRM.04` typed physical frame accounting, range overlap resolution (`fos-a1jl`),
 //!   fallible size-class slab heap with per-CPU magazines & refill rollback (`fos-8yod`),
 //!   hot-path zero-allocation probe (§9.11), and independent `FrameCensusOracle`.
+//! - [`mmu`]: `FRM.05` compile-time W^X `Perm`, `Granule`, private-field `TableEntry`,
+//!   generation-bound `RetirementToken`, `x86_64` PCID ownership/rollover, `aarch64` ASID
+//!   isolation/BBM, active/idle CPU shootdown retirement, separate `sync_icache_for_exec`,
+//!   and Break-Before-Make huge-page splits across 4 KiB and 16 KiB granules.
+//! - [`power`]: `FRM.14` safe-root pre-idle inbox recheck, cancelled-wake handling while idle,
+//!   conservative `MWAIT` fallback (`OQ-62`), and platform shutdown/reboot planning (`fos-uf3v8`).
+//! - [`seam`]: `FRM.17` unified Frame seam conformance vector runner comparing Simulated,
+//!   `x86_64`, and `aarch64` backends with distinct `Unsupported` classification.
 //! - [`time`]: `FRM.06` provenance-tagged monotonic `Clock`, TSC-deadline / calibrated LAPIC /
 //!   paravirtual / AArch64 timer calibration (`fos-1kc`), masked one-shot `DeadlineTimer`
 //!   (`fos-dan`), O(1) generation-checked `TimerWheel`, allocation-free `IrqLine`/`IrqCx`,
@@ -20,14 +28,21 @@
 //!   sealed native gateway routing (§10.1), eager vector/watchpoint/PAC migration engine
 //!   (`fos-zpsb`, `fos-vggb`), x86_64 SMAP/SWAPGS/nested-NMI and watchdog retirement state
 //!   machine (`fos-n1sn`, `fos-yr6x`), and independent `TrapOracle`.
+//! - [`unwind`]: `FRM.16` two-way component stack pivot, NMI-visible ownership transitions,
+//!   allocation-free hold retirement (`fos-3ujm`), and separate user-only bounded unwind
+//!   table parser/walker (`fos-c288`).
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod acpi;
 pub mod mm;
+pub mod mmu;
+pub mod power;
+pub mod seam;
 pub mod smp;
 pub mod time;
 pub mod trap;
+pub mod unwind;
 
 /// Provenance tag carried by backend-originated measurements and capabilities (§6.2).
 /// Evidence from one embedding is never reported as evidence from another (Doctrine C5).

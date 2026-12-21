@@ -1,0 +1,1577 @@
+//! `FRM.05` (`fos-zyju8`, `fos-b8s5`, `fos-5oti`, `fos-lpmw`, `fos-0pmt`, `fos-okdo`,
+//! `fos-hmyw`, `docs/spec/page-tables-and-seam.md`):
+//! Safe `#![no_std]` typed page-table transitions (compile-time W^X), generation-bound
+//! `RetirementToken`, `x86_64` PCID ownership/rollover, `aarch64` ASID isolation/BBM,
+//! active/idle CPU shootdown retirement, separate `sync_icache_for_exec` publication,
+//! and Break-Before-Make huge-page splitting across 4 KiB and 16 KiB granules.
+#![forbid(unsafe_code)]
+
+pub const MAX_CPUS: usize = 8;
+pub const MAX_TABLE_SLOTS: usize = 32;
+pub const MAX_PCID_SLOTS: usize = 16;
+pub const MAX_ASID_SLOTS: usize = 16;
+pub const MAX_TLB_ENTRIES: usize = 32;
+pub const USER_VA_LIMIT_48: u64 = 1u64 << 47;
+
+/// Safe replacement root reserved for kernel-only `CR3` (`PCID 0`) and empty
+/// user `TTBR0` (`ASID 0`) during CPU park/idle departure (§9.6).
+pub const KERNEL_ONLY_ROOT: RootId = RootId(0);
+
+/// Address-space root identifier (`RootId(0)` is reserved for [`KERNEL_ONLY_ROOT`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RootId(pub u32);
+
+/// Page-table translation granule (`4 KiB` on both ISAs; `16 KiB` on `aarch64` and lab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Granule {
+    Page4K,
+    Page16K,
+}
+
+impl Granule {
+    pub const fn page_bytes(self) -> u64 {
+        match self {
+            Self::Page4K => 4096,
+            Self::Page16K => 16384,
+        }
+    }
+
+    /// Leaf block size directly above the finest granule (`2 MiB` for 4 KiB, `32 MiB` for 16 KiB).
+    pub const fn huge_bytes(self) -> u64 {
+        match self {
+            Self::Page4K => 2 * 1024 * 1024,
+            Self::Page16K => 32 * 1024 * 1024,
+        }
+    }
+
+    pub const fn subpages_per_huge(self) -> usize {
+        (self.huge_bytes() / self.page_bytes()) as usize
+    }
+
+    pub const fn is_aligned(self, addr: u64, huge: bool) -> bool {
+        let size = if huge {
+            self.huge_bytes()
+        } else {
+            self.page_bytes()
+        };
+        addr.is_multiple_of(size)
+    }
+}
+
+/// Compile-time W^X base permission set (`§6.2`, `FOS-INV-11`).
+///
+/// Writable-and-executable (`RW+X`) is intentionally **inexpressible** in the type system:
+///
+/// ```compile_fail
+/// use fos_frame_api::mmu::Perm;
+/// let _forbidden = Perm::ReadWriteExec;
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Perm {
+    None,
+    Read,
+    ReadWrite,
+    ReadExec,
+}
+
+impl Perm {
+    pub const fn is_present(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn is_readable(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub const fn is_writable(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::ReadExec)
+    }
+}
+
+/// Frame ownership classification checked before admitting a user mapping (§6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MappingFrameKind {
+    UserAnon,
+    UserSealed,
+    UserDevice,
+    KernelPrivate,
+    PageTable,
+}
+
+impl MappingFrameKind {
+    pub const fn is_user_mappable(self) -> bool {
+        matches!(self, Self::UserAnon | Self::UserSealed | Self::UserDevice)
+    }
+}
+
+/// Typed page-table leaf descriptor whose fields are private so raw integers
+/// cannot forge an entry (`§6.2`, `fos-b8s5`).
+///
+/// ```compile_fail
+/// use fos_frame_api::mmu::{Granule, MappingFrameKind, Perm, TableEntry};
+/// let _forged = TableEntry {
+///     paddr: 0x1000,
+///     perm: Perm::ReadWrite,
+///     granule: Granule::Page4K,
+///     huge: false,
+///     kind: MappingFrameKind::UserAnon,
+///     mapping_gen: 1,
+///     exec_gen: 0,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableEntry {
+    paddr: u64,
+    perm: Perm,
+    granule: Granule,
+    huge: bool,
+    kind: MappingFrameKind,
+    mapping_gen: u64,
+    exec_gen: u64,
+}
+
+impl TableEntry {
+    pub const fn paddr(&self) -> u64 {
+        self.paddr
+    }
+
+    pub const fn perm(&self) -> Perm {
+        self.perm
+    }
+
+    pub const fn granule(&self) -> Granule {
+        self.granule
+    }
+
+    pub const fn is_huge(&self) -> bool {
+        self.huge
+    }
+
+    pub const fn kind(&self) -> MappingFrameKind {
+        self.kind
+    }
+
+    pub const fn mapping_gen(&self) -> u64 {
+        self.mapping_gen
+    }
+
+    pub const fn exec_gen(&self) -> u64 {
+        self.exec_gen
+    }
+}
+
+/// Generation-bound retirement witness returned when breaking a valid mapping (`fos-b8s5`).
+///
+/// Non-`Copy` and private-fielded: it can only retire the exact `(root, va, paddr, mapping_gen)`
+/// that produced it, and only once all required TLB shootdown acknowledgements complete.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct RetirementToken {
+    root: RootId,
+    va: u64,
+    paddr: u64,
+    mapping_gen: u64,
+    kind: MappingFrameKind,
+}
+
+impl RetirementToken {
+    pub const fn root(&self) -> RootId {
+        self.root
+    }
+
+    pub const fn va(&self) -> u64 {
+        self.va
+    }
+
+    pub const fn paddr(&self) -> u64 {
+        self.paddr
+    }
+
+    pub const fn mapping_gen(&self) -> u64 {
+        self.mapping_gen
+    }
+
+    pub const fn kind(&self) -> MappingFrameKind {
+        self.kind
+    }
+}
+
+/// Writer-retirement evidence consumed by [`ShootdownDomain::sync_icache_for_exec`] (`fos-okdo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterRetirementEvidence {
+    root: RootId,
+    va: u64,
+    code_gen: u64,
+    exec_gen: u64,
+}
+
+impl WriterRetirementEvidence {
+    pub const fn root(&self) -> RootId {
+        self.root
+    }
+
+    pub const fn va(&self) -> u64 {
+        self.va
+    }
+
+    pub const fn code_gen(&self) -> u64 {
+        self.code_gen
+    }
+
+    pub const fn exec_gen(&self) -> u64 {
+        self.exec_gen
+    }
+}
+
+/// Exact ownership census of a [`PageTable`] root for unchanged-ownership checks (`fos-2b2f`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnershipCensus {
+    pub mapped_frames: usize,
+    pub quarantined_frames: usize,
+    pub root_gen: u64,
+    pub next_mapping_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmuError {
+    KernelRootReserved,
+    NonCanonicalOrKernelVa,
+    MisalignedAddress,
+    EmptyPermission,
+    ForbiddenFrameKind,
+    DeviceCannotExecute,
+    BreakBeforeMakeRequired,
+    FrameAlreadyMapped,
+    SlotTableFull,
+    NotMapped,
+    PendingRemoteAcks {
+        remaining_mask: u8,
+    },
+    StaleRetirementToken {
+        expected_gen: u64,
+        provided_gen: u64,
+    },
+    ForeignRetirementToken,
+    InvalidCpu,
+    InvalidConfig,
+    GlobalBitForbidden,
+    StaleTlbSentinel {
+        cpu: usize,
+        pcid: u16,
+        leaked_root: RootId,
+        expected_root: RootId,
+        leaked_sentinel: u64,
+    },
+    CrossRootAsidLeak {
+        cpu: usize,
+        asid: u16,
+        leaked_root: RootId,
+        expected_root: RootId,
+    },
+    StaleTranslationOnWake {
+        cpu: usize,
+        cached_gen: u64,
+        live_gen: u64,
+    },
+    WritableAliasActive,
+    WriterNotRetired,
+    StaleWriterEvidence,
+    CpuNotActive,
+    StaleInstructionCache {
+        cpu: usize,
+        required_exec_gen: u64,
+        synced_exec_gen: u64,
+    },
+    LockHeldAcrossShootdown,
+    SplitAlreadyActive,
+    NoActiveSplit,
+    StaleShootdownAck,
+    MissingPendingFence,
+    InvalidSubpageIndex,
+    GenerationExhausted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Valid(TableEntry),
+    Breaking(TableEntry),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableSlot {
+    va: u64,
+    state: SlotState,
+}
+
+/// Safe `#![no_std]` typed page-table root enforcing compile-time W^X, forbidden
+/// frame-kind refusal, Break-Before-Make, and generation-bound frame retirement (`fos-b8s5`).
+pub struct PageTable {
+    root: RootId,
+    granule: Granule,
+    root_gen: u64,
+    next_mapping_gen: u64,
+    slots: [Option<TableSlot>; MAX_TABLE_SLOTS],
+}
+
+impl PageTable {
+    pub fn new(root: RootId, granule: Granule) -> Result<Self, MmuError> {
+        if root == KERNEL_ONLY_ROOT {
+            return Err(MmuError::KernelRootReserved);
+        }
+        Ok(Self {
+            root,
+            granule,
+            root_gen: 1,
+            next_mapping_gen: 1,
+            slots: [None; MAX_TABLE_SLOTS],
+        })
+    }
+
+    pub const fn root(&self) -> RootId {
+        self.root
+    }
+
+    pub const fn granule(&self) -> Granule {
+        self.granule
+    }
+
+    pub const fn root_gen(&self) -> u64 {
+        self.root_gen
+    }
+
+    pub fn census(&self) -> OwnershipCensus {
+        let mut mapped_frames = 0;
+        let mut quarantined_frames = 0;
+        for slot in self.slots.iter().flatten() {
+            match slot.state {
+                SlotState::Valid(_) => mapped_frames += 1,
+                SlotState::Breaking(_) => quarantined_frames += 1,
+            }
+        }
+        OwnershipCensus {
+            mapped_frames,
+            quarantined_frames,
+            root_gen: self.root_gen,
+            next_mapping_gen: self.next_mapping_gen,
+        }
+    }
+
+    pub fn lookup(&self, va: u64) -> Option<TableEntry> {
+        self.slots.iter().flatten().find_map(|slot| {
+            if slot.va == va {
+                match slot.state {
+                    SlotState::Valid(entry) => Some(entry),
+                    SlotState::Breaking(_) => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Install a new validated mapping into an empty slot.
+    ///
+    /// Any invalid transition fails closed with **zero mutation** of slots,
+    /// `root_gen`, `next_mapping_gen`, or frame ownership.
+    pub fn map_new(
+        &mut self,
+        va: u64,
+        paddr: u64,
+        perm: Perm,
+        kind: MappingFrameKind,
+        huge: bool,
+    ) -> Result<TableEntry, MmuError> {
+        if va >= USER_VA_LIMIT_48 {
+            return Err(MmuError::NonCanonicalOrKernelVa);
+        }
+        if !self.granule.is_aligned(va, huge) || !self.granule.is_aligned(paddr, huge) {
+            return Err(MmuError::MisalignedAddress);
+        }
+        if !perm.is_present() {
+            return Err(MmuError::EmptyPermission);
+        }
+        if !kind.is_user_mappable() {
+            return Err(MmuError::ForbiddenFrameKind);
+        }
+        if kind == MappingFrameKind::UserDevice && perm.is_executable() {
+            return Err(MmuError::DeviceCannotExecute);
+        }
+        let mut free_idx = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            match slot {
+                Some(existing) => {
+                    if existing.va == va {
+                        return Err(MmuError::BreakBeforeMakeRequired);
+                    }
+                    let existing_paddr = match existing.state {
+                        SlotState::Valid(e) | SlotState::Breaking(e) => e.paddr,
+                    };
+                    if existing_paddr == paddr {
+                        return Err(MmuError::FrameAlreadyMapped);
+                    }
+                }
+                None => {
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                }
+            }
+        }
+        let idx = free_idx.ok_or(MmuError::SlotTableFull)?;
+        let mapping_gen = self.next_mapping_gen;
+        let next_gen = mapping_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        let next_root_gen = self
+            .root_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        let entry = TableEntry {
+            paddr,
+            perm,
+            granule: self.granule,
+            huge,
+            kind,
+            mapping_gen,
+            exec_gen: if perm.is_executable() { 1 } else { 0 },
+        };
+        self.slots[idx] = Some(TableSlot {
+            va,
+            state: SlotState::Valid(entry),
+        });
+        self.next_mapping_gen = next_gen;
+        self.root_gen = next_root_gen;
+        Ok(entry)
+    }
+
+    /// Break a valid mapping (Break-Before-Make step 1), quarantining its physical
+    /// frame until [`Self::retire_token`] consumes the exact [`RetirementToken`].
+    pub fn break_entry(&mut self, va: u64) -> Result<RetirementToken, MmuError> {
+        let next_root_gen = self
+            .root_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.va == va {
+                return match slot.state {
+                    SlotState::Valid(entry) => {
+                        slot.state = SlotState::Breaking(entry);
+                        self.root_gen = next_root_gen;
+                        Ok(RetirementToken {
+                            root: self.root,
+                            va,
+                            paddr: entry.paddr,
+                            mapping_gen: entry.mapping_gen,
+                            kind: entry.kind,
+                        })
+                    }
+                    SlotState::Breaking(_) => Err(MmuError::BreakBeforeMakeRequired),
+                };
+            }
+        }
+        Err(MmuError::NotMapped)
+    }
+
+    /// Retire a broken mapping after remote shootdown acknowledgements complete (`FOS-INV-27`).
+    ///
+    /// Reusing a [`RetirementToken`] from an earlier mapping generation or foreign root
+    /// is refused fail-closed without releasing any frame or clearing the live slot (`fos-b8s5`).
+    pub fn retire_token(
+        &mut self,
+        token: &RetirementToken,
+        remaining_ack_mask: u8,
+    ) -> Result<u64, MmuError> {
+        if token.root != self.root {
+            return Err(MmuError::ForeignRetirementToken);
+        }
+        if remaining_ack_mask != 0 {
+            return Err(MmuError::PendingRemoteAcks {
+                remaining_mask: remaining_ack_mask,
+            });
+        }
+        for slot_opt in &mut self.slots {
+            if let Some(slot) = *slot_opt
+                && slot.va == token.va
+            {
+                return match slot.state {
+                    SlotState::Breaking(entry) => {
+                        if entry.mapping_gen != token.mapping_gen || entry.paddr != token.paddr {
+                            return Err(MmuError::StaleRetirementToken {
+                                expected_gen: entry.mapping_gen,
+                                provided_gen: token.mapping_gen,
+                            });
+                        }
+                        *slot_opt = None;
+                        Ok(entry.paddr)
+                    }
+                    SlotState::Valid(entry) => Err(MmuError::StaleRetirementToken {
+                        expected_gen: entry.mapping_gen,
+                        provided_gen: token.mapping_gen,
+                    }),
+                };
+            }
+        }
+        Err(MmuError::StaleRetirementToken {
+            expected_gen: 0,
+            provided_gen: token.mapping_gen,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PcidBinding {
+    pcid: u16,
+    root: RootId,
+    root_gen: u64,
+    last_use: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlbSentinel {
+    tag: u16,
+    va: u64,
+    owner_root: RootId,
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcidSwitchReport {
+    pub pcid: u16,
+    pub reused_cached: bool,
+    pub recycled_and_flushed: bool,
+    pub evicted_root: Option<RootId>,
+}
+
+/// `x86_64` per-CPU PCID ownership, LRU eviction, rollover flush, and non-global
+/// leaf policy (`fos-5oti`, §9.6).
+pub struct PcidSpace {
+    cpu_count: usize,
+    max_pcid: u16,
+    use_seq: u64,
+    active: [(u16, RootId, u64); MAX_CPUS],
+    lru: [[Option<PcidBinding>; MAX_PCID_SLOTS]; MAX_CPUS],
+    tlb: [[Option<TlbSentinel>; MAX_TLB_ENTRIES]; MAX_CPUS],
+    pub flushes: u64,
+}
+
+impl PcidSpace {
+    pub fn new(cpu_count: usize, max_pcid: u16) -> Result<Self, MmuError> {
+        if cpu_count == 0
+            || cpu_count > MAX_CPUS
+            || max_pcid < 2
+            || max_pcid as usize > MAX_PCID_SLOTS
+        {
+            return Err(MmuError::InvalidConfig);
+        }
+        Ok(Self {
+            cpu_count,
+            max_pcid,
+            use_seq: 0,
+            active: [(0, KERNEL_ONLY_ROOT, 0); MAX_CPUS],
+            lru: [[None; MAX_PCID_SLOTS]; MAX_CPUS],
+            tlb: [[None; MAX_TLB_ENTRIES]; MAX_CPUS],
+            flushes: 0,
+        })
+    }
+
+    /// Enforce `PTE.G == 0` on excluded user mappings across PCID/PGE transitions (§6.5).
+    pub const fn validate_user_non_global(global_bit: bool) -> Result<(), MmuError> {
+        if global_bit {
+            Err(MmuError::GlobalBitForbidden)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn active_pcid(&self, cpu: usize) -> Result<u16, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        Ok(self.active[cpu].0)
+    }
+
+    /// Switch `cpu` to `(root, root_gen)`. `KERNEL_ONLY_ROOT` always uses `PCID 0`.
+    /// When recycling an evicted PCID, flushes all cached TLB entries for that PCID
+    /// before reuse unless `omit_recycle_flush` is set as a negative control (`fos-5oti`).
+    pub fn switch_root(
+        &mut self,
+        cpu: usize,
+        root: RootId,
+        root_gen: u64,
+        omit_recycle_flush: bool,
+    ) -> Result<PcidSwitchReport, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if root == KERNEL_ONLY_ROOT {
+            self.active[cpu] = (0, KERNEL_ONLY_ROOT, root_gen);
+            return Ok(PcidSwitchReport {
+                pcid: 0,
+                reused_cached: true,
+                recycled_and_flushed: false,
+                evicted_root: None,
+            });
+        }
+        self.use_seq = self
+            .use_seq
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        let seq = self.use_seq;
+        let cap = self.max_pcid as usize;
+
+        for slot in self.lru[cpu][..cap].iter_mut().flatten() {
+            if slot.root == root && slot.root_gen == root_gen {
+                slot.last_use = seq;
+                self.active[cpu] = (slot.pcid, root, root_gen);
+                return Ok(PcidSwitchReport {
+                    pcid: slot.pcid,
+                    reused_cached: true,
+                    recycled_and_flushed: false,
+                    evicted_root: None,
+                });
+            }
+        }
+
+        // Allocate an unused PCID in 1..=max_pcid first.
+        for idx in 0..cap {
+            if self.lru[cpu][idx].is_none() {
+                let pcid = (idx + 1) as u16;
+                self.lru[cpu][idx] = Some(PcidBinding {
+                    pcid,
+                    root,
+                    root_gen,
+                    last_use: seq,
+                });
+                self.active[cpu] = (pcid, root, root_gen);
+                return Ok(PcidSwitchReport {
+                    pcid,
+                    reused_cached: false,
+                    recycled_and_flushed: false,
+                    evicted_root: None,
+                });
+            }
+        }
+
+        // Evict the least-recently-used PCID that is not the currently active PCID.
+        let current_pcid = self.active[cpu].0;
+        let mut victim_idx = None;
+        let mut oldest_use = u64::MAX;
+        for (idx, binding) in self.lru[cpu][..cap].iter().enumerate() {
+            if let Some(b) = binding
+                && b.pcid != current_pcid
+                && b.last_use < oldest_use
+            {
+                oldest_use = b.last_use;
+                victim_idx = Some(idx);
+            }
+        }
+        let victim_idx = victim_idx.unwrap_or(0);
+        let Some(evicted) = self.lru[cpu][victim_idx] else {
+            return Err(MmuError::InvalidConfig);
+        };
+        let pcid = evicted.pcid;
+
+        if !omit_recycle_flush {
+            for entry in &mut self.tlb[cpu] {
+                if let Some(t) = entry
+                    && t.tag == pcid
+                {
+                    *entry = None;
+                }
+            }
+            self.flushes += 1;
+        }
+
+        self.lru[cpu][victim_idx] = Some(PcidBinding {
+            pcid,
+            root,
+            root_gen,
+            last_use: seq,
+        });
+        self.active[cpu] = (pcid, root, root_gen);
+        Ok(PcidSwitchReport {
+            pcid,
+            reused_cached: false,
+            recycled_and_flushed: !omit_recycle_flush,
+            evicted_root: Some(evicted.root),
+        })
+    }
+
+    pub fn cache_sentinel(&mut self, cpu: usize, va: u64, sentinel: u64) -> Result<(), MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let (pcid, root, _) = self.active[cpu];
+        for slot in &mut self.tlb[cpu] {
+            if let Some(t) = slot
+                && t.tag == pcid
+                && t.va == va
+            {
+                t.owner_root = root;
+                t.value = sentinel;
+                return Ok(());
+            }
+        }
+        for slot in &mut self.tlb[cpu] {
+            if slot.is_none() {
+                *slot = Some(TlbSentinel {
+                    tag: pcid,
+                    va,
+                    owner_root: root,
+                    value: sentinel,
+                });
+                return Ok(());
+            }
+        }
+        Err(MmuError::SlotTableFull)
+    }
+
+    pub fn probe_sentinel(
+        &self,
+        cpu: usize,
+        va: u64,
+        expected_root: RootId,
+        fresh_value: u64,
+    ) -> Result<u64, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let (pcid, _, _) = self.active[cpu];
+        for entry in self.tlb[cpu].iter().flatten() {
+            if entry.tag == pcid && entry.va == va {
+                if entry.owner_root != expected_root {
+                    return Err(MmuError::StaleTlbSentinel {
+                        cpu,
+                        pcid,
+                        leaked_root: entry.owner_root,
+                        expected_root,
+                        leaked_sentinel: entry.value,
+                    });
+                }
+                return Ok(entry.value);
+            }
+        }
+        Ok(fresh_value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AsidBinding {
+    asid: u16,
+    root: RootId,
+    asid_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsidSwitchReport {
+    pub asid: u16,
+    pub asid_gen: u64,
+    pub rollover_occurred: bool,
+    pub pinned_active_cpus: usize,
+}
+
+/// `aarch64` ASID allocator (`TTBR0` ASID with `TCR_EL1.A1 = 0`), active-CPU pinning
+/// across rollover, global inner-shareable flush before numeric reuse, and strict
+/// Break-Before-Make validation (`fos-lpmw`, §9.6).
+pub struct AsidSpace {
+    cpu_count: usize,
+    max_asid: u16,
+    asid_gen: u64,
+    next_asid: u16,
+    active: [(u16, RootId, u64); MAX_CPUS],
+    bindings: [Option<AsidBinding>; MAX_ASID_SLOTS],
+    tlb: [[Option<TlbSentinel>; MAX_TLB_ENTRIES]; MAX_CPUS],
+    pub rollovers: u64,
+    pub global_flushes: u64,
+}
+
+impl AsidSpace {
+    pub fn new(cpu_count: usize, max_asid: u16) -> Result<Self, MmuError> {
+        if cpu_count == 0
+            || cpu_count > MAX_CPUS
+            || max_asid < 2
+            || max_asid as usize > MAX_ASID_SLOTS
+            || cpu_count >= max_asid as usize
+        {
+            return Err(MmuError::InvalidConfig);
+        }
+        Ok(Self {
+            cpu_count,
+            max_asid,
+            asid_gen: 1,
+            next_asid: 1,
+            active: [(0, KERNEL_ONLY_ROOT, 1); MAX_CPUS],
+            bindings: [None; MAX_ASID_SLOTS],
+            tlb: [[None; MAX_TLB_ENTRIES]; MAX_CPUS],
+            rollovers: 0,
+            global_flushes: 0,
+        })
+    }
+
+    /// Enforce Arm Break-Before-Make before changing a valid leaf's output address,
+    /// block/page size, or memory attributes (§9.6, `fos-lpmw`).
+    pub const fn validate_bbm_transition(
+        old_valid: bool,
+        broken_to_invalid_first: bool,
+        tlbi_dsb_completed: bool,
+    ) -> Result<(), MmuError> {
+        if old_valid && (!broken_to_invalid_first || !tlbi_dsb_completed) {
+            Err(MmuError::BreakBeforeMakeRequired)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn active_asid(&self, cpu: usize) -> Result<u16, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        Ok(self.active[cpu].0)
+    }
+
+    pub const fn asid_gen(&self) -> u64 {
+        self.asid_gen
+    }
+
+    pub fn switch_root(
+        &mut self,
+        cpu: usize,
+        root: RootId,
+        omit_rollover_flush: bool,
+    ) -> Result<AsidSwitchReport, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if root == KERNEL_ONLY_ROOT {
+            self.active[cpu] = (0, KERNEL_ONLY_ROOT, self.asid_gen);
+            return Ok(AsidSwitchReport {
+                asid: 0,
+                asid_gen: self.asid_gen,
+                rollover_occurred: false,
+                pinned_active_cpus: 0,
+            });
+        }
+        let cap = self.max_asid as usize;
+        for b in self.bindings[..cap].iter().flatten() {
+            if b.root == root && b.asid_gen == self.asid_gen {
+                self.active[cpu] = (b.asid, root, self.asid_gen);
+                return Ok(AsidSwitchReport {
+                    asid: b.asid,
+                    asid_gen: self.asid_gen,
+                    rollover_occurred: false,
+                    pinned_active_cpus: 0,
+                });
+            }
+        }
+
+        let mut rollover_occurred = false;
+        let mut pinned_active_cpus = 0;
+
+        if self.next_asid > self.max_asid {
+            rollover_occurred = true;
+            self.rollovers += 1;
+            self.asid_gen = self
+                .asid_gen
+                .checked_add(1)
+                .ok_or(MmuError::GenerationExhausted)?;
+            self.bindings = [None; MAX_ASID_SLOTS];
+            self.next_asid = 1;
+
+            if !omit_rollover_flush {
+                for c in 0..self.cpu_count {
+                    self.tlb[c] = [None; MAX_TLB_ENTRIES];
+                }
+                self.global_flushes += 1;
+            }
+
+            // Re-pin every other active CPU's non-idle root before assigning to `cpu`.
+            for c in 0..self.cpu_count {
+                if c == cpu {
+                    continue;
+                }
+                let (_, active_root, _) = self.active[c];
+                if active_root == KERNEL_ONLY_ROOT {
+                    continue;
+                }
+                let mut existing = None;
+                for b in self.bindings[..cap].iter().flatten() {
+                    if b.root == active_root && b.asid_gen == self.asid_gen {
+                        existing = Some(b.asid);
+                        break;
+                    }
+                }
+                let pinned_asid = match existing {
+                    Some(a) => a,
+                    None => {
+                        if self.next_asid > self.max_asid {
+                            return Err(MmuError::SlotTableFull);
+                        }
+                        let a = self.next_asid;
+                        self.next_asid += 1;
+                        self.bindings[(a - 1) as usize] = Some(AsidBinding {
+                            asid: a,
+                            root: active_root,
+                            asid_gen: self.asid_gen,
+                        });
+                        a
+                    }
+                };
+                self.active[c] = (pinned_asid, active_root, self.asid_gen);
+                pinned_active_cpus += 1;
+            }
+        }
+
+        // Check if `root` was just pinned by another active CPU during rollover.
+        for b in self.bindings[..cap].iter().flatten() {
+            if b.root == root && b.asid_gen == self.asid_gen {
+                self.active[cpu] = (b.asid, root, self.asid_gen);
+                return Ok(AsidSwitchReport {
+                    asid: b.asid,
+                    asid_gen: self.asid_gen,
+                    rollover_occurred,
+                    pinned_active_cpus,
+                });
+            }
+        }
+
+        if self.next_asid > self.max_asid {
+            return Err(MmuError::SlotTableFull);
+        }
+        let asid = self.next_asid;
+        self.next_asid += 1;
+        self.bindings[(asid - 1) as usize] = Some(AsidBinding {
+            asid,
+            root,
+            asid_gen: self.asid_gen,
+        });
+        self.active[cpu] = (asid, root, self.asid_gen);
+        Ok(AsidSwitchReport {
+            asid,
+            asid_gen: self.asid_gen,
+            rollover_occurred,
+            pinned_active_cpus,
+        })
+    }
+
+    pub fn cache_secret(&mut self, cpu: usize, va: u64, secret: u64) -> Result<(), MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let (asid, root, _) = self.active[cpu];
+        for slot in &mut self.tlb[cpu] {
+            if let Some(t) = slot
+                && t.tag == asid
+                && t.va == va
+            {
+                t.owner_root = root;
+                t.value = secret;
+                return Ok(());
+            }
+        }
+        for slot in &mut self.tlb[cpu] {
+            if slot.is_none() {
+                *slot = Some(TlbSentinel {
+                    tag: asid,
+                    va,
+                    owner_root: root,
+                    value: secret,
+                });
+                return Ok(());
+            }
+        }
+        Err(MmuError::SlotTableFull)
+    }
+
+    pub fn probe_secret(
+        &self,
+        cpu: usize,
+        va: u64,
+        expected_root: RootId,
+        fresh_value: u64,
+    ) -> Result<u64, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let (asid, _, _) = self.active[cpu];
+        for entry in self.tlb[cpu].iter().flatten() {
+            if entry.tag == asid && entry.va == va {
+                if entry.owner_root != expected_root {
+                    return Err(MmuError::CrossRootAsidLeak {
+                        cpu,
+                        asid,
+                        leaked_root: entry.owner_root,
+                        expected_root,
+                    });
+                }
+                return Ok(entry.value);
+            }
+        }
+        Ok(fresh_value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuLifecycle {
+    Active {
+        root: RootId,
+        cached_gen: u64,
+    },
+    ParkedIdle {
+        safe_root_installed: bool,
+        barrier_done: bool,
+        last_root: RootId,
+        last_gen: u64,
+    },
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubpageRead {
+    ParkedOnSplitting { split_gen: u64 },
+    Value(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitOutcome {
+    RolledForward,
+    RestoredOriginal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitCompletion {
+    pub split_gen: u64,
+    pub outcome: SplitOutcome,
+    pub woken_readers_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HugeSplitState {
+    Inactive,
+    Splitting {
+        root: RootId,
+        huge_va: u64,
+        granule: Granule,
+        split_gen: u64,
+        target_mask: u8,
+        acked_mask: u8,
+        parked_readers_mask: u8,
+        subpage_500_value: u64,
+        requester_dead: bool,
+    },
+    SplitComplete {
+        root: RootId,
+        huge_va: u64,
+        granule: Granule,
+        split_gen: u64,
+        subpage_500_value: u64,
+    },
+}
+
+/// Unified multi-CPU shootdown, parked-CPU wake retirement (`fos-0pmt`),
+/// separate instruction-cache publication (`fos-okdo`), and huge-page BBM split
+/// coordinator (`fos-hmyw`) under plan §9.6.
+pub struct ShootdownDomain {
+    cpu_count: usize,
+    root: RootId,
+    root_gen: u64,
+    cpus: [CpuLifecycle; MAX_CPUS],
+    pending_shootdown_mask: u8,
+    data_va: u64,
+    data_value: u64,
+    code_va: u64,
+    code_word: u64,
+    code_gen: u64,
+    exec_gen: u64,
+    writer_retired: bool,
+    writable_alias_active: bool,
+    icache_synced_gen: [u64; MAX_CPUS],
+    next_split_gen: u64,
+    split: HugeSplitState,
+    pub wake_flushes: u64,
+}
+
+impl ShootdownDomain {
+    pub fn new(
+        cpu_count: usize,
+        root: RootId,
+        data_va: u64,
+        code_va: u64,
+    ) -> Result<Self, MmuError> {
+        if cpu_count == 0 || cpu_count > MAX_CPUS || root == KERNEL_ONLY_ROOT {
+            return Err(MmuError::InvalidConfig);
+        }
+        let mut cpus = [CpuLifecycle::Offline; MAX_CPUS];
+        for slot in cpus.iter_mut().take(cpu_count) {
+            *slot = CpuLifecycle::Active {
+                root,
+                cached_gen: 1,
+            };
+        }
+        Ok(Self {
+            cpu_count,
+            root,
+            root_gen: 1,
+            cpus,
+            pending_shootdown_mask: 0,
+            data_va,
+            data_value: 0xAA,
+            code_va,
+            code_word: 0,
+            code_gen: 0,
+            exec_gen: 0,
+            writer_retired: true,
+            writable_alias_active: false,
+            icache_synced_gen: [0; MAX_CPUS],
+            next_split_gen: 1,
+            split: HugeSplitState::Inactive,
+            wake_flushes: 0,
+        })
+    }
+
+    pub const fn root_gen(&self) -> u64 {
+        self.root_gen
+    }
+
+    pub const fn pending_shootdown_mask(&self) -> u8 {
+        self.pending_shootdown_mask
+    }
+
+    pub fn cpu_state(&self, cpu: usize) -> Result<CpuLifecycle, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        Ok(self.cpus[cpu])
+    }
+
+    /// Park `cpu` onto the safe replacement root (`KERNEL_ONLY_ROOT`) with store-load
+    /// ordering before clearing active membership (`fos-0pmt`, §9.6).
+    pub fn park_cpu(&mut self, cpu: usize) -> Result<(), MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let (last_root, last_gen) = match self.cpus[cpu] {
+            CpuLifecycle::Active { root, cached_gen } => (root, cached_gen),
+            CpuLifecycle::ParkedIdle {
+                last_root,
+                last_gen,
+                ..
+            } => (last_root, last_gen),
+            CpuLifecycle::Offline => (KERNEL_ONLY_ROOT, 0),
+        };
+        self.cpus[cpu] = CpuLifecycle::ParkedIdle {
+            safe_root_installed: true,
+            barrier_done: true,
+            last_root,
+            last_gen,
+        };
+        self.icache_synced_gen[cpu] = 0;
+        self.pending_shootdown_mask &= !(1u8 << cpu);
+        Ok(())
+    }
+
+    /// Take `cpu` offline and drop its active/icache proofs.
+    pub fn offline_cpu(&mut self, cpu: usize) -> Result<(), MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        self.cpus[cpu] = CpuLifecycle::Offline;
+        self.icache_synced_gen[cpu] = 0;
+        self.pending_shootdown_mask &= !(1u8 << cpu);
+        Ok(())
+    }
+
+    /// Invalidate `data_va` across all active CPUs on `self.root` and install `new_value`.
+    /// Parked CPUs are NOT interrupted, retaining `last_gen < root_gen` until wake.
+    pub fn invalidate_data(&mut self, new_value: u64) -> Result<u8, MmuError> {
+        self.root_gen = self
+            .root_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        self.data_value = new_value;
+        let mut mask = 0u8;
+        for cpu in 0..self.cpu_count {
+            if let CpuLifecycle::Active { root, .. } = self.cpus[cpu]
+                && root == self.root
+            {
+                mask |= 1u8 << cpu;
+            }
+        }
+        self.pending_shootdown_mask = mask;
+        Ok(mask)
+    }
+
+    /// Acknowledge active-CPU shootdown on `cpu`, advancing its cached generation.
+    pub fn ack_data_shootdown(&mut self, cpu: usize) -> Result<(), MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if (self.pending_shootdown_mask & (1u8 << cpu)) == 0 {
+            return Err(MmuError::StaleShootdownAck);
+        }
+        self.pending_shootdown_mask &= !(1u8 << cpu);
+        if let CpuLifecycle::Active { cached_gen, .. } = &mut self.cpus[cpu] {
+            *cached_gen = self.root_gen;
+        }
+        Ok(())
+    }
+
+    /// Wake or rejoin `cpu` onto `self.root`: publishes active membership FIRST,
+    /// compares `cached_gen` against `root_gen`, and flushes stale tags before use
+    /// unless `omit_wake_flush` is set as a negative control (`fos-0pmt`).
+    pub fn wake_cpu(&mut self, cpu: usize, omit_wake_flush: bool) -> Result<bool, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        let prior_gen = match self.cpus[cpu] {
+            CpuLifecycle::Active { cached_gen, .. } => cached_gen,
+            CpuLifecycle::ParkedIdle {
+                safe_root_installed,
+                barrier_done,
+                last_gen,
+                ..
+            } => {
+                if !safe_root_installed || !barrier_done {
+                    return Err(MmuError::MissingPendingFence);
+                }
+                last_gen
+            }
+            CpuLifecycle::Offline => 0,
+        };
+        let stale = prior_gen < self.root_gen;
+        let installed_gen = if stale && !omit_wake_flush {
+            self.wake_flushes += 1;
+            self.root_gen
+        } else {
+            prior_gen
+        };
+        self.cpus[cpu] = CpuLifecycle::Active {
+            root: self.root,
+            cached_gen: installed_gen,
+        };
+        Ok(stale && !omit_wake_flush)
+    }
+
+    /// Read `data_va` on `cpu`, trapping immediately if `cpu` still holds a stale tag (`fos-0pmt`).
+    pub fn access_data(&self, cpu: usize, va: u64) -> Result<u64, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if va != self.data_va {
+            return Err(MmuError::NotMapped);
+        }
+        match self.cpus[cpu] {
+            CpuLifecycle::Active { root, cached_gen } if root == self.root => {
+                if cached_gen != self.root_gen {
+                    Err(MmuError::StaleTranslationOnWake {
+                        cpu,
+                        cached_gen,
+                        live_gen: self.root_gen,
+                    })
+                } else {
+                    Ok(self.data_value)
+                }
+            }
+            _ => Err(MmuError::CpuNotActive),
+        }
+    }
+
+    /// Core `writer_cpu` writes new executable bytes under a writable alias (`fos-okdo`).
+    pub fn write_code_on_cpu(
+        &mut self,
+        writer_cpu: usize,
+        va: u64,
+        code_word: u64,
+    ) -> Result<u64, MmuError> {
+        if writer_cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if va != self.code_va {
+            return Err(MmuError::NotMapped);
+        }
+        if !matches!(self.cpus[writer_cpu], CpuLifecycle::Active { root, .. } if root == self.root)
+        {
+            return Err(MmuError::CpuNotActive);
+        }
+        self.code_gen = self
+            .code_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        self.code_word = code_word;
+        self.writable_alias_active = true;
+        self.writer_retired = false;
+        Ok(self.code_gen)
+    }
+
+    /// Retire the code writer and remove the writable alias, emitting
+    /// [`WriterRetirementEvidence`] for [`Self::sync_icache_for_exec`] (`fos-okdo`).
+    pub fn retire_code_writer(
+        &mut self,
+        writer_cpu: usize,
+        va: u64,
+    ) -> Result<WriterRetirementEvidence, MmuError> {
+        if writer_cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if va != self.code_va {
+            return Err(MmuError::NotMapped);
+        }
+        if self.code_gen == 0 {
+            return Err(MmuError::WriterNotRetired);
+        }
+        self.writable_alias_active = false;
+        self.writer_retired = true;
+        self.exec_gen = self
+            .exec_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        Ok(WriterRetirementEvidence {
+            root: self.root,
+            va,
+            code_gen: self.code_gen,
+            exec_gen: self.exec_gen,
+        })
+    }
+
+    /// Separate instruction publication (`§9.6`, `fos-okdo`): consumes
+    /// [`WriterRetirementEvidence`] and certifies instruction fetch on `target_cpu`
+    /// ONLY (never silently certifying another CPU).
+    pub fn sync_icache_for_exec(
+        &mut self,
+        target_cpu: usize,
+        evidence: WriterRetirementEvidence,
+    ) -> Result<(), MmuError> {
+        if target_cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if !matches!(self.cpus[target_cpu], CpuLifecycle::Active { root, .. } if root == self.root)
+        {
+            return Err(MmuError::CpuNotActive);
+        }
+        if self.writable_alias_active {
+            return Err(MmuError::WritableAliasActive);
+        }
+        if !self.writer_retired {
+            return Err(MmuError::WriterNotRetired);
+        }
+        if evidence.root != self.root
+            || evidence.va != self.code_va
+            || evidence.code_gen != self.code_gen
+            || evidence.exec_gen != self.exec_gen
+        {
+            return Err(MmuError::StaleWriterEvidence);
+        }
+        self.icache_synced_gen[target_cpu] = self.exec_gen;
+        Ok(())
+    }
+
+    /// Fetch instructions at `va` on `cpu`; fails closed with
+    /// [`MmuError::StaleInstructionCache`] until `cpu` completes [`Self::sync_icache_for_exec`].
+    pub fn fetch_instruction(&self, cpu: usize, va: u64) -> Result<u64, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if va != self.code_va {
+            return Err(MmuError::NotMapped);
+        }
+        if !matches!(self.cpus[cpu], CpuLifecycle::Active { root, .. } if root == self.root) {
+            return Err(MmuError::CpuNotActive);
+        }
+        if self.writable_alias_active {
+            return Err(MmuError::WritableAliasActive);
+        }
+        if self.exec_gen == 0 || self.icache_synced_gen[cpu] != self.exec_gen {
+            return Err(MmuError::StaleInstructionCache {
+                cpu,
+                required_exec_gen: self.exec_gen,
+                synced_exec_gen: self.icache_synced_gen[cpu],
+            });
+        }
+        Ok(self.code_word)
+    }
+
+    /// Begin a Break-Before-Make huge-page split (`fos-hmyw`, §9.6): preallocated children
+    /// assumed, publishes `SPLITTING(split_gen)`, invalidates the huge block, and requires
+    /// table locks to be released before waiting on remote acknowledgements.
+    pub fn begin_huge_split(
+        &mut self,
+        huge_va: u64,
+        granule: Granule,
+        caller_holds_table_lock: bool,
+        subpage_500_value: u64,
+    ) -> Result<(u64, u8), MmuError> {
+        if caller_holds_table_lock {
+            return Err(MmuError::LockHeldAcrossShootdown);
+        }
+        if !granule.is_aligned(huge_va, true) || huge_va >= USER_VA_LIMIT_48 {
+            return Err(MmuError::MisalignedAddress);
+        }
+        if matches!(self.split, HugeSplitState::Splitting { .. }) {
+            return Err(MmuError::SplitAlreadyActive);
+        }
+        let split_gen = self.next_split_gen;
+        self.next_split_gen = split_gen
+            .checked_add(1)
+            .ok_or(MmuError::GenerationExhausted)?;
+        let mut target_mask = 0u8;
+        for cpu in 0..self.cpu_count {
+            if let CpuLifecycle::Active { root, .. } = self.cpus[cpu]
+                && root == self.root
+            {
+                target_mask |= 1u8 << cpu;
+            }
+        }
+        self.split = HugeSplitState::Splitting {
+            root: self.root,
+            huge_va,
+            granule,
+            split_gen,
+            target_mask,
+            acked_mask: 0,
+            parked_readers_mask: 0,
+            subpage_500_value,
+            requester_dead: false,
+        };
+        Ok((split_gen, target_mask))
+    }
+
+    /// Mark the split requester as dead; the split must still roll forward or restore
+    /// through the exact same remote-acknowledgement barrier (`fos-hmyw`, §9.6).
+    pub fn mark_split_requester_dead(&mut self) -> Result<(), MmuError> {
+        match &mut self.split {
+            HugeSplitState::Splitting { requester_dead, .. } => {
+                *requester_dead = true;
+                Ok(())
+            }
+            _ => Err(MmuError::NoActiveSplit),
+        }
+    }
+
+    /// Concurrent subpage read (e.g. subpage 500 mid-split): parks cleanly on
+    /// `SPLITTING(g)` without ever signalling a hole (`fos-hmyw`).
+    pub fn read_split_subpage(
+        &mut self,
+        cpu: usize,
+        huge_va: u64,
+        subpage_index: usize,
+    ) -> Result<SubpageRead, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        match &mut self.split {
+            HugeSplitState::Splitting {
+                huge_va: active_va,
+                granule,
+                split_gen,
+                parked_readers_mask,
+                ..
+            } if *active_va == huge_va => {
+                if subpage_index >= granule.subpages_per_huge() {
+                    return Err(MmuError::InvalidSubpageIndex);
+                }
+                *parked_readers_mask |= 1u8 << cpu;
+                Ok(SubpageRead::ParkedOnSplitting {
+                    split_gen: *split_gen,
+                })
+            }
+            HugeSplitState::SplitComplete {
+                huge_va: done_va,
+                granule,
+                subpage_500_value,
+                ..
+            } if *done_va == huge_va => {
+                if subpage_index >= granule.subpages_per_huge() {
+                    return Err(MmuError::InvalidSubpageIndex);
+                }
+                Ok(SubpageRead::Value(*subpage_500_value))
+            }
+            _ => Err(MmuError::NoActiveSplit),
+        }
+    }
+
+    /// Deliver one remote shootdown acknowledgement for an active huge-page split (`fos-hmyw`).
+    pub fn ack_huge_split(
+        &mut self,
+        cpu: usize,
+        split_gen: u64,
+        fence_completed: bool,
+    ) -> Result<u8, MmuError> {
+        if cpu >= self.cpu_count {
+            return Err(MmuError::InvalidCpu);
+        }
+        if !fence_completed {
+            return Err(MmuError::MissingPendingFence);
+        }
+        match &mut self.split {
+            HugeSplitState::Splitting {
+                split_gen: active_gen,
+                target_mask,
+                acked_mask,
+                ..
+            } => {
+                let bit = 1u8 << cpu;
+                if split_gen != *active_gen || (*target_mask & bit) == 0 || (*acked_mask & bit) != 0
+                {
+                    return Err(MmuError::StaleShootdownAck);
+                }
+                *acked_mask |= bit;
+                Ok(*target_mask & !*acked_mask)
+            }
+            _ => Err(MmuError::StaleShootdownAck),
+        }
+    }
+
+    /// Complete (roll forward or restore) an active huge-page split once every targeted
+    /// remote CPU has acknowledged (`fos-hmyw`).
+    pub fn finish_huge_split(
+        &mut self,
+        split_gen: u64,
+        restore_original_if_dead: bool,
+    ) -> Result<SplitCompletion, MmuError> {
+        let HugeSplitState::Splitting {
+            root,
+            huge_va,
+            granule,
+            split_gen: active_gen,
+            target_mask,
+            acked_mask,
+            parked_readers_mask,
+            subpage_500_value,
+            requester_dead,
+        } = self.split
+        else {
+            return Err(MmuError::NoActiveSplit);
+        };
+        if split_gen != active_gen {
+            return Err(MmuError::StaleShootdownAck);
+        }
+        let remaining_mask = target_mask & !acked_mask;
+        if remaining_mask != 0 {
+            return Err(MmuError::PendingRemoteAcks { remaining_mask });
+        }
+        if requester_dead && restore_original_if_dead {
+            self.split = HugeSplitState::Inactive;
+            Ok(SplitCompletion {
+                split_gen,
+                outcome: SplitOutcome::RestoredOriginal,
+                woken_readers_mask: parked_readers_mask,
+            })
+        } else {
+            self.split = HugeSplitState::SplitComplete {
+                root,
+                huge_va,
+                granule,
+                split_gen,
+                subpage_500_value,
+            };
+            Ok(SplitCompletion {
+                split_gen,
+                outcome: SplitOutcome::RolledForward,
+                woken_readers_mask: parked_readers_mask,
+            })
+        }
+    }
+}

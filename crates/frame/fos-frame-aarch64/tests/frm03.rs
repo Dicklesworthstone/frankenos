@@ -5273,3 +5273,52 @@ fn fos_3k4gv_arm_tick_goes_on_where_it_was() {
     assert_eq!(tick_count(62_500_000), 625_000);
     assert_eq!(tick_count(24_000_000), 240_000);
 }
+
+#[test]
+fn fos_bezq_arm_seam_vectors_and_16k_granule_classification() {
+    use fos_frame_aarch64::seam::ArmFrameBackend;
+    use fos_frame_api::Provenance;
+    use fos_frame_api::seam::{
+        BackendKind, DIGEST_LEAF_DEVICE_MMIO_4K, DIGEST_LEAF_RO_EXEC_4K, DIGEST_LEAF_RO_EXEC_16K,
+        DIGEST_LEAF_RW_NX_4K, FrameSeamBackend, SEAM_VECTORS, SeamOutcome, SeamRefusal, SeamVector,
+        UnsupportedVector,
+    };
+
+    let mut arm = ArmFrameBackend::new(Provenance::Simulated);
+    assert_eq!(arm.kind(), BackendKind::Aarch64);
+    assert_eq!(
+        arm.run_vector(SeamVector::LeafRoExec4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_4K)
+    );
+    assert_eq!(
+        arm.run_vector(SeamVector::LeafRwNx4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_RW_NX_4K)
+    );
+    assert_eq!(
+        arm.run_vector(SeamVector::LeafDeviceMmio4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_DEVICE_MMIO_4K)
+    );
+    assert_eq!(
+        arm.run_vector(SeamVector::RefuseWx4K),
+        SeamOutcome::Refused(SeamRefusal::WritableAndExecutable)
+    );
+    assert_eq!(
+        arm.run_vector(SeamVector::Granule16KLeafRoExec),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_16K)
+    );
+    assert_eq!(
+        arm.run_vector(SeamVector::HardwareMteTagCheck),
+        SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+    );
+    for vec in SEAM_VECTORS {
+        let out = arm.run_vector(vec);
+        if vec == SeamVector::HardwareMteTagCheck {
+            assert_eq!(
+                out,
+                SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+            );
+        } else {
+            assert!(!matches!(out, SeamOutcome::Unsupported(_)));
+        }
+    }
+}

@@ -6561,3 +6561,173 @@ fn fos_3k4gv_x86_tick_goes_on_where_it_was() {
         assert_eq!(user::tick_count(counted, passed), unmeasured);
     }
 }
+
+#[test]
+fn fos_rl8q_msi_and_msix_vectors_allocate_through_irq_line_and_deliver() {
+    use fos_frame_api::time::{IrqController, IrqCx, IrqLine, TimeError};
+    use fos_frame_pci::{
+        Bar, CAP_MSI, CAP_MSIX, VectorAllocError, allocate_vectors, capabilities, msi_capability,
+        msix_placement,
+    };
+
+    fn on_device_irq(cx: &mut IrqCx<'_>) {
+        cx.acknowledge();
+        let _ = cx.enqueue_deferred(0x1000_0000 | u64::from(cx.vector()));
+    }
+
+    // 1. Parse a 64-bit MSI capability requesting 4 vectors and allocate 4 IrqLines via IrqController.
+    let mut msi_cfg = [0u8; 256];
+    msi_cfg[0x06] = 0x10;
+    msi_cfg[0x34] = 0x50;
+    msi_cfg[0x50] = CAP_MSI;
+    msi_cfg[0x51] = 0;
+    // MMC=2 (4 vectors), 64-bit address capable (bit 7), per-vector masking (bit 8).
+    let msi_ctl: u16 = (2 << 1) | (1 << 7) | (1 << 8);
+    msi_cfg[0x52..0x54].copy_from_slice(&msi_ctl.to_le_bytes());
+    msi_cfg[0x54..0x58].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+    msi_cfg[0x58..0x5C].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+    msi_cfg[0x5C..0x5E].copy_from_slice(&0x0050u16.to_le_bytes());
+
+    let msi_caps = capabilities(&msi_cfg).unwrap();
+    let msi = msi_capability(&msi_cfg, &msi_caps).unwrap().unwrap();
+    assert_eq!(msi.vectors, 4);
+    assert!(msi.addr64 && msi.per_vector_mask);
+
+    let mut ctrl = IrqController::new();
+    let (msi_lines, count) = allocate_vectors::<4, IrqController, IrqLine, TimeError>(
+        &mut ctrl,
+        u16::from(msi.vectors),
+        4,
+        |c, i| c.allocate_vector(0x50 + i as u16, 0, on_device_irq),
+        |c, line| {
+            let _ = c.release_vector(line);
+        },
+    )
+    .unwrap();
+    assert_eq!(count, 4);
+    for (i, line) in msi_lines.iter().enumerate() {
+        let line = line.unwrap();
+        assert_eq!(line.vector, 0x50 + i as u16);
+        assert_eq!(ctrl.deliver(line.vector), Ok(true));
+        assert_eq!(ctrl.irq_seq(line.vector), Ok(1));
+    }
+    assert_eq!(
+        ctrl.deferred_slice(),
+        &[0x1000_0050, 0x1000_0051, 0x1000_0052, 0x1000_0053]
+    );
+    ctrl.clear_deferred();
+
+    // 2. Parse an MSI-X capability (3 vectors in BAR1) and verify atomic rollback when one
+    // vector hits the reserved broadcast vector 0xFF (leaving earlier slots unallocated).
+    let mut msix_cfg = [0u8; 256];
+    msix_cfg[0x06] = 0x10;
+    msix_cfg[0x34] = 0x98;
+    msix_cfg[0x98] = CAP_MSIX;
+    msix_cfg[0x9A..0x9C].copy_from_slice(&2u16.to_le_bytes()); // 3 entries
+    msix_cfg[0x9C..0xA0].copy_from_slice(&1u32.to_le_bytes());
+    msix_cfg[0xA0..0xA4].copy_from_slice(&(0x0800u32 | 1).to_le_bytes());
+    let mut bars = [None; 6];
+    bars[1] = Some(Bar {
+        memory: true,
+        prefetchable: false,
+        base: 0xFE00_0000,
+        len: 0x1000,
+    });
+    let msix_caps = capabilities(&msix_cfg).unwrap();
+    let msix = msix_placement(&msix_cfg, &msix_caps, &bars)
+        .unwrap()
+        .unwrap();
+    assert_eq!(msix.vectors, 3);
+
+    // Base 0xFD -> 0xFD, 0xFE succeed, 0xFF fails ReservedBroadcastVector -> rollback frees 0xFD & 0xFE!
+    let failed = allocate_vectors::<4, IrqController, IrqLine, TimeError>(
+        &mut ctrl,
+        msix.vectors,
+        3,
+        |c, i| c.allocate_vector(0xFD + i as u16, 0, on_device_irq),
+        |c, line| {
+            let _ = c.release_vector(line);
+        },
+    );
+    assert_eq!(
+        failed,
+        Err(VectorAllocError::Allocator(
+            TimeError::ReservedBroadcastVector
+        ))
+    );
+    assert_eq!(ctrl.irq_seq(0xFD), Err(TimeError::VectorNotAllocated));
+    assert_eq!(ctrl.irq_seq(0xFE), Err(TimeError::VectorNotAllocated));
+
+    // Re-allocate cleanly at 0x60..=0x62, verify mask suppresses delivery, unmask delivers to interrupt object.
+    let (msix_lines, msix_count) = allocate_vectors::<4, IrqController, IrqLine, TimeError>(
+        &mut ctrl,
+        msix.vectors,
+        3,
+        |c, i| c.allocate_vector(0x60 + i as u16, 0, on_device_irq),
+        |c, line| {
+            let _ = c.release_vector(line);
+        },
+    )
+    .unwrap();
+    assert_eq!(msix_count, 3);
+    let line0 = msix_lines[0].unwrap();
+    ctrl.mask(line0).unwrap();
+    assert_eq!(ctrl.deliver(line0.vector), Ok(false));
+    assert_eq!(ctrl.irq_seq(line0.vector), Ok(0));
+    ctrl.unmask(line0).unwrap();
+    assert_eq!(ctrl.deliver(line0.vector), Ok(true));
+    assert_eq!(ctrl.irq_seq(line0.vector), Ok(1));
+    assert_eq!(ctrl.deferred_slice(), &[0x1000_0060]);
+}
+
+#[test]
+fn fos_bezq_x86_seam_vectors_and_unsupported_classification() {
+    use fos_frame_api::Provenance;
+    use fos_frame_api::seam::{
+        BackendKind, DIGEST_LEAF_DEVICE_MMIO_4K, DIGEST_LEAF_RO_EXEC_4K, DIGEST_LEAF_RW_NX_4K,
+        FrameSeamBackend, SEAM_VECTORS, SeamOutcome, SeamRefusal, SeamVector, UnsupportedVector,
+    };
+    use fos_frame_x86_64::seam::X86FrameBackend;
+
+    let mut x86 = X86FrameBackend::new(Provenance::Simulated);
+    assert_eq!(x86.kind(), BackendKind::X86_64);
+    assert_eq!(
+        x86.run_vector(SeamVector::LeafRoExec4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_4K)
+    );
+    assert_eq!(
+        x86.run_vector(SeamVector::LeafRwNx4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_RW_NX_4K)
+    );
+    assert_eq!(
+        x86.run_vector(SeamVector::LeafDeviceMmio4K),
+        SeamOutcome::SupportedOk(DIGEST_LEAF_DEVICE_MMIO_4K)
+    );
+    assert_eq!(
+        x86.run_vector(SeamVector::RefuseWx4K),
+        SeamOutcome::Refused(SeamRefusal::WritableAndExecutable)
+    );
+    assert_eq!(
+        x86.run_vector(SeamVector::Granule16KLeafRoExec),
+        SeamOutcome::Unsupported(UnsupportedVector::Granule16K)
+    );
+    assert_eq!(
+        x86.run_vector(SeamVector::HardwareMteTagCheck),
+        SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+    );
+    for vec in SEAM_VECTORS {
+        let out = x86.run_vector(vec);
+        match vec {
+            SeamVector::Granule16KLeafRoExec => {
+                assert_eq!(out, SeamOutcome::Unsupported(UnsupportedVector::Granule16K));
+            }
+            SeamVector::HardwareMteTagCheck => {
+                assert_eq!(
+                    out,
+                    SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+                );
+            }
+            _ => assert!(!matches!(out, SeamOutcome::Unsupported(_))),
+        }
+    }
+}

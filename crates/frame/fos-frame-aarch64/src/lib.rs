@@ -17,6 +17,7 @@ pub mod entropy;
 pub mod features;
 pub mod markers;
 pub mod mmu;
+pub mod seam;
 pub mod smp;
 pub mod topology;
 pub mod vectors;
