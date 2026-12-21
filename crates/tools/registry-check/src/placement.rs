@@ -214,8 +214,8 @@ impl PlacementBoundaryManifest {
         authorized_kernel_modules.insert(
             "fos-frame-x86_64".to_owned(),
             [
-                "acpi", "cpuid", "ecam", "entropy", "hw", "idt", "markers", "paging", "smp",
-                "topology", "user",
+                "acpi", "cpuid", "ecam", "entropy", "fb", "hw", "idt", "markers", "paging",
+                "seam", "smp", "topology", "user",
             ]
             .into_iter()
             .map(str::to_owned)
@@ -231,6 +231,7 @@ impl PlacementBoundaryManifest {
                 "hw",
                 "markers",
                 "mmu",
+                "seam",
                 "smp",
                 "topology",
                 "vectors",
@@ -241,10 +242,12 @@ impl PlacementBoundaryManifest {
         );
         authorized_kernel_modules.insert(
             "fos-frame-api".to_owned(),
-            ["acpi", "mm", "smp", "time", "trap"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            [
+                "acpi", "mm", "mmu", "power", "seam", "smp", "time", "trap", "unwind",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         );
         authorized_kernel_modules.insert("fos-frame-mm".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert("fos-frame-pci".to_owned(), BTreeSet::new());

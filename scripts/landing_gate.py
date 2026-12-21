@@ -642,6 +642,8 @@ ISOLATED = {
             "frm10_mcfg_discovery_refuses_bad_tables",
             "frm10_loan_routes_one_msix_entry_and_masks_it_again_at_close",
             "frm10_irq_line_names_the_routed_entry_its_vector_and_deliveries",
+            "frm10_msi_capability_parses_all_variants_and_refuses_hostile_configs",
+            "frm10_capabilities_msi_and_msix_parsers_are_fuzz_clean",
         ]},
     ),
     "fos-frame-x86_64": dict(
@@ -691,6 +693,8 @@ ISOLATED = {
                 "fos_jotdz_x86_loaded_entry_resume_and_stops_are_exact",
                 "fos_lsuqz_x86_thread_state_starts_clear_and_takes_only_user_fs_bases",
                 "fos_3k4gv_x86_tick_goes_on_where_it_was",
+                "fos_rl8q_msi_and_msix_vectors_allocate_through_irq_line_and_deliver",
+                "fos_bezq_x86_seam_vectors_and_unsupported_classification",
             ],
         },
     ),
@@ -721,6 +725,7 @@ ISOLATED = {
                 "fos_2kcsk_arm_fixed_program_takes_only_its_own_low_block",
                 "fos_jotdz_arm_loaded_entry_resume_and_stops_are_exact",
                 "fos_3k4gv_arm_tick_goes_on_where_it_was",
+                "fos_bezq_arm_seam_vectors_and_16k_granule_classification",
             ],
         },
     ),
@@ -774,6 +779,7 @@ ISOLATED = {
                 "boot_console_line_names_the_arch_and_attempt",
                 "boot_console_prints_one_line_with_bus_mastering_on_only_for_it",
                 "boot_disk_first_read_completes_by_the_routed_interrupt",
+                "fos_bufr8_frm17_three_backend_conformance_and_seeded_divergences",
             ],
         },
     ),
@@ -782,8 +788,17 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_frame_api", None),
             "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
+            "tests/frm05_frm17.rs": ("test", "frm05_frm17", "frm05_frm17"),
+            "tests/frm14_power.rs": ("test", "frm14_power", "frm14_power"),
+            "tests/frm16_unwind.rs": ("test", "frm16_unwind", "frm16_unwind"),
         },
-        doctests=("IrqCx", "src/time.rs", "time::IrqCx"),
+        doctests=(
+            "IrqCx",
+            (
+                ("src/mmu.rs", ("mmu::Perm", "mmu::TableEntry")),
+                ("src/time.rs", "time::IrqCx"),
+            ),
+        ),
         cases={
             "frm04_frm08": [
                 "fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting",
@@ -800,6 +815,22 @@ ISOLATED = {
                 "fos_mgrdz_wrapping_clock_keeps_time_across_wraps",
                 "fos_m9w0_a_running_program_gains_no_executable_page",
                 "fos_3k4gv_loaded_record_takes_ticks_of_linux_programs_only",
+            ],
+            "frm05_frm17": [
+                "fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k",
+                "fos_5oti_x86_pcid_ownership_lru_rollover_and_sentinel_guard",
+                "fos_lpmw_arm_asid_rollover_pinning_bbm_and_secret_guard",
+                "fos_0pmt_parked_and_offline_cpu_retirement_on_wake",
+                "fos_okdo_separate_icache_publication_across_cores",
+                "fos_hmyw_huge_page_split_bbm_delayed_ack_and_parked_reader",
+                "fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace",
+            ],
+            "frm14_power": [
+                "fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions",
+            ],
+            "frm16_unwind": [
+                "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change",
+                "fos_c288_user_unwind_stops_at_protected_boundary_and_rejects_corrupt_tables",
             ],
         },
     ),
@@ -1016,10 +1047,14 @@ ISOLATED = {
         targets={
             "src/lib.rs": ("lib", "fos_sh", "fos-sh"),
             "src/main.rs": ("bin", "fos-sh", None),
+            "examples/guest.rs": ("example", "guest", None),
             "tests/run01.rs": ("test", "run01", "run01"),
         },
         cases={
             "fos-sh": [
+                "guest::tests::notes_require_sync_fresh_names_and_exact_readback",
+                "guest::tests::split_input_never_runs_a_truncated_or_invalid_command",
+                "guest::tests::waits_and_generation_bind_replies_and_refunds",
                 "plane_client::tests::plane_client_enforces_request_id_correlation_and_error_envelopes",
                 "exec::zone_confinement_tests::host_zone_blocks_dangling_and_parent_symlink_escapes_and_confines_cp_and_zones_state",
             ],
@@ -1508,17 +1543,33 @@ def freeze_mir():
 
 
 def _isolated_doctests(spec):
-    """Return `(suite, source, cases)` for an isolated crate's CompileFail doctests, or None."""
+    """Return `(suite, sources, cases)` for an isolated crate's CompileFail doctests, or None."""
     doc = spec.get("doctests")
     if not doc:
         return None
-    suite, source, item = doc
-    path = ROOT / "crates" / spec["root"] / source
-    cases = [f"{source} - {item} (line {i}) - compile fail"
-             for i, line in enumerate(path.read_text().splitlines(), 1)
-             if re.fullmatch(r"/// ```compile_fail(?:,E[0-9]{4})*", line)]
-    require(bool(cases), f"missing required compile-fail doctests in {spec['root']}/{source}")
-    return suite, source, cases
+    if len(doc) == 3:
+        suite, source, item = doc
+        entries = ((source, item),)
+    else:
+        suite, entries = doc
+    cases = []
+    sources = []
+    for source, item_spec in entries:
+        sources.append(source)
+        path = ROOT / "crates" / spec["root"] / source
+        lines = [i for i, line in enumerate(path.read_text().splitlines(), 1)
+                 if re.fullmatch(r"/// ```compile_fail(?:,E[0-9]{4})*", line)]
+        if isinstance(item_spec, str):
+            require(bool(lines), f"missing required compile-fail doctests in {spec['root']}/{source}")
+            cases.extend(f"{source} - {item_spec} (line {i}) - compile fail" for i in lines)
+        else:
+            require(len(lines) == len(item_spec),
+                    f"compile-fail doctest count mismatch in {spec['root']}/{source}: "
+                    f"found {len(lines)}, expected {len(item_spec)}")
+            cases.extend(f"{source} - {item} (line {i}) - compile fail"
+                         for item, i in zip(item_spec, lines))
+    require(bool(cases), f"missing required compile-fail doctests in {spec['root']}")
+    return suite, tuple(sources), cases
 
 
 def isolated_inventory(crate, metadata):
@@ -1678,10 +1729,19 @@ def freeze_isolated(crate):
                                fixture=sha(ROOT / "crates" / spec["root"] / source))
     doc = _isolated_doctests(spec)
     if doc is not None:
-        doc_suite, doc_source, doc_cases = doc
+        doc_suite, doc_sources, doc_cases = doc
         require(doc_suite not in fixtures, f"duplicate {crate} doctest suite {doc_suite}")
+        if len(doc_sources) == 1:
+            doc_fixture = sha(ROOT / "crates" / spec["root"] / doc_sources[0])
+        else:
+            doc_fixture = hashlib.sha256(
+                "".join(
+                    f"{src}:{sha(ROOT / 'crates' / spec['root'] / src)}\n"
+                    for src in doc_sources
+                ).encode()
+            ).hexdigest()
         fixtures[doc_suite] = dict(embedding="CompileFail", cases=doc_cases,
-                                   fixture=sha(ROOT / "crates" / spec["root"] / doc_source))
+                                   fixture=doc_fixture)
     return fixtures
 
 

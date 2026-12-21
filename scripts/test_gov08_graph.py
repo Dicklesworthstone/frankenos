@@ -5,7 +5,7 @@ Mechanically validates `COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§33.1, 33.2, and
 `.beads/issues.jsonl` WITHOUT ever conflating `parent-child` or `related` links with `blocks`,
 WITHOUT accepting title-prefix spoofs or wrong-phase/wrong-gate producers, and WITHOUT
 inferring evidence from a bead's `status` field:
-  - Dynamically parses all 266 §33.4 tasks, 315 due gate increments, 32 §33.1 readiness/integration
+  - Dynamically parses all 266 §33.4 tasks, 315 due gate increments, 33 §33.1 readiness/integration
     splits, 6 cumulative §33.2 gate exits, 42 terminal attachments, 61 consumer-to-UCR relations,
     and explicit split/staging exceptions (`GOV.01` staging at `fos-z4qz1`, `NUC.18` consuming
     full `LAB.09 G2`, `REL.07` non-blocking G3 inputs + G2 blocker, `LBC.07`/`REL.05` G3 additions,

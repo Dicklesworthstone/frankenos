@@ -377,6 +377,15 @@ pub struct ExecResult {
     pub last_region_quiescent: bool,
 }
 
+/// The line, word and byte counts used by both shell implementations.
+pub fn text_counts(text: &str) -> (usize, usize, usize) {
+    (
+        text.bytes().filter(|&b| b == b'\n').count(),
+        text.split_whitespace().count(),
+        text.len(),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellState {
     vars: BTreeMap<String, String>,
@@ -9414,9 +9423,7 @@ impl ShellState {
                 Ok(t) => t,
                 Err(c) => return c,
             };
-            let lines = text.bytes().filter(|&b| b == b'\n').count();
-            let words = text.split_whitespace().count();
-            let bytes = text.len();
+            let (lines, words, bytes) = text_counts(&text);
             let label = files.first().copied();
             stdout.push_str(&format_row(lines, words, bytes, label));
             return 0;
@@ -9440,9 +9447,7 @@ impl ShellState {
                     }
                 }
             };
-            let lines = text.bytes().filter(|&b| b == b'\n').count();
-            let words = text.split_whitespace().count();
-            let bytes = text.len();
+            let (lines, words, bytes) = text_counts(&text);
             total_l = total_l.saturating_add(lines);
             total_w = total_w.saturating_add(words);
             total_b = total_b.saturating_add(bytes);

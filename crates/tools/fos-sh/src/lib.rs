@@ -7,6 +7,7 @@ pub mod completion;
 pub mod exec;
 pub mod ext4_volume;
 pub mod ffsd_client;
+pub mod guest;
 pub mod job_region;
 pub mod parser;
 pub mod plane_client;

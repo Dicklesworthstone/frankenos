@@ -4851,7 +4851,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(harnesses["Doc-tests fos_frame_api"], "IrqCx")
         fixtures = gate.freeze_isolated(crate)
         self.assertEqual(fixtures["IrqCx"]["embedding"], "CompileFail")
-        self.assertEqual(len(fixtures["IrqCx"]["cases"]), 4)
+        self.assertEqual(len(fixtures["IrqCx"]["cases"]), 6)
         self.assertTrue(gate.validate_isolated_manifest({crate: dict(fixtures=fixtures, harnesses=harnesses)}))
 
         blocks = []
@@ -4872,9 +4872,22 @@ class Landing(unittest.TestCase):
         def judged(rc, log):
             row = gate.record(expected, target, rc, signed(commands[target], log))
             res = gate.judge(expected, dict(manifest=expected, receipts=[row]))
-            return {k: res[k] for k in ("frm04_frm08", "IrqCx", target)}
+            return {
+                k: res[k]
+                for k in ("frm04_frm08", "frm05_frm17", "frm14_power", "frm16_unwind", "IrqCx", target)
+            }
 
-        self.assertEqual(judged(0, complete), {"frm04_frm08": gate.PASS, "IrqCx": gate.PASS, target: gate.PASS})
+        self.assertEqual(
+            judged(0, complete),
+            {
+                "frm04_frm08": gate.PASS,
+                "frm05_frm17": gate.PASS,
+                "frm14_power": gate.PASS,
+                "frm16_unwind": gate.PASS,
+                "IrqCx": gate.PASS,
+                target: gate.PASS,
+            },
+        )
         one_doc = f"test {fixtures['IrqCx']['cases'][0]} ... ok"
         failed_doc = judged(101, complete.replace(one_doc, one_doc.replace("ok", "FAILED")))
         self.assertEqual((failed_doc["IrqCx"], failed_doc[target]), (gate.FAIL, gate.FAIL))

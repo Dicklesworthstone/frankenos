@@ -14,8 +14,11 @@ These are proposed details under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKEN
 * [Label model and policy](labels.md) fixes the §22.6 `(C, I, T)` lattice, DEC-61 transitive alias closure and scoped sink endorsement receipts (`SEC.04`).
 * [Boot and handoff](boot.md) defines `BootInfo` ownership, signed image verification, and early marker grammar.
 * [Physical memory, slab and fallible kernel heap](memory.md) fixes typed frame range accounting, fallible size-class slabs, and allocation-free probes.
+* [Page tables, TLB shootdown, and Frame seam conformance](page-tables-and-seam.md) fixes compile-time W^X typed page-table transitions, PCID/ASID rollover, active/idle CPU shootdown, separate `sync_icache_for_exec`, huge-page BBM splitting (`FRM.05`), and the cross-backend Frame seam conformance suite (`FRM.17`).
 * [Address spaces, areas and mappings](vm.md) fixes the first `NUC.05` increment: area trees, region mapping lists, map limits and the writable-or-executable rules.
 * [Context switch, user entry and trap boundary](trap-and-user.md) fixes `UserContext` validation, gateway routing, extended-state migration, and SMAP/SWAPGS/NMI entry windows.
+* [Component context retirement and separate user unwinding](unwind.md) fixes two-way component stack pivots, NMI-visible ownership transitions, allocation-free hold retirement, retired-stack reuse refusal, and separate user-only bounded unwinding (`FRM.16`).
+* [Shutdown, reboot, and low-power idle](power-and-idle.md) fixes safe-root pre-idle transitions, inbox recheck, cancelled-wake handling while idle, conservative `MWAIT` fallback (`OQ-62`), and platform shutdown/reboot planning (`FRM.14`).
 * [Timers, clocks and interrupt context](time-and-irq.md) fixes trusted clock calibration, one-shot masked deadlines, timer wheels, and allocation-free `IrqCx`.
 * [Secondary processor start](smp.md) fixes which processors the frame starts, the x86_64 startup page and its INIT and startup IPI sequence timed by the PM timer, the aarch64 boot record and its PSCI `CPU_ON` sequence timed by the generic counter, and the `FOS_SMP:start` line.
 * [Depot content-addressed store](depot.md) fixes BLAKE3 sealing, sharing domains, provisional pin WAL recovery, `ReopenDepotPins` fencing, and mark/sweep collection (`STA.05`).

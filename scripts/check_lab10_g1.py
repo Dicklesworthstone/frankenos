@@ -455,6 +455,8 @@ def check_m3(mutant: str = "none", max_depth: int = 10) -> dict[str, Any]:
 
 class M4State(NamedTuple):
     epoch: int
+    w1_epoch: int
+    w2_epoch: int
     w1_done: bool
     w2_done: bool
     synced_prefix: int
@@ -468,7 +470,7 @@ def check_m4(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
     if mutant not in allowed:
         raise ValueError(f"unsupported M4 mutant: {mutant}")
     bounds = {"max_epoch": 2, "writes": [1, 2], "max_depth": max_depth}
-    init = M4State(1, False, False, 0, False, True, False)
+    init = M4State(1, 0, 0, False, False, 0, False, True, False)
     visited: set[M4State] = {init}
     queue: deque[tuple[M4State, list[str]]] = deque([(init, [])])
     transitions = 0
@@ -480,6 +482,13 @@ def check_m4(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
             return ("M4:InvCompletePrefix", f"synced_prefix={st.synced_prefix} across unresolved hole at write 1")
         if st.synced_prefix >= 2 and not st.w2_done:
             return ("M4:InvCompletePrefix", "synced_prefix=2 while write 2 incomplete")
+        if (st.w1_done and not (1 <= st.w1_epoch <= st.epoch)) or (
+            st.w2_done and not (1 <= st.w2_epoch <= st.epoch)
+        ):
+            return (
+                "M4:InvWriteEpochBound",
+                f"write epochs ({st.w1_epoch},{st.w2_epoch}) out of 1..{st.epoch}",
+            )
         if st.false_clean or (not st.dirty and (st.synced_prefix < 2 or st.sticky_error)):
             return (
                 "M4:InvNoFalseClean",
@@ -497,9 +506,9 @@ def check_m4(mutant: str = "none", max_depth: int = 8) -> dict[str, Any]:
             continue
         nxt_list: list[tuple[str, M4State]] = []
         if not cur.w1_done and not cur.sticky_error:
-            nxt_list.append(("CompleteWrite(1)", cur._replace(w1_done=True)))
+            nxt_list.append(("CompleteWrite(1)", cur._replace(w1_done=True, w1_epoch=cur.epoch)))
         if not cur.w2_done and not cur.sticky_error:
-            nxt_list.append(("CompleteWrite(2)", cur._replace(w2_done=True)))
+            nxt_list.append(("CompleteWrite(2)", cur._replace(w2_done=True, w2_epoch=cur.epoch)))
         if not cur.sticky_error and cur.w1_done and cur.synced_prefix < 1:
             nxt_list.append(("SyncPrefix(1)", cur._replace(synced_prefix=1)))
         if not cur.sticky_error and cur.w1_done and cur.w2_done and cur.synced_prefix < 2:
