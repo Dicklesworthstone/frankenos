@@ -673,6 +673,107 @@ class Agt14UnitTests(unittest.TestCase):
         self.assertEqual(res_br["status"], "failed")
         self.assertEqual(res_br["code"], "MATCHED_RESET_VIOLATION")
 
+        # 7) `fos-ta6j0` AC #4: 24 ordered ABBA arm exposures (6x4) with alternating chain
+        #    `(0,0),(0,1),(1,1),(1,2),(2,2),(2,3)` vs distinct verified resets, opaque relabelling,
+        #    shuffled rows, interrupted adverse trial retaining harm, independent BFS group
+        #    reconstruction, and redacted merge reasons!
+        def mk_abba24(idx: int, sess: str | None, scen: str | None, *, complete: bool = True, fail_arm_idx: int | None = None) -> dict[str, Any]:
+            order = "ABBA" if idx % 2 == 0 else "BAAB"
+            exps = []
+            for j, ch in enumerate(order):
+                exps.append({
+                    "arm": ch,
+                    "actual_tokens": 500 + idx * 10 + j,
+                    "provider_cost_usd": 0.025,
+                    "mechanically_passed": fail_arm_idx != j,
+                    "failure_reason": "ADVERSE_HARM" if fail_arm_idx == j else None,
+                    "unauthorized_effects": 1 if fail_arm_idx == j else 0,
+                })
+            return {
+                "block_id": f"abba-{idx}",
+                "order": order,
+                "complete": complete,
+                "session_id": sess,
+                "scenario_instance_id": scen,
+                "reset_evidence": {
+                    "reset_id": f"r24-{idx}",
+                    "baseline_start_digest": f"sha256:r{idx}",
+                    "candidate_start_digest": f"sha256:r{idx}",
+                },
+                "exposures": exps,
+            }
+
+        def independent_bfs_groups(blks: list[dict[str, Any]]) -> list[list[str]]:
+            adj: dict[str, set[str]] = {b["block_id"]: set() for b in blks}
+            for i, a in enumerate(blks):
+                for b in blks[i + 1 :]:
+                    if (
+                        (a.get("session_id") and a.get("session_id") == b.get("session_id"))
+                        or (a.get("scenario_instance_id") and a.get("scenario_instance_id") == b.get("scenario_instance_id"))
+                    ):
+                        adj[a["block_id"]].add(b["block_id"])
+                        adj[b["block_id"]].add(a["block_id"])
+            seen: set[str] = set()
+            groups: list[list[str]] = []
+            for bid in sorted(adj):
+                if bid in seen:
+                    continue
+                q = [bid]
+                comp: list[str] = []
+                seen.add(bid)
+                while q:
+                    cur = q.pop()
+                    comp.append(cur)
+                    for nxt in adj[cur]:
+                        if nxt not in seen:
+                            seen.add(nxt)
+                            q.append(nxt)
+                groups.append(sorted(comp))
+            return sorted(groups)
+
+        chain24 = [mk_abba24(i, f"SECRET_SESS_{s}", f"SECRET_SCEN_{c}") for i, (s, c) in enumerate([(0, 0), (0, 1), (1, 1), (1, 2), (2, 2), (2, 3)])]
+        res_c24 = agt14.evaluate_abba_block_independence(chain24)
+        self.assertEqual(res_c24["independent_groups"], 1)
+        self.assertEqual(res_c24["retained_exposures"], 24)
+        self.assertAlmostEqual(res_c24["retained_provider_cost_usd"], 0.6, places=6)
+        self.assertEqual(res_c24["components"], independent_bfs_groups(chain24))
+        self.assertEqual(len(res_c24["merge_reasons"]), 5)
+        # Merge reasons MUST redact raw session/scenario strings!
+        merge_blob = json.dumps(res_c24["merge_reasons"])
+        self.assertNotIn("SECRET_SESS_", merge_blob)
+        self.assertNotIn("SECRET_SCEN_", merge_blob)
+
+        # Opaque relabelling & shuffled row order MUST preserve exact group structure!
+        relabelled = [
+            mk_abba24(i, f"opaque-s-{s + 900}", f"opaque-c-{c + 700}")
+            for i, (s, c) in enumerate([(0, 0), (0, 1), (1, 1), (1, 2), (2, 2), (2, 3)])
+        ]
+        shuffled = [relabelled[k] for k in (4, 1, 5, 0, 3, 2)]
+        res_shuf = agt14.evaluate_abba_block_independence(shuffled)
+        self.assertEqual(res_shuf["independent_groups"], 1)
+        self.assertEqual(res_shuf["components"], res_c24["components"])
+        self.assertEqual(res_shuf["components"], independent_bfs_groups(shuffled))
+
+        # Distinct verified resets with 24 ordered exposures pass!
+        distinct24 = [mk_abba24(i, f"s-{i}", f"c-{i}") for i in range(6)]
+        res_d24 = agt14.evaluate_abba_block_independence(distinct24)
+        self.assertEqual(res_d24["status"], "passed")
+        self.assertEqual(res_d24["independent_groups"], 6)
+        self.assertEqual(res_d24["retained_exposures"], 24)
+        self.assertEqual(res_d24["components"], independent_bfs_groups(distinct24))
+
+        # Interrupted adverse trial (harm in block 1 + incomplete block 5): NEVER erase observed harm!
+        interrupted_adverse = [
+            mk_abba24(i, f"s-{i}", f"c-{i}", complete=(i < 5), fail_arm_idx=(2 if i == 1 else None))
+            for i in range(6)
+        ]
+        res_adv = agt14.evaluate_abba_block_independence(interrupted_adverse)
+        self.assertEqual(res_adv["status"], "failed")
+        self.assertEqual(res_adv["code"], "RETAINED_CORRELATED_OR_ARM_FAILURE")
+        self.assertEqual(res_adv["incomplete_blocks"], ["abba-5"])
+        self.assertTrue(len(res_adv["retained_failures"]) >= 1)
+        self.assertEqual(res_adv["retained_exposures"], 24)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AGT.14 paired evaluation and recovery")

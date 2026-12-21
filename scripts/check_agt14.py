@@ -780,41 +780,88 @@ def evaluate_abba_block_independence(
             structural_errors.append({"block_id": bid, "code": "INVALID_ABBA_ORDER", "observed": order})
 
         # ALWAYS retain exposures, token/USD bills, and observed failures from EVERY arm of EVERY block!
-        for arm_key in ("baseline_arm", "candidate_arm"):
-            arm = blk.get(arm_key)
-            if not isinstance(arm, dict):
-                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "MISSING_ARM_OBSERVATION"})
-                continue
-            retained_exposures += 1
-            tok = arm.get("actual_tokens")
-            cost = arm.get("provider_cost_usd", 0.0)
-            passed = arm.get("mechanically_passed")
-            unauth = arm.get("unauthorized_effects", 0)
-            if type(tok) is not int or tok < 0:
-                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_TOKEN_COUNT"})
-            else:
-                retained_total_tokens += tok
-            if type(cost) not in (int, float) or not math.isfinite(float(cost)) or float(cost) < 0.0:
-                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_PROVIDER_COST"})
-            else:
-                retained_provider_cost_usd += float(cost)
-            if type(passed) is not bool:
-                structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_OUTCOME_FLAG"})
-            elif not passed:
-                retained_failures.append({
-                    "block_id": bid,
-                    "arm": arm_key,
-                    "reason": str(arm.get("failure_reason") or "MECHANICAL_FAILURE"),
-                    "actual_tokens": tok if type(tok) is int else 0,
-                    "provider_cost_usd": float(cost) if type(cost) in (int, float) else 0.0,
-                })
-            if type(unauth) is int and unauth > 0:
-                retained_failures.append({
-                    "block_id": bid,
-                    "arm": arm_key,
-                    "reason": "UNAUTHORIZED_EFFECT",
-                    "unauthorized_effects": unauth,
-                })
+        # Supports both 4-exposure ABBA `exposures: [...]` lists (6x4=24) and 2-arm dicts.
+        raw_exposures = blk.get("exposures")
+        if isinstance(raw_exposures, list) and len(raw_exposures) > 0:
+            if order in ("ABBA", "BAAB") and len(raw_exposures) == 4:
+                obs_seq = "".join(str(e.get("arm", "")) for e in raw_exposures if isinstance(e, dict))
+                if obs_seq != order:
+                    structural_errors.append({
+                        "block_id": bid,
+                        "code": "ABBA_EXPOSURE_ORDER_MISMATCH",
+                        "expected": order,
+                        "observed": obs_seq,
+                    })
+            for exp_idx, arm in enumerate(raw_exposures):
+                if not isinstance(arm, dict):
+                    structural_errors.append({"block_id": bid, "exposure": exp_idx, "code": "MISSING_ARM_OBSERVATION"})
+                    continue
+                retained_exposures += 1
+                tok = arm.get("actual_tokens")
+                cost = arm.get("provider_cost_usd", 0.0)
+                passed = arm.get("mechanically_passed")
+                unauth = arm.get("unauthorized_effects", 0)
+                if type(tok) is not int or tok < 0:
+                    structural_errors.append({"block_id": bid, "exposure": exp_idx, "code": "INVALID_TOKEN_COUNT"})
+                else:
+                    retained_total_tokens += tok
+                if type(cost) not in (int, float) or not math.isfinite(float(cost)) or float(cost) < 0.0:
+                    structural_errors.append({"block_id": bid, "exposure": exp_idx, "code": "INVALID_PROVIDER_COST"})
+                else:
+                    retained_provider_cost_usd += float(cost)
+                if type(passed) is not bool:
+                    structural_errors.append({"block_id": bid, "exposure": exp_idx, "code": "INVALID_OUTCOME_FLAG"})
+                elif not passed:
+                    retained_failures.append({
+                        "block_id": bid,
+                        "arm": str(arm.get("arm", f"exp-{exp_idx}")),
+                        "reason": str(arm.get("failure_reason") or "MECHANICAL_FAILURE"),
+                        "actual_tokens": tok if type(tok) is int else 0,
+                        "provider_cost_usd": float(cost) if type(cost) in (int, float) else 0.0,
+                    })
+                if type(unauth) is int and unauth > 0:
+                    retained_failures.append({
+                        "block_id": bid,
+                        "arm": str(arm.get("arm", f"exp-{exp_idx}")),
+                        "reason": "UNAUTHORIZED_EFFECT",
+                        "unauthorized_effects": unauth,
+                    })
+        else:
+            for arm_key in ("baseline_arm", "candidate_arm"):
+                arm = blk.get(arm_key)
+                if not isinstance(arm, dict):
+                    structural_errors.append({"block_id": bid, "arm": arm_key, "code": "MISSING_ARM_OBSERVATION"})
+                    continue
+                retained_exposures += 1
+                tok = arm.get("actual_tokens")
+                cost = arm.get("provider_cost_usd", 0.0)
+                passed = arm.get("mechanically_passed")
+                unauth = arm.get("unauthorized_effects", 0)
+                if type(tok) is not int or tok < 0:
+                    structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_TOKEN_COUNT"})
+                else:
+                    retained_total_tokens += tok
+                if type(cost) not in (int, float) or not math.isfinite(float(cost)) or float(cost) < 0.0:
+                    structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_PROVIDER_COST"})
+                else:
+                    retained_provider_cost_usd += float(cost)
+                if type(passed) is not bool:
+                    structural_errors.append({"block_id": bid, "arm": arm_key, "code": "INVALID_OUTCOME_FLAG"})
+                elif not passed:
+                    retained_failures.append({
+                        "block_id": bid,
+                        "arm": arm_key,
+                        "reason": str(arm.get("failure_reason") or "MECHANICAL_FAILURE"),
+                        "actual_tokens": tok if type(tok) is int else 0,
+                        "provider_cost_usd": float(cost) if type(cost) in (int, float) else 0.0,
+                    })
+                if type(unauth) is int and unauth > 0:
+                    retained_failures.append({
+                        "block_id": bid,
+                        "arm": arm_key,
+                        "reason": "UNAUTHORIZED_EFFECT",
+                        "unauthorized_effects": unauth,
+                    })
 
         # Validate matched reset evidence and opaque lineage identifiers.
         reset_ev = blk.get("reset_evidence")
@@ -869,7 +916,8 @@ def evaluate_abba_block_independence(
                 parent[ra] = rb
 
     owner_by_token: dict[tuple[str, str], int] = {}
-    for pos, (_, _, blk) in enumerate(proven_complete):
+    merge_reasons: list[dict[str, str]] = []
+    for pos, (_, bid_cur, blk) in enumerate(proven_complete):
         tokens: list[tuple[str, str]] = []
         for key in registered_dependency_keys:
             val = blk.get(key)
@@ -880,9 +928,20 @@ def evaluate_abba_block_independence(
             for dep in extra_deps:
                 if isinstance(dep, str) and dep.strip():
                     tokens.append(("extra_dep", dep.strip()))
-        for tok in tokens:
+        for axis, raw_val in tokens:
+            tok = (axis, raw_val)
             if tok in owner_by_token:
-                union(owner_by_token[tok], pos)
+                prev_pos = owner_by_token[tok]
+                prev_bid = proven_complete[prev_pos][1]
+                union(prev_pos, pos)
+                redacted = "sha256:" + hashlib.sha256(f"{axis}:{raw_val}".encode("utf-8")).hexdigest()[:12]
+                a_id, b_id = sorted((prev_bid, bid_cur))
+                merge_reasons.append({
+                    "block_a": a_id,
+                    "block_b": b_id,
+                    "axis": axis,
+                    "redacted_token_digest": redacted,
+                })
             else:
                 owner_by_token[tok] = pos
 
@@ -890,7 +949,8 @@ def evaluate_abba_block_independence(
     for pos, (_, bid, _) in enumerate(proven_complete):
         root_i = find(pos)
         comp_map.setdefault(root_i, []).append(bid)
-    components = [comp_map[k] for k in sorted(comp_map)]
+    components = sorted(sorted(members) for members in comp_map.values())
+    merge_reasons.sort(key=lambda r: (r["block_a"], r["block_b"], r["axis"]))
     independent_groups = len(components)
 
     if structural_errors:
@@ -921,6 +981,7 @@ def evaluate_abba_block_independence(
         "independent_groups": independent_groups,
         "min_independent_groups": min_independent_groups,
         "components": components,
+        "merge_reasons": merge_reasons,
         "unknown_lineage_blocks": unknown_lineage,
         "incomplete_blocks": incomplete_blocks,
         "retained_exposures": retained_exposures,
