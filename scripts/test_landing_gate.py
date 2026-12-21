@@ -8,11 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
-import time
 import tomllib
 import unittest
 from unittest import mock
@@ -149,6 +150,30 @@ def rust_harness_tests(root):
 
     walk(root, [], True)
     return found
+
+
+def interrupted_suite_stderr(command):
+    """Time out a real blocked test, independently of interpreter and module startup."""
+    # The fixture writes one byte on stdout after the failing test has finished,
+    # then blocks on stdin. Neither stream can supply a verdict on stderr.
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                if not ready.select(timeout=30) or child.stdout.read(1) != b"H":
+                    raise AssertionError("fixture did not signal entry to its blocking test")
+            try:
+                child.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                _, stderr = child.communicate(timeout=10)
+                if child.returncode != -signal.SIGKILL:
+                    raise AssertionError("blocking test ended before interruption")
+                return stderr.decode("utf-8", errors="replace") + "\nrunner timeout"
+            raise AssertionError("fixture exited before the expected timeout")
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 class Landing(unittest.TestCase):
@@ -983,7 +1008,7 @@ class Landing(unittest.TestCase):
             scripts_dir = Path(td) / "scripts"
             scripts_dir.mkdir(parents=True)
             (scripts_dir / "synth_suite.py").write_text(
-                "import os, sys, time, unittest\n"
+                "import os, sys, unittest\n"
                 f"CANARY = {canary!r}\n"
                 "class CleanDocSuite(unittest.TestCase):\n"
                 "    def test_alpha(self):\n"
@@ -1003,22 +1028,26 @@ class Landing(unittest.TestCase):
                 "        '''Docstring on failing method.'''\n"
                 "        self.fail(CANARY)\n"
                 "    def test_b_hangs(self):\n"
-                "        time.sleep(30)\n",
+                "        os.write(1, b'H')\n"
+                "        os.read(0, 1)\n",
                 encoding="utf-8",
             )
 
-            def invoke_suite(suite_name, *, timeout=15):
+            def suite_command(suite_name):
                 code = (
                     "import sys; from pathlib import Path; "
                     f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
                     "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
                     "sys.exit(g.run_python_suite(sys.argv[2:]))"
                 )
+                return [sys.executable, "-B", "-c", code, td, "scripts/synth_suite.py", suite_name]
+
+            def invoke_suite(suite_name):
                 return subprocess.run(
-                    [sys.executable, "-B", "-c", code, td, "scripts/synth_suite.py", suite_name],
+                    suite_command(suite_name),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    timeout=timeout,
+                    timeout=15,
                 )
 
             p_clean = invoke_suite("CleanDocSuite")
@@ -1044,10 +1073,15 @@ class Landing(unittest.TestCase):
             empty_rec = gate.record(expected, "runner-controls", p_empty.returncode, p_empty.stderr.decode())
             self.assertEqual(gate.python_controls(empty_fix, empty_rec["log"]), gate.MISSING)
 
-            with self.assertRaises(subprocess.TimeoutExpired) as ctx:
-                invoke_suite("FailThenTimeoutSuite", timeout=1.0)
-            to_err = (ctx.exception.stderr or b"").decode() + "\nrunner timeout"
+            with self.assertRaisesRegex(AssertionError, "did not signal"):
+                interrupted_suite_stderr([sys.executable, "-IB", "-c", "pass"])
+            with self.assertRaisesRegex(AssertionError, "exited before"):
+                interrupted_suite_stderr([sys.executable, "-IB", "-c", "import os; os.write(1, b'H'); os._exit(0)"])
+            to_err = interrupted_suite_stderr(suite_command("FailThenTimeoutSuite"))
             self.assertNotIn(canary, to_err)
+            self.assertEqual(to_err.splitlines(), [
+                "test_a_fails (__main__.FailThenTimeoutSuite.test_a_fails) ... FAIL", "", "runner timeout",
+            ])
             ft_sub = dict(checker="unittest", suite="FailThenTimeoutSuite", cases=["test_a_fails", "test_b_hangs"])
             ft_exp = dict(self.expected, fixtures={}, commands={target: ["python3"]}, subjects={target: ft_sub})
             ft_rec = gate.record(ft_exp, target, None, to_err)
@@ -1375,11 +1409,9 @@ class Landing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             scripts_dir = Path(td) / "scripts"
             scripts_dir.mkdir(parents=True)
-            marker = Path(td) / "hang_started"
             (scripts_dir / "pair_suite.py").write_text(
-                "import pathlib, time, unittest\n"
+                "import os, unittest\n"
                 f"CANARY = {canary!r}\n"
-                f"MARKER = pathlib.Path({str(marker)!r})\n"
                 "class DocGoodSuite(unittest.TestCase):\n"
                 "    def test_plain(self):\n"
                 "        self.assertEqual(1, 1)\n"
@@ -1394,31 +1426,16 @@ class Landing(unittest.TestCase):
                 "        with self.subTest(secret=CANARY):\n"
                 "            self.fail(CANARY)\n"
                 "    def test_hangs(self):\n"
-                "        MARKER.write_text('ready', encoding='utf-8')\n"
-                "        time.sleep(30)\n",
+                "        os.write(1, b'H')\n"
+                "        os.read(0, 1)\n",
                 encoding="utf-8",
             )
 
-            def run_sub(cmd, *, wait_hang=False, timeout=30):
-                if wait_hang and marker.exists():
-                    marker.unlink()
-                if not wait_hang:
-                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                deadline = time.monotonic() + timeout
-                try:
-                    while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.02)
-                    if proc.poll() is None:
-                        time.sleep(0.05)
-                        proc.kill()
-                    _, err = proc.communicate(timeout=10)
-                    return None, err.decode("utf-8", errors="replace") + "\nrunner timeout"
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait()
+            def run_sub(cmd, *, wait_hang=False):
+                if wait_hang:
+                    return None, interrupted_suite_stderr(cmd)
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                return p.returncode, p.stderr.decode("utf-8", errors="replace")
 
             def run_old(suite_name, *, wait_hang=False):
                 code = (

@@ -19,6 +19,17 @@
 <!-- DO-NOT-RETRY: DNR-003 | non-durable-benchmark-mode | Non-durable mode cannot produce benchmark credit (C5/C9) -->
 <!-- DO-NOT-RETRY: DNR-004 | wildcard-unsafe-allowlist | Exact target tuple admission required (C1/FOS-INV-01) -->
 
+## Python landing controls
+
+- C5 / `fos-vqa0s`. In the `0e8593f` committed static run, the
+  interruption and routing tests both failed. Delaying only the former
+  fixture's interpreter startup by 1.25 seconds reproduces the loss of
+  its first verdict. The one-second timer could expire before the first
+  assertion ran. Start that timer only once the blocking method signals
+  entry on a separate pipe. A missing signal or premature exit fails the
+  test. Keep the original verdict stream, the deadline after entry and
+  every production admission rule unchanged.
+
 ## Frame bring-up
 
 - C5 / `fos-n2tl3` found that x86 assumed a spin delay implied timer
