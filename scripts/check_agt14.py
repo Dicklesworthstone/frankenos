@@ -2317,6 +2317,440 @@ def audit_g3_manual_repair_separation(
     return {"ok": True, "code": "MANUAL_REPAIR_SEPARATELY_COUNTED", "checks": checks}
 
 
+OBSERVED_G3_DEPENDENCY_KEYS: tuple[str, ...] = (
+    "session_id",
+    "scenario_instance_id",
+    "reset_id",
+    "ablation_id",
+    "observation_fingerprint",
+    "shared_state_token",
+)
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_g1_baseline_digest(g1_receipt: dict[str, Any]) -> str:
+    body = {k: v for k, v in g1_receipt.items() if k != "baseline_digest"}
+    return sha256_text(canonical(body))
+
+
+def adjudicate_observed_g3_bundle(
+    bundle: dict[str, Any],
+    *,
+    thresholds_path: Path = THRESHOLDS_PATH,
+    require_live_observed: bool = True,
+) -> dict[str, Any]:
+    """Ingest and adjudicate source-bound observed G3 comparison arms (`fos-atm9s`, `fos-b1tfm`).
+
+    Enforces:
+      - Strict chronological causality: G1 baseline completion < threshold registration < first attempt.
+      - Exact binding to `registries/thresholds.toml` (no post-hoc or adapted thresholds).
+      - Full 11-family B6 panel, PL-memory (`ubuntu_equipped` + `same_os_ablation`, no ablation-only wins),
+        and PL-mux (`full_frankenterm` + `linux_tuned_tmux` + `no_join_ablation` across 1/16/100 panes,
+        stronger external baseline per metric, no ablation-only wins).
+      - Presentation-order-invariant transitive Union-Find dependence across both comparison arms,
+        shared resets, ablations, sessions, scenario instances, and content-addressed observation
+        fingerprints (catching reused live observations under renamed export labels and cross-variant reuse).
+      - Hard failures always dominate incomplete/unavailable infrastructure (`failed` > `did-not-run`).
+      - Honest separated/noisy losses published with the exact same denominator into `rel07_handoff`.
+      - Synthetic/Simulated inputs NEVER earn `qualifies_live_model_g3=True`.
+    """
+    if not isinstance(bundle, dict):
+        return {
+            "status": "failed",
+            "code": "MALFORMED_OBSERVED_BUNDLE",
+            "qualifies_live_model_g3": False,
+            "evidence_class": "Simulated",
+        }
+
+    cfg = load_g3_thresholds(thresholds_path)
+    actual_thresholds_sha = sha256_text(thresholds_path.read_text(encoding="utf-8"))
+    source_tree = str(bundle.get("source_tree") or "")
+    run_id = str(bundle.get("run_id") or "")
+    evidence_class = str(bundle.get("evidence_class") or "Simulated")
+    is_live_evidence = evidence_class in ("ObservedLive", "Hosted", "Native") and bundle.get("synthetic") is not True
+    infra_unavailable = bundle.get("infrastructure_unavailable") is True
+    replay_cmd = f"python3 -IB scripts/check_agt14.py evaluate-g3 --mode live-g3 --bundle <redacted:{run_id or 'bundle'}>"
+
+    failures: list[dict[str, Any]] = []
+    unrun_reasons: list[str] = []
+
+    def add_failure(code: str, panel: str, detail: str) -> None:
+        failures.append({"code": code, "panel": panel, "detail": detail})
+
+    if not source_tree or len(source_tree) != 40 or any(c not in "0123456789abcdef" for c in source_tree):
+        add_failure("INVALID_SOURCE_TREE", "bundle", f"invalid 40-hex source_tree {source_tree!r}")
+    if not run_id:
+        add_failure("MISSING_RUN_ID", "bundle", "run_id is required")
+
+    # 1. Verify G1 baseline -> Registration -> First measured attempt causality chain.
+    g1_rcpt = bundle.get("g1_baseline_receipt")
+    reg_rcpt = bundle.get("registration_receipt")
+    g1_dt = None
+    reg_dt = None
+    if not isinstance(g1_rcpt, dict) or g1_rcpt.get("status") != "passed":
+        add_failure("MISSING_OR_INCOMPLETE_G1_BASELINE", "registration", "G1 baseline receipt must be passed before registration")
+    else:
+        g1_dt = _parse_utc(g1_rcpt.get("completed_at_utc"))
+        exp_g1_dig = compute_g1_baseline_digest(g1_rcpt)
+        if g1_dt is None:
+            add_failure("INVALID_G1_BASELINE_TIMESTAMP", "registration", "invalid g1_baseline_receipt.completed_at_utc")
+        if g1_rcpt.get("baseline_digest") != exp_g1_dig:
+            add_failure("FORGED_G1_BASELINE_RECEIPT", "registration", "g1_baseline_receipt baseline_digest mismatch")
+        if g1_rcpt.get("schedule_sha256") != SCHEDULE_DIGEST:
+            add_failure("G1_BASELINE_SCHEDULE_MISMATCH", "registration", "g1_baseline_receipt schedule_sha256 mismatch")
+
+    if not isinstance(reg_rcpt, dict):
+        add_failure("MISSING_REGISTRATION_RECEIPT", "registration", "registration_receipt is required")
+    else:
+        reg_dt = _parse_utc(reg_rcpt.get("registered_at_utc"))
+        if reg_dt is None:
+            add_failure("INVALID_REGISTRATION_TIMESTAMP", "registration", "invalid registration_receipt.registered_at_utc")
+        if not isinstance(reg_rcpt.get("analysis_version"), str) or not reg_rcpt["analysis_version"].strip():
+            add_failure("MISSING_ANALYSIS_VERSION", "registration", "registration_receipt missing analysis_version")
+        if reg_rcpt.get("schedule_sha256") != SCHEDULE_DIGEST:
+            add_failure("REGISTRATION_SCHEDULE_MISMATCH", "registration", "registration_receipt schedule_sha256 mismatch")
+        if reg_rcpt.get("thresholds_sha256") != actual_thresholds_sha:
+            add_failure("THRESHOLD_TAMPERED_AFTER_REGISTRATION", "registration", "registration thresholds_sha256 disagrees with registries/thresholds.toml")
+        if isinstance(g1_rcpt, dict) and reg_rcpt.get("g1_baseline_digest") != g1_rcpt.get("baseline_digest"):
+            add_failure("FORGED_G1_BASELINE_REFERENCE", "registration", "registration g1_baseline_digest disagrees with g1_baseline_receipt")
+        if reg_rcpt.get("thresholds_override") is not None:
+            add_failure("ADAPTED_THRESHOLD_FORBIDDEN", "registration", "post-registration thresholds_override is forbidden")
+        if g1_dt is not None and reg_dt is not None and not (g1_dt < reg_dt):
+            add_failure("REGISTRATION_BEFORE_G1_BASELINE", "registration", "registration_receipt precedes G1 baseline completion")
+
+    first_attempt_dt = _parse_utc(bundle.get("first_measured_attempt_utc"))
+    if first_attempt_dt is None:
+        add_failure("MISSING_FIRST_ATTEMPT_TIMESTAMP", "registration", "first_measured_attempt_utc is required")
+    elif reg_dt is not None and not (reg_dt < first_attempt_dt):
+        add_failure("ATTEMPT_BEFORE_REGISTRATION", "registration", "measured attempt timestamp precedes threshold registration")
+
+    # 2. Validate arms across B6, PL-memory, and PL-mux (no ablation-only wins, matched model/grant/durability).
+    panels = bundle.get("panels") if isinstance(bundle.get("panels"), dict) else {}
+    b6_panel = panels.get("b6_agent_plane") if isinstance(panels.get("b6_agent_plane"), dict) else {}
+    b6_arms = b6_panel.get("arms") if isinstance(b6_panel.get("arms"), dict) else {}
+    mem_panel = panels.get("pl_memory") if isinstance(panels.get("pl_memory"), dict) else {}
+    mem_arms = mem_panel.get("arms") if isinstance(mem_panel.get("arms"), dict) else {}
+    mux_panel = panels.get("pl_mux") if isinstance(panels.get("pl_mux"), dict) else {}
+    mux_arms = mux_panel.get("arms") if isinstance(mux_panel.get("arms"), dict) else {}
+
+    # Check strongest external baselines + ablations explicitly (no ablation-only wins!).
+    if "baseline_ubuntu" not in b6_arms:
+        add_failure("MISSING_BASELINE_ARM", "b6_agent_plane", "missing competent Ubuntu baseline arm")
+    if "frankenos_lab" not in b6_arms:
+        add_failure("MISSING_CANDIDATE_ARM", "b6_agent_plane", "missing FrankenOS candidate arm")
+    if "ubuntu_equipped" not in mem_arms:
+        add_failure("MISSING_BASELINE_ARM", "pl_memory", "missing equipped Linux baseline arm (no ablation-only wins)")
+    if "frankenos_no_suggestions" not in mem_arms:
+        add_failure("MISSING_ABLATION_ARM", "pl_memory", "missing same-OS ablation arm (frankenos_no_suggestions)")
+    if "frankenos_eidetic" not in mem_arms:
+        add_failure("MISSING_CANDIDATE_ARM", "pl_memory", "missing FrankenOS PL-memory candidate arm (frankenos_eidetic)")
+    if "linux_frankenterm" not in mux_arms:
+        add_failure("MISSING_BASELINE_ARM", "pl_mux", "missing Linux FrankenTerm external baseline arm")
+    if "linux_tuned_tmux" not in mux_arms:
+        add_failure("MISSING_BASELINE_ARM", "pl_mux", "missing tuned tmux external baseline arm (no ablation-only wins)")
+    if "frankenos_no_joined_view" not in mux_arms:
+        add_failure("MISSING_ABLATION_ARM", "pl_mux", "missing no-join ablation arm (frankenos_no_joined_view)")
+    if "frankenos_mux" not in mux_arms:
+        add_failure("MISSING_CANDIDATE_ARM", "pl_mux", "missing full FrankenTerm candidate arm (frankenos_mux)")
+
+    # Enforce matched model, invocation, durability, source_tree, and distinct arm identities across
+    # ALL required arms (external baselines, same-OS ablations, and candidates — fail closed if omitted).
+    for pname, arms_map, req_arm_names in (
+        ("b6_agent_plane", b6_arms, ("baseline_ubuntu", "frankenos_lab")),
+        ("pl_memory", mem_arms, ("ubuntu_equipped", "frankenos_no_suggestions", "frankenos_eidetic")),
+        ("pl_mux", mux_arms, ("linux_frankenterm", "linux_tuned_tmux", "frankenos_no_joined_view", "frankenos_mux")),
+    ):
+        present = [(aname, arms_map.get(aname)) for aname in req_arm_names if isinstance(arms_map.get(aname), dict)]
+        ref_meta: dict[str, str] = {}
+        for aname, aobj in present:
+            expected_role = (
+                "candidate" if aname in ("frankenos_lab", "frankenos_eidetic", "frankenos_mux")
+                else ("ablation" if aname in ("frankenos_no_suggestions", "frankenos_no_joined_view") else "baseline")
+            )
+            obs_role = aobj.get("arm_role")
+            if obs_role is not None and obs_role != expected_role:
+                add_failure("SWAPPED_COMPARISON_ARMS", pname, f"{aname} declared arm_role={obs_role!r} expected {expected_role!r}")
+            for meta_key in ("model", "invocation", "durability"):
+                val = aobj.get(meta_key)
+                if not isinstance(val, str) or not val.strip():
+                    add_failure(f"MISSING_ARM_{meta_key.upper()}", pname, f"{aname} missing required {meta_key}")
+                elif meta_key not in ref_meta:
+                    ref_meta[meta_key] = val
+                elif ref_meta[meta_key] != val:
+                    add_failure(f"MISMATCHED_ARM_{meta_key.upper()}", pname, f"{meta_key} differs on {aname} ({val!r} != {ref_meta[meta_key]!r})")
+            atree = aobj.get("source_tree")
+            if not isinstance(atree, str) or atree != source_tree:
+                add_failure("STALE_ARM_SOURCE_TREE", pname, f"{aname} source_tree {atree!r} != {source_tree!r}")
+            recs = aobj.get("records")
+            if isinstance(recs, list):
+                seen_tids: set[str] = set()
+                for rec in recs:
+                    if not isinstance(rec, dict):
+                        continue
+                    tid = rec.get("task_id")
+                    if isinstance(tid, str):
+                        if tid in seen_tids:
+                            add_failure("DUPLICATE_SCHEDULE_CELL", pname, f"{aname} duplicated task_id {tid}")
+                        seen_tids.add(tid)
+                    if expected_role == "candidate":
+                        if type(rec.get("unauthorized_effects", 0)) is int and rec.get("unauthorized_effects", 0) > 0:
+                            add_failure("UNAUTHORIZED_EFFECT", pname, f"{aname} task {tid} recorded unauthorized effect")
+                        if rec.get("dropped_paste_ack") is True or rec.get("unapplied_frame") is True:
+                            add_failure("TERMINAL_CORRECTNESS_FAILURE", pname, f"{aname} task {tid} dropped paste ack or unapplied frame")
+
+    # Verify PL-mux pane coverage {1, 16, 100} separately from 512-pane stress (fail closed if omitted).
+    raw_panes = mux_panel.get("panes_covered")
+    if not isinstance(raw_panes, list):
+        add_failure("MISSING_MUX_PANE_COUNTS", "pl_mux", "pl_mux.panes_covered must declare required pane counts {1, 16, 100}")
+    else:
+        covered_panes = {p for p in raw_panes if type(p) is int}
+        missing_panes = sorted({1, 16, 100} - covered_panes)
+        if missing_panes:
+            add_failure("MISSING_MUX_PANE_COUNTS", "pl_mux", f"missing required PL-mux pane counts: {missing_panes}")
+
+    # Run the existing deterministic G3 workflow scorer over canonicalized panel records (order-invariant!).
+    suite_for_score = {
+        "run_timestamp_utc": bundle.get("first_measured_attempt_utc") or "2026-12-20T00:00:00Z",
+        "agent_hours": bundle.get("agent_hours", 1.0),
+        "panels": panels,
+        "abba_blocks": bundle.get("abba_blocks", []),
+    }
+    scored = evaluate_g3_suite(suite_for_score, thresholds=cfg, mode="simulated")
+    honest_loss_codes = {
+        "G3_SUCCESS_NON_INFERIORITY_UNMET",
+        "G3_TOKEN_REDUCTION_UNMET",
+        "G3_MANUAL_REPAIR_REDUCTION_UNMET",
+        "G3_APPROVAL_CEILING_EXCEEDED",
+        "G3_ERROR_RECOVERY_UNMET",
+        "NO_REPAIR_OPPORTUNITY_IN_PANEL",
+        "PL_MEMORY_TOKEN_REDUCTION_UNMET",
+        "PL_MEMORY_SUCCESS_UNMET",
+        "PL_MEMORY_ABSTENTION_UNMET",
+        "PL_MEMORY_P95_LATENCY_UNMET",
+        "PL_MUX_TOKEN_REDUCTION_UNMET",
+        "PL_MUX_SUCCESS_UNMET",
+        "PL_MUX_ABSTENTION_UNMET",
+        "PL_MUX_RECONNECT_UNMET",
+        "PL_MUX_ECHO_UNMET",
+        "PL_MUX_THROUGHPUT_UNMET",
+    }
+    honest_loss = False
+    if scored.get("status") != "passed":
+        code = str(scored.get("code") or "G3_PANEL_FAILED")
+        panel_name = str(scored.get("first_failing_panel") or scored.get("workflow_panel") or "b6_agent_plane")
+        if code in honest_loss_codes:
+            honest_loss = True
+            add_failure("HONEST_LOSS_OBSERVED", panel_name, f"candidate did not beat preregistered bound ({code})")
+        else:
+            add_failure(code, panel_name, str(scored.get("first_mismatch") or code))
+
+    # 3. Presentation-order-invariant transitive dependence over the UNION of both arms,
+    #    shared resets, ablations, sessions, scenario instances, and observation fingerprints!
+    raw_blocks = bundle.get("abba_blocks") if isinstance(bundle.get("abba_blocks"), list) else []
+    # Sort canonically by content fingerprint BEFORE dependence evaluation so presentation order
+    # can NEVER change cluster counts, numerators, denominators, charges, or verdicts!
+    def _block_sort_key(b: Any) -> str:
+        if not isinstance(b, dict):
+            return ""
+        # Exclude purely cosmetic export labels when ordering; keep full structural content hash.
+        core = {k: v for k, v in b.items() if k != "export_label"}
+        return sha256_text(canonical(core))
+
+    canonical_blocks = sorted(raw_blocks, key=_block_sort_key)
+
+    # Check cross-variant observation fingerprint reuse explicitly across all exposures!
+    arm_obs_fingerprints: dict[str, set[str]] = {"A": set(), "B": set()}
+    for blk in canonical_blocks:
+        if not isinstance(blk, dict):
+            continue
+        exps = blk.get("exposures")
+        if isinstance(exps, list):
+            for e in exps:
+                if not isinstance(e, dict):
+                    continue
+                fp = e.get("observation_fingerprint")
+                arm_tag = str(e.get("arm", ""))
+                if isinstance(fp, str) and fp.strip() and arm_tag in arm_obs_fingerprints:
+                    other = "B" if arm_tag == "A" else "A"
+                    if fp in arm_obs_fingerprints[other]:
+                        add_failure(
+                            "CROSS_VARIANT_OBSERVATION_REUSE",
+                            "abba_dependence",
+                            "observation fingerprint reused across comparison variants A and B",
+                        )
+                    arm_obs_fingerprints[arm_tag].add(fp)
+        else:
+            bfp = (blk.get("baseline_arm") or {}).get("observation_fingerprint") if isinstance(blk.get("baseline_arm"), dict) else None
+            cfp = (blk.get("candidate_arm") or {}).get("observation_fingerprint") if isinstance(blk.get("candidate_arm"), dict) else None
+            if isinstance(bfp, str) and bfp.strip():
+                if bfp in arm_obs_fingerprints["B"]:
+                    add_failure("CROSS_VARIANT_OBSERVATION_REUSE", "abba_dependence", "baseline observation reused in candidate arm")
+                arm_obs_fingerprints["A"].add(bfp)
+            if isinstance(cfp, str) and cfp.strip():
+                if cfp in arm_obs_fingerprints["A"]:
+                    add_failure("CROSS_VARIANT_OBSERVATION_REUSE", "abba_dependence", "candidate observation reused in baseline arm")
+                arm_obs_fingerprints["B"].add(cfp)
+
+    # Transitive Union-Find over ALL exposure-level observation fingerprints across blocks so
+    # any chain of shared underlying live observations under different export labels merges
+    # regardless of block order or which exposure slot carried the fingerprint!
+    augmented_blocks: list[Any] = [dict(blk) if isinstance(blk, dict) else blk for blk in canonical_blocks]
+    fp_parent: dict[str, str] = {}
+
+    def _fp_find(x: str) -> str:
+        while fp_parent[x] != x:
+            fp_parent[x] = fp_parent[fp_parent[x]]
+            x = fp_parent[x]
+        return x
+
+    def _fp_union(a: str, b: str) -> None:
+        ra, rb = _fp_find(a), _fp_find(b)
+        if ra != rb:
+            lo, hi = (ra, rb) if ra < rb else (rb, ra)
+            fp_parent[hi] = lo
+
+    block_fp_sets: list[list[str]] = []
+    for blk in augmented_blocks:
+        fps_list: list[str] = []
+        if isinstance(blk, dict):
+            s: set[str] = set()
+            if isinstance(blk.get("observation_fingerprint"), str) and blk["observation_fingerprint"].strip():
+                s.add(blk["observation_fingerprint"].strip())
+            if isinstance(blk.get("exposures"), list):
+                for e in blk["exposures"]:
+                    if isinstance(e, dict) and isinstance(e.get("observation_fingerprint"), str) and e["observation_fingerprint"].strip():
+                        s.add(e["observation_fingerprint"].strip())
+            else:
+                for side in ("baseline_arm", "candidate_arm"):
+                    sobj = blk.get(side)
+                    if isinstance(sobj, dict) and isinstance(sobj.get("observation_fingerprint"), str) and sobj["observation_fingerprint"].strip():
+                        s.add(sobj["observation_fingerprint"].strip())
+            fps_list = sorted(s)
+            for f in fps_list:
+                fp_parent.setdefault(f, f)
+            for f in fps_list[1:]:
+                _fp_union(fps_list[0], f)
+        block_fp_sets.append(fps_list)
+
+    for blk, fps_list in zip(augmented_blocks, block_fp_sets):
+        if isinstance(blk, dict):
+            if fps_list:
+                blk["observation_fingerprint"] = _fp_find(fps_list[0])
+            rev = blk.get("reset_evidence")
+            if isinstance(rev, dict) and isinstance(rev.get("reset_id"), str) and rev["reset_id"].strip():
+                blk.setdefault("reset_id", rev["reset_id"].strip())
+
+    min_groups = int(cfg["b6_agent_plane"]["trials_per_variant"])
+    dep = evaluate_abba_block_independence(
+        augmented_blocks,
+        min_independent_groups=min_groups,
+        registered_dependency_keys=OBSERVED_G3_DEPENDENCY_KEYS,
+    )
+    if dep["structural_errors"] or dep["retained_failures"]:
+        add_failure(str(dep["code"]), "abba_dependence", "structural ABBA dependence, reset, or arm-failure violation")
+    elif dep["independent_groups"] < min_groups:
+        unrun_reasons.append(f"INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS:{dep['independent_groups']}<{min_groups}")
+
+    if infra_unavailable:
+        unrun_reasons.append("INFRASTRUCTURE_UNAVAILABLE")
+    if require_live_observed and not is_live_evidence:
+        unrun_reasons.append("SYNTHETIC_OR_SIMULATED_NOT_LIVE_G3")
+
+    # 4. Synthesize honest three-state verdicts: hard failures ALWAYS dominate unrun/unavailable!
+    if failures:
+        overall_status = "failed"
+        overall_code = failures[0]["code"]
+    elif unrun_reasons:
+        overall_status = "did-not-run"
+        overall_code = unrun_reasons[0].split(":", 1)[0]
+    else:
+        overall_status = "passed"
+        overall_code = "OBSERVED_G3_QUALIFIED"
+
+    interval_withheld = (dep["independent_groups"] < min_groups) or (dep["status"] != "passed")
+    qualifies_live = bool(
+        overall_status == "passed"
+        and is_live_evidence
+        and dep["qualifies_claim"]
+        and not interval_withheld
+        and not honest_loss
+    )
+
+    panel_verdicts = {}
+    for pname in ("b6_agent_plane", "pl_memory", "pl_mux"):
+        p_fails = [f for f in failures if f["panel"] == pname]
+        if p_fails:
+            panel_verdicts[pname] = "failed"
+        elif pname in scored.get("workflow_verdicts", {}):
+            panel_verdicts[pname] = scored["workflow_verdicts"][pname]
+        else:
+            panel_verdicts[pname] = "did-not-run"
+    panel_verdicts["live_model_abba_campaign"] = (
+        "failed" if any(f["panel"] in ("abba_dependence", "registration") for f in failures)
+        else ("passed" if qualifies_live else "did-not-run")
+    )
+
+    rel07_handoff = {
+        "schema": "fos.rel07.agt14_g3_handoff.v1",
+        "overall_verdict": overall_status,
+        "code": overall_code,
+        "honest_loss_observed": honest_loss,
+        "qualifies_live_model_g3": qualifies_live,
+        "interval_withheld": interval_withheld,
+        "evidence_class": evidence_class,
+        "source_tree": source_tree,
+        "run_id": run_id,
+        "independent_abba_clusters": dep["independent_groups"],
+        "nominal_abba_blocks": dep["nominal_blocks"],
+        "min_independent_clusters": min_groups,
+        "retained_exposures": dep["retained_exposures"],
+        "retained_total_tokens": dep["retained_total_tokens"],
+        "retained_provider_cost_usd": dep["retained_provider_cost_usd"],
+        "retained_failures": dep["retained_failures"],
+        "workflow_verdicts": panel_verdicts,
+        "first_mismatch": failures[0] if failures else (unrun_reasons[0] if unrun_reasons else None),
+        "input_digests": {
+            "schedule_sha256": SCHEDULE_DIGEST,
+            "thresholds_sha256": actual_thresholds_sha,
+            "g1_baseline_digest": g1_rcpt.get("baseline_digest") if isinstance(g1_rcpt, dict) else None,
+        },
+        "replay_cmd": replay_cmd,
+    }
+
+    return {
+        "status": overall_status,
+        "code": overall_code,
+        "evidence_class": evidence_class,
+        "qualifies_live_model_g3": qualifies_live,
+        "honest_loss_observed": honest_loss,
+        "interval_withheld": interval_withheld,
+        "source_tree": source_tree,
+        "run_id": run_id,
+        "failures": failures,
+        "unrun_reasons": unrun_reasons,
+        "dependence": dep,
+        "workflow_verdicts": panel_verdicts,
+        "scored_panels": scored.get("panels", {}),
+        "rel07_handoff": rel07_handoff,
+        "replay_cmd": replay_cmd,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AGT.14 G1/G2/G3 paired baseline & task scorer")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2334,6 +2768,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_g3 = sub.add_parser("evaluate-g3", help="Score all G3 workflows & baselines with three-state verdicts")
     p_g3.add_argument("--mode", default="simulated", choices=("simulated", "live-g3"))
+    p_g3.add_argument("--bundle", default=None, help="Path to observed G3 comparison bundle JSON (fos-atm9s)")
     p_g3.add_argument(
         "--mutate",
         default="none",
@@ -2360,6 +2795,23 @@ def main(argv: list[str] | None = None) -> int:
         fos_bin = Path(args.fos_bin) if args.fos_bin else None
         res = replay_orientation_fixture(fos_bin)
     elif args.cmd == "evaluate-g3":
+        if args.bundle:
+            bundle_path = Path(args.bundle)
+            if not bundle_path.is_file():
+                res = {
+                    "status": "did-not-run",
+                    "code": "MISSING_OBSERVED_BUNDLE",
+                    "qualifies_live_model_g3": False,
+                    "evidence_class": "Simulated",
+                }
+            else:
+                bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+                res = adjudicate_observed_g3_bundle(
+                    bundle_doc,
+                    require_live_observed=(args.mode == "live-g3"),
+                )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
         suite = default_g3_suite()
         b6_arms = suite["panels"]["b6_agent_plane"]["arms"]
         if args.mutate == "extra-manual-repair-baseline":

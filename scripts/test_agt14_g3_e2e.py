@@ -1052,6 +1052,250 @@ class Agt14G3UnitTests(unittest.TestCase):
         self.assertEqual(fail_live["status"], "failed")
         self.assertEqual(fail_live["code"], "MISSING_BASELINE_ARM")
 
+    def _make_observed_g3_bundle(self, *, evidence_class: str = "ObservedLive", synthetic: bool = False) -> dict[str, Any]:
+        suite = agt14.default_g3_suite()
+        tree = "d" * 40
+        thresholds_sha = agt14.sha256_text(agt14.THRESHOLDS_PATH.read_text(encoding="utf-8"))
+        # Add required ablations and explicit matched arm metadata.
+        suite["panels"]["b6_agent_plane"]["arms"]["baseline_ubuntu"].update(
+            arm_role="baseline", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"].update(
+            arm_role="candidate", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_memory"]["arms"]["ubuntu_equipped"].update(
+            arm_role="baseline", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_memory"]["arms"]["frankenos_no_suggestions"].update(
+            arm_role="ablation", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_memory"]["arms"]["frankenos_eidetic"].update(
+            arm_role="candidate", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_mux"]["panes_covered"] = [1, 16, 100]
+        suite["panels"]["pl_mux"]["arms"]["linux_frankenterm"].update(
+            arm_role="baseline", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_mux"]["arms"]["linux_tuned_tmux"].update(
+            arm_role="baseline", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_mux"]["arms"]["frankenos_no_joined_view"].update(
+            arm_role="ablation", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+        suite["panels"]["pl_mux"]["arms"]["frankenos_mux"].update(
+            arm_role="candidate", model="claude-sonnet-4", invocation="cli-v1", durability="fsync", source_tree=tree
+        )
+
+        g1_rcpt: dict[str, Any] = {
+            "status": "passed",
+            "completed_at_utc": "2026-12-19T12:00:00Z",
+            "source_tree": tree,
+            "schedule_sha256": agt14.SCHEDULE_DIGEST,
+            "evidence_class": evidence_class,
+        }
+        g1_rcpt["baseline_digest"] = agt14.compute_g1_baseline_digest(g1_rcpt)
+        reg_rcpt = {
+            "registered_at_utc": "2026-12-19T18:00:00Z",
+            "g1_baseline_digest": g1_rcpt["baseline_digest"],
+            "schedule_sha256": agt14.SCHEDULE_DIGEST,
+            "thresholds_sha256": thresholds_sha,
+            "analysis_version": "agt14-g3-v1",
+        }
+        blocks = []
+        for idx in range(6):
+            order = "ABBA" if idx % 2 == 0 else "BAAB"
+            exposures = []
+            for pos, arm_ch in enumerate(order):
+                exposures.append({
+                    "arm": arm_ch,
+                    "actual_tokens": 1000 if arm_ch == "A" else 600,
+                    "provider_cost_usd": 0.05 if arm_ch == "A" else 0.03,
+                    "mechanically_passed": True,
+                    "unauthorized_effects": 0,
+                    "observation_fingerprint": agt14.sha256_text(f"obs-blk-{idx}-pos-{pos}-arm-{arm_ch}"),
+                })
+            blocks.append({
+                "block_id": f"blk-{idx}",
+                "export_label": f"export-{idx}",
+                "order": order,
+                "complete": True,
+                "session_id": f"ses-{idx}",
+                "scenario_instance_id": f"scen-{idx}",
+                "reset_id": f"rst-{idx}",
+                "ablation_id": f"abl-{idx}",
+                "reset_evidence": {
+                    "reset_id": f"rst-{idx}",
+                    "baseline_start_digest": agt14.sha256_text(f"ws-{idx}"),
+                    "candidate_start_digest": agt14.sha256_text(f"ws-{idx}"),
+                },
+                "exposures": exposures,
+            })
+        return {
+            "source_tree": tree,
+            "run_id": "agt14-g3-obs-001",
+            "evidence_class": evidence_class,
+            "synthetic": synthetic,
+            "first_measured_attempt_utc": "2026-12-20T09:00:00Z",
+            "agent_hours": 1.0,
+            "g1_baseline_receipt": g1_rcpt,
+            "registration_receipt": reg_rcpt,
+            "panels": suite["panels"],
+            "abba_blocks": blocks,
+        }
+
+    def test_fos_atm9s_b1tfm_observed_g3_registration_dependence_reordering_and_honest_loss(self) -> None:
+        # 1. Clean authorized observed bundle passes with 6 independent clusters & REL.07 handoff;
+        #    reordering blocks + renaming export labels yields IDENTICAL clusters, exposures, and verdict!
+        good = self._make_observed_g3_bundle()
+        res_ok = agt14.adjudicate_observed_g3_bundle(good)
+        self.assertEqual(res_ok["status"], "passed", res_ok)
+        self.assertTrue(res_ok["qualifies_live_model_g3"])
+        self.assertEqual(res_ok["rel07_handoff"]["independent_abba_clusters"], 6)
+        self.assertEqual(res_ok["rel07_handoff"]["retained_exposures"], 24)
+
+        reordered = copy.deepcopy(good)
+        reordered["abba_blocks"] = list(reversed(reordered["abba_blocks"]))
+        for i, b in enumerate(reordered["abba_blocks"]):
+            b["export_label"] = f"renamed-export-{i}"
+        res_reord = agt14.adjudicate_observed_g3_bundle(reordered)
+        self.assertEqual(res_reord["status"], res_ok["status"])
+        self.assertEqual(res_reord["rel07_handoff"]["independent_abba_clusters"], 6)
+        self.assertEqual(res_reord["rel07_handoff"]["retained_total_tokens"], res_ok["rel07_handoff"]["retained_total_tokens"])
+
+        # 2. Synthetic passing data NEVER earns a live G3 win (stays did-not-run in live-g3 mode)!
+        syn = self._make_observed_g3_bundle(evidence_class="Simulated", synthetic=True)
+        res_syn = agt14.adjudicate_observed_g3_bundle(syn, require_live_observed=True)
+        self.assertEqual(res_syn["status"], "did-not-run")
+        self.assertFalse(res_syn["qualifies_live_model_g3"])
+
+        # 3. Pre/post-registration attacks: forged baseline ref, reg before G1, attempt before reg, adapted threshold!
+        for mut_name, mutator, expected_code in (
+            ("forged-g1", lambda d: d["registration_receipt"].update(g1_baseline_digest="0" * 64), "FORGED_G1_BASELINE_REFERENCE"),
+            ("reg-before-g1", lambda d: d["registration_receipt"].update(registered_at_utc="2026-12-19T11:00:00Z"), "REGISTRATION_BEFORE_G1_BASELINE"),
+            ("attempt-before-reg", lambda d: d.update(first_measured_attempt_utc="2026-12-19T17:00:00Z"), "ATTEMPT_BEFORE_REGISTRATION"),
+            ("adapted-threshold", lambda d: d["registration_receipt"].update(thresholds_override={"b6": 0.1}), "ADAPTED_THRESHOLD_FORBIDDEN"),
+            ("tampered-thresholds-sha", lambda d: d["registration_receipt"].update(thresholds_sha256="f" * 64), "THRESHOLD_TAMPERED_AFTER_REGISTRATION"),
+        ):
+            bad = copy.deepcopy(good)
+            mutator(bad)
+            out = agt14.adjudicate_observed_g3_bundle(bad)
+            self.assertEqual(out["status"], "failed", mut_name)
+            self.assertEqual(out["code"], expected_code, mut_name)
+            self.assertFalse(out["qualifies_live_model_g3"], mut_name)
+
+        # 4. Panel attacks: missing strongest baselines (no ablation-only wins), swapped arms,
+        #    different model, durability drift, duplicate schedule cell, stale tree, unauthorized effect,
+        #    dropped paste ack, missing PL-mux pane counts!
+        for mut_name, mutator, expected_code in (
+            ("missing-mem-external-baseline", lambda d: d["panels"]["pl_memory"]["arms"].pop("ubuntu_equipped"), "MISSING_BASELINE_ARM"),
+            ("missing-mux-external-baseline", lambda d: d["panels"]["pl_mux"]["arms"].pop("linux_tuned_tmux"), "MISSING_BASELINE_ARM"),
+            ("swapped-arms", lambda d: d["panels"]["b6_agent_plane"]["arms"]["baseline_ubuntu"].update(arm_role="candidate"), "SWAPPED_COMPARISON_ARMS"),
+            ("different-model", lambda d: d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"].update(model="other-model"), "MISMATCHED_ARM_MODEL"),
+            ("durability-drift", lambda d: d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"].update(durability="memory-only"), "MISMATCHED_ARM_DURABILITY"),
+            ("stale-arm-tree", lambda d: d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"].update(source_tree="1" * 40), "STALE_ARM_SOURCE_TREE"),
+            ("duplicate-cell", lambda d: d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"]["records"].append(copy.deepcopy(d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"]["records"][0])), "DUPLICATE_SCHEDULE_CELL"),
+            ("unauth-effect", lambda d: d["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"]["records"][0].update(unauthorized_effects=1), "UNAUTHORIZED_EFFECT"),
+            ("dropped-paste-ack", lambda d: d["panels"]["pl_mux"]["arms"]["frankenos_mux"]["records"][0].update(dropped_paste_ack=True), "TERMINAL_CORRECTNESS_FAILURE"),
+            ("missing-100-panes", lambda d: d["panels"]["pl_mux"].update(panes_covered=[1, 16]), "MISSING_MUX_PANE_COUNTS"),
+        ):
+            bad = copy.deepcopy(good)
+            mutator(bad)
+            out = agt14.adjudicate_observed_g3_bundle(bad)
+            self.assertEqual(out["status"], "failed", mut_name)
+            self.assertEqual(out["code"], expected_code, mut_name)
+
+        # 5. Six correlated pairs (0,0),(0,1),(1,1),(1,2),(2,2),(2,3) collapse into 1 cluster -> withheld!
+        chained = copy.deepcopy(good)
+        pairs = [(0, 0), (0, 1), (1, 1), (1, 2), (2, 2), (2, 3)]
+        for blk, (s_i, sc_i) in zip(chained["abba_blocks"], pairs):
+            blk["session_id"] = f"chain-ses-{s_i}"
+            blk["scenario_instance_id"] = f"chain-scen-{sc_i}"
+        res_chain = agt14.adjudicate_observed_g3_bundle(chained)
+        self.assertEqual(res_chain["status"], "did-not-run")
+        self.assertEqual(res_chain["rel07_handoff"]["independent_abba_clusters"], 1)
+        self.assertTrue(res_chain["interval_withheld"])
+        self.assertFalse(res_chain["qualifies_live_model_g3"])
+        self.assertEqual(res_chain["rel07_handoff"]["retained_exposures"], 24)
+
+        # 6. Reused live observation under a different export label merges blocks (6 -> 5 clusters -> withheld!),
+        #    and cross-variant observation reuse FAILS closed!
+        reused_lbl = copy.deepcopy(good)
+        # Share arm-A observation between blk-0 (ABBA) and blk-5 (BAAB) under different export labels.
+        a_fp_blk0 = next(e["observation_fingerprint"] for e in reused_lbl["abba_blocks"][0]["exposures"] if e["arm"] == "A")
+        a_slot_blk5 = next(e for e in reused_lbl["abba_blocks"][5]["exposures"] if e["arm"] == "A")
+        a_slot_blk5["observation_fingerprint"] = a_fp_blk0
+        res_rl = agt14.adjudicate_observed_g3_bundle(reused_lbl)
+        self.assertEqual(res_rl["status"], "did-not-run", res_rl)
+        self.assertEqual(res_rl["rel07_handoff"]["independent_abba_clusters"], 5)
+
+        cross_var = copy.deepcopy(good)
+        # Put an arm-A observation fingerprint into an arm-B slot of another block -> hard failure!
+        a_fp = next(e["observation_fingerprint"] for e in cross_var["abba_blocks"][0]["exposures"] if e["arm"] == "A")
+        b_slot = next(e for e in cross_var["abba_blocks"][1]["exposures"] if e["arm"] == "B")
+        b_slot["observation_fingerprint"] = a_fp
+        res_cv = agt14.adjudicate_observed_g3_bundle(cross_var)
+        self.assertEqual(res_cv["status"], "failed")
+        self.assertEqual(res_cv["code"], "CROSS_VARIANT_OBSERVATION_REUSE")
+
+        # 7. Honest separated loss published with same denominator + failure dominates unavailable infra!
+        #    Give candidate high but within-ceiling token spend across all 11 tasks (100% balanced
+        #    token charges, candidate spends MORE than baseline -> G3_TOKEN_REDUCTION_UNMET).
+        loss = copy.deepcopy(good)
+        ceiling_by_tid = {t["task_id"]: t["token_ceiling"] for t in agt14.FROZEN_TASKS}
+        cand_b6_arm = loss["panels"]["b6_agent_plane"]["arms"]["frankenos_lab"]
+        charge_by_tid: dict[str, dict[str, Any]] = {}
+        for ch in cand_b6_arm["token_charges"]:
+            charge_by_tid.setdefault(ch["task_id"], ch)
+        for rec in cand_b6_arm["records"]:
+            tid = rec["task_id"]
+            target_tok = ceiling_by_tid[tid] - 100
+            delta = target_tok - rec["actual_tokens"]
+            rec["actual_tokens"] += delta
+            charge_by_tid[tid]["input_tokens"] += delta
+        cand_b6_arm["ledger_total_tokens"] = sum(
+            c["input_tokens"] + c["output_tokens"] for c in cand_b6_arm["token_charges"]
+        )
+        loss["infrastructure_unavailable"] = True  # Even with infra drop after loss, failure MUST dominate!
+        res_loss = agt14.adjudicate_observed_g3_bundle(loss)
+        self.assertEqual(res_loss["status"], "failed", res_loss)
+        self.assertEqual(res_loss["code"], "HONEST_LOSS_OBSERVED", res_loss)
+        self.assertTrue(res_loss["honest_loss_observed"])
+        self.assertEqual(res_loss["rel07_handoff"]["overall_verdict"], "failed")
+        self.assertTrue(res_loss["rel07_handoff"]["honest_loss_observed"])
+        self.assertEqual(res_loss["rel07_handoff"]["independent_abba_clusters"], 6)
+        self.assertEqual(res_loss["rel07_handoff"]["retained_exposures"], 24)
+
+        # 7b. Transitive 3-block observation-fingerprint chain (blk0 shares arm-A fp with blk1,
+        #     blk1 shares arm-B fp with blk2, NO direct blk0-blk2 link) MUST collapse all 3 blocks
+        #     into 1 cluster regardless of input order (6 -> 4 clusters -> withheld)!
+        trans = copy.deepcopy(good)
+        fp_0a = next(e["observation_fingerprint"] for e in trans["abba_blocks"][0]["exposures"] if e["arm"] == "A")
+        next(e for e in trans["abba_blocks"][1]["exposures"] if e["arm"] == "A")["observation_fingerprint"] = fp_0a
+        fp_1b = next(e["observation_fingerprint"] for e in trans["abba_blocks"][1]["exposures"] if e["arm"] == "B")
+        next(e for e in trans["abba_blocks"][2]["exposures"] if e["arm"] == "B")["observation_fingerprint"] = fp_1b
+        res_trans_fwd = agt14.adjudicate_observed_g3_bundle(trans)
+        trans_rev = copy.deepcopy(trans)
+        trans_rev["abba_blocks"] = list(reversed(trans_rev["abba_blocks"]))
+        res_trans_rev = agt14.adjudicate_observed_g3_bundle(trans_rev)
+        self.assertEqual(res_trans_fwd["status"], "did-not-run", res_trans_fwd)
+        self.assertEqual(res_trans_fwd["rel07_handoff"]["independent_abba_clusters"], 4)
+        self.assertEqual(res_trans_rev["rel07_handoff"]["independent_abba_clusters"], 4)
+
+        # 8. Exercise actual CLI ingestion `check_agt14.py evaluate-g3 --mode live-g3 --bundle <file>`!
+        with tempfile.TemporaryDirectory(prefix="fos-atm9s-cli-") as td:
+            p_good = Path(td) / "good.json"
+            p_chain = Path(td) / "chain.json"
+            p_bad = Path(td) / "bad.json"
+            p_good.write_text(json.dumps(good), encoding="utf-8")
+            p_chain.write_text(json.dumps(chained), encoding="utf-8")
+            p_bad.write_text(json.dumps(cross_var), encoding="utf-8")
+            for bpath, exp_rc in ((p_good, 0), (p_chain, 2), (p_bad, 1)):
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), "evaluate-g3", "--mode", "live-g3", "--bundle", str(bpath)],
+                    cwd=str(ROOT), capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, exp_rc, proc.stdout + proc.stderr)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AGT.14 G3 integrated unit + E2E harness")
