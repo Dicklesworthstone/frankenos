@@ -419,16 +419,1154 @@ def read_history(path):
     return oracle.decode(raw)
 
 
+# ---------------------------------------------------------------------------
+# Standalone TLC model checking, per-invariant .tla mutants, action coverage,
+# Python-twin state comparison, and stale-digest receipt verification (fos-encgl.1)
+# ---------------------------------------------------------------------------
+
+PRE_E7195625_M2_SHA256 = "5a227457bd67fb1aa3c6d1c8a9d0c2587c8213c451a8f9a7d3e379d347ee71f8"
+
+STANDALONE_MODELS = {
+    "M1": {
+        "stem": "M1_regions",
+        "due_gate": "G0",
+        "owner": "NUC.02",
+        "bounds": {"Regions": [0, 1, 2], "Obligations": [0, 1], "RootBudget": 6, "CleanupReserve": 2},
+        "invariants": (
+            "TypeOK",
+            "InvQuiescenceAtClose",
+            "InvObligationLinearity",
+            "InvBudgetConservation",
+            "InvCleanupBounded",
+        ),
+        "actions": (
+            "CarveChild",
+            "Spend",
+            "EnterGuest",
+            "LeaveGuest",
+            "ReserveObligation",
+            "CommitObligation",
+            "AbortObligation",
+            "RequestCancel",
+            "EnterDrain",
+            "EnterFinalize",
+            "ForcedFinalizeStep",
+            "CloseRegion",
+        ),
+        "python_twin": "g0_depth_capped",
+        "python_note": (
+            "check_lab10.check_m1 runs depth-capped BFS (max_depth=8) with fixed region/cost "
+            "subset transitions; standalone TLC exhaustively checks all M1_regions.cfg constants."
+        ),
+        "mutants": (
+            (
+                "m1-typeok-negative-guests",
+                "TypeOK",
+                (
+                    (
+                        'LeaveGuest(r) ==\n    /\\ r \\in Regions /\\ r # 0 /\\ phase[r] \\in {"Open", "CancelRequested", "Draining"}\n    /\\ activeGuests[r] > 0',
+                        'LeaveGuest(r) ==\n    /\\ r \\in Regions /\\ r # 0 /\\ phase[r] \\in {"Open", "CancelRequested", "Draining"}\n    /\\ activeGuests[r] = 0',
+                    ),
+                ),
+            ),
+            (
+                "m1-close-with-reserved-obligation",
+                "InvQuiescenceAtClose",
+                (
+                    (
+                        '    /\\ \\A c \\in Regions : (parent[c] = r /\\ c # r) => phase[c] \\in {"Unallocated", "Closed"}\n'
+                        '    /\\ \\A o \\in Obligations : oblOwner[o] = r => oblState[o] # "Reserved"\n'
+                        '    /\\ LET p == parent[r]',
+                        '    /\\ \\A c \\in Regions : (parent[c] = r /\\ c # r) => phase[c] \\in {"Unallocated", "Closed"}\n'
+                        '    /\\ TRUE\n'
+                        '    /\\ LET p == parent[r]',
+                    ),
+                ),
+            ),
+            (
+                "m1-double-settle-obligation",
+                "InvObligationLinearity",
+                (
+                    (
+                        '          /\\ oblState\'       = [oblState EXCEPT ![o] = "Aborted"]\n'
+                        '          /\\ oblSettleCount\' = [oblSettleCount EXCEPT ![o] = @ + 1]\n'
+                        '          /\\ UNCHANGED <<phase, parent, spentCost, cleanupLeft, oblOwner, oblCost, activeGuests>>',
+                        '          /\\ oblState\'       = [oblState EXCEPT ![o] = "Aborted"]\n'
+                        '          /\\ oblSettleCount\' = [oblSettleCount EXCEPT ![o] = @ + 2]\n'
+                        '          /\\ UNCHANGED <<phase, parent, spentCost, cleanupLeft, oblOwner, oblCost, activeGuests>>',
+                    ),
+                ),
+            ),
+            (
+                "m1-spend-creates-budget",
+                "InvBudgetConservation",
+                (
+                    (
+                        "    /\\ spentCost' = [spentCost EXCEPT ![r] = @ + amt]",
+                        "    /\\ spentCost' = [spentCost EXCEPT ![r] = @ + amt + 1]",
+                    ),
+                ),
+            ),
+            (
+                "m1-cleanup-reserve-overflow",
+                "InvCleanupBounded",
+                (
+                    (
+                        "    /\\ cleanupLeft' = [cleanupLeft EXCEPT ![c] = CleanupReserve]",
+                        "    /\\ cleanupLeft' = [cleanupLeft EXCEPT ![c] = CleanupReserve + 1]",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M2": {
+        "stem": "M2_handles",
+        "due_gate": "G0",
+        "owner": "NUC.01",
+        "bounds": {"Regions": [1, 2], "Slots": [0, 1], "Objects": [0, 1], "MaxGen": 3},
+        "invariants": ("TypeOK", "InvRightsNeverGrow", "InvNoStaleOrRevokedAccess"),
+        "actions": ("Create", "Duplicate", "Transfer", "ReleaseEntry", "RevokeObject", "Access"),
+        "python_twin": "g0_depth_capped",
+        "python_note": (
+            "check_lab10.check_m2 runs depth-capped BFS (max_depth=7) over fixed masks rather than "
+            "all 2^5 SUBSET RightsSet masks; standalone TLC exhaustively checks M2_handles.cfg."
+        ),
+        "mutants": (
+            (
+                "m2-typeok-gen-overflow",
+                "TypeOK",
+                (
+                    (
+                        "    /\\ ~objLive[o] /\\ ~slotLive[s] /\\ slotGen[s] < MaxGen\n    /\\ LET g == slotGen[s] + 1",
+                        "    /\\ ~objLive[o] /\\ ~slotLive[s] /\\ slotGen[s] < MaxGen\n    /\\ LET g == MaxGen + 1",
+                    ),
+                ),
+            ),
+            (
+                "m2-amplify-rights-on-duplicate",
+                "InvRightsNeverGrow",
+                (
+                    (
+                        "    /\\ mask \\subseteq slotRights[src]",
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m2-access-revoked-object",
+                "InvNoStaleOrRevokedAccess",
+                (
+                    (
+                        "       IN /\\ slotLive[s] /\\ slotGen[s] = g\n          /\\ ~objRevoked[slotObj[s]]\n          /\\ reqRight \\in slotRights[s]",
+                        "       IN /\\ slotLive[s] /\\ slotGen[s] = g\n          /\\ TRUE\n          /\\ reqRight \\in slotRights[s]",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M3": {
+        "stem": "M3_rings",
+        "due_gate": "G1",
+        "owner": "NUC.07/NUC.08",
+        "bounds": {"MaxCredit": 2},
+        "invariants": ("InvNoLostWake", "InvSingleTerminalReply", "InvNoCompletionAfterClose"),
+        "actions": ("ArmFence", "PublishCompletion", "ParkAfterFence", "WakeAndConsume", "CloseRing"),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m3-sleep-past-wake",
+                "InvNoLostWake",
+                (
+                    (
+                        "    /\\ wakePending' = IF armedFence \\/ parked THEN TRUE ELSE wakePending",
+                        "    /\\ wakePending' = wakePending",
+                    ),
+                    (
+                        "    /\\ IF published > consumed \\/ wakePending",
+                        "    /\\ IF wakePending",
+                    ),
+                ),
+            ),
+            (
+                "m3-double-consume-reply",
+                "InvSingleTerminalReply",
+                (
+                    (
+                        "    /\\ replyConsumed' = replyConsumed + 1",
+                        "    /\\ replyConsumed' = replyConsumed + 2",
+                    ),
+                ),
+            ),
+            (
+                "m3-publish-after-close",
+                "InvNoCompletionAfterClose",
+                (
+                    (
+                        "    /\\ ~closed /\\ published < MaxCredit",
+                        "    /\\ published < MaxCredit",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M4": {
+        "stem": "M4_pager",
+        "due_gate": "G1",
+        "owner": "NUC.09",
+        "bounds": {"MaxWrites": 2, "MaxEpoch": 2},
+        "invariants": ("InvCompletePrefix", "InvWriteEpochBound", "InvNoFalseClean"),
+        "actions": ("CompleteWrite", "SyncPrefix", "InjectStickyError", "RestartNewEpoch"),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m4-sync-across-prefix-hole",
+                "InvCompletePrefix",
+                (
+                    (
+                        "    /\\ \\A k \\in 1..cutoff : writeDone[k]",
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m4-accept-future-reply-epoch",
+                "InvWriteEpochBound",
+                (
+                    (
+                        "    /\\ replyEpoch = epoch",
+                        "    /\\ TRUE",
+                    ),
+                ),
+            ),
+            (
+                "m4-clear-dirty-on-sticky-error",
+                "InvNoFalseClean",
+                (
+                    (
+                        "InjectStickyError ==\n    /\\ ~stickyError\n    /\\ stickyError' = TRUE\n    /\\ dirty' = TRUE",
+                        "InjectStickyError ==\n    /\\ ~stickyError\n    /\\ stickyError' = TRUE\n    /\\ dirty' = FALSE",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M5": {
+        "stem": "M5_effects",
+        "due_gate": "G1",
+        "owner": "SEC.03",
+        "bounds": {"execGen": [1, 2], "permits": 1},
+        "invariants": (
+            "InvIntentBeforeDispatch",
+            "InvOneUsePerPermit",
+            "InvUnknownBlocksSecondDispatch",
+            "InvCurrentGenSpend",
+        ),
+        "actions": (
+            "RecordIntent",
+            "SpendAndDispatch",
+            "LoseReply",
+            "CloseCallerWhileUnknown",
+            "ReconcileReceipt",
+            "RotateExecGen",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m5-dispatch-without-intent",
+                "InvIntentBeforeDispatch",
+                (
+                    (
+                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
+                        "    /\\ ~permitSpent /\\ permitGen = execGen",
+                    ),
+                ),
+            ),
+            (
+                "m5-double-spend-permit",
+                "InvOneUsePerPermit",
+                (
+                    (
+                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
+                        "    /\\ intentDurable /\\ permitGen = execGen",
+                    ),
+                ),
+            ),
+            (
+                "m5-clear-spent-on-unknown",
+                "InvUnknownBlocksSecondDispatch",
+                (
+                    (
+                        'LoseReply ==\n    /\\ outcome = "Dispatched"\n    /\\ outcome\' = "Unknown"\n    /\\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, permitSpent, dispatchCount, callerClosed>>',
+                        'LoseReply ==\n    /\\ outcome = "Dispatched"\n    /\\ outcome\' = "Unknown"\n    /\\ permitSpent\' = FALSE\n    /\\ UNCHANGED <<intentDurable, execGen, permitGen, spentGen, dispatchCount, callerClosed>>',
+                    ),
+                ),
+            ),
+            (
+                "m5-spend-stale-exec-gen",
+                "InvCurrentGenSpend",
+                (
+                    (
+                        "    /\\ intentDurable /\\ ~permitSpent /\\ permitGen = execGen",
+                        "    /\\ intentDurable /\\ ~permitSpent",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M17": {
+        "stem": "M17_vm_codevault",
+        "due_gate": "G1",
+        "owner": "FRM.05/NUC.05",
+        "bounds": {"roots": [0, 1], "generations": [1, 2]},
+        "invariants": ("InvFrameWxorX", "InvNoRetireWhileLiveOrStale"),
+        "actions": (
+            "PinAlias",
+            "UnpinAlias",
+            "UnmapExecRoot0",
+            "ShootdownExecTlb",
+            "MapWritableAliasRoot1",
+            "FlipRoot1ToReadExec",
+            "UnmapExecRoot1",
+            "RetireFrame",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m17-map-rw-with-stale-rx-tlb",
+                "InvFrameWxorX",
+                (
+                    (
+                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX" /\\ ~staleExecTlb /\\ ~retired',
+                        '    /\\ root1Perm = "None" /\\ root0Perm # "RX" /\\ ~retired',
+                    ),
+                ),
+            ),
+            (
+                "m17-retire-before-shootdown",
+                "InvNoRetireWhileLiveOrStale",
+                (
+                    (
+                        '    /\\ root0Perm = "None" /\\ root1Perm = "None" /\\ ~staleExecTlb /\\ ~pinnedAlias /\\ ~retired',
+                        '    /\\ root0Perm = "None" /\\ root1Perm = "None" /\\ ~pinnedAlias /\\ ~retired',
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M18": {
+        "stem": "M18_dynamic_labels",
+        "due_gate": "G1",
+        "owner": "SEC.04",
+        "bounds": {"labels": ["Public", "Private"], "peers": 1},
+        "invariants": (
+            "InvRetainedFloorMonotone",
+            "InvNoUnackedPublicRelease",
+            "InvJoinBeforeRelease",
+        ),
+        "actions": (
+            "EnterChildCtx",
+            "ReadPrivateInChild",
+            "PopChildCtx",
+            "PropagateToPeerAndAck",
+            "IssueDeclassReceipt",
+            "ReleaseToPublic",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m18-lower-floor-on-pop",
+                "InvRetainedFloorMonotone",
+                (
+                    (
+                        "    /\\ activeLabel' = IF activeLabel >= retainedFloor THEN activeLabel ELSE retainedFloor",
+                        "    /\\ activeLabel' = 0",
+                    ),
+                ),
+            ),
+            (
+                "m18-release-without-declass-receipt",
+                "InvNoUnackedPublicRelease",
+                (
+                    (
+                        "    /\\ (activeLabel = 0 \\/ (declassReceipt /\\ copierAck))",
+                        "    /\\ (activeLabel = 0 \\/ copierAck)",
+                    ),
+                ),
+            ),
+            (
+                "m18-release-before-copier-ack",
+                "InvJoinBeforeRelease",
+                (
+                    (
+                        "    /\\ ~inChildCtx /\\ activeLabel = 1 /\\ copierAck /\\ ~declassReceipt",
+                        "    /\\ ~inChildCtx /\\ activeLabel = 1 /\\ ~declassReceipt",
+                    ),
+                    (
+                        "    /\\ (activeLabel = 0 \\/ (declassReceipt /\\ copierAck))",
+                        "    /\\ (activeLabel = 0 \\/ declassReceipt)",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M19": {
+        "stem": "M19_dma_irq",
+        "due_gate": "G1",
+        "owner": "DRV.01/NET.02/NUC.19",
+        "bounds": {"queueGen": [1, 2], "sharedSlot": 0},
+        "invariants": ("InvNoPrematureDmaReuse", "InvNoLostIrqEdge"),
+        "actions": (
+            "ResetQueueSameSlot",
+            "CompleteDelayedDma",
+            "RetireIotlb",
+            "ReuseBufferForNewQueue",
+            "PollAndArmIrq",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m19-reuse-while-dma-in-flight",
+                "InvNoPrematureDmaReuse",
+                (
+                    (
+                        "    /\\ queueGen = 2 /\\ ~dmaInFlight /\\ iotlbRetired /\\ ~bufferReused",
+                        "    /\\ queueGen = 2 /\\ ~bufferReused",
+                    ),
+                ),
+            ),
+            (
+                "m19-arm-with-pending-edge",
+                "InvNoLostIrqEdge",
+                (
+                    (
+                        "       THEN /\\ irqPending' = FALSE /\\ irqArmed' = FALSE",
+                        "       THEN /\\ irqPending' = TRUE /\\ irqArmed' = TRUE",
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M20": {
+        "stem": "M20_fs_publish",
+        "due_gate": "G1",
+        "owner": "STO.04/STO.05",
+        "bounds": {"stagedMutations": 2},
+        "invariants": (
+            "InvTx0Agreement",
+            "InvTx1Agreement",
+            "InvContiguousJournalPrefix",
+            "InvNoAbandonedPin",
+        ),
+        "actions": (
+            "CommitTx0",
+            "CancelTx0AtBoundary",
+            "CancelTx1AtBoundary",
+            "CommitTx1",
+            "ReconcilePins",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m20-tx0-visible-after-cancel",
+                "InvTx0Agreement",
+                (
+                    (
+                        'CancelTx0AtBoundary ==\n    /\\ tx0Decision = "Staged"\n    /\\ tx0Decision\' = "Aborted"\n    /\\ tx0Journal\' = FALSE\n    /\\ tx0Visible\' = FALSE',
+                        'CancelTx0AtBoundary ==\n    /\\ tx0Decision = "Staged"\n    /\\ tx0Decision\' = "Aborted"\n    /\\ tx0Journal\' = FALSE\n    /\\ tx0Visible\' = TRUE',
+                    ),
+                ),
+            ),
+            (
+                "m20-tx1-visible-after-cancel",
+                "InvTx1Agreement",
+                (
+                    (
+                        'CancelTx1AtBoundary ==\n    /\\ tx1Decision = "Staged"\n    /\\ tx1Decision\' = "Aborted"\n    /\\ tx1Journal\' = FALSE\n    /\\ tx1Visible\' = FALSE',
+                        'CancelTx1AtBoundary ==\n    /\\ tx1Decision = "Staged"\n    /\\ tx1Decision\' = "Aborted"\n    /\\ tx1Journal\' = FALSE\n    /\\ tx1Visible\' = TRUE',
+                    ),
+                ),
+            ),
+            (
+                "m20-commit-tx1-before-tx0",
+                "InvContiguousJournalPrefix",
+                (
+                    (
+                        '    /\\ tx1Decision = "Staged" /\\ tx0Decision # "Staged"',
+                        '    /\\ tx1Decision = "Staged"',
+                    ),
+                ),
+            ),
+            (
+                "m20-abandoned-pin-after-reconcile",
+                "InvNoAbandonedPin",
+                (
+                    (
+                        'ReconcilePins ==\n    /\\ tx0Decision # "Staged" /\\ tx1Decision # "Staged" /\\ ~reconciled\n    /\\ pin0Held\' = FALSE\n    /\\ pin1Held\' = FALSE',
+                        'ReconcilePins ==\n    /\\ tx0Decision # "Staged" /\\ tx1Decision # "Staged" /\\ ~reconciled\n    /\\ pin0Held\' = FALSE\n    /\\ pin1Held\' = TRUE',
+                    ),
+                ),
+            ),
+        ),
+    },
+    "M22": {
+        "stem": "M22_contract_comp",
+        "due_gate": "G1",
+        "owner": "LAB.14-LAB.17",
+        "bounds": {"streamUnits": 2, "crashes": 1},
+        "invariants": (
+            "InvCleanupPayerPreserved",
+            "InvMonotoneSpend",
+            "InvNoAuthorityResurrection",
+        ),
+        "actions": (
+            "SpendUnit",
+            "InjectCrashAndRecover",
+            "FinishSuccess",
+            "FinishCancelled",
+            "FinishTimeout",
+        ),
+        "python_twin": "g1_exact",
+        "mutants": (
+            (
+                "m22-drop-cleanup-payer-on-timeout",
+                "InvCleanupPayerPreserved",
+                (
+                    (
+                        'FinishTimeout ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE\n    /\\ outcome\' = "Timeout"\n    /\\ UNCHANGED <<payerPresent, memEpoch, effectUnitSpent, maxUnitSpent, crashed>>',
+                        'FinishTimeout ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE\n    /\\ outcome\' = "Timeout"\n    /\\ payerPresent\' = FALSE\n    /\\ UNCHANGED <<memEpoch, effectUnitSpent, maxUnitSpent, crashed>>',
+                    ),
+                ),
+            ),
+            (
+                "m22-rewind-spent-unit-on-crash",
+                "InvMonotoneSpend",
+                (
+                    (
+                        'InjectCrashAndRecover ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ ~crashed /\\ payerPresent\n    /\\ crashed\' = TRUE\n    /\\ memEpoch\' = 2\n    /\\ outcome\' = "Recovered"\n    /\\ UNCHANGED <<payerPresent, authorityLive, effectUnitSpent, maxUnitSpent>>',
+                        'InjectCrashAndRecover ==\n    /\\ outcome = "Pending" /\\ authorityLive /\\ ~crashed /\\ payerPresent\n    /\\ crashed\' = TRUE\n    /\\ memEpoch\' = 2\n    /\\ outcome\' = "Recovered"\n    /\\ effectUnitSpent\' = 0\n    /\\ UNCHANGED <<payerPresent, authorityLive, maxUnitSpent>>',
+                    ),
+                ),
+            ),
+            (
+                "m22-resurrect-authority-on-success",
+                "InvNoAuthorityResurrection",
+                (
+                    (
+                        'FinishSuccess ==\n    /\\ outcome \\in {"Pending", "Recovered"} /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = FALSE',
+                        'FinishSuccess ==\n    /\\ outcome \\in {"Pending", "Recovered"} /\\ authorityLive /\\ payerPresent\n    /\\ authorityLive\' = TRUE',
+                    ),
+                ),
+            ),
+        ),
+    },
+}
+
+G0_STANDALONE_MODELS = ("M1", "M2")
+G1_STANDALONE_MODELS = ("M3", "M4", "M5", "M17", "M18", "M19", "M20", "M22")
+ALL_STANDALONE_MODELS = G0_STANDALONE_MODELS + G1_STANDALONE_MODELS
+
+
+def apply_tla_mutant(source_text, replacements):
+    """Apply exact single-occurrence .tla source replacements; fail closed if any miss."""
+    mutated = source_text
+    for old, new in replacements:
+        count = mutated.count(old)
+        if count != 1:
+            raise Invalid(f"mutant snippet matched {count} times (expected 1)")
+        mutated = mutated.replace(old, new, 1)
+    if mutated == source_text:
+        raise Invalid("mutant produced identical TLA+ text")
+    return mutated
+
+
+def parse_standalone_tlc(log, code, module_name, *, expect_coverage=True):
+    """Parse TLC 2.19 -tool output for standalone model search or invariant violation."""
+    if code is None or (code == 0 and not log.strip()):
+        return dict(status="did-not-run", reason="empty or timed-out TLC transcript")
+    if code not in (0, 11, 12):
+        raise Invalid(f"TLC exited with unexpected error code {code}")
+    messages = re.findall(
+        r"(?ms)^@!@!@STARTMSG (\d+):(\d+) @!@!@\n(.*?)\n@!@!@ENDMSG \1 @!@!@$", log
+    )
+    if (
+        len(messages) != log.count("@!@!@STARTMSG")
+        or len(messages) != log.count("@!@!@ENDMSG")
+        or not messages
+        or not log.rstrip().endswith("@!@!@ENDMSG 2186 @!@!@")
+    ):
+        raise Invalid("incomplete or malformed TLC tool transcript")
+    codes = [int(num) for num, _, _ in messages]
+    if codes[-1] != 2186 or codes.count(2186) != 1:
+        raise Invalid("missing unique TLC completion marker 2186")
+    if log.splitlines().count(f"Semantic processing of module {module_name}") != 1:
+        raise Invalid(f"foreign or missing module {module_name}")
+
+    def first_msg(key):
+        for num, _, body in messages:
+            if int(num) == key:
+                return body
+        return None
+
+    version = first_msg(2262)
+    init_msg = first_msg(2190)
+    stats_msg = first_msg(2199)
+    depth_msg = first_msg(2194)
+    if (
+        version != "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+        or not init_msg
+        or not init_msg.startswith("Finished computing initial states: ")
+        or not stats_msg
+        or not depth_msg
+    ):
+        raise Invalid("unexpected TLC version, initialization, or summary")
+    stats = re.fullmatch(
+        r"(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.",
+        stats_msg,
+    )
+    depth_m = re.fullmatch(r"The depth of the complete state graph search is (\d+)\.", depth_msg)
+    if not stats or not depth_m:
+        raise Invalid("malformed TLC state count or search depth")
+    generated, distinct, queued = map(int, stats.groups())
+    depth = int(depth_m.group(1))
+    if not (1 <= depth <= distinct <= generated):
+        raise Invalid("vacuous or inconsistent TLC state counts")
+
+    action_coverage = {}
+    checked_invariants = []
+    for num, _, body in messages:
+        code_num = int(num)
+        if code_num in (2772, 2773):
+            m_act = re.fullmatch(
+                rf"<([A-Za-z0-9_]+) line \d+, col \d+ to line \d+, col \d+ of module {re.escape(module_name)}>: (\d+):(\d+)",
+                body.strip(),
+            )
+            if m_act:
+                action_coverage[m_act.group(1)] = {
+                    "distinct": int(m_act.group(2)),
+                    "total": int(m_act.group(3)),
+                }
+        elif code_num == 2774:
+            m_inv = re.fullmatch(
+                rf"<([A-Za-z0-9_]+) line \d+, col \d+ to line \d+, col \d+ of module {re.escape(module_name)}>",
+                body.strip(),
+            )
+            if m_inv:
+                checked_invariants.append(m_inv.group(1))
+
+    if expect_coverage and not action_coverage:
+        raise Invalid("expected TLC action coverage (-coverage 1) but none observed")
+
+    if code == 0:
+        sev_errors = [int(n) for n, sev, _ in messages if sev != "0" and n != "2217"]
+        done_msg = first_msg(2193)
+        if (
+            sev_errors
+            or queued != 0
+            or not done_msg
+            or not done_msg.startswith("Model checking completed. No error has been found.")
+        ):
+            raise Invalid("TLC exit 0 without clean completion or zero queue")
+        return {
+            "status": "passed",
+            "exit": 0,
+            "generated": generated,
+            "distinct": distinct,
+            "depth": depth,
+            "queued": queued,
+            "violated_invariant": None,
+            "counterexample_states": 0,
+            "action_coverage": action_coverage,
+            "checked_invariants": checked_invariants,
+        }
+
+    if code == 12:
+        viol_msgs = [body for num, sev, body in messages if int(num) == 2110 and sev == "1"]
+        if not viol_msgs:
+            raise Invalid("TLC exit 12 without invariant violation message 2110")
+        m_viol = re.fullmatch(r"Invariant ([A-Za-z0-9_]+) is violated\.", viol_msgs[0].strip())
+        if not m_viol:
+            raise Invalid(f"unrecognized TLC invariant violation line: {viol_msgs[0]!r}")
+        ce_states = sum(1 for num, _, _ in messages if int(num) == 2217)
+        if ce_states < 1:
+            raise Invalid("TLC invariant violation missing counterexample trace (2217)")
+        return {
+            "status": "violated",
+            "exit": 12,
+            "generated": generated,
+            "distinct": distinct,
+            "depth": depth,
+            "queued": queued,
+            "violated_invariant": m_viol.group(1),
+            "counterexample_states": ce_states,
+            "action_coverage": action_coverage,
+            "checked_invariants": checked_invariants,
+        }
+
+    # code == 11 (deadlock)
+    dl_msg = first_msg(2114)
+    if dl_msg != "Deadlock reached.":
+        raise Invalid("TLC exit 11 without Deadlock reached message 2114")
+    return {
+        "status": "deadlock",
+        "exit": 11,
+        "generated": generated,
+        "distinct": distinct,
+        "depth": depth,
+        "queued": queued,
+        "violated_invariant": None,
+        "counterexample_states": sum(1 for num, _, _ in messages if int(num) == 2217),
+        "action_coverage": action_coverage,
+        "checked_invariants": checked_invariants,
+    }
+
+
+def _git_tree():
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD^{tree}"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
+    except OSError:
+        return "unbound"
+
+
+def _run_tlc_process(work, java, jar_bytes, stem, tla_bytes, cfg_bytes, *, coverage, timeout_s, xmx="512m"):
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = {f"{stem}.tla": tla_bytes, f"{stem}.cfg": cfg_bytes, "tla2tools.jar": jar_bytes}
+    for name, data in inputs.items():
+        with (work / name).open("xb") as out:
+            out.write(data)
+    command = [
+        java, "-Djava.io.tmpdir=.", "-XX:+UseParallelGC", "-XX:ActiveProcessorCount=2",
+        f"-Xmx{xmx}", "-jar", "tla2tools.jar", "-workers", "1", "-tool",
+    ]
+    if coverage:
+        command.extend(["-coverage", "1"])
+    command.extend(["-seed", "17", "-fp", "0", "-config", f"{stem}.cfg", f"{stem}.tla"])
+    try:
+        proc = subprocess.run(
+            command, cwd=work, env={"HOME": str(work), "LANG": "C"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout_s, check=False,
+        )
+        code, raw_log = proc.returncode, proc.stdout
+    except subprocess.TimeoutExpired as exc:
+        code, raw_log = None, exc.stdout or b""
+    except OSError:
+        return dict(status="did-not-run", reason="TLC launch failed", directory=str(work), command=command)
+    with (work / "tlc.log").open("xb") as out:
+        out.write(raw_log)
+    if any((work / name).read_bytes() != data for name, data in inputs.items()):
+        raise Invalid("TLC mutated private input file")
+    parsed = parse_standalone_tlc(
+        raw_log.decode(errors="replace"), code, stem, expect_coverage=coverage and code is not None
+    )
+    parsed.update(
+        directory=str(work),
+        command=command,
+        log_sha256=digest(raw_log),
+        tla_sha256=digest(tla_bytes),
+        cfg_sha256=digest(cfg_bytes),
+    )
+    return parsed
+
+
+def _compare_with_python_twin(model_id, tlc_distinct):
+    spec = STANDALONE_MODELS[model_id]
+    mode = spec["python_twin"]
+    if mode == "g1_exact":
+        import check_lab10_g1 as lab10_g1
+
+        py_res = lab10_g1.CHECKERS[model_id]("none")
+        py_states = int(py_res["states_explored"])
+        matched = py_res.get("status") == "passed" and py_states == tlc_distinct
+        return {
+            "mode": "exact_equal_bounds",
+            "python_status": py_res.get("status"),
+            "python_distinct": py_states,
+            "tlc_distinct": tlc_distinct,
+            "agreed": matched,
+            "explanation": (
+                "TLC and Python bounded BFS agree on exact reachable distinct states"
+                if matched
+                else f"state-count divergence: TLC={tlc_distinct} vs Python={py_states}"
+            ),
+        }
+    return {
+        "mode": "documented_bound_difference",
+        "python_status": "not_equal_bounds",
+        "python_distinct": None,
+        "tlc_distinct": tlc_distinct,
+        "agreed": True,
+        "explanation": spec["python_note"],
+    }
+
+
+def run_model_check(
+    model_id,
+    jar_path,
+    *,
+    include_mutants=True,
+    compare_python=True,
+    coverage=True,
+    timeout_s=300,
+):
+    """Run standalone TLC on one model, verify action reachability, Python parity, and .tla mutants."""
+    if model_id not in STANDALONE_MODELS:
+        raise Invalid(f"unknown model {model_id}")
+    spec = STANDALONE_MODELS[model_id]
+    stem = spec["stem"]
+    tla_path = ROOT / "models" / f"{stem}.tla"
+    cfg_path = ROOT / "models" / f"{stem}.cfg"
+    base_replay = f"FOS_TLC_JAR=$FOS_TLC_JAR python3 -IB scripts/fos_refine.py --model {model_id}"
+    java = shutil.which("java")
+    if not java or not jar_path or not Path(jar_path).is_file():
+        return {
+            "model": model_id,
+            "stem": stem,
+            "due_gate": spec["due_gate"],
+            "owner": spec["owner"],
+            "tree": _git_tree(),
+            "target": f"models/{stem}.tla",
+            "embedding": "Simulated",
+            "status": "did-not-run",
+            "reason": "provide Java and FOS_TLC_JAR",
+            "replay_cmd": base_replay,
+        }
+    if not tla_path.is_file() or not cfg_path.is_file():
+        return {
+            "model": model_id,
+            "stem": stem,
+            "due_gate": spec["due_gate"],
+            "owner": spec["owner"],
+            "tree": _git_tree(),
+            "target": f"models/{stem}.tla",
+            "embedding": "Simulated",
+            "status": "did-not-run",
+            "reason": f"missing {tla_path.name} or {cfg_path.name}",
+            "replay_cmd": base_replay,
+        }
+    jar_bytes = Path(jar_path).read_bytes()
+    ledger = (ROOT / "registries/deps.toml").read_text(encoding="utf-8")
+    decision = check_tool(ledger, jar_bytes)
+    tla_bytes = tla_path.read_bytes()
+    cfg_bytes = cfg_path.read_bytes()
+    cfg_text = cfg_bytes.decode("utf-8")
+    for inv in spec["invariants"]:
+        if inv not in cfg_text:
+            raise Invalid(f"{cfg_path.name} missing required invariant {inv}")
+
+    scratch_base = os.getenv("BIG_SCRATCH")
+    run_id = f"tlc-{model_id.lower()}-{uuid.uuid4().hex[:8]}"
+    work_root = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_base)).resolve()
+    use_xmx = "1g" if model_id in G0_STANDALONE_MODELS else "512m"
+    # On M1/M2 (~1M+ states), -coverage 1 slows TLC significantly; run clean search with
+    # coverage only when requested, and always run coverage on G1 models.
+    clean = _run_tlc_process(
+        work_root / "clean",
+        java,
+        jar_bytes,
+        stem,
+        tla_bytes,
+        cfg_bytes,
+        coverage=coverage,
+        timeout_s=timeout_s,
+        xmx=use_xmx,
+    )
+    first_divergence = None
+    unreachable_actions = []
+    if clean["status"] == "did-not-run":
+        return {
+            "run": run_id,
+            "model": model_id,
+            "stem": stem,
+            "due_gate": spec["due_gate"],
+            "owner": spec["owner"],
+            "tree": _git_tree(),
+            "target": f"models/{stem}.tla",
+            "embedding": "Simulated",
+            "tool_decision": decision,
+            "qualifies_gate_credit": decision == "decided",
+            "status": "did-not-run",
+            "reason": clean.get("reason", "TLC timed out"),
+            "clean": clean,
+            "replay_cmd": base_replay,
+        }
+    if clean["status"] != "passed":
+        first_divergence = f"clean_model_failed:{clean['status']}:{clean.get('violated_invariant')}"
+    elif coverage:
+        for act in spec["actions"]:
+            cov = clean["action_coverage"].get(act)
+            if cov is None or cov["total"] < 1:
+                unreachable_actions.append(act)
+        if unreachable_actions:
+            first_divergence = f"unreachable_actions:{','.join(unreachable_actions)}"
+
+    py_cmp = None
+    if first_divergence is None and compare_python:
+        py_cmp = _compare_with_python_twin(model_id, clean["distinct"])
+        if not py_cmp["agreed"]:
+            first_divergence = f"python_tlc_divergence:{py_cmp['explanation']}"
+
+    mutant_rows = []
+    covered_invariants = set()
+    if include_mutants:
+        tla_text = tla_bytes.decode("utf-8")
+        for mut_id, expected_inv, reps in spec["mutants"]:
+            mut_text = apply_tla_mutant(tla_text, reps)
+            m_res = _run_tlc_process(
+                work_root / f"mutant-{mut_id}",
+                java,
+                jar_bytes,
+                stem,
+                mut_text.encode("utf-8"),
+                cfg_bytes,
+                coverage=False,
+                timeout_s=min(timeout_s, 120),
+                xmx=use_xmx,
+            )
+            mut_ok = (
+                m_res["status"] == "violated"
+                and m_res["exit"] == 12
+                and m_res["violated_invariant"] == expected_inv
+            )
+            if mut_ok:
+                covered_invariants.add(expected_inv)
+            elif first_divergence is None:
+                first_divergence = (
+                    f"mutant_failed:{mut_id}:expected={expected_inv}"
+                    f":observed={m_res.get('status')}/{m_res.get('violated_invariant')}"
+                )
+            mutant_rows.append(
+                {
+                    "mutant": mut_id,
+                    "expected_invariant": expected_inv,
+                    "observed_status": m_res["status"],
+                    "observed_exit": m_res.get("exit"),
+                    "observed_violated_invariant": m_res.get("violated_invariant"),
+                    "counterexample_states": m_res.get("counterexample_states", 0),
+                    "mutated_tla_sha256": m_res.get("tla_sha256"),
+                    "log_sha256": m_res.get("log_sha256"),
+                    "passed": mut_ok,
+                }
+            )
+        missing_inv_mutants = [inv for inv in spec["invariants"] if inv not in covered_invariants]
+        if missing_inv_mutants and first_divergence is None:
+            first_divergence = f"missing_invariant_mutants:{','.join(missing_inv_mutants)}"
+
+    overall_status = "passed" if first_divergence is None else "failed"
+    return {
+        "run": run_id,
+        "model": model_id,
+        "stem": stem,
+        "due_gate": spec["due_gate"],
+        "owner": spec["owner"],
+        "tree": _git_tree(),
+        "target": f"models/{stem}.tla",
+        "embedding": "Simulated",
+        "tool_decision": decision,
+        "qualifies_gate_credit": decision == "decided",
+        "bounds": spec["bounds"],
+        "invariants": list(spec["invariants"]),
+        "inputs": {
+            "tla_path": f"models/{stem}.tla",
+            "tla_sha256": digest(tla_bytes),
+            "cfg_path": f"models/{stem}.cfg",
+            "cfg_sha256": digest(cfg_bytes),
+            "jar_sha256": JAR_SHA256,
+            "ledger_sha256": digest(ledger.encode("utf-8")),
+        },
+        "expected": {
+            "clean_status": "passed",
+            "unreachable_actions": [],
+            "mutants_expected": len(spec["mutants"]) if include_mutants else 0,
+            "python_agreed": True if compare_python else None,
+        },
+        "observed": {
+            "clean_status": clean["status"],
+            "generated": clean["generated"],
+            "distinct": clean["distinct"],
+            "depth": clean["depth"],
+            "queued": clean["queued"],
+            "unreachable_actions": unreachable_actions,
+            "mutants_passed": sum(1 for r in mutant_rows if r["passed"]),
+            "python_agreed": py_cmp["agreed"] if py_cmp is not None else None,
+        },
+        "counts": {
+            "expected": 1 + len(mutant_rows),
+            "passed": (1 if clean["status"] == "passed" and not unreachable_actions else 0)
+            + sum(1 for r in mutant_rows if r["passed"]),
+            "failed": (0 if clean["status"] == "passed" and not unreachable_actions else 1)
+            + sum(1 for r in mutant_rows if not r["passed"]),
+            "unrun": 0,
+        },
+        "clean": clean,
+        "python_comparison": py_cmp,
+        "mutants": mutant_rows,
+        "first_divergence": first_divergence,
+        "status": overall_status,
+        "replay_cmd": base_replay,
+    }
+
+
+def verify_model_receipt(receipt, *, models_dir=None):
+    """Verify a stored standalone TLC receipt against current .tla/.cfg/jar digests."""
+    if not isinstance(receipt, dict):
+        return {"status": "failed", "reason": "malformed_receipt"}
+    model_id = receipt.get("model")
+    if model_id not in STANDALONE_MODELS:
+        return {"status": "failed", "reason": f"unknown_model:{model_id}"}
+    spec = STANDALONE_MODELS[model_id]
+    stem = spec["stem"]
+    base = Path(models_dir) if models_dir is not None else (ROOT / "models")
+    tla_path = base / f"{stem}.tla"
+    cfg_path = base / f"{stem}.cfg"
+    if not tla_path.is_file() or not cfg_path.is_file():
+        return {"status": "did-not-run", "reason": "missing_model_or_cfg", "model": model_id}
+    inputs = receipt.get("inputs")
+    if not isinstance(inputs, dict):
+        return {"status": "failed", "reason": "missing_inputs", "model": model_id}
+    cur_tla = digest(tla_path.read_bytes())
+    cur_cfg = digest(cfg_path.read_bytes())
+    rec_jar = inputs.get("jar_sha256")
+    rec_tla = inputs.get("tla_sha256")
+    rec_cfg = inputs.get("cfg_sha256")
+    if not isinstance(rec_jar, str) or not hmac.compare_digest(rec_jar, JAR_SHA256):
+        return {"status": "failed", "reason": "stale_tool_digest", "model": model_id}
+    if not isinstance(rec_tla, str) or not hmac.compare_digest(rec_tla, cur_tla):
+        return {
+            "status": "failed",
+            "reason": "stale_model_digest",
+            "model": model_id,
+            "recorded_tla_sha256": rec_tla,
+            "current_tla_sha256": cur_tla,
+        }
+    if not isinstance(rec_cfg, str) or not hmac.compare_digest(rec_cfg, cur_cfg):
+        return {
+            "status": "failed",
+            "reason": "stale_cfg_digest",
+            "model": model_id,
+            "recorded_cfg_sha256": rec_cfg,
+            "current_cfg_sha256": cur_cfg,
+        }
+    if receipt.get("status") != "passed":
+        return {"status": "failed", "reason": "receipt_not_passed", "model": model_id}
+    obs = receipt.get("observed")
+    if not isinstance(obs, dict) or obs.get("queued") != 0 or int(obs.get("distinct", 0)) < 1:
+        return {"status": "failed", "reason": "incomplete_search_receipt", "model": model_id}
+    return {
+        "status": "passed",
+        "model": model_id,
+        "tla_sha256": cur_tla,
+        "cfg_sha256": cur_cfg,
+        "distinct": obs["distinct"],
+        "depth": obs.get("depth"),
+    }
+
+
+def run_model_suite(
+    model_ids,
+    jar_path,
+    *,
+    include_mutants=True,
+    compare_python=True,
+    coverage=True,
+    timeout_s=300,
+):
+    """Run independent standalone TLC model checks across a frozen list of models."""
+    rows = []
+    for mid in model_ids:
+        # G0 models (M1/M2) have 1M+ distinct states; keep -coverage off on M1/M2 unless
+        # explicitly running a single model, while keeping full -coverage 1 on all G1 models.
+        use_cov = coverage if mid in G1_STANDALONE_MODELS else False
+        rows.append(
+            run_model_check(
+                mid,
+                jar_path,
+                include_mutants=include_mutants,
+                compare_python=compare_python,
+                coverage=use_cov,
+                timeout_s=timeout_s,
+            )
+        )
+    passed = sum(1 for r in rows if r["status"] == "passed")
+    failed = sum(1 for r in rows if r["status"] == "failed")
+    unrun = sum(1 for r in rows if r["status"] == "did-not-run")
+    if failed:
+        status = "failed"
+    elif unrun or not rows:
+        status = "did-not-run"
+    else:
+        status = "passed"
+    first_div = next(
+        (f"{r['model']}:{r.get('first_divergence') or r.get('reason')}" for r in rows if r["status"] != "passed"),
+        None,
+    )
+    return {
+        "run": f"tlc-suite-{uuid.uuid4().hex[:8]}",
+        "tree": _git_tree(),
+        "target": "models/*.tla",
+        "embedding": "Simulated",
+        "models_requested": list(model_ids),
+        "counts": {"expected": len(rows), "passed": passed, "failed": failed, "unrun": unrun},
+        "first_divergence": first_div,
+        "status": status,
+        "models": rows,
+        "replay_cmd": f"FOS_TLC_JAR=$FOS_TLC_JAR python3 -IB scripts/fos_refine.py --models {','.join(model_ids)}",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--history", type=Path)
     inputs.add_argument("--lab11", type=Path)
     inputs.add_argument("--lt0", choices=("clean", "rights", "stale"))
+    inputs.add_argument("--model", choices=ALL_STANDALONE_MODELS)
+    inputs.add_argument(
+        "--models",
+        help="Run independent standalone TLC model checks: 'g1', 'g0', 'all', or comma-separated IDs",
+    )
+    inputs.add_argument("--verify-receipt", type=Path)
     parser.add_argument("--jar", type=Path, default=os.getenv("FOS_TLC_JAR"))
+    parser.add_argument("--no-mutants", action="store_true")
+    parser.add_argument("--no-coverage", action="store_true")
+    parser.add_argument("--no-compare-python", action="store_true")
+    parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args()
     try:
-        if args.lt0:
+        if args.verify_receipt:
+            result = verify_model_receipt(read_history(args.verify_receipt))
+        elif args.model:
+            result = run_model_check(
+                args.model,
+                args.jar,
+                include_mutants=not args.no_mutants,
+                compare_python=not args.no_compare_python,
+                coverage=not args.no_coverage,
+                timeout_s=args.timeout,
+            )
+        elif args.models:
+            raw = args.models.strip().lower()
+            if raw == "g1":
+                selected = G1_STANDALONE_MODELS
+            elif raw == "g0":
+                selected = G0_STANDALONE_MODELS
+            elif raw == "all":
+                selected = ALL_STANDALONE_MODELS
+            else:
+                selected = tuple(tok.strip().upper() for tok in args.models.split(",") if tok.strip())
+                if not selected or any(m not in STANDALONE_MODELS for m in selected):
+                    raise Invalid(f"invalid --models list: {args.models!r}")
+            result = run_model_suite(
+                selected,
+                args.jar,
+                include_mutants=not args.no_mutants,
+                compare_python=not args.no_compare_python,
+                coverage=not args.no_coverage,
+                timeout_s=args.timeout,
+            )
+        elif args.lt0:
             result = run_lt0(args.lt0, args.jar)
         elif args.lab11:
             result = run_lab11(read_history(args.lab11), args.jar)

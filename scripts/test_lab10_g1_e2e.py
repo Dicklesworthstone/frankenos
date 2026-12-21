@@ -41,6 +41,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab10_g1 as lab10_g1  # noqa: E402
+import fos_refine as refine  # noqa: E402
 
 CHECKER_SCRIPT = ROOT / "scripts" / "check_lab10_g1.py"
 
@@ -211,7 +212,7 @@ def reconcile_events(events: list[dict[str, Any]], expected_cases: list[str], ex
     }
 
 
-def run_e2e() -> int:
+def run_e2e(*, run_tlc: bool = False) -> int:
     run_id = f"lab10-g1-{uuid.uuid4().hex[:10]}"
     attempt = "attempt-1"
     scratch = make_scratch_dir()
@@ -276,19 +277,52 @@ def run_e2e() -> int:
 
     ext_tools = lab10_g1.probe_external_tools(run_lean=True)
     lean_ok = ext_tools.get("external_lean_lane") != "failed"
+    tlc_status = "did-not-run"
+    if run_tlc:
+        tlc_res = refine.run_model_suite(refine.G1_STANDALONE_MODELS, os.getenv("FOS_TLC_JAR"))
+        tlc_status = tlc_res["status"]
+        ext_tools["external_tlc_lane"] = tlc_status
+        ext_tools["external_tlc_detail"] = {
+            "run": tlc_res.get("run"),
+            "counts": tlc_res.get("counts"),
+            "first_divergence": tlc_res.get("first_divergence"),
+            "models": [
+                {
+                    "model": m.get("model"),
+                    "status": m.get("status"),
+                    "distinct": (m.get("observed") or {}).get("distinct"),
+                    "depth": (m.get("observed") or {}).get("depth"),
+                    "mutants_passed": (m.get("observed") or {}).get("mutants_passed"),
+                    "unreachable_actions": (m.get("observed") or {}).get("unreachable_actions"),
+                    "python_agreed": (m.get("observed") or {}).get("python_agreed"),
+                }
+                for m in tlc_res.get("models", [])
+            ],
+        }
+    tlc_failed = run_tlc and tlc_status == "failed"
+    tlc_unrun = run_tlc and tlc_status == "did-not-run"
+    if not reconciliation["ok"] or not lean_ok or tlc_failed:
+        overall = "failed"
+        rc = 1
+    elif tlc_unrun:
+        overall = "did-not-run"
+        rc = 2
+    else:
+        overall = "passed"
+        rc = 0
     summary = {
         "run": run_id,
         "attempt": attempt,
         "evidence_class": "FixtureReadiness",
         "qualifies_product_integration": False,
         "qualifies_native_evidence": False,
-        "status": "passed" if (reconciliation["ok"] and lean_ok) else "failed",
+        "status": overall,
         "reconciliation": reconciliation,
         "external_tools": ext_tools,
         "events_path": str(events_path),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if (reconciliation["ok"] and lean_ok) else 1
+    return rc
 
 
 class Lab10G1UnitTests(unittest.TestCase):
@@ -428,6 +462,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="LAB.10 G1 readiness unit + E2E harness")
     parser.add_argument("--unit", action="store_true", help="Run unit tests")
     parser.add_argument("--e2e", action="store_true", help="Run 36-case CLI E2E suite")
+    parser.add_argument(
+        "--tlc",
+        action="store_true",
+        help="Also run real standalone TLC + per-invariant .tla mutants on all 8 G1 TLA+ models (exit 2 if FOS_TLC_JAR missing)",
+    )
     args = parser.parse_args()
     if not args.unit and not args.e2e:
         args.unit = True
@@ -438,7 +477,7 @@ def main() -> int:
         if not res.wasSuccessful():
             return 1
     if args.e2e:
-        return run_e2e()
+        return run_e2e(run_tlc=args.tlc)
     return 0
 
 
