@@ -60,6 +60,29 @@ and send to client echo. Recording an already dispatched reply may happen
 after the owner stops. A write, a successful echo or a serial line cannot
 locate the service send.
 
+In the Simulated channel exercise, bind each supervisor slot to its own
+funded Nucleus child before readiness. Use the child region for IPC and
+storage and keep the supervisor's slot identity for its lifecycle calls.
+Queue the fetched bytes on the client's channel. The server must receive
+the request, adopt its call and suspend before doing work. At this cut
+there is no reply, no active guest and no authority for the caller to
+answer itself. Resume only that activation. Account its work to the
+caller and check the actual region debit. Use the received bytes for
+the delayed block writes, wait for the matching flush completion, then
+read the durable media and reopen through the volume independently.
+Only the one-shot channel reply carrying the reopened bytes may feed the
+client's echo. Observe the transmitted bytes at the simulated socket.
+Keep the first call's decision through restart and reject a second
+reply, a new call on the retired endpoint and reuse of either old handle.
+
+Stop a server with a suspended request as a separate control. Require
+one terminal peer failure, zero replies, no remaining donation and
+refusal of a late resume or reply. No echo or retry follows that failure.
+Drop a send observation separately while preserving the actual reply.
+The former interrupts the operation and the latter withholds coverage.
+The simulated file is a framed block record. Evidence for the ext4
+service, external peer and unprivileged Native process remains separate.
+
 The optional broker can settle one outstanding receipt for the old
 generation. Its independently funded region must differ from both service
 regions. Match the pending intent and original send sequence to the first

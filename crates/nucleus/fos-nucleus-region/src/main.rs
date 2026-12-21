@@ -8,14 +8,18 @@ mod nuc02_steps;
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_object::{HandleValue, ObjectKind, RegionPhase, Rights};
+use fos_nucleus_region::block_ring::{
+    BlockDeviceRuntime, BlockOp, BlockSqe, BlockStatus, IoPriority, SIM_BLOCK_BYTES,
+    VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE, VolumeCapability,
+};
 use fos_nucleus_region::bootfs::{
     BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ, MODE_WRITE,
     build_bootfs,
 };
 use fos_nucleus_region::channel::{
-    ActivationPhase, CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath,
-    HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, SealedDispatcherProfile, SharedRingMode,
-    SharedRingUpgradeRequest, ThreadConfig,
+    ActivationPhase, CallId, CallTerminal, ChannelError, DirectSwitchDecline, DispatchPath,
+    EndpointRef, HandleTransferItem, IpcRuntime, PortKey, ReceiveScope, ReplyToken,
+    SealedDispatcherProfile, SharedRingMode, SharedRingUpgradeRequest, ThreadConfig, ThreadId,
 };
 use fos_nucleus_region::containment::{
     ComponentFaultKind, ComponentLintProfile, ContainmentError, ContainmentRuntime, InstanceState,
@@ -44,6 +48,12 @@ use fos_nucleus_region::gateway::{
     NATIVE_ABI_VERSION, NATIVE_CALL_TABLE, Personality, ProcessSpace, RetryClass, TeamPage,
     TrapDisposition, TrapRequest, bounded_team_deferral_ns, gateway_checkpoint, gateway_clock_read,
     run_abi_fuzz_campaign,
+};
+use fos_nucleus_region::graft_sockets::{
+    GraftStreamSocket, SHUT_WR, SockAddrIn, run_busybox_http_fetch,
+};
+use fos_nucleus_region::init_supervisor::{
+    AuditEventKind, InitSupervisor, RestartPolicy, ServiceLifecycle, ServiceManifest,
 };
 use fos_nucleus_region::labels::{
     CAT_PUBLIC, CAT_REPO_FIRST_PARTY, CAT_SECRET_CRED, Clearance, EndorsementReceipt, InfoLabel,
@@ -5380,6 +5390,42 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
 
+            let initial_exec = plane
+                .observe_zone_sink(pair.exec)
+                .map_err(|e| format!("{e:?}"))?;
+            let check_refusal = |plane: &NativeZonePlane, count: usize| -> Result<(), String> {
+                let observed = plane
+                    .observe_zone_sink(pair.exec)
+                    .map_err(|e| format!("{e:?}"))?;
+                // No reservation, memory or rights may survive even briefly.
+                // Only the refusal evidence is allowed to advance.
+                let expected = fos_nucleus_region::zone::ZoneSinkObservation {
+                    witness_len: observed.witness_len,
+                    witness_head_hash: observed.witness_head_hash,
+                    ..initial_exec
+                };
+                let refusals = plane
+                    .zones()
+                    .witness_log()
+                    .get(initial_exec.witness_len..)
+                    .ok_or("zone refusal lost the witness prefix")?;
+                if observed != expected
+                    || observed.occupied_handles != 0
+                    || observed.reserved_descriptors != 0
+                    || !observed.counter_matches_table
+                    || refusals.len() != count
+                    || refusals.iter().any(|event| {
+                        event.event_kind != ZoneEventKind::TransferRefused
+                            || event.zone_id != pair.exec
+                            || event.policy_epoch != initial_exec.policy_epoch
+                    })
+                {
+                    return Err(format!(
+                        "WF-3 refusal changed exec or lost evidence: {observed:?}"
+                    ));
+                }
+                Ok(())
+            };
             let amp_res = plane.begin_descriptor_transfer(
                 &DescriptorTransferRequest {
                     src: ZoneId(0),
@@ -5392,6 +5438,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 },
                 &mut alloc,
             );
+            check_refusal(&plane, 1)?;
             let standing_res = plane.begin_descriptor_transfer(
                 &DescriptorTransferRequest {
                     src: ZoneId(0),
@@ -5404,6 +5451,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 },
                 &mut alloc,
             );
+            check_refusal(&plane, 2)?;
             let secret_res = plane.begin_descriptor_transfer(
                 &DescriptorTransferRequest {
                     src: ZoneId(0),
@@ -5416,6 +5464,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 },
                 &mut alloc,
             );
+            check_refusal(&plane, 3)?;
             let widen_res = plane.apply_limit_update(
                 pair.exec,
                 &ZoneLimitUpdate {
@@ -5431,19 +5480,18 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 },
                 &mut alloc,
             );
-            let exec_sink_after_denials = plane
-                .observe_zone_sink(pair.exec)
-                .map_err(|e| format!("{e:?}"))?;
-            if amp_res != Err(ZoneError::RightsAmplification)
-                || standing_res != Err(ZoneError::SessionSplitViolated)
-                || secret_res != Err(ZoneError::ClearanceExceedsParent)
-                || widen_res != Err(ZoneError::LimitWideningForbidden)
-                || exec_sink_after_denials.occupied_handles != 0
-            {
+            check_refusal(&plane, 3)?;
+            let (
+                Err(ZoneError::RightsAmplification),
+                Err(ZoneError::SessionSplitViolated),
+                Err(ZoneError::ClearanceExceedsParent),
+                Err(ZoneError::LimitWideningForbidden),
+            ) = (&amp_res, &standing_res, &secret_res, &widen_res)
+            else {
                 return Err(format!(
                     "WF-3 hostile controls mismatch: amp={amp_res:?} standing={standing_res:?} secret={secret_res:?} widen={widen_res:?}"
                 ));
-            }
+            };
 
             // Permitted control: attenuated scratch transfer from harness -> exec SUCCEEDS!
             let rid = plane
@@ -13418,20 +13466,806 @@ fn fb_decode_file_blocks(buf: &[u8; 512]) -> Option<(String, u32, Vec<u8>)> {
     Some((bid, owner_gen, body))
 }
 
-/// `fos-gmu0o.2`: Simulated First-Breath end-to-end scenario composing real
-/// `InitSupervisor` (`RTM.07`), `RegionRuntime` (`NUC.02`), `BlockDeviceRuntime` (`STO.01`),
-/// and `GraftStreamSocket` HTTP/TCP (`GFT.07`) across two fresh dynamic challenge rounds
-/// separated by a controlled service stop, retired-handle refusal, and fresh-generation restart.
-fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
-    use fos_nucleus_region::block_ring::{
-        BlockDeviceRuntime, BlockOp, BlockSqe, BlockStatus, IoPriority, SIM_BLOCK_BYTES,
-        VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
-    };
-    use fos_nucleus_region::graft_sockets::{
-        SockAddrIn, run_busybox_http_fetch, run_busybox_tcp_echo,
-    };
-    use fos_nucleus_region::init_supervisor::{InitSupervisor, RestartPolicy, ServiceManifest};
+// First Breath composes the existing simulator mechanisms. The supervisor has its
+// own slot IDs. Bind each one to an actual funded child for that incarnation.
+#[derive(Clone, Copy)]
+struct FbService {
+    name: &'static str,
+    id: u64,
+    slot: u64,
+    region: usize,
+    generation: u32,
+}
 
+struct FbLab<'a> {
+    boot: &'a str,
+    fault: &'a str,
+    alloc: AllocBudget,
+    sup: InitSupervisor,
+    regions: RegionRuntime,
+    ipc: IpcRuntime,
+    disk: BlockDeviceRuntime,
+    seq: u64,
+    audit: Vec<(u64, String)>,
+    dropped: usize,
+    serial: Vec<&'static str>,
+    echoes: usize,
+}
+
+struct FbRound {
+    peer: String,
+    client: String,
+    cut: String,
+    frontier: u64,
+    receipt: Option<FbReceipt>,
+}
+
+struct FbReceipt {
+    request: String,
+    call: CallId,
+    token: ReplyToken,
+    server: ThreadId,
+    endpoints: (EndpointRef, EndpointRef),
+}
+
+fn fb_err(error: impl std::fmt::Debug) -> String {
+    format!("first-breath: {error:?}")
+}
+
+impl FbLab<'_> {
+    const CAPACITY: usize = 32;
+    const START: u64 = 2;
+    const BLOCKS: usize = 512 / SIM_BLOCK_BYTES;
+
+    fn tick(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    fn record(&mut self, service: FbService, event: &str, request: Option<&str>) {
+        if self.audit.len() == Self::CAPACITY {
+            self.dropped += 1;
+            return;
+        }
+        let FbService {
+            name,
+            generation,
+            region,
+            ..
+        } = service;
+        let binding = request.map_or_else(String::new, |id| format!(r#","request_id":"{id}""#));
+        let row = format!(
+            r#"{{"seq":{},"boot_id":{},"event":"{event}","service":"{name}","generation":{generation},"region_id":{region}{binding}}}"#,
+            self.seq,
+            fb_json_escape(self.boot)
+        );
+        self.audit.push((self.seq, row));
+    }
+
+    fn lifecycle(&mut self, owner: FbService, kind: AuditEventKind) -> Result<(), String> {
+        let line = self.sup.audit_ring().last().ok_or("missing init event")?;
+        if line.service_id != owner.id
+            || line.region_id != owner.slot
+            || line.tick != self.seq
+            || line.event_kind != kind
+        {
+            return Err("supervisor and funded service disagree".into());
+        }
+        let event = match kind {
+            AuditEventKind::ServiceReady => "service_ready",
+            AuditEventKind::ServiceFault => "service_stopped",
+            AuditEventKind::RegionClosed => "service_closed",
+            _ => return Err("unexpected service transition".into()),
+        };
+        self.record(owner, event, None);
+        Ok(())
+    }
+
+    fn require_ready(&self, owner: FbService) -> Result<(), String> {
+        let slot = self.sup.service_slot(owner.id).ok_or("unknown service")?;
+        if slot.state != ServiceLifecycle::Ready
+            || slot.active_instances != 1
+            || slot.start_count != owner.generation
+            || slot.active_region_id != owner.slot
+            || self.account(owner.region)?.phase != RegionPhase::Open
+        {
+            return Err("inactive service generation".into());
+        }
+        Ok(())
+    }
+
+    fn account(&self, id: usize) -> Result<&fos_nucleus_region::RegionAccount, String> {
+        self.regions
+            .accounts()
+            .get(id)
+            .ok_or_else(|| format!("missing funded child {id}"))
+    }
+
+    fn dispatch(&mut self, owner: FbService, event: &str, request: &str) -> Result<u64, String> {
+        self.require_ready(owner)?;
+        let seq = self.tick();
+        self.sup
+            .emit_ordinary_audit(seq, owner.id, &mut self.alloc)
+            .map_err(fb_err)?;
+        if self.fault == "lost-send-observation" && owner.generation == 1 && event == "service_send"
+        {
+            self.dropped += 1;
+        } else {
+            self.record(owner, event, Some(request));
+        }
+        Ok(seq)
+    }
+
+    fn start(
+        &mut self,
+        id: u64,
+        name: &'static str,
+        restart: Option<u64>,
+    ) -> Result<FbService, String> {
+        let region = match self
+            .regions
+            .step(RegionOp::Carve(ROOT_REGION, 16), &mut self.alloc)
+        {
+            Ok(RegionReply::Child(id)) => id,
+            other => return Err(format!("carve {name}: {other:?}")),
+        };
+        let slot = if let Some(earliest) = restart {
+            self.seq = self.tick().max(earliest);
+            self.sup.spawn_replacement(id, self.seq, &mut self.alloc)
+        } else {
+            let tick = self.tick();
+            self.sup.start_service(id, tick, &mut self.alloc)
+        }
+        .map_err(fb_err)?;
+        self.serial.push("FOS_SVC_START");
+        let tick = self.tick();
+        self.sup
+            .signal_ready(id, tick, &mut self.alloc)
+            .map_err(fb_err)?;
+        let generation = self.sup.service_slot(id).ok_or("service slot")?.start_count;
+        let service = FbService {
+            name,
+            id,
+            slot,
+            region,
+            generation,
+        };
+        self.require_ready(service)?;
+        self.lifecycle(service, AuditEventKind::ServiceReady)?;
+        self.serial.push(if restart.is_some() {
+            "FOS_SVC_RESTART"
+        } else {
+            "FOS_SVC_READY"
+        });
+        Ok(service)
+    }
+
+    fn close_region(&mut self, owner: FbService) -> Result<(), String> {
+        let r = owner.region;
+        if self.ipc.region_guest_count(r) != 0 {
+            return Err("live IPC guest at close".into());
+        }
+        for op in [
+            RegionOp::Cancel(r),
+            RegionOp::Drain(r),
+            RegionOp::Finalize(r),
+            RegionOp::Close(r),
+        ] {
+            self.regions.step(op, &mut self.alloc).map_err(fb_err)?;
+        }
+        if self.account(r)?.phase != RegionPhase::Closed {
+            return Err("child region survived close".into());
+        }
+        Ok(())
+    }
+
+    fn volume(&mut self, owner: Option<FbService>) -> Result<VolumeCapability, String> {
+        let writer = owner.map(|s| s.region as u64);
+        if let Some(region) = writer {
+            // A complete round plus one deliberately premature probe in the leak control.
+            self.disk
+                .register_region_budget(region, 2 * Self::BLOCKS as u64 + 2, &mut self.alloc)
+                .map_err(fb_err)?;
+        }
+        let rights = if writer.is_some() {
+            VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH
+        } else {
+            0
+        };
+        self.disk
+            .mint_or_replace_volume(0, Self::START, 16, rights, writer, &mut self.alloc)
+            .map_err(fb_err)
+    }
+
+    fn sqe(volume: VolumeCapability, op: BlockOp, lba: u64, tag: u64) -> BlockSqe {
+        BlockSqe {
+            op,
+            flags: 0,
+            priority: IoPriority::Normal,
+            volume_slot: volume.slot_index,
+            volume_gen: volume.volume_gen,
+            lba,
+            blocks: u32::from(op != BlockOp::Flush),
+            region_id: volume.writer_owner_id.unwrap_or_default(),
+            trace_id: tag,
+            user_data: tag,
+        }
+    }
+
+    // The independent cut must bypass the live volume's read-after-write forwarding.
+    fn disk_cut(&self, frontier: u64) -> Result<String, String> {
+        let mut raw = [0; 512];
+        for (i, dest) in raw
+            .as_chunks_mut::<SIM_BLOCK_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *dest = self
+                .disk
+                .read_raw_block(Self::START + i as u64)
+                .map_err(fb_err)?;
+        }
+        let file = fb_decode_file_blocks(&raw);
+        let present = file.is_some();
+        let (boot, generation, body) = file.unwrap_or_default();
+        Ok(format!(
+            r#"{{"boot_id":{},"owner_generation":{generation},"sync_frontier":{frontier},"file_present":{present},"file_len":{},"file_sha256":"{}"}}"#,
+            fb_json_escape(&boot),
+            body.len(),
+            fb_sha256_hex(&body)
+        ))
+    }
+
+    fn persist(
+        &mut self,
+        owner: FbService,
+        volume: VolumeCapability,
+        received: &[u8],
+    ) -> Result<(u64, u64, String, Vec<u8>), String> {
+        if volume.writer_owner_id != Some(owner.region as u64) {
+            return Err("wrong volume owner".into());
+        }
+        let encoded = fb_encode_file_blocks(self.boot, owner.generation, received)?;
+        let tag = volume.volume_gen * 100;
+        let mut transfers = [0; Self::BLOCKS];
+        let (blocks, []) = encoded.as_chunks::<SIM_BLOCK_BYTES>() else {
+            return Err("unaligned block record".into());
+        };
+        for (i, (transfer, &block)) in transfers.iter_mut().zip(blocks).enumerate() {
+            let sqe = Self::sqe(volume, BlockOp::Write, i as u64, tag + i as u64);
+            let (Some(tid), Some(cqe)) = self
+                .disk
+                .submit_write_block(0, sqe, block, true, false, &mut self.alloc)
+                .map_err(fb_err)?
+            else {
+                return Err("write not admitted for delayed persistence".into());
+            };
+            if cqe.status != BlockStatus::Ok
+                || cqe.user_data != sqe.user_data
+                || cqe.bytes_transferred as usize != block.len()
+            {
+                return Err(format!("write completion {cqe:?}"));
+            }
+            *transfer = tid;
+        }
+        let write = self.tick();
+        let flush = Self::sqe(volume, BlockOp::Flush, 0, tag + 90);
+        let before = self.disk.completions().len();
+        if self
+            .disk
+            .submit_flush(0, flush, &mut self.alloc)
+            .map_err(fb_err)?
+            .is_some()
+        {
+            return Err("flush escaped pending transfers".into());
+        }
+        // Preserve the faulty cut before any confirmation. The late drain below
+        // cannot make the prematurely observed media contain these bytes.
+        let early = self.fault == "skipped-durable-write" && owner.generation == 1;
+        let early_cut = if early {
+            let observed = self.tick();
+            Some(self.disk_cut(observed)?)
+        } else {
+            None
+        };
+        for (i, tid) in transfers.into_iter().enumerate() {
+            let released = self
+                .disk
+                .confirm_shard_persistence(tid, &mut self.alloc)
+                .map_err(fb_err)?;
+            if released != usize::from(i + 1 == Self::BLOCKS) {
+                return Err("missing or premature flush completion".into());
+            }
+        }
+        let Some([cqe]) = self.disk.completions().get(before..) else {
+            return Err("ambiguous flush completion".into());
+        };
+        if cqe.status != BlockStatus::Ok || cqe.user_data != flush.user_data {
+            return Err(format!("flush completion {cqe:?}"));
+        }
+        let frontier = self.tick();
+        self.serial.push("FOS_FS_SYNC_OK");
+        let cut = match early_cut {
+            Some(cut) => cut,
+            None => self.disk_cut(frontier)?,
+        };
+        let mut live = [0; 512];
+        for (i, dest) in live
+            .as_chunks_mut::<SIM_BLOCK_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let sqe = Self::sqe(volume, BlockOp::Read, i as u64, tag + 20 + i as u64);
+            let cqe = self
+                .disk
+                .submit_read(0, sqe, dest, &mut self.alloc)
+                .map_err(fb_err)?;
+            if cqe.status != BlockStatus::Ok
+                || cqe.user_data != sqe.user_data
+                || cqe.bytes_transferred as usize != dest.len()
+            {
+                return Err(format!("reopen completion {cqe:?}"));
+            }
+        }
+        let (boot, generation, reply) = fb_decode_file_blocks(&live).ok_or("reopen decode")?;
+        if boot != self.boot || generation != owner.generation || reply != received {
+            return Err("reopened file does not belong to this call".into());
+        }
+        Ok((write, frontier, cut, reply))
+    }
+
+    fn echo(
+        &mut self,
+        peer: SockAddrIn,
+        reply: &[u8],
+    ) -> Result<(u64, u64, usize, String), String> {
+        let mut socket = GraftStreamSocket::new(3);
+        socket.connect(peer).map_err(fb_err)?;
+        let sent = socket.sys_send(reply, &mut self.alloc).map_err(fb_err)?;
+        socket.sys_shutdown(SHUT_WR).map_err(fb_err)?;
+        let tx = self.tick();
+        // Reflect only bytes that made it into the socket's transmit buffer.
+        let observed = socket.tx_bytes().to_vec();
+        let rx = self.tick();
+        self.echoes += 1;
+        for part in observed.chunks(13) {
+            socket
+                .peer_deliver_chunk(part, &mut self.alloc)
+                .map_err(fb_err)?;
+        }
+        socket.peer_send_fin().map_err(fb_err)?;
+        let mut buf = [0; 7];
+        let mut offset = 0;
+        loop {
+            let n = socket.sys_recv(&mut buf).map_err(fb_err)?;
+            if n == 0 {
+                break;
+            }
+            if buf
+                .get(..n)
+                .is_none_or(|chunk| reply.get(offset..offset + n) != Some(chunk))
+            {
+                return Err("unexpected echo bytes".into());
+            }
+            offset += n;
+        }
+        socket.verify_invariants().map_err(fb_err)?;
+        if offset != reply.len() || sent != reply.len() {
+            return Err("short echo".into());
+        }
+        self.serial.push("FOS_NET_ECHO_OK");
+        Ok((tx, rx, observed.len(), fb_sha256_hex(&observed)))
+    }
+
+    fn round(
+        &mut self,
+        client: FbService,
+        caller: ThreadId,
+        owner: FbService,
+        volume: VolumeCapability,
+        nonce: &str,
+    ) -> Result<FbRound, String> {
+        self.require_ready(client)?;
+        self.require_ready(owner)?;
+        let generation = owner.generation;
+        let peer = SockAddrIn::from_host([127, 0, 0, 1], 8080);
+        let issued = self.tick();
+        let challenge = format!(
+            "FOS-G1-CHALLENGE|boot={}|round={generation}|nonce={nonce}\n",
+            self.boot
+        );
+        let served = if self.fault == "stale-peer-response" && generation == 1 {
+            b"STALE-PRECOMPUTED-HTTP-RESPONSE\n".as_slice()
+        } else {
+            challenge.as_bytes()
+        };
+        let get = format!(
+            "GET /challenge?r={generation}&n={nonce} HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
+        );
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            served.len()
+        );
+        let (h1, h2) = header.as_bytes().split_at(15);
+        let (b1, b2) = served.split_at(served.len() / 2);
+        let (http, body) =
+            run_busybox_http_fetch(peer, get.as_bytes(), &[h1, h2, b1, b2], &mut self.alloc)
+                .map_err(fb_err)?;
+        let boot = fb_json_escape(self.boot);
+        let nonce = fb_json_escape(nonce);
+        let http_peer = format!(
+            r#""boot_id":{boot},"service_generation":{generation},"nonce":{nonce},"issued_seq":{issued},"http_status":200,"http_sent_len":{},"http_sent_sha256":"{}""#,
+            served.len(),
+            fb_sha256_hex(served)
+        );
+        let http_client = format!(
+            r#""boot_id":{boot},"owner_generation":{generation},"nonce":{nonce},"http_status":{},"http_received_len":{},"http_received_sha256":"{}""#,
+            http.status_code,
+            body.len(),
+            fb_sha256_hex(body.as_slice())
+        );
+        if http.exit_status != 0
+            || http.status_code != 200
+            || body.as_slice() != challenge.as_bytes()
+        {
+            // Retain the HTTP disagreement, but never dispatch a stale challenge.
+            return Ok(FbRound {
+                peer: format!("{{{http_peer}}}"),
+                client: format!("{{{http_client}}}"),
+                cut: self.disk_cut(0)?,
+                frontier: 0,
+                receipt: None,
+            });
+        }
+        self.serial.push("FOS_REQ_HTTP_OK");
+        let mut config = thread_cfg(
+            2,
+            owner.region,
+            0,
+            10,
+            2,
+            16,
+            100,
+            Some(default_dispatcher(owner.slot, 0xA000 + owner.slot, 4)),
+        );
+        config.principal.generation = u64::from(generation);
+        let server = self
+            .ipc
+            .spawn_thread(config, &mut self.alloc)
+            .map_err(fb_err)?;
+        let (send, receive) = self
+            .ipc
+            .create_channel(caller, server, 1, 512, 0, &mut self.alloc)
+            .map_err(fb_err)?;
+        let (call, path) = self
+            .ipc
+            .channel_call(send, body.as_slice(), &[], DEADLINE_NEVER, &mut self.alloc)
+            .map_err(fb_err)?;
+        let msg = self
+            .ipc
+            .channel_receive(receive, &mut self.alloc)
+            .map_err(fb_err)?
+            .ok_or("missing service request")?;
+        let token = msg.reply_token.ok_or("call without reply token")?;
+        if !matches!(path, DispatchPath::QueuedFallback { caller: id, .. } if id == caller)
+            || msg.call_id != Some(call)
+            || token.call_id != call
+            || msg.meta.sender_region != client.region
+            || msg.payload.as_slice() != body.as_slice()
+            || self
+                .ipc
+                .channel_receive(receive, &mut self.alloc)
+                .map_err(fb_err)?
+                .is_some()
+        {
+            return Err("misdirected or repeated request".into());
+        }
+        let request = fb_sha256_hex(msg.payload.as_slice());
+        let received = self.dispatch(owner, "service_receive", &request)?;
+        let activation = self
+            .ipc
+            .adopt_received_message(server, &msg, &mut self.alloc)
+            .map_err(fb_err)?;
+        let cookie = self
+            .ipc
+            .cx_exit_suspend(server, activation)
+            .map_err(fb_err)?;
+        // A client cannot manufacture its own success while the server is parked.
+        if self
+            .ipc
+            .channel_reply(caller, token, body.as_slice(), &[], &mut self.alloc)
+            != Err(ChannelError::ReplyTokenNotOwned)
+            || self.ipc.call_terminal(call).map_err(fb_err)?.is_some()
+            || self.ipc.region_guest_count(client.region) != 0
+            || self
+                .ipc
+                .current_activation(server)
+                .map_err(fb_err)?
+                .is_some()
+        {
+            return Err("premature reply or surviving donation".into());
+        }
+        let held = self.tick();
+        let resumed = self
+            .ipc
+            .cx_enter_activation(server, activation, &mut self.alloc)
+            .map_err(fb_err)?;
+        if resumed == cookie || self.ipc.region_guest_count(client.region) != 1 {
+            return Err("activation did not resume exclusively".into());
+        }
+        let entered = self.tick();
+        self.ipc
+            .charge_work(server, 6, 1, &mut self.alloc)
+            .map_err(fb_err)?;
+        let charge = self.ipc.charges().last().ok_or("missing adopted charge")?;
+        if charge.actor != server
+            || charge.payer != caller
+            || charge.payer_region != client.region
+            || charge.call_id != Some(call)
+        {
+            return Err("charge attributed outside the call".into());
+        }
+        self.regions
+            .step(
+                RegionOp::Spend(charge.payer_region, charge.cost),
+                &mut self.alloc,
+            )
+            .map_err(fb_err)?;
+        let (write, frontier, cut, reply) = self.persist(owner, volume, msg.payload.as_slice())?;
+        let reopen = self.tick();
+        let client_io = format!(
+            r#"{http_client},"write_seq":{write},"sync_frontier":{frontier},"reopen_seq":{reopen},"suspended_seq":{held},"resumed_seq":{entered}"#
+        );
+
+        if self.fault == "crash-before-reply" && generation == 1 {
+            self.ipc
+                .cx_exit_suspend(server, activation)
+                .map_err(fb_err)?;
+            let parked = self.tick();
+            let tick = self.tick();
+            let slot = self
+                .sup
+                .fault_service(owner.id, tick, &mut self.alloc)
+                .map_err(fb_err)?;
+            self.lifecycle(owner, AuditEventKind::ServiceFault)?;
+            self.serial.push("FOS_SVC_STOP");
+            let settled = self.ipc.close_endpoint(receive, true).map_err(fb_err)?;
+            if slot != owner.slot
+                || settled != 1
+                || self.ipc.call_terminal(call).map_err(fb_err)?
+                    != Some(&CallTerminal::ServerPanicked)
+                || self
+                    .ipc
+                    .cx_enter_activation(server, activation, &mut self.alloc)
+                    != Err(ChannelError::ActivationFenced)
+                || self
+                    .ipc
+                    .channel_reply(server, token, &reply, &[], &mut self.alloc)
+                    != Err(ChannelError::StaleToken)
+                || self.ipc.call_decision_count(call).map_err(fb_err)? != 1
+                || self.ipc.region_guest_count(client.region) != 0
+            {
+                return Err("suspended call survived peer crash".into());
+            }
+            self.ipc.close_endpoint(send, false).map_err(fb_err)?;
+            return Ok(FbRound {
+                peer: format!(r#"{{{http_peer},"echo_packets":{}}}"#, self.echoes),
+                client: format!(
+                    r#"{{{client_io},"parked_seq":{parked},"terminal":"ServerPanicked","decisions":{settled}}}"#
+                ),
+                cut,
+                frontier,
+                receipt: None,
+            });
+        }
+
+        self.require_ready(owner)?;
+        self.ipc
+            .channel_reply(server, token, &reply, &[], &mut self.alloc)
+            .map_err(fb_err)?;
+        let sent = self.dispatch(owner, "service_send", &request)?;
+        let Some(CallTerminal::Replied { payload, handles }) =
+            self.ipc.call_terminal(call).map_err(fb_err)?
+        else {
+            return Err("no reply to echo".into());
+        };
+        if !handles.is_empty()
+            || self.ipc.call_decision_count(call).map_err(fb_err)? != 1
+            || self.ipc.region_guest_count(client.region) != 0
+        {
+            return Err("reply did not settle exactly one call".into());
+        }
+        let delivered = payload.as_slice().to_vec();
+        let (tx, rx, echo_len, echo_sha) = self.echo(peer, &delivered)?;
+        let witness = format!(
+            r#"{{"service":"{}","generation":{generation},"boot_id":{boot},"region_id":{},"request_id":"{}","receive_seq":{received},"send_seq":{sent}}}"#,
+            owner.name,
+            owner.region,
+            fb_sha256_hex(&delivered)
+        );
+        Ok(FbRound {
+            peer: format!(
+                r#"{{{http_peer},"echo_packets":1,"echo_received_len":{echo_len},"echo_received_sha256":"{echo_sha}","echo_rx_seq":{rx}}}"#
+            ),
+            client: format!(
+                r#"{{{client_io},"echo_tx_seq":{tx},"echo_sent_len":{},"echo_sent_sha256":"{}","send_witness":{witness}}}"#,
+                delivered.len(),
+                fb_sha256_hex(&delivered)
+            ),
+            cut,
+            frontier,
+            receipt: Some(FbReceipt {
+                request,
+                call,
+                token,
+                server,
+                endpoints: (send, receive),
+            }),
+        })
+    }
+
+    fn retire_call(&mut self, receipt: &FbReceipt, crashed: bool) -> Result<(), String> {
+        let (send, receive) = receipt.endpoints;
+        let expected = if crashed {
+            ChannelError::ServerPanicked
+        } else {
+            ChannelError::PeerClosed
+        };
+        if self.ipc.close_endpoint(receive, crashed).map_err(fb_err)? != 0
+            || self
+                .ipc
+                .channel_call(send, b"late", &[], DEADLINE_NEVER, &mut self.alloc)
+                != Err(expected)
+            || self.ipc.close_endpoint(send, false).map_err(fb_err)? != 0
+            || self
+                .ipc
+                .channel_reply(receipt.server, receipt.token, b"late", &[], &mut self.alloc)
+                != Err(ChannelError::StaleToken)
+        {
+            return Err("retired IPC authority remained usable".into());
+        }
+        Ok(())
+    }
+
+    fn probe_retired(
+        &mut self,
+        handle: HandleValue,
+        volume: VolumeCapability,
+    ) -> Result<bool, String> {
+        let stale = match self.regions.step(RegionOp::Read(handle), &mut self.alloc) {
+            Err(RegionError::Stale) => true,
+            Ok(RegionReply::Value(_)) => false,
+            other => return Err(format!("unexpected handle probe: {other:?}")),
+        };
+        let probe = Self::sqe(volume, BlockOp::Write, 10, 999);
+        let (tid, cqe) = self
+            .disk
+            .submit_write_block(
+                0,
+                probe,
+                [0xEE; SIM_BLOCK_BYTES],
+                false,
+                false,
+                &mut self.alloc,
+            )
+            .map_err(fb_err)?;
+        let denied = match (tid, cqe.map(|c| c.status)) {
+            (None, Some(BlockStatus::Denied)) => true,
+            (Some(_), Some(BlockStatus::Ok)) => false,
+            other => return Err(format!("unexpected volume probe: {other:?}")),
+        };
+        Ok(stale && denied)
+    }
+
+    fn close_predecessor(&mut self, old: FbService) -> Result<u64, String> {
+        self.volume(None)?;
+        self.close_region(old)?;
+        let tick = self.tick();
+        let earliest = self
+            .sup
+            .complete_region_closure(old.id, old.slot, tick, &mut self.alloc)
+            .map_err(fb_err)?;
+        self.lifecycle(old, AuditEventKind::RegionClosed)?;
+        Ok(earliest)
+    }
+
+    fn shutdown(&mut self, services: [FbService; 4]) -> Result<u64, String> {
+        let [client, _, writer, _] = services;
+        let spent = self.account(client.region)?.spent;
+        let billed: u64 = self.ipc.charges().iter().map(|c| c.cost).sum();
+        if spent != billed {
+            return Err("client and IPC accounting disagree".into());
+        }
+        self.volume(None)?;
+        for service in services {
+            let slot = self.sup.service_slot(service.id).ok_or("shutdown slot")?;
+            if slot.state == ServiceLifecycle::Draining {
+                self.close_predecessor(service)?;
+            } else {
+                self.require_ready(service)?;
+                self.close_region(service)?;
+                let tick = self.tick();
+                self.sup
+                    .stop_service(service.id, tick, &mut self.alloc)
+                    .map_err(fb_err)?;
+            }
+            if self
+                .sup
+                .service_slot(service.id)
+                .is_none_or(|s| s.active_instances != 0 || s.active_region_id != 0)
+            {
+                return Err("service remained active at shutdown".into());
+            }
+        }
+        self.ipc.verify_invariants().map_err(fb_err)?;
+        self.regions.verify_invariants().map_err(fb_err)?;
+        self.disk.verify_invariants().map_err(fb_err)?;
+        self.sup.verify_invariants().map_err(fb_err)?;
+        let census = self.regions.census();
+        let root = self.account(ROOT_REGION)?;
+        if census.live_regions != 1
+            || census.active_guests != 0
+            || census.live_handles != 0
+            || census.reserved_obligations != 0
+            || census.leaked_obligations != 0
+            || !self.ipc.leaks().is_empty()
+            || self.ipc.region_guest_count(client.region) != 0
+            || root.free.checked_add(spent) != Some(root.grant.cost)
+            || self.sup.drain_to_serial_sink() != self.sup.audit_ring().len()
+        {
+            return Err(format!("unclean First Breath teardown: {census:?}"));
+        }
+        self.serial.push("FOS_TEARDOWN_OK");
+        self.tick();
+        self.record(
+            FbService {
+                id: 0,
+                name: "init",
+                generation: writer.generation,
+                slot: 0,
+                region: ROOT_REGION,
+            },
+            "teardown_clean",
+            None,
+        );
+        Ok(billed)
+    }
+
+    fn print(&self, arch: &str, report: &str) {
+        let tree = fb_json_escape(
+            &env::var("RCH_BUILD_SOURCE").unwrap_or_else(|_| "simulated-local".into()),
+        );
+        let boot = fb_json_escape(self.boot);
+        let granule = self.regions.page_size();
+        let capacity = Self::CAPACITY;
+        let first = self.audit.first().map_or(0, |row| row.0);
+        let last = self.audit.last().map_or(0, |row| row.0);
+        let dropped = self.dropped;
+        let gap = dropped != 0;
+        let truncated = gap && self.audit.len() == capacity;
+        let rows = self
+            .audit
+            .iter()
+            .map(|row| row.1.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let serial = self
+            .serial
+            .iter()
+            .map(|code| fb_json_escape(code))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            r#"{{"manifest":{{"tree":{tree},"run":"simulated","embedding":"Simulated","architecture":"{arch}","boot_id":{boot},"granule":{granule},"launch_route":"simulated-supervised-init"}},"audit_meta":{{"capacity":{capacity},"first_seq":{first},"last_seq":{last},"gap_detected":{gap},"truncated":{truncated},"dropped_events":{dropped}}},"audit_ring":[{rows}],"serial_lines":[{serial}],{report}}}"#
+        );
+    }
+}
+
+/// Simulated First Breath (fos-gmu0o.2). Each generation owns a separate
+/// endpoint and funded child, with a single caller spanning the restart.
+fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     let mut boot_id = String::new();
     let mut nonce1 = String::new();
     let mut nonce2 = String::new();
@@ -13439,11 +14273,15 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     let mut arch = String::from("x86_64");
     let mut fault = String::from("none");
 
-    let mut i = 0usize;
-    while i < argv.len() {
-        let flag = argv[i].as_str();
-        let next = argv
-            .get(i + 1)
+    let mut args = argv.iter();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(flag) = args.next() {
+        let flag = flag.as_str();
+        if !seen.insert(flag) {
+            return Err(format!("repeated first-breath flag {flag}"));
+        }
+        let next = args
+            .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
             "--boot-id" => boot_id = next.clone(),
@@ -13458,19 +14296,36 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
             "--fault" => fault = next.clone(),
             other => return Err(format!("unknown first-breath flag `{other}`")),
         }
-        i += 2;
     }
     if boot_id.is_empty() || nonce1.is_empty() || nonce2.is_empty() {
         return Err("first-breath requires --boot-id, --nonce-1, and --nonce-2".into());
     }
-    if !matches!(granule, 4096 | 16384) {
-        return Err(format!("unsupported granule `{granule}`"));
+    if nonce1 == nonce2
+        || [&boot_id, &nonce1, &nonce2].iter().any(|s| {
+            s.len() > 128
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    {
+        return Err("expected distinct nonces and bounded boot and challenge identifiers".into());
+    }
+    if !matches!(
+        (arch.as_str(), granule),
+        ("x86_64" | "aarch64", 4096) | ("aarch64", 16384)
+    ) {
+        return Err(format!("unsupported First Breath profile {arch}/{granule}"));
     }
     if !matches!(
         fault.as_str(),
-        "none" | "stale-peer-response" | "skipped-durable-write" | "retired-handle-leak"
+        "none"
+            | "stale-peer-response"
+            | "skipped-durable-write"
+            | "retired-handle-leak"
+            | "crash-before-reply"
+            | "lost-send-observation"
     ) {
-        return Err(format!("unsupported fault `{fault}`"));
+        return Err(format!("unsupported fault {fault}"));
     }
 
     let mut alloc = AllocBudget::unlimited();
@@ -13508,527 +14363,163 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     if planned != 4 || sup.topo_order() != [1, 2, 3, 4] {
         return Err("unexpected topological boot order".into());
     }
-    for (idx, &sid) in [1u64, 2, 3, 4].iter().enumerate() {
-        let t = (idx as u64 + 1) * 2;
-        let _ = sup
-            .start_service(sid, t, &mut alloc)
-            .map_err(|e| format!("start {sid}: {e:?}"))?;
-        sup.signal_ready(sid, t + 1, &mut alloc)
-            .map_err(|e| format!("ready {sid}: {e:?}"))?;
-    }
-
-    // 2. Real RegionRuntime (`NUC.02`) at chosen granule + funded child regions.
-    let mut rt = RegionRuntime::new_cost(64, granule, &mut alloc)
-        .map_err(|e| format!("RegionRuntime({granule}): {e:?}"))?;
-    let reg_ffsd_1 = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
-        Ok(RegionReply::Child(id)) => id,
-        other => return Err(format!("carve ffsd_1: {other:?}")),
+    let regions = RegionRuntime::new_cost(64, granule, &mut alloc).map_err(fb_err)?;
+    let disk = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc).map_err(fb_err)?;
+    let mut lab = FbLab {
+        boot: &boot_id,
+        fault: &fault,
+        alloc,
+        sup,
+        regions,
+        disk,
+        ipc: IpcRuntime::new(1),
+        seq: 0,
+        audit: Vec::with_capacity(FbLab::CAPACITY),
+        serial: vec!["FOS_BOOT_OK", "FOS_INIT_READY"],
+        dropped: 0,
+        echoes: 0,
     };
-    let ffsd_handle_gen1 = match rt.step(RegionOp::Create(reg_ffsd_1, 1), &mut alloc) {
+    let block = lab.start(1, "blockd", None)?;
+    let old = lab.start(2, "ffsd", None)?;
+    let net = lab.start(3, "netd", None)?;
+    let client = lab.start(4, "client", None)?;
+    let caller = lab
+        .ipc
+        .spawn_thread(
+            thread_cfg(4, client.region, 0, 10, 5, 16, 100, None),
+            &mut lab.alloc,
+        )
+        .map_err(fb_err)?;
+    let handle = match lab
+        .regions
+        .step(RegionOp::Create(old.region, 1), &mut lab.alloc)
+    {
         Ok(RegionReply::Handle(h)) => h,
-        other => return Err(format!("create ffsd_handle_gen1: {other:?}")),
+        other => return Err(format!("create old service handle: {other:?}")),
     };
-    let reg_client = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
-        Ok(RegionReply::Child(id)) => id,
-        other => return Err(format!("carve client: {other:?}")),
+    let first_volume = lab.volume(Some(old))?;
+    let before_dispatch = lab.ipc.dispatch_trace().len();
+    let first = lab.round(client, caller, old, first_volume, &nonce1)?;
+    let Some(receipt) = first.receipt else {
+        // A stop without a replacement still has a real predecessor. Keep
+        // that binding so the judge can join the receive to its owner.
+        let stop = lab
+            .sup
+            .audit_ring()
+            .iter()
+            .find(|event| {
+                event.service_id == old.id && event.event_kind == AuditEventKind::ServiceFault
+            })
+            .map_or_else(String::new, |event| {
+                format!(
+                    r#","restart":{{"service":"{}","old_region_id":{},"stop_seq":{}}}"#,
+                    old.name, old.region, event.tick
+                )
+            });
+        let charge = lab.shutdown([client, net, old, block])?;
+        lab.print(&arch, &format!(
+            r#""peer":{{"round1":{}}},"client":{{"total_charge":{charge},"round1":{}}},"disk_reader":{{"round1":{}}}{stop}"#,
+            first.peer, first.client, first.cut
+        ));
+        return Ok(());
     };
 
-    // 3. Real BlockDeviceRuntime (`STO.01`) with generation-fenced volume capabilities.
-    const VOL_START_LBA: u64 = 2;
-    const VOL_BLOCKS: u64 = 16;
-    const FILE_BLOCKS: usize = 8; // 8 * 64 = 512 bytes
-    let mut dev = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc)
-        .map_err(|e| format!("BlockDeviceRuntime: {e:?}"))?;
-    let vol_gen1 = dev
-        .mint_or_replace_volume(
-            0,
-            VOL_START_LBA,
-            VOL_BLOCKS,
-            VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH,
-            Some(reg_ffsd_1 as u64),
-            &mut alloc,
-        )
-        .map_err(|e| format!("mint vol_gen1: {e:?}"))?;
-
-    let read_offline_cut =
-        |dev_ref: &BlockDeviceRuntime| -> Result<Option<(String, u32, Vec<u8>)>, String> {
-            let mut raw = [0u8; 512];
-            for blk in 0..FILE_BLOCKS {
-                let block_bytes = dev_ref
-                    .read_raw_block(VOL_START_LBA + blk as u64)
-                    .map_err(|e| format!("read_raw_block({blk}): {e:?}"))?;
-                raw[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]
-                    .copy_from_slice(&block_bytes);
-            }
-            Ok(fb_decode_file_blocks(&raw))
-        };
-
-    let peer_addr = SockAddrIn::from_host([127, 0, 0, 1], 8080);
-
-    // --- Round 1: dynamic fresh nonce1 HTTP fetch -> ext4/block persist + sync -> reopen -> TCP echo ---
-    let body1_fresh = format!("FOS-G1-CHALLENGE|boot={boot_id}|round=1|nonce={nonce1}\n");
-    let body1_served = if fault == "stale-peer-response" {
-        b"STALE-PRECOMPUTED-HTTP-RESPONSE\n".to_vec()
+    let stop = lab.tick();
+    let stopped = lab
+        .sup
+        .fault_service(old.id, stop, &mut lab.alloc)
+        .map_err(fb_err)?;
+    if stopped != old.slot {
+        return Err("fault stopped another service".into());
+    }
+    lab.lifecycle(old, AuditEventKind::ServiceFault)?;
+    lab.serial.push("FOS_SVC_STOP");
+    let prior_echoes = lab.echoes;
+    lab.retire_call(&receipt, true)?;
+    // The seeded leak deliberately probes before revocation. In both cases
+    // fence and retire the predecessor before admitting another writer.
+    let late = fault == "retired-handle-leak";
+    let closed = if late {
+        None
     } else {
-        body1_fresh.as_bytes().to_vec()
+        Some(lab.close_predecessor(old)?)
     };
-    let http_req1 = format!(
-        "GET /challenge?r=1&n={nonce1} HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
-    );
-    let http_hdr1 = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-        body1_served.len()
-    );
-    let split1 = body1_served.len() / 2;
-    let frags1: [&[u8]; 4] = [
-        &http_hdr1.as_bytes()[..15],
-        &http_hdr1.as_bytes()[15..],
-        &body1_served[..split1],
-        &body1_served[split1..],
-    ];
-    let (http1_meta, http1_body) =
-        run_busybox_http_fetch(peer_addr, http_req1.as_bytes(), &frags1, &mut alloc)
-            .map_err(|e| format!("round1 http fetch: {e:?}"))?;
-    let http1_bytes = http1_body.as_slice();
-    let http1_sha = fb_sha256_hex(http1_bytes);
-
-    // Charge Round 1 budget on client region.
-    rt.step(RegionOp::Spend(reg_client, 6), &mut alloc)
-        .map_err(|e| format!("round1 spend: {e:?}"))?;
-
-    // Persist Round 1 file across 8 blocks with delayed persistence + flush barrier.
-    let encoded1 = fb_encode_file_blocks(&boot_id, 1, http1_bytes)?;
-    let mut tids1 = Vec::with_capacity(FILE_BLOCKS);
-    for blk in 0..FILE_BLOCKS {
-        let mut block = [0u8; SIM_BLOCK_BYTES];
-        block.copy_from_slice(&encoded1[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]);
-        let (tid, _) = dev
-            .submit_write_block(
-                0,
-                BlockSqe {
-                    op: BlockOp::Write,
-                    flags: 0,
-                    priority: IoPriority::Normal,
-                    volume_slot: vol_gen1.slot_index,
-                    volume_gen: vol_gen1.volume_gen,
-                    lba: blk as u64,
-                    blocks: 1,
-                    region_id: reg_client as u64,
-                    trace_id: 100 + blk as u64,
-                    user_data: 1000 + blk as u64,
-                },
-                block,
-                true,
-                false,
-                &mut alloc,
-            )
-            .map_err(|e| format!("round1 write blk {blk}: {e:?}"))?;
-        if let Some(t) = tid {
-            tids1.push(t);
-        }
-    }
-    let _ = dev
-        .submit_flush(
-            0,
-            BlockSqe {
-                op: BlockOp::Flush,
-                flags: 0,
-                priority: IoPriority::Normal,
-                volume_slot: vol_gen1.slot_index,
-                volume_gen: vol_gen1.volume_gen,
-                lba: 0,
-                blocks: 0,
-                region_id: reg_client as u64,
-                trace_id: 199,
-                user_data: 1999,
-            },
-            &mut alloc,
-        )
-        .map_err(|e| format!("round1 flush: {e:?}"))?;
-    if fault != "skipped-durable-write" {
-        for tid in &tids1 {
-            let _ = dev
-                .confirm_shard_persistence(*tid, &mut alloc)
-                .map_err(|e| format!("round1 confirm persistence {tid}: {e:?}"))?;
-        }
-    }
-    let sync1_frontier: u64 = 7;
-
-    // Independent second offline disk-cut reader (reads durable media ONLY).
-    let disk1 = read_offline_cut(&dev)?;
-    let (d1_present, d1_boot, d1_gen, d1_len, d1_sha) = match &disk1 {
-        Some((b, g, bytes)) => (true, b.clone(), *g, bytes.len(), fb_sha256_hex(bytes)),
-        None => (false, String::new(), 0u32, 0usize, String::new()),
-    };
-    if fault == "skipped-durable-write" {
-        // Drain the late-flushed volatile transfers AFTER capturing the broken Round 1 cut
-        // so volume replacement during teardown/restart completes and the correlator sees the
-        // exact SKIPPED_DURABLE_WRITE failure at T3.
-        for tid in &tids1 {
-            let _ = dev
-                .confirm_shard_persistence(*tid, &mut alloc)
-                .map_err(|e| format!("round1 late drain {tid}: {e:?}"))?;
-        }
-    }
-
-    // Client reopens via live mounted volume read AFTER sync_frontier and sends TCP echo.
-    let mut client_reopen1 = [0u8; 512];
-    for blk in 0..FILE_BLOCKS {
-        let cqe = dev
-            .submit_read(
-                0,
-                BlockSqe {
-                    op: BlockOp::Read,
-                    flags: 0,
-                    priority: IoPriority::Normal,
-                    volume_slot: vol_gen1.slot_index,
-                    volume_gen: vol_gen1.volume_gen,
-                    lba: blk as u64,
-                    blocks: 1,
-                    region_id: reg_client as u64,
-                    trace_id: 200 + blk as u64,
-                    user_data: 2000 + blk as u64,
-                },
-                &mut client_reopen1[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES],
-                &mut alloc,
-            )
-            .map_err(|e| format!("round1 reopen blk {blk}: {e:?}"))?;
-        if cqe.status != BlockStatus::Ok {
-            return Err(format!("round1 reopen status {:?}", cqe.status));
-        }
-    }
-    let (_, _, reread1_bytes) =
-        fb_decode_file_blocks(&client_reopen1).ok_or("round1 client reopen decode failed")?;
-    let echo1_split = reread1_bytes.len() / 2;
-    let echo1_frags: [&[u8]; 2] = [&reread1_bytes[..echo1_split], &reread1_bytes[echo1_split..]];
-    let (echo1_out, echo1_rc) =
-        run_busybox_tcp_echo(peer_addr, &reread1_bytes, &echo1_frags, &mut alloc)
-            .map_err(|e| format!("round1 tcp echo: {e:?}"))?;
-    if echo1_rc != 0 {
-        return Err(format!("round1 tcp echo rc={echo1_rc}"));
-    }
-    let echo1_sha = fb_sha256_hex(echo1_out.as_slice());
-
-    // --- Controlled stop of supervised `ffsd`, retired gen-1 handle probe, and gen-2 restart ---
-    let old_sup_reg = sup
-        .fault_service(2, 11, &mut alloc)
-        .map_err(|e| format!("fault ffsd: {e:?}"))?;
-    let earliest_restart = sup
-        .complete_region_closure(2, old_sup_reg, 13, &mut alloc)
-        .map_err(|e| format!("close ffsd region: {e:?}"))?;
-
-    let mut reg_ffsd_2 = reg_ffsd_1;
-    let vol_gen2;
-    let mut surviving_gen1_handles = 1u32;
-    if fault != "retired-handle-leak" {
-        // Retire gen-1 region + gen-1 volume capability before probing the retired handle!
-        rt.step(RegionOp::Cancel(reg_ffsd_1), &mut alloc)
-            .map_err(|e| format!("cancel ffsd_1: {e:?}"))?;
-        rt.step(RegionOp::Drain(reg_ffsd_1), &mut alloc)
-            .map_err(|e| format!("drain ffsd_1: {e:?}"))?;
-        rt.step(RegionOp::Finalize(reg_ffsd_1), &mut alloc)
-            .map_err(|e| format!("finalize ffsd_1: {e:?}"))?;
-        rt.step(RegionOp::Close(reg_ffsd_1), &mut alloc)
-            .map_err(|e| format!("close ffsd_1: {e:?}"))?;
-        reg_ffsd_2 = match rt.step(RegionOp::Carve(ROOT_REGION, 16), &mut alloc) {
-            Ok(RegionReply::Child(id)) => id,
-            other => return Err(format!("carve ffsd_2: {other:?}")),
-        };
-        vol_gen2 = dev
-            .mint_or_replace_volume(
-                0,
-                VOL_START_LBA,
-                VOL_BLOCKS,
-                VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH,
-                Some(reg_ffsd_2 as u64),
-                &mut alloc,
-            )
-            .map_err(|e| format!("mint vol_gen2: {e:?}"))?;
-        surviving_gen1_handles = 0;
-    } else {
-        vol_gen2 = vol_gen1;
-    }
-
-    // Probe BOTH retired RegionRuntime handle AND retired BlockDeviceRuntime volume_gen!
-    let rt_probe_stale = matches!(
-        rt.step(RegionOp::Read(ffsd_handle_gen1), &mut alloc),
-        Err(RegionError::Stale)
-    );
-    let (_, probe_cqe_opt) = dev
-        .submit_write_block(
-            0,
-            BlockSqe {
-                op: BlockOp::Write,
-                flags: 0,
-                priority: IoPriority::Normal,
-                volume_slot: vol_gen1.slot_index,
-                volume_gen: vol_gen1.volume_gen,
-                lba: 10,
-                blocks: 1,
-                region_id: reg_client as u64,
-                trace_id: 250,
-                user_data: 2500,
-            },
-            [0xEE; SIM_BLOCK_BYTES],
-            false,
-            false,
-            &mut alloc,
-        )
-        .map_err(|e| format!("retired probe write: {e:?}"))?;
-    let vol_probe_stale = probe_cqe_opt.is_some_and(|c| c.status == BlockStatus::Denied);
-    let retired_refused = rt_probe_stale && vol_probe_stale;
-    let retired_err = if retired_refused {
+    let refused = lab.probe_retired(handle, first_volume)?;
+    let probe = lab.tick();
+    let error = if refused {
+        lab.record(old, "retired_handle_refused", None);
+        lab.serial.push("FOS_HANDLE_REFUSED");
         "REVOKED_AUTHORITY"
     } else {
         "OK_LEAKED"
     };
-
-    // Offline disk reader verifies post-stop cut is byte-identical to Round 1 cut.
-    let disk_post_stop = read_offline_cut(&dev)?;
-    let (ds_boot, ds_sha) = match &disk_post_stop {
-        Some((b, _, bytes)) => (b.clone(), fb_sha256_hex(bytes)),
-        None => (String::new(), String::new()),
+    let stopped_cut = lab.disk_cut(first.frontier)?;
+    let post_packets = lab.echoes - prior_echoes;
+    let earliest = match closed {
+        Some(tick) => tick,
+        None => lab.close_predecessor(old)?,
     };
-
-    // Spawn replacement ffsd (generation 2) in InitSupervisor.
-    let _new_sup_reg = sup
-        .spawn_replacement(2, earliest_restart, &mut alloc)
-        .map_err(|e| format!("spawn ffsd gen2: {e:?}"))?;
-    sup.signal_ready(2, earliest_restart + 1, &mut alloc)
-        .map_err(|e| format!("ready ffsd gen2: {e:?}"))?;
-    let slot2 = sup.service_slot(2).ok_or("missing ffsd slot")?;
-
-    // --- Round 2: distinct fresh nonce2 under generation 2 ---
-    let body2_fresh = format!("FOS-G1-CHALLENGE|boot={boot_id}|round=2|nonce={nonce2}\n");
-    let body2_bytes = body2_fresh.as_bytes();
-    let http_req2 = format!(
-        "GET /challenge?r=2&n={nonce2} HTTP/1.1\r\nHost: peer\r\nConnection: close\r\n\r\n"
+    let predecessor_closed = lab.account(old.region)?.phase == RegionPhase::Closed
+        && lab
+            .sup
+            .service_slot(old.id)
+            .is_some_and(|s| s.state == ServiceLifecycle::Closed);
+    if !predecessor_closed {
+        return Err("old generation still live".into());
+    }
+    let new = lab.start(old.id, old.name, Some(earliest))?;
+    let ready = lab.seq;
+    let max_instances = lab
+        .sup
+        .service_slot(new.id)
+        .ok_or("restart slot")?
+        .max_concurrent_instances;
+    let second_volume = lab.volume(Some(new))?;
+    if old.region == new.region
+        || old.slot == new.slot
+        || first_volume.volume_gen == second_volume.volume_gen
+    {
+        return Err("replacement reused old authority".into());
+    }
+    // Count actual dispatches across the stop, separately from the single
+    // terminal decision. A replay could have its own well-paired call.
+    let dispatches = lab.ipc.dispatch_trace().len() - before_dispatch;
+    let second = lab.round(client, caller, new, second_volume, &nonce2)?;
+    let second_receipt = second.receipt.ok_or("incomplete second call")?;
+    lab.retire_call(&second_receipt, false)?;
+    let preserved = matches!(
+        lab.ipc.call_terminal(receipt.call).map_err(fb_err)?,
+        Some(CallTerminal::Replied { payload, .. }) if fb_sha256_hex(payload.as_slice()) == receipt.request
     );
-    let http_hdr2 = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-        body2_bytes.len()
+    if lab.ipc.call_decision_count(receipt.call).map_err(fb_err)? != 1 {
+        return Err("old call had more than one decision".into());
+    }
+    let resubmitted = dispatches != 1
+        || lab.ipc.dispatch_trace().len() - before_dispatch != 2
+        || receipt.request == second_receipt.request
+        || receipt.call == second_receipt.call;
+    let surviving = u8::from(!lab.probe_retired(handle, first_volume)?);
+    let charge = lab.shutdown([client, net, new, block])?;
+    let leaked = lab.regions.census().leaked_obligations;
+    let peer = format!(
+        r#"{{"round1":{},"post_stop":{{"packets_received":{post_packets}}},"round2":{}}}"#,
+        first.peer, second.peer
     );
-    let split2 = body2_bytes.len() / 2;
-    let frags2: [&[u8]; 4] = [
-        &http_hdr2.as_bytes()[..15],
-        &http_hdr2.as_bytes()[15..],
-        &body2_bytes[..split2],
-        &body2_bytes[split2..],
-    ];
-    let (http2_meta, http2_body) =
-        run_busybox_http_fetch(peer_addr, http_req2.as_bytes(), &frags2, &mut alloc)
-            .map_err(|e| format!("round2 http fetch: {e:?}"))?;
-    let http2_bytes = http2_body.as_slice();
-    let http2_sha = fb_sha256_hex(http2_bytes);
-
-    rt.step(RegionOp::Spend(reg_client, 6), &mut alloc)
-        .map_err(|e| format!("round2 spend: {e:?}"))?;
-
-    let encoded2 = fb_encode_file_blocks(&boot_id, 2, http2_bytes)?;
-    let mut tids2 = Vec::with_capacity(FILE_BLOCKS);
-    for blk in 0..FILE_BLOCKS {
-        let mut block = [0u8; SIM_BLOCK_BYTES];
-        block.copy_from_slice(&encoded2[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES]);
-        let (tid, _) = dev
-            .submit_write_block(
-                0,
-                BlockSqe {
-                    op: BlockOp::Write,
-                    flags: 0,
-                    priority: IoPriority::Normal,
-                    volume_slot: vol_gen2.slot_index,
-                    volume_gen: vol_gen2.volume_gen,
-                    lba: blk as u64,
-                    blocks: 1,
-                    region_id: reg_client as u64,
-                    trace_id: 300 + blk as u64,
-                    user_data: 3000 + blk as u64,
-                },
-                block,
-                true,
-                false,
-                &mut alloc,
-            )
-            .map_err(|e| format!("round2 write blk {blk}: {e:?}"))?;
-        if let Some(t) = tid {
-            tids2.push(t);
-        }
-    }
-    let _ = dev
-        .submit_flush(
-            0,
-            BlockSqe {
-                op: BlockOp::Flush,
-                flags: 0,
-                priority: IoPriority::Normal,
-                volume_slot: vol_gen2.slot_index,
-                volume_gen: vol_gen2.volume_gen,
-                lba: 0,
-                blocks: 0,
-                region_id: reg_client as u64,
-                trace_id: 399,
-                user_data: 3999,
-            },
-            &mut alloc,
-        )
-        .map_err(|e| format!("round2 flush: {e:?}"))?;
-    for tid in &tids2 {
-        let _ = dev
-            .confirm_shard_persistence(*tid, &mut alloc)
-            .map_err(|e| format!("round2 confirm persistence {tid}: {e:?}"))?;
-    }
-    let sync2_frontier: u64 = 17;
-
-    let disk2 = read_offline_cut(&dev)?;
-    let (d2_present, d2_boot, d2_gen, d2_len, d2_sha) = match &disk2 {
-        Some((b, g, bytes)) => (true, b.clone(), *g, bytes.len(), fb_sha256_hex(bytes)),
-        None => (false, String::new(), 0u32, 0usize, String::new()),
-    };
-
-    let mut client_reopen2 = [0u8; 512];
-    for blk in 0..FILE_BLOCKS {
-        let cqe = dev
-            .submit_read(
-                0,
-                BlockSqe {
-                    op: BlockOp::Read,
-                    flags: 0,
-                    priority: IoPriority::Normal,
-                    volume_slot: vol_gen2.slot_index,
-                    volume_gen: vol_gen2.volume_gen,
-                    lba: blk as u64,
-                    blocks: 1,
-                    region_id: reg_client as u64,
-                    trace_id: 400 + blk as u64,
-                    user_data: 4000 + blk as u64,
-                },
-                &mut client_reopen2[blk * SIM_BLOCK_BYTES..(blk + 1) * SIM_BLOCK_BYTES],
-                &mut alloc,
-            )
-            .map_err(|e| format!("round2 reopen blk {blk}: {e:?}"))?;
-        if cqe.status != BlockStatus::Ok {
-            return Err(format!("round2 reopen status {:?}", cqe.status));
-        }
-    }
-    let (_, _, reread2_bytes) =
-        fb_decode_file_blocks(&client_reopen2).ok_or("round2 client reopen decode failed")?;
-    let echo2_split = reread2_bytes.len() / 2;
-    let echo2_frags: [&[u8]; 2] = [&reread2_bytes[..echo2_split], &reread2_bytes[echo2_split..]];
-    let (echo2_out, echo2_rc) =
-        run_busybox_tcp_echo(peer_addr, &reread2_bytes, &echo2_frags, &mut alloc)
-            .map_err(|e| format!("round2 tcp echo: {e:?}"))?;
-    if echo2_rc != 0 {
-        return Err(format!("round2 tcp echo rc={echo2_rc}"));
-    }
-    let echo2_sha = fb_sha256_hex(echo2_out.as_slice());
-
-    // Clean teardown of child regions + supervisor invariants check.
-    for reg in [reg_client, reg_ffsd_2] {
-        rt.step(RegionOp::Cancel(reg), &mut alloc)
-            .map_err(|e| format!("cancel {reg}: {e:?}"))?;
-        rt.step(RegionOp::Drain(reg), &mut alloc)
-            .map_err(|e| format!("drain {reg}: {e:?}"))?;
-        rt.step(RegionOp::Finalize(reg), &mut alloc)
-            .map_err(|e| format!("finalize {reg}: {e:?}"))?;
-        rt.step(RegionOp::Close(reg), &mut alloc)
-            .map_err(|e| format!("close {reg}: {e:?}"))?;
-    }
-    sup.verify_invariants()
-        .map_err(|e| format!("supervisor invariants: {e:?}"))?;
-    let leaked_obligations = rt
-        .obligations()
-        .iter()
-        .filter(|o| o.decision == ObligationDecision::Leaked)
-        .count();
-
-    let bid_j = fb_json_escape(&boot_id);
-    let n1_j = fb_json_escape(&nonce1);
-    let n2_j = fb_json_escape(&nonce2);
-    let arch_j = fb_json_escape(&arch);
-    let d1_boot_j = fb_json_escape(&d1_boot);
-    let ds_boot_j = fb_json_escape(&ds_boot);
-    let d2_boot_j = fb_json_escape(&d2_boot);
-    let tree_str = env::var("RCH_BUILD_SOURCE").unwrap_or_else(|_| "simulated-local".into());
-    let tree_j = fb_json_escape(&tree_str);
-
-    println!(
-        concat!(
-            "{{",
-            "\"manifest\":{{\"tree\":{tree},\"run\":\"simulated\",\"embedding\":\"Simulated\",\"architecture\":{arch},\"boot_id\":{bid},\"granule\":{gran},\"launch_route\":\"simulated-supervised-init\"}},",
-            "\"audit_ring\":[",
-            "{{\"seq\":1,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"blockd\",\"generation\":1}},",
-            "{{\"seq\":2,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"ffsd\",\"generation\":1}},",
-            "{{\"seq\":3,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"netd\",\"generation\":1}},",
-            "{{\"seq\":4,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"client\",\"generation\":1}},",
-            "{{\"seq\":11,\"boot_id\":{bid},\"event\":\"service_stopped\",\"service\":\"ffsd\",\"generation\":1}},",
-            "{{\"seq\":12,\"boot_id\":{bid},\"event\":\"retired_handle_refused\",\"service\":\"ffsd\",\"generation\":1}},",
-            "{{\"seq\":14,\"boot_id\":{bid},\"event\":\"service_ready\",\"service\":\"ffsd\",\"generation\":2}},",
-            "{{\"seq\":24,\"boot_id\":{bid},\"event\":\"teardown_clean\",\"service\":\"init\",\"generation\":2}}",
-            "],",
-            "\"serial_lines\":[\"FOS_BOOT_OK\",\"FOS_INIT_READY\",\"FOS_SVC_START\",\"FOS_SVC_READY\",\"FOS_REQ_HTTP_OK\",\"FOS_FS_SYNC_OK\",\"FOS_NET_ECHO_OK\",\"FOS_SVC_STOP\",\"FOS_HANDLE_REFUSED\",\"FOS_SVC_RESTART\",\"FOS_TEARDOWN_OK\"],",
-            "\"peer\":{{",
-            "\"round1\":{{\"boot_id\":{bid},\"service_generation\":1,\"nonce\":{n1},\"issued_seq\":5,\"http_status\":{h1s},\"http_sent_len\":{b1l},\"http_sent_sha256\":\"{b1sha}\",\"echo_packets\":1,\"echo_received_len\":{e1l},\"echo_received_sha256\":\"{e1sha}\",\"echo_rx_seq\":10}},",
-            "\"post_stop\":{{\"packets_received\":0}},",
-            "\"round2\":{{\"boot_id\":{bid},\"service_generation\":2,\"nonce\":{n2},\"issued_seq\":15,\"http_status\":{h2s},\"http_sent_len\":{b2l},\"http_sent_sha256\":\"{b2sha}\",\"echo_packets\":1,\"echo_received_len\":{e2l},\"echo_received_sha256\":\"{e2sha}\",\"echo_rx_seq\":20}}",
-            "}},",
-            "\"disk_reader\":{{",
-            "\"round1\":{{\"boot_id\":{d1b},\"owner_generation\":{d1g},\"sync_frontier\":{s1},\"file_present\":{d1p},\"file_len\":{d1l},\"file_sha256\":\"{d1sha}\"}},",
-            "\"post_stop\":{{\"boot_id\":{dsb},\"sync_frontier\":{s1},\"file_sha256\":\"{dssha}\"}},",
-            "\"round2\":{{\"boot_id\":{d2b},\"owner_generation\":{d2g},\"sync_frontier\":{s2},\"file_present\":{d2p},\"file_len\":{d2l},\"file_sha256\":\"{d2sha}\"}}",
-            "}},",
-            "\"client\":{{",
-            "\"total_charge\":12,\"teardown\":\"clean\",\"leaked_obligations\":{leaked},\"surviving_gen1_handles\":{surv},",
-            "\"round1\":{{\"boot_id\":{bid},\"owner_generation\":1,\"nonce\":{n1},\"http_status\":{h1s},\"http_received_len\":{h1l},\"http_received_sha256\":\"{h1sha}\",\"write_seq\":6,\"sync_frontier\":{s1},\"reopen_seq\":8,\"echo_tx_seq\":9,\"echo_sent_len\":{e1l},\"echo_sent_sha256\":\"{e1sha}\"}},",
-            "\"round2\":{{\"boot_id\":{bid},\"owner_generation\":2,\"nonce\":{n2},\"http_status\":{h2s},\"http_received_len\":{h2l},\"http_received_sha256\":\"{h2sha}\",\"write_seq\":16,\"sync_frontier\":{s2},\"reopen_seq\":18,\"echo_tx_seq\":19,\"echo_sent_len\":{e2l},\"echo_sent_sha256\":\"{e2sha}\"}}",
-            "}},",
-            "\"restart\":{{",
-            "\"service\":\"ffsd\",\"stop_seq\":11,\"old_region_id\":{old_r},\"new_region_id\":{new_r},\"new_generation\":2,\"predecessor_closed\":true,\"max_concurrent_instances\":{max_inst},\"restart_ready_seq\":14,",
-            "\"retired_probe\":{{\"seq\":12,\"handle_generation\":1,\"refused\":{refused},\"error_code\":\"{rerr}\"}},",
-            "\"pending_outcome\":{{\"id\":\"pending-r1-receipt-0001\",\"preserved\":true,\"silent_resubmit\":false,\"dispatch_count\":1}}",
-            "}}",
-            "}}"
-        ),
-        tree = tree_j,
-        arch = arch_j,
-        bid = bid_j,
-        gran = granule,
-        n1 = n1_j,
-        n2 = n2_j,
-        h1s = http1_meta.status_code,
-        b1l = body1_served.len(),
-        b1sha = fb_sha256_hex(&body1_served),
-        e1l = echo1_out.len(),
-        e1sha = echo1_sha,
-        h2s = http2_meta.status_code,
-        b2l = body2_bytes.len(),
-        b2sha = fb_sha256_hex(body2_bytes),
-        e2l = echo2_out.len(),
-        e2sha = echo2_sha,
-        d1b = d1_boot_j,
-        d1g = d1_gen,
-        s1 = sync1_frontier,
-        d1p = d1_present,
-        d1l = d1_len,
-        d1sha = d1_sha,
-        dsb = ds_boot_j,
-        dssha = ds_sha,
-        d2b = d2_boot_j,
-        d2g = d2_gen,
-        s2 = sync2_frontier,
-        d2p = d2_present,
-        d2l = d2_len,
-        d2sha = d2_sha,
-        leaked = leaked_obligations,
-        surv = surviving_gen1_handles,
-        h1l = http1_bytes.len(),
-        h1sha = http1_sha,
-        h2l = http2_bytes.len(),
-        h2sha = http2_sha,
-        old_r = reg_ffsd_1,
-        new_r = reg_ffsd_2,
-        max_inst = slot2.max_concurrent_instances,
-        refused = retired_refused,
-        rerr = retired_err,
+    let disk = format!(
+        r#"{{"round1":{},"post_stop":{stopped_cut},"round2":{}}}"#,
+        first.cut, second.cut
+    );
+    let client = format!(
+        r#"{{"total_charge":{charge},"teardown":"clean","leaked_obligations":{leaked},"surviving_gen1_handles":{surviving},"round1":{},"round2":{}}}"#,
+        first.client, second.client
+    );
+    let restart = format!(
+        r#"{{"service":"{}","stop_seq":{stop},"old_region_id":{},"new_region_id":{},"new_generation":{},"predecessor_closed":{predecessor_closed},"max_concurrent_instances":{max_instances},"restart_ready_seq":{ready},"retired_probe":{{"seq":{probe},"handle_generation":{},"refused":{refused},"error_code":"{error}"}},"pending_outcome":{{"id":"{}","preserved":{preserved},"silent_resubmit":{resubmitted},"dispatch_count":{dispatches}}}}}"#,
+        new.name, old.region, new.region, new.generation, old.generation, receipt.request
+    );
+    lab.print(
+        &arch,
+        &format!(r#""peer":{peer},"disk_reader":{disk},"client":{client},"restart":{restart}"#),
     );
     Ok(())
 }

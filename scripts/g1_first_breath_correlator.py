@@ -246,6 +246,7 @@ def correlate_first_breath(
     expected_arch: str | None = None,
     expected_granule: int | None = None,
     expected_embedding: str | None = None,
+    require_ipc_hold: bool = False,
 ) -> dict[str, Any]:
     """Independently correlate a complete First-Breath run from four distinct observation sources.
 
@@ -380,6 +381,7 @@ def correlate_first_breath(
 
     # Collect non-contradictory collector/coverage gaps; contradictions ALWAYS take precedence!
     coverage_gaps: list[tuple[str, str]] = []
+    missing_dispatches: list[dict[str, Any]] = []
     audit_meta = obs.get("audit_meta")
     if audit_meta is not None:
         if not isinstance(audit_meta, dict):
@@ -839,6 +841,7 @@ def correlate_first_breath(
                 return conflict("dispatch follows the client's echo")
 
         seen: set[str] = set()
+        endpoints = {key: witness.get(key) for key in ("receive_seq", "send_seq")}
         for event in dispatches:
             seq = event["seq"]
             if (seq < stopped) != (generation == 1):
@@ -855,10 +858,32 @@ def correlate_first_breath(
                 return conflict(f"audit {kind} at seq={seq} belongs to a different region")
             if event.get("request_id") is None or event.get("region_id") is None:
                 coverage_gaps.append(("UNBOUND_AUDIT_DISPATCH", f"round{generation} unbound {kind}"))
+            endpoints[field] = seq
             seen.add(kind)
         for kind in ("service_receive", "service_send"):
             if kind not in seen:
+                missing_dispatches.append({"generation": generation, "service": role, "event": kind})
                 coverage_gaps.append(("MISSING_AUDIT_DISPATCH", f"round{generation} missing {role} {kind}"))
+
+        # The held IPC exercise orders its own activation only. Unrelated
+        # events and a delayed observation of an earlier send can interleave.
+        hold_fields = ("suspended_seq", "resumed_seq")
+        if require_ipc_hold or any(key in client_round for key in hold_fields):
+            held, resumed = (client_round.get(key) for key in hold_fields)
+            if any(point is not None and type(point) is not int for point in (held, resumed)):
+                return conflict("invalid activation sequence")
+            if held is None or resumed is None:
+                coverage_gaps.append(("MISSING_IPC_HOLD", f"round{generation} missing suspend or resume"))
+            # Check every surviving edge even when one observation is absent.
+            # The existing persistence and echo checks own their own ordering.
+            rx, tx = endpoints["receive_seq"], endpoints["send_seq"]
+            write, reopen = client_round.get("write_seq"), client_round.get("reopen_seq")
+            edges = (
+                (issued, held), (issued, resumed), (rx, held), (rx, resumed), (held, resumed),
+                (held, write), (resumed, write), (held, tx), (resumed, tx), (reopen, tx), (tx, echo_tx),
+            )
+            if any(type(a) is int and type(b) is int and a >= b for a, b in edges):
+                return conflict("service acted outside its resumed activation")
         return None
 
     missing_svcs = [s for s in REQUIRED_SERVICES if s not in ready_gen1]
@@ -1078,6 +1103,51 @@ def correlate_first_breath(
     reopen1_seq = c1.get("reopen_seq")
     echo1_tx_seq = c1.get("echo_tx_seq")
     echo1_rx_seq = p1.get("echo_rx_seq")
+    if c1.get("terminal") == "ServerPanicked":
+        # Reaching this branch proves the HTTP and durable cut checks ran.
+        # Only a bounded, witnessed interruption is the seeded negative.
+        # An arbitrary absence of echo is insufficient.
+        role = restart.get("service")
+        region = restart.get("old_region_id")
+        lifecycle = [e for e in audit_ring if e.get("service") == role]
+        finish = [e for e in audit_ring if e.get("event") == "teardown_clean"]
+        complete = (
+            role == "ffsd" and _active_region_id(region)
+            and [e.get("event") for e in lifecycle] == [
+                "service_ready", "service_receive", "service_stopped", "service_closed",
+            ]
+            and all(_int_eq(e.get("generation"), 1) and _int_eq(e.get("region_id"), region)
+                    for e in lifecycle)
+            and dispatches == [lifecycle[1]]
+            and lifecycle[1].get("request_id") == expected_sha1
+            and _int_eq(restart.get("stop_seq"), lifecycle[2]["seq"])
+            and len(finish) == 1 and finish[0].get("service") == "init"
+            and _int_eq(finish[0].get("generation"), 1) and finish[0]["seq"] > lifecycle[3]["seq"]
+            and all(type(c1.get(key)) is int for key in (
+                "suspended_seq", "resumed_seq", "reopen_seq", "parked_seq",
+            ))
+            and lifecycle[1]["seq"] < c1["suspended_seq"] < c1["resumed_seq"] < write1_seq
+            and sync1_frontier < reopen1_seq < c1["parked_seq"] < lifecycle[2]["seq"]
+            and _int_eq(c1.get("decisions"), 1) and _int_eq(p1.get("echo_packets"), 0)
+            and "send_witness" not in c1 and not any(k.startswith("echo_") for k in c1)
+            and not any(k.startswith("echo_") and k != "echo_packets" for k in p1)
+            and all("round2" not in source for source in (client, disk, peer))
+            and isinstance(serial_lines, list)
+            and all(isinstance(s, str) and s in APPROVED_SERIAL_CODES for s in serial_lines)
+            and "FOS_SVC_STOP" in serial_lines and "FOS_TEARDOWN_OK" in serial_lines
+            and not {"FOS_NET_ECHO_OK", "FOS_SVC_RESTART", "FOS_HANDLE_REFUSED"}.intersection(serial_lines)
+            and audit_meta is not None and audit_meta.get("first_seq") is not None
+            and audit_meta.get("last_seq") is not None and not deferred_lifecycle_errors
+            and not any(code not in {"OWNERSHIP_UNPROVEN_MISSING_SEND_WITNESS", "MISSING_AUDIT_DISPATCH"}
+                        for code, _ in coverage_gaps)
+        )
+        return _fail(
+            "T4_ROUND1_REOPEN_AND_TCP_ECHO",
+            "SERVICE_CRASH_BEFORE_REPLY" if complete else "INVALID_INTERRUPTED_DISPATCH",
+            "service stopped before reply" if complete else "contradictory or incomplete interrupted call",
+            4, base_report, owner_generation=1, sync_frontier=sync1_frontier,
+            expected="one service reply followed by one client echo",
+        )
     if (
         type(reopen1_seq) is not int
         or type(echo1_tx_seq) is not int
@@ -1843,6 +1913,11 @@ def correlate_first_breath(
         rep["expected"] = "complete_untruncated_witnessed_audit_slice"
         rep["actual"] = gap_detail
         rep["coverage_gaps"] = [{"code": c, "detail": d} for c, d in coverage_gaps]
+        if missing_dispatches:
+            rep["missing_dispatches"] = missing_dispatches
+            if audit_meta is not None:
+                rep["audit_dropped_events"] = audit_meta.get("dropped_events")
+                rep["audit_gap_detected"] = audit_meta.get("gap_detected")
         return rep
 
     rep["expected"] = "all_8_transitions_matched"
@@ -2243,22 +2318,35 @@ def run_simulated_campaign(
             expected_arch=arch,
             expected_granule=granule,
             expected_embedding="Simulated",
+            require_ipc_hold=True,
         )
 
     good_report = score("none")
     fault_expect = {
-        "stale-peer-response": ("T2_ROUND1_FRESH_HTTP_CHALLENGE", "STALE_PEER_RESPONSE"),
-        "skipped-durable-write": ("T3_ROUND1_EXT4_PERSIST_AND_DISK_CUT", "SKIPPED_DURABLE_WRITE"),
-        "retired-handle-leak": ("T5_SERVICE_STOP_AND_RETIRED_AUTHORITY", "RETIRED_HANDLE_ACCEPTED"),
+        "stale-peer-response": ("failed", "T2_ROUND1_FRESH_HTTP_CHALLENGE", "STALE_PEER_RESPONSE"),
+        "skipped-durable-write": ("failed", "T3_ROUND1_EXT4_PERSIST_AND_DISK_CUT", "SKIPPED_DURABLE_WRITE"),
+        "retired-handle-leak": ("failed", "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY", "RETIRED_HANDLE_ACCEPTED"),
+        "crash-before-reply": ("failed", "T4_ROUND1_REOPEN_AND_TCP_ECHO", "SERVICE_CRASH_BEFORE_REPLY"),
+        "lost-send-observation": ("did_not_run", "T8_TEARDOWN_AND_AUDIT_POSTURE", "AUDIT_SLICE_GAP"),
     }
     fault_reports: dict[str, dict[str, Any]] = {}
-    for fault_name, (want_tr, want_code) in fault_expect.items():
+    for fault_name, (want_verdict, want_tr, want_code) in fault_expect.items():
         f_rep = score(fault_name)
         caught = (
-            f_rep["verdict"] == "failed"
-            and f_rep["first_mismatch_transition"] == want_tr
-            and f_rep["first_mismatch_code"] == want_code
+            f_rep["verdict"] == want_verdict
+            and f_rep.get("first_mismatch_transition") == want_tr
+            and f_rep.get("first_mismatch_code") == want_code
         )
+        if fault_name == "lost-send-observation":
+            caught = (caught and f_rep.get("ownership_proven") is False
+                      and f_rep.get("audit_gap_detected") is True
+                      and _int_eq(f_rep.get("audit_dropped_events"), 1)
+                      and [g["code"] for g in f_rep.get("coverage_gaps", ())] == [
+                          "AUDIT_SLICE_GAP", "MISSING_AUDIT_DISPATCH",
+                      ]
+                      and f_rep.get("missing_dispatches") == [
+                          {"generation": 1, "service": "ffsd", "event": "service_send"},
+                      ])
         f_rep["seeded_fault_caught"] = caught
         fault_reports[fault_name] = f_rep
 
@@ -2924,6 +3012,123 @@ class FirstBreathCorrelatorUnitTests(unittest.TestCase):
                     expected = "did_not_run" if value is None else "passed" if value == 2**64 - 1 else "failed"
                     self.assertEqual(rep["verdict"], expected, (role, sibling, value))
                     self.assertIs(rep["ownership_proven"], expected == "passed")
+
+    def test_32_held_call_requires_order_even_when_a_witness_is_lost(self) -> None:
+        # Make room for receive, suspension and re-entry between the HTTP
+        # challenge and the first write, and send only after the live reopen.
+        obs, nonces = self._base()
+        for row in [*obs["audit_ring"], obs["audit_meta"], obs["restart"],
+                    obs["restart"]["retired_probe"], *obs["peer"].values(),
+                    *obs["disk_reader"].values(), obs["client"]["round1"], obs["client"]["round2"],
+                    obs["client"]["round1"]["send_witness"], obs["client"]["round2"]["send_witness"]]:
+            for key in row:
+                if key == "seq" or key.endswith("_seq") or key == "sync_frontier":
+                    row[key] *= 10
+        for n in (1, 2):
+            client = obs["client"][f"round{n}"]
+            issued = obs["peer"][f"round{n}"]["issued_seq"]
+            client.update(suspended_seq=issued + 4, resumed_seq=issued + 6)
+            for event in obs["audit_ring"]:
+                if event["generation"] == n and event["event"] == "service_receive":
+                    event["seq"] = client["send_witness"]["receive_seq"] = issued + 2
+                if event["generation"] == n and event["event"] == "service_send":
+                    event["seq"] = client["send_witness"]["send_seq"] = client["reopen_seq"] + 2
+        self.assertEqual(correlate_first_breath(obs, expected_nonces=nonces)["verdict"], "passed")
+        for n in (1, 2):
+            key = f"round{n}"
+            client = obs["client"][key]
+            for field, value in (
+                ("suspended_seq", True), ("resumed_seq", "later"),
+                ("suspended_seq", client["send_witness"]["receive_seq"]),
+                ("resumed_seq", client["suspended_seq"]),
+                ("resumed_seq", client["write_seq"]),
+                ("resumed_seq", client["echo_tx_seq"] + 1),
+            ):
+                for lose_witness in (False, True):
+                    broken = copy.deepcopy(obs)
+                    broken["client"][key][field] = value
+                    if lose_witness:
+                        del broken["client"][key]["send_witness"]
+                    rep = correlate_first_breath(broken, expected_nonces=nonces)
+                    self.assertEqual(rep["first_mismatch_code"], "DISPATCH_BINDING_MISMATCH", (n, field, value, rep))
+            for field in ("suspended_seq", "resumed_seq"):
+                partial = copy.deepcopy(obs)
+                del partial["client"][key][field]
+                rep = correlate_first_breath(partial, expected_nonces=nonces)
+                self.assertEqual(rep["verdict"], "did_not_run")
+                self.assertFalse(rep["ownership_proven"])
+
+    def test_33_interrupted_call_requires_evidence_of_the_crash_and_no_reply(self) -> None:
+        obs, nonces = self._base()
+        for key in ("client", "peer", "disk_reader"):
+            del obs[key]["round2"]
+        caller = obs["client"]["round1"]
+        for key in ("send_witness", "echo_tx_seq", "echo_sent_len", "echo_sent_sha256"):
+            del caller[key]
+        caller.update(suspended_seq=7, resumed_seq=8, write_seq=9, sync_frontier=10,
+                      reopen_seq=11, parked_seq=12, terminal="ServerPanicked", decisions=1)
+        obs["disk_reader"]["round1"]["sync_frontier"] = 10
+        peer = obs["peer"]["round1"]
+        for key in ("echo_rx_seq", "echo_received_len", "echo_received_sha256"):
+            del peer[key]
+        peer["echo_packets"] = 0
+        receive = obs["audit_ring"][4]
+        owner = {key: receive[key] for key in ("boot_id", "service", "generation", "region_id")}
+        obs["restart"] = {"service": owner["service"], "old_region_id": owner["region_id"], "stop_seq": 13}
+        obs["audit_ring"] = obs["audit_ring"][:5] + [
+            {**owner, "seq": 13, "event": "service_stopped"},
+            {**owner, "seq": 14, "event": "service_closed"},
+            {"boot_id": owner["boot_id"], "seq": 15, "event": "teardown_clean", "service": "init", "generation": 1},
+        ]
+        obs["audit_meta"]["last_seq"] = 15
+        obs["serial_lines"] = [s for s in obs["serial_lines"] if s not in {
+            "FOS_NET_ECHO_OK", "FOS_HANDLE_REFUSED", "FOS_SVC_RESTART",
+        }]
+        def classify(candidate: dict[str, Any]) -> str:
+            result = correlate_first_breath(candidate, expected_nonces=nonces, require_ipc_hold=True)
+            self.assertEqual(result["verdict"], "failed")
+            return result["first_mismatch_code"]
+
+        self.assertEqual(classify(obs), "SERVICE_CRASH_BEFORE_REPLY")
+        incomplete = copy.deepcopy(obs)
+        del incomplete["audit_ring"][6]["event"]
+        self.assertNotEqual(classify(incomplete), "SERVICE_CRASH_BEFORE_REPLY")
+        for path, value in (
+            (("client", "round1", "decisions"), True),
+            (("client", "round1", "parked_seq"), 13),
+            (("client", "round1", "echo_tx_seq"), 12),
+            (("peer", "round1", "echo_packets"), 1),
+            (("audit_ring", 6, "region_id"), 42),
+            (("audit_ring", 4, "request_id"), "foreign"),
+            (("audit_ring", 6, "event"), "service_send"),
+            (("audit_meta", "gap_detected"), True),
+            (("serial_lines", 1), "FOS_NET_ECHO_OK"),
+            (("restart", "stop_seq"), False),
+            (("client", "round2"), {}),
+        ):
+            broken = copy.deepcopy(obs)
+            obj = broken
+            for key in path[:-1]:
+                obj = obj[key]
+            obj[path[-1]] = value
+            self.assertNotEqual(classify(broken), "SERVICE_CRASH_BEFORE_REPLY", path)
+
+    def test_34_missing_dispatch_identifies_exact_round_and_endpoint(self) -> None:
+        for generation in (1, 2):
+            for kind in ("service_receive", "service_send"):
+                obs, nonces = self._base()
+                ring = obs["audit_ring"]
+                event = next(e for e in ring if e["event"] == kind and e["generation"] == generation)
+                ring.remove(event)
+                obs["audit_meta"].update(dropped_events=1, gap_detected=True)
+                result = correlate_first_breath(obs, expected_nonces=nonces)
+                self.assertEqual(result["verdict"], "did_not_run")
+                self.assertFalse(result["ownership_proven"])
+                self.assertEqual(result["missing_dispatches"], [
+                    {"generation": generation, "service": event["service"], "event": kind}
+                ])
+                self.assertEqual(result["audit_dropped_events"], 1)
+                self.assertIs(result["audit_gap_detected"], True)
 
     def test_31_scan_decoded_json_before_replacing_runner_fields(self) -> None:
         marker = "unit-private"
