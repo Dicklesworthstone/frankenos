@@ -54,6 +54,17 @@
   on read errors, accept duplicate keys or ignore an x86 granule request.
   Only a missing config selects file-level defaults.
 
+## First Breath observation
+
+- C5 / C8 / `fos-yhb71`. At `99db044` the Simulated correlator withheld
+  ownership for a recorder-reported lost send but granted it when the entire
+  witness was absent. The retained `e015316` simulator emitted neither
+  round's send on x86-64/4 KiB and Arm/4 and 16 KiB. All three received
+  credit despite the gap. Require a bounded audit slice and a challenge-bound
+  receive and send for each owner before granting credit. Preserve observed
+  failures even with incomplete coverage. These controls establish no Native
+  process ownership.
+
 ## Abandoned Optimizations and Killed Hypotheses
 
 No performance optimization campaigns (`LAB.08` / §30.5) have run yet on G0.
