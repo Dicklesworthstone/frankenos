@@ -1,0 +1,26 @@
+# Doctrine C5 performance measurement ledger (plan §30.1, STA.01 `PL-effect`, `fos-gmu0o.5`).
+# Every row records real measured host/filesystem/durability parameters and its exact embedding.
+# Hosted measurements never claim a Native figure or a Linux comparison ratio.
+schema = 1
+
+[[entries]]
+id = "PL-effect"
+subsystem = "STA.01"
+embedding = "Hosted"
+commit = "a97acb577f8109d61d7b171a4a9481faed81e308"
+host = "linux-x86_64/ts1"
+filesystem = "ext4"
+durability_class = "Sync"
+batch_size = 1
+flush_interval_ms = 0
+durability_barriers = 2
+samples = 32
+p50_us = 71911
+p95_us = 80888
+p99_us = 110769
+throughput_ops_s = 14
+fixture = "hosted-plane:witness-bench:samples=32:batch=1:slot_bytes=172:mmr_root=blake3:d4d9ddb32ce00965eacf8bf8d2eb50feedc3c2f0e7a69e7c833e3893fd7e30af"
+replay_cmd = "hosted-plane witness-bench --profile <tmp> --samples 32 --batch-size 1"
+linux_ratio_claimed = false
+incumbent = "none"
+notes = "Measured Hosted Sync append on linux-x86_64 ext4 (ts1, RCH overlay a1f7ecaf) with both fsync barriers included (group+frontier sync_all + parent dir sync_all, then 172-byte alternating dual-slot commit sync_all); max_us=110769; elapsed_us=2268752; Hosted figure only, no Native or Linux ratio claimed."

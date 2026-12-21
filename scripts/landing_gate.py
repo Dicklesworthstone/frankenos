@@ -367,6 +367,7 @@ ISOLATED = {
             "tests/nuc19_ring_io.rs": ("test", "nuc19_ring_io", "nuc19_ring_io"),
             "tests/nuc24.rs": ("test", "nuc24", "nuc24"),
             "tests/rtm07_route.rs": ("test", "rtm07_route", "rtm07_route"),
+            "tests/sta01_mmr.rs": ("test", "sta01_mmr", "sta01_mmr"),
         },
         cases={
             "rtm07_route": [
@@ -481,6 +482,14 @@ ISOLATED = {
                 "fos_khqf_buffered_mode_change_before_guardian_replacement_withholds_until_watermark",
                 "fos_po8f_fos_nykv_interrupted_paste_prefix_retirement_and_keeper_rebind_race",
                 "fos_swtr_custom_vintr_requires_signal_authority_and_echo_headroom_prevents_partial_admission",
+            ],
+            "sta01_mmr": [
+                "fos_gmu0o_5_mmr_matches_full_tree_oracle_at_powers_of_two_skewed_and_every_cut",
+                "fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root",
+                "fos_gmu0o_5_post_truncation_retained_record_verifies_against_old_signed_head",
+                "fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root",
+                "fos_gmu0o_5_multi_group_crash_cuts_torn_slot_repair_and_ring_overflow_gap",
+                "fos_gmu0o_5_python_sta01_e2e_harness_passes",
             ],
         },
     ),
@@ -878,6 +887,7 @@ ISOLATED = {
             "tests/sta07.rs": ("test", "sta07", "sta07"),
             "tests/sta09.rs": ("test", "sta09", "sta09"),
             "tests/sta10_sta11.rs": ("test", "sta10_sta11", "sta10_sta11"),
+            "tests/sta01_hosted_mmr.rs": ("test", "sta01_hosted_mmr", "sta01_hosted_mmr"),
         },
         cases={
             "hosted-plane": [
@@ -950,6 +960,13 @@ ISOLATED = {
                 "fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons",
                 "fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_restore",
                 "fos_2s7k_fos_ntyj_python_e2e_harness_passes",
+            ],
+            "sta01_hosted_mmr": [
+                "fos_gmu0o_5_hosted_mmr_two_barrier_commit_and_reopen_parity",
+                "fos_gmu0o_5_hosted_legacy_pre_mmr_log_opens_without_fabricating_root",
+                "fos_gmu0o_5_hosted_reopen_rejects_tampered_and_truncated_frontier_and_slot",
+                "fos_gmu0o_5_hosted_torn_last_line_recovery_and_whole_slot_removal_detection",
+                "fos_gmu0o_5_hosted_sync_bench_measures_two_barrier_pl_effect",
             ],
         },
     ),
@@ -1470,6 +1487,7 @@ CASES = {
         "tests::gov02_tests::gov02_g1_placement_catches_same_crate_policy_graft_and_target_only_bypasses",
         "tests::gov02_tests::gov02_g1_placement_catches_transitive_macro_and_service_undeclared_reexports",
         "tests::gov02_tests::gov02_g1_reviewed_frame_modules_and_target_specific_init_program_ownership",
+        "tests::gov02_tests::sta01_perf_ledger_accepts_hosted_pl_effect_and_rejects_promotion_or_missing_barriers",
     ],
 }
 

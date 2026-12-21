@@ -2,41 +2,46 @@
 
 ## Scope
 
-This specification covers work item `STA.01` (`fos-k1tm3`, first gate `G1`, decision `DEC-41`), specifying the Witness BLAKE3-256 hash-chained append-only log, dual atomic commitment slots, dual-area recoverable checkpoints, mixed-label filtered reads, boot-journal head anchoring, and power-loss recovery (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§20.1, 20.9).
+This specification covers work item `STA.01` (`fos-k1tm3` and `fos-gmu0o.5`, first gate `G1`, decision `DEC-41`), specifying the Witness BLAKE3-256 hash-chained append-only log, versioned BLAKE3 Merkle mountain range (MMR) compact proofs and frontiers, dual atomic commitment slots, dual-area recoverable checkpoints, mixed-label filtered reads, boot-journal head anchoring, power-loss recovery, and hosted `PL-effect` Sync append measurement (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§20.1, 20.9).
 
-* Implementation module: `crates/nucleus/fos-nucleus-region/src/witness.rs`
+* Implementation modules: `crates/nucleus/fos-nucleus-region/src/witness.rs`, `crates/services/hosted-plane/src/witness.rs`
 * Integrated E2E harness: `scripts/test_sta01_e2e.py`
-* Frozen unit beads: `fos-dy9e`, `fos-coi0`, `fos-5iim`, `fos-uh8b`, `fos-cvnm`, `fos-1zpm`, `fos-dfr3`
+* Performance ledger: `registries/perf_ledger.toml` (validated by `registry-check`)
+* Frozen unit beads: `fos-dy9e`, `fos-coi0`, `fos-5iim`, `fos-uh8b`, `fos-cvnm`, `fos-1zpm`, `fos-dfr3`, `fos-gmu0o.5`
 
 ## Objects and transitions
 
 * **`WitnessRecord`:** Canonical framed record carrying `(seq, segment_id, prev_hash, record_hash, producer_principal, zone_id, region_id, label_conf, durability, kind, payload_len, payload)` with domain-separated BLAKE3-256 digest (`fos.witness.record.v1\0`). Transitions from buffered to `flushed`, then `sync_acknowledged` once covered by an intact commitment slot, and finally `reclaimed` only after checkpoint coverage.
-* **`CommitSlot` (dual alternating slots):** Atomic commitment slots `(slot_gen, committed_seq, head_hash, digest)` published over the largest contiguous flushed prefix.
+* **`MmrEngine` & `MmrFrontier` (§20.1 compact proofs):** Versioned (`schema_version = 1`) BLAKE3-256 Merkle mountain range over ordered `record_hash` values with explicit domain separation for leaves (`fos.witness.mmr.leaf.v1\0`), internal nodes (`fos.witness.mmr.node.v1\0`), peak bagging (`fos.witness.mmr.peakbag.v1\0`), frontier digests (`fos.witness.mmr.frontier.v1\0`), and roots (`fos.witness.mmr.root.v1\0`), each binding `stream_id`, node height, and descending peak order over at most 64 ordered 32-byte peaks. The frontier and framed proof nodes are written and flushed with the group **before** the covering commitment slot.
+* **`MmrInclusionProof` & `MmrConsistencyProof`:** Compact O(log N) inclusion and append-only consistency proofs that match an independent full-tree oracle across power-of-two sizes, skewed sizes, crash cuts, and post-truncation prefixes (retaining compact prefix peaks so retained records still verify against old signed heads after truncation).
+* **`CommitSlot` (dual alternating slots, <= 512 bytes):** Atomic commitment slots `(slot_gen, stream_id, committed_seq, head_hash, leaf_count, mmr_root, frontier_hash, has_mmr_root, digest)` published over the largest contiguous flushed prefix after its MMR frontier is durable. Pre-MMR legacy logs without commitment/frontier sidecars open cleanly and report `has_mmr_root = false` (`mmr_root = None`).
 * **`CheckpointArea` (dual alternating areas):** Recoverable checkpoint snapshots `(generation, covered_seq, head_hash, unresolved_intents, complete)` preserving unresolved `EffectIntent` obligations across interrupted publication.
 * **`BootJournalAnchor`:** Tracks `warm_seq`/`warm_head_hash` independently from `cold_seq`/`cold_head_hash` so warm boot verification confirms the exact sealed head.
-* **`WitnessStore`:** Enforces authenticated producer admission, per-region ordinary budgets, and a non-borrowable reserve dedicated to containment and gap records (`S14`).
+* **`WitnessStore` / `HostedWitness`:** Enforces authenticated producer admission, per-region ordinary budgets, a non-borrowable reserve dedicated to containment and gap records (`S14`), and hosted Sync append durability ordering (`group + frontier sync_all -> commitment slot sync_all`).
 
 ## Invariants
 
 * `FOS-INV-14`: Every framed append authenticates `authenticated_caller == claimed_producer == authorized_producer` and chains `prev_hash` with a verified BLAKE3-256 `record_hash` across all surviving sequences starting from genesis `[0u8; 32]`.
-* `FOS-INV-17`: Dual-slot recovery never silently falls back to a shorter log when a peer commitment slot is damaged; it demands independent repair (`IntegrityRepairRequired`) and verifies `slot.head_hash` against the surviving record at `slot.committed_seq`.
-* `FOS-INV-37`: `Sync` acknowledgement is withheld until every lower sequence `1..=seq` is flushed AND the highest intact commitment slot covers `>= seq`.
-* Unresolved `EffectIntent` records pin their segment against reclamation until captured in a complete checkpoint area.
+* `FOS-INV-17`: Dual-slot recovery obeys Plan §20.1's recovery table: a torn peer commitment slot is repaired (rebuilding the commitment, recording the media fault, and writing generation `S + 2`) **only** when exactly one complete, publication-eligible flushed group with a matching flushed frontier follows the intact slot `S`; with zero groups, multiple ambiguous groups, or a missing/corrupt frontier it refuses (`IntegrityRepairRequired`) and never falls back silently to an older slot. Recovery recomputes leaf count, frontier, and MMR root before trusting any recovered frontier, verifies `slot.head_hash`, `slot.leaf_count`, `slot.frontier_hash`, and `slot.mmr_root`, detects missing whole slots or records/groups removed below the committed slot, and on hosted logs discards and durably records a single torn half-written trailing line strictly after the last commitment while preserving every acknowledged record intact.
+* `FOS-INV-37`: `Sync` acknowledgement is withheld until every lower sequence `1..=seq` AND its MMR frontier/proof nodes are flushed AND the highest intact commitment slot covers `>= seq` with a verified MMR root.
+* MMR soundness: Swapped leaves, wrong sibling or peak heights, truncated frontiers, and roots or proofs from another `stream_id` are unconditionally refused.
+* Unresolved `EffectIntent` records pin their segment against reclamation until captured in a complete checkpoint area; after segment truncation, retained records continue to verify against previously signed MMR heads.
 * Bounded filtered reads omit every record whose confidentiality exceeds `reader_clearance_conf` without leaking payload bytes.
 
 ## Failures
 
 * `ForgedProducerPrincipal`: Caller impersonating another principal or unauthorized producer is refused before mutating log state.
 * `IntegrityBrokenChain`: Any sequence gap, genesis `prev_hash` corruption, or record hash mismatch fails chain verification and recovery.
-* `PrefixNotStable`: `acknowledge_sync`, `publish_commit_slot`, `rotate_checkpoint`, or `reclaim_segment` attempted over an unflushed or uncommitted frontier fails closed.
-* `IntegrityRepairRequired`: Damaged peer commitment slot, truncated flushed prefix below committed slot, or commitment slot `head_hash` mismatch refuses silent truncation.
+* `PrefixNotStable` / `FrontierNotFlushed`: `acknowledge_sync`, `publish_commit_slot`, `rotate_checkpoint`, or `reclaim_segment` attempted over an unflushed record prefix, unflushed MMR frontier, or uncommitted range fails closed.
+* `IntegrityRepairRequired`: Damaged peer commitment slot, truncated flushed prefix below committed slot, tampered/truncated recovered frontier, or commitment slot `head_hash`/`mmr_root` mismatch refuses silent truncation.
+* `StreamMismatch` / `InvalidMmrHeight` / `TruncatedFrontier` / `MmrRootMismatch` / `InvalidMmrProof`: Refusal codes for cross-stream roots, height tampering, missing frontier peaks, swapped leaves, or malformed consistency/inclusion proofs.
 * `UnresolvedIntentPinned`: Segment reclamation attempted while an unresolved intent lacks complete checkpoint coverage is refused.
 * `RegionBudgetExhausted` / `ReserveExhausted`: Ordinary callers cannot draw from the containment reserve; reserve exhaustion fails closed.
 * `BootJournalMismatch`: Warm boot-journal head mismatch or collision with cold head fails anchor verification.
 
 ## Nerve interface
 
-`STA.01` G1 readiness exercises the core no-std engine directly through the `fos-nucleus-region sta01 <case>` harness (`scripts/test_sta01_e2e.py`) prior to `witnessd` service packaging at G2 (`STA.12`). Every operation maps deterministically to the Nerve append, query, checkpoint, and recovery contracts in Appendix D.
+`STA.01` G1 readiness exercises the core no-std engine directly through the `fos-nucleus-region sta01 <case>` harness (`scripts/test_sta01_e2e.py`) and hosted on-disk Sync durability through `hosted-plane witness-bench` prior to `witnessd` service packaging at G2 (`STA.12`). Every operation maps deterministically to the Nerve append, query, checkpoint, and recovery contracts in Appendix D.
 
 ## Lab scenarios
 
@@ -46,6 +51,7 @@ This specification covers work item `STA.01` (`fos-k1tm3`, first gate `G1`, deci
 * `fos-uh8b`: Record an unresolved intent in segment 1, interrupt alternate checkpoint publication mid-flight, verify reclamation is refused (`UnresolvedIntentPinned`), verify intent recovery survives, and verify reclamation succeeds only after complete checkpoint capture.
 * `fos-cvnm`: Append mixed-label records, read through a low-clearance capability confirming zero hidden payloads leak, and verify only the warm boot-journal matches the sealed head.
 * `fos-1zpm`: Publish slot covering 40, flush group 41 above it without publishing slot 41, simulate power loss, verify recovery rolls forward unique group 41 exactly once (`rolled_forward_count == 1`), and verify a second recovery is a zero-delta idempotent no-op.
+* `fos-gmu0o.5`: Verify incremental MMR roots, inclusion proofs, and consistency proofs against an independent full-tree oracle at power-of-two sizes, skewed sizes, and every crash cut of a multi-group Sync append; verify Plan §20.1 torn peer slot repair to `S + 2` (with media fault recorded) only on a single complete publication-eligible flushed group while refusing zero-group or ambiguous multi-group torn slots; verify forced staging-ring overflow leaves a framed `WitnessKind::GapRecord(dropped)` from the non-borrowable containment reserve; verify hosted detection of removed last record, removed last group, or removed whole commit slot, and recovery/recording of a torn half-written trailing line after the last commitment; reject swapped leaf, wrong height, truncated frontier, unflushed frontier, tampered recovered frontier, and cross-stream root; verify retained records still prove inclusion against old signed heads after truncation; verify legacy pre-MMR logs open reporting no root; and record a real Hosted `PL-effect` Sync append measurement (both durability barriers included, no Linux ratio claimed) accepted by `registry-check`.
 
 ## Open questions
 

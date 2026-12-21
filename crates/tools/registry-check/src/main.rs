@@ -16,8 +16,8 @@ use registry_check::placement::{
 use registry_check::registries::{
     CargoEdgeObservation, DepClosureObservation, GateLaneObservation, GenmcRecordTools,
     RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text, check_deps_text,
-    check_genmc_record_tools, check_registry_texts, parse_genmc_record_tools,
-    scan_rust_unsafe_lines,
+    check_genmc_record_tools, check_perf_ledger_text, check_registry_texts,
+    parse_genmc_record_tools, scan_rust_unsafe_lines,
 };
 
 fn read_registry(root: &Path, file: &str, group: RegistryGroup) -> Result<String, ExitCode> {
@@ -598,6 +598,7 @@ fn run() -> ExitCode {
     let mut placement_manifest_path: Option<PathBuf> = None;
     let mut placement_json_path: Option<PathBuf> = None;
     let mut placement_inventory_only = false;
+    let mut perf_ledger_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -693,6 +694,13 @@ fn run() -> ExitCode {
             Some("--placement-inventory-only") => {
                 placement_inventory_only = true;
             }
+            Some("--perf-ledger") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingPerfLedgerArg");
+                    return ExitCode::from(2);
+                };
+                perf_ledger_path = Some(PathBuf::from(val));
+            }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
                 return ExitCode::from(2);
@@ -767,6 +775,37 @@ fn run() -> ExitCode {
             }
             Ok(report)
         };
+
+    // Standalone perf-ledger check mode when no G0 edges/sites or placement args are supplied.
+    if let Some(ref pl_path) = perf_ledger_path
+        && placement_targets_path.is_none()
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let raw = match fs::read_to_string(pl_path) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=PerfLedger row=0 key=perf_ledger.toml reason=MissingFile"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        return match check_perf_ledger_text(&raw) {
+            Ok(rep) => {
+                println!(
+                    "registry-check status=passed group=PerfLedger rows={} hosted={} native={}",
+                    rep.rows, rep.hosted, rep.native
+                );
+                ExitCode::SUCCESS
+            }
+            Err(finding) => {
+                eprintln!("registry-check status=failed {finding}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     // Standalone GOV.02 G1 placement & expanded-code check mode when no G0 edges/sites args are supplied.
     if let Some(ref p_path) = placement_targets_path
@@ -999,6 +1038,21 @@ fn run() -> ExitCode {
             {
                 eprintln!("registry-check status=failed {finding}");
                 return ExitCode::from(1);
+            }
+            if let Some(ref pl_path) = perf_ledger_path {
+                let raw = match fs::read_to_string(pl_path) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        eprintln!(
+                            "registry-check status=unavailable group=PerfLedger row=0 key=perf_ledger.toml reason=MissingFile"
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
+                if let Err(finding) = check_perf_ledger_text(&raw) {
+                    eprintln!("registry-check status=failed {finding}");
+                    return ExitCode::from(1);
+                }
             }
             let deps_report = if let Some((text, closure_edges, genmc_record)) = &deps {
                 let dr = match check_deps_text(text, closure_edges) {

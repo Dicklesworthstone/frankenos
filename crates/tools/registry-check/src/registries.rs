@@ -16,6 +16,7 @@ pub enum RegistryGroup {
     ProofManifest,
     LinuxAbi,
     Claims,
+    PerfLedger,
     Deps,
     Targets,
     Edges,
@@ -30,6 +31,7 @@ impl fmt::Display for RegistryGroup {
             Self::ProofManifest => "ProofManifest",
             Self::LinuxAbi => "LinuxAbi",
             Self::Claims => "Claims",
+            Self::PerfLedger => "PerfLedger",
             Self::Deps => "Deps",
             Self::Targets => "Targets",
             Self::Edges => "Edges",
@@ -67,6 +69,7 @@ pub enum RegistryReason {
     StaleCommit,
     UnledgeredMeasurement,
     InvalidTargetClaim,
+    InvalidPerfLedgerRow,
     MissingRequiredArea,
     UnknownArea,
     MissingReviewer,
@@ -112,6 +115,7 @@ impl fmt::Display for RegistryReason {
             Self::StaleCommit => "StaleCommit",
             Self::UnledgeredMeasurement => "UnledgeredMeasurement",
             Self::InvalidTargetClaim => "InvalidTargetClaim",
+            Self::InvalidPerfLedgerRow => "InvalidPerfLedgerRow",
             Self::MissingRequiredArea => "MissingRequiredArea",
             Self::UnknownArea => "UnknownArea",
             Self::MissingReviewer => "MissingReviewer",
@@ -210,6 +214,13 @@ pub struct ClaimsReport {
     pub claims: usize,
     pub targets: usize,
     pub unrun: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PerfLedgerReport {
+    pub rows: usize,
+    pub hosted: usize,
+    pub native: usize,
 }
 
 /// Independent G0 Appendix C invariants required before G0 exit.
@@ -3572,6 +3583,264 @@ pub fn check_genmc_record_tools(
         matched_tools: checks.len(),
         decided_tools,
         open_tools,
+    })
+}
+
+/// Parse and validate `registries/perf_ledger.toml` (Doctrine C5 / STA.01 `PL-effect`).
+/// Rejects missing durability barriers, inverted percentiles, unmeasured/fabricated Linux ratios
+/// on non-Native rows, and Native Linux ratio claims without >= 6 ABBA blocks (plan §30.1).
+pub fn check_perf_ledger_text(text: &str) -> Result<PerfLedgerReport, RegistryFinding> {
+    let doc = parse_registry(text, "perf_ledger.toml", RegistryGroup::PerfLedger)?;
+    let rows = doc
+        .arrays
+        .get("entries")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            finding(
+                RegistryGroup::PerfLedger,
+                1,
+                "entries",
+                RegistryReason::InvalidPerfLedgerRow,
+            )
+        })?;
+
+    let mut seen_ids = BTreeSet::new();
+    let mut hosted = 0usize;
+    let mut native = 0usize;
+
+    for (idx, table) in rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        req_non_empty(
+            table,
+            "subsystem",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        let embedding = req_non_empty(
+            table,
+            "embedding",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        match embedding {
+            "Hosted" => hosted += 1,
+            "Native" => native += 1,
+            _ => {
+                return Err(finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+        }
+        let commit = req_non_empty(
+            table,
+            "commit",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::StaleCommit,
+            ));
+        }
+        req_non_empty(
+            table,
+            "host",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "filesystem",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        let durability_class = req_non_empty(
+            table,
+            "durability_class",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        if !matches!(durability_class, "Sync" | "Batched" | "Async") {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        }
+        let batch_size = table
+            .get_int("batch_size")
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| {
+                finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::InvalidPerfLedgerRow,
+                )
+            })?;
+        let _flush_interval_ms = table.get_int("flush_interval_ms").ok_or_else(|| {
+            finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            )
+        })?;
+        let durability_barriers = table.get_int("durability_barriers").ok_or_else(|| {
+            finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            )
+        })?;
+        if durability_class == "Sync" && durability_barriers < 2 {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        }
+        let samples = table
+            .get_int("samples")
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| {
+                finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::InvalidPerfLedgerRow,
+                )
+            })?;
+        let (Some(p50_us), Some(p95_us), Some(p99_us)) = (
+            table.get_int("p50_us"),
+            table.get_int("p95_us"),
+            table.get_int("p99_us"),
+        ) else {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        };
+        if p50_us > p95_us || p95_us > p99_us {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        }
+        let throughput_ops_s = table
+            .get_int("throughput_ops_s")
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| {
+                finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::InvalidPerfLedgerRow,
+                )
+            })?;
+        let _ = (batch_size, samples, throughput_ops_s);
+
+        req_non_empty(
+            table,
+            "fixture",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        req_non_empty(
+            table,
+            "replay_cmd",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        let Some(linux_ratio_claimed) = table.get_bool("linux_ratio_claimed") else {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        };
+        let incumbent = req_non_empty(
+            table,
+            "incumbent",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+        if linux_ratio_claimed {
+            if embedding != "Native" {
+                return Err(finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+            if incumbent == "none" || table.get_int("ab_blocks").is_none_or(|b| b < 6) {
+                return Err(finding(
+                    RegistryGroup::PerfLedger,
+                    row,
+                    id,
+                    RegistryReason::InvalidPerfLedgerRow,
+                ));
+            }
+        } else if incumbent != "none" {
+            return Err(finding(
+                RegistryGroup::PerfLedger,
+                row,
+                id,
+                RegistryReason::InvalidPerfLedgerRow,
+            ));
+        }
+        req_non_empty(
+            table,
+            "notes",
+            RegistryGroup::PerfLedger,
+            row,
+            RegistryReason::InvalidPerfLedgerRow,
+        )?;
+    }
+
+    Ok(PerfLedgerReport {
+        rows: rows.len(),
+        hosted,
+        native,
     })
 }
 

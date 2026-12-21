@@ -2,14 +2,29 @@
 //! for `HST.02` G1 (`fos-b327`, `fos-go0s`, `FOS-INV-15`, `FOS-INV-16`).
 
 use crate::json::{JsonValue, parse_json};
-use depotd::blake3_hex;
+use depotd::{blake3, blake3_hex};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 pub const GENESIS_HASH: &str =
     "blake3:0000000000000000000000000000000000000000000000000000000000000000";
+
+const DOMAIN_MMR_LEAF: &[u8] = b"fos.witness.mmr.leaf.v1\0";
+const DOMAIN_MMR_NODE: &[u8] = b"fos.witness.mmr.node.v1\0";
+const DOMAIN_MMR_PEAKBAG: &[u8] = b"fos.witness.mmr.peakbag.v1\0";
+const DOMAIN_MMR_FRONTIER: &[u8] = b"fos.witness.mmr.frontier.v1\0";
+const DOMAIN_MMR_ROOT: &[u8] = b"fos.witness.mmr.root.v1\0";
+const DOMAIN_HOSTED_COMMIT: &[u8] = b"fos.witness.hosted.commit.v1\0";
+const HOSTED_COMMIT_MAGIC: [u8; 8] = *b"FOSWCMT1";
+
+pub const MMR_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_HOSTED_STREAM_ID: u64 = 1;
+pub const HOSTED_COMMIT_SLOT_BYTES: usize = 172;
+pub const HOSTED_COMMIT_SLOT_MAX_BYTES: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaneError {
@@ -525,29 +540,1019 @@ impl WitnessRecord {
     }
 }
 
-/// Append-only, hash-chained on-disk Witness log strictly confined to `ProfileJail`.
+/// One ordered MMR peak `(height, hash)` (`§20.1`, `fos-gmu0o.5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedMmrPeak {
+    pub height: u8,
+    pub hash: [u8; 32],
+}
+
+/// Authenticated MMR frontier persisted before each covering commitment slot (`§20.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedMmrFrontier {
+    pub schema_version: u32,
+    pub stream_id: u64,
+    pub leaf_count: u64,
+    pub peaks: Vec<HostedMmrPeak>,
+    pub frontier_hash: [u8; 32],
+    pub mmr_root: [u8; 32],
+}
+
+/// Fixed-size (172 <= 512 bytes) alternating dual-slot commitment record (`§20.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostedCommitSlot {
+    pub schema_version: u32,
+    pub stream_id: u64,
+    pub slot_gen: u64,
+    pub committed_seq: u64,
+    pub leaf_count: u64,
+    pub chain_hash: [u8; 32],
+    pub frontier_hash: [u8; 32],
+    pub mmr_root: [u8; 32],
+    pub digest: [u8; 32],
+}
+
+/// Measured Hosted Sync append cost with both durability barriers (`PL-effect`, `fos-gmu0o.5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedWitnessBenchReport {
+    pub samples: u64,
+    pub batch_size: u64,
+    pub flush_interval_ms: u64,
+    pub durability_barriers: u64,
+    pub elapsed_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+    pub throughput_ops_s: u64,
+    pub leaf_count: u64,
+    pub slot_bytes: usize,
+    pub mmr_root: String,
+    pub frontier_hash: String,
+    pub embedding: &'static str,
+    pub linux_ratio_claimed: bool,
+}
+
+impl HostedWitnessBenchReport {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("ok", JsonValue::Bool(true)),
+            ("embedding", JsonValue::str_val(self.embedding)),
+            (
+                "linux_ratio_claimed",
+                JsonValue::Bool(self.linux_ratio_claimed),
+            ),
+            ("samples", JsonValue::Int(self.samples as i64)),
+            ("batch_size", JsonValue::Int(self.batch_size as i64)),
+            (
+                "flush_interval_ms",
+                JsonValue::Int(self.flush_interval_ms as i64),
+            ),
+            (
+                "durability_barriers",
+                JsonValue::Int(self.durability_barriers as i64),
+            ),
+            ("elapsed_us", JsonValue::Int(self.elapsed_us as i64)),
+            ("p50_us", JsonValue::Int(self.p50_us as i64)),
+            ("p95_us", JsonValue::Int(self.p95_us as i64)),
+            ("p99_us", JsonValue::Int(self.p99_us as i64)),
+            ("max_us", JsonValue::Int(self.max_us as i64)),
+            (
+                "throughput_ops_s",
+                JsonValue::Int(self.throughput_ops_s as i64),
+            ),
+            ("leaf_count", JsonValue::Int(self.leaf_count as i64)),
+            ("slot_bytes", JsonValue::Int(self.slot_bytes as i64)),
+            ("mmr_root", JsonValue::str_val(&self.mmr_root)),
+            ("frontier_hash", JsonValue::str_val(&self.frontier_hash)),
+            ("os", JsonValue::str_val(std::env::consts::OS)),
+            ("arch", JsonValue::str_val(std::env::consts::ARCH)),
+        ])
+    }
+}
+
+pub fn format_blake3_hex(raw: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("blake3:");
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn parse_blake3_hex(s: &str) -> Result<[u8; 32], PlaneError> {
+    let Some(hex) = s.strip_prefix("blake3:") else {
+        return Err(PlaneError::ChainTampered(format!(
+            "missing blake3 prefix in digest `{s}`"
+        )));
+    };
+    if hex.len() != 64 {
+        return Err(PlaneError::ChainTampered(format!(
+            "invalid blake3 hex length: {}",
+            hex.len()
+        )));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let hi = decode_lower_hex(bytes[idx * 2])?;
+        let lo = decode_lower_hex(bytes[idx * 2 + 1])?;
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_lower_hex(b: u8) -> Result<u8, PlaneError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(PlaneError::ChainTampered(
+            "non-canonical blake3 hex byte".into(),
+        )),
+    }
+}
+
+fn mmr_hash_leaf(stream_id: u64, leaf_index: u64, record_hash: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(DOMAIN_MMR_LEAF.len() + 8 + 1 + 8 + 32);
+    buf.extend_from_slice(DOMAIN_MMR_LEAF);
+    buf.extend_from_slice(&stream_id.to_le_bytes());
+    buf.push(0u8);
+    buf.extend_from_slice(&leaf_index.to_le_bytes());
+    buf.extend_from_slice(record_hash);
+    blake3::hash(&buf)
+}
+
+fn mmr_hash_node(stream_id: u64, height: u8, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(DOMAIN_MMR_NODE.len() + 8 + 1 + 32 + 32);
+    buf.extend_from_slice(DOMAIN_MMR_NODE);
+    buf.extend_from_slice(&stream_id.to_le_bytes());
+    buf.push(height);
+    buf.extend_from_slice(left);
+    buf.extend_from_slice(right);
+    blake3::hash(&buf)
+}
+
+fn mmr_hash_peak_bag_step(
+    stream_id: u64,
+    leaf_count: u64,
+    peak_idx: u64,
+    height: u8,
+    left_peak: &[u8; 32],
+    right_acc: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(DOMAIN_MMR_PEAKBAG.len() + 8 + 8 + 8 + 1 + 32 + 32);
+    buf.extend_from_slice(DOMAIN_MMR_PEAKBAG);
+    buf.extend_from_slice(&stream_id.to_le_bytes());
+    buf.extend_from_slice(&leaf_count.to_le_bytes());
+    buf.extend_from_slice(&peak_idx.to_le_bytes());
+    buf.push(height);
+    buf.extend_from_slice(left_peak);
+    buf.extend_from_slice(right_acc);
+    blake3::hash(&buf)
+}
+
+fn compute_frontier_and_root(
+    stream_id: u64,
+    leaf_count: u64,
+    peaks: &[HostedMmrPeak],
+) -> Result<([u8; 32], [u8; 32]), PlaneError> {
+    let mut expected_heights = Vec::new();
+    for bit in (0u8..64u8).rev() {
+        if (leaf_count & (1u64 << bit)) != 0 {
+            expected_heights.push(bit);
+        }
+    }
+    if peaks.len() != expected_heights.len() {
+        return Err(PlaneError::ChainTampered(format!(
+            "MMR peak count mismatch for leaf_count={leaf_count}: expected {}, got {}",
+            expected_heights.len(),
+            peaks.len()
+        )));
+    }
+    for (pk, &h) in peaks.iter().zip(expected_heights.iter()) {
+        if pk.height != h {
+            return Err(PlaneError::ChainTampered(format!(
+                "MMR peak height mismatch: expected {h}, got {}",
+                pk.height
+            )));
+        }
+    }
+
+    let mut fbuf = Vec::with_capacity(DOMAIN_MMR_FRONTIER.len() + 24 + peaks.len() * 33);
+    fbuf.extend_from_slice(DOMAIN_MMR_FRONTIER);
+    fbuf.extend_from_slice(&stream_id.to_le_bytes());
+    fbuf.extend_from_slice(&leaf_count.to_le_bytes());
+    fbuf.extend_from_slice(&(peaks.len() as u64).to_le_bytes());
+    for pk in peaks {
+        fbuf.push(pk.height);
+        fbuf.extend_from_slice(&pk.hash);
+    }
+    let frontier_hash = blake3::hash(&fbuf);
+
+    let bagged = if let Some(last) = peaks.last() {
+        let mut acc = last.hash;
+        let mut idx = peaks.len().saturating_sub(1);
+        while idx > 0 {
+            idx -= 1;
+            let pk = peaks[idx];
+            acc = mmr_hash_peak_bag_step(
+                stream_id, leaf_count, idx as u64, pk.height, &pk.hash, &acc,
+            );
+        }
+        acc
+    } else {
+        [0u8; 32]
+    };
+
+    let mut rbuf = Vec::with_capacity(DOMAIN_MMR_ROOT.len() + 16 + 64);
+    rbuf.extend_from_slice(DOMAIN_MMR_ROOT);
+    rbuf.extend_from_slice(&stream_id.to_le_bytes());
+    rbuf.extend_from_slice(&leaf_count.to_le_bytes());
+    rbuf.extend_from_slice(&bagged);
+    rbuf.extend_from_slice(&frontier_hash);
+    let mmr_root = blake3::hash(&rbuf);
+    Ok((frontier_hash, mmr_root))
+}
+
+/// Independently compute the canonical hosted BLAKE3 MMR frontier and root over `record_hashes`.
+/// Matches `fos_nucleus_region::witness::MmrEngine` bit-for-bit on identical `(stream_id, hashes)`.
+pub fn compute_hosted_mmr_frontier(
+    stream_id: u64,
+    record_hashes: &[[u8; 32]],
+) -> Result<HostedMmrFrontier, PlaneError> {
+    let mut peaks: Vec<HostedMmrPeak> = Vec::with_capacity(64);
+    for (idx, rec_hash) in record_hashes.iter().enumerate() {
+        let mut cur = HostedMmrPeak {
+            height: 0,
+            hash: mmr_hash_leaf(stream_id, idx as u64, rec_hash),
+        };
+        while let Some(top) = peaks.last().copied() {
+            if top.height != cur.height {
+                break;
+            }
+            peaks.pop();
+            let next_h = cur
+                .height
+                .checked_add(1)
+                .ok_or_else(|| PlaneError::ChainTampered("MMR height overflow".into()))?;
+            cur = HostedMmrPeak {
+                height: next_h,
+                hash: mmr_hash_node(stream_id, next_h, &top.hash, &cur.hash),
+            };
+        }
+        peaks.push(cur);
+    }
+    let leaf_count = record_hashes.len() as u64;
+    let (frontier_hash, mmr_root) = compute_frontier_and_root(stream_id, leaf_count, &peaks)?;
+    Ok(HostedMmrFrontier {
+        schema_version: MMR_SCHEMA_VERSION,
+        stream_id,
+        leaf_count,
+        peaks,
+        frontier_hash,
+        mmr_root,
+    })
+}
+
+fn advance_hosted_mmr_frontier(
+    frontier: &HostedMmrFrontier,
+    extra_hashes: &[[u8; 32]],
+) -> Result<HostedMmrFrontier, PlaneError> {
+    let mut peaks = frontier.peaks.clone();
+    let mut count = frontier.leaf_count;
+    for rec_hash in extra_hashes {
+        let mut cur = HostedMmrPeak {
+            height: 0,
+            hash: mmr_hash_leaf(frontier.stream_id, count, rec_hash),
+        };
+        while let Some(top) = peaks.last().copied() {
+            if top.height != cur.height {
+                break;
+            }
+            peaks.pop();
+            let next_h = cur
+                .height
+                .checked_add(1)
+                .ok_or_else(|| PlaneError::ChainTampered("MMR height overflow".into()))?;
+            cur = HostedMmrPeak {
+                height: next_h,
+                hash: mmr_hash_node(frontier.stream_id, next_h, &top.hash, &cur.hash),
+            };
+        }
+        peaks.push(cur);
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| PlaneError::ChainTampered("MMR leaf count overflow".into()))?;
+    }
+    let (frontier_hash, mmr_root) = compute_frontier_and_root(frontier.stream_id, count, &peaks)?;
+    Ok(HostedMmrFrontier {
+        schema_version: MMR_SCHEMA_VERSION,
+        stream_id: frontier.stream_id,
+        leaf_count: count,
+        peaks,
+        frontier_hash,
+        mmr_root,
+    })
+}
+
+impl HostedMmrFrontier {
+    pub fn empty(stream_id: u64) -> Self {
+        let (frontier_hash, mmr_root) =
+            compute_frontier_and_root(stream_id, 0, &[]).unwrap_or(([0u8; 32], [0u8; 32]));
+        Self {
+            schema_version: MMR_SCHEMA_VERSION,
+            stream_id,
+            leaf_count: 0,
+            peaks: Vec::new(),
+            frontier_hash,
+            mmr_root,
+        }
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let peaks_json: Vec<JsonValue> = self
+            .peaks
+            .iter()
+            .map(|pk| {
+                JsonValue::obj(vec![
+                    ("height", JsonValue::Int(i64::from(pk.height))),
+                    ("hash", JsonValue::str_val(format_blake3_hex(&pk.hash))),
+                ])
+            })
+            .collect();
+        JsonValue::obj(vec![
+            ("schema", JsonValue::Int(i64::from(self.schema_version))),
+            ("stream_id", JsonValue::Int(self.stream_id as i64)),
+            ("leaf_count", JsonValue::Int(self.leaf_count as i64)),
+            ("peaks", JsonValue::Array(peaks_json)),
+            (
+                "frontier_hash",
+                JsonValue::str_val(format_blake3_hex(&self.frontier_hash)),
+            ),
+            (
+                "mmr_root",
+                JsonValue::str_val(format_blake3_hex(&self.mmr_root)),
+            ),
+        ])
+    }
+
+    fn from_bytes(raw: &[u8]) -> Result<Self, PlaneError> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| PlaneError::ChainTampered("non-utf8 MMR frontier sidecar".into()))?;
+        let body = text
+            .strip_suffix('\n')
+            .ok_or_else(|| PlaneError::ChainTampered("truncated MMR frontier sidecar".into()))?;
+        let val = parse_json(body)
+            .map_err(|e| PlaneError::ChainTampered(format!("corrupt MMR frontier json: {e}")))?;
+        let Some(obj) = val.as_object() else {
+            return Err(PlaneError::ChainTampered(
+                "MMR frontier must be a json object".into(),
+            ));
+        };
+        if obj.len() != 6 {
+            return Err(PlaneError::ChainTampered(
+                "unexpected MMR frontier field count".into(),
+            ));
+        }
+        let schema_u64 = val
+            .get("schema")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| PlaneError::ChainTampered("missing MMR frontier schema".into()))?;
+        if schema_u64 != u64::from(MMR_SCHEMA_VERSION) {
+            return Err(PlaneError::ChainTampered(format!(
+                "unsupported MMR frontier schema {schema_u64}"
+            )));
+        }
+        let stream_id = val
+            .get("stream_id")
+            .and_then(JsonValue::as_u64)
+            .filter(|&s| s >= 1)
+            .ok_or_else(|| {
+                PlaneError::ChainTampered("missing/invalid MMR frontier stream_id".into())
+            })?;
+        let leaf_count = val
+            .get("leaf_count")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| PlaneError::ChainTampered("missing MMR frontier leaf_count".into()))?;
+        let peaks_arr = val
+            .get("peaks")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| PlaneError::ChainTampered("missing MMR frontier peaks".into()))?;
+        let mut peaks = Vec::with_capacity(peaks_arr.len());
+        for entry in peaks_arr {
+            let Some(pobj) = entry.as_object() else {
+                return Err(PlaneError::ChainTampered("invalid MMR peak entry".into()));
+            };
+            if pobj.len() != 2 {
+                return Err(PlaneError::ChainTampered(
+                    "unexpected MMR peak field count".into(),
+                ));
+            }
+            let h_u64 = entry
+                .get("height")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| PlaneError::ChainTampered("missing MMR peak height".into()))?;
+            let height = u8::try_from(h_u64)
+                .map_err(|_| PlaneError::ChainTampered("invalid MMR peak height".into()))?;
+            let h_str = entry
+                .get("hash")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| PlaneError::ChainTampered("missing MMR peak hash".into()))?;
+            peaks.push(HostedMmrPeak {
+                height,
+                hash: parse_blake3_hex(h_str)?,
+            });
+        }
+        let frontier_hash = parse_blake3_hex(
+            val.get("frontier_hash")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| PlaneError::ChainTampered("missing frontier_hash".into()))?,
+        )?;
+        let mmr_root = parse_blake3_hex(
+            val.get("mmr_root")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| PlaneError::ChainTampered("missing mmr_root".into()))?,
+        )?;
+        let (recomputed_fh, recomputed_root) =
+            compute_frontier_and_root(stream_id, leaf_count, &peaks)?;
+        if recomputed_fh != frontier_hash || recomputed_root != mmr_root {
+            return Err(PlaneError::ChainTampered(
+                "MMR frontier self-check hash mismatch".into(),
+            ));
+        }
+        let parsed = Self {
+            schema_version: MMR_SCHEMA_VERSION,
+            stream_id,
+            leaf_count,
+            peaks,
+            frontier_hash,
+            mmr_root,
+        };
+        if body != parsed.to_json().to_canonical_string() {
+            return Err(PlaneError::ChainTampered(
+                "non-canonical MMR frontier encoding".into(),
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+impl HostedCommitSlot {
+    fn compute_digest(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(DOMAIN_HOSTED_COMMIT.len() + 132);
+        buf.extend_from_slice(DOMAIN_HOSTED_COMMIT);
+        buf.extend_from_slice(&self.schema_version.to_le_bytes());
+        buf.extend_from_slice(&self.stream_id.to_le_bytes());
+        buf.extend_from_slice(&self.slot_gen.to_le_bytes());
+        buf.extend_from_slice(&self.committed_seq.to_le_bytes());
+        buf.extend_from_slice(&self.leaf_count.to_le_bytes());
+        buf.extend_from_slice(&self.chain_hash);
+        buf.extend_from_slice(&self.frontier_hash);
+        buf.extend_from_slice(&self.mmr_root);
+        blake3::hash(&buf)
+    }
+
+    fn new(
+        stream_id: u64,
+        slot_gen: u64,
+        committed_seq: u64,
+        chain_hash: [u8; 32],
+        frontier: &HostedMmrFrontier,
+    ) -> Self {
+        let mut slot = Self {
+            schema_version: MMR_SCHEMA_VERSION,
+            stream_id,
+            slot_gen,
+            committed_seq,
+            leaf_count: frontier.leaf_count,
+            chain_hash,
+            frontier_hash: frontier.frontier_hash,
+            mmr_root: frontier.mmr_root,
+            digest: [0u8; 32],
+        };
+        slot.digest = slot.compute_digest();
+        slot
+    }
+
+    fn encode(&self) -> [u8; HOSTED_COMMIT_SLOT_BYTES] {
+        let mut out = [0u8; HOSTED_COMMIT_SLOT_BYTES];
+        out[0..8].copy_from_slice(&HOSTED_COMMIT_MAGIC);
+        out[8..12].copy_from_slice(&self.schema_version.to_le_bytes());
+        out[12..20].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[20..28].copy_from_slice(&self.slot_gen.to_le_bytes());
+        out[28..36].copy_from_slice(&self.committed_seq.to_le_bytes());
+        out[36..44].copy_from_slice(&self.leaf_count.to_le_bytes());
+        out[44..76].copy_from_slice(&self.chain_hash);
+        out[76..108].copy_from_slice(&self.frontier_hash);
+        out[108..140].copy_from_slice(&self.mmr_root);
+        out[140..172].copy_from_slice(&self.digest);
+        out
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self, PlaneError> {
+        if raw.len() != HOSTED_COMMIT_SLOT_BYTES {
+            return Err(PlaneError::ChainTampered(format!(
+                "invalid commit slot byte length: {}",
+                raw.len()
+            )));
+        }
+        if raw[0..8] != HOSTED_COMMIT_MAGIC {
+            return Err(PlaneError::ChainTampered("bad commit slot magic".into()));
+        }
+        let schema_version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if schema_version != MMR_SCHEMA_VERSION {
+            return Err(PlaneError::ChainTampered(format!(
+                "unsupported commit slot schema {schema_version}"
+            )));
+        }
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                raw[off],
+                raw[off + 1],
+                raw[off + 2],
+                raw[off + 3],
+                raw[off + 4],
+                raw[off + 5],
+                raw[off + 6],
+                raw[off + 7],
+            ])
+        };
+        let stream_id = read_u64(12);
+        let slot_gen = read_u64(20);
+        let committed_seq = read_u64(28);
+        let leaf_count = read_u64(36);
+        let mut chain_hash = [0u8; 32];
+        let mut frontier_hash = [0u8; 32];
+        let mut mmr_root = [0u8; 32];
+        let mut digest = [0u8; 32];
+        chain_hash.copy_from_slice(&raw[44..76]);
+        frontier_hash.copy_from_slice(&raw[76..108]);
+        mmr_root.copy_from_slice(&raw[108..140]);
+        digest.copy_from_slice(&raw[140..172]);
+        let slot = Self {
+            schema_version,
+            stream_id,
+            slot_gen,
+            committed_seq,
+            leaf_count,
+            chain_hash,
+            frontier_hash,
+            mmr_root,
+            digest,
+        };
+        if slot.compute_digest() != digest {
+            return Err(PlaneError::ChainTampered(
+                "commit slot digest mismatch".into(),
+            ));
+        }
+        if committed_seq != leaf_count {
+            return Err(PlaneError::ChainTampered(
+                "commit slot committed_seq != leaf_count".into(),
+            ));
+        }
+        Ok(slot)
+    }
+}
+
+fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(log_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Recorded recovery event during hosted Witness reopen (`fos-gmu0o.5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedRecoveryEvent {
+    pub kind: String,
+    pub at_seq: u64,
+    pub detail: String,
+}
+
+impl HostedRecoveryEvent {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val(&self.kind)),
+            ("at_seq", JsonValue::Int(self.at_seq as i64)),
+            ("detail", JsonValue::str_val(&self.detail)),
+        ])
+    }
+}
+
+/// Append-only, hash-chained on-disk Witness log strictly confined to `ProfileJail`,
+/// supporting both legacy pre-MMR logs and `STA.01` G1 BLAKE3 MMR dual-slot commitments.
 #[derive(Clone, Debug)]
 pub struct HostedWitness {
     log_path: PathBuf,
     head_seq: u64,
     head_hash: String,
     records: Vec<WitnessRecord>,
+    stream_id: u64,
+    mmr_enabled: bool,
+    mmr_frontier: Option<HostedMmrFrontier>,
+    commit_slot_gen: u64,
+    recovery_events: Vec<HostedRecoveryEvent>,
+    recovered_torn_tail_bytes: u64,
 }
 
 impl HostedWitness {
     pub fn open(jail: &ProfileJail, filename: &str) -> Result<Self, PlaneError> {
+        Self::open_internal(jail, filename, None)
+    }
+
+    /// Open a Hosted Witness log with `STA.01` G1 BLAKE3 MMR commitments enabled for new streams.
+    /// Existing legacy pre-MMR logs (non-empty `.jsonl` with no `.mmr.*` sidecars) open honestly
+    /// with `has_mmr_root() == false` and `mmr_root() == None` without fabricating a historical root.
+    pub fn open_with_mmr(
+        jail: &ProfileJail,
+        filename: &str,
+        stream_id: u64,
+    ) -> Result<Self, PlaneError> {
+        if stream_id == 0 || stream_id > i64::MAX as u64 {
+            return Err(PlaneError::InvalidInput(
+                "witness stream_id must be in 1..=i64::MAX".into(),
+            ));
+        }
+        Self::open_internal(jail, filename, Some(stream_id))
+    }
+
+    fn open_internal(
+        jail: &ProfileJail,
+        filename: &str,
+        requested_stream: Option<u64>,
+    ) -> Result<Self, PlaneError> {
         let log_path = jail.resolve_rel(filename)?;
-        let records = Self::verify_path(&log_path)?;
+        let frontier_path =
+            jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.frontier"))?;
+        let slot0_path = jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.commit.0"))?;
+        let slot1_path = jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.commit.1"))?;
+        let recovery_path =
+            jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.recovery"))?;
+
+        let has_frontier = frontier_path.exists();
+        let has_slot0 = slot0_path.exists();
+        let has_slot1 = slot1_path.exists();
+        let any_sidecar = has_frontier || has_slot0 || has_slot1;
+
+        if !any_sidecar {
+            let records = Self::verify_path(&log_path)?;
+            let (head_seq, head_hash) = match records.last() {
+                Some(last) => (last.seq, last.record_hash.clone()),
+                None => (0, GENESIS_HASH.to_string()),
+            };
+            // Brand-new empty stream with MMR requested -> enable MMR cleanly.
+            if let Some(sid) = requested_stream
+                && records.is_empty()
+            {
+                return Ok(Self {
+                    log_path,
+                    head_seq,
+                    head_hash,
+                    records,
+                    stream_id: sid,
+                    mmr_enabled: true,
+                    mmr_frontier: Some(HostedMmrFrontier::empty(sid)),
+                    commit_slot_gen: 0,
+                    recovery_events: Vec::new(),
+                    recovered_torn_tail_bytes: 0,
+                });
+            }
+            // Legacy pre-MMR log (or ordinary `open` on empty log): zero fabricated root.
+            return Ok(Self {
+                log_path,
+                head_seq,
+                head_hash,
+                records,
+                stream_id: requested_stream.unwrap_or(DEFAULT_HOSTED_STREAM_ID),
+                mmr_enabled: false,
+                mmr_frontier: None,
+                commit_slot_gen: 0,
+                recovery_events: Vec::new(),
+                recovered_torn_tail_bytes: 0,
+            });
+        }
+
+        // MMR sidecars exist: BOTH alternating commitment slots AND the frontier sidecar MUST exist.
+        // Removing one whole slot file or the frontier sidecar is detected fail-closed (`fos-gmu0o.5`).
+        if !has_frontier {
+            return Err(PlaneError::ChainTampered(
+                "missing MMR frontier sidecar while commit slot exists".into(),
+            ));
+        }
+        if !has_slot0 || !has_slot1 {
+            return Err(PlaneError::ChainTampered(
+                "missing alternating MMR commitment slot".into(),
+            ));
+        }
+
+        let frontier_raw = fs::read(&frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        let disk_frontier = HostedMmrFrontier::from_bytes(&frontier_raw)?;
+        if let Some(req_sid) = requested_stream
+            && disk_frontier.stream_id != req_sid
+        {
+            return Err(PlaneError::ChainTampered(format!(
+                "MMR frontier stream_id mismatch: expected {req_sid}, got {}",
+                disk_frontier.stream_id
+            )));
+        }
+
+        // Decode both alternating commitment slots.
+        let slot_paths = [&slot0_path, &slot1_path];
+        let mut decoded_slots: [Option<HostedCommitSlot>; 2] = [None, None];
+        for (idx, sp) in slot_paths.iter().enumerate() {
+            let raw = fs::read(sp).map_err(|e| PlaneError::Io(e.to_string()))?;
+            if let Ok(slot) = HostedCommitSlot::decode(&raw) {
+                decoded_slots[idx] = Some(slot);
+            }
+        }
+        let damaged_indices: Vec<usize> = decoded_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| if s.is_none() { Some(i) } else { None })
+            .collect();
+        if damaged_indices.len() == 2 {
+            return Err(PlaneError::ChainTampered(
+                "all present MMR commitment slots are corrupt".into(),
+            ));
+        }
+        let best = decoded_slots
+            .iter()
+            .flatten()
+            .max_by_key(|s| s.slot_gen)
+            .copied()
+            .ok_or_else(|| {
+                PlaneError::ChainTampered("no intact MMR commitment slot available".into())
+            })?;
+        if best.stream_id != disk_frontier.stream_id {
+            return Err(PlaneError::ChainTampered(
+                "commit slot stream_id disagrees with MMR frontier".into(),
+            ));
+        }
+
+        // Parse `.jsonl`, recovering ONLY a single torn trailing line strictly AFTER `best.leaf_count`.
+        // Any damage or truncation at or before `best.leaf_count` fails closed (`fos-gmu0o.5`).
+        let (records, torn_tail_bytes) =
+            Self::verify_and_recover_torn_tail(&log_path, best.leaf_count)?;
         let (head_seq, head_hash) = match records.last() {
             Some(last) => (last.seq, last.record_hash.clone()),
             None => (0, GENESIS_HASH.to_string()),
         };
+
+        let mut recovery_events = Vec::new();
+        if torn_tail_bytes > 0 {
+            let ev = HostedRecoveryEvent {
+                kind: String::from("torn_tail_discarded"),
+                at_seq: head_seq,
+                detail: format!("discarded_bytes={torn_tail_bytes}"),
+            };
+            Self::append_recovery_event(&recovery_path, &ev)?;
+            recovery_events.push(ev);
+        }
+
+        // Recompute count, frontier, and MMR root from scratch BEFORE trusting recovered sidecars.
+        let mut rec_hashes = Vec::with_capacity(records.len());
+        for rec in &records {
+            rec_hashes.push(parse_blake3_hex(&rec.record_hash)?);
+        }
+        let recomputed_full = compute_hosted_mmr_frontier(disk_frontier.stream_id, &rec_hashes)?;
+        if disk_frontier != recomputed_full {
+            return Err(PlaneError::ChainTampered(
+                "recovered MMR frontier disagrees with recomputed witness records".into(),
+            ));
+        }
+        if best.leaf_count > rec_hashes.len() as u64 {
+            return Err(PlaneError::ChainTampered(format!(
+                "witness log truncated below committed MMR slot: log={} slot={}",
+                rec_hashes.len(),
+                best.leaf_count
+            )));
+        }
+        let prefix_len = best.leaf_count as usize;
+        let expected_chain = if prefix_len == 0 {
+            [0u8; 32]
+        } else {
+            rec_hashes[prefix_len - 1]
+        };
+        let recomputed_prefix =
+            compute_hosted_mmr_frontier(best.stream_id, &rec_hashes[..prefix_len])?;
+        if best.chain_hash != expected_chain
+            || best.frontier_hash != recomputed_prefix.frontier_hash
+            || best.mmr_root != recomputed_prefix.mmr_root
+        {
+            return Err(PlaneError::ChainTampered(
+                "committed MMR slot disagrees with recomputed witness prefix".into(),
+            ));
+        }
+
+        // Plan §20.1 torn peer slot table:
+        // - If one peer slot is damaged AND a complete flushed group strictly follows the intact
+        //   slot (`records.len() > best.leaf_count` matching `disk_frontier`), repair the damaged
+        //   slot with generation `S + 2` and record the media fault.
+        // - If one peer slot is damaged with NO successor group above `best`, REFUSE fail-closed
+        //   (never silently fall back to the older slot).
+        let mut highest_gen = best.slot_gen;
+        if let [damaged_idx] = damaged_indices.as_slice() {
+            if rec_hashes.len() as u64 <= best.leaf_count {
+                return Err(PlaneError::ChainTampered(
+                    "damaged peer MMR commitment slot without eligible successor group".into(),
+                ));
+            }
+            let repaired_gen = best
+                .slot_gen
+                .checked_add(2)
+                .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?;
+            let last_hash = *rec_hashes
+                .last()
+                .ok_or_else(|| PlaneError::ChainTampered("empty successor group".into()))?;
+            let repaired_slot = HostedCommitSlot::new(
+                disk_frontier.stream_id,
+                repaired_gen,
+                rec_hashes.len() as u64,
+                last_hash,
+                &recomputed_full,
+            );
+            let encoded = repaired_slot.encode();
+            {
+                let mut sf = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(slot_paths[*damaged_idx])
+                    .map_err(|e| PlaneError::Io(e.to_string()))?;
+                sf.write_all(&encoded)
+                    .map_err(|e| PlaneError::Io(e.to_string()))?;
+                sf.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+            }
+            let ev = HostedRecoveryEvent {
+                kind: String::from("torn_slot_repaired"),
+                at_seq: rec_hashes.len() as u64,
+                detail: format!("slot={damaged_idx} repaired_gen={repaired_gen}"),
+            };
+            Self::append_recovery_event(&recovery_path, &ev)?;
+            recovery_events.push(ev);
+            highest_gen = repaired_gen;
+        }
+
         Ok(Self {
             log_path,
             head_seq,
             head_hash,
             records,
+            stream_id: disk_frontier.stream_id,
+            mmr_enabled: true,
+            mmr_frontier: Some(recomputed_full),
+            commit_slot_gen: highest_gen,
+            recovery_events,
+            recovered_torn_tail_bytes: torn_tail_bytes,
         })
+    }
+
+    fn append_recovery_event(
+        recovery_path: &Path,
+        event: &HostedRecoveryEvent,
+    ) -> Result<(), PlaneError> {
+        let mut line = event.to_json().to_canonical_string();
+        line.push('\n');
+        let created = !recovery_path.exists();
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(recovery_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            file.write_all(line.as_bytes())
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+        }
+        if created {
+            sync_parent_dir(recovery_path);
+        }
+        Ok(())
+    }
+
+    fn verify_and_recover_torn_tail(
+        log_path: &Path,
+        committed_seq: u64,
+    ) -> Result<(Vec<WitnessRecord>, u64), PlaneError> {
+        let raw = match fs::read(log_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        };
+        if raw.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut records = Vec::new();
+        let mut expected_seq = 1u64;
+        let mut expected_prev = GENESIS_HASH.to_string();
+        let mut offset = 0usize;
+        let mut valid_end = 0usize;
+        let mut line_no = 0usize;
+
+        while offset < raw.len() {
+            line_no += 1;
+            let nl_pos = raw[offset..].iter().position(|&b| b == b'\n');
+            let (line_bytes, next_offset, terminated) = match nl_pos {
+                Some(rel) => (&raw[offset..offset + rel], offset + rel + 1, true),
+                None => (&raw[offset..], raw.len(), false),
+            };
+            let is_last_segment = next_offset == raw.len();
+
+            if !terminated {
+                // Half-written trailing line with no terminating '\n'.
+                if (records.len() as u64) >= committed_seq {
+                    let discarded = (raw.len() - valid_end) as u64;
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(log_path)
+                        .map_err(|e| PlaneError::Io(e.to_string()))?;
+                    file.set_len(valid_end as u64)
+                        .map_err(|e| PlaneError::Io(e.to_string()))?;
+                    file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+                    return Ok((records, discarded));
+                }
+                return Err(PlaneError::ChainTampered(
+                    "unterminated trailing witness record at or before committed MMR slot".into(),
+                ));
+            }
+
+            let parsed_line: Result<WitnessRecord, PlaneError> = (|| {
+                let line = std::str::from_utf8(line_bytes).map_err(|_| {
+                    PlaneError::ChainTampered(format!("non-utf8 witness line {line_no}"))
+                })?;
+                if line.trim().is_empty() {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "blank line at witness line {line_no}"
+                    )));
+                }
+                if line.contains('\r') {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "non-canonical CR byte at witness line {line_no}"
+                    )));
+                }
+                let val = parse_json(line).map_err(|e| {
+                    PlaneError::ChainTampered(format!("corrupt json at line {line_no}: {e}"))
+                })?;
+                let rec = WitnessRecord::from_json(&val)?;
+                if line != rec.to_json().to_canonical_string() {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "non-canonical witness line {line_no}"
+                    )));
+                }
+                if rec.seq != expected_seq {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "sequence gap at line {line_no}: expected {expected_seq}, got {}",
+                        rec.seq
+                    )));
+                }
+                if rec.prev_hash != expected_prev {
+                    return Err(PlaneError::ChainTampered(format!(
+                        "broken prev_hash chain at seq {}: expected {expected_prev}, got {}",
+                        rec.seq, rec.prev_hash
+                    )));
+                }
+                Ok(rec)
+            })();
+
+            match parsed_line {
+                Ok(rec) => {
+                    expected_prev = rec.record_hash.clone();
+                    expected_seq = expected_seq
+                        .checked_add(1)
+                        .ok_or_else(|| PlaneError::ChainTampered("sequence overflow".into()))?;
+                    records.push(rec);
+                    valid_end = next_offset;
+                    offset = next_offset;
+                }
+                Err(err) => {
+                    if is_last_segment && (records.len() as u64) >= committed_seq {
+                        let discarded = (raw.len() - valid_end) as u64;
+                        let file = OpenOptions::new()
+                            .write(true)
+                            .open(log_path)
+                            .map_err(|e| PlaneError::Io(e.to_string()))?;
+                        file.set_len(valid_end as u64)
+                            .map_err(|e| PlaneError::Io(e.to_string()))?;
+                        file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+                        return Ok((records, discarded));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok((records, 0))
     }
 
     pub fn verify_and_read_all(
@@ -628,6 +1633,11 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: JsonValue,
     ) -> Result<WitnessRecord, PlaneError> {
+        if self.mmr_enabled {
+            return self
+                .append_sync_with_mmr(op_id, principal, kind, payload)
+                .map(|(rec, _)| rec);
+        }
         if op_id.is_empty()
             || principal.is_empty()
             || op_id.contains('\0')
@@ -679,6 +1689,190 @@ impl HostedWitness {
         Ok(rec)
     }
 
+    /// Append one Sync record with `STA.01` G1 BLAKE3 MMR two-barrier durability:
+    /// Barrier 1 persists record(s) + authenticated `.mmr.frontier`;
+    /// Barrier 2 persists the alternating <= 512-byte `.mmr.commit.{0,1}` slot.
+    pub fn append_sync_with_mmr(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        kind: WitnessKind,
+        payload: JsonValue,
+    ) -> Result<(WitnessRecord, HostedCommitSlot), PlaneError> {
+        let (mut recs, slot) = self.append_batch_sync_with_mmr(&[(
+            op_id.to_string(),
+            principal.to_string(),
+            kind,
+            payload,
+        )])?;
+        let rec = recs
+            .pop()
+            .ok_or_else(|| PlaneError::Io("empty single-record batch result".into()))?;
+        Ok((rec, slot))
+    }
+
+    /// Append a Sync batch with `STA.01` G1 two-barrier durability (records + frontier -> slot).
+    pub fn append_batch_sync_with_mmr(
+        &mut self,
+        entries: &[(String, String, WitnessKind, JsonValue)],
+    ) -> Result<(Vec<WitnessRecord>, HostedCommitSlot), PlaneError> {
+        if !self.mmr_enabled {
+            return Err(PlaneError::InvalidInput(
+                "MMR commitments are not enabled on this legacy witness log".into(),
+            ));
+        }
+        if entries.is_empty() {
+            return Err(PlaneError::InvalidInput(
+                "append_batch_sync_with_mmr requires at least one record".into(),
+            ));
+        }
+        for (op_id, principal, _, _) in entries {
+            if op_id.is_empty()
+                || principal.is_empty()
+                || op_id.contains('\0')
+                || principal.contains('\0')
+            {
+                return Err(PlaneError::InvalidInput(
+                    "op_id and principal must be non-empty and NUL-free".into(),
+                ));
+            }
+        }
+        let Some(cur_frontier) = self.mmr_frontier.as_ref() else {
+            return Err(PlaneError::ChainTampered(
+                "MMR frontier missing on MMR-enabled witness".into(),
+            ));
+        };
+
+        let mut next_seq = self.head_seq;
+        let mut prev_hash = self.head_hash.clone();
+        let mut new_records = Vec::with_capacity(entries.len());
+        let mut new_hashes = Vec::with_capacity(entries.len());
+        let mut wire_bytes = String::new();
+        for (op_id, principal, kind, payload) in entries {
+            next_seq = next_seq
+                .checked_add(1)
+                .ok_or_else(|| PlaneError::ChainTampered("seq overflow".into()))?;
+            let record_hash =
+                WitnessRecord::compute_hash(next_seq, &prev_hash, op_id, principal, *kind, payload);
+            let raw_hash = parse_blake3_hex(&record_hash)?;
+            let rec = WitnessRecord {
+                seq: next_seq,
+                prev_hash: prev_hash.clone(),
+                op_id: op_id.clone(),
+                principal: principal.clone(),
+                kind: *kind,
+                payload: payload.clone(),
+                record_hash: record_hash.clone(),
+            };
+            wire_bytes.push_str(&rec.to_json().to_canonical_string());
+            wire_bytes.push('\n');
+            prev_hash = record_hash;
+            new_hashes.push(raw_hash);
+            new_records.push(rec);
+        }
+
+        let next_frontier = advance_hosted_mmr_frontier(cur_frontier, &new_hashes)?;
+        let last_hash = *new_hashes
+            .last()
+            .ok_or_else(|| PlaneError::InvalidInput("empty batch".into()))?;
+        let next_gen = self
+            .commit_slot_gen
+            .checked_add(1)
+            .ok_or_else(|| PlaneError::ChainTampered("commit slot generation overflow".into()))?;
+        let slot = HostedCommitSlot::new(
+            self.stream_id,
+            next_gen,
+            next_seq,
+            last_hash,
+            &next_frontier,
+        );
+
+        // Barrier 1: persist record batch AND authenticated MMR frontier before commitment slot.
+        let log_created = !self.log_path.exists();
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&self.log_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            file.write_all(wire_bytes.as_bytes())
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+        }
+        let frontier_path = sidecar_path(&self.log_path, ".mmr.frontier");
+        let frontier_tmp = sidecar_path(&self.log_path, ".mmr.frontier.tmp");
+        let mut frontier_line = next_frontier.to_json().to_canonical_string();
+        frontier_line.push('\n');
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&frontier_tmp)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            tmp.write_all(frontier_line.as_bytes())
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            tmp.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+        }
+        fs::rename(&frontier_tmp, &frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+        sync_parent_dir(&frontier_path);
+        let _ = log_created;
+
+        // Barrier 2: ensure both alternating slot files exist from the first commit onward
+        // (so removing either whole slot is always detected) and persist the new <= 512-byte slot.
+        let peer_slot_path = self.commit_slot_path((next_gen as usize + 1) % 2);
+        if next_gen == 1 && !peer_slot_path.exists() {
+            let empty_frontier = HostedMmrFrontier::empty(self.stream_id);
+            let genesis_slot =
+                HostedCommitSlot::new(self.stream_id, 0, 0, [0u8; 32], &empty_frontier);
+            let mut pfile = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&peer_slot_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            pfile
+                .write_all(&genesis_slot.encode())
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            pfile
+                .sync_all()
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            sync_parent_dir(&peer_slot_path);
+        }
+        let slot_idx = (next_gen as usize) % 2;
+        let slot_path = self.commit_slot_path(slot_idx);
+        let slot_created = !slot_path.exists();
+        {
+            let encoded = slot.encode();
+            let mut sfile = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&slot_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            sfile
+                .write_all(&encoded)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            sfile
+                .sync_all()
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+        }
+        if slot_created {
+            sync_parent_dir(&slot_path);
+        }
+
+        self.head_seq = next_seq;
+        self.head_hash = prev_hash;
+        self.records.extend(new_records.iter().cloned());
+        self.mmr_frontier = Some(next_frontier);
+        self.commit_slot_gen = next_gen;
+        Ok((new_records, slot))
+    }
+
     pub fn head_seq(&self) -> u64 {
         self.head_seq
     }
@@ -694,4 +1888,153 @@ impl HostedWitness {
     pub fn log_path(&self) -> &Path {
         &self.log_path
     }
+
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    pub fn has_mmr_root(&self) -> bool {
+        self.mmr_enabled && self.mmr_frontier.is_some()
+    }
+
+    pub fn mmr_root(&self) -> Option<[u8; 32]> {
+        if !self.mmr_enabled {
+            return None;
+        }
+        self.mmr_frontier.as_ref().map(|f| f.mmr_root)
+    }
+
+    pub fn mmr_root_hex(&self) -> Option<String> {
+        self.mmr_root().map(|r| format_blake3_hex(&r))
+    }
+
+    pub fn mmr_frontier(&self) -> Option<&HostedMmrFrontier> {
+        if !self.mmr_enabled {
+            return None;
+        }
+        self.mmr_frontier.as_ref()
+    }
+
+    pub fn commit_slot_gen(&self) -> u64 {
+        self.commit_slot_gen
+    }
+
+    pub fn frontier_path(&self) -> PathBuf {
+        sidecar_path(&self.log_path, ".mmr.frontier")
+    }
+
+    pub fn commit_slot_path(&self, slot_idx: usize) -> PathBuf {
+        let suffix = if slot_idx.is_multiple_of(2) {
+            ".mmr.commit.0"
+        } else {
+            ".mmr.commit.1"
+        };
+        sidecar_path(&self.log_path, suffix)
+    }
+
+    pub fn recovery_log_path(&self) -> PathBuf {
+        sidecar_path(&self.log_path, ".mmr.recovery")
+    }
+
+    pub fn recovery_events(&self) -> &[HostedRecoveryEvent] {
+        &self.recovery_events
+    }
+
+    pub fn recovered_torn_tail_bytes(&self) -> u64 {
+        self.recovered_torn_tail_bytes
+    }
+}
+
+fn percentile_us(sorted: &[u64], num: usize, den: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = sorted
+        .len()
+        .saturating_mul(num)
+        .saturating_add(den.saturating_sub(1))
+        / den;
+    let clamped = idx.saturating_sub(1).min(sorted.len() - 1);
+    sorted[clamped]
+}
+
+/// Measure Hosted Sync append latency & throughput with both durability barriers (`PL-effect`).
+/// Never claims a Native or Linux comparison ratio (`embedding = "Hosted"`, `linux_ratio_claimed = false`).
+pub fn bench_hosted_witness_sync(
+    jail: &ProfileJail,
+    filename: &str,
+    stream_id: u64,
+    samples: usize,
+    batch_size: usize,
+) -> Result<HostedWitnessBenchReport, PlaneError> {
+    if samples == 0 || batch_size == 0 {
+        return Err(PlaneError::InvalidInput(
+            "witness-bench requires samples >= 1 and batch_size >= 1".into(),
+        ));
+    }
+    let mut witness = HostedWitness::open_with_mmr(jail, filename, stream_id)?;
+    let mut latencies_us = Vec::with_capacity(samples);
+    let total_start = Instant::now();
+    for sample_idx in 0..samples {
+        let mut batch = Vec::with_capacity(batch_size);
+        for item_idx in 0..batch_size {
+            let op_id = format!("pl-effect-s{sample_idx}-i{item_idx}");
+            let payload = JsonValue::obj(vec![
+                ("bench", JsonValue::str_val("PL-effect")),
+                ("sample", JsonValue::Int(sample_idx as i64)),
+                ("item", JsonValue::Int(item_idx as i64)),
+            ]);
+            batch.push((
+                op_id,
+                String::from("bench:hosted-pl-effect"),
+                WitnessKind::OpCommit,
+                payload,
+            ));
+        }
+        let t0 = Instant::now();
+        let _ = witness.append_batch_sync_with_mmr(&batch)?;
+        let dt_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        latencies_us.push(dt_us);
+    }
+    let elapsed_us = u64::try_from(total_start.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+
+    // Reopen to verify full MMR recomputation agrees with the persisted frontier and commit slot.
+    let reopened = HostedWitness::open_with_mmr(jail, filename, stream_id)?;
+    let Some(frontier) = reopened.mmr_frontier() else {
+        return Err(PlaneError::ChainTampered(
+            "reopened benchmark witness missing MMR frontier".into(),
+        ));
+    };
+    if frontier.leaf_count != witness.head_seq() {
+        return Err(PlaneError::ChainTampered(
+            "reopened benchmark witness leaf count mismatch".into(),
+        ));
+    }
+
+    latencies_us.sort_unstable();
+    let total_records = (samples as u64).saturating_mul(batch_size as u64);
+    let throughput_ops_s = ((u128::from(total_records) * 1_000_000u128) / u128::from(elapsed_us))
+        .max(1)
+        .min(u128::from(u64::MAX)) as u64;
+
+    Ok(HostedWitnessBenchReport {
+        samples: samples as u64,
+        batch_size: batch_size as u64,
+        flush_interval_ms: 0,
+        durability_barriers: 2,
+        elapsed_us,
+        p50_us: percentile_us(&latencies_us, 50, 100),
+        p95_us: percentile_us(&latencies_us, 95, 100),
+        p99_us: percentile_us(&latencies_us, 99, 100),
+        max_us: latencies_us.last().copied().unwrap_or(0),
+        throughput_ops_s,
+        leaf_count: frontier.leaf_count,
+        slot_bytes: HOSTED_COMMIT_SLOT_BYTES,
+        mmr_root: format_blake3_hex(&frontier.mmr_root),
+        frontier_hash: format_blake3_hex(&frontier.frontier_hash),
+        embedding: "Hosted",
+        linux_ratio_claimed: false,
+    })
 }

@@ -9948,6 +9948,516 @@ fn cmd_sta01(case_id: &str) -> Result<(), String> {
             );
             Ok(())
         }
+        "fos-gmu0o-5-mmr-full-tree-parity-and-tamper-refusals" => {
+            use fos_nucleus_region::bootfs::blake3_hash;
+            use fos_nucleus_region::witness::{
+                MmrEngine, compute_mmr_full_tree, verify_mmr_consistency_proof,
+                verify_mmr_inclusion_proof,
+            };
+            let stream_a = 11u64;
+            let stream_b = 22u64;
+            let mut eng_a = MmrEngine::new(stream_a);
+            let mut eng_b = MmrEngine::new(stream_b);
+            let mut leaves: Vec<[u8; 32]> = Vec::new();
+            let mut roots: Vec<[u8; 32]> = Vec::new();
+            for n in 1u64..=33 {
+                let mut msg = [0u8; 16];
+                msg[..8].copy_from_slice(&stream_a.to_le_bytes());
+                msg[8..16].copy_from_slice(&n.to_le_bytes());
+                let rh = blake3_hash(&msg);
+                leaves.push(rh);
+                let inc = eng_a
+                    .append_leaf(&rh, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let _ = eng_b
+                    .append_leaf(&rh, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                let full = compute_mmr_full_tree(stream_a, &leaves, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+                if inc.mmr_root != full.mmr_root
+                    || inc.frontier_hash != full.frontier_hash
+                    || inc.peaks_slice() != full.peaks_slice()
+                {
+                    return Err(format!("mmr full-tree mismatch at n={n}"));
+                }
+                roots.push(inc.mmr_root);
+            }
+            for &(old_n, new_n) in &[(1u64, 33), (2, 16), (3, 11), (7, 17), (16, 32), (17, 33)] {
+                let cp = eng_a
+                    .consistency_proof_between(old_n, new_n)
+                    .map_err(|e| format!("{e:?}"))?;
+                verify_mmr_consistency_proof(
+                    stream_a,
+                    old_n,
+                    &roots[(old_n - 1) as usize],
+                    new_n,
+                    &roots[(new_n - 1) as usize],
+                    &cp,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            }
+            let front_a = eng_a.frontier();
+            let front_b = eng_b.frontier();
+            let proof = eng_a
+                .inclusion_proof_at(5, 33)
+                .map_err(|e| format!("{e:?}"))?;
+            verify_mmr_inclusion_proof(stream_a, &leaves[5], 33, &front_a.mmr_root, &proof)
+                .map_err(|e| format!("{e:?}"))?;
+            let swapped_leaf_refused =
+                verify_mmr_inclusion_proof(stream_a, &leaves[6], 33, &front_a.mmr_root, &proof)
+                    == Err(WitnessError::MmrRootMismatch);
+            let mut bad_h = proof;
+            bad_h.siblings[0].height = 3;
+            let wrong_height_refused =
+                verify_mmr_inclusion_proof(stream_a, &leaves[5], 33, &front_a.mmr_root, &bad_h)
+                    == Err(WitnessError::InvalidMmrHeight);
+            let mut trunc_f = proof;
+            trunc_f.peak_count -= 1;
+            let truncated_frontier_refused =
+                verify_mmr_inclusion_proof(stream_a, &leaves[5], 33, &front_a.mmr_root, &trunc_f)
+                    == Err(WitnessError::TruncatedFrontier);
+            let cross_stream_refused = front_a.mmr_root != front_b.mmr_root
+                && verify_mmr_inclusion_proof(stream_a, &leaves[5], 33, &front_b.mmr_root, &proof)
+                    == Err(WitnessError::MmrRootMismatch)
+                && verify_mmr_inclusion_proof(stream_b, &leaves[5], 33, &front_b.mmr_root, &proof)
+                    == Err(WitnessError::StreamMismatch);
+            if !(swapped_leaf_refused
+                && wrong_height_refused
+                && truncated_frontier_refused
+                && cross_stream_refused)
+            {
+                return Err("fos-gmu0o.5 MMR tamper control failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.5\",\"case\":\"{case_id}\",\"full_tree_matched\":true,\"swapped_leaf_refused\":true,\"wrong_height_refused\":true,\"truncated_frontier_refused\":true,\"cross_stream_refused\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gmu0o-5-post-truncation-old-signed-head-and-consistency" => {
+            use fos_nucleus_region::bootfs::blake3_hash;
+            use fos_nucleus_region::witness::{
+                MmrEngine, verify_mmr_consistency_proof, verify_mmr_inclusion_proof,
+            };
+            let stream_id = 33u64;
+            let mut eng = MmrEngine::new(stream_id);
+            let mut leaves: Vec<[u8; 32]> = Vec::new();
+            for n in 1u64..=37 {
+                let rh = blake3_hash(&n.to_le_bytes());
+                leaves.push(rh);
+                let _ = eng
+                    .append_leaf(&rh, &mut alloc)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let old20 = eng.frontier_at(20).map_err(|e| format!("{e:?}"))?;
+            let old32 = eng.frontier_at(32).map_err(|e| format!("{e:?}"))?;
+            let cur37 = eng.frontier();
+            let dropped = eng
+                .truncate_prefix(16, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let p17_at_20 = eng
+                .inclusion_proof_at(17, 20)
+                .map_err(|e| format!("{e:?}"))?;
+            verify_mmr_inclusion_proof(stream_id, &leaves[17], 20, &old20.mmr_root, &p17_at_20)
+                .map_err(|e| format!("{e:?}"))?;
+            let p17_at_37 = eng
+                .inclusion_proof_at(17, 37)
+                .map_err(|e| format!("{e:?}"))?;
+            verify_mmr_inclusion_proof(stream_id, &leaves[17], 37, &cur37.mmr_root, &p17_at_37)
+                .map_err(|e| format!("{e:?}"))?;
+            let cp = eng
+                .consistency_proof_between(20, 32)
+                .map_err(|e| format!("{e:?}"))?;
+            verify_mmr_consistency_proof(stream_id, 20, &old20.mmr_root, 32, &old32.mmr_root, &cp)
+                .map_err(|e| format!("{e:?}"))?;
+            if dropped == 0 {
+                return Err("truncation dropped zero internal nodes".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.5\",\"case\":\"{case_id}\",\"nodes_dropped_nonzero\":true,\"retained_verifies_old_head\":true,\"consistency_after_truncation\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gmu0o-5-frontier-before-commit-recompute-recovery-and-legacy-no-root" => {
+            let mut ws = WitnessStore::new_for_stream(9, 42, 64, 8);
+            for i in 1u64..=5 {
+                let _ = ws
+                    .append_framed(
+                        42,
+                        42,
+                        1,
+                        1,
+                        0,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        &i.to_le_bytes(),
+                        true,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            ws.inject_unflushed_frontier(4);
+            let unflushed_frontier_refused =
+                ws.publish_commit_slot(true) == Err(WitnessError::FrontierNotFlushed);
+            let _ = ws.flush_frontier_prefix().map_err(|e| format!("{e:?}"))?;
+            let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+            ws.inject_corrupt_persisted_frontier()
+                .map_err(|e| format!("{e:?}"))?;
+            let corrupt_frontier_rejected =
+                ws.recover_after_power_loss() == Err(WitnessError::IntegrityRepairRequired);
+            let _ = ws.flush_frontier_prefix().map_err(|e| format!("{e:?}"))?;
+            ws.inject_truncated_persisted_frontier()
+                .map_err(|e| format!("{e:?}"))?;
+            let truncated_frontier_rejected =
+                ws.recover_after_power_loss() == Err(WitnessError::IntegrityRepairRequired);
+            let _ = ws.flush_frontier_prefix().map_err(|e| format!("{e:?}"))?;
+            let clean_rep = ws
+                .recover_after_power_loss()
+                .map_err(|e| format!("{e:?}"))?;
+
+            let mut legacy = WitnessStore::new_for_stream(12, 42, 32, 8);
+            for i in 1u64..=3 {
+                let _ = legacy
+                    .append_framed(
+                        42,
+                        42,
+                        1,
+                        1,
+                        0,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        &i.to_le_bytes(),
+                        true,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let _ = legacy
+                .publish_legacy_commit_slot(true)
+                .map_err(|e| format!("{e:?}"))?;
+            let legacy_rep = legacy
+                .recover_after_power_loss()
+                .map_err(|e| format!("{e:?}"))?;
+            let legacy_opens_no_root = !legacy.has_mmr_root()
+                && legacy.committed_mmr_root().is_none()
+                && !legacy_rep.has_mmr_root;
+
+            if !(unflushed_frontier_refused
+                && corrupt_frontier_rejected
+                && truncated_frontier_rejected
+                && clean_rep.has_mmr_root
+                && legacy_opens_no_root)
+            {
+                return Err("fos-gmu0o.5 frontier/recovery/legacy control failed".into());
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.5\",\"case\":\"{case_id}\",\"unflushed_frontier_refused\":true,\"corrupt_frontier_rejected\":true,\"truncated_frontier_rejected\":true,\"legacy_opens_no_root\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gmu0o-5-crash-cuts-torn-slot-repair-and-ring-overflow-gap" => {
+            use fos_nucleus_region::witness::{RingAppendOutcome, compute_mmr_full_tree};
+            let mut cuts_verified = 0u64;
+            let mut torn_slot_repaired_gen = 0u64;
+            let mut all_cut_hashes: Vec<(usize, Vec<[u8; 32]>)> = Vec::new();
+            for cut in 0usize..=16 {
+                let mut ws = WitnessStore::new_for_stream(27, 42, 64, 8);
+                let mut acked: Vec<u64> = Vec::new();
+                let mut step = 0usize;
+                let mut torn = false;
+                let mut next = |limit: usize| -> bool {
+                    step += 1;
+                    step <= limit
+                };
+                if next(cut) {
+                    let _ = ws
+                        .append_framed(
+                            42,
+                            42,
+                            1,
+                            1,
+                            0,
+                            DurabilityClass::Sync,
+                            WitnessKind::Ordinary,
+                            b"g1-a",
+                            false,
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    let _ = ws
+                        .append_framed(
+                            42,
+                            42,
+                            1,
+                            1,
+                            0,
+                            DurabilityClass::Sync,
+                            WitnessKind::Ordinary,
+                            b"g1-b",
+                            false,
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.flush_record(1).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.flush_record(2).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    let _ = ws.flush_frontier_prefix().map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.acknowledge_sync(1).map_err(|e| format!("{e:?}"))?;
+                    ws.acknowledge_sync(2).map_err(|e| format!("{e:?}"))?;
+                    acked.extend_from_slice(&[1, 2]);
+                }
+                if next(cut) {
+                    let _ = ws
+                        .append_framed(
+                            42,
+                            42,
+                            1,
+                            1,
+                            0,
+                            DurabilityClass::Sync,
+                            WitnessKind::Ordinary,
+                            b"g2-c",
+                            false,
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    let _ = ws
+                        .append_framed(
+                            42,
+                            42,
+                            1,
+                            1,
+                            0,
+                            DurabilityClass::Sync,
+                            WitnessKind::Ordinary,
+                            b"g2-d",
+                            false,
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.flush_record(3).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.flush_record(4).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    let _ = ws.flush_frontier_prefix().map_err(|e| format!("{e:?}"))?;
+                }
+                if cut == 13 {
+                    ws.inject_torn_peer_slot_preserving_group(1)
+                        .map_err(|e| format!("{e:?}"))?;
+                    torn = true;
+                }
+                if next(cut) && !torn {
+                    // normal pass-through for torn slot cut
+                }
+                if next(cut) {
+                    let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+                }
+                if next(cut) {
+                    ws.acknowledge_sync(3).map_err(|e| format!("{e:?}"))?;
+                    ws.acknowledge_sync(4).map_err(|e| format!("{e:?}"))?;
+                    acked.extend_from_slice(&[3, 4]);
+                }
+                if next(cut) {
+                    let _ = ws
+                        .append_framed(
+                            42,
+                            42,
+                            1,
+                            1,
+                            0,
+                            DurabilityClass::Sync,
+                            WitnessKind::Ordinary,
+                            b"g3-e",
+                            true,
+                            &mut alloc,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                    let _ = ws.publish_commit_slot(true).map_err(|e| format!("{e:?}"))?;
+                    ws.acknowledge_sync(5).map_err(|e| format!("{e:?}"))?;
+                    acked.push(5);
+                }
+
+                let rep = ws
+                    .recover_after_power_loss()
+                    .map_err(|e| format!("cut {cut}: {e:?}"))?;
+                if torn {
+                    if !rep.repaired_torn_slot
+                        || !rep.media_fault_recorded
+                        || rep.repaired_slot_gen != 3
+                    {
+                        return Err("torn peer slot did not repair to S+2 with media fault".into());
+                    }
+                    torn_slot_repaired_gen = rep.repaired_slot_gen;
+                }
+                for &s in &acked {
+                    if s > rep.recovered_seq {
+                        return Err(format!("cut {cut} lost acked Sync seq {s}"));
+                    }
+                }
+                let hashes: Vec<[u8; 32]> =
+                    ws.records_slice().iter().map(|r| r.record_hash).collect();
+                all_cut_hashes.push((cut, hashes.clone()));
+                let fresh =
+                    compute_mmr_full_tree(27, &hashes, &mut alloc).map_err(|e| format!("{e:?}"))?;
+                if ws.mmr_frontier().mmr_root != fresh.mmr_root {
+                    return Err(format!("cut {cut} MMR root mismatch"));
+                }
+                cuts_verified += 1;
+            }
+            let Some((_, full_hashes)) = all_cut_hashes.last() else {
+                return Err("missing final crash cut".into());
+            };
+            if full_hashes.len() != 5 {
+                return Err("unexpected final crash cut length".into());
+            }
+            for (cut, hashes) in &all_cut_hashes {
+                if hashes.as_slice() != &full_hashes[..hashes.len()] {
+                    return Err(format!("cut {cut} recovered non-prefix"));
+                }
+            }
+
+            // Ambiguous 2-group torn peer slot must still refuse.
+            let mut ambig = WitnessStore::new_for_stream(28, 42, 32, 8);
+            let _ = ambig
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"b",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ambig
+                .publish_commit_slot(true)
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ambig
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"g1",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            ambig.seal_flush_group();
+            let _ = ambig
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    b"g2",
+                    true,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let _ = ambig
+                .flush_frontier_prefix()
+                .map_err(|e| format!("{e:?}"))?;
+            ambig
+                .inject_torn_peer_slot_preserving_group(1)
+                .map_err(|e| format!("{e:?}"))?;
+            let ambiguous_refused =
+                ambig.recover_after_power_loss() == Err(WitnessError::IntegrityRepairRequired);
+
+            // Forced ring overflow leaves a GapRecord(2) from containment reserve.
+            let mut rws = WitnessStore::new_for_stream(29, 42, 1, 4);
+            rws.set_ring_capacity(1).map_err(|e| format!("{e:?}"))?;
+            let _ = rws
+                .append_with_ring_bound(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::Ordinary,
+                    b"x1",
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let d1 = rws
+                .append_with_ring_bound(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::Ordinary,
+                    b"x2",
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            let d2 = rws
+                .append_with_ring_bound(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Async,
+                    WitnessKind::Ordinary,
+                    b"x3",
+                    false,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+            rws.flush_record(1).map_err(|e| format!("{e:?}"))?;
+            let gap_seq = rws
+                .flush_pending_gap_record(42, 42, 1, 1, true, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let gap_recorded = d1 == RingAppendOutcome::OverflowDropped { total_dropped: 1 }
+                && d2 == RingAppendOutcome::OverflowDropped { total_dropped: 2 }
+                && gap_seq == Some(2)
+                && rws.records_slice().get(1).map(|r| r.kind) == Some(WitnessKind::GapRecord(2));
+
+            if !(cuts_verified == 17
+                && torn_slot_repaired_gen == 3
+                && ambiguous_refused
+                && gap_recorded)
+            {
+                return Err(
+                    "fos-gmu0o.5 crash cuts / torn slot / ring overflow control failed".into(),
+                );
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.5\",\"case\":\"{case_id}\",\"cuts_verified\":{cuts_verified},\"torn_slot_repaired_gen\":{torn_slot_repaired_gen},\"ambiguous_torn_slot_refused\":true,\"ring_overflow_gap_recorded\":true}}"
+            );
+            Ok(())
+        }
         other => Err(format!("unknown sta01 case `{other}`")),
     }
 }

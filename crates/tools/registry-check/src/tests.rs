@@ -1604,11 +1604,11 @@ fn real() {
 
         let deps = fs::read_to_string(repo_root().join("registries/deps.toml")).expect("deps.toml");
 
-        // Four open §32.5 areas, two GOV.09 tools and the LAB.10 TLC jar.
+        // Four open §32.5 areas, two open GOV.09 tools, and the decided LAB.10 TLC jar.
         let live_rep = check_deps_text(&deps, &[]).expect("live deps.toml must pass GOV.06");
         assert_eq!(live_rep.decisions, 11);
-        assert_eq!(live_rep.decided, 4);
-        assert_eq!(live_rep.open, 7);
+        assert_eq!(live_rep.decided, 5);
+        assert_eq!(live_rep.open, 6);
         assert_eq!(live_rep.tools, 3);
         assert_eq!(live_rep.closure_edges, 0);
 
@@ -1719,8 +1719,8 @@ unsafe_digest = \"22222222222222222222222222222222222222222222222222222222222222
         let rep = check_deps_text(&reviewed_deps, &clean_edges)
             .expect("synthetic reviewed fixture must pass GOV.06");
         assert_eq!(rep.decisions, 11);
-        assert_eq!(rep.decided, 6);
-        assert_eq!(rep.open, 5);
+        assert_eq!(rep.decided, 7);
+        assert_eq!(rep.open, 4);
         assert_eq!(rep.tools, 3);
         assert_eq!(rep.closure_edges, 3);
 
@@ -2931,5 +2931,77 @@ module = "init_program"
 owner = "init"
 "#;
         assert!(PlacementBoundaryManifest::parse_toml(contradictory_toml).is_err());
+    }
+
+    #[test]
+    fn sta01_perf_ledger_accepts_hosted_pl_effect_and_rejects_promotion_or_missing_barriers() {
+        use crate::registries::{RegistryGroup, RegistryReason, check_perf_ledger_text};
+
+        let valid = r#"
+schema = 1
+
+[[entries]]
+id = "PL-effect"
+subsystem = "STA.01"
+embedding = "Hosted"
+commit = "a97acb577f8109d61d7b171a4a9481faed81e308"
+host = "darwin-arm64"
+filesystem = "apfs"
+durability_class = "Sync"
+batch_size = 1
+flush_interval_ms = 0
+durability_barriers = 2
+samples = 32
+p50_us = 4100
+p95_us = 6200
+p99_us = 7900
+throughput_ops_s = 230
+fixture = "hosted-plane:witness-bench:samples=32:batch=1"
+replay_cmd = "hosted-plane witness-bench --profile <tmp> --samples 32 --batch-size 1"
+linux_ratio_claimed = false
+incumbent = "none"
+notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot commit; no Linux comparison claimed."
+"#;
+        let rep = check_perf_ledger_text(valid).expect("valid hosted PL-effect passes");
+        assert_eq!(rep.rows, 1);
+        assert_eq!(rep.hosted, 1);
+        assert_eq!(rep.native, 0);
+
+        // Hosted row must NEVER claim a Linux comparison ratio.
+        let promoted = valid
+            .replace("linux_ratio_claimed = false", "linux_ratio_claimed = true")
+            .replace("incumbent = \"none\"", "incumbent = \"linux-6.12-ext4\"");
+        let err = check_perf_ledger_text(&promoted).expect_err("reject hosted linux ratio claim");
+        assert_eq!(err.group, RegistryGroup::PerfLedger);
+        assert_eq!(err.reason, RegistryReason::EmbeddingMismatch);
+
+        // Sync row with fewer than 2 durability barriers must fail.
+        let one_barrier = valid.replace("durability_barriers = 2", "durability_barriers = 1");
+        let err = check_perf_ledger_text(&one_barrier).expect_err("reject single-barrier sync");
+        assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
+
+        // Inverted percentiles must fail.
+        let inverted = valid.replace("p50_us = 4100", "p50_us = 9000");
+        let err = check_perf_ledger_text(&inverted).expect_err("reject inverted percentiles");
+        assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
+
+        // Native row claiming Linux ratio without >= 6 ABBA blocks must fail.
+        let thin_native = format!(
+            "{}\nab_blocks = 3\n",
+            valid
+                .replace("embedding = \"Hosted\"", "embedding = \"Native\"")
+                .replace("linux_ratio_claimed = false", "linux_ratio_claimed = true")
+                .replace("incumbent = \"none\"", "incumbent = \"linux-6.12\"")
+        );
+        let err = check_perf_ledger_text(&thin_native).expect_err("reject <6 ABBA blocks");
+        assert_eq!(err.reason, RegistryReason::InvalidPerfLedgerRow);
+
+        // Live registries/perf_ledger.toml in the workspace must pass.
+        let live_path = repo_root().join("registries/perf_ledger.toml");
+        let live_text = fs::read_to_string(&live_path).expect("registries/perf_ledger.toml exists");
+        let live_rep =
+            check_perf_ledger_text(&live_text).expect("live registries/perf_ledger.toml passes");
+        assert!(live_rep.rows >= 1);
+        assert!(live_rep.hosted >= 1);
     }
 }

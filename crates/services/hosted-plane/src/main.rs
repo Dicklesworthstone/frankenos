@@ -16,7 +16,7 @@ use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::secrets::run_sec05_integrated;
-use hosted_plane::witness::ProfileJail;
+use hosted_plane::witness::{DEFAULT_HOSTED_STREAM_ID, ProfileJail, bench_hosted_witness_sync};
 use hosted_plane::workflow::{
     EditKeyScope, WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve,
     workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
@@ -117,6 +117,92 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("{cmd} failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "witness-bench" => {
+            let mut profile: Option<PathBuf> = None;
+            let mut samples: u64 = 32;
+            let mut batch_size: u64 = 1;
+            let mut stream_id: u64 = DEFAULT_HOSTED_STREAM_ID;
+            let mut log_name = String::from("witness-bench.jsonl");
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--profile" => {
+                        i += 1;
+                        profile = rest.get(i).map(PathBuf::from);
+                    }
+                    "--samples" => {
+                        i += 1;
+                        match parse_u64_arg("--samples", rest.get(i)) {
+                            Ok(v) => samples = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--batch-size" => {
+                        i += 1;
+                        match parse_u64_arg("--batch-size", rest.get(i)) {
+                            Ok(v) => batch_size = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--stream-id" => {
+                        i += 1;
+                        match parse_u64_arg("--stream-id", rest.get(i)) {
+                            Ok(v) => stream_id = v,
+                            Err(msg) => {
+                                eprintln!("{msg}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--log" => {
+                        i += 1;
+                        if let Some(v) = rest.get(i) {
+                            log_name = v.clone();
+                        }
+                    }
+                    other => {
+                        eprintln!("unknown witness-bench flag `{other}`");
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            let Some(dir) = profile else {
+                eprintln!(
+                    "usage: hosted-plane witness-bench --profile <dir> [--samples <n>] [--batch-size <n>] [--stream-id <n>] [--log <file>]"
+                );
+                return ExitCode::from(2);
+            };
+            let jail = match ProfileJail::open(&dir) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("witness-bench profile error: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match bench_hosted_witness_sync(
+                &jail,
+                &log_name,
+                stream_id,
+                samples as usize,
+                batch_size as usize,
+            ) {
+                Ok(report) => {
+                    println!("{}", report.to_json().to_canonical_string());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("witness-bench failed: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -1252,7 +1338,10 @@ fn main() -> ExitCode {
             match fs::symlink_metadata(&sock_path) {
                 Ok(meta) if meta.file_type().is_socket() => {
                     if let Err(e) = fs::remove_file(&sock_path) {
-                        eprintln!("service-worker remove stale socket {}: {e}", sock_path.display());
+                        eprintln!(
+                            "service-worker remove stale socket {}: {e}",
+                            sock_path.display()
+                        );
                         return ExitCode::from(1);
                     }
                 }

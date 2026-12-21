@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""STA.01 G1 (`fos-k1tm3` / `fos-dfr3`) integrated E2E harness for Witness:
+"""STA.01 G1 (`fos-k1tm3` / `fos-dfr3` / `fos-gmu0o.5`) integrated E2E harness for Witness:
 - `fos-dy9e`: forged producer principal refused; corrupted preceding hash flags broken chain
 - `fos-coi0`: lower seq unstable while later Sync writes -> no ack until prefix & slot durable
 - `fos-5iim`: damaged peer commitment with lost successor demands repair evidence (no silent truncate)
 - `fos-uh8b`: interrupted alternate checkpoint preserves unresolved intent before reclamation
 - `fos-cvnm`: bounded filtered read excludes hidden labels; only warm journal matches sealed head
 - `fos-1zpm`: cut after flushing group 41 above slot 40 rolls forward unique 41 exactly once
+- `fos-gmu0o.5` (3 cases): BLAKE3 MMR full-tree parity & tamper refusals, post-truncation verification
+  against old signed heads & consistency proofs, frontier-before-commit & recovery recomputation
+  plus legacy pre-MMR no-root opening; optional Hosted `witness-bench` (`PL-effect`) and
+  `registry-check --perf-ledger` verification (never conflated with Simulated counts).
 
 Prerequisites:
   - Python 3.11+
   - Compiled `fos-nucleus-region` binary (`--bin PATH`)
+  - Optional: `--hosted-bin PATH` (`hosted-plane`) and `--registry-check-bin PATH` (`registry-check`)
 
 Invocation:
-  python3 -IB scripts/test_sta01_e2e.py --bin <path-to-fos-nucleus-region>
+  python3 -IB scripts/test_sta01_e2e.py --bin <path-to-fos-nucleus-region> [--hosted-bin <path>] [--registry-check-bin <path>]
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from typing import Any
@@ -38,7 +44,28 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-uh8b-interrupted-checkpoint-preserves-unresolved-intent", "fos-uh8b"),
     ("fos-cvnm-filtered-read-excludes-hidden-and-warm-journal-anchored", "fos-cvnm"),
     ("fos-1zpm-power-loss-roll-forward-group-41-above-slot-40-once", "fos-1zpm"),
+    ("fos-gmu0o-5-mmr-full-tree-parity-and-tamper-refusals", "fos-gmu0o.5"),
+    ("fos-gmu0o-5-post-truncation-old-signed-head-and-consistency", "fos-gmu0o.5"),
+    ("fos-gmu0o-5-frontier-before-commit-recompute-recovery-and-legacy-no-root", "fos-gmu0o.5"),
+    ("fos-gmu0o-5-crash-cuts-torn-slot-repair-and-ring-overflow-gap", "fos-gmu0o.5"),
 )
+
+
+def git_head_sha() -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except OSError:
+        pass
+    return "unknown"
 
 
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -64,7 +91,7 @@ def _eq_int(v: object, expected: int) -> bool:
     return type(v) is int and v == expected
 
 
-def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
+def check_unit_invariants(unit: str, case_id: str, p: dict[str, Any]) -> str | None:
     if unit == "fos-dy9e":
         if not (p.get("impersonation_refused") is True and p.get("broken_chain_flagged") is True):
             return f"missing fos-dy9e invariants: {p}"
@@ -95,16 +122,143 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
             and _eq_int(p.get("second_recovery_delta"), 0)
         ):
             return f"missing fos-1zpm invariants: {p}"
+    elif unit == "fos-gmu0o.5":
+        if case_id == "fos-gmu0o-5-mmr-full-tree-parity-and-tamper-refusals":
+            keys = (
+                "full_tree_matched",
+                "swapped_leaf_refused",
+                "wrong_height_refused",
+                "truncated_frontier_refused",
+                "cross_stream_refused",
+            )
+            if not all(p.get(k) is True for k in keys):
+                return f"missing fos-gmu0o.5 parity/tamper invariants: {p}"
+        elif case_id == "fos-gmu0o-5-post-truncation-old-signed-head-and-consistency":
+            keys = (
+                "nodes_dropped_nonzero",
+                "retained_verifies_old_head",
+                "consistency_after_truncation",
+            )
+            if not all(p.get(k) is True for k in keys):
+                return f"missing fos-gmu0o.5 post-truncation invariants: {p}"
+        elif case_id == "fos-gmu0o-5-frontier-before-commit-recompute-recovery-and-legacy-no-root":
+            keys = (
+                "unflushed_frontier_refused",
+                "corrupt_frontier_rejected",
+                "truncated_frontier_rejected",
+                "legacy_opens_no_root",
+            )
+            if not all(p.get(k) is True for k in keys):
+                return f"missing fos-gmu0o.5 frontier/recovery/legacy invariants: {p}"
+        elif case_id == "fos-gmu0o-5-crash-cuts-torn-slot-repair-and-ring-overflow-gap":
+            if not (
+                _eq_int(p.get("cuts_verified"), 17)
+                and _eq_int(p.get("torn_slot_repaired_gen"), 3)
+                and p.get("ambiguous_torn_slot_refused") is True
+                and p.get("ring_overflow_gap_recorded") is True
+            ):
+                return f"missing fos-gmu0o.5 crash-cuts/torn-slot/gap invariants: {p}"
     return None
+
+
+def run_hosted_bench(hosted_bin: Path) -> tuple[bool, dict[str, Any]]:
+    with tempfile.TemporaryDirectory(prefix="fos-sta01-hosted-bench-") as tmpdir:
+        proc = subprocess.run(
+            [
+                str(hosted_bin),
+                "witness-bench",
+                "--profile",
+                tmpdir,
+                "--samples",
+                "10",
+                "--batch-size",
+                "1",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            return False, {
+                "embedding": "Hosted",
+                "status": "failed",
+                "error": proc.stderr[:240],
+            }
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return False, {
+                "embedding": "Hosted",
+                "status": "failed",
+                "error": f"invalid json: {exc}",
+            }
+        ok = (
+            isinstance(payload, dict)
+            and payload.get("ok") is True
+            and payload.get("embedding") == "Hosted"
+            and payload.get("linux_ratio_claimed") is False
+            and _eq_int(payload.get("durability_barriers"), 2)
+            and isinstance(payload.get("slot_bytes"), int)
+            and payload["slot_bytes"] <= 512
+            and isinstance(payload.get("p50_us"), int)
+            and isinstance(payload.get("p95_us"), int)
+            and isinstance(payload.get("p99_us"), int)
+            and payload["p50_us"] <= payload["p95_us"] <= payload["p99_us"]
+            and isinstance(payload.get("throughput_ops_s"), int)
+            and payload["throughput_ops_s"] >= 1
+        )
+        return ok, {
+            "embedding": "Hosted",
+            "status": "passed" if ok else "failed",
+            "report": payload,
+        }
+
+
+def run_perf_ledger_check(reg_bin: Path) -> tuple[bool, dict[str, Any]]:
+    ledger = ROOT / "registries" / "perf_ledger.toml"
+    proc = subprocess.run(
+        [str(reg_bin), "--root", str(ROOT), "--perf-ledger", str(ledger)],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    ok = proc.returncode == 0 and "status=passed group=PerfLedger" in proc.stdout
+    return ok, {
+        "embedding": "Static",
+        "status": "passed" if ok else "failed",
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="STA.01 G1 Witness E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
+    parser.add_argument("--hosted-bin", help="Optional path to compiled hosted-plane binary")
+    parser.add_argument(
+        "--registry-check-bin", help="Optional path to compiled registry-check binary"
+    )
     args = parser.parse_args()
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+        return 2
+
+    hosted_bin = Path(args.hosted_bin).resolve() if args.hosted_bin else None
+    if hosted_bin is not None and not hosted_bin.is_file():
+        print(json.dumps({"status": "did-not-run", "reason": f"missing hosted binary {hosted_bin}"}))
+        return 2
+    reg_bin = Path(args.registry_check_bin).resolve() if args.registry_check_bin else None
+    if reg_bin is not None and not reg_bin.is_file():
+        print(
+            json.dumps(
+                {"status": "did-not-run", "reason": f"missing registry-check binary {reg_bin}"}
+            )
+        )
         return 2
 
     run_id = f"sta01-{uuid.uuid4().hex[:10]}"
@@ -130,7 +284,7 @@ def main() -> int:
             elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
                 detail = f"unexpected payload: {p1}"
             else:
-                inv_err = check_unit_invariants(unit, p1)
+                inv_err = check_unit_invariants(unit, case_id, p1)
                 if inv_err is not None:
                     detail = inv_err
                 else:
@@ -159,26 +313,59 @@ def main() -> int:
     missing = sorted(set(expected_names) - set(seen))
     unexpected = sorted(set(seen) - set(expected_names))
     duplicates = sorted(c for c, n in seen.items() if n > 1)
+    first_div = next((e["first_divergence"] for e in events if e["first_divergence"] is not None), None)
+
+    hosted_ok = True
+    hosted_section: dict[str, Any] | None = None
+    if hosted_bin is not None:
+        hosted_ok, hosted_section = run_hosted_bench(hosted_bin)
+        if not hosted_ok and first_div is None:
+            first_div = f"hosted_bench failed: {hosted_section}"
+
+    ledger_ok = True
+    ledger_section: dict[str, Any] | None = None
+    if reg_bin is not None:
+        ledger_ok, ledger_section = run_perf_ledger_check(reg_bin)
+        if not ledger_ok and first_div is None:
+            first_div = f"perf_ledger failed: {ledger_section}"
+
     ok_all = (
         failed == 0
         and not missing
         and not unexpected
         and not duplicates
         and passed == len(FROZEN_CASES)
+        and hosted_ok
+        and ledger_ok
     )
 
-    summary = {
+    summary: dict[str, Any] = {
         "run": run_id,
+        "tree": git_head_sha(),
+        "target": "STA.01",
+        "embedding": "Simulated",
         "evidence_class": "Simulated",
+        "counts": {
+            "total": len(FROZEN_CASES),
+            "passed": passed,
+            "failed": failed,
+        },
         "cases_total": len(FROZEN_CASES),
         "cases_passed": passed,
         "cases_failed": failed,
         "missing": missing,
         "unexpected": unexpected,
         "duplicates": duplicates,
+        "first_divergence": first_div,
+        "replay_cmd": f"python3 -IB scripts/test_sta01_e2e.py --bin {bin_path}",
         "status": "passed" if ok_all else "failed",
         "events": events,
     }
+    if hosted_section is not None:
+        summary["hosted_bench"] = hosted_section
+    if ledger_section is not None:
+        summary["perf_ledger_check"] = ledger_section
+
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if ok_all else 1
 
