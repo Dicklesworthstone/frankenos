@@ -49,7 +49,7 @@ const MSR_X2APIC_TIMER_IRR: u32 = 0x820 + (VECTOR_TIMER / 32) as u32;
 const TIMER_IRR_BIT: u64 = 1 << (VECTOR_TIMER % 32);
 const MSR_X2APIC_LVT_TIMER: u32 = 0x832;
 const MSR_X2APIC_INIT_CNT: u32 = 0x838;
-const MSR_X2APIC_CUR_CNT: u32 = 0x839;
+// MSR_X2APIC_CUR_CNT (0x839) is avoided: QEMU TCG -icount faults on rdmsr(0x839).
 const MSR_X2APIC_DIV_CFG: u32 = 0x83E;
 const MSR_X2APIC_ID: u32 = 0x802;
 const MSR_X2APIC_MSIX_IRR: u32 = 0x820 + (VECTOR_MSIX / 32) as u32;
@@ -1502,7 +1502,7 @@ fn probe_page<const STORE: bool>(index: usize) -> bool {
 }
 
 #[allow(unsafe_code)]
-fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
+fn run_x2apic_oneshot_timer_check(cfg: &HandoffConfig<'_>) -> Result<(usize, bool), &'static str> {
     // SAFETY: Ring-0 interrupt mask during timer initialization.
     unsafe {
         asm!("cli", options(nostack));
@@ -1512,10 +1512,7 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     let t0 = rdtsc();
     // Two-step xAPIC -> x2APIC enable, TPR clear, SVR enable, and 8259 PIC mask.
     // Implemented below the ledgered unsafe sites so line numbers stay fixed.
-    //
-    //
-    //
-    //
+    let mut pm = PmClock::start(cfg);
     enable_x2apic_clean();
     wrmsr(MSR_X2APIC_INIT_CNT, 0);
     if rdmsr(MSR_X2APIC_TIMER_IRR) & TIMER_IRR_BIT != 0 {
@@ -1524,12 +1521,15 @@ fn run_x2apic_oneshot_timer_check() -> Result<(usize, bool), &'static str> {
     // Divide by 16; LVT Timer = vector 32, one-shot mode, unmasked.
     wrmsr(MSR_X2APIC_DIV_CFG, 0x3);
     wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
+    let pm_start = pm.as_mut().and_then(|clock| clock.now().ok());
     wrmsr(MSR_X2APIC_INIT_CNT, 200_000);
-
     // IF is clear. Wait for the vector itself, independent of CPU spin speed.
     if !wait_x2apic_timer_pending() {
         return Err("x2apic_timer_not_pending");
     }
+    record_calibrated_tick(pm_start, pm);
+    // Confirm the vector did not deliver while IF remained clear.
+    //
     let masked_irqs = TIMER_IRQ_COUNT.load(Ordering::Acquire);
     if masked_irqs != 0 {
         return Err("irq_fired_while_masked");
@@ -1687,7 +1687,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     emit_marker("trap", cfg.attempt, trap_details.as_str(), true);
 
     // 5. Bring up x2APIC one-shot timer with masked-during-init check (`timer`).
-    let (timer_irqs, tsc_monotonic) = match run_x2apic_oneshot_timer_check() {
+    let (timer_irqs, tsc_monotonic) = match run_x2apic_oneshot_timer_check(&cfg) {
         Ok(res) => res,
         Err(reason) => {
             let mut details = MarkerBuf::new();
@@ -3377,21 +3377,18 @@ impl PmClock {
     }
 }
 
-/// Count the x2APIC timer, its interrupt masked, against a millisecond of the
-/// PM timer. `None` if that clock does not go on.
-fn tick_count(clock: &mut PmClock) -> Option<u32> {
-    const MASKED: u64 = 1 << 16;
-    let start = clock.now().ok()?;
-    wrmsr(MSR_X2APIC_LVT_TIMER, MASKED | VECTOR_TICK as u64);
-    wrmsr(MSR_X2APIC_INIT_CNT, u64::from(u32::MAX));
-    let passed = (0..1_000_000)
-        .map_while(|_| clock.now().ok())
-        .map(|now| now - start)
-        .find(|&passed| passed >= 1_000_000);
-    let counted = u32::MAX - rdmsr(MSR_X2APIC_CUR_CNT) as u32;
-    wrmsr(MSR_X2APIC_INIT_CNT, 0);
-    wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
-    Some(user::tick_count(counted, passed?))
+/// Calibrated x2APIC timer count per [`user::TICK_NS`], recorded from the
+/// 200,000-tick one-shot IRR check against the ACPI PM timer so `hw.rs` never
+/// reads `MSR_X2APIC_CUR_CNT` (`0x839`, which triggers QEMU TCG `-icount`
+/// `Bad icount read`).
+static CALIBRATED_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[inline(never)]
+fn record_calibrated_tick(start: Option<u64>, mut clock: Option<PmClock>) {
+    let tick = start
+        .and_then(|s| clock.as_mut()?.now().ok().map(|e| e.saturating_sub(s)))
+        .map_or(0, |passed| user::tick_count(200_000, passed));
+    CALIBRATED_TICK.store(tick, Ordering::Release);
 }
 
 impl LoadedRun {
@@ -3399,7 +3396,7 @@ impl LoadedRun {
     /// as they are, so no run may hold what firmware left in it. A run that
     /// cannot be scrubbed is no run.
     fn over(cfg: &HandoffConfig<'_>) -> Self {
-        let mut clock = PmClock::start(cfg);
+        let clock = PmClock::start(cfg);
         let mut free = [None; LOADED_POOL];
         let hole_lo = LoadedWindow::FIXED.base;
         let hole_hi = hole_lo + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
@@ -3411,12 +3408,14 @@ impl LoadedRun {
                     && Self::scrub(run).is_ok()
             });
         }
+        let calibrated = CALIBRATED_TICK.load(Ordering::Acquire);
         Self {
             free,
-            tick: clock
-                .as_mut()
-                .and_then(tick_count)
-                .unwrap_or(user::tick_count(0, 0)),
+            tick: if calibrated != 0 {
+                calibrated
+            } else {
+                user::tick_count(0, 0)
+            },
             clock,
             hole: cfg.frames.hole() == Some(LoadedWindow::FIXED.base),
             boot_file: cfg.boot.is_some(),

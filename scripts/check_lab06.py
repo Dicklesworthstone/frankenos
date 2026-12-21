@@ -2116,6 +2116,9 @@ def record_qemu_tcg_capture(
         ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
             arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_load,
         )
+        # Start paused (`-S`) so QMP connects before instruction 0 (matching `_run_with_qmp_savevm`
+        # and eliminating any race between QMP `loadvm` and a fast-failing guest boot).
+        ckpt_argv.append("-S")
         p_ck = subprocess.Popen(ckpt_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         q2: QmpClient | None = None
         try:
