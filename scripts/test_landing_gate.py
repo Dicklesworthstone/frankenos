@@ -4119,9 +4119,14 @@ class Landing(unittest.TestCase):
                     for crate in ("fos-oracle-readiness", "fos-refine")}
         inventories = {**fixtures, **{name: frozen for crate in isolated.values()
                                       for name, frozen in crate["fixtures"].items()}}
-        bound = ("replay", "gov02_e2e", "lab04_lab11", "refine")
+        bound = (
+            "replay", "gov02_e2e", "lab04_lab11", "refine",
+            gate.gov02.LANE, gate.lab04.OBLIGATION, gate.nuc_diff.OBLIGATION,
+            gate.LAB02_LANE, gate.LAB10_LANE,
+        )
+        harnesses_only = ("replay", "gov02_e2e", "lab04_lab11", "refine")
         for _, test in checks:
-            self.assertEqual(sum(test in inventories[name]["cases"] for name in bound), 1, test)
+            self.assertEqual(sum(test in inventories[name]["cases"] for name in harnesses_only), 1, test)
         manifest = dict(self.expected, mode="fixture", tree=tree, base=tree, run=run, files={},
                         fixtures=fixtures, isolated=isolated, subjects=gate.subjects(False),
                         commands={ob: ["python3", "-IB", "scripts/g0_invariants_evidence.py"]})
@@ -4139,7 +4144,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(gate.invariant_executions(
             manifest, executed | {"replay": gate.MISSING, "refine": gate.FAIL}), gate.FAIL)
         source, test = checks[1]
-        for change in ("unlisted", "duplicate", "other-file"):
+        for change in ("unlisted", "duplicate", "other-file", "wrong-target", "wrong-embedding"):
             changed = copy.deepcopy(manifest)
             if change == "unlisted":
                 # The function exists (the static row passed) but no reviewed harness lists it:
@@ -4152,15 +4157,381 @@ class Landing(unittest.TestCase):
                 # though the first listing is under the bound file.
                 refine = changed["isolated"]["fos-refine"]["fixtures"]["refine"]
                 refine["cases"] = [*refine["cases"], test]
-            else:
+            elif change == "other-file":
                 harnesses = changed["isolated"]["fos-oracle-readiness"]["harnesses"]
                 banner = next(b for b, f in harnesses.items() if f == "lab04_lab11")
                 harnesses["tests/other.rs lab04_lab11"] = harnesses.pop(banner)
+            elif change == "wrong-target":
+                changed["subjects"][gate.lab04.OBLIGATION]["target"] = "crates/lab/wrong-target"
+            else:
+                changed["subjects"][gate.nuc_diff.OBLIGATION]["embedding"] = "Hosted"
             self.assertEqual(gate.invariant_executions(changed, executed), gate.FAIL, change)
         # The join binds only the product checker; a static failure is never upgraded.
         withheld = proc.stdout.replace('"status": "passed"', '"status": "failed"', 1)
         self.assertNotEqual(gate.judge(manifest, dict(manifest=manifest, receipts=[
             gate.record(manifest, ob, 0, withheld)]))[ob], gate.PASS)
+
+    def test_fos_z4qz1_join_rejects_ignored_stale_repeated_truncated_positive_only_and_wrong_seed(self):
+        # Comprehensive fos-z4qz1.1 raw-receipt join controls:
+        # positive committed, staged zero-promotion-credit, unrun test with unrelated passes
+        # preserved, ignored test with same name, stale tree, repeated result, truncated campaign
+        # with unchanged digest, positive-only lab04, wrong seeded fault / swapped granule, and
+        # separate M1/M2 LAB.10 reconciliation.
+        ob = gate.g0_inv.OBLIGATION
+        nuc_helper = gate.nuc_diff.NucDiffEvidenceTests()
+        sample_m, nuc_harness, nuc_rows, nuc_summary = nuc_helper._sample()
+        run = sample_m["run"]
+        tree = sample_m["base"]
+
+        lab04_helper = gate.lab04.Lab04EvidenceTests()
+        _, lab04_harness, lab04_rows, lab04_summary = lab04_helper._sample()
+        # Rebind lab04 sample to the exact shared (run, tree) so every receipt shares one candidate.
+        lab04_rows = [dict(r, run=run, tree=tree) for r in lab04_rows]
+        lab04_summary = dict(lab04_summary, run=run, tree=tree)
+
+        g0_inv_proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/g0_invariants_evidence.py"),
+             "--tree", tree, "--run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(g0_inv_proc.returncode, 0, g0_inv_proc.stdout + g0_inv_proc.stderr)
+        g0_spec_proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/g0_spec_evidence.py"),
+             "--tree", tree, "--run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(g0_spec_proc.returncode, 0, g0_spec_proc.stdout + g0_spec_proc.stderr)
+        lab10_proc = subprocess.run(
+            [sys.executable, "-IB", str(gate.ROOT / "scripts/test_lab10_e2e.py"),
+             "--tree", tree, "--lane", "bounded-readiness", "--landing-run", run],
+            cwd=gate.ROOT, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(lab10_proc.returncode, 0, lab10_proc.stdout + lab10_proc.stderr)
+
+        root_fx = gate.freeze()
+        root_harnesses = {
+            "tests/replay.rs replay": "replay",
+            "tests/gov02_e2e.rs gov02_e2e": "gov02_e2e",
+            "tests/divergences.rs divergences": "divergences",
+        }
+        fixtures = {k: root_fx[k] for k in ("replay", "gov02_e2e", "divergences")}
+        iso_crates = ("fos-oracle-readiness", "fos-refine", "fos-nucleus-object", "fos-nucleus-region")
+        isolated = {
+            crate: dict(
+                fixtures=gate.freeze_isolated(crate),
+                harnesses=gate.expected_isolated_harnesses(crate, gate.ISOLATED[crate]),
+            )
+            for crate in iso_crates
+        }
+
+        def cargo_cmd(tag):
+            return ["rch", "exec", "--require-remote", "--base", tree,
+                    "--clean-overlay", "--source-content-receipt", "--no-overlay", "--",
+                    "cargo", "test", tag]
+
+        def render_cargo_blocks(hmap, fdict, *, ignored_case=None):
+            lines = []
+            for banner, fix in hmap.items():
+                if banner.startswith("Doc-tests "):
+                    lines.append(f"   {banner}")
+                else:
+                    src, bin_name = banner.rsplit(" ", 1)
+                    lines.append(f"     Running {src} (target/debug/deps/{bin_name}-0123abcd)")
+                cases = fdict[fix]["cases"] if fix else []
+                lines.append(f"running {len(cases)} tests")
+                ign = 0
+                ok_n = 0
+                for c in cases:
+                    if ignored_case and c == ignored_case:
+                        lines.append(f"test {c} ... ignored")
+                        ign += 1
+                    else:
+                        lines.append(f"test {c} ... ok")
+                        ok_n += 1
+                lines.append(
+                    f"test result: ok. {ok_n} passed; 0 failed; {ign} ignored; 0 measured; 0 filtered out; finished in 0.01s"
+                )
+            return "\n".join(lines) + "\n"
+
+        commands = {
+            ob: ["python3", "-IB", "scripts/g0_invariants_evidence.py", "--tree", tree, "--run", run],
+            gate.g0_spec.OBLIGATION: ["python3", "-IB", "scripts/g0_spec_evidence.py", "--tree", tree, "--run", run],
+            gate.LAB10_LANE: ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", tree, "--lane", "bounded-readiness", "--landing-run", run],
+            gate.nuc_diff.OBLIGATION: cargo_cmd("nuc-diff"),
+            gate.lab04.OBLIGATION: cargo_cmd("lab04"),
+            "cargo-test": cargo_cmd("root"),
+            "fos-oracle-readiness-test": cargo_cmd("fos-oracle-readiness"),
+            "fos-refine-test": cargo_cmd("fos-refine"),
+            "fos-nucleus-object-test": cargo_cmd("fos-nucleus-object"),
+            "fos-nucleus-region-test": cargo_cmd("fos-nucleus-region"),
+        }
+
+        def make_manifest(mode="committed"):
+            staged = (mode == "staged")
+            return dict(
+                self.expected,
+                mode=mode,
+                tree=tree,
+                base=tree,
+                run=run,
+                harnesses=root_harnesses,
+                fixtures=fixtures,
+                isolated=isolated,
+                subjects=gate.subjects(staged),
+                commands=commands,
+            )
+
+        nuc_body = nuc_helper._render(
+            nuc_harness.replace("[RCH] remote worker (1.0s)\n", ""), nuc_rows, nuc_summary
+        )
+        lab04_body = lab04_helper._render(
+            lab04_harness.replace("[RCH] remote worker (1.0s)\n", ""), lab04_rows, lab04_summary
+        )
+
+        def build_receipts(m, *, drop=(), overrides=None):
+            overrides = overrides or {}
+            raw = {
+                ob: (0, g0_inv_proc.stdout),
+                gate.g0_spec.OBLIGATION: (0, g0_spec_proc.stdout),
+                gate.LAB10_LANE: (0, lab10_proc.stdout),
+                gate.nuc_diff.OBLIGATION: (0, signed(commands[gate.nuc_diff.OBLIGATION], nuc_body)),
+                gate.lab04.OBLIGATION: (0, signed(commands[gate.lab04.OBLIGATION], lab04_body)),
+                "cargo-test": (0, signed(commands["cargo-test"], render_cargo_blocks(root_harnesses, fixtures))),
+                "fos-oracle-readiness-test": (0, signed(commands["fos-oracle-readiness-test"], render_cargo_blocks(isolated["fos-oracle-readiness"]["harnesses"], isolated["fos-oracle-readiness"]["fixtures"]))),
+                "fos-refine-test": (0, signed(commands["fos-refine-test"], render_cargo_blocks(isolated["fos-refine"]["harnesses"], isolated["fos-refine"]["fixtures"]))),
+                "fos-nucleus-object-test": (0, signed(commands["fos-nucleus-object-test"], render_cargo_blocks(isolated["fos-nucleus-object"]["harnesses"], isolated["fos-nucleus-object"]["fixtures"]))),
+                "fos-nucleus-region-test": (0, signed(commands["fos-nucleus-region-test"], render_cargo_blocks(isolated["fos-nucleus-region"]["harnesses"], isolated["fos-nucleus-region"]["fixtures"]))),
+            }
+            out = []
+            for t, (rc, log) in raw.items():
+                if t in drop:
+                    continue
+                if t in overrides:
+                    rc, log = overrides[t]
+                out.append(gate.record(m, t, rc, log))
+            return out
+
+        def make_results(m, report, extra_pass=()):
+            # Simulate a full passing results dict augmented by real receipt judgments for
+            # the lanes under test (so unrelated lanes like gov02/lab02/python suites can be
+            # held passing while testing each individual Appendix C join defect).
+            res = {
+                gate.gov02.LANE: gate.PASS,
+                gate.LAB02_LANE: gate.PASS,
+                "lab11-integration": gate.PASS,
+                "divergences-registry": gate.PASS,
+                "gov02_e2e": gate.PASS,
+                "replay": gate.PASS,
+                "divergences": gate.PASS,
+            }
+            for k in extra_pass:
+                res[k] = gate.PASS
+            rcpts = {r["target"]: r for r in report["receipts"]}
+            if ob in rcpts:
+                res[ob] = gate.g0_inv.judge(rcpts[ob]["log"], rcpts[ob]["exit"], m, m["subjects"][ob])
+            if gate.g0_spec.OBLIGATION in rcpts:
+                res[gate.g0_spec.OBLIGATION] = gate.g0_spec.judge(
+                    rcpts[gate.g0_spec.OBLIGATION]["log"], rcpts[gate.g0_spec.OBLIGATION]["exit"],
+                    m, m["subjects"][gate.g0_spec.OBLIGATION],
+                )
+            if gate.LAB10_LANE in rcpts:
+                res[gate.LAB10_LANE] = gate.lab10_verdict(rcpts[gate.LAB10_LANE]["log"], rcpts[gate.LAB10_LANE]["exit"], m)
+            if gate.lab04.OBLIGATION in rcpts:
+                res[gate.lab04.OBLIGATION] = gate.lab04.judge(
+                    rcpts[gate.lab04.OBLIGATION]["log"], rcpts[gate.lab04.OBLIGATION]["exit"],
+                    m, m["subjects"][gate.lab04.OBLIGATION],
+                )
+            if gate.nuc_diff.OBLIGATION in rcpts:
+                res[gate.nuc_diff.OBLIGATION] = gate.nuc_diff.judge(
+                    rcpts[gate.nuc_diff.OBLIGATION]["log"], rcpts[gate.nuc_diff.OBLIGATION]["exit"],
+                    m, m["subjects"][gate.nuc_diff.OBLIGATION],
+                )
+            for crate in iso_crates:
+                t = f"{crate}-test"
+                if t in rcpts:
+                    res.update(gate.tests(
+                        rcpts[t]["log"], rcpts[t]["exit"],
+                        isolated[crate]["fixtures"], isolated[crate]["harnesses"], aggregate=t,
+                    ))
+            if "cargo-test" not in rcpts:
+                res["replay"] = gate.MISSING
+                res["gov02_e2e"] = gate.MISSING
+                res["divergences"] = gate.MISSING
+            if res.get(gate.nuc_diff.OBLIGATION) == gate.PASS:
+                res[gate.nuc_diff.OBLIGATION] = gate.lab11_executions(m, res)
+            return res
+
+        # 1. Genuine passing committed subject.
+        m_comm = make_manifest("committed")
+        rep_ok = dict(manifest=m_comm, receipts=build_receipts(m_comm))
+        res_ok = make_results(m_comm, rep_ok)
+        audit_ok = gate.invariant_execution_audit(m_comm, res_ok, report=rep_ok)
+        self.assertEqual(audit_ok["overall_verdict"], gate.PASS, audit_ok["summary"])
+        self.assertTrue(audit_ok["summary"]["promotion_credit"])
+        self.assertEqual(audit_ok["summary"]["totals"], dict(expected=8, passed=8, failed=0, did_not_run=0))
+        self.assertEqual(audit_ok["summary"]["old_disposition"], gate.PASS)
+        self.assertEqual(audit_ok["summary"]["new_disposition"], gate.PASS)
+        m1_m2 = audit_ok["summary"]["m1_m2_reconciliation"]
+        self.assertEqual(m1_m2["bounded_verdict"], gate.PASS)
+        self.assertTrue(m1_m2["publication_reconciled"])
+        self.assertTrue(m1_m2["bounded_cannot_replace_external"])
+        # Pending proof_manifest rows NEVER upgrade to external proof PASS from bounded fixture!
+        self.assertEqual(m1_m2["external_proof_verdict"], gate.MISSING)
+        for r in audit_ok["rows"]:
+            self.assertEqual(r["new_disposition"], gate.PASS)
+            self.assertEqual(r["terminal_count"], r["expected_terminal_count"])
+            self.assertEqual(r["ignored_count"], 0)
+            self.assertTrue(r["promotion_credit"])
+            self.assertIsNone(r["first_difference"])
+            self.assertEqual(r["tree"], tree)
+            self.assertEqual(r["run"], run)
+            self.assertTrue(r["tool_digests"]["landing_gate_py"])
+            self.assertTrue(r["input_digests"]["g0_invariants_fixture"])
+            self.assertTrue(r["replay_cmd"])
+            for ctrl in r["expected_seed_outcomes"]:
+                self.assertEqual(r["observed_seed_outcomes"][ctrl], gate.PASS, (r["invariant"], ctrl))
+
+        # 2. Staged mode with identical passing receipts earns ZERO promotion credit.
+        m_staged = make_manifest("staged")
+        rep_staged = dict(manifest=m_staged, receipts=build_receipts(m_staged))
+        res_staged = make_results(m_staged, rep_staged)
+        audit_staged = gate.invariant_execution_audit(m_staged, res_staged, report=rep_staged)
+        self.assertEqual(audit_staged["overall_verdict"], gate.PASS)
+        self.assertFalse(audit_staged["summary"]["promotion_credit"])
+        self.assertTrue(all(not r["promotion_credit"] for r in audit_staged["rows"]))
+
+        # 3. Test function present in tree but bound harness not run -> did not run; unrelated passes stay PASS.
+        rep_unrun = dict(manifest=m_comm, receipts=build_receipts(m_comm, drop=("fos-oracle-readiness-test",)))
+        res_unrun = make_results(m_comm, rep_unrun)
+        audit_unrun = gate.invariant_execution_audit(m_comm, res_unrun, report=rep_unrun)
+        self.assertEqual(audit_unrun["overall_verdict"], gate.MISSING)
+        self.assertFalse(audit_unrun["summary"]["promotion_credit"])
+        self.assertEqual(res_unrun[gate.g0_spec.OBLIGATION], gate.PASS)
+        by_inv_unrun = {r["invariant"]: r for r in audit_unrun["rows"]}
+        self.assertEqual(by_inv_unrun["FOS-INV-01"]["new_disposition"], gate.PASS)
+        self.assertEqual(by_inv_unrun["FOS-INV-02"]["old_disposition"], gate.PASS)
+        self.assertEqual(by_inv_unrun["FOS-INV-02"]["new_disposition"], gate.MISSING)
+        self.assertEqual(by_inv_unrun["FOS-INV-02"]["terminal_count"], 1)
+
+        # 3b. Skipped --static-only placeholder receipts (exit=None, log="") for lab04 / nuc-diff
+        # stay did-not-run (never misclassified as positive-only failure).
+        rep_stub = dict(
+            manifest=m_comm,
+            receipts=build_receipts(
+                m_comm,
+                drop=("fos-oracle-readiness-test",),
+                overrides={gate.lab04.OBLIGATION: (None, ""), gate.nuc_diff.OBLIGATION: (None, "")},
+            ),
+        )
+        res_stub = make_results(m_comm, rep_stub)
+        audit_stub = gate.invariant_execution_audit(m_comm, res_stub, report=rep_stub)
+        self.assertEqual(audit_stub["overall_verdict"], gate.MISSING, audit_stub["summary"])
+        self.assertFalse(audit_stub["summary"]["promotion_credit"])
+
+        # 4. Ignored test with same name in raw terminal output -> FAIL with ignored_count=1!
+        ign_log = signed(
+            commands["fos-oracle-readiness-test"],
+            render_cargo_blocks(
+                isolated["fos-oracle-readiness"]["harnesses"],
+                isolated["fos-oracle-readiness"]["fixtures"],
+                ignored_case="fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls",
+            ),
+        )
+        rep_ign = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={"fos-oracle-readiness-test": (0, ign_log)}))
+        res_ign = make_results(m_comm, rep_ign)
+        audit_ign = gate.invariant_execution_audit(m_comm, res_ign, report=rep_ign)
+        self.assertEqual(audit_ign["overall_verdict"], gate.FAIL)
+        by_inv_ign = {r["invariant"]: r for r in audit_ign["rows"]}
+        self.assertEqual(by_inv_ign["FOS-INV-02"]["new_disposition"], gate.FAIL)
+        self.assertEqual(by_inv_ign["FOS-INV-02"]["ignored_count"], 1)
+        self.assertIn("ignored_bound_test", by_inv_ign["FOS-INV-02"]["first_difference"])
+        self.assertEqual(res_ign[gate.g0_spec.OBLIGATION], gate.PASS)
+
+        # 5. Stale tree receipt -> rejected by judge() AND invariant_execution_audit().
+        m_fix = dict(m_comm, mode="fixture")
+        stale_m = dict(m_fix, tree="f" * 40)
+        stale_rcpt = gate.record(stale_m, ob, 0, g0_inv_proc.stdout)
+        rep_stale = dict(manifest=m_fix, receipts=[stale_rcpt, *[r for r in build_receipts(m_fix) if r["target"] != ob]])
+        with self.assertRaisesRegex(ValueError, "stale receipt"):
+            gate.judge(m_fix, rep_stale)
+        audit_stale = gate.invariant_execution_audit(m_fix, res_ok, report=rep_stale)
+        self.assertEqual(audit_stale["overall_verdict"], gate.FAIL)
+        self.assertIn("stale_receipt_binding", audit_stale["summary"]["first_difference"])
+
+        # 6. Repeated result (duplicate receipt) -> rejected by judge() AND invariant_execution_audit().
+        fix_rcpts = build_receipts(m_fix)
+        rep_dup = dict(manifest=m_fix, receipts=[*fix_rcpts, fix_rcpts[0]])
+        with self.assertRaisesRegex(ValueError, "duplicate or foreign receipt"):
+            gate.judge(m_fix, rep_dup)
+        audit_dup = gate.invariant_execution_audit(m_fix, res_ok, report=rep_dup)
+        self.assertEqual(audit_dup["overall_verdict"], gate.FAIL)
+        self.assertIn("repeated_receipt", audit_dup["summary"]["first_difference"])
+
+        # 7. Truncated campaign with unchanged summary digest -> FAIL on FOS-INV-02..07!
+        trunc_rows = [dict(r) for r in nuc_rows]
+        trunc_rows[2]["observed_ops"] = gate.nuc_diff.FULL_OPS_PER_GRANULE - 1
+        trunc_log = signed(
+            commands[gate.nuc_diff.OBLIGATION],
+            nuc_helper._render(nuc_harness.replace("[RCH] remote worker (1.0s)\n", ""), trunc_rows, nuc_summary),
+        )
+        rep_trunc = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={gate.nuc_diff.OBLIGATION: (0, trunc_log)}))
+        res_trunc = make_results(m_comm, rep_trunc)
+        audit_trunc = gate.invariant_execution_audit(m_comm, res_trunc, report=rep_trunc)
+        self.assertEqual(audit_trunc["overall_verdict"], gate.FAIL)
+        by_inv_trunc = {r["invariant"]: r for r in audit_trunc["rows"]}
+        self.assertEqual(by_inv_trunc["FOS-INV-01"]["new_disposition"], gate.PASS)
+        self.assertEqual(by_inv_trunc["FOS-INV-09"]["new_disposition"], gate.PASS)
+        for inv_id in ("FOS-INV-02", "FOS-INV-03", "FOS-INV-04", "FOS-INV-05", "FOS-INV-06", "FOS-INV-07"):
+            self.assertEqual(by_inv_trunc[inv_id]["new_disposition"], gate.FAIL, inv_id)
+
+        # 8. Swapped granule / duplicated healthy seed coverage_sha256 -> FAIL!
+        swap_rows = [dict(r) for r in nuc_rows]
+        swap_rows[3]["coverage_sha256"] = swap_rows[2]["coverage_sha256"]
+        swap_log = signed(
+            commands[gate.nuc_diff.OBLIGATION],
+            nuc_helper._render(nuc_harness.replace("[RCH] remote worker (1.0s)\n", ""), swap_rows, nuc_summary),
+        )
+        rep_swap = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={gate.nuc_diff.OBLIGATION: (0, swap_log)}))
+        res_swap = make_results(m_comm, rep_swap)
+        audit_swap = gate.invariant_execution_audit(m_comm, res_swap, report=rep_swap)
+        self.assertEqual(audit_swap["overall_verdict"], gate.FAIL)
+
+        # 9. Positive-only lab04 run (omits seeded sensitivity controls) -> FAIL!
+        pos_only_rows = [dict(r) for r in lab04_rows if not r["is_sensitivity"]]
+        pos_only_log = signed(
+            commands[gate.lab04.OBLIGATION],
+            lab04_helper._render(lab04_harness.replace("[RCH] remote worker (1.0s)\n", ""), pos_only_rows, lab04_summary),
+        )
+        rep_pos = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={gate.lab04.OBLIGATION: (0, pos_only_log)}))
+        res_pos = make_results(m_comm, rep_pos)
+        audit_pos = gate.invariant_execution_audit(m_comm, res_pos, report=rep_pos)
+        self.assertEqual(audit_pos["overall_verdict"], gate.FAIL)
+        by_inv_pos = {r["invariant"]: r for r in audit_pos["rows"]}
+        self.assertEqual(by_inv_pos["FOS-INV-07"]["observed_seed_outcomes"]["fos-1iq-double-refund-4096"], gate.FAIL)
+
+        # 10. Wrong seeded fault in lab04 -> FAIL!
+        wrong_seed_rows = [dict(r) for r in lab04_rows]
+        for r in wrong_seed_rows:
+            if r["case"] == "fos-1iq-double-refund-4096":
+                r["detected_faults"] = ["Rights"]
+                r["matched"] = False
+        wrong_seed_log = signed(
+            commands[gate.lab04.OBLIGATION],
+            lab04_helper._render(lab04_harness.replace("[RCH] remote worker (1.0s)\n", ""), wrong_seed_rows, lab04_summary),
+        )
+        rep_ws = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={gate.lab04.OBLIGATION: (0, wrong_seed_log)}))
+        res_ws = make_results(m_comm, rep_ws)
+        audit_ws = gate.invariant_execution_audit(m_comm, res_ws, report=rep_ws)
+        self.assertEqual(audit_ws["overall_verdict"], gate.FAIL)
+
+        # 11. LAB.10 M1/M2 publication failure -> fails M1/M2 bound invariants, preserves unrelated passes!
+        bad_lab10 = lab10_proc.stdout.replace('"fos-lkr-wm-release-acquire-clean"', '"fos-lkr-wm-tampered"')
+        rep_l10 = dict(manifest=m_comm, receipts=build_receipts(m_comm, overrides={gate.LAB10_LANE: (0, bad_lab10)}))
+        res_l10 = make_results(m_comm, rep_l10)
+        audit_l10 = gate.invariant_execution_audit(m_comm, res_l10, report=rep_l10)
+        self.assertEqual(audit_l10["overall_verdict"], gate.FAIL)
+        self.assertEqual(audit_l10["summary"]["m1_m2_reconciliation"]["bounded_verdict"], gate.FAIL)
+        self.assertEqual(res_l10[gate.g0_spec.OBLIGATION], gate.PASS)
 
     def test_fos_60ssf_nuc_diff_verifier_through_gate(self):
         ob = gate.nuc_diff.OBLIGATION

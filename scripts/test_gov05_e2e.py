@@ -592,6 +592,17 @@ def parse_verdict_lines(stdout: str):
     return verdicts
 
 
+def parse_invariant_join_lines(stdout: str):
+    rows = []
+    summary = None
+    for line in stdout.splitlines():
+        if line.startswith("row=g0-invariant-join "):
+            rows.append(json.loads(line.removeprefix("row=g0-invariant-join ")))
+        elif line.startswith("row=g0-invariant-join-summary "):
+            summary = json.loads(line.removeprefix("row=g0-invariant-join-summary "))
+    return rows, summary
+
+
 def run_check_sh(args_list, *, cwd=ROOT):
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
@@ -1010,9 +1021,32 @@ def main():
     # harnesses' results (fos-z4qz1.1), so a static-only run leaves it did-not-run too.
     runtime_g0_names = ("NUC.01/02 differential", "LAB.04 kernel oracles", "LAB.09 fuzz replay",
                         "Appendix C G0 checkers")
+    c_join_rows, c_join_sum = parse_invariant_join_lines(c_out)
+    cv_join_rows, cv_join_sum = parse_invariant_join_lines(cv_out)
+    c_join_ok = (
+        len(c_join_rows) == 8
+        and c_join_rows == cv_join_rows
+        and c_join_sum is not None
+        and c_join_sum == cv_join_sum
+        and c_join_sum["old_disposition"] == gate.PASS
+        and c_join_sum["new_disposition"] == gate.MISSING
+        and c_join_sum["promotion_credit"] is False
+        and c_join_sum["totals"] == dict(expected=8, passed=0, failed=0, did_not_run=8)
+        and c_join_sum["m1_m2_reconciliation"]["bounded_verdict"] == gate.PASS
+        and c_join_sum["m1_m2_reconciliation"]["external_proof_verdict"] == gate.MISSING
+        and c_join_sum["m1_m2_reconciliation"]["bounded_cannot_replace_external"] is True
+        and all(
+            r["old_disposition"] == gate.PASS
+            and r["new_disposition"] == gate.MISSING
+            and r["promotion_credit"] is False
+            and r["terminal_count"] == 0
+            for r in c_join_rows
+        )
+    )
     committed_parity_ok = (
         c_rc == 2 and cv_rc == 2
         and c_verdicts == cv_verdicts
+        and c_join_ok
         and all(c_verdicts.get(n) == gate.PASS for n in static_g0_names)
         and all(c_verdicts.get(n) == gate.MISSING for n in runtime_g0_names)
         and gate.STAGED_OBLIGATION_NAME not in c_verdicts
@@ -1022,9 +1056,11 @@ def main():
     )
     record_event(
         "live-committed-static-and-offline-verify-parity",
-        dict(live_exit=2, verify_exit=2, verdicts_equal=True, g0_static_passed=1, g0_sim_unresolved=4,
+        dict(live_exit=2, verify_exit=2, verdicts_equal=True, join_parity=True,
+             g0_static_passed=1, g0_sim_unresolved=4,
              runner_controls=gate.PASS, spec_template=gate.PASS, lab10=gate.PASS),
         dict(live_exit=c_rc, verify_exit=cv_rc, verdicts_equal=(c_verdicts == cv_verdicts),
+             join_parity=c_join_ok,
              g0_static_passed=sum(1 for n in static_g0_names if c_verdicts.get(n) == gate.PASS),
              g0_sim_unresolved=sum(1 for n in runtime_g0_names if c_verdicts.get(n) == gate.MISSING),
              runner_controls=c_verdicts.get("runner-controls"),
@@ -1033,8 +1069,154 @@ def main():
              total_unresolved=len(c_unresolved),
              controlled_commit=ctrl_commit),
         committed_parity_ok,
-        "committed --static-only and --verify produce identical verdicts and exit 2",
+        "committed --static-only and --verify produce identical verdicts, per-invariant join audit, and exit 2",
         f"bash scripts/check.sh --verify {c_report}",
+    )
+
+    # 5b. fos-z4qz1.1 saved-report offline --verify on the real committed snapshot (`ctrl_repo`):
+    # verify genuine passing product join vs omitted bound harness vs ignored bound test vs
+    # truncated campaign vs staged zero-promotion-credit via actual `scripts/check.sh --verify`.
+    z4_run = str(uuid.uuid4())
+    z4_remote = ["rch", "exec", "--require-remote", "--base", ctrl_commit, "--clean-overlay",
+                 "--source-content-receipt", "--no-overlay", "--", "cargo"]
+    with mock.patch.object(gate, "ROOT", export_dir):
+        real_verifiers = gate.product_g0_verifiers(tree=staged_tree, run=z4_run, remote=z4_remote)
+        z4_manifest = gate.build_manifest(
+            ctrl_commit, staged_tree, "committed", z4_run, lab02_target, z4_remote,
+            missing={}, verifiers=real_verifiers,
+        )
+        z4_g0_inv = subprocess.run(
+            ["python3", "-IB", "scripts/g0_invariants_evidence.py", "--tree", staged_tree, "--run", z4_run],
+            cwd=export_dir, capture_output=True, text=True, check=True, timeout=120,
+        )
+        z4_g0_spec = subprocess.run(
+            ["python3", "-IB", "scripts/g0_spec_evidence.py", "--tree", staged_tree, "--run", z4_run],
+            cwd=export_dir, capture_output=True, text=True, check=True, timeout=120,
+        )
+        z4_lab10 = subprocess.run(
+            ["python3", "-IB", "scripts/test_lab10_e2e.py", "--tree", staged_tree,
+             "--lane", "bounded-readiness", "--landing-run", z4_run],
+            cwd=export_dir, capture_output=True, text=True, check=True, timeout=120,
+        )
+        z4_base = build_complete_positive_receipts(z4_manifest, all_verifiers, z4_lab10.stdout)
+        # Substitute real product verifier logs for g0-invariants, g0-specs, lab04, nuc-diff, and lab09.
+        nuc_h = gate.nuc_diff.NucDiffEvidenceTests()
+        _, nuc_harness_s, nuc_rows_s, nuc_sum_s = nuc_h._sample()
+        nuc_fx = gate.nuc_diff.fixture_digest(export_dir)
+        nuc_rows_s = [dict(r, run=z4_run, tree=ctrl_commit, fixture=nuc_fx) for r in nuc_rows_s]
+        nuc_sum_s = dict(nuc_sum_s, run=z4_run, tree=ctrl_commit, fixture=nuc_fx)
+        nuc_log_s = signed_rch_log(
+            z4_manifest["commands"][gate.nuc_diff.OBLIGATION],
+            nuc_h._render(nuc_harness_s.replace("[RCH] remote worker (1.0s)\n", ""), nuc_rows_s, nuc_sum_s),
+            z4_manifest["files"],
+        )
+        l04_h = gate.lab04.Lab04EvidenceTests()
+        _, l04_harness_s, l04_rows_s, l04_sum_s = l04_h._sample()
+        l04_fx = gate.lab04.fixture_digest(export_dir)
+        l04_rows_s = [dict(r, run=z4_run, tree=ctrl_commit, fixture=l04_fx) for r in l04_rows_s]
+        l04_sum_s = dict(l04_sum_s, run=z4_run, tree=ctrl_commit, fixture=l04_fx)
+        l04_log_s = signed_rch_log(
+            z4_manifest["commands"][gate.lab04.OBLIGATION],
+            l04_h._render(l04_harness_s.replace("[RCH] remote worker (1.0s)\n", ""), l04_rows_s, l04_sum_s),
+            z4_manifest["files"],
+        )
+        l09_h = gate.lab09.Lab09EvidenceTests()
+        _, l09_harness_s, l09_rows_s, l09_sum_s = l09_h._sample()
+        l09_fx = gate.lab09.fixture_digest(export_dir)
+        l09_rows_s = [dict(r, run=z4_run, tree=ctrl_commit, fixture=l09_fx) for r in l09_rows_s]
+        l09_sum_s = dict(l09_sum_s, run=z4_run, tree=ctrl_commit, fixture=l09_fx)
+        l09_log_s = signed_rch_log(
+            z4_manifest["commands"][gate.lab09.OBLIGATION],
+            l09_h._render(l09_harness_s.replace("[RCH] remote worker (1.0s)\n", ""), l09_rows_s, l09_sum_s),
+            z4_manifest["files"],
+        )
+        z4_raw = {r["target"]: (r["exit"], r["log"]) for r in z4_base}
+        z4_raw[gate.g0_inv.OBLIGATION] = (0, z4_g0_inv.stdout)
+        z4_raw[gate.g0_spec.OBLIGATION] = (0, z4_g0_spec.stdout)
+        z4_raw[gate.nuc_diff.OBLIGATION] = (0, nuc_log_s)
+        z4_raw[gate.lab04.OBLIGATION] = (0, l04_log_s)
+        z4_raw[gate.lab09.OBLIGATION] = (0, l09_log_s)
+
+        def write_and_verify(tag, *, drop=(), overrides=None, mode="committed"):
+            overrides = overrides or {}
+            m = (
+                z4_manifest if mode == "committed" else gate.build_manifest(
+                    ctrl_commit, staged_tree, "staged", z4_run, lab02_target, z4_remote,
+                    missing={}, verifiers=real_verifiers,
+                )
+            )
+            rcpts = []
+            for t, (rc, lg) in z4_raw.items():
+                if t in drop:
+                    continue
+                if t in overrides:
+                    rc, lg = overrides[t]
+                rcpts.append(gate.record(m, t, rc, lg))
+            rpath = scratch / f"{z4_run}.json"
+            rpath.write_text(json.dumps(dict(manifest=m, receipts=rcpts)), encoding="utf-8")
+            flags = ["--staged", "--verify", str(rpath)] if mode == "staged" else ["--verify", str(rpath)]
+            rc_v, out_v, err_v, _ = run_check_sh(flags, cwd=ctrl_repo)
+            rpath.unlink(missing_ok=True)
+            v = parse_verdict_lines(out_v)
+            jrows, jsum = parse_invariant_join_lines(out_v)
+            return rc_v, v, jrows, jsum, err_v
+
+        p_rc, p_v, p_jrows, p_jsum, p_err = write_and_verify("passing")
+        st_rc, st_v, _, st_jsum, _ = write_and_verify("staged-passing", mode="staged")
+        o_rc, o_v, _, o_jsum, _ = write_and_verify("omit-oracle", drop=("fos-oracle-readiness-test",))
+        ign_oracle_log = z4_raw["fos-oracle-readiness-test"][1].replace(
+            "test fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls ... ok",
+            "test fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls ... ignored",
+        ).replace(
+            "5 passed; 0 failed; 0 ignored;",
+            "4 passed; 0 failed; 1 ignored;",
+        )
+        i_rc, i_v, i_jrows, i_jsum, _ = write_and_verify(
+            "ignored-bound-test", overrides={"fos-oracle-readiness-test": (0, ign_oracle_log)},
+        )
+        trunc_rows = [dict(r) for r in nuc_rows_s]
+        trunc_rows[2]["observed_ops"] = gate.nuc_diff.FULL_OPS_PER_GRANULE - 1
+        trunc_nuc_log = signed_rch_log(
+            z4_manifest["commands"][gate.nuc_diff.OBLIGATION],
+            nuc_h._render(nuc_harness_s.replace("[RCH] remote worker (1.0s)\n", ""), trunc_rows, nuc_sum_s),
+            z4_manifest["files"],
+        )
+        t_rc, t_v, _, t_jsum, _ = write_and_verify(
+            "truncated-campaign", overrides={gate.nuc_diff.OBLIGATION: (0, trunc_nuc_log)},
+        )
+    z4_verify_ok = (
+        p_rc == 0 and p_v.get(gate.g0_inv.OBLIGATION) == gate.PASS
+        and len(p_jrows) == 8 and p_jsum is not None
+        and p_jsum["promotion_credit"] is True
+        and p_jsum["totals"] == dict(expected=8, passed=8, failed=0, did_not_run=0)
+        and p_jsum["m1_m2_reconciliation"]["external_proof_verdict"] == gate.MISSING
+        and p_jsum["m1_m2_reconciliation"]["bounded_cannot_replace_external"] is True
+        and st_rc == 2 and st_v.get(gate.STAGED_OBLIGATION_NAME) == gate.MISSING
+        and st_jsum is not None and st_jsum["promotion_credit"] is False
+        and o_rc == 2 and o_v.get(gate.g0_inv.OBLIGATION) == gate.MISSING
+        and o_v.get(gate.g0_spec.OBLIGATION) == gate.PASS
+        and o_jsum is not None and o_jsum["promotion_credit"] is False
+        and i_rc == 1 and i_v.get(gate.g0_inv.OBLIGATION) == gate.FAIL
+        and i_v.get(gate.g0_spec.OBLIGATION) == gate.PASS
+        and any(r["ignored_count"] == 1 for r in i_jrows)
+        and t_rc == 1 and t_v.get(gate.g0_inv.OBLIGATION) == gate.FAIL
+        and t_v.get(gate.nuc_diff.OBLIGATION) == gate.FAIL
+        and t_jsum is not None and t_jsum["promotion_credit"] is False
+    )
+    record_event(
+        "fos-z4qz1-saved-report-verify-join-controls",
+        dict(passing_rc=0, staged_rc=2, omit_rc=2, ignored_rc=1, truncated_rc=1, external_proof=gate.MISSING),
+        dict(passing_rc=p_rc, passing_ob=p_v.get(gate.g0_inv.OBLIGATION),
+             passing_promo=p_jsum["promotion_credit"] if p_jsum else None,
+             passing_err=p_err.strip().splitlines()[-1] if p_err.strip() else "",
+             staged_rc=st_rc, staged_promo=st_jsum["promotion_credit"] if st_jsum else None,
+             external_proof=(p_jsum["m1_m2_reconciliation"]["external_proof_verdict"] if p_jsum else None),
+             omit_rc=o_rc, omit_ob=o_v.get(gate.g0_inv.OBLIGATION),
+             ignored_rc=i_rc, ignored_ob=i_v.get(gate.g0_inv.OBLIGATION),
+             truncated_rc=t_rc, truncated_ob=t_v.get(gate.g0_inv.OBLIGATION)),
+        z4_verify_ok,
+        "saved-report check.sh --verify on exported snapshot distinguishes passing join, staged zero-credit, omission, ignored bound test, and truncated campaign",
+        "python3 -IB scripts/test_gov05_e2e.py",
     )
 
     # Also probe live repo HEAD honestly: if HEAD passes inventory, verify parity; if HEAD
@@ -1087,9 +1269,20 @@ def main():
     sv_rc, sv_out = s_offline[:2]
     sv_verdicts = parse_verdict_lines(sv_out)
     s_unresolved = sorted(k for k, v in s_verdicts.items() if v == gate.MISSING)
+    s_join_rows, s_join_sum = parse_invariant_join_lines(s_out)
+    sv_join_rows, sv_join_sum = parse_invariant_join_lines(sv_out)
+    s_join_ok = (
+        len(s_join_rows) == 8
+        and s_join_rows == sv_join_rows
+        and s_join_sum is not None
+        and s_join_sum == sv_join_sum
+        and s_join_sum["promotion_credit"] is False
+        and s_join_sum["new_disposition"] == gate.MISSING
+    )
     staged_parity_ok = (
         s_rc == 2 and sv_rc == 2
         and s_verdicts == sv_verdicts
+        and s_join_ok
         and s_verdicts.get(gate.STAGED_OBLIGATION_NAME) == gate.MISSING
         and all(s_verdicts.get(n) == gate.PASS for n in static_g0_names)
         and all(s_verdicts.get(n) == gate.MISSING for n in runtime_g0_names)

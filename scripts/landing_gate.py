@@ -2848,6 +2848,13 @@ def _sha_if_file(path):
     return sha(path) if path.is_file() else "MISSING"
 
 
+def _receipt_executed(rcpt):
+    """True iff this target produced execution output (not a skipped --static-only placeholder)."""
+    if not isinstance(rcpt, dict):
+        return False
+    return bool(rcpt.get("log", "").strip()) or (rcpt.get("exit") is not None)
+
+
 def _extract_receipt_index(expected, report):
     """Map receipt target -> receipt dict while flagging malformed, duplicate, or stale receipts."""
     if not isinstance(report, dict) or not isinstance(report.get("receipts"), list):
@@ -3051,17 +3058,30 @@ def _reconcile_lab10_m1_m2(expected, results, receipt_by_target):
         "M2": ("fos-eo8-m2-clean", "fos-eo8-m2-amplify-on-transfer-mutant", "fos-eo8-m2-accept-stale-gen-mutant"),
     }
     pub_reconciled = (lab10_res == PASS)
-    if lab10_rcpt is not None and lab10_res == PASS:
+    if _receipt_executed(lab10_rcpt) and lab10_res == PASS:
+        def _lab10_row_ok(row):
+            if not isinstance(row, dict):
+                return False
+            obs, exp = row.get("observed"), row.get("expected")
+            return (
+                row.get("unavailable") is False
+                and row.get("leaked_canary") is False
+                and row.get("first_divergence") is None
+                and isinstance(obs, dict) and isinstance(exp, dict)
+                and obs.get("exit") == exp.get("exit")
+                and obs.get("status") == ("failed" if exp.get("exit") else "passed")
+            )
+
         seen_lab10 = {
             r.get("case"): r for r in _parse_prefixed_rows(lab10_rcpt, "row=lab10 ")
             if isinstance(r.get("case"), str)
         }
-        missing_pub = [c for c in pub_cases if seen_lab10.get(c, {}).get("status") != "passed"]
+        missing_pub = [c for c in pub_cases if not _lab10_row_ok(seen_lab10.get(c))]
         if missing_pub:
             pub_reconciled = False
             first_diff = first_diff or f"lab10_publication_missing:{missing_pub[0]}"
         for mid, req_cases in model_cases.items():
-            missing_m = [c for c in req_cases if seen_lab10.get(c, {}).get("status") != "passed"]
+            missing_m = [c for c in req_cases if not _lab10_row_ok(seen_lab10.get(c))]
             if missing_m:
                 pub_reconciled = False
                 first_diff = first_diff or f"lab10_model_case_missing:{mid}:{missing_m[0]}"
@@ -3113,7 +3133,7 @@ def invariant_execution_audit(expected, results, report=None):
 
     # Determine old (static-only) disposition without mutating `results`.
     if report is not None:
-        if static_rcpt is None:
+        if not _receipt_executed(static_rcpt):
             static_overall = MISSING
         elif g0_inv.OBLIGATION in lanes and lanes[g0_inv.OBLIGATION].get("checker") == g0_inv.CHECKER:
             static_overall = g0_inv.judge(
@@ -3142,12 +3162,12 @@ def invariant_execution_audit(expected, results, report=None):
             for case in frozen["cases"]:
                 listed.setdefault(case, []).append((fixture, f"/{crate}/{sources.get(fixture)}"))
 
-    # Parse raw terminal outcomes per bound harness when receipts are present.
+    # Parse raw terminal outcomes per bound harness when receipts actually executed.
     harness_terminal = {}
     if receipt_by_target:
         for fixture, (prod_cmd, hmap) in harness_producer.items():
             rcpt = receipt_by_target.get(prod_cmd)
-            if rcpt is not None:
+            if _receipt_executed(rcpt):
                 harness_terminal[fixture] = _parse_harness_test_outcomes(rcpt["log"], hmap, fixture)
 
     # Parse seeded-fault rows from product lanes when receipts are present.
@@ -3292,16 +3312,17 @@ def invariant_execution_audit(expected, results, report=None):
                 first_diff = first_diff or f"m1_m2_bounded_unrun:{mid}"
 
         # Compute per-control expected vs observed seed outcomes independently of upstream
-        # summaries when raw product receipts are available.
+        # summaries when raw product receipts actually executed.
         observed_seeds = {}
-        has_lab04_rcpt = lab04.OBLIGATION in receipt_by_target
-        has_nuc_rcpt = nuc_diff.OBLIGATION in receipt_by_target
+        has_lab04_rcpt = _receipt_executed(receipt_by_target.get(lab04.OBLIGATION))
+        has_nuc_rcpt = _receipt_executed(receipt_by_target.get(nuc_diff.OBLIGATION))
         nuc_4k = nuc_diff_rows.get("objects-v1-4k-16384-seeds")
         nuc_16k = nuc_diff_rows.get("objects-v1-16k-16384-seeds")
         nuc_campaigns_ok = (
             isinstance(nuc_4k, dict) and isinstance(nuc_16k, dict)
             and nuc_4k.get("matched") is True and nuc_16k.get("matched") is True
-            and nuc_4k.get("page_size") == 4096 and nuc_16k.get("page_size") == 16384
+            and nuc_4k.get("diagnostic") == nuc_diff.objects_diagnostic(4096, nuc_diff.SEEDS_4K)
+            and nuc_16k.get("diagnostic") == nuc_diff.objects_diagnostic(16384, nuc_diff.SEEDS_16K)
             and nuc_4k.get("observed_ops") == nuc_diff.FULL_OPS_PER_GRANULE
             and nuc_16k.get("observed_ops") == nuc_diff.FULL_OPS_PER_GRANULE
             and isinstance(nuc_4k.get("coverage_sha256"), str)
@@ -3325,34 +3346,32 @@ def invariant_execution_audit(expected, results, report=None):
                     observed_seeds[ctrl] = lane_verdicts.get(lab04.OBLIGATION, MISSING)
             elif ctrl.startswith("nuc-diff:"):
                 token = ctrl.split(":", 1)[1]
+                nuc_lv = lane_verdicts.get(nuc_diff.OBLIGATION, MISSING)
                 if has_nuc_rcpt:
                     if not nuc_campaigns_ok:
                         observed_seeds[ctrl] = FAIL
                         inv_verdicts.append(FAIL)
                         first_diff = first_diff or f"nuc_diff_campaign_invalid:{ctrl}"
-                    elif token == "neg-drop-last-op-matching-digest":
-                        r = nuc_diff_rows.get(token)
-                        ok = bool(r and r.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
-                        observed_seeds[ctrl] = PASS if ok else FAIL
-                        if not ok:
-                            inv_verdicts.append(FAIL)
-                            first_diff = first_diff or f"seed_control_failed:{ctrl}"
-                    elif token == "ObligationLeaked":
-                        fg = nuc_diff_rows.get("funded-guests-grace-and-leak-oracle")
-                        ok = bool(fg and fg.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
-                        observed_seeds[ctrl] = PASS if ok else FAIL
-                        if not ok:
-                            inv_verdicts.append(FAIL)
-                            first_diff = first_diff or f"seed_control_failed:{ctrl}"
                     else:
-                        hw = nuc_diff_rows.get("hand-worked-two-granule-and-7-faults")
-                        ok = bool(hw and hw.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
-                        observed_seeds[ctrl] = PASS if ok else FAIL
-                        if not ok:
+                        if token == "neg-drop-last-op-matching-digest":
+                            row_ok = bool(nuc_diff_rows.get(token) and nuc_diff_rows[token].get("matched") is True)
+                        elif token == "ObligationLeaked":
+                            fg = nuc_diff_rows.get("funded-guests-grace-and-leak-oracle")
+                            row_ok = bool(fg and fg.get("matched") is True)
+                        else:
+                            hw = nuc_diff_rows.get("hand-worked-two-granule-and-7-faults")
+                            row_ok = bool(hw and hw.get("matched") is True)
+                        if not row_ok:
+                            observed_seeds[ctrl] = FAIL
                             inv_verdicts.append(FAIL)
                             first_diff = first_diff or f"seed_control_failed:{ctrl}"
+                        else:
+                            observed_seeds[ctrl] = nuc_lv
+                            if nuc_lv == FAIL:
+                                inv_verdicts.append(FAIL)
+                                first_diff = first_diff or f"seed_control_failed:{ctrl}"
                 else:
-                    observed_seeds[ctrl] = lane_verdicts.get(nuc_diff.OBLIGATION, MISSING)
+                    observed_seeds[ctrl] = nuc_lv
             elif ctrl == "gov02:seeded-registry-and-unsafe-ledger":
                 observed_seeds[ctrl] = lane_verdicts.get(gov02.LANE, MISSING)
             elif ctrl == "lab02:fresh-seeds":
