@@ -1038,7 +1038,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 86),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 87),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -2751,13 +2751,385 @@ def frame_verdict(log, rc, manifest, arch, efi):
     return PASS if efi and images and len(images) == len(frame.CASES[arch]) else MISSING
 
 
-def invariant_executions(expected, results):
-    """fos-z4qz1.1: the Appendix C rows show each bound check exists in the tree. The obligation
-    passes only if this run also executed and passed the one frozen harness that lists each check.
-    A harness PASS already requires every frozen case reported ok, none ignored and none missing."""
+INVARIANT_JOIN_SPEC = {
+    "FOS-INV-01": dict(
+        owner="GOV.02",
+        embedding="Static",
+        required_lanes=(gov02.LANE,),
+        required_seed_controls=(
+            "gov02_e2e_harness_passes_all_cases",
+            "gov02:seeded-registry-and-unsafe-ledger",
+        ),
+        models=(),
+    ),
+    "FOS-INV-02": dict(
+        owner="NUC.01",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-lt0-revived-rights-and-obsolete-gen-4096",
+            "fos-lt0-revived-rights-and-obsolete-gen-16384",
+            "nuc-diff:Authority",
+            "nuc-diff:WrongGranule",
+        ),
+        models=("M2",),
+    ),
+    "FOS-INV-03": dict(
+        owner="NUC.01",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-lt0-revived-rights-and-obsolete-gen-4096",
+            "fos-lt0-revived-rights-and-obsolete-gen-16384",
+            "nuc-diff:Rights",
+        ),
+        models=("M2",),
+    ),
+    "FOS-INV-04": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-ofj-quiescence-and-obligation-linearity-4096",
+            "fos-ofj-quiescence-and-obligation-linearity-16384",
+            "nuc-diff:Quiescence",
+        ),
+        models=("M1",),
+    ),
+    "FOS-INV-05": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-vfw-omitted-retained-mapping-4096",
+            "fos-vfw-omitted-retained-mapping-16384",
+            "nuc-diff:Ownership",
+        ),
+        models=(),
+    ),
+    "FOS-INV-06": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-ofj-quiescence-and-obligation-linearity-4096",
+            "fos-ofj-quiescence-and-obligation-linearity-16384",
+            "nuc-diff:ObligationLeaked",
+        ),
+        models=("M1",),
+    ),
+    "FOS-INV-07": dict(
+        owner="NUC.02",
+        embedding="Simulated",
+        required_lanes=(lab04.OBLIGATION, nuc_diff.OBLIGATION),
+        required_seed_controls=(
+            "fos-1iq-double-refund-4096",
+            "fos-1iq-double-refund-16384",
+            "nuc-diff:Budget",
+            "nuc-diff:neg-drop-last-op-matching-digest",
+        ),
+        models=("M1",),
+    ),
+    "FOS-INV-09": dict(
+        owner="LAB.02",
+        embedding="Simulated",
+        required_lanes=(LAB02_LANE,),
+        required_seed_controls=(
+            "budget_deadlines_and_cleanup_replay_across_processes",
+            "replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets",
+            "lab02:fresh-seeds",
+        ),
+        models=(),
+    ),
+}
+
+
+def _sha_if_file(path):
+    return sha(path) if path.is_file() else "MISSING"
+
+
+def _extract_receipt_index(expected, report):
+    """Map receipt target -> receipt dict while flagging malformed, duplicate, or stale receipts."""
+    if not isinstance(report, dict) or not isinstance(report.get("receipts"), list):
+        return {}, None
+    by_target = {}
+    commands = expected.get("commands", {})
+    for rcpt in report["receipts"]:
+        if not isinstance(rcpt, dict) or set(rcpt) != {"target", "binding", "log", "exit"}:
+            return {}, "malformed_receipt"
+        target = rcpt["target"]
+        if target in by_target:
+            return {}, f"repeated_receipt:{target}"
+        if commands and target not in commands:
+            return {}, f"foreign_receipt:{target}"
+        rc, log = rcpt["exit"], rcpt["log"]
+        if not ((rc is None or type(rc) is int) and isinstance(log, str)):
+            return {}, f"malformed_receipt_output:{target}"
+        if rcpt["binding"] != binding(expected, target, rc, log):
+            return {}, f"stale_receipt_binding:{target}"
+        by_target[target] = rcpt
+    return by_target, None
+
+
+def _parse_harness_test_outcomes(log, harnesses, target_fixture):
+    """Parse raw Rust terminal lines scoped strictly to `target_fixture` using the same
+    ordinal banner/block pairing as `tests()` (handling RCH stdout/stderr multiplexing)."""
+    if not isinstance(log, str):
+        return {}
+    banners = []
+    blocks = []
+    current = None
+    for raw in log.splitlines():
+        line = raw.strip()
+        if line.startswith("Doc-tests "):
+            banners.append(line)
+        elif line.startswith("Running "):
+            m = re.fullmatch(r"Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)", line)
+            banners.append(" ".join(m.groups()) if m else "?")
+        elif re.fullmatch(r"running (\d+) tests?", line):
+            current = []
+        elif case := re.fullmatch(r"test (.+) \.\.\. (ok|FAILED|ignored.*)", line):
+            if current is not None:
+                state = "ignored" if case[2].startswith("ignored") else case[2]
+                current.append((case[1], state))
+        elif line.startswith("test result: "):
+            if current is not None:
+                blocks.append(current)
+                current = None
+    outcomes = {}
+    for banner, cases in zip(banners, blocks):
+        if harnesses.get(banner) != target_fixture:
+            continue
+        for name, state in cases:
+            outcomes.setdefault(name, []).append(state)
+    # Also surface ignored/FAILED from a truncated in-progress block, never crediting `ok`.
+    if current is not None and len(blocks) < len(banners):
+        if harnesses.get(banners[len(blocks)]) == target_fixture:
+            for name, state in current:
+                if state in ("ignored", "FAILED"):
+                    outcomes.setdefault(name, []).append(state)
+    return outcomes
+
+
+def _parse_g0_static_rows(receipt):
+    """Extract per-invariant static rows and digest from an Appendix C receipt log."""
+    rows = {}
+    invariants_sha = None
+    if not receipt:
+        return rows, invariants_sha
+    for line in receipt["log"].splitlines():
+        if line.startswith(g0_inv.ROW_PREFIX):
+            try:
+                obj = decode(line[len(g0_inv.ROW_PREFIX):])
+            except ValueError:
+                continue
+            case_id = obj.get("case")
+            if isinstance(case_id, str) and case_id.startswith("inv-"):
+                rows[case_id.removeprefix("inv-")] = obj
+        elif line.startswith(g0_inv.SUMMARY_PREFIX):
+            try:
+                obj = decode(line[len(g0_inv.SUMMARY_PREFIX):])
+            except ValueError:
+                continue
+            digest = obj.get("invariants_sha256")
+            if isinstance(digest, str):
+                invariants_sha = digest
+    return rows, invariants_sha
+
+
+def _parse_prefixed_rows(receipt, prefix):
+    rows = []
+    if not receipt:
+        return rows
+    for line in receipt["log"].splitlines():
+        if line.startswith(prefix):
+            try:
+                obj = decode(line[len(prefix):])
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    return rows
+
+
+def _reconcile_lab10_m1_m2(expected, results, receipt_by_target):
+    """Reconcile due G0 models (M1, M2) and publication receipts with LAB.10 separately.
+
+    Bounded readiness fixtures and pending manifest rows NEVER satisfy external formal
+    proof requirements (`bounded_cannot_replace_external=True`).
+    """
+    lanes = expected.get("subjects", {})
+    lab10_lane = lanes.get(LAB10_LANE)
+    manifest_path = ROOT / "registries/proof_manifest.toml"
+    manifest_sha = _sha_if_file(manifest_path)
+    first_diff = None
+    models_out = {}
+
+    if not manifest_path.is_file():
+        return dict(
+            bounded_lane=LAB10_LANE,
+            bounded_verdict=FAIL,
+            external_proof_verdict=FAIL,
+            bounded_cannot_replace_external=True,
+            publication_reconciled=False,
+            proof_manifest_sha256=manifest_sha,
+            models={},
+            first_difference="missing_proof_manifest",
+        )
+    try:
+        doc = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return dict(
+            bounded_lane=LAB10_LANE,
+            bounded_verdict=FAIL,
+            external_proof_verdict=FAIL,
+            bounded_cannot_replace_external=True,
+            publication_reconciled=False,
+            proof_manifest_sha256=manifest_sha,
+            models={},
+            first_difference="malformed_proof_manifest",
+        )
+    entries = {
+        m.get("id"): m for m in doc.get("models", [])
+        if isinstance(m, dict) and isinstance(m.get("id"), str)
+    }
+    manifest_valid = True
+    external_statuses = []
+    for mid, spec in g0_inv.G0_MODELS.items():
+        row = entries.get(mid)
+        if not row:
+            manifest_valid = False
+            first_diff = first_diff or f"proof_manifest_missing_model:{mid}"
+            models_out[mid] = dict(status="missing", external_proof_verdict=FAIL)
+            continue
+        rstatus = row.get("receipt_status")
+        if (
+            row.get("owner") != spec["owner"]
+            or row.get("task") != spec["task"]
+            or row.get("due_gate") != spec["due_gate"]
+            or row.get("tool") != spec["tool"]
+            or row.get("invariants") != list(spec["invariants"])
+            or rstatus not in ("pending", "passed", "failed")
+        ):
+            manifest_valid = False
+            first_diff = first_diff or f"proof_manifest_mismatch:{mid}"
+            models_out[mid] = dict(
+                owner=row.get("owner"),
+                due_gate=row.get("due_gate"),
+                invariants=row.get("invariants"),
+                manifest_receipt_status=rstatus,
+                external_proof_verdict=FAIL,
+                bounded_cannot_replace_external=True,
+            )
+            continue
+        ext_v = FAIL if rstatus == "failed" else (MISSING if rstatus == "pending" else PASS)
+        external_statuses.append(ext_v)
+        models_out[mid] = dict(
+            owner=spec["owner"],
+            due_gate=spec["due_gate"],
+            invariants=list(spec["invariants"]),
+            manifest_receipt_status=rstatus,
+            external_proof_verdict=ext_v,
+            bounded_cannot_replace_external=True,
+        )
+
+    expected_lab10 = FROZEN_OBLIGATIONS[LAB10_LANE]
+    lane_meta_ok = (
+        isinstance(lab10_lane, dict)
+        and lab10_lane.get("embedding") == expected_lab10["embedding"]
+        and lab10_lane.get("target") == expected_lab10["target"]
+        and lab10_lane.get("kind") == expected_lab10["kind"]
+    )
+    if not lane_meta_ok:
+        first_diff = first_diff or f"invalid_lane_binding:{LAB10_LANE}"
+
+    lab10_res = results.get(LAB10_LANE, MISSING)
+    lab10_rcpt = receipt_by_target.get(LAB10_LANE)
+    pub_cases = ("fos-lkr-wm-release-acquire-clean", "fos-lkr-wm-release-relaxed-stale-witness")
+    model_cases = {
+        "M1": ("fos-9me-m1-clean", "fos-9me-m1-premature-close-mutant", "fos-9me-m1-duplicate-settle-mutant"),
+        "M2": ("fos-eo8-m2-clean", "fos-eo8-m2-amplify-on-transfer-mutant", "fos-eo8-m2-accept-stale-gen-mutant"),
+    }
+    pub_reconciled = (lab10_res == PASS)
+    if lab10_rcpt is not None and lab10_res == PASS:
+        seen_lab10 = {
+            r.get("case"): r for r in _parse_prefixed_rows(lab10_rcpt, "row=lab10 ")
+            if isinstance(r.get("case"), str)
+        }
+        missing_pub = [c for c in pub_cases if seen_lab10.get(c, {}).get("status") != "passed"]
+        if missing_pub:
+            pub_reconciled = False
+            first_diff = first_diff or f"lab10_publication_missing:{missing_pub[0]}"
+        for mid, req_cases in model_cases.items():
+            missing_m = [c for c in req_cases if seen_lab10.get(c, {}).get("status") != "passed"]
+            if missing_m:
+                pub_reconciled = False
+                first_diff = first_diff or f"lab10_model_case_missing:{mid}:{missing_m[0]}"
+
+    if not manifest_valid or not lane_meta_ok or lab10_res == FAIL or (lab10_res == PASS and not pub_reconciled):
+        bounded_v = FAIL
+        first_diff = first_diff or f"bounded_lane_failed:{LAB10_LANE}"
+    elif lab10_res == MISSING:
+        bounded_v = MISSING
+        first_diff = first_diff or f"bounded_lane_unrun:{LAB10_LANE}"
+    else:
+        bounded_v = PASS
+
+    ext_overall = (
+        FAIL if (not manifest_valid or FAIL in external_statuses)
+        else MISSING if (not external_statuses or MISSING in external_statuses)
+        else PASS
+    )
+    return dict(
+        bounded_lane=LAB10_LANE,
+        bounded_verdict=bounded_v,
+        external_proof_verdict=ext_overall,
+        bounded_cannot_replace_external=True,
+        publication_reconciled=pub_reconciled,
+        proof_manifest_sha256=manifest_sha,
+        models=models_out,
+        first_difference=first_diff,
+    )
+
+
+def invariant_execution_audit(expected, results, report=None):
+    """fos-z4qz1.1: independently join all 8 G0 Appendix C invariants (`FOS-INV-01`..`07`, `09`)
+    to executed bound harnesses, raw terminal outcomes, seeded-fault product lanes, and
+    separate M1/M2 LAB.10 reconciliation.
+
+    Returns a deterministic dict with per-invariant audit `rows`, `summary`, and `overall_verdict`.
+    Static-only and staged evidence NEVER earn promotion credit (`promotion_credit=False`).
+    """
+    lanes = expected.get("subjects", {})
+    tree = str(expected.get("tree", ""))
+    run = str(expected.get("run", ""))
+    mode = str(expected.get("mode", ""))
+    staged_present = STAGED_OBLIGATION_NAME in lanes
+    replay_cmd = f"bash scripts/check.sh --verify {run}.json" if run else g0_inv.REPLAY_CMD
+
+    receipt_by_target, receipt_err = _extract_receipt_index(expected, report)
+    static_rcpt = receipt_by_target.get(g0_inv.OBLIGATION)
+    static_rows, static_inv_sha = _parse_g0_static_rows(static_rcpt)
+
+    # Determine old (static-only) disposition without mutating `results`.
+    if report is not None:
+        if static_rcpt is None:
+            static_overall = MISSING
+        elif g0_inv.OBLIGATION in lanes and lanes[g0_inv.OBLIGATION].get("checker") == g0_inv.CHECKER:
+            static_overall = g0_inv.judge(
+                static_rcpt["log"], static_rcpt["exit"], expected, lanes[g0_inv.OBLIGATION]
+            )
+        else:
+            static_overall = FAIL
+    else:
+        static_overall = PASS
+
+    # Index reviewed harnesses and their producer command + banner map.
     listed = {}
+    harness_producer = {}
     for fixture, row in expected.get("fixtures", {}).items():
         if fixture in TARGETS:
+            harness_producer[fixture] = ("cargo-test", expected.get("harnesses", {}))
             for case in row["cases"]:
                 listed.setdefault(case, []).append((fixture, "crates/" + TARGETS[fixture][0]))
     for crate, row in expected.get("isolated", {}).items():
@@ -2766,17 +3138,319 @@ def invariant_executions(expected, results):
             for banner, fixture in row["harnesses"].items() if fixture
         }
         for fixture, frozen in row["fixtures"].items():
+            harness_producer[fixture] = (f"{crate}-test", row["harnesses"])
             for case in frozen["cases"]:
                 listed.setdefault(case, []).append((fixture, f"/{crate}/{sources.get(fixture)}"))
-    verdicts = []
-    for meta in g0_inv.G0_INVARIANTS.values():
+
+    # Parse raw terminal outcomes per bound harness when receipts are present.
+    harness_terminal = {}
+    if receipt_by_target:
+        for fixture, (prod_cmd, hmap) in harness_producer.items():
+            rcpt = receipt_by_target.get(prod_cmd)
+            if rcpt is not None:
+                harness_terminal[fixture] = _parse_harness_test_outcomes(rcpt["log"], hmap, fixture)
+
+    # Parse seeded-fault rows from product lanes when receipts are present.
+    lab04_rows = {
+        r.get("case"): r for r in _parse_prefixed_rows(receipt_by_target.get(lab04.OBLIGATION), lab04.ROW_PREFIX)
+        if isinstance(r.get("case"), str)
+    }
+    nuc_diff_rows = {
+        r.get("case"): r for r in _parse_prefixed_rows(receipt_by_target.get(nuc_diff.OBLIGATION), nuc_diff.ROW_PREFIX)
+        if isinstance(r.get("case"), str)
+    }
+
+    tool_digests = dict(
+        landing_gate_py=_sha_if_file(ROOT / "scripts/landing_gate.py"),
+        g0_invariants_evidence_py=_sha_if_file(ROOT / "scripts/g0_invariants_evidence.py"),
+        cargo_lock=str(expected.get("lock", "")),
+    )
+    input_digests = dict(
+        g0_invariants_fixture=g0_inv.fixture_digest(ROOT),
+        invariants_toml=_sha_if_file(ROOT / "registries/invariants.toml"),
+        proof_manifest_toml=_sha_if_file(ROOT / "registries/proof_manifest.toml"),
+        invariants_sha256=static_inv_sha or "UNRUN",
+    )
+
+    m1_m2 = _reconcile_lab10_m1_m2(expected, results, receipt_by_target)
+
+    rows = []
+    verdicts_all = []
+    first_overall_diff = receipt_err
+
+    for inv_id, meta in g0_inv.G0_INVARIANTS.items():
+        spec = INVARIANT_JOIN_SPEC[inv_id]
+        static_row = static_rows.get(inv_id)
+        declared_checks = len(meta["checks"])
+        static_obs_checks = (
+            static_row.get("executed_checks") if isinstance(static_row, dict) else (declared_checks if report is None else 0)
+        )
+        old_disp = (
+            static_row.get("verdict") if isinstance(static_row, dict)
+            else (PASS if static_overall == PASS else static_overall)
+        )
+        if old_disp == "withheld":
+            old_disp = MISSING
+
+        inv_verdicts = []
+        first_diff = receipt_err
+        if receipt_err is not None:
+            inv_verdicts.append(FAIL)
+        if static_overall == FAIL:
+            inv_verdicts.append(FAIL)
+            first_diff = first_diff or "static_inventory_failed"
+        elif static_overall == MISSING:
+            inv_verdicts.append(MISSING)
+            first_diff = first_diff or "static_inventory_unrun"
+
+        bound_harnesses = []
+        terminal_ok_count = 0
+        ignored_count = 0
         for source, test in meta["checks"]:
             owners = listed.get(test, [])
-            # Absent from every reviewed inventory, listed twice, or under another file: a bad binding.
-            if len(owners) != 1 or not source.endswith(owners[0][1]):
-                return FAIL
-            verdicts.append(results.get(owners[0][0], MISSING))
-    return FAIL if FAIL in verdicts else MISSING if MISSING in verdicts else PASS
+            if len(owners) == 0:
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"invalid_binding:unlisted:{test}"
+                continue
+            if len(owners) > 1:
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"invalid_binding:duplicate:{test}"
+                continue
+            fixture_name, bound_src = owners[0]
+            if not source.endswith(bound_src):
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"invalid_binding:other_file:{test}:{bound_src}"
+                continue
+            bound_harnesses.append(fixture_name)
+            hv = results.get(fixture_name, MISSING)
+            raw_states = (
+                harness_terminal[fixture_name].get(test, [])
+                if (report is not None and fixture_name in harness_terminal)
+                else None
+            )
+            if raw_states is not None and "ignored" in raw_states:
+                ignored_count += raw_states.count("ignored")
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"ignored_bound_test:{fixture_name}:{test}"
+            elif raw_states is not None and "FAILED" in raw_states:
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"failed_bound_test:{fixture_name}:{test}"
+            elif hv == FAIL:
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"bound_harness_failed:{fixture_name}"
+            elif hv == MISSING:
+                inv_verdicts.append(MISSING)
+                first_diff = first_diff or f"bound_harness_unrun:{fixture_name}"
+            elif raw_states is not None:
+                if raw_states != ["ok"]:
+                    inv_verdicts.append(FAIL)
+                    first_diff = first_diff or f"missing_or_failed_terminal_test:{fixture_name}:{test}"
+                else:
+                    terminal_ok_count += 1
+                    inv_verdicts.append(PASS)
+            elif report is not None:
+                # Harness marked PASS without a raw receipt in report: refuse unbacked credit.
+                inv_verdicts.append(FAIL)
+                first_diff = first_diff or f"missing_raw_harness_receipt:{fixture_name}"
+            else:
+                terminal_ok_count += 1
+                inv_verdicts.append(PASS)
+
+        # Verify required product / seeded-fault lanes and their (embedding, target) bindings.
+        lane_verdicts = {}
+        for lane_name in spec["required_lanes"]:
+            lane_row = lanes.get(lane_name)
+            want_ob = FROZEN_OBLIGATIONS.get(lane_name)
+            if not isinstance(lane_row, dict) or not isinstance(want_ob, dict):
+                inv_verdicts.append(FAIL)
+                lane_verdicts[lane_name] = FAIL
+                first_diff = first_diff or f"missing_required_lane:{lane_name}"
+                continue
+            if (
+                lane_row.get("embedding") != want_ob["embedding"]
+                or lane_row.get("target") != want_ob["target"]
+            ):
+                inv_verdicts.append(FAIL)
+                lane_verdicts[lane_name] = FAIL
+                first_diff = first_diff or f"wrong_target_or_embedding:{lane_name}"
+                continue
+            lv = results.get(lane_name, MISSING)
+            lane_verdicts[lane_name] = lv
+            inv_verdicts.append(lv)
+            if lv == FAIL:
+                first_diff = first_diff or f"product_lane_failed:{lane_name}"
+            elif lv == MISSING:
+                first_diff = first_diff or f"product_lane_unrun:{lane_name}"
+
+        # Reconcile M1/M2 due models separately without conflating bounded with external proofs.
+        for mid in spec["models"]:
+            bv = m1_m2["bounded_verdict"]
+            inv_verdicts.append(bv)
+            if bv == FAIL:
+                first_diff = first_diff or f"m1_m2_reconciliation_failed:{mid}:{m1_m2['first_difference']}"
+            elif bv == MISSING:
+                first_diff = first_diff or f"m1_m2_bounded_unrun:{mid}"
+
+        # Compute per-control expected vs observed seed outcomes independently of upstream
+        # summaries when raw product receipts are available.
+        observed_seeds = {}
+        has_lab04_rcpt = lab04.OBLIGATION in receipt_by_target
+        has_nuc_rcpt = nuc_diff.OBLIGATION in receipt_by_target
+        nuc_4k = nuc_diff_rows.get("objects-v1-4k-16384-seeds")
+        nuc_16k = nuc_diff_rows.get("objects-v1-16k-16384-seeds")
+        nuc_campaigns_ok = (
+            isinstance(nuc_4k, dict) and isinstance(nuc_16k, dict)
+            and nuc_4k.get("matched") is True and nuc_16k.get("matched") is True
+            and nuc_4k.get("page_size") == 4096 and nuc_16k.get("page_size") == 16384
+            and nuc_4k.get("observed_ops") == nuc_diff.FULL_OPS_PER_GRANULE
+            and nuc_16k.get("observed_ops") == nuc_diff.FULL_OPS_PER_GRANULE
+            and isinstance(nuc_4k.get("coverage_sha256"), str)
+            and isinstance(nuc_16k.get("coverage_sha256"), str)
+            and nuc_4k.get("coverage_sha256") != nuc_16k.get("coverage_sha256")
+        )
+        for ctrl in spec["required_seed_controls"]:
+            if ctrl.startswith("fos-"):
+                if ctrl in lab04_rows:
+                    r = lab04_rows[ctrl]
+                    ok = (r.get("matched") is True and r.get("is_sensitivity") is True)
+                    observed_seeds[ctrl] = PASS if ok else FAIL
+                    if not ok:
+                        inv_verdicts.append(FAIL)
+                        first_diff = first_diff or f"seed_control_failed:{ctrl}"
+                elif has_lab04_rcpt:
+                    observed_seeds[ctrl] = FAIL
+                    inv_verdicts.append(FAIL)
+                    first_diff = first_diff or f"missing_seed_control:{ctrl}"
+                else:
+                    observed_seeds[ctrl] = lane_verdicts.get(lab04.OBLIGATION, MISSING)
+            elif ctrl.startswith("nuc-diff:"):
+                token = ctrl.split(":", 1)[1]
+                if has_nuc_rcpt:
+                    if not nuc_campaigns_ok:
+                        observed_seeds[ctrl] = FAIL
+                        inv_verdicts.append(FAIL)
+                        first_diff = first_diff or f"nuc_diff_campaign_invalid:{ctrl}"
+                    elif token == "neg-drop-last-op-matching-digest":
+                        r = nuc_diff_rows.get(token)
+                        ok = bool(r and r.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
+                        observed_seeds[ctrl] = PASS if ok else FAIL
+                        if not ok:
+                            inv_verdicts.append(FAIL)
+                            first_diff = first_diff or f"seed_control_failed:{ctrl}"
+                    elif token == "ObligationLeaked":
+                        fg = nuc_diff_rows.get("funded-guests-grace-and-leak-oracle")
+                        ok = bool(fg and fg.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
+                        observed_seeds[ctrl] = PASS if ok else FAIL
+                        if not ok:
+                            inv_verdicts.append(FAIL)
+                            first_diff = first_diff or f"seed_control_failed:{ctrl}"
+                    else:
+                        hw = nuc_diff_rows.get("hand-worked-two-granule-and-7-faults")
+                        ok = bool(hw and hw.get("matched") is True and lane_verdicts.get(nuc_diff.OBLIGATION) == PASS)
+                        observed_seeds[ctrl] = PASS if ok else FAIL
+                        if not ok:
+                            inv_verdicts.append(FAIL)
+                            first_diff = first_diff or f"seed_control_failed:{ctrl}"
+                else:
+                    observed_seeds[ctrl] = lane_verdicts.get(nuc_diff.OBLIGATION, MISSING)
+            elif ctrl == "gov02:seeded-registry-and-unsafe-ledger":
+                observed_seeds[ctrl] = lane_verdicts.get(gov02.LANE, MISSING)
+            elif ctrl == "lab02:fresh-seeds":
+                observed_seeds[ctrl] = lane_verdicts.get(LAB02_LANE, MISSING)
+            else:
+                # Bound Rust test control (e.g. gov02_e2e or replay test name).
+                owners = listed.get(ctrl, [])
+                if len(owners) == 1:
+                    fn = owners[0][0]
+                    if report is not None and fn in harness_terminal:
+                        st = harness_terminal[fn].get(ctrl, [])
+                        observed_seeds[ctrl] = PASS if st == ["ok"] else (FAIL if st else results.get(fn, MISSING))
+                    else:
+                        observed_seeds[ctrl] = results.get(fn, MISSING)
+                else:
+                    observed_seeds[ctrl] = FAIL
+
+        new_disp = FAIL if FAIL in inv_verdicts else MISSING if MISSING in inv_verdicts else PASS
+        verdicts_all.append(new_disp)
+        if first_overall_diff is None and first_diff is not None:
+            first_overall_diff = f"{inv_id}:{first_diff}"
+
+        rows.append(dict(
+            invariant=inv_id,
+            subject=dict(
+                owner=spec["owner"],
+                checker=meta["checker"],
+                bound_harnesses=sorted(set(bound_harnesses)),
+                required_lanes=list(spec["required_lanes"]),
+                models=list(spec["models"]),
+            ),
+            embedding=spec["embedding"],
+            target=[FROZEN_OBLIGATIONS[ln]["target"] for ln in spec["required_lanes"] if ln in FROZEN_OBLIGATIONS],
+            source_coverage=dict(
+                declared_checks=declared_checks,
+                static_observed_checks=static_obs_checks,
+                static_verdict=old_disp,
+            ),
+            terminal_count=terminal_ok_count,
+            expected_terminal_count=declared_checks,
+            ignored_count=ignored_count,
+            expected_seed_outcomes=list(spec["required_seed_controls"]),
+            observed_seed_outcomes=observed_seeds,
+            first_difference=first_diff,
+            tree=tree,
+            run=run,
+            mode=mode,
+            tool_digests=tool_digests,
+            input_digests=input_digests,
+            replay_cmd=replay_cmd,
+            old_disposition=old_disp,
+            new_disposition=new_disp,
+            promotion_credit=False,
+        ))
+
+    if m1_m2["bounded_verdict"] == FAIL:
+        verdicts_all.append(FAIL)
+        first_overall_diff = first_overall_diff or f"LAB.10:{m1_m2['first_difference']}"
+    elif m1_m2["bounded_verdict"] == MISSING:
+        verdicts_all.append(MISSING)
+        first_overall_diff = first_overall_diff or f"LAB.10:{m1_m2['first_difference']}"
+
+    overall = FAIL if FAIL in verdicts_all else MISSING if MISSING in verdicts_all else PASS
+    can_promote = (mode == "committed" and not staged_present and overall == PASS)
+    for r in rows:
+        r["promotion_credit"] = bool(can_promote and r["new_disposition"] == PASS)
+
+    counts = Counter(r["new_disposition"] for r in rows)
+    summary = dict(
+        obligation=g0_inv.OBLIGATION,
+        tree=tree,
+        run=run,
+        mode=mode,
+        old_disposition=static_overall,
+        new_disposition=overall,
+        overall_verdict=overall,
+        promotion_credit=can_promote,
+        totals=dict(
+            expected=len(rows),
+            passed=counts[PASS],
+            failed=counts[FAIL],
+            did_not_run=counts[MISSING],
+        ),
+        m1_m2_reconciliation=m1_m2,
+        first_difference=first_overall_diff,
+        tool_digests=tool_digests,
+        input_digests=input_digests,
+        replay_cmd=replay_cmd,
+    )
+    return dict(rows=rows, summary=summary, overall_verdict=overall)
+
+
+def invariant_executions(expected, results, report=None):
+    """fos-z4qz1.1: the Appendix C rows show each bound check exists in the tree. The obligation
+    passes only if this run also executed and passed every bound frozen harness, its raw
+    terminal checks, its required seeded-fault product lanes, and separate M1/M2 LAB.10
+    reconciliation."""
+    return invariant_execution_audit(expected, results, report=report)["overall_verdict"]
 
 
 def lab11_executions(expected, results):
@@ -3106,12 +3780,12 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         suite = {isa: lane for lane, isa in frame.LANES.items()}[arch]
         results[name] = rel_verdict(log, rc, expected, arch, efi.get(arch), rel01_builder,
                                     results.get(suite, MISSING), programs.get(arch))
-    if (results.get(g0_inv.OBLIGATION) == PASS
-            and lanes.get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
-        results[g0_inv.OBLIGATION] = invariant_executions(expected, results)
     if (results.get(nuc_diff.OBLIGATION) == PASS
             and lanes.get(nuc_diff.OBLIGATION, {}).get("checker") == nuc_diff.CHECKER):
         results[nuc_diff.OBLIGATION] = lab11_executions(expected, results)
+    if (results.get(g0_inv.OBLIGATION) == PASS
+            and lanes.get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
+        results[g0_inv.OBLIGATION] = invariant_executions(expected, results, report=report)
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():
@@ -3754,6 +4428,12 @@ def main():
         print(f"g0-specs cases={len(g0_spec.CASES)} passed={len(g0_spec.CASES)}")
     if results.get(g0_inv.OBLIGATION) == PASS:
         print(f"g0-invariants cases={len(g0_inv.CASES)} passed={len(g0_inv.CASES)}")
+    if (g0_inv.OBLIGATION in results
+            and manifest["subjects"].get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
+        inv_audit = invariant_execution_audit(manifest, results, report=report)
+        for inv_row in inv_audit["rows"]:
+            print("row=g0-invariant-join " + json.dumps(inv_row, sort_keys=True))
+        print("row=g0-invariant-join-summary " + json.dumps(inv_audit["summary"], sort_keys=True))
     if results.get(nuc_diff.OBLIGATION) == PASS:
         print(f"nuc-diff cases={len(nuc_diff.CASES)} passed={len(nuc_diff.CASES)}")
     if results.get(lab04.OBLIGATION) == PASS:
