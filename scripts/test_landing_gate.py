@@ -1,5 +1,6 @@
 """Run with python3 -B scripts/test_landing_gate.py."""
 import argparse
+import ast
 import copy
 import hashlib
 import itertools
@@ -1055,6 +1056,398 @@ class Landing(unittest.TestCase):
             self.assertNotIn(canary, ft_rec["log"])
             ft_rep = gate.decode(json.dumps(dict(manifest=ft_exp, receipts=[ft_rec])))
             self.assertEqual(gate.judge(ft_exp, ft_rep)[target], gate.FAIL)
+
+    def test_python_suite_discovery_and_authentic_new_case_invalidation(self):
+        # fos-4johf: independently derive GraftSpec's current methods from AST, verify the
+        # six ba8a5ac regression methods exist with docstrings, reject duplicate defs/low
+        # floors, and prove an authentic new test makes an older saved 26-test receipt incomplete.
+        graft_path = gate.ROOT / "scripts/test_graft_spec.py"
+        graft_src = graft_path.read_text(encoding="utf-8")
+        tree = ast.parse(graft_src, filename="scripts/test_graft_spec.py")
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GraftSpec")
+        derived = [
+            f.name for f in cls.body
+            if isinstance(f, ast.FunctionDef) and f.name.startswith("test_")
+        ]
+        documented = {
+            f.name for f in cls.body
+            if isinstance(f, ast.FunctionDef) and f.name.startswith("test_")
+            and ast.get_docstring(f)
+        }
+        ba8a5ac_six = {
+            "test_compiled_probe_is_clean_room_and_struct_free",
+            "test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence",
+            "test_census_rows_cover_every_assigned_syscall_per_isa",
+            "test_census_observation_rechecks_its_own_derivation",
+            "test_tier_boundaries_refusals_decoders_and_interface_requirements",
+            "test_fos_boot_consumes_only_generated_tables",
+        }
+        self.assertTrue(ba8a5ac_six <= documented)
+        frozen = gate.freeze_python()["graft-spec"]
+        self.assertEqual(frozen["cases"], derived)
+        self.assertEqual(frozen["fixture"], gate.sha(graft_path))
+        self.assertGreaterEqual(len(derived), 26)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            copied = root / "scripts/test_graft_spec.py"
+            copied.write_text(graft_src, encoding="utf-8")
+            with mock.patch.object(gate, "ROOT", root), mock.patch.dict(
+                gate.PYTHON_SUITES,
+                {"graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", len(derived))},
+                clear=True,
+            ):
+                base_fix = gate.freeze_python()["graft-spec"]
+                self.assertEqual(base_fix["cases"], derived)
+                old_log = (
+                    "".join(f"{m} (__main__.GraftSpec.{m}) ... ok\n" for m in derived)
+                    + f"Ran {len(derived)} tests in 0.100s\n\nOK\n"
+                )
+                self.assertEqual(gate.python_controls(base_fix, old_log), gate.PASS)
+
+                # Adding an authentic new test updates digest + cases and invalidates the old log.
+                copied.write_text(
+                    graft_src
+                    + "\n    def test_authentic_new_graft_control(self):\n"
+                    + "        '''New control added after saved report.'''\n"
+                    + "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                )
+                new_fix = gate.freeze_python()["graft-spec"]
+                self.assertNotEqual(new_fix["fixture"], base_fix["fixture"])
+                self.assertEqual(len(new_fix["cases"]), len(derived) + 1)
+                self.assertIn("test_authentic_new_graft_control", new_fix["cases"])
+                self.assertEqual(gate.python_controls(new_fix, old_log), gate.MISSING)
+
+                # Duplicate test method definition in source must fail closed at discovery.
+                dup_src = (
+                    "import unittest\n"
+                    "class GraftSpec(unittest.TestCase):\n"
+                    "    def test_dup(self): pass\n"
+                    "    def test_dup(self): pass\n"
+                )
+                copied.write_text(dup_src, encoding="utf-8")
+                with mock.patch.dict(
+                    gate.PYTHON_SUITES,
+                    {"graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 2)},
+                    clear=True,
+                ):
+                    with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+                        gate.freeze_python()
+
+                # Below floor or missing class fails closed at discovery.
+                copied.write_text(
+                    "import unittest\nclass GraftSpec(unittest.TestCase):\n    def test_one(self): pass\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+                    gate.freeze_python()
+                copied.write_text("import unittest\nclass Other(unittest.TestCase): pass\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+                    gate.freeze_python()
+
+    def test_python_receipt_sanitation_isolates_descriptions_stdout_and_canaries(self):
+        # fos-4johf: small suite exercising multiline docstring, 600+ char long description,
+        # unrelated test-shaped prints (stdout/stderr/fd2), subtest failure, duplicate line
+        # spoofing, skip reason, and secret-shaped canary across live runner and record().
+        canary = "FOS_SECRET_KEY_4JOHF_99887766"
+        long_desc = ("Long description line " + canary + " ") * 25
+        with tempfile.TemporaryDirectory() as td:
+            scripts_dir = Path(td) / "scripts"
+            scripts_dir.mkdir(parents=True)
+            suite_file = scripts_dir / "challenge_suite.py"
+            suite_file.write_text(
+                "import os, sys, unittest\n"
+                f"CANARY = {canary!r}\n"
+                "class ChallengeSuite(unittest.TestCase):\n"
+                "    def test_multiline_doc_and_spoof(self):\n"
+                "        '''First line of multiline docstring.\n"
+                f"        Second line carrying {canary}.\n"
+                "        test_spoofed (__main__.ChallengeSuite.test_spoofed) ... ok\n"
+                "        '''\n"
+                "        print(f'test_spoofed (__main__.ChallengeSuite.test_spoofed) ... ok {CANARY}')\n"
+                "        print('test_multiline_doc_and_spoof (__main__.ChallengeSuite.test_multiline_doc_and_spoof) ... ok')\n"
+                "        sys.stderr.write(f'test_spoofed (__main__.ChallengeSuite.test_spoofed) ... ok {CANARY}\\n')\n"
+                "        os.write(2, f'test_rawfd (__main__.ChallengeSuite.test_rawfd) ... ok {CANARY}\\n'.encode())\n"
+                "        self.assertEqual(2 + 2, 4)\n"
+                "    def test_long_description(self):\n"
+                f"        {long_desc!r}\n"
+                "        self.assertTrue(True)\n"
+                "    def test_subtest_failure(self):\n"
+                "        '''Docstring on method whose subtest fails.\n"
+                "        Second docstring line.\n"
+                "        '''\n"
+                "        with self.subTest(step='ok-part', token=CANARY):\n"
+                "            self.assertEqual(1, 1)\n"
+                "        with self.subTest(step='bad-part', token=CANARY, detail='x' * 500):\n"
+                "            self.fail(f'secret subtest failure {CANARY}')\n"
+                "        with self.subTest(step='second-bad', token=CANARY):\n"
+                "            self.fail(f'second subtest failure {CANARY}')\n"
+                "    def test_dynamic_skip(self):\n"
+                "        '''Docstring on dynamically skipped test.'''\n"
+                "        self.skipTest(f'skip reason {CANARY}')\n",
+                encoding="utf-8",
+            )
+
+            code = (
+                "import sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
+                "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
+                "sys.exit(g.run_python_suite(sys.argv[2:]))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", code, td, "scripts/challenge_suite.py", "ChallengeSuite"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+            )
+            err = proc.stderr.decode("utf-8")
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn(canary, err)
+            self.assertNotIn("test_spoofed", err)
+            self.assertNotIn("test_rawfd", err)
+            self.assertNotIn("Long description", err)
+            self.assertNotIn("First line of multiline", err)
+            self.assertNotIn("skip reason", err)
+
+            # Exactly one verdict line per method (no duplicate from two failing subtests!).
+            self.assertEqual(
+                err.splitlines(),
+                [
+                    "test_dynamic_skip (__main__.ChallengeSuite.test_dynamic_skip) ... skipped",
+                    "test_long_description (__main__.ChallengeSuite.test_long_description) ... ok",
+                    "test_multiline_doc_and_spoof (__main__.ChallengeSuite.test_multiline_doc_and_spoof) ... ok",
+                    "test_subtest_failure (__main__.ChallengeSuite.test_subtest_failure) ... FAIL",
+                    next(l for l in err.splitlines() if l.startswith("Ran 4 tests in ")),
+                    "",
+                    "FAILED",
+                ],
+            )
+
+            # record() independently strips raw tracebacks, skip reasons, assertion text, and canaries.
+            noisy_raw = (
+                err
+                + f"\nTraceback (most recent call last):\n  AssertionError: {canary}\n"
+                + f"FAILED (failures=1) {canary}\n"
+                + f"skipped {canary!r}\n"
+                + f"test_extra_noise {canary}\n"
+            )
+            rec = gate.record(self.expected, "runner-controls", proc.returncode, noisy_raw)
+            self.assertNotIn(canary, rec["log"])
+            self.assertNotIn("Traceback", rec["log"])
+            self.assertNotIn("skipped", rec["log"])
+            self.assertNotIn("FAILED", rec["log"])
+            self.assertEqual(
+                gate.UNIT_RESULT.findall(rec["log"]),
+                [
+                    ("test_long_description", "ChallengeSuite", "ok"),
+                    ("test_multiline_doc_and_spoof", "ChallengeSuite", "ok"),
+                    ("test_subtest_failure", "ChallengeSuite", "FAIL"),
+                ],
+            )
+            fix = dict(
+                checker="unittest",
+                suite="ChallengeSuite",
+                cases=[
+                    "test_dynamic_skip",
+                    "test_long_description",
+                    "test_multiline_doc_and_spoof",
+                    "test_subtest_failure",
+                ],
+            )
+            self.assertEqual(gate.python_controls(fix, rec["log"]), gate.FAIL)
+
+    def test_python_callback_framing_reproduces_counterexample_and_good_case(self):
+        # fos-4johf: compare old TextTestRunner(verbosity=2, descriptions=True) vs new
+        # --run-python-suite (_GateUnitResult, isolated stderr) on the same inputs, including
+        # documented passing tests, documented failing test + timeout, and malformed/spoofed cases.
+        canary = "FOS_FRAMING_CANARY_774411"
+        with tempfile.TemporaryDirectory() as td:
+            scripts_dir = Path(td) / "scripts"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "pair_suite.py").write_text(
+                "import time, unittest\n"
+                f"CANARY = {canary!r}\n"
+                "class DocGoodSuite(unittest.TestCase):\n"
+                "    def test_plain(self):\n"
+                "        self.assertEqual(1, 1)\n"
+                "    def test_doc_multiline(self):\n"
+                "        '''Multiline summary line.\n"
+                "        Second detail line.\n"
+                "        '''\n"
+                "        self.assertEqual(2, 2)\n"
+                "class DocFailInterruptSuite(unittest.TestCase):\n"
+                "    def test_doc_fails(self):\n"
+                "        '''Multiline docstring on a failing test.'''\n"
+                "        with self.subTest(secret=CANARY):\n"
+                "            self.fail(CANARY)\n"
+                "    def test_hangs(self):\n"
+                "        time.sleep(30)\n",
+                encoding="utf-8",
+            )
+
+            def run_old(suite_name, *, timeout=10):
+                code = (
+                    "import importlib.util, sys, unittest; "
+                    "spec = importlib.util.spec_from_file_location('__main__', sys.argv[1]); "
+                    "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                    "suite = unittest.defaultTestLoader.loadTestsFromTestCase(getattr(mod, sys.argv[2])); "
+                    "res = unittest.TextTestRunner(verbosity=2, descriptions=True).run(suite); "
+                    "sys.exit(0 if res.wasSuccessful() else 1)"
+                )
+                try:
+                    p = subprocess.run(
+                        [sys.executable, "-IB", "-c", code, str(scripts_dir / "pair_suite.py"), suite_name],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                    )
+                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
+                except subprocess.TimeoutExpired as exc:
+                    return None, (exc.stderr or b"").decode("utf-8", errors="replace") + "\nrunner timeout"
+
+            def run_new(suite_name, *, timeout=10):
+                code = (
+                    "import sys; from pathlib import Path; "
+                    f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
+                    "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
+                    "sys.exit(g.run_python_suite(sys.argv[2:]))"
+                )
+                try:
+                    p = subprocess.run(
+                        [sys.executable, "-B", "-c", code, td, "scripts/pair_suite.py", suite_name],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                    )
+                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
+                except subprocess.TimeoutExpired as exc:
+                    return None, (exc.stderr or b"").decode("utf-8", errors="replace") + "\nrunner timeout"
+
+            def judge_one(suite_name, cases, rc, raw_log):
+                sub = dict(checker="unittest", suite=suite_name, cases=cases)
+                exp = dict(self.expected, fixtures={}, commands={"runner-controls": ["python3"]},
+                           subjects={"runner-controls": sub})
+                rec = gate.record(exp, "runner-controls", rc, raw_log)
+                rep = gate.decode(json.dumps(dict(manifest=exp, receipts=[rec])))
+                return gate.judge(exp, rep)["runner-controls"], rec["log"]
+
+            # 1) Complete good case with multiline docstring: OLD drops test_doc_multiline -> MISSING; NEW -> PASS.
+            good_cases = ["test_doc_multiline", "test_plain"]
+            old_rc, old_log = run_old("DocGoodSuite")
+            new_rc, new_log = run_new("DocGoodSuite")
+            old_v, old_san = judge_one("DocGoodSuite", good_cases, old_rc, old_log)
+            new_v, new_san = judge_one("DocGoodSuite", good_cases, new_rc, new_log)
+            self.assertEqual((old_rc, old_v), (0, gate.MISSING))
+            self.assertEqual(len(gate.UNIT_RESULT.findall(old_san)), 1)
+            self.assertEqual((new_rc, new_v), (0, gate.PASS))
+            self.assertEqual(len(gate.UNIT_RESULT.findall(new_san)), 2)
+
+            # 2) Failing documented subtest followed by timeout: OLD drops failing line -> MISSING; NEW -> FAIL!
+            fail_cases = ["test_doc_fails", "test_hangs"]
+            old_frc, old_flog = run_old("DocFailInterruptSuite", timeout=1.0)
+            new_frc, new_flog = run_new("DocFailInterruptSuite", timeout=1.0)
+            old_fv, _ = judge_one("DocFailInterruptSuite", fail_cases, old_frc, old_flog)
+            new_fv, new_fsan = judge_one("DocFailInterruptSuite", fail_cases, new_frc, new_flog)
+            self.assertEqual(old_fv, gate.MISSING)
+            self.assertEqual(new_fv, gate.FAIL)
+            self.assertNotIn(canary, new_flog)
+            self.assertNotIn(canary, new_fsan)
+
+            # 3) Production CLI entrypoint command executes real scripts/test_security_spec.py cleanly.
+            prod_cmd = gate.python_suite_command("scripts/test_security_spec.py", "SecuritySpec")
+            p_prod = subprocess.run(prod_cmd, cwd=gate.ROOT, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, timeout=30)
+            self.assertEqual(p_prod.returncode, 0)
+            sec_fix = gate.freeze_python()["security-spec"]
+            sec_rec = gate.record(self.expected, "security-spec", p_prod.returncode, p_prod.stderr)
+            self.assertEqual(gate.python_controls(sec_fix, sec_rec["log"]), gate.PASS)
+
+    def test_python_three_state_aggregation_and_defect_controls(self):
+        # fos-4johf: independently verify every GraftSpec defect & acceptance comparison:
+        # drop each documented test + duplicate another (count=26), wrong class, missing trailer,
+        # skipped case, misleading OK after FAIL, cutoff after FAIL vs cutoff before FAIL,
+        # duplicate extra line, and historical two-line counterexample.
+        graft_fix = gate.freeze_python()["graft-spec"]
+        graft_cases = graft_fix["cases"]
+        six_doc_methods = [
+            "test_census_observation_rechecks_its_own_derivation",
+            "test_census_rows_cover_every_assigned_syscall_per_isa",
+            "test_compiled_probe_is_clean_room_and_struct_free",
+            "test_fos_boot_consumes_only_generated_tables",
+            "test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence",
+            "test_tier_boundaries_refusals_decoders_and_interface_requirements",
+        ]
+        self.assertTrue(set(six_doc_methods) <= set(graft_cases))
+        plain_method = next(m for m in graft_cases if m not in six_doc_methods)
+
+        def line_for(method, cls="GraftSpec", status="ok"):
+            return f"{method} (__main__.{cls}.{method}) ... {status}\n"
+
+        good_log = (
+            "".join(line_for(m) for m in graft_cases)
+            + f"Ran {len(graft_cases)} tests in 0.250s\n\nOK\n"
+        )
+        expected = dict(
+            self.expected,
+            fixtures={},
+            commands={"graft-spec": gate.python_suite_command("scripts/test_graft_spec.py", "GraftSpec")},
+            subjects={"graft-spec": dict(graft_fix, checker="unittest")},
+        )
+
+        def eval_graft(raw_log, rc):
+            rec = gate.record(expected, "graft-spec", rc, raw_log)
+            rep = gate.decode(json.dumps(dict(manifest=expected, receipts=[rec])))
+            return gate.judge(expected, rep)["graft-spec"]
+
+        self.assertEqual(eval_graft(good_log, 0), gate.PASS)
+
+        # Drop each one of the six documented methods and repeat another to keep count fixed at 26.
+        for dropped in six_doc_methods:
+            swapped = (
+                "".join(line_for(plain_method if m == dropped else m) for m in graft_cases)
+                + f"Ran {len(graft_cases)} tests in 0.250s\n\nOK\n"
+            )
+            with self.subTest(dropped=dropped):
+                self.assertEqual(eval_graft(swapped, 0), gate.MISSING)
+
+        # Wrong class, missing trailers, skipped case, extra duplicate, old two-line counterexample.
+        old_two_line = (
+            "".join(
+                f"{m} (__main__.GraftSpec.{m})\ndocstring line ... ok\n"
+                if m in six_doc_methods else line_for(m)
+                for m in graft_cases
+            )
+            + f"Ran {len(graft_cases)} tests in 0.250s\n\nOK\n"
+        )
+        missing_cases = [
+            ("wrong-class", good_log.replace("GraftSpec", "SecuritySpec"), 0),
+            ("missing-ok-trailer", good_log.rsplit("\nOK\n", 1)[0] + "\n", 0),
+            ("missing-ran-trailer", "".join(line_for(m) for m in graft_cases) + "\nOK\n", 0),
+            ("skipped-case", good_log.replace(line_for(six_doc_methods[0]),
+                                              line_for(six_doc_methods[0], status="skipped"))
+                             .replace("\nOK\n", "\nOK (skipped=1)\n"), 0),
+            ("extra-duplicate", line_for(plain_method) + good_log, 0),
+            ("old-two-line-20-of-26", old_two_line, 0),
+            ("cutoff-before-failure", line_for(six_doc_methods[0]) + "runner timeout\n", None),
+        ]
+        for label, log_text, rc in missing_cases:
+            with self.subTest(case=label):
+                self.assertEqual(eval_graft(log_text, rc), gate.MISSING)
+
+        # Misleading OK after FAIL (rc=0) and cutoff after real FAIL (rc=None/124/-15) MUST stay FAIL.
+        misleading = line_for(six_doc_methods[0], status="FAIL") + good_log
+        self.assertEqual(eval_graft(misleading, 0), gate.FAIL)
+        for rc in (None, 124, -15):
+            cutoff_fail = (
+                line_for(plain_method)
+                + line_for(six_doc_methods[0], status="FAIL")
+                + f"{six_doc_methods[1]} (__main__.GraftSpec.{six_doc_methods[1]}) ... \nrunner timeout\n"
+            )
+            with self.subTest(cutoff_rc=rc):
+                self.assertEqual(eval_graft(cutoff_fail, rc), gate.FAIL)
+
+        # Three-state aggregate lattice: static pass + unrun lanes -> exit 2 (incomplete); any FAIL -> exit 1.
+        self.assertEqual(gate.verdict([gate.PASS, gate.MISSING]), 2)
+        self.assertEqual(gate.verdict([gate.PASS, gate.FAIL, gate.MISSING]), 1)
+        self.assertEqual(gate.verdict([gate.PASS, gate.PASS]), 0)
 
     def test_unconfirmed_rch_completion_did_not_run(self):
         # fos-xstdl: rch exits 1 when it keeps a job it lost contact with for recovery.

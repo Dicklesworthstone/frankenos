@@ -103,8 +103,10 @@ fn naps() -> std::io::Result<String> {
 }
 
 /// More than 2 MiB of numbers in the file itself, read-only: an xorshift
-/// sequence, made when this program is compiled (`fos-1njuo`).
-const TABLE_LEN: usize = 640 * 1024;
+/// sequence, made when this program is compiled (`fos-1njuo`). Only just
+/// more: every child of this program is this file again, read and hashed
+/// whole at each spawn (`fos-zmr0x`).
+const TABLE_LEN: usize = 528 * 1024;
 #[allow(long_running_const_eval)]
 static TABLE: [u32; TABLE_LEN] = {
     let mut table = [0; TABLE_LEN];
@@ -120,7 +122,9 @@ static TABLE: [u32; TABLE_LEN] = {
     table
 };
 /// Words of a heap allocation of more than 2 MiB.
-const HEAP_WORDS: usize = 400_000;
+const HEAP_WORDS: usize = 270_000;
+// Both stay above 2 MiB, or neither proves anything.
+const _: () = assert!(TABLE_LEN * 4 > 2 << 20 && HEAP_WORDS * 8 > 2 << 20);
 
 /// The sum of the table, and a hash of more than 2 MiB of heap that depends
 /// on every word of it, each word made from the table. The heap is all zero

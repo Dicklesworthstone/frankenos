@@ -29,6 +29,15 @@ CASES = {
     "failure-before-timeout": (1, "failed  runner-controls"),
     "empty": (2, "did not run  runner-controls"),
     "missing": (2, "did not run  security-spec"),
+    "graft-missing": (2, "did not run  graft-spec"),
+    "graft-drop-doc-and-duplicate": (2, "did not run  graft-spec"),
+    "graft-old-two-line": (2, "did not run  graft-spec"),
+    "graft-wrong-class": (2, "did not run  graft-spec"),
+    "graft-missing-trailer": (2, "did not run  graft-spec"),
+    "graft-skipped": (2, "did not run  graft-spec"),
+    "graft-fail-then-ok": (1, "failed  graft-spec"),
+    "graft-interrupted-failure": (1, "failed  graft-spec"),
+    "graft-new-case-invalidates-saved": (1, "foreign or incomplete manifest"),
     "spec-missing": (2, "did not run  spec-template"),
     "spec-zero": (2, "did not run  spec-template"),
     "spec-foreign": (2, "did not run  spec-template"),
@@ -98,6 +107,7 @@ BASELINES = {
     "failure-before-timeout": ("runner-controls",),
     "empty": ("runner-controls",),
     "missing": ("security-spec",),
+    **{name: ("graft-spec",) for name in CASES if name.startswith("graft-")},
     "spec-missing": ("spec-template",),
     "spec-zero": ("spec-template",),
     "spec-foreign": ("spec-template", "security-spec"),
@@ -154,6 +164,58 @@ time.sleep(30)
     return receipt["log"]
 
 
+def graft_interrupted_failure(manifest, canary):
+    """Run landing_gate.run_python_suite with a failing documented subtest then timeout."""
+    with tempfile.TemporaryDirectory() as td:
+        scripts_dir = Path(td) / "scripts"
+        scripts_dir.mkdir(parents=True)
+        long_desc = ("Long GraftSpec description " + canary + " ") * 20
+        (scripts_dir / "synth_graft.py").write_text(
+            "import os, sys, time, unittest\n"
+            f"CANARY = {canary!r}\n"
+            "class GraftSpec(unittest.TestCase):\n"
+            "    def test_compiled_probe_is_clean_room_and_struct_free(self):\n"
+            "        '''Multiline docstring on a failing GraftSpec method.\n"
+            f"        {long_desc}\n"
+            "        '''\n"
+            "        print(f'test_forged (__main__.GraftSpec.test_forged) ... ok {CANARY}', flush=True)\n"
+            "        sys.stderr.write(f'test_forged (__main__.GraftSpec.test_forged) ... ok {CANARY}\\n')\n"
+            "        os.write(2, f'test_rawfd (__main__.GraftSpec.test_rawfd) ... ok {CANARY}\\n'.encode())\n"
+            "        with self.subTest(secret=CANARY):\n"
+            "            self.fail(CANARY)\n"
+            "    def test_hangs_after_failure(self):\n"
+            "        time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        code = (
+            "import sys; from pathlib import Path; "
+            f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
+            "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
+            "sys.exit(g.run_python_suite(sys.argv[2:]))"
+        )
+        control = dict(
+            manifest,
+            commands={
+                "graft-spec": [
+                    sys.executable, "-B", "-c", code, td, "scripts/synth_graft.py", "GraftSpec",
+                ]
+            },
+        )
+        receipt, = gate.execute(control, [], timeout=3)["receipts"]
+    gate.require(
+        receipt["exit"] is None
+        and "runner timeout" in receipt["log"]
+        and "test_compiled_probe_is_clean_room_and_struct_free "
+            "(__main__.GraftSpec.test_compiled_probe_is_clean_room_and_struct_free) ... FAIL\n"
+            in receipt["log"]
+        and "test_forged" not in receipt["log"]
+        and "test_rawfd" not in receipt["log"]
+        and canary not in receipt["log"],
+        "interrupted graft-spec control missing or unredacted",
+    )
+    return receipt["log"]
+
+
 def variant(name, original, failure, canary):
     report = copy.deepcopy(original)
     manifest, rows = report["manifest"], report["receipts"]
@@ -174,6 +236,61 @@ def variant(name, original, failure, canary):
         replace("runner-controls", 0, "Ran 0 tests in 0.01s\nOK")
     elif name == "missing":
         rows.pop(by_name["security-spec"])
+    elif name == "graft-missing":
+        rows.pop(by_name["graft-spec"])
+    elif name.startswith("graft-"):
+        graft_log = rows[by_name["graft-spec"]]["log"]
+        doc_method = "test_compiled_probe_is_clean_room_and_struct_free"
+        doc_line = f"{doc_method} (__main__.GraftSpec.{doc_method}) ... ok"
+        other_method = "test_access_mode_sources_and_values_are_per_isa"
+        other_line = f"{other_method} (__main__.GraftSpec.{other_method}) ... ok"
+        gate.require(graft_log.count(doc_line) == 1 and graft_log.count(other_line) == 1,
+                     "missing expected graft-spec method line")
+        if name == "graft-drop-doc-and-duplicate":
+            replace("graft-spec", 0, graft_log.replace(doc_line, other_line, 1))
+        elif name == "graft-old-two-line":
+            six_doc = (
+                "test_compiled_probe_is_clean_room_and_struct_free",
+                "test_layout_probe_blocks_compiler_buffer_and_cross_libc_divergence",
+                "test_census_rows_cover_every_assigned_syscall_per_isa",
+                "test_census_observation_rechecks_its_own_derivation",
+                "test_tier_boundaries_refusals_decoders_and_interface_requirements",
+                "test_fos_boot_consumes_only_generated_tables",
+            )
+            mutated = graft_log
+            for m in six_doc:
+                old_l = f"{m} (__main__.GraftSpec.{m}) ... ok"
+                gate.require(mutated.count(old_l) == 1, f"missing documented graft-spec line {m}")
+                mutated = mutated.replace(old_l, f"{m} (__main__.GraftSpec.{m})\ndocstring summary ... ok", 1)
+            replace("graft-spec", 0, mutated)
+        elif name == "graft-wrong-class":
+            replace("graft-spec", 0, graft_log.replace("(__main__.GraftSpec.", "(__main__.SecuritySpec."))
+        elif name == "graft-missing-trailer":
+            lines = [ln for ln in graft_log.splitlines() if ln != "OK" and not ln.startswith("Ran ")]
+            replace("graft-spec", 0, "\n".join(lines))
+        elif name == "graft-skipped":
+            mutated = graft_log.replace(doc_line, doc_line.replace("... ok", "... skipped"), 1)
+            mutated = mutated.replace("\nOK", "\nOK (skipped=1)")
+            replace("graft-spec", 0, mutated)
+        elif name == "graft-fail-then-ok":
+            replace("graft-spec", 0, doc_line.replace("... ok", "... FAIL") + "\n" + graft_log)
+        elif name == "graft-interrupted-failure":
+            replace("graft-spec", None, graft_interrupted_failure(manifest, canary))
+        elif name == "graft-new-case-invalidates-saved":
+            # Simulate an older saved report from before one authentic test existed.
+            sub = manifest["subjects"]["graft-spec"]
+            sub["cases"] = [c for c in sub["cases"] if c != doc_method]
+            sub["fixture"] = hashlib.sha256(b"older-test-graft-spec").hexdigest()
+            old_lines = [ln for ln in graft_log.splitlines() if ln != doc_line]
+            old_log = "\n".join(old_lines).replace(
+                f"Ran {len(sub['cases']) + 1} tests", f"Ran {len(sub['cases'])} tests"
+            )
+            for idx, r in enumerate(rows):
+                rows[idx] = gate.record(
+                    manifest, r["target"],
+                    0 if r["target"] == "graft-spec" else r["exit"],
+                    old_log if r["target"] == "graft-spec" else r["log"],
+                )
     elif name == "spec-missing":
         rows.pop(by_name["spec-template"])
     elif name == "spec-zero":
@@ -509,6 +626,13 @@ def campaign(path):
                 elif name in ("spec-missing", "spec-zero", "spec-foreign"):
                     # Compare every other result, including the pending G0 obligations.
                     valid &= verdicts == ["did not run  spec-template" if line == "passed  spec-template"
+                                          else line for line in original_verdicts]
+                elif name in ("graft-missing", "graft-drop-doc-and-duplicate", "graft-old-two-line",
+                              "graft-wrong-class", "graft-missing-trailer", "graft-skipped"):
+                    valid &= verdicts == ["did not run  graft-spec" if line == "passed  graft-spec"
+                                          else line for line in original_verdicts]
+                elif name in ("graft-fail-then-ok", "graft-interrupted-failure"):
+                    valid &= verdicts == ["failed  graft-spec" if line == "passed  graft-spec"
                                           else line for line in original_verdicts]
                 if name == "mixed":
                     valid &= "did not run  check" in output and "passed  cargo-test" in output

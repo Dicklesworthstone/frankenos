@@ -1035,9 +1035,9 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 81),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 85),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
-    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 20),
+    "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
     # The default GOV.07 command also compiles for two targets. Keep the
     # independent generator controls runnable on a static-only preview.
     "graft-generator": ("scripts/test_gov07_e2e.py", "Gov07UnitControls", 8, "--unit"),
