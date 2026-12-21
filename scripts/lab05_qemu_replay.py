@@ -178,6 +178,22 @@ NEGATIVE_CONTROL_NAMES: tuple[str, ...] = (
 )
 
 
+def expected_drill_case_matrix() -> tuple[tuple[str, str], ...]:
+    """Independent 1 + 15 + 15 = 31 `(arch, case)` matrix required for complete LAB.05 promotion."""
+    rows: list[tuple[str, str]] = [("host-simulated", "old-lab05-simulated-regression")]
+    for arch in ("x86_64", "aarch64"):
+        rows.append((arch, f"lab05-{arch}-clean-control"))
+        rows.append((arch, f"lab05-{arch}-orig-boot-order-capture"))
+        rows.append((arch, f"lab05-{arch}-real-same-exit-decoy-rejected"))
+        rows.append((arch, f"lab05-{arch}-minimized-executable-and-simulated-regression"))
+        for neg in NEGATIVE_CONTROL_NAMES:
+            rows.append((arch, f"lab05-{arch}-neg-{neg}"))
+    return tuple(rows)
+
+
+EXPECTED_DRILL_CASES: tuple[tuple[str, str], ...] = expected_drill_case_matrix()
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -666,19 +682,36 @@ def reconcile_events_jsonl(
     events_path: Path,
     *,
     require_exact_tree: bool = True,
+    expected_run: str | None = None,
+    expected_tree: str | None = None,
+    expected_cases: tuple[tuple[str, str], ...] | list[tuple[str, str]] | None = EXPECTED_DRILL_CASES,
 ) -> dict[str, Any]:
     """Reconcile a persisted `events.jsonl` stream independently of host/guest wall-clock order.
 
-    Detects a truncated last line while preserving all earlier complete records, never synthesizes
-    a passing verdict from partial/unverified data, and preserves first-failure precedence.
+    Separates a readable prefix (kept useful for diagnosis without promotion) from a complete drill:
+    before granting promotion, requires the independently expected run and tree on every row,
+    contiguous `metadata_seq`, zero truncated/malformed/invalid-status rows, verified exact-tree
+    admission, and the exact expected `(arch, case)` multiset (default: 1 + 15 + 15 = 31 rows).
+    Preserves first-failure precedence even when later results are missing.
     """
+    exp_list = list(expected_cases) if expected_cases is not None else None
+    empty_missing = [f"{a}:{c}" for (a, c) in exp_list] if exp_list is not None else []
     if not events_path.is_file():
         return {
             "status": "did-not-run",
             "exit_code": 2,
             "complete_count": 0,
+            "expected_count": len(exp_list) if exp_list is not None else None,
             "truncated_tail": False,
+            "truncated_tail_bytes": 0,
             "interior_malformed_lines": [],
+            "invalid_status_rows": [],
+            "foreign_run_rows": [],
+            "foreign_tree_rows": [],
+            "missing_expected_cases": empty_missing,
+            "unexpected_or_duplicate_cases": [],
+            "case_multiset_valid": False if exp_list else True,
+            "run_tree_valid": False,
             "metadata_seq_valid": True,
             "wall_clock_monotonic": True,
             "first_recording_error": None,
@@ -697,8 +730,17 @@ def reconcile_events_jsonl(
             "status": "did-not-run",
             "exit_code": 2,
             "complete_count": 0,
+            "expected_count": len(exp_list) if exp_list is not None else None,
             "truncated_tail": False,
+            "truncated_tail_bytes": 0,
             "interior_malformed_lines": [],
+            "invalid_status_rows": [],
+            "foreign_run_rows": [],
+            "foreign_tree_rows": [],
+            "missing_expected_cases": empty_missing,
+            "unexpected_or_duplicate_cases": [],
+            "case_multiset_valid": False if exp_list else True,
+            "run_tree_valid": False,
             "metadata_seq_valid": True,
             "wall_clock_monotonic": True,
             "first_recording_error": None,
@@ -751,11 +793,17 @@ def reconcile_events_jsonl(
     passed_cases: list[str] = []
     failed_cases: list[str] = []
     did_not_run_cases: list[str] = []
+    invalid_status_rows: list[int] = []
+    foreign_run_rows: list[dict[str, Any]] = []
+    foreign_tree_rows: list[dict[str, Any]] = []
+    observed_runs: set[str] = set()
+    observed_trees: set[str] = set()
+    observed_case_pairs: list[tuple[str, str]] = []
     first_recording_error: dict[str, Any] | None = None
     first_failed_case: dict[str, Any] | None = None
     admissions: set[str] = set()
 
-    for rec in records:
+    for row_idx, rec in enumerate(records, start=1):
         seq = rec.get("metadata_seq")
         if type(seq) is not int or seq != expected_seq:
             metadata_seq_valid = False
@@ -771,7 +819,27 @@ def reconcile_events_jsonl(
         if isinstance(adm, str):
             admissions.add(adm)
 
+        rec_run = rec.get("run")
+        if isinstance(rec_run, str) and rec_run:
+            observed_runs.add(rec_run)
+        if expected_run is not None:
+            if rec_run != expected_run:
+                foreign_run_rows.append({"row": row_idx, "expected": expected_run, "observed": rec_run})
+        elif not (isinstance(rec_run, str) and rec_run):
+            foreign_run_rows.append({"row": row_idx, "expected": "<non-empty-run>", "observed": rec_run})
+
+        rec_tree = rec.get("tree")
+        if isinstance(rec_tree, str) and rec_tree:
+            observed_trees.add(rec_tree)
+        if expected_tree is not None:
+            if rec_tree != expected_tree:
+                foreign_tree_rows.append({"row": row_idx, "expected": expected_tree, "observed": rec_tree})
+        elif not (isinstance(rec_tree, str) and HEX40_RE.match(rec_tree)):
+            foreign_tree_rows.append({"row": row_idx, "expected": "<40-hex-tree>", "observed": rec_tree})
+
+        arch_name = str(rec.get("arch", ""))
         case_name = str(rec.get("case", ""))
+        observed_case_pairs.append((arch_name, case_name))
         st = rec.get("status")
         if st == "passed":
             passed_cases.append(case_name)
@@ -790,6 +858,8 @@ def reconcile_events_jsonl(
                 }
         elif st == "did-not-run":
             did_not_run_cases.append(case_name)
+        else:
+            invalid_status_rows.append(row_idx)
 
         ff = rec.get("first_failure")
         if (
@@ -812,6 +882,42 @@ def reconcile_events_jsonl(
                 "replay_symptom_only": False,
             }
 
+    if expected_run is None and len(observed_runs) > 1:
+        foreign_run_rows.append({"row": 0, "expected": "single_run_id", "observed": sorted(observed_runs)})
+    if expected_tree is None and len(observed_trees) > 1:
+        foreign_tree_rows.append({"row": 0, "expected": "single_tree", "observed": sorted(observed_trees)})
+    run_tree_valid = (
+        len(records) > 0
+        and not foreign_run_rows
+        and not foreign_tree_rows
+        and len(observed_runs) == 1
+        and len(observed_trees) == 1
+    )
+
+    missing_expected_cases: list[str] = []
+    unexpected_or_duplicate_cases: list[str] = []
+    case_multiset_valid = True
+    if exp_list is not None:
+        exp_counts: dict[tuple[str, str], int] = {}
+        for pair in exp_list:
+            exp_counts[pair] = exp_counts.get(pair, 0) + 1
+        obs_counts: dict[tuple[str, str], int] = {}
+        for pair in observed_case_pairs:
+            obs_counts[pair] = obs_counts.get(pair, 0) + 1
+        for pair, need in exp_counts.items():
+            got = obs_counts.get(pair, 0)
+            if got < need:
+                for _ in range(need - got):
+                    missing_expected_cases.append(f"{pair[0]}:{pair[1]}")
+            elif got > need:
+                for _ in range(got - need):
+                    unexpected_or_duplicate_cases.append(f"duplicate:{pair[0]}:{pair[1]}")
+        for pair, got in sorted(obs_counts.items()):
+            if pair not in exp_counts:
+                for _ in range(got):
+                    unexpected_or_duplicate_cases.append(f"unexpected:{pair[0]}:{pair[1]}")
+        case_multiset_valid = not missing_expected_cases and not unexpected_or_duplicate_cases
+
     if len(admissions) == 1:
         admission_state = next(iter(admissions))
     elif "refused" in admissions:
@@ -825,7 +931,10 @@ def reconcile_events_jsonl(
         admission_state == "verified"
         and not truncated_tail
         and not interior_malformed
+        and not invalid_status_rows
         and metadata_seq_valid
+        and run_tree_valid
+        and case_multiset_valid
         and not failed_cases
         and not did_not_run_cases
         and len(passed_cases) > 0
@@ -834,13 +943,22 @@ def reconcile_events_jsonl(
     if not records and not truncated_tail and not interior_malformed:
         status = "did-not-run"
         exit_code = 2
-    elif failed_cases or interior_malformed or not metadata_seq_valid or truncated_tail:
+    elif (
+        failed_cases
+        or interior_malformed
+        or invalid_status_rows
+        or not metadata_seq_valid
+        or truncated_tail
+        or foreign_run_rows
+        or foreign_tree_rows
+        or unexpected_or_duplicate_cases
+    ):
         status = "failed"
         exit_code = 1
     elif require_exact_tree and admission_state != "verified":
         status = "failed"
         exit_code = 1
-    elif did_not_run_cases:
+    elif did_not_run_cases or missing_expected_cases:
         status = "did-not-run"
         exit_code = 2
     else:
@@ -851,9 +969,17 @@ def reconcile_events_jsonl(
         "status": status,
         "exit_code": exit_code,
         "complete_count": len(records),
+        "expected_count": len(exp_list) if exp_list is not None else None,
         "truncated_tail": truncated_tail,
         "truncated_tail_bytes": truncated_tail_bytes,
         "interior_malformed_lines": interior_malformed,
+        "invalid_status_rows": invalid_status_rows,
+        "foreign_run_rows": foreign_run_rows,
+        "foreign_tree_rows": foreign_tree_rows,
+        "missing_expected_cases": missing_expected_cases,
+        "unexpected_or_duplicate_cases": unexpected_or_duplicate_cases,
+        "case_multiset_valid": case_multiset_valid,
+        "run_tree_valid": run_tree_valid,
         "metadata_seq_valid": metadata_seq_valid,
         "wall_clock_monotonic": wall_clock_monotonic,
         "first_recording_error": first_recording_error,
@@ -1666,6 +1792,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arm-fault-efi", type=Path, default=DEFAULT_FAULT_EFI["aarch64"])
     parser.add_argument("--producer-manifest", type=Path, default=None, help="Independent producer binding manifest JSON")
     parser.add_argument("--expected-tree", default=None, help="Expected 40-hex source tree SHA-1 for exact-tree admission")
+    parser.add_argument("--expected-run", default=None, help="Expected run_id for standalone --reconcile verification")
+    parser.add_argument("--reconcile", type=Path, default=None, help="Independently reconcile an existing events.jsonl file and exit")
     parser.add_argument(
         "--standalone-diagnostic",
         action="store_true",
@@ -1682,6 +1810,18 @@ def main(argv: list[str] | None = None) -> int:
         runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
         res = runner.run(suite)
         return 0 if res.wasSuccessful() else 1
+
+    if args.reconcile is not None:
+        rec = reconcile_events_jsonl(
+            args.reconcile,
+            require_exact_tree=not args.standalone_diagnostic,
+            expected_run=args.expected_run,
+            expected_tree=args.expected_tree,
+            expected_cases=EXPECTED_DRILL_CASES,
+        )
+        out = {k: v for k, v in rec.items() if k != "records"}
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return int(rec["exit_code"])
 
     run_id = f"lab05-qemu-{uuid.uuid4().hex[:8]}"
     env_tree = os.environ.get("FOS_SOURCE_TREE", "") or None
@@ -1923,7 +2063,13 @@ def main(argv: list[str] | None = None) -> int:
             "replay_cmd": "python3 -IB scripts/lab05_qemu_replay.py --producer-manifest <manifest.json>",
         })
 
-    reconciled = reconcile_events_jsonl(events_path, require_exact_tree=not args.standalone_diagnostic)
+    reconciled = reconcile_events_jsonl(
+        events_path,
+        require_exact_tree=not args.standalone_diagnostic,
+        expected_run=run_id,
+        expected_tree=tree,
+        expected_cases=EXPECTED_DRILL_CASES,
+    )
     passed_count = len(reconciled["passed_cases"])
     failed_count = len(all_failed)
     dnr_count = len(all_did_not_run)
@@ -1934,13 +2080,19 @@ def main(argv: list[str] | None = None) -> int:
     if interrupted_reason is not None or failed_count > 0 or reconciled["exit_code"] == 1:
         verdict = "failed"
         rc = 1
-    elif dnr_count > 0 or not both_replayed:
+    elif dnr_count > 0 or not both_replayed or reconciled["exit_code"] == 2 or not reconciled["case_multiset_valid"]:
         verdict = "did-not-run"
         rc = 2
     else:
         verdict = "passed"
         rc = 0
 
+    final_promotion_eligible = bool(
+        promotion_eligible
+        and verdict == "passed"
+        and reconciled["promotion_eligible"]
+        and reconciled["status"] == "passed"
+    )
     summary = {
         "run": run_id,
         "tree": tree,
@@ -1948,7 +2100,7 @@ def main(argv: list[str] | None = None) -> int:
         "exit_code": rc,
         "evidence_class": "NativeQemuTcg+Simulated",
         "exact_tree_admission": exact_tree_admission,
-        "promotion_eligible": bool(promotion_eligible and verdict == "passed"),
+        "promotion_eligible": final_promotion_eligible,
         "producer_audit": {
             "admitted": producer_audit["admitted"],
             "error_code": producer_audit["error_code"],
@@ -1959,6 +2111,7 @@ def main(argv: list[str] | None = None) -> int:
         "oracle_version": lab06.ORACLE_V2,
         "oracle_coverage_limit": lab06.ORACLE_COVERAGE_LIMIT,
         "cases_total": reconciled["complete_count"],
+        "cases_expected": reconciled["expected_count"],
         "cases_passed": passed_count,
         "cases_failed": failed_count,
         "cases_did_not_run": dnr_count,
@@ -1967,7 +2120,14 @@ def main(argv: list[str] | None = None) -> int:
         "old_regression_passed": old_ok,
         "per_arch": per_arch,
         "reconciled": {
+            "status": reconciled["status"],
+            "promotion_eligible": reconciled["promotion_eligible"],
             "complete_count": reconciled["complete_count"],
+            "expected_count": reconciled["expected_count"],
+            "case_multiset_valid": reconciled["case_multiset_valid"],
+            "run_tree_valid": reconciled["run_tree_valid"],
+            "missing_expected_cases": reconciled["missing_expected_cases"],
+            "unexpected_or_duplicate_cases": reconciled["unexpected_or_duplicate_cases"],
             "truncated_tail": reconciled["truncated_tail"],
             "metadata_seq_valid": reconciled["metadata_seq_valid"],
             "wall_clock_monotonic": reconciled["wall_clock_monotonic"],
@@ -2251,7 +2411,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             self.assertTrue(first_err_path.is_file())
 
             # Events were already flushed to disk and reconcile cleanly with first_recording_error preserved!
-            rec = reconcile_events_jsonl(events_path)
+            rec = reconcile_events_jsonl(events_path, expected_cases=None)
             self.assertEqual(rec["status"], "failed")
             self.assertEqual(rec["exit_code"], 1)
             self.assertEqual(rec["complete_count"], 15)
@@ -2265,6 +2425,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             row1 = {
                 "metadata_seq": 1,
                 "recorded_wall_ns": 2_000_000_000,
+                "run": "unit-run-trunc",
+                "tree": "a" * 40,
                 "case": "lab05-x86_64-clean-control",
                 "arch": "x86_64",
                 "status": "failed",
@@ -2284,6 +2446,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             row2 = {
                 "metadata_seq": 2,
                 "recorded_wall_ns": 1_000_000_000,
+                "run": "unit-run-trunc",
+                "tree": "a" * 40,
                 "case": "lab05-aarch64-clean-control",
                 "arch": "aarch64",
                 "status": "passed",
@@ -2294,7 +2458,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 json.dumps(row1) + "\n" + json.dumps(row2) + "\n" + truncated_row3,
                 encoding="utf-8",
             )
-            rec = reconcile_events_jsonl(events_path)
+            rec = reconcile_events_jsonl(events_path, expected_run="unit-run-trunc", expected_tree="a" * 40)
             self.assertTrue(rec["truncated_tail"])
             self.assertEqual(rec["complete_count"], 2)
             self.assertTrue(rec["metadata_seq_valid"])
@@ -2306,9 +2470,9 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
 
             # Even if all earlier complete rows passed, a truncated tail NEVER synthesizes `"passed"`!
             events_path2 = tmp / "events_pass_then_trunc.jsonl"
-            row1_ok = dict(row2, metadata_seq=1, case="lab05-x86_64-clean-control")
+            row1_ok = dict(row2, metadata_seq=1, case="lab05-x86_64-clean-control", arch="x86_64")
             events_path2.write_text(json.dumps(row1_ok) + "\n" + '{"metadata_seq":2,"status":"pas', encoding="utf-8")
-            rec2 = reconcile_events_jsonl(events_path2)
+            rec2 = reconcile_events_jsonl(events_path2, expected_run="unit-run-trunc", expected_tree="a" * 40)
             self.assertTrue(rec2["truncated_tail"])
             self.assertEqual(rec2["status"], "failed")
             self.assertEqual(rec2["exit_code"], 1)
@@ -2318,10 +2482,183 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             events_path3 = tmp / "events_standalone.jsonl"
             row_diag = dict(row1_ok, exact_tree_admission="unverified_standalone_diagnostic")
             events_path3.write_text(json.dumps(row_diag) + "\n", encoding="utf-8")
-            rec3 = reconcile_events_jsonl(events_path3, require_exact_tree=True)
+            rec3 = reconcile_events_jsonl(events_path3, require_exact_tree=True, expected_run="unit-run-trunc", expected_tree="a" * 40)
             self.assertEqual(rec3["status"], "failed")
             self.assertEqual(rec3["exit_code"], 1)
             self.assertFalse(rec3["promotion_eligible"])
+
+    def test_reconcile_31_row_matrix_prefixes_byte_cuts_foreign_run_tree_and_duplicates(self) -> None:
+        """Exhaustive fos-dem2b AC #5 & fos-l86dy AC #6 reader controls on the exact 1+15+15=31 matrix."""
+        self.assertEqual(len(EXPECTED_DRILL_CASES), 31)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            run_id = "lab05-qemu-matrix31"
+            tree = "7" * 40
+            events_path = tmp / "full31.jsonl"
+            first_err_path = tmp / "first_err.json"
+            journal = EventJournal(
+                events_path,
+                first_err_path,
+                run_id=run_id,
+                tree=tree,
+                exact_tree_admission="verified",
+                promotion_eligible=True,
+            )
+            # Emit all 31 expected rows with deliberately backwards wall-clock timestamps!
+            rows_raw: list[dict[str, Any]] = []
+            for idx, (arch, case_name) in enumerate(EXPECTED_DRILL_CASES):
+                rec = journal.append({
+                    "arch": arch,
+                    "attempt": f"att-{idx + 1}",
+                    "case": case_name,
+                    "status": "passed",
+                    "evidence_class": "Simulated" if arch == "host-simulated" else "NativeQemuTcg",
+                    "recorded_wall_ns": 10_000_000_000 - idx * 1_000_000,
+                })
+                rows_raw.append(rec)
+
+            # Force backwards recorded_wall_ns directly into persisted JSONL (EventJournal stamps time_ns).
+            for idx, rec in enumerate(rows_raw):
+                rec["recorded_wall_ns"] = 10_000_000_000 - idx * 1_000_000
+            full_bytes = "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in rows_raw).encode("utf-8")
+            events_path.write_bytes(full_bytes)
+
+            # 1. Full 31-row fixture with backwards wall clock MUST pass and be promotion-eligible!
+            rec_full = reconcile_events_jsonl(events_path, expected_run=run_id, expected_tree=tree)
+            self.assertEqual(rec_full["status"], "passed", rec_full)
+            self.assertEqual(rec_full["exit_code"], 0)
+            self.assertTrue(rec_full["promotion_eligible"])
+            self.assertTrue(rec_full["case_multiset_valid"])
+            self.assertTrue(rec_full["run_tree_valid"])
+            self.assertFalse(rec_full["wall_clock_monotonic"])
+
+            # Verify independent SECOND PROCESS `--reconcile` agrees on full fixture!
+            proc_full = subprocess.run(
+                [
+                    sys.executable, "-IB", str(ROOT / "scripts" / "lab05_qemu_replay.py"),
+                    "--reconcile", str(events_path),
+                    "--expected-run", run_id,
+                    "--expected-tree", tree,
+                ],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
+            )
+            self.assertEqual(proc_full.returncode, 0, proc_full.stderr)
+            sub_full = json.loads(proc_full.stdout)
+            self.assertTrue(sub_full["promotion_eligible"])
+            self.assertEqual(sub_full["complete_count"], 31)
+
+            # 2. All 30 nonempty line-aligned prefixes MUST withhold promotion as `did-not-run` (exit 2)
+            #    while remaining readable for diagnosis! And mid-line cuts MUST fail (exit 1)!
+            nl_positions = [i + 1 for i, b in enumerate(full_bytes) if b == ord("\n")]
+            self.assertEqual(len(nl_positions), 31)
+            prefix_path = tmp / "cut.jsonl"
+            # Check ALL 30 line-aligned prefixes + representative mid-line cuts inside every single row!
+            for row_idx, cut_pos in enumerate(nl_positions[:-1], start=1):
+                # Line-aligned prefix of length `row_idx` (1..30)
+                prefix_path.write_bytes(full_bytes[:cut_pos])
+                rp = reconcile_events_jsonl(prefix_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rp["promotion_eligible"], f"prefix {row_idx} should not be eligible")
+                self.assertEqual(rp["status"], "did-not-run", f"prefix {row_idx}: {rp}")
+                self.assertEqual(rp["exit_code"], 2)
+                self.assertEqual(rp["complete_count"], row_idx)
+                self.assertEqual(len(rp["missing_expected_cases"]), 31 - row_idx)
+                # Mid-line cut inside row `row_idx + 1` (interior to next line)
+                next_nl = nl_positions[row_idx]
+                mid_pos = cut_pos + max(1, (next_nl - cut_pos) // 2)
+                prefix_path.write_bytes(full_bytes[:mid_pos])
+                rm = reconcile_events_jsonl(prefix_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rm["promotion_eligible"])
+                self.assertTrue(rm["truncated_tail"])
+                self.assertEqual(rm["status"], "failed")
+                self.assertEqual(rm["exit_code"], 1)
+                self.assertEqual(rm["complete_count"], row_idx)
+
+            # Check second-process `--reconcile` on 30-row missing-terminal-row prefix!
+            prefix_path.write_bytes(full_bytes[: nl_positions[29]])
+            proc_p30 = subprocess.run(
+                [
+                    sys.executable, "-IB", str(ROOT / "scripts" / "lab05_qemu_replay.py"),
+                    "--reconcile", str(prefix_path),
+                    "--expected-run", run_id,
+                    "--expected-tree", tree,
+                ],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0, check=False,
+            )
+            self.assertEqual(proc_p30.returncode, 2)
+            self.assertFalse(json.loads(proc_p30.stdout)["promotion_eligible"])
+
+            # 3. At EVERY ONE of the 31 positions: replacing a case with a duplicate, replacing `run`
+            #    with a foreign run, or replacing `tree` with a foreign tree MUST fail and withhold promotion!
+            mut_path = tmp / "mut.jsonl"
+            for pos in range(31):
+                # (a) Duplicate another case in place of position `pos`!
+                dup_rows = [dict(r) for r in rows_raw]
+                other_pos = (pos + 1) % 31
+                dup_rows[pos]["arch"] = rows_raw[other_pos]["arch"]
+                dup_rows[pos]["case"] = rows_raw[other_pos]["case"]
+                mut_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in dup_rows), encoding="utf-8")
+                rd = reconcile_events_jsonl(mut_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rd["promotion_eligible"], f"dup at pos {pos}")
+                self.assertEqual(rd["status"], "failed", f"dup at pos {pos}")
+                self.assertFalse(rd["case_multiset_valid"])
+
+                # (b) Foreign run at position `pos`!
+                fr_rows = [dict(r) for r in rows_raw]
+                fr_rows[pos]["run"] = "lab05-qemu-foreign99"
+                mut_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in fr_rows), encoding="utf-8")
+                rf = reconcile_events_jsonl(mut_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rf["promotion_eligible"], f"foreign run at pos {pos}")
+                self.assertEqual(rf["status"], "failed", f"foreign run at pos {pos}")
+                self.assertTrue(rf["foreign_run_rows"])
+
+                # (c) Foreign tree at position `pos`!
+                ft_rows = [dict(r) for r in rows_raw]
+                ft_rows[pos]["tree"] = "8" * 40
+                mut_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in ft_rows), encoding="utf-8")
+                rt = reconcile_events_jsonl(mut_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rt["promotion_eligible"], f"foreign tree at pos {pos}")
+                self.assertEqual(rt["status"], "failed", f"foreign tree at pos {pos}")
+                self.assertTrue(rt["foreign_tree_rows"])
+
+                # (d) Missing status at position `pos`!
+                ms_rows = [dict(r) for r in rows_raw]
+                ms_rows[pos].pop("status", None)
+                mut_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in ms_rows), encoding="utf-8")
+                rms = reconcile_events_jsonl(mut_path, expected_run=run_id, expected_tree=tree)
+                self.assertFalse(rms["promotion_eligible"], f"missing status at pos {pos}")
+                self.assertEqual(rms["status"], "failed", f"missing status at pos {pos}")
+                self.assertTrue(rms["invalid_status_rows"])
+
+            # 4. First recording error stays ahead of any later playback symptom even on incomplete prefix!
+            err_rows = [dict(r) for r in rows_raw[:5]]
+            err_rows[1]["status"] = "failed"
+            err_rows[1]["first_failure"] = {
+                "stage": "capture",
+                "error_code": "UnfinalizedReplayLogHeader",
+                "qemu_returncode": -9,
+                "signal_name": "SIGKILL",
+                "scrubbed_context": "rc=-9",
+                "diagnostic_classification": "unfinalized_rr_log_header_qemu_terminated_before_replay_finish",
+                "next_discriminating_probe": "probe",
+                "replay_symptom_only": False,
+            }
+            err_rows[3]["status"] = "failed"
+            err_rows[3]["first_failure"] = {
+                "stage": "cold_replay",
+                "error_code": "ReplayPlaybackMismatch",
+                "qemu_returncode": 1,
+                "signal_name": None,
+                "scrubbed_context": "later playback symptom",
+                "diagnostic_classification": "playback_symptom",
+                "next_discriminating_probe": "probe",
+                "replay_symptom_only": True,
+            }
+            mut_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in err_rows), encoding="utf-8")
+            rerr = reconcile_events_jsonl(mut_path, expected_run=run_id, expected_tree=tree)
+            self.assertEqual(rerr["status"], "failed")
+            self.assertFalse(rerr["promotion_eligible"])
+            self.assertEqual(rerr["first_recording_error"]["error_code"], "UnfinalizedReplayLogHeader")
+            self.assertEqual(rerr["first_recording_error"]["metadata_seq"], 2)
 
     def test_record_qemu_tcg_capture_preserves_unfinalized_header_and_partial_serial_without_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
