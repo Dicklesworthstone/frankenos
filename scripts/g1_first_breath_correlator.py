@@ -71,6 +71,8 @@ ALLOWED_RETIRED_REFUSAL_CODES: frozenset[str] = frozenset({
 })
 
 REQUIRED_SERVICES: tuple[str, ...] = ("blockd", "ffsd", "netd", "client")
+RESTARTABLE_SERVICES: tuple[str, ...] = ("blockd", "ffsd", "netd")
+AUDIT_RING_CAPACITY: int = 64
 
 REQUIRED_TRANSITION_ORDER: tuple[str, ...] = (
     "T1_BOOT_AND_SUPERVISED_READY",
@@ -334,8 +336,76 @@ def correlate_first_breath(
             expected="non_empty_audit_ring",
         )
 
+    if len(audit_ring) > AUDIT_RING_CAPACITY:
+        return _fail(
+            "T1_BOOT_AND_SUPERVISED_READY",
+            "AUDIT_RING_OVERFLOW",
+            f"restricted audit ring length {len(audit_ring)} exceeds capacity bound {AUDIT_RING_CAPACITY}",
+            1,
+            base_report,
+            expected=f"audit_ring_len<={AUDIT_RING_CAPACITY}",
+        )
+
+    # Collect non-contradictory collector/coverage gaps; contradictions ALWAYS take precedence!
+    coverage_gaps: list[tuple[str, str]] = []
+    audit_meta = obs.get("audit_meta")
+    if audit_meta is not None:
+        if not isinstance(audit_meta, dict):
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_ORDER_VIOLATION",
+                "audit_meta must be a JSON object when supplied",
+                1,
+                base_report,
+                expected="audit_meta_object",
+            )
+        cap = audit_meta.get("capacity")
+        if type(cap) is not int or cap < 1 or cap > AUDIT_RING_CAPACITY or len(audit_ring) > cap:
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_RING_OVERFLOW",
+                f"invalid audit_meta.capacity={cap!r} for ring len={len(audit_ring)}",
+                1,
+                base_report,
+                expected=f"1<=capacity<={AUDIT_RING_CAPACITY}",
+            )
+        gap_flag = audit_meta.get("gap_detected")
+        trunc_flag = audit_meta.get("truncated")
+        dropped = audit_meta.get("dropped_events", 0)
+        if type(gap_flag) is not bool or type(trunc_flag) is not bool or type(dropped) is not int or dropped < 0:
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_ORDER_VIOLATION",
+                f"audit_meta requires boolean gap_detected/truncated and non-negative int dropped_events: {audit_meta}",
+                1,
+                base_report,
+                expected="valid_audit_meta_indicators",
+            )
+        if gap_flag or dropped > 0:
+            coverage_gaps.append(("AUDIT_SLICE_GAP", f"audit collector reported gap_detected={gap_flag} dropped_events={dropped}"))
+        if trunc_flag:
+            coverage_gaps.append(("AUDIT_TRUNCATED", "audit collector reported truncated bounded slice"))
+        if audit_meta.get("budget_exhausted") is True:
+            coverage_gaps.append(("AUDIT_BUDGET_EXHAUSTED", "audit collector reported budget exhaustion"))
+        if audit_meta.get("observation_enabled") is False:
+            coverage_gaps.append(("OBSERVATION_OFF_SWITCH", "audit observation off switch was active"))
+        if audit_meta.get("clock_skew_detected") is True:
+            coverage_gaps.append(("AUDIT_CLOCK_SKEW_UNWITNESSED", "audit collector reported unresolved clock skew"))
+
+    # Role-agnostic per-service lifecycle replay over the ordered restricted audit ring (fos-nfxov).
     prev_seq = -1
     ready_gen1: set[str] = set()
+    svc_cur_state: dict[str, str] = {s: "unstarted" for s in REQUIRED_SERVICES}
+    svc_cur_gen: dict[str, int] = {s: 0 for s in REQUIRED_SERVICES}
+    svc_timeline: dict[str, list[tuple[int, str, int]]] = {s: [] for s in REQUIRED_SERVICES}
+    svc_ready_gens: dict[str, set[int]] = {s: set() for s in REQUIRED_SERVICES}
+    svc_stopped_gens: dict[str, set[int]] = {s: set() for s in REQUIRED_SERVICES}
+    svc_stopped_seqs: dict[str, dict[int, int]] = {s: {} for s in REQUIRED_SERVICES}
+    svc_closed_gens: dict[str, set[int]] = {s: set() for s in REQUIRED_SERVICES}
+    svc_refusals: dict[str, list[tuple[int, int]]] = {s: [] for s in REQUIRED_SERVICES}
+    svc_dispatches: dict[str, list[dict[str, Any]]] = {s: [] for s in REQUIRED_SERVICES}
+    deferred_lifecycle_errors: list[tuple[int, str, str, str, int, int]] = []
+
     for ev in audit_ring:
         if not isinstance(ev, dict):
             return _fail(
@@ -366,8 +436,328 @@ def correlate_first_breath(
                 base_report,
                 expected=f"boot_id={boot_id}",
             )
-        if ev.get("event") == "service_ready" and _int_eq(ev.get("generation"), 1):
-            ready_gen1.add(str(ev.get("service", "")))
+        ev_type = ev.get("event")
+        svc = ev.get("service")
+        gen = ev.get("generation")
+
+        if isinstance(svc, str) and svc in REQUIRED_SERVICES:
+            if ev_type == "service_ready":
+                if type(gen) is not int or gen < 1:
+                    return _fail(
+                        "T1_BOOT_AND_SUPERVISED_READY",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"invalid generation {gen!r} on service_ready({svc}, seq={seq})",
+                        1,
+                        base_report,
+                        expected="positive_int_generation",
+                    )
+                cur_st = svc_cur_state[svc]
+                cur_g = svc_cur_gen[svc]
+                if gen < cur_g:
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T6_SERVICE_RESTART_FRESH_GENERATION",
+                        "STALE_SERVICE_GENERATION",
+                        f"service_ready({svc}, gen={gen}, seq={seq}) regressed below gen={cur_g}",
+                        6,
+                        gen,
+                    ))
+                    continue
+                if gen == cur_g and cur_st in ("ready", "paused", "draining"):
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T1_BOOT_AND_SUPERVISED_READY",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"duplicate service_ready({svc}, gen={gen}, seq={seq}) while state={cur_st}",
+                        1,
+                        gen,
+                    ))
+                    continue
+                if gen > cur_g and cur_st in ("ready", "paused", "draining"):
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T6_SERVICE_RESTART_FRESH_GENERATION",
+                        "OVERLAPPING_GENERATION",
+                        f"service_ready({svc}, gen={gen}, seq={seq}) while predecessor gen={cur_g} still {cur_st}",
+                        6,
+                        gen,
+                    ))
+                    svc_ready_gens[svc].add(gen)
+                    continue
+                if cur_g > 0 and gen > cur_g + 1:
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T6_SERVICE_RESTART_FRESH_GENERATION",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"service_ready({svc}, gen={gen}, seq={seq}) skipped generation after gen={cur_g}",
+                        6,
+                        gen,
+                    ))
+                    svc_ready_gens[svc].add(gen)
+                    continue
+                svc_cur_state[svc] = "ready"
+                svc_cur_gen[svc] = gen
+                svc_ready_gens[svc].add(gen)
+                svc_timeline[svc].append((seq, "ready", gen))
+                if gen == 1:
+                    ready_gen1.add(svc)
+            elif ev_type in ("service_paused", "service_draining"):
+                target_st = "paused" if ev_type == "service_paused" else "draining"
+                if type(gen) is not int or gen != svc_cur_gen[svc] or svc_cur_state[svc] not in ("ready", "paused"):
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"{ev_type}({svc}, gen={gen}, seq={seq}) invalid from state={svc_cur_state[svc]} gen={svc_cur_gen[svc]}",
+                        5,
+                        _safe_int(gen),
+                    ))
+                    continue
+                svc_cur_state[svc] = target_st
+                svc_timeline[svc].append((seq, target_st, gen))
+            elif ev_type == "service_stopped":
+                if type(gen) is not int or gen != svc_cur_gen[svc] or svc_cur_state[svc] not in ("ready", "paused", "draining"):
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"service_stopped({svc}, gen={gen}, seq={seq}) invalid from state={svc_cur_state[svc]} gen={svc_cur_gen[svc]}",
+                        5,
+                        _safe_int(gen),
+                    ))
+                    continue
+                svc_cur_state[svc] = "stopped"
+                svc_stopped_gens[svc].add(gen)
+                svc_stopped_seqs[svc][gen] = seq
+                svc_timeline[svc].append((seq, "stopped", gen))
+            elif ev_type in ("service_closed", "predecessor_closed"):
+                if type(gen) is not int or gen != svc_cur_gen[svc] or svc_cur_state[svc] not in ("stopped", "draining"):
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T6_SERVICE_RESTART_FRESH_GENERATION",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"{ev_type}({svc}, gen={gen}, seq={seq}) invalid from state={svc_cur_state[svc]} gen={svc_cur_gen[svc]}",
+                        6,
+                        _safe_int(gen),
+                    ))
+                    continue
+                svc_cur_state[svc] = "closed"
+                svc_closed_gens[svc].add(gen)
+                svc_timeline[svc].append((seq, "closed", gen))
+            elif ev_type == "retired_handle_refused":
+                if type(gen) is not int or gen not in svc_stopped_gens[svc] or seq <= svc_stopped_seqs[svc][gen]:
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                        "LIFECYCLE_CONTRADICTION",
+                        f"retired_handle_refused({svc}, gen={gen}, seq={seq}) without earlier service_stopped",
+                        5,
+                        _safe_int(gen),
+                    ))
+                    continue
+                svc_refusals[svc].append((seq, gen))
+            elif ev_type in ("service_receive", "service_send"):
+                if type(gen) is not int or gen != svc_cur_gen[svc] or svc_cur_state[svc] != "ready":
+                    deferred_lifecycle_errors.append((
+                        seq,
+                        "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                        "DISPATCH_WHILE_INACTIVE",
+                        f"{ev_type}({svc}, gen={gen}, seq={seq}) forbidden while state={svc_cur_state[svc]} cur_gen={svc_cur_gen[svc]}",
+                        5,
+                        _safe_int(gen),
+                    ))
+                    continue
+                svc_dispatches[svc].append(ev)
+
+    if isinstance(audit_meta, dict):
+        first_s = audit_meta.get("first_seq")
+        last_s = audit_meta.get("last_seq")
+        if first_s is not None and not _int_eq(first_s, audit_ring[0]["seq"]):
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_ORDER_VIOLATION",
+                f"audit_meta.first_seq={first_s!r} != audit_ring[0].seq={audit_ring[0]['seq']}",
+                1,
+                base_report,
+                expected=f"first_seq={audit_ring[0]['seq']}",
+            )
+        if last_s is not None and not _int_eq(last_s, audit_ring[-1]["seq"]):
+            return _fail(
+                "T1_BOOT_AND_SUPERVISED_READY",
+                "AUDIT_ORDER_VIOLATION",
+                f"audit_meta.last_seq={last_s!r} != audit_ring[-1].seq={audit_ring[-1]['seq']}",
+                1,
+                base_report,
+                expected=f"last_seq={audit_ring[-1]['seq']}",
+            )
+
+    def _flush_lifecycle_errors(up_to_seq: int | None = None, *, sync_frontier: int = 0) -> dict[str, Any] | None:
+        for ev_seq, tr, code, detail, step_num, gen_val in deferred_lifecycle_errors:
+            if up_to_seq is None or ev_seq <= up_to_seq:
+                return _fail(
+                    tr,
+                    code,
+                    detail,
+                    step_num,
+                    base_report,
+                    owner_generation=gen_val,
+                    sync_frontier=sync_frontier,
+                    expected="valid_per_service_lifecycle_transition",
+                )
+        return None
+
+    def _service_state_at(svc_name: str, query_seq: int) -> tuple[str, int]:
+        st = "unstarted"
+        g = 0
+        for ev_seq, ev_st, ev_g in svc_timeline[svc_name]:
+            if ev_seq <= query_seq:
+                st = ev_st
+                g = ev_g
+            else:
+                break
+        return st, g
+
+    def _service_active_throughout(
+        svc_name: str, start_seq: int, end_seq: int, expected_gen: int
+    ) -> tuple[bool, str, str]:
+        st_start, g_start = _service_state_at(svc_name, start_seq)
+        if st_start != "ready":
+            return (
+                False,
+                "SERVICE_STOPPED_BEFORE_ROUND",
+                f"{svc_name} is {st_start}(gen={g_start}) at seq={start_seq}; expected ready(gen={expected_gen})",
+            )
+        if g_start != expected_gen:
+            return (
+                False,
+                "STALE_SERVICE_GENERATION",
+                f"{svc_name} generation at seq={start_seq} is {g_start}; expected {expected_gen}",
+            )
+        for ev_seq, ev_st, ev_g in svc_timeline[svc_name]:
+            if start_seq < ev_seq <= end_seq and (ev_st != "ready" or ev_g != expected_gen):
+                return (
+                    False,
+                    "SERVICE_STOPPED_DURING_ROUND",
+                    f"{svc_name} transitioned to {ev_st}(gen={ev_g}) at seq={ev_seq} during [{start_seq}, {end_seq}]",
+                )
+        return True, "", ""
+
+    def _validate_send_witness(
+        round_name: str,
+        step_num: int,
+        transition: str,
+        witness: Any,
+        *,
+        issued_seq: int,
+        write_seq: int,
+        echo_rx_seq: int,
+        expected_gens: dict[str, int],
+    ) -> dict[str, Any] | None:
+        if witness is None:
+            return None
+        if not isinstance(witness, dict):
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name}.send_witness must be a JSON object",
+                step_num,
+                base_report,
+                expected="send_witness_object",
+            )
+        w_svc = witness.get("service")
+        w_gen = witness.get("generation")
+        w_boot = witness.get("boot_id")
+        if w_boot is not None and w_boot != boot_id:
+            return _fail(
+                transition,
+                "BOOT_ID_MISMATCH",
+                f"{round_name} send_witness boot_id={w_boot!r} != {boot_id!r}",
+                step_num,
+                base_report,
+                expected=f"boot_id={boot_id}",
+            )
+        if not isinstance(w_svc, str) or w_svc not in REQUIRED_SERVICES:
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name} send_witness references unknown service {w_svc!r}",
+                step_num,
+                base_report,
+                expected=f"service in {REQUIRED_SERVICES}",
+            )
+        if not _int_eq(w_gen, expected_gens[w_svc]):
+            return _fail(
+                transition,
+                "STALE_SERVICE_GENERATION",
+                f"{round_name} send_witness({w_svc}) gen={w_gen!r} != expected {expected_gens[w_svc]}",
+                step_num,
+                base_report,
+                owner_generation=_safe_int(w_gen),
+                expected=f"{w_svc}.gen={expected_gens[w_svc]}",
+            )
+        rx_ts = witness.get("receive_ts")
+        tx_ts = witness.get("send_ts")
+        rx_seq = witness.get("receive_seq")
+        tx_seq = witness.get("send_seq")
+        causal_witness = witness.get("causal_witness")
+        if (
+            rx_ts is not None
+            and tx_ts is not None
+            and rx_ts == tx_ts
+            and not (type(rx_seq) is int and type(tx_seq) is int and rx_seq < tx_seq)
+            and not (isinstance(causal_witness, str) and causal_witness.strip())
+        ):
+            return _fail(
+                transition,
+                "INCOMPARABLE_TIMESTAMP_NO_WITNESS",
+                f"{round_name} send_witness has tied/incomparable timestamps ({rx_ts}=={tx_ts}) without causal ordering witness",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected="receive_seq<send_seq or causal_witness",
+            )
+        if witness.get("recorder_lost_send") is True or tx_seq is None:
+            # Check if client entry write_seq is distinct from missing service-side send_seq.
+            coverage_gaps.append((
+                "OWNERSHIP_UNPROVEN_MISSING_SEND_WITNESS",
+                f"{round_name} service-side send witness for {w_svc} missing (client write_seq={write_seq} cannot substitute)",
+            ))
+            return None
+        if type(rx_seq) is not int or type(tx_seq) is not int or rx_seq < issued_seq or tx_seq <= rx_seq:
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name} send_witness order invalid: issued={issued_seq} rx={rx_seq} tx={tx_seq}",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected="issued_seq <= receive_seq < send_seq",
+            )
+        st_rx, g_rx = _service_state_at(w_svc, rx_seq)
+        st_tx, g_tx = _service_state_at(w_svc, tx_seq)
+        if st_rx != "ready" or g_rx != expected_gens[w_svc] or st_tx != "ready" or g_tx != expected_gens[w_svc]:
+            return _fail(
+                transition,
+                "DISPATCH_WHILE_INACTIVE",
+                f"{round_name} send_witness({w_svc}) dispatched while inactive: at rx={st_rx}(g{g_rx}), at tx={st_tx}(g{g_tx})",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected=f"{w_svc} ready(gen={expected_gens[w_svc]}) at receive and send",
+            )
+        # Allow earlier completed send before a later stop + subsequent observation (`tx_seq <= obs_seq`)!
+        obs_seq = witness.get("observed_seq", echo_rx_seq)
+        if type(obs_seq) is not int or obs_seq < tx_seq:
+            return _fail(
+                transition,
+                "INVALID_SEND_WITNESS",
+                f"{round_name} send_witness observed_seq={obs_seq} precedes send_seq={tx_seq}",
+                step_num,
+                base_report,
+                owner_generation=expected_gens[w_svc],
+                expected="send_seq <= observed_seq",
+            )
+        return None
 
     missing_svcs = [s for s in REQUIRED_SERVICES if s not in ready_gen1]
     if missing_svcs:
@@ -430,6 +820,37 @@ def correlate_first_breath(
             owner_generation=1,
             expected=f"issued_seq>{init_ready_seq}",
         )
+
+    # Every required service must actually be ready at generation 1 when Round 1 starts!
+    r1_end_seq = p1.get("echo_rx_seq") if type(p1.get("echo_rx_seq")) is int else p1["issued_seq"]
+    lc_err_r1 = _flush_lifecycle_errors(r1_end_seq)
+    if lc_err_r1 is not None:
+        return lc_err_r1
+    for svc_name in REQUIRED_SERVICES:
+        ok_svc, err_code, err_detail = _service_active_throughout(svc_name, p1["issued_seq"], r1_end_seq, 1)
+        if not ok_svc:
+            return _fail(
+                "T2_ROUND1_FRESH_HTTP_CHALLENGE",
+                err_code,
+                f"round1 lifecycle violation: {err_detail}",
+                2,
+                base_report,
+                owner_generation=1,
+                expected=f"{svc_name} ready(gen=1) throughout round1",
+            )
+
+    r1_witness_err = _validate_send_witness(
+        "round1",
+        2,
+        "T2_ROUND1_FRESH_HTTP_CHALLENGE",
+        c1.get("send_witness"),
+        issued_seq=p1["issued_seq"],
+        write_seq=_safe_int(c1.get("write_seq")),
+        echo_rx_seq=r1_end_seq,
+        expected_gens={s: 1 for s in REQUIRED_SERVICES},
+    )
+    if r1_witness_err is not None:
+        return r1_witness_err
 
     if not _int_eq(c1.get("owner_generation"), 1) or not _int_eq(p1.get("service_generation"), 1):
         return _fail(
@@ -617,7 +1038,7 @@ def correlate_first_breath(
     p_stop = _dict_or_empty(peer.get("post_stop"))
 
     if (
-        target_svc not in ("ffsd", "netd", "blockd")
+        target_svc not in RESTARTABLE_SERVICES
         or type(stop_seq) is not int
         or stop_seq <= echo1_rx_seq
     ):
@@ -630,6 +1051,35 @@ def correlate_first_breath(
             owner_generation=1,
             sync_frontier=sync1_frontier,
             expected=f"controlled_stop seq>{echo1_rx_seq}",
+        )
+
+    # Role-agnostic single-restart target validation: derive restarted service(s) independently
+    # from the replayed audit ring and keep all unaffected services strictly at generation 1!
+    restarted_from_audit = [
+        s for s in REQUIRED_SERVICES
+        if (1 in svc_stopped_gens[s]) or any(g > 1 for g in svc_ready_gens[s])
+    ]
+    if len(restarted_from_audit) > 1:
+        return _fail(
+            "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+            "AMBIGUOUS_RESTART_TARGET",
+            f"multiple services changed generation in single-restart fixture: {restarted_from_audit}",
+            5,
+            base_report,
+            owner_generation=1,
+            sync_frontier=sync1_frontier,
+            expected=f"single restarted service={target_svc}",
+        )
+    if len(restarted_from_audit) == 1 and restarted_from_audit[0] != target_svc:
+        return _fail(
+            "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+            "RESTART_TARGET_MISMATCH",
+            f"audit ring restarted {restarted_from_audit[0]!r}, but restart metadata claims {target_svc!r}",
+            5,
+            base_report,
+            owner_generation=1,
+            sync_frontier=sync1_frontier,
+            expected=f"restarted_service={target_svc}",
         )
 
     has_stop_audit = any(
@@ -747,6 +1197,60 @@ def correlate_first_breath(
             expected="pending_outcome preserved=true silent_resubmit=false dispatch_count=1",
         )
 
+    # Optional separately funded broker settlement across closure (Plan B1 / fos-nfxov AC #6):
+    # may settle an earlier completed dispatch ONCE without originating new requests or using old authority.
+    broker = restart.get("broker_settlement")
+    if broker is not None:
+        if not isinstance(broker, dict):
+            return _fail(
+                "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                "BROKER_SETTLEMENT_VIOLATION",
+                "restart.broker_settlement must be a JSON object",
+                5,
+                base_report,
+                owner_generation=1,
+                sync_frontier=sync1_frontier,
+                expected="broker_settlement_object",
+            )
+        if broker.get("originated_new_request") is True or broker.get("used_old_authority") is True:
+            return _fail(
+                "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                "BROKER_ORIGINATED_NEW_REQUEST",
+                f"broker settlement illegally originated new request or used old authority: {broker}",
+                5,
+                base_report,
+                owner_generation=1,
+                sync_frontier=sync1_frontier,
+                expected="originated_new_request=false used_old_authority=false",
+            )
+        old_reg_for_broker = restart.get("old_region_id")
+        if (
+            type(broker.get("owner_region_id")) is not int
+            or broker.get("owner_region_id") == old_reg_for_broker
+            or type(broker.get("funding_budget")) is not int
+            or broker["funding_budget"] <= 0
+            or not isinstance(broker.get("purpose"), str)
+            or not broker["purpose"].strip()
+            or not isinstance(broker.get("original_intent_id"), str)
+            or not broker["original_intent_id"].strip()
+            or type(broker.get("original_send_seq")) is not int
+            or broker["original_send_seq"] >= stop_seq
+            or type(broker.get("settlement_seq")) is not int
+            or broker["settlement_seq"] <= stop_seq
+            or broker.get("debt_settled") is not True
+            or not _int_eq(broker.get("settlement_count"), 1)
+        ):
+            return _fail(
+                "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+                "BROKER_SETTLEMENT_VIOLATION",
+                f"invalid separately funded broker settlement: {broker}",
+                5,
+                base_report,
+                owner_generation=1,
+                sync_frontier=sync1_frontier,
+                expected="separately_funded_single_settlement_of_prior_send",
+            )
+
     # --- T6: Clean predecessor closure and fresh generation-2 replacement startup ---
     new_gen = restart.get("new_generation")
     old_region = restart.get("old_region_id")
@@ -791,6 +1295,10 @@ def correlate_first_breath(
             sync_frontier=sync1_frontier,
             expected="audit_ring.service_ready(gen=2)",
         )
+
+    lc_err_t6 = _flush_lifecycle_errors(restart_ready_seq, sync_frontier=sync1_frontier)
+    if lc_err_t6 is not None:
+        return lc_err_t6
 
     # --- T7: Round 2 distinct challenge after restart under generation 2 ---
     p2 = _dict_or_empty(peer.get("round2"))
@@ -866,6 +1374,69 @@ def correlate_first_breath(
             sync_frontier=sync1_frontier,
             expected=f"issued_seq>{restart_ready_seq}",
         )
+
+    # Replay the ordered per-service lifecycle across Round 2 (fos-nfxov):
+    # - `target_svc` MUST be ready at generation 2 at `p2.issued_seq` AND remain ready throughout
+    #   Round 2 (catching an extra `service_stopped(target, gen=2)` after ready and before Round 2!).
+    # - Every unaffected service (`svc != target_svc`) MUST remain ready at generation 1!
+    expected_r2_gens = {s: (2 if s == target_svc else 1) for s in REQUIRED_SERVICES}
+    r2_end_seq = p2.get("echo_rx_seq") if type(p2.get("echo_rx_seq")) is int else p2["issued_seq"]
+    for svc_name in REQUIRED_SERVICES:
+        ok_svc, err_code, err_detail = _service_active_throughout(
+            svc_name, p2["issued_seq"], r2_end_seq, expected_r2_gens[svc_name]
+        )
+        if not ok_svc:
+            return _fail(
+                "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
+                err_code,
+                f"round2 lifecycle violation: {err_detail}",
+                7,
+                base_report,
+                owner_generation=expected_r2_gens[svc_name],
+                sync_frontier=sync1_frontier,
+                expected=f"{svc_name} ready(gen={expected_r2_gens[svc_name]}) throughout round2",
+            )
+
+    # If per-role generation maps are supplied on Round 2, validate every unaffected role stays gen 1!
+    for src_label, src_obj in (("client.round2", c2), ("peer.round2", p2), ("disk_reader.round2", d2)):
+        role_gens = src_obj.get("service_generations")
+        if role_gens is not None:
+            if not isinstance(role_gens, dict):
+                return _fail(
+                    "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
+                    "STALE_SERVICE_GENERATION",
+                    f"{src_label}.service_generations must be a dict",
+                    7,
+                    base_report,
+                    owner_generation=2,
+                    sync_frontier=sync1_frontier,
+                    expected=f"service_generations={expected_r2_gens}",
+                )
+            for role_name, want_g in expected_r2_gens.items():
+                if role_name in role_gens and not _int_eq(role_gens[role_name], want_g):
+                    return _fail(
+                        "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
+                        "STALE_SERVICE_GENERATION",
+                        f"{src_label}.service_generations[{role_name!r}]={role_gens[role_name]!r} != expected {want_g} (target={target_svc})",
+                        7,
+                        base_report,
+                        owner_generation=_safe_int(role_gens[role_name]),
+                        sync_frontier=sync1_frontier,
+                        expected=f"{role_name}={want_g}",
+                    )
+
+    r2_witness_err = _validate_send_witness(
+        "round2",
+        7,
+        "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART",
+        c2.get("send_witness"),
+        issued_seq=p2["issued_seq"],
+        write_seq=_safe_int(c2.get("write_seq")),
+        echo_rx_seq=r2_end_seq,
+        expected_gens=expected_r2_gens,
+    )
+    if r2_witness_err is not None:
+        return r2_witness_err
 
     expected_body2 = make_challenge_body(boot_id, 2, nonce2_expected)
     expected_sha2 = sha256_hex(expected_body2)
@@ -1095,9 +1666,30 @@ def correlate_first_breath(
     rep["sent_sha256"] = expected_sha2
     rep["received_sha256"] = expected_sha2
     rep["teardown"] = "clean"
+    rep["restarted_service"] = target_svc
+    rep["unaffected_services"] = sorted(s for s in REQUIRED_SERVICES if s != target_svc)
+    rep["expected_round2_generations"] = expected_r2_gens
+
+    lc_err_all = _flush_lifecycle_errors(None, sync_frontier=sync2_frontier)
+    if lc_err_all is not None:
+        return lc_err_all
+
+    # Only after ZERO contradictions were found across T1..T8, withhold credit on missing coverage!
+    if coverage_gaps:
+        gap_code, gap_detail = coverage_gaps[0]
+        rep["verdict"] = "did_not_run"
+        rep["ownership_proven"] = False
+        rep["first_mismatch_transition"] = "T8_TEARDOWN_AND_AUDIT_POSTURE"
+        rep["first_mismatch_code"] = gap_code
+        rep["expected"] = "complete_untruncated_witnessed_audit_slice"
+        rep["actual"] = gap_detail
+        rep["coverage_gaps"] = [{"code": c, "detail": d} for c, d in coverage_gaps]
+        return rep
+
     rep["expected"] = "all_8_transitions_matched"
     rep["actual"] = "all_8_transitions_matched"
     rep["verdict"] = "passed"
+    rep["ownership_proven"] = True
     rep["first_mismatch_transition"] = None
     rep["first_mismatch_code"] = None
     return rep
@@ -1110,6 +1702,7 @@ def build_valid_simulated_fixture(
     nonce2: str = "nonce-r2-fresh-c3d4",
     granule: int = 4096,
     arch: str = "x86_64",
+    restart_service: str = "ffsd",
 ) -> dict[str, Any]:
     """Build a canonical valid Simulated First-Breath four-source observation for unit controls."""
     body1 = make_challenge_body(boot_id, 1, nonce1)
@@ -1136,9 +1729,9 @@ def build_valid_simulated_fixture(
             {"seq": 2, "boot_id": boot_id, "event": "service_ready", "service": "ffsd", "generation": 1},
             {"seq": 3, "boot_id": boot_id, "event": "service_ready", "service": "netd", "generation": 1},
             {"seq": 4, "boot_id": boot_id, "event": "service_ready", "service": "client", "generation": 1},
-            {"seq": 11, "boot_id": boot_id, "event": "service_stopped", "service": "ffsd", "generation": 1},
-            {"seq": 12, "boot_id": boot_id, "event": "retired_handle_refused", "service": "ffsd", "generation": 1},
-            {"seq": 14, "boot_id": boot_id, "event": "service_ready", "service": "ffsd", "generation": 2},
+            {"seq": 11, "boot_id": boot_id, "event": "service_stopped", "service": restart_service, "generation": 1},
+            {"seq": 12, "boot_id": boot_id, "event": "retired_handle_refused", "service": restart_service, "generation": 1},
+            {"seq": 14, "boot_id": boot_id, "event": "service_ready", "service": restart_service, "generation": 2},
             {"seq": 24, "boot_id": boot_id, "event": "teardown_clean", "service": "init", "generation": 2},
         ],
         "serial_lines": [
@@ -1243,7 +1836,7 @@ def build_valid_simulated_fixture(
             },
         },
         "restart": {
-            "service": "ffsd",
+            "service": restart_service,
             "stop_seq": 11,
             "old_region_id": 2,
             "new_region_id": 6,
@@ -1735,6 +2328,222 @@ class FirstBreathCorrelatorUnitTests(unittest.TestCase):
         # Never report missing prerequisites as "passed" or conflate with "failed"!
         self.assertTrue(all(v["status"] != "passed" for v in prereqs.values()))
         self.assertTrue(all(v["status"] != "failed" for v in prereqs.values()))
+
+    def test_15_rejects_extra_service_stopped_gen2_before_round2_challenge(self) -> None:
+        # Exact fos-nfxov defect: service_stopped(ffsd, gen=2, seq=57) after ready(ffsd, gen=2, seq=56)
+        # and before fresh Round 2 challenge at seq=60 MUST fail, never pass!
+        obs, nonces = self._base()
+        bid = obs["manifest"]["boot_id"]
+        obs["restart"]["restart_ready_seq"] = 56
+        obs["peer"]["round2"]["issued_seq"] = 60
+        obs["client"]["round2"]["write_seq"] = 61
+        obs["client"]["round2"]["sync_frontier"] = 62
+        obs["disk_reader"]["round2"]["sync_frontier"] = 62
+        obs["client"]["round2"]["reopen_seq"] = 63
+        obs["client"]["round2"]["echo_tx_seq"] = 64
+        obs["peer"]["round2"]["echo_rx_seq"] = 65
+        obs["audit_ring"] = [
+            {"seq": 1, "boot_id": bid, "event": "service_ready", "service": "blockd", "generation": 1},
+            {"seq": 2, "boot_id": bid, "event": "service_ready", "service": "ffsd", "generation": 1},
+            {"seq": 3, "boot_id": bid, "event": "service_ready", "service": "netd", "generation": 1},
+            {"seq": 4, "boot_id": bid, "event": "service_ready", "service": "client", "generation": 1},
+            {"seq": 11, "boot_id": bid, "event": "service_stopped", "service": "ffsd", "generation": 1},
+            {"seq": 12, "boot_id": bid, "event": "retired_handle_refused", "service": "ffsd", "generation": 1},
+            {"seq": 56, "boot_id": bid, "event": "service_ready", "service": "ffsd", "generation": 2},
+            {"seq": 57, "boot_id": bid, "event": "service_stopped", "service": "ffsd", "generation": 2},
+            {"seq": 70, "boot_id": bid, "event": "teardown_clean", "service": "init", "generation": 2},
+        ]
+        rep = correlate_first_breath(obs, expected_nonces=nonces)
+        self.assertEqual(rep["verdict"], "failed", rep)
+        self.assertEqual(rep["first_mismatch_transition"], "T7_ROUND2_DISTINCT_REQUEST_AFTER_RESTART")
+        self.assertEqual(rep["first_mismatch_code"], "SERVICE_STOPPED_BEFORE_ROUND")
+
+        # Also catch an unaffected service stopping before Round 2!
+        obs_net, nonces = self._base()
+        obs_net["audit_ring"].insert(
+            7, {"seq": 15, "boot_id": bid, "event": "service_stopped", "service": "netd", "generation": 1}
+        )
+        rep_net = correlate_first_breath(obs_net, expected_nonces=nonces)
+        self.assertEqual(rep_net["verdict"], "failed")
+        self.assertEqual(rep_net["first_mismatch_code"], "AMBIGUOUS_RESTART_TARGET")
+
+    def test_16_role_agnostic_single_restart_supports_ffsd_netd_and_blockd_preserving_unaffected_gen1(self) -> None:
+        n1, n2 = "nonce-r1-fresh-a1b2", "nonce-r2-fresh-c3d4"
+        for svc in RESTARTABLE_SERVICES:
+            obs = build_valid_simulated_fixture(nonce1=n1, nonce2=n2, restart_service=svc)
+            want_gens = {s: (2 if s == svc else 1) for s in REQUIRED_SERVICES}
+            obs["client"]["round2"]["service_generations"] = dict(want_gens)
+            obs["peer"]["round2"]["service_generations"] = dict(want_gens)
+            obs["disk_reader"]["round2"]["service_generations"] = dict(want_gens)
+            rep = correlate_first_breath(obs, expected_nonces=(n1, n2))
+            self.assertEqual(rep["verdict"], "passed", f"{svc} failed: {rep}")
+            self.assertEqual(rep["restarted_service"], svc)
+            self.assertEqual(rep["expected_round2_generations"], want_gens)
+
+            # Claiming an unaffected service also advanced to generation 2 MUST fail!
+            other = next(s for s in REQUIRED_SERVICES if s != svc)
+            bad = copy.deepcopy(obs)
+            bad["client"]["round2"]["service_generations"][other] = 2
+            rep_bad = correlate_first_breath(bad, expected_nonces=(n1, n2))
+            self.assertEqual(rep_bad["verdict"], "failed")
+            self.assertEqual(rep_bad["first_mismatch_code"], "STALE_SERVICE_GENERATION")
+
+        # Audit ring restarts netd while restart metadata claims ffsd -> RESTART_TARGET_MISMATCH!
+        mismatch = build_valid_simulated_fixture(nonce1=n1, nonce2=n2, restart_service="netd")
+        mismatch["restart"]["service"] = "ffsd"
+        rep_mm = correlate_first_breath(mismatch, expected_nonces=(n1, n2))
+        self.assertEqual(rep_mm["verdict"], "failed")
+        self.assertEqual(rep_mm["first_mismatch_code"], "RESTART_TARGET_MISMATCH")
+
+    def test_17_rejects_dispatch_while_paused_draining_stopped_and_validates_causal_witness(self) -> None:
+        obs, nonces = self._base()
+        bid = obs["manifest"]["boot_id"]
+        # Suspend ffsd after receive (seq=6) and before send (seq=8) -> DISPATCH_WHILE_INACTIVE!
+        obs["audit_ring"].insert(4, {"seq": 6, "boot_id": bid, "event": "service_receive", "service": "ffsd", "generation": 1})
+        obs["audit_ring"].insert(5, {"seq": 7, "boot_id": bid, "event": "service_paused", "service": "ffsd", "generation": 1})
+        obs["audit_ring"].insert(6, {"seq": 8, "boot_id": bid, "event": "service_send", "service": "ffsd", "generation": 1})
+        rep = correlate_first_breath(obs, expected_nonces=nonces)
+        self.assertEqual(rep["verdict"], "failed")
+        self.assertEqual(rep["first_mismatch_code"], "DISPATCH_WHILE_INACTIVE")
+
+        # Earlier completed send (seq=8) BEFORE stop (seq=11) with later observation (seq=12) is valid!
+        obs_ok, nonces = self._base()
+        obs_ok["client"]["round1"]["send_witness"] = {
+            "boot_id": bid,
+            "service": "ffsd",
+            "generation": 1,
+            "request_id": "req-r1-01",
+            "receive_seq": 6,
+            "send_seq": 8,
+            "observed_seq": 12,
+        }
+        rep_ok = correlate_first_breath(obs_ok, expected_nonces=nonces)
+        self.assertEqual(rep_ok["verdict"], "passed", rep_ok)
+
+        # Tied timestamps without causal ordering witness MUST fail!
+        obs_tied, nonces = self._base()
+        obs_tied["client"]["round1"]["send_witness"] = {
+            "boot_id": bid,
+            "service": "ffsd",
+            "generation": 1,
+            "request_id": "req-r1-tied",
+            "receive_ts": 1000,
+            "send_ts": 1000,
+        }
+        rep_tied = correlate_first_breath(obs_tied, expected_nonces=nonces)
+        self.assertEqual(rep_tied["verdict"], "failed")
+        self.assertEqual(rep_tied["first_mismatch_code"], "INCOMPARABLE_TIMESTAMP_NO_WITNESS")
+
+    def test_18_broker_settlement_allowed_once_across_closure_but_refuses_new_request_or_old_authority(self) -> None:
+        obs, nonces = self._base()
+        obs["restart"]["broker_settlement"] = {
+            "owner_region_id": 99,
+            "funding_budget": 100,
+            "purpose": "settle-r1-prior-receipt",
+            "original_intent_id": "pending-r1-receipt-0001",
+            "original_send_seq": 9,
+            "settlement_seq": 13,
+            "debt_settled": True,
+            "settlement_count": 1,
+            "originated_new_request": False,
+            "used_old_authority": False,
+        }
+        rep = correlate_first_breath(obs, expected_nonces=nonces)
+        self.assertEqual(rep["verdict"], "passed", rep)
+
+        # Broker originating new request or using old authority is forbidden!
+        obs_new = copy.deepcopy(obs)
+        obs_new["restart"]["broker_settlement"]["originated_new_request"] = True
+        rep_new = correlate_first_breath(obs_new, expected_nonces=nonces)
+        self.assertEqual(rep_new["verdict"], "failed")
+        self.assertEqual(rep_new["first_mismatch_code"], "BROKER_ORIGINATED_NEW_REQUEST")
+
+        obs_old = copy.deepcopy(obs)
+        obs_old["restart"]["broker_settlement"]["used_old_authority"] = True
+        rep_old = correlate_first_breath(obs_old, expected_nonces=nonces)
+        self.assertEqual(rep_old["verdict"], "failed")
+        self.assertEqual(rep_old["first_mismatch_code"], "BROKER_ORIGINATED_NEW_REQUEST")
+
+        # Duplicate settlement or sharing predecessor region is forbidden!
+        obs_dup = copy.deepcopy(obs)
+        obs_dup["restart"]["broker_settlement"]["settlement_count"] = 2
+        rep_dup = correlate_first_breath(obs_dup, expected_nonces=nonces)
+        self.assertEqual(rep_dup["verdict"], "failed")
+        self.assertEqual(rep_dup["first_mismatch_code"], "BROKER_SETTLEMENT_VIOLATION")
+
+        obs_same_reg = copy.deepcopy(obs)
+        obs_same_reg["restart"]["broker_settlement"]["owner_region_id"] = obs["restart"]["old_region_id"]
+        rep_same = correlate_first_breath(obs_same_reg, expected_nonces=nonces)
+        self.assertEqual(rep_same["verdict"], "failed")
+        self.assertEqual(rep_same["first_mismatch_code"], "BROKER_SETTLEMENT_VIOLATION")
+
+    def test_19_rejects_contradiction_before_missing_coverage_and_enforces_audit_capacity_and_lost_send(self) -> None:
+        # (a) Contradiction MUST take precedence over missing coverage!
+        obs_both, nonces = self._base()
+        obs_both["audit_meta"] = {
+            "capacity": 64,
+            "first_seq": 1,
+            "last_seq": 24,
+            "gap_detected": True,
+            "truncated": True,
+            "dropped_events": 3,
+        }
+        obs_both["client"]["round1"]["nonce"] = "wrong-contradictory-nonce"
+        rep_both = correlate_first_breath(obs_both, expected_nonces=nonces)
+        self.assertEqual(rep_both["verdict"], "failed")
+        self.assertEqual(rep_both["first_mismatch_code"], "STALE_NONCE")
+
+        # (b) With zero contradictions, gap_detected / lost send / off-switch withholds credit honestly!
+        obs_gap, nonces = self._base()
+        obs_gap["audit_meta"] = {
+            "capacity": 64,
+            "first_seq": 1,
+            "last_seq": 24,
+            "gap_detected": True,
+            "truncated": False,
+            "dropped_events": 1,
+        }
+        rep_gap = correlate_first_breath(obs_gap, expected_nonces=nonces)
+        self.assertEqual(rep_gap["verdict"], "did_not_run")
+        self.assertFalse(rep_gap["ownership_proven"])
+        self.assertEqual(rep_gap["first_mismatch_code"], "AUDIT_SLICE_GAP")
+
+        obs_lost, nonces = self._base()
+        obs_lost["client"]["round2"]["send_witness"] = {
+            "boot_id": obs_lost["manifest"]["boot_id"],
+            "service": "ffsd",
+            "generation": 2,
+            "recorder_lost_send": True,
+        }
+        rep_lost = correlate_first_breath(obs_lost, expected_nonces=nonces)
+        self.assertEqual(rep_lost["verdict"], "did_not_run")
+        self.assertFalse(rep_lost["ownership_proven"])
+        self.assertEqual(rep_lost["first_mismatch_code"], "OWNERSHIP_UNPROVEN_MISSING_SEND_WITNESS")
+
+        obs_off, nonces = self._base()
+        obs_off["audit_meta"] = {
+            "capacity": 64,
+            "first_seq": 1,
+            "last_seq": 24,
+            "gap_detected": False,
+            "truncated": False,
+            "dropped_events": 0,
+            "observation_enabled": False,
+        }
+        rep_off = correlate_first_breath(obs_off, expected_nonces=nonces)
+        self.assertEqual(rep_off["verdict"], "did_not_run")
+        self.assertEqual(rep_off["first_mismatch_code"], "OBSERVATION_OFF_SWITCH")
+
+        # (c) Exceeding the 64-entry audit ring capacity fails closed!
+        obs_ovf, nonces = self._base()
+        bid = obs_ovf["manifest"]["boot_id"]
+        for extra_seq in range(25, 95):
+            obs_ovf["audit_ring"].append(
+                {"seq": extra_seq, "boot_id": bid, "event": "heartbeat", "service": "init", "generation": 2}
+            )
+        rep_ovf = correlate_first_breath(obs_ovf, expected_nonces=nonces)
+        self.assertEqual(rep_ovf["verdict"], "failed")
+        self.assertEqual(rep_ovf["first_mismatch_code"], "AUDIT_RING_OVERFLOW")
 
 
 def main() -> int:
