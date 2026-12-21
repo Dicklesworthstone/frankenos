@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1394,6 +1395,169 @@ def _drain_fd_nonblocking(fd: int) -> bytes:
     return bytes(chunks)
 
 
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+PEM_BLOCK_RE = re.compile(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.DOTALL)
+SECRET_PATTERNS_RE = re.compile(
+    r"(?:CANARY_[A-Za-z0-9_.-]+|SECRET_[A-Za-z0-9_.-]+|(?i:BEARER)\s+\S+|"
+    r"(?i:(?:TOKEN|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|SECRET))(?:[=:]|\s+)\S+|"
+    r"sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,})"
+)
+QMP_PATH_RE = re.compile(r"(?:(?<![A-Za-z0-9_])-qmp\s+\S+|unix:[^\s,'\"]+|[^\s,'\"]*qmp[^\s,'\"]*\.sock)")
+RAW_ARGV_LIST_RE = re.compile(
+    r"(?:Command\s+'?\[[^\]]*\]'?|\[(?:'[^']*'(?:,\s*)?){2,}\]|\[(?:\"[^\"]*\"(?:,\s*)?){2,}\])"
+)
+RAW_CLI_FLAG_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])-(?:machine|cpu|drive|icount|qmp|serial|monitor|m|nic)\s+\S+|(?<![A-Za-z0-9_])--[a-z][a-z0-9-]*(?:=|\s+)\S+)"
+)
+ABS_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._+-]+){2,}")
+SPOOFED_STATUS_RE = re.compile(
+    r'(?i)"?(?:status|verdict)"?\s*[:=]\s*"?(?:passed|ok|complete-replay)"?'
+)
+PUBLIC_CONTEXT_MAX_LEN = 240
+
+
+def scrub_public_text(
+    text: str,
+    *,
+    max_len: int = PUBLIC_CONTEXT_MAX_LEN,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    """Scrub diagnostic text for public event rows: no ANSI/control bytes, QMP paths, raw argv, secrets, or spoofed success strings."""
+    cleaned = str(text or "")
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED_SECRET]")
+    cleaned = PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_MATERIAL]", cleaned)
+    cleaned = ANSI_OSC_RE.sub("", cleaned)
+    cleaned = ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = CONTROL_CHARS_RE.sub("", cleaned)
+    cleaned = SECRET_PATTERNS_RE.sub("[REDACTED_SECRET]", cleaned)
+    cleaned = QMP_PATH_RE.sub("[REDACTED_QMP]", cleaned)
+    cleaned = RAW_ARGV_LIST_RE.sub("[REDACTED_ARGV]", cleaned)
+    cleaned = RAW_CLI_FLAG_RE.sub("[REDACTED_FLAG]", cleaned)
+    cleaned = ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = cleaned.replace(MARKER_PREFIX, "FOS_BOOT_DIAG:")
+    cleaned = SPOOFED_STATUS_RE.sub("[REDACTED_STATUS]", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if max_len > 3 and len(cleaned) > max_len:
+        return cleaned[: max_len - 3].rstrip() + "..."
+    return cleaned[:max_len]
+
+
+def _signal_name(rc: int | None) -> str | None:
+    if type(rc) is not int or rc >= 0:
+        return None
+    try:
+        return signal.Signals(-rc).name
+    except ValueError:
+        return f"SIG{-rc}"
+
+
+def _extract_observed_stages(serial_bytes: bytes) -> list[str]:
+    if not serial_bytes:
+        return []
+    text = serial_text(serial_bytes)
+    observed: list[str] = []
+    for ln in text.split("\n"):
+        s = ln.removesuffix("\r").strip(" \t")
+        if s.startswith(MARKER_PREFIX):
+            st = s[len(MARKER_PREFIX) :].split(" ", 1)[0]
+            if st in REQUIRED_STAGES and st not in observed:
+                observed.append(st)
+    return observed
+
+
+def _read_rr_log_header_hex(rr_log: Path) -> str | None:
+    if not rr_log.is_file():
+        return None
+    with rr_log.open("rb") as fh:
+        head = fh.read(8)
+    return head.hex()
+
+
+def _classify_recording_failure(
+    arch: str,
+    stage: str,
+    error_code: str,
+    rc: int | None,
+    rr_log_header_hex: str | None,
+) -> tuple[str, str]:
+    if error_code == "UnfinalizedReplayLogHeader" or (
+        rr_log_header_hex is not None and rr_log_header_hex.startswith("00000000")
+    ):
+        return (
+            "unfinalized_rr_log_header_qemu_terminated_before_replay_finish",
+            f"reproduce_{arch}_cold_record_and_verify_guest_clean_exit_before_deadline",
+        )
+    if rc == -6 and stage == "checkpoint_restore":
+        return (
+            "qemu_sigabrt_during_checkpoint_restore",
+            f"verify_{arch}_checkpoint_icount_and_clock_on_copied_qcow2_preserving_original",
+        )
+    if error_code in ("QemuRecordTimeout", "QemuColdRepeatTimeout", "CheckpointRestoreTimeout"):
+        return (
+            "qemu_deadline_exceeded_before_clean_exit",
+            f"inspect_{arch}_last_observed_stage_and_icount_under_extended_timeout",
+        )
+    if error_code in ("MissingReplayLog", "EmptyReplayLog"):
+        return (
+            "rr_log_missing_or_empty",
+            f"verify_{arch}_qemu_rrfile_creation_and_disk_capacity",
+        )
+    if error_code in ("CheckpointNotCaptured", "CheckpointCaptureFailed", "QemuQmpSavevmFailed"):
+        return (
+            "checkpoint_savevm_failed_or_marker_unreached",
+            f"verify_{arch}_loader_marker_and_qmp_savevm_before_guest_exit",
+        )
+    return (
+        f"recorder_failure_at_{stage}",
+        f"reproduce_{arch}_{stage}_on_copied_inputs_and_inspect_first_failure_code",
+    )
+
+
+def _collect_capture_diagnostics(
+    *,
+    guest_efi_copy: Path | None,
+    fw_path: str | None,
+    initial_disk: Path | None,
+    overlay_qcow2: Path | None,
+    rr_log: Path | None,
+    serial_cold_bytes: bytes,
+    serial_repeat_bytes: bytes,
+    serial_ckpt_bytes: bytes,
+    manifest_path: Path | None,
+    checkpoint_icount: int,
+) -> tuple[dict[str, object], dict[str, int], list[str]]:
+    rr_exists = rr_log is not None and rr_log.is_file()
+    rr_bytes = rr_log.stat().st_size if rr_exists and rr_log is not None else 0
+    rr_header = _read_rr_log_header_hex(rr_log) if rr_log is not None else None
+    stages = _extract_observed_stages(serial_cold_bytes)
+    digests: dict[str, object] = {
+        "guest_binary_sha256": _sha256_file(guest_efi_copy) if guest_efi_copy is not None and guest_efi_copy.is_file() else None,
+        "firmware_sha256": _sha256_file(Path(fw_path)) if fw_path is not None and Path(fw_path).is_file() else None,
+        "initial_disk_sha256": _sha256_file(initial_disk) if initial_disk is not None and initial_disk.is_file() else None,
+        "snapshot_disk_sha256": _sha256_file(overlay_qcow2) if overlay_qcow2 is not None and overlay_qcow2.is_file() else None,
+        "rr_log_sha256": _sha256_file(rr_log) if rr_exists and rr_log is not None else None,
+        "rr_log_bytes": rr_bytes,
+        "rr_log_header_hex": rr_header,
+        "serial_cold_sha256": _sha256_bytes(serial_cold_bytes) if serial_cold_bytes else None,
+        "serial_cold_repeat_sha256": _sha256_bytes(serial_repeat_bytes) if serial_repeat_bytes else None,
+        "serial_ckpt_sha256": _sha256_bytes(serial_ckpt_bytes) if serial_ckpt_bytes else None,
+        "manifest_sha256": _sha256_file(manifest_path) if manifest_path is not None and manifest_path.is_file() else None,
+    }
+    counts: dict[str, int] = {
+        "serial_bytes_observed": len(serial_cold_bytes),
+        "serial_repeat_bytes_observed": len(serial_repeat_bytes),
+        "serial_ckpt_bytes_observed": len(serial_ckpt_bytes),
+        "rr_log_bytes": rr_bytes,
+        "stages_observed_count": len(stages),
+        "checkpoint_icount": checkpoint_icount,
+    }
+    return digests, counts, stages
+
+
 def record_qemu_tcg_capture(
     capture_dir: Path,
     arch: str,
@@ -1413,11 +1577,113 @@ def record_qemu_tcg_capture(
     timeout_sec: float = 35.0,
 ) -> dict[str, object]:
     """Record a real file-backed QEMU TCG icount guest run, replay cold + checkpoint, and emit
-    a complete v2 `QemuCaptureBundle` verifiable by `fos-lab verify-qemu-capture` (`fos-bh532`)."""
+    a complete v2 `QemuCaptureBundle` verifiable by `fos-lab verify-qemu-capture` (`fos-bh532`, `fos-dem2b`)."""
     import os as _os
 
+    stage_statuses: dict[str, str] = {
+        "capture": "did-not-run",
+        "cold_replay": "did-not-run",
+        "checkpoint_capture": "did-not-run",
+        "checkpoint_restore": "did-not-run",
+    }
+    guest_efi_copy: Path | None = None
+    initial_disk: Path | None = None
+    overlay_qcow2: Path | None = None
+    rr_log: Path | None = None
+    fw_path: str | None = None
+    serial_cold_raw = b""
+    serial_repeat_raw = b""
+    serial_ckpt_raw = b""
+    ckpt_icount = 0
+    actual_ckpt_stage = checkpoint_stage
+    rec_ms = 0
+    rep_ms = 0
+    ckpt_ms = 0
+
+    def _fail_record(
+        *,
+        status: str,
+        exit_code: int,
+        stage: str,
+        error_code: str,
+        raw_context: str,
+        qemu_rc: int | None = None,
+        missing_prerequisites: list[str] | None = None,
+    ) -> dict[str, object]:
+        if stage in stage_statuses:
+            stage_statuses[stage] = "failed"
+        if serial_cold_raw and capture_dir.is_dir() and not (capture_dir / "serial_cold.txt").exists():
+            (capture_dir / "serial_cold_partial.txt").write_bytes(serial_cold_raw)
+        digests, counts, stages = _collect_capture_diagnostics(
+            guest_efi_copy=guest_efi_copy,
+            fw_path=fw_path,
+            initial_disk=initial_disk,
+            overlay_qcow2=overlay_qcow2,
+            rr_log=rr_log,
+            serial_cold_bytes=serial_cold_raw,
+            serial_repeat_bytes=serial_repeat_raw,
+            serial_ckpt_bytes=serial_ckpt_raw,
+            manifest_path=capture_dir / "capture_manifest.txt",
+            checkpoint_icount=ckpt_icount,
+        )
+        scrubbed = scrub_public_text(raw_context)
+        rr_header = digests["rr_log_header_hex"] if isinstance(digests["rr_log_header_hex"], str) else None
+        diag_class, next_probe = _classify_recording_failure(arch, stage, error_code, qemu_rc, rr_header)
+        first_failure: dict[str, object] = {
+            "stage": stage,
+            "error_code": error_code,
+            "qemu_returncode": qemu_rc,
+            "signal_name": _signal_name(qemu_rc),
+            "scrubbed_context": scrubbed,
+            "diagnostic_classification": diag_class,
+            "next_discriminating_probe": next_probe,
+            "replay_symptom_only": False,
+        }
+        out: dict[str, object] = {
+            "status": status,
+            "exit_code": exit_code,
+            "evidence_class": "NativeQemuTcg",
+            "arch": arch,
+            "attempt_id": attempt_id,
+            "candidate_tree": candidate_tree,
+            "run_id": run_id,
+            "stage": stage,
+            "error_code": error_code,
+            "stage_statuses": dict(stage_statuses),
+            "first_failure": first_failure,
+            "detail": scrubbed,
+            "non_secret_digests": digests,
+            "counts": counts,
+            "stages_observed": stages,
+            "guest_binary_sha256": digests["guest_binary_sha256"],
+            "firmware_sha256": digests["firmware_sha256"],
+            "initial_disk_sha256": digests["initial_disk_sha256"],
+            "snapshot_disk_sha256": digests["snapshot_disk_sha256"],
+            "rr_log_sha256": digests["rr_log_sha256"],
+            "rr_log_bytes": digests["rr_log_bytes"],
+            "rr_log_header_hex": digests["rr_log_header_hex"],
+            "manifest_sha256": digests["manifest_sha256"],
+            "checkpoint_tag": checkpoint_tag,
+            "checkpoint_icount": ckpt_icount,
+            "checkpoint_stage": actual_ckpt_stage,
+            "record_ms": rec_ms,
+            "cold_repeat_ms": rep_ms,
+            "checkpoint_restore_ms": ckpt_ms,
+            "oracle_version": ORACLE_V2,
+            "oracle_coverage_limit": ORACLE_COVERAGE_LIMIT,
+        }
+        if missing_prerequisites is not None:
+            out["missing_prerequisites"] = missing_prerequisites
+        return out
+
     if arch not in VALID_ARCHES:
-        return {"status": "failed", "exit_code": 1, "error_code": "UnsupportedArch"}
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="prerequisites",
+            error_code="UnsupportedArch",
+            raw_context=f"unsupported arch {arch}",
+        )
     probe = probe_host_qemu(arch)
     qemu_bin = shutil.which(QEMU_BINARIES[arch])
     qemu_img = shutil.which("qemu-img")
@@ -1430,15 +1696,18 @@ def record_qemu_tcg_capture(
     if fw_path is None:
         missing.append(f"edk2-{arch}-code.fd")
     if not efi_path.is_file():
-        missing.append(str(efi_path))
+        missing.append(efi_path.name or "guest.efi")
     if missing:
-        return {
-            "status": "did-not-run",
-            "exit_code": 2,
-            "error_code": "UnavailableRecordReplay",
-            "missing_prerequisites": missing,
-        }
+        return _fail_record(
+            status="did-not-run",
+            exit_code=2,
+            stage="prerequisites",
+            error_code="UnavailableRecordReplay",
+            raw_context=f"missing prerequisites: {', '.join(missing)}",
+            missing_prerequisites=missing,
+        )
 
+    assert qemu_bin is not None and qemu_img is not None and fw_path is not None
     capture_dir.mkdir(parents=True, exist_ok=True)
     efi_bytes = efi_path.read_bytes()
     guest_efi_copy = capture_dir / "guest.efi"
@@ -1457,13 +1726,22 @@ def record_qemu_tcg_capture(
     overlay_qcow2 = capture_dir / "snapshot_disk.qcow2"
     if overlay_qcow2.exists():
         overlay_qcow2.unlink()
-    subprocess.run(
-        [qemu_img, "create", "-f", "qcow2", "-b", str(initial_disk.resolve()), "-F", "raw", str(overlay_qcow2)],
-        check=True, capture_output=True, timeout=20.0,
-    )
+    try:
+        subprocess.run(
+            [qemu_img, "create", "-f", "qcow2", "-b", str(initial_disk.resolve()), "-F", "raw", str(overlay_qcow2)],
+            check=True, capture_output=True, timeout=20.0,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return _fail_record(
+            status="failed",
+            exit_code=1,
+            stage="capture",
+            error_code="QemuImgCreateFailed",
+            raw_context=f"qemu-img create failed: {type(exc).__name__}",
+        )
     rr_log = capture_dir / "replay.bin"
 
-    def _run_with_qmp_savevm(rr_mode: str, sock_name: str) -> tuple[int, str, str, int, str, int]:
+    def _run_with_qmp_savevm(rr_mode: str, sock_name: str) -> tuple[int, bytes, str, int, str, int, bool, str | None]:
         qmp_sock = capture_dir / sock_name
         if qmp_sock.exists():
             qmp_sock.unlink()
@@ -1478,8 +1756,12 @@ def record_qemu_tcg_capture(
         saved_icount = 0
         saved_stage = checkpoint_stage
         buf = bytearray()
+        timed_out = False
+        qmp_error: str | None = None
+        qmp: QmpClient | None = None
+        sel: selectors.BaseSelector | None = None
         try:
-            qmp = QmpClient(qmp_sock, timeout=15.0)
+            qmp = QmpClient(qmp_sock, timeout=min(15.0, timeout_sec))
             qmp.cmd("cont")
             sel = selectors.DefaultSelector()
             assert proc.stdout is not None
@@ -1515,17 +1797,89 @@ def record_qemu_tcg_capture(
                     ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
                     if isinstance(ic, int) and ic > 0:
                         saved_icount = ic
-                    qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
+                    sv = qmp.cmd("human-monitor-command", {"command-line": f"savevm {checkpoint_tag}"})
+                    if "error" in sv:
+                        qmp_error = f"savevm_error:{sv.get('error')}"
+                    elif isinstance(sv.get("return"), str) and sv["return"].strip():
+                        qmp_error = f"savevm_hmp:{sv['return'].strip()}"
                     qmp.cmd("cont")
-            sel.close()
-            qmp.close()
-            _, err_b = proc.communicate(timeout=timeout_sec)
-            return proc.returncode or 0, serial_text(bytes(buf)), err_b.decode("utf-8", "replace"), saved_icount, saved_stage, int((time.monotonic() - t_start) * 1000)
+            if sel is not None:
+                sel.close()
+                sel = None
+            if qmp is not None:
+                qmp.close()
+                qmp = None
+            remaining = max(0.5, deadline - time.monotonic())
+            if proc.poll() is None and time.monotonic() >= deadline:
+                timed_out = True
+                proc.kill()
+                tail_out, err_b = proc.communicate(timeout=5.0)
+                if tail_out:
+                    buf.extend(tail_out)
+                return (
+                    proc.returncode if proc.returncode is not None else -9,
+                    bytes(buf),
+                    f"deadline_exceeded_after_{timeout_sec:.1f}s stderr={err_b.decode('utf-8', 'replace').strip()}",
+                    saved_icount,
+                    saved_stage,
+                    int((time.monotonic() - t_start) * 1000),
+                    True,
+                    qmp_error,
+                )
+            try:
+                tail_out, err_b = proc.communicate(timeout=remaining)
+                if tail_out:
+                    buf.extend(tail_out)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                proc.kill()
+                tail_out, err_b = proc.communicate(timeout=5.0)
+                if tail_out:
+                    buf.extend(tail_out)
+                return (
+                    proc.returncode if proc.returncode is not None else -9,
+                    bytes(buf),
+                    f"communicate_timeout_after_{timeout_sec:.1f}s stderr={err_b.decode('utf-8', 'replace').strip()}",
+                    saved_icount,
+                    saved_stage,
+                    int((time.monotonic() - t_start) * 1000),
+                    True,
+                    qmp_error,
+                )
+            return (
+                proc.returncode if proc.returncode is not None else 0,
+                bytes(buf),
+                err_b.decode("utf-8", "replace"),
+                saved_icount,
+                saved_stage,
+                int((time.monotonic() - t_start) * 1000),
+                timed_out,
+                qmp_error,
+            )
         except Exception as exc:
             proc.kill()
-            proc.communicate()
-            return -1, serial_text(bytes(buf)), str(exc), 0, saved_stage, int((time.monotonic() - t_start) * 1000)
+            tail_out, err_b = proc.communicate()
+            if tail_out:
+                buf.extend(tail_out)
+            err_detail = f"{type(exc).__name__}: {exc} stderr={err_b.decode('utf-8', 'replace').strip()}"
+            return (
+                proc.returncode if proc.returncode is not None else -1,
+                bytes(buf),
+                err_detail,
+                saved_icount,
+                saved_stage,
+                int((time.monotonic() - t_start) * 1000),
+                isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)),
+                qmp_error or type(exc).__name__,
+            )
         finally:
+            if sel is not None:
+                sel.close()
+            if qmp is not None:
+                try:
+                    qmp.close()
+                except Exception:
+                    pass
             if qmp_sock.exists():
                 qmp_sock.unlink()
 
@@ -1536,19 +1890,69 @@ def record_qemu_tcg_capture(
     _, machine, cpu, icount_manifest = build_qemu_tcg_icount_argv(
         arch, qemu_bin, fw_path, overlay_qcow2, "record", rr_log, rrsnapshot="init",
     )
-    ckpt_icount = 0
-    actual_ckpt_stage = checkpoint_stage
     if arch == "x86_64":
-        rec_rc, serial_cold_text, rec_err_txt, ckpt_icount, actual_ckpt_stage, rec_ms = _run_with_qmp_savevm(
-            "record", "qmp_rec.sock"
+        rec_rc, serial_cold_raw, rec_err_txt, ckpt_icount, actual_ckpt_stage, rec_ms, rec_timeout, rec_qmp_err = (
+            _run_with_qmp_savevm("record", "qmp_rec.sock")
         )
-        if rec_rc != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0 or ckpt_icount <= 0:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "QemuRecordFailed",
-                "detail": f"rc={rec_rc} ckpt_icount={ckpt_icount} err={rec_err_txt.strip()[:240]}",
-            }
+        rr_header = _read_rr_log_header_hex(rr_log)
+        if rec_timeout:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="QemuRecordTimeout",
+                raw_context=f"rc={rec_rc} ckpt_icount={ckpt_icount} qmp={rec_qmp_err} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        if not rr_log.is_file():
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="MissingReplayLog",
+                raw_context=f"rc={rec_rc} ckpt_icount={ckpt_icount} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        if rr_log.stat().st_size == 0:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="EmptyReplayLog",
+                raw_context=f"rc={rec_rc} ckpt_icount={ckpt_icount} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        if rr_header is not None and rr_header.startswith("00000000"):
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="UnfinalizedReplayLogHeader",
+                raw_context=f"rc={rec_rc} rr_header={rr_header} ckpt_icount={ckpt_icount} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        if rec_rc != 0:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="QemuRecordFailed",
+                raw_context=f"rc={rec_rc} ckpt_icount={ckpt_icount} qmp={rec_qmp_err} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        if rec_qmp_err is not None or ckpt_icount <= 0:
+            stage_statuses["capture"] = "passed"
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_capture",
+                error_code="QemuQmpSavevmFailed" if rec_qmp_err is not None else "CheckpointNotCaptured",
+                raw_context=f"rc={rec_rc} ckpt_icount={ckpt_icount} qmp={rec_qmp_err} err={rec_err_txt}",
+                qemu_rc=rec_rc,
+            )
+        stage_statuses["capture"] = "passed"
+        stage_statuses["checkpoint_capture"] = "passed"
+        serial_cold_text = serial_text(serial_cold_raw)
         (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
 
         rep_argv, _, _, _ = build_qemu_tcg_icount_argv(
@@ -1560,21 +1964,29 @@ def record_qemu_tcg_capture(
                 rep_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "QemuColdRepeatFailed",
-                "detail": f"cold repeat timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
-            }
+            rep_ms = int((time.monotonic() - t1) * 1000)
+            serial_repeat_raw = exc.stdout if isinstance(exc.stdout, bytes) else b""
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="cold_replay",
+                error_code="QemuColdRepeatTimeout",
+                raw_context=f"cold repeat timed out after {timeout_sec:.1f}s stdout_bytes={len(serial_repeat_raw)}",
+                qemu_rc=-9,
+            )
         rep_ms = int((time.monotonic() - t1) * 1000)
+        serial_repeat_raw = rep_proc.stdout or b""
         if rep_proc.returncode != 0:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "QemuColdRepeatFailed",
-                "detail": rep_proc.stderr.decode("utf-8", "replace").strip()[:240],
-            }
-        serial_repeat_text = serial_text(rep_proc.stdout)
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="cold_replay",
+                error_code="QemuColdRepeatFailed",
+                raw_context=f"rc={rep_proc.returncode} err={rep_proc.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=rep_proc.returncode,
+            )
+        stage_statuses["cold_replay"] = "passed"
+        serial_repeat_text = serial_text(serial_repeat_raw)
         (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
     else:
         rec_argv, _, _, _ = build_qemu_tcg_icount_argv(
@@ -1586,33 +1998,83 @@ def record_qemu_tcg_capture(
                 rec_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "QemuRecordTimeout",
-                "detail": f"record timed out after {timeout_sec}s (stdout_bytes={len(exc.stdout or b'')})",
-            }
+            rec_ms = int((time.monotonic() - t0) * 1000)
+            serial_cold_raw = exc.stdout if isinstance(exc.stdout, bytes) else b""
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="QemuRecordTimeout",
+                raw_context=f"record timed out after {timeout_sec:.1f}s stdout_bytes={len(serial_cold_raw)}",
+                qemu_rc=-9,
+            )
         rec_ms = int((time.monotonic() - t0) * 1000)
-        if rec_proc.returncode != 0 or not rr_log.is_file() or rr_log.stat().st_size == 0:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "QemuRecordFailed",
-                "detail": rec_proc.stderr.decode("utf-8", "replace").strip()[:240],
-            }
-        serial_cold_text = serial_text(rec_proc.stdout)
+        serial_cold_raw = rec_proc.stdout or b""
+        rr_header = _read_rr_log_header_hex(rr_log)
+        if not rr_log.is_file():
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="MissingReplayLog",
+                raw_context=f"rc={rec_proc.returncode} err={rec_proc.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=rec_proc.returncode,
+            )
+        if rr_log.stat().st_size == 0:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="EmptyReplayLog",
+                raw_context=f"rc={rec_proc.returncode} err={rec_proc.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=rec_proc.returncode,
+            )
+        if rr_header is not None and rr_header.startswith("00000000"):
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="UnfinalizedReplayLogHeader",
+                raw_context=f"rc={rec_proc.returncode} rr_header={rr_header} err={rec_proc.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=rec_proc.returncode,
+            )
+        if rec_proc.returncode != 0:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="capture",
+                error_code="QemuRecordFailed",
+                raw_context=f"rc={rec_proc.returncode} err={rec_proc.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=rec_proc.returncode,
+            )
+        stage_statuses["capture"] = "passed"
+        serial_cold_text = serial_text(serial_cold_raw)
         (capture_dir / "serial_cold.txt").write_text(serial_cold_text, encoding="utf-8")
 
-        rep_rc, serial_repeat_text, rep_err_txt, ckpt_icount, actual_ckpt_stage, rep_ms = _run_with_qmp_savevm(
-            "replay", "qmp_save.sock"
+        rep_rc, serial_repeat_raw, rep_err_txt, ckpt_icount, actual_ckpt_stage, rep_ms, rep_timeout, rep_qmp_err = (
+            _run_with_qmp_savevm("replay", "qmp_save.sock")
         )
-        if rep_rc != 0 or ckpt_icount <= 0:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "CheckpointCaptureFailed",
-                "detail": f"rc={rep_rc} ckpt_icount={ckpt_icount} err={rep_err_txt.strip()[:200]}",
-            }
+        if rep_timeout:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_capture",
+                error_code="QemuColdRepeatTimeout",
+                raw_context=f"rc={rep_rc} ckpt_icount={ckpt_icount} qmp={rep_qmp_err} err={rep_err_txt}",
+                qemu_rc=rep_rc,
+            )
+        if rep_rc != 0 or rep_qmp_err is not None or ckpt_icount <= 0:
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_capture",
+                error_code="QemuQmpSavevmFailed" if rep_qmp_err is not None else "CheckpointCaptureFailed",
+                raw_context=f"rc={rep_rc} ckpt_icount={ckpt_icount} qmp={rep_qmp_err} err={rep_err_txt}",
+                qemu_rc=rep_rc,
+            )
+        stage_statuses["cold_replay"] = "passed"
+        stage_statuses["checkpoint_capture"] = "passed"
+        serial_repeat_text = serial_text(serial_repeat_raw)
         (capture_dir / "serial_cold_repeat.txt").write_text(serial_repeat_text, encoding="utf-8")
 
     # 3. Restore directly from the verified mid-boot checkpoint (`checkpoint_tag`)!
@@ -1622,15 +2084,31 @@ def record_qemu_tcg_capture(
         ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
             arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot=checkpoint_tag,
         )
-        p_ck = subprocess.run(ckpt_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False)
+        try:
+            p_ck = subprocess.run(ckpt_argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_sec, check=False)
+        except subprocess.TimeoutExpired as exc:
+            ckpt_ms = int((time.monotonic() - t2) * 1000)
+            serial_ckpt_raw = exc.stdout if isinstance(exc.stdout, bytes) else b""
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_restore",
+                error_code="CheckpointRestoreTimeout",
+                raw_context=f"checkpoint restore timed out after {timeout_sec:.1f}s stdout_bytes={len(serial_ckpt_raw)}",
+                qemu_rc=-9,
+            )
+        ckpt_ms = int((time.monotonic() - t2) * 1000)
+        serial_ckpt_raw = p_ck.stdout or b""
         if p_ck.returncode != 0:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "CheckpointRestoreFailed",
-                "detail": p_ck.stderr.decode("utf-8", "replace").strip()[:240],
-            }
-        serial_ckpt_text = serial_text(p_ck.stdout)
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_restore",
+                error_code="CheckpointRestoreFailed",
+                raw_context=f"rc={p_ck.returncode} err={p_ck.stderr.decode('utf-8', 'replace')}",
+                qemu_rc=p_ck.returncode,
+            )
+        serial_ckpt_text = serial_text(serial_ckpt_raw)
     else:
         qmp_load = capture_dir / "qmp_load.sock"
         if qmp_load.exists():
@@ -1641,11 +2119,11 @@ def record_qemu_tcg_capture(
         p_ck = subprocess.Popen(ckpt_argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         q2: QmpClient | None = None
         try:
-            q2 = QmpClient(qmp_load, timeout=15.0)
+            q2 = QmpClient(qmp_load, timeout=min(15.0, timeout_sec))
             q2.cmd("stop")
             lv = q2.cmd("human-monitor-command", {"command-line": f"loadvm {checkpoint_tag}"})
             if "error" in lv:
-                raise RuntimeError(f"loadvm error: {lv}")
+                raise RuntimeError(f"loadvm_error: {lv.get('error')}")
             qr2 = q2.cmd("query-replay")
             ic2 = qr2.get("return", {}).get("icount") if isinstance(qr2.get("return"), dict) else None
             if isinstance(ic2, int):
@@ -1656,22 +2134,39 @@ def record_qemu_tcg_capture(
             ck_out, ck_err = p_ck.communicate(timeout=timeout_sec)
         except Exception as exc:
             p_ck.kill()
-            p_ck.communicate()
-            return {"status": "failed", "exit_code": 1, "error_code": "CheckpointRestoreFailed", "detail": str(exc)}
+            ck_out_exc, ck_err_exc = p_ck.communicate()
+            serial_ckpt_raw = ck_out_exc or b""
+            ckpt_ms = int((time.monotonic() - t2) * 1000)
+            is_to = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_restore",
+                error_code="CheckpointRestoreTimeout" if is_to else "CheckpointRestoreFailed",
+                raw_context=f"{type(exc).__name__}: {exc} stderr={ck_err_exc.decode('utf-8', 'replace')}",
+                qemu_rc=p_ck.returncode if p_ck.returncode is not None else -1,
+            )
         finally:
             if q2 is not None:
-                q2.close()
+                try:
+                    q2.close()
+                except Exception:
+                    pass
             if qmp_load.exists():
                 qmp_load.unlink()
+        ckpt_ms = int((time.monotonic() - t2) * 1000)
+        serial_ckpt_raw = ck_out or b""
         if p_ck.returncode != 0 or restored_icount != ckpt_icount:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "CheckpointRestoreMismatch",
-                "detail": f"rc={p_ck.returncode} restored_icount={restored_icount} expected={ckpt_icount} err={ck_err.decode('utf-8','replace').strip()[:200]}",
-            }
-        serial_ckpt_text = serial_text(ck_out)
-    ckpt_ms = int((time.monotonic() - t2) * 1000)
+            return _fail_record(
+                status="failed",
+                exit_code=1,
+                stage="checkpoint_restore",
+                error_code="CheckpointRestoreMismatch",
+                raw_context=f"rc={p_ck.returncode} restored_icount={restored_icount} expected={ckpt_icount} err={ck_err.decode('utf-8','replace')}",
+                qemu_rc=p_ck.returncode,
+            )
+        serial_ckpt_text = serial_text(serial_ckpt_raw)
+    stage_statuses["checkpoint_restore"] = "passed"
     (capture_dir / "serial_ckpt.txt").write_text(serial_ckpt_text, encoding="utf-8")
 
     # 4. Write permitted inputs log, extracted markers, and canonical v2 capture manifest!
@@ -1757,12 +2252,33 @@ def record_qemu_tcg_capture(
 
     cold_judge = parse_and_judge_markers(serial_cold_text, arch, attempt_id)
     repeat_judge = parse_and_judge_markers(serial_repeat_text, arch, attempt_id)
+    digests, counts, stages_obs = _collect_capture_diagnostics(
+        guest_efi_copy=guest_efi_copy,
+        fw_path=fw_path,
+        initial_disk=initial_disk,
+        overlay_qcow2=overlay_qcow2,
+        rr_log=rr_log,
+        serial_cold_bytes=serial_cold_text.encode("utf-8"),
+        serial_repeat_bytes=serial_repeat_text.encode("utf-8"),
+        serial_ckpt_bytes=serial_ckpt_text.encode("utf-8"),
+        manifest_path=capture_dir / "capture_manifest.txt",
+        checkpoint_icount=ckpt_icount,
+    )
     return {
         "status": "passed",
         "exit_code": 0,
         "evidence_class": "NativeQemuTcg",
         "arch": arch,
         "attempt_id": attempt_id,
+        "candidate_tree": candidate_tree,
+        "run_id": run_id,
+        "stage": "complete",
+        "error_code": None,
+        "stage_statuses": dict(stage_statuses),
+        "first_failure": None,
+        "non_secret_digests": digests,
+        "counts": counts,
+        "stages_observed": stages_obs,
         "capture_dir": str(capture_dir),
         "manifest_sha256": _sha256_bytes(manifest_text.encode("utf-8")),
         "guest_binary_sha256": _sha256_file(guest_efi_copy),
@@ -1771,6 +2287,7 @@ def record_qemu_tcg_capture(
         "snapshot_disk_sha256": snap_sha,
         "rr_log_sha256": _sha256_file(rr_log),
         "rr_log_bytes": rr_log.stat().st_size,
+        "rr_log_header_hex": digests["rr_log_header_hex"],
         "inputs_count": len(inputs_list),
         "inputs_head_sha256": inputs_head,
         "checkpoint_tag": checkpoint_tag,
