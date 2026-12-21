@@ -2531,7 +2531,7 @@ fn enter_nucleus(
                     next_ephemeral_port: 49_200,
                 })
             } else {
-                drop(trial_commit);
+                let _ = trial_commit;
                 None
             };
             let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
