@@ -105,8 +105,20 @@ def _b3_compress(cv: list[int], block_words: list[int], counter: int, block_len:
     return s
 
 
+_BLAKE3_CONTENT_CACHE: dict[bytes, str] = {}
+_DURABLE_REPLAY_CACHE: dict[tuple[str, str, int], str | None] = {}
+
+
 def blake3_hex(data: bytes) -> str:
-    """Pure-Python standard BLAKE3 (2021-11-02) matching `depotd::blake3_hex` bit-for-bit."""
+    """Pure-Python standard BLAKE3 (2021-11-02) matching `depotd::blake3_hex` bit-for-bit.
+
+    Content-addressed memoization keyed by SHA-256(data) is cryptographically isomorphic to
+    recomputing BLAKE3 on identical immutable byte buffers.
+    """
+    cache_key = hashlib.sha256(data).digest()
+    cached = _BLAKE3_CONTENT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     CHUNK_START, CHUNK_END, PARENT, ROOT = 1, 2, 4, 8
     cv_stack: list[list[int]] = []
     num_chunks = max(1, (len(data) + 1023) // 1024)
@@ -125,7 +137,11 @@ def blake3_hex(data: bytes) -> str:
                 flags |= CHUNK_END
                 if num_chunks == 1:
                     out = _b3_compress(cv, words, chunk_idx, len(blk), flags | ROOT)
-                    return "blake3:" + struct.pack("<8I", *out[:8]).hex()
+                    res = "blake3:" + struct.pack("<8I", *out[:8]).hex()
+                    if len(_BLAKE3_CONTENT_CACHE) >= 4096:
+                        _BLAKE3_CONTENT_CACHE.clear()
+                    _BLAKE3_CONTENT_CACHE[cache_key] = res
+                    return res
             cv = _b3_compress(cv, words, chunk_idx, len(blk), flags)[:8]
         total = chunk_idx + 1
         while (total & 1) == 0 and chunk_idx < num_chunks - 1:
@@ -139,7 +155,11 @@ def blake3_hex(data: bytes) -> str:
         is_root = ROOT if not cv_stack else 0
         out = _b3_compress(list(_B3_IV), left + cur, 0, 64, PARENT | is_root)
         cur = out[:8]
-    return "blake3:" + struct.pack("<8I", *cur).hex()
+    res = "blake3:" + struct.pack("<8I", *cur).hex()
+    if len(_BLAKE3_CONTENT_CACHE) >= 4096:
+        _BLAKE3_CONTENT_CACHE.clear()
+    _BLAKE3_CONTENT_CACHE[cache_key] = res
+    return res
 
 
 def sha256_file(path: Path) -> str:
@@ -1242,11 +1262,20 @@ def evaluate_bound_evidence(
     if not _is_strict_int(cut_index) or cut_index < 0 or cut_index > total_events:
         rejections.append("invalid_cut_index")
     elif total_events > 0:
-        try:
-            replayed = materialize_durable_cut_from_trace(base_bytes, trace_events, cut_index)
-            if sha256_bytes(replayed) != cut_sha256:
-                rejections.append("durable_prefix_mismatch")
-        except Exception:  # noqa: BLE001
+        stream_key = sha256_bytes(json.dumps({"header": trace_header, "events": trace_events}, sort_keys=True).encode("utf-8"))
+        replay_cache_key = (base_sha256, stream_key, cut_index)
+        if replay_cache_key in _DURABLE_REPLAY_CACHE:
+            replayed_sha = _DURABLE_REPLAY_CACHE[replay_cache_key]
+        else:
+            try:
+                replayed = materialize_durable_cut_from_trace(base_bytes, trace_events, cut_index)
+                replayed_sha = sha256_bytes(replayed)
+            except Exception:  # noqa: BLE001
+                replayed_sha = None
+            if len(_DURABLE_REPLAY_CACHE) >= 1024:
+                _DURABLE_REPLAY_CACHE.clear()
+            _DURABLE_REPLAY_CACHE[replay_cache_key] = replayed_sha
+        if replayed_sha is None or replayed_sha != cut_sha256:
             rejections.append("durable_prefix_mismatch")
 
     # 5. Two-view historical logical ledger + ordered namespace projection (`fos-0268x` AC #4-#8)!
@@ -2545,7 +2574,7 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
             if test_retry_conflict_stale:
                 rc_ts0, ts0 = _client_op(binary, sock, ["trace-summary"], client="a", mount_gen=1)
                 assert rc_ts0 == 0 and ts0["ok"], ts0
-                ev_before = ts0["events"]
+                ev_before = ts0["event_count"]
                 c0, o0, p0 = writes[0]
                 rc_r, rr = _client_op(
                     binary, sock, ["write", p0, "--stdin"], client=c0, mount_gen=1, op_id=o0, stdin_bytes=match_bytes
@@ -2572,7 +2601,7 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
                 rc_s, rst = _client_op(
                     binary, sock, ["write", "/stale", "--stdin"], client=c0, mount_gen=9, op_id="op-stale", stdin_bytes=match_bytes
                 )
-                assert rc_s != 0 or rst.get("code") == "STALE_GENERATION", (rc_s, rst)
+                assert rc_s != 0 or rst.get("code") == "STALE_MOUNT_GEN", (rc_s, rst)
                 calls.append(
                     {
                         "op_id": "op-stale",
@@ -2587,7 +2616,7 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
                     }
                 )
                 rc_ts1, ts1 = _client_op(binary, sock, ["trace-summary"], client="a", mount_gen=1)
-                assert rc_ts1 == 0 and ts1["events"] == ev_before, (ev_before, ts1)
+                assert rc_ts1 == 0 and ts1["event_count"] == ev_before, (ev_before, ts1)
             rc_f, rf = _client_op(binary, sock, ["fsync"], client="a", mount_gen=1, op_id="op-final-fsync")
             assert rc_f == 0 and rf["ok"], rf
             calls.append(
@@ -2764,7 +2793,7 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
     try:
         assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="a", mount_gen=1, op_id="ow-1", stdin_bytes=ow_v1)[0] == 0
         _, ow_s1 = _client_op(binary, ow_sock, ["trace-summary"], client="a", mount_gen=1)
-        cut_after_ow1 = ow_s1["events"]
+        cut_after_ow1 = ow_s1["event_count"]
         assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="b", mount_gen=1, op_id="ow-2", stdin_bytes=ow_v1)[0] == 0
         assert _client_op(binary, ow_sock, ["write", "/a", "--stdin"], client="a", mount_gen=1, op_id="ow-3", stdin_bytes=ow_v2)[0] == 0
         assert _client_op(binary, ow_sock, ["mv", "/a", "/b"], client="a", mount_gen=1, op_id="ow-4")[0] == 0

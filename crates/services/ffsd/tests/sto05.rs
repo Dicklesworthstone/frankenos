@@ -2038,7 +2038,7 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
 
     fn collect_ext4_files(vol: &Ext4Volume) -> BTreeMap<String, Vec<u8>> {
         fn walk(vol: &Ext4Volume, dir: &str, out: &mut BTreeMap<String, Vec<u8>>) {
-            let Ok(entries) = vol.read_dir(dir) else {
+            let Ok(entries) = vol.list_dir(dir) else {
                 return;
             };
             for ent in entries {
@@ -2057,7 +2057,6 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
                         }
                     }
                     ffsd::ext4_fs::EntryKind::Directory => walk(vol, &path, out),
-                    _ => {}
                 }
             }
         }
@@ -2387,12 +2386,12 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         srv2.volume().trace_recorder().unwrap().stream().events.len(),
         evs_before_noop
     );
-    // Stale mount_gen -> STALE_GENERATION, ZERO event growth!
+    // Stale mount_gen -> STALE_MOUNT_GEN, ZERO event growth!
     let stale_resp = srv2.handle_line(&format!(
         "{{\"op\":\"write\",\"client_id\":\"a\",\"mount_gen\":9,\"op_id\":\"op-stale\",\"path\":\"/z\",\"data_hex\":\"{}\"}}",
         encode_hex(&match_bytes)
     ));
-    assert!(stale_resp.contains("STALE_GENERATION"));
+    assert!(stale_resp.contains("STALE_MOUNT_GEN"), "{stale_resp}");
     assert_eq!(
         srv2.volume().trace_recorder().unwrap().stream().events.len(),
         evs_before_noop

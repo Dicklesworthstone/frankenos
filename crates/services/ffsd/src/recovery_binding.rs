@@ -1257,8 +1257,6 @@ struct TraceOpSpan {
     op_name: String,
     first_seq: usize,
     last_seq: usize,
-    write_count: usize,
-    flush_count: usize,
 }
 
 fn is_file_mutating_op(op_name: &str) -> bool {
@@ -1334,15 +1332,15 @@ pub fn evaluate_concurrent_partial_order(
 
     // Precedence edge `i -> j` iff `calls[i].complete_order < calls[j].invoke_order`.
     let mut must_precede = vec![vec![false; n]; n];
-    for i in 0..n {
-        for j in 0..n {
+    for (i, row) in must_precede.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
             if i == j {
                 continue;
             }
             if let (Some(ci), Some(ij)) = (calls[i].complete_order, calls[j].invoke_order)
                 && ci < ij
             {
-                must_precede[i][j] = true;
+                *cell = true;
             }
         }
     }
@@ -1679,36 +1677,22 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                 .entry(key)
                 .and_modify(|sp| {
                     sp.last_seq = ev.seq;
-                    if ev.kind == TraceEventKind::WriteBlock {
-                        sp.write_count += 1;
-                    } else {
-                        sp.flush_count += 1;
-                    }
                 })
                 .or_insert_with(|| TraceOpSpan {
                     op_name: ev.op_name.clone(),
                     first_seq: ev.seq,
                     last_seq: ev.seq,
-                    write_count: usize::from(ev.kind == TraceEventKind::WriteBlock),
-                    flush_count: usize::from(ev.kind == TraceEventKind::Flush),
                 });
         } else if !observed_spans.contains_key(&key) {
             future_spans
                 .entry(key)
                 .and_modify(|sp| {
                     sp.last_seq = ev.seq;
-                    if ev.kind == TraceEventKind::WriteBlock {
-                        sp.write_count += 1;
-                    } else {
-                        sp.flush_count += 1;
-                    }
                 })
                 .or_insert_with(|| TraceOpSpan {
                     op_name: ev.op_name.clone(),
                     first_seq: ev.seq,
                     last_seq: ev.seq,
-                    write_count: usize::from(ev.kind == TraceEventKind::WriteBlock),
-                    flush_count: usize::from(ev.kind == TraceEventKind::Flush),
                 });
         }
     }
