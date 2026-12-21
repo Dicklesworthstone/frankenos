@@ -742,6 +742,7 @@ ISOLATED = {
                 "nucleus::tests::fos_tm82l_large_files_change_in_place_and_keep_every_byte",
                 "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
                 "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",
+                "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",
@@ -983,6 +984,7 @@ ISOLATED = {
                 "fos_01nn_deterministic_signed_sidecar_and_offset_tamper_refusal",
                 "fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials",
                 "fos_y6wn_fos_lax0_python_e2e_harness_passes",
+                "fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archives_both_isas",
             ],
             "rel01_g3": [
                 "fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build",
@@ -4318,10 +4320,7 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     commands[LAB02_BUILD], commands[LAB02_LANE] = lab02_commands(
         remote, tree, run, lab02_target)
     for name, isa in frame.LANES.items():
-        commands["efi-" + isa] = remote + [
-            "build", "-j", "1", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
-            "--target", isa + "-unknown-uefi", "--release", "-Zbuild-std=core,alloc,compiler_builtins",
-            "-Zbuild-std-features=compiler-builtins-mem", "--config", "unstable.build-dir-new-layout=false"]
+        commands["efi-" + isa] = remote + frame.efi_build(isa)
         commands[name] = ["python3", "-IB", frame.script(isa), "--efi", frame.product(isa)]
     for name, isa in frame.NIC_LANES.items():
         commands[name] = ["python3", "-IB", frame.NIC_SCRIPT, "--arch", isa, "--efi", frame.product(isa)]

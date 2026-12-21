@@ -14,8 +14,9 @@ Clean setup & teardown:
 
 Evidence honesty (Doctrine C5):
   Default checks are Hosted. Supply --efi-x86_64 PATH --efi-aarch64 PATH for
-  separate Native observations of the generated validation disks. The guest
-  runs its linked program. The raw slot is verified on the host.
+  separate Native observations of the generated validation disks. Supply
+  --program-x86_64 PATH and --program-aarch64 PATH for Linux program cases.
+  The raw slot is verified on the host.
 
 Landing lane (fos-h47gg.1):
   --arch ISA --efi PATH runs only that ISA's Native disk cases. Each disk's ESP
@@ -51,6 +52,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 from check_frm01 import staging_inputs
+import rel01_milestone_observer as milestones
 
 FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-p3h-generate-both-arches-and-reject-swapped-payloads", "fos-p3h"),
@@ -130,6 +132,7 @@ AUTHORITY_REFUSALS = {
     "fixture-root": "raw_authority",
     "impostor-root": "raw_authority",
 }
+GUEST_ARCHES = ("x86_64", "aarch64")
 GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS, *AUTHORITY_REFUSALS)
 # The owner's local dev root (§22.9, DEC-66). Agents sign with it through openssl alone and never
 # read, copy or move it. Its cases are due only while the loader embeds its public half: the sealed
@@ -186,9 +189,12 @@ PROGRAM_OUTPUT = (
     + b"busy: woke first=true killed=Some(9) same=[true, true]\n")
 
 
-def tcp_args(gateway: str) -> list[str]:
+def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> list[str]:
     """The QEMU arguments that put `tcp_peer` in the guest's reach, at `gateway`."""
-    peer = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--tcp-peer"])
+    args = [sys.executable, "-IB", str(Path(__file__).resolve()), "--tcp-peer"]
+    if observer is not None:
+        args.extend([str(observer.path.parent), observer.binding.binding_digest])
+    peer = shlex.join(args)
     return ["-set", f"netdev.n0.host={TCP_SPARE_GATEWAY}",
             "-set", f"netdev.n0.guestfwd=tcp:{gateway}:7-cmd:{peer}"]
 
@@ -214,7 +220,7 @@ def audited(before: bytes) -> bytes:
     return before[:at] + block + before[at + len(block):]
 
 
-def tcp_peer() -> int:
+def tcp_peer(directory: Path | None = None, binding: str | None = None) -> int:
     """One connection, on standard input and output: let the sender's window fill, say when all has
     come, and time the sender's sleep from there to the end of its stream. Answer in two parts with
     the count, the whole seconds it slept and the digest of what came."""
@@ -229,8 +235,33 @@ def tcp_peer() -> int:
     slept = int(time.monotonic() - told)
     os.write(1, f"{count} bytes slept={slept} ".encode("ascii"))
     time.sleep(0.3)
-    os.write(1, digest.hexdigest().encode("ascii"))
+    sent = os.write(1, digest.hexdigest().encode("ascii"))
+    if directory is not None and sent == 64:
+        # Never feed the receipt to the guest. One separate file per connection
+        # makes a second completed exchange detectable without overwriting one.
+        try:
+            with (directory / f"tcp-{uuid.uuid4().hex}.obs").open("xb") as f:
+                f.write(f"{binding} {count} {slept} {digest.hexdigest()}\n".encode("ascii"))
+        except OSError:
+            pass  # The parent will withhold the diagnostic if the observation is missing.
     return 0
+
+
+def peer_observation(directory: Path, binding: str) -> bool | None:
+    """Require a single, bound observation from the host peer, independently of console bytes."""
+    try:
+        observations = directory.glob("tcp-*.obs")
+        first = next(observations, None)
+        if first is None:
+            return None
+        if next(observations, None) is not None or first.is_symlink() or not first.is_file():
+            return False
+        with first.open("rb") as f:
+            value = f.read(256)
+    except OSError:
+        return None
+    expected = f"{binding} {len(TCP_UPLOAD)} 1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}\n".encode("ascii")
+    return value == expected if value.endswith(b"\n") else None
 
 
 def planned_cases(source: Path = ROOT) -> tuple[str, ...]:
@@ -475,6 +506,80 @@ def deadline_unrun(result: dict[str, Any], before: bytes, after: bytes) -> bool:
     return result["unreached"] is True and after == before
 
 
+def linux_observer(event: dict[str, Any], guest: Path) -> milestones.LiveObserver | None:
+    """Only the authorized dev-linux attempt has an independent program and TCP exchange."""
+    if event["case"] != "dev-linux" or not milestones.observer_enabled_from_env():
+        return None
+    import test_frm02_e2e as frame
+    try:
+        tree = frame.current_git_tree("scripts/test_rel01_e2e.py", "scripts/rel01_milestone_observer.py")
+        binding = milestones.AttemptBinding(tree, event["efi_sha256"], event["program_sha256"],
+                                            event["arch"], event["run"], event["attempt"])
+        return milestones.LiveObserver(frame.console_path(guest), binding)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        event["milestones"] = {"diagnosis_status": "did-not-run", "reason": "UnboundAttempt"}
+        return None
+
+
+def record_milestones(observer: milestones.LiveObserver, event: dict[str, Any], result: dict[str, Any],
+                      linux: bytes, before: bytes, after: bytes, slots: list[str]) -> None:
+    """Consume observations after shutdown, separately from the REL.01 verdict and gate rows."""
+    import test_frm02_e2e as frame
+    try:
+        tree = frame.current_git_tree("scripts/test_rel01_e2e.py", "scripts/rel01_milestone_observer.py")
+        # The loader extracted from the ESP and bytes put on the unsigned data volume
+        # must match the independent EFI and program inputs selected at launch.
+        binding = milestones.AttemptBinding(tree, event["loader_sha256"], hashlib.sha256(linux).hexdigest(),
+                                            event["arch"], event["run"], event["attempt"])
+        binding.validate()
+        facts = program_facts(linux)
+        proc = frame.loaded_divergence(result["proc_lines"], binding.arch, binding.attempt, "program", facts)
+        matches_isa = (linux[:6] == MAGIC + b"\x02\x01" and
+                       int.from_bytes(linux[18:20], "little") == {"x86_64": 62, "aarch64": 183}[binding.arch])
+        stop = result["stop"] or event["stop"]
+        terminal = {"stop": stop, "returncode": result["returncode"], "decision_ns": observer.decision_ns}
+        meta = dict(observer.meta, terminal_watchdog_state=terminal)
+        captured = b"".join(row.data for row in observer.samples)
+        if captured != (result["console"] or b""):
+            if (result["console"] or b"").startswith(captured):
+                meta.update(truncated=True, capture_reason="UnobservedTail")
+            else:
+                meta.update(capture_status="contradiction", capture_reason="ConsoleChangedAfterCapture")
+        if observer.decision_ns is None:
+            meta.update(clock_unordered=True)
+        correlation = {
+            "binding_digest": binding.binding_digest,
+            "terminal_stop": stop, "terminal_returncode": result["returncode"],
+            "proc_marker_ok": matches_isa and (proc is None if result["proc_lines"] or stop == "exit" else None),
+            "serial_audit_ok": result["judged"]["verdict"] == "passed" and result["slot_lines"] == slots,
+            "disk_audit_ok": frame.image_divergence(audited(before), after, "program") is None,
+            "disk_before_sha256": event["before_sha256"], "disk_after_sha256": event["after_sha256"],
+            "tcp_peer_ok": peer_observation(observer.path.parent, binding.binding_digest),
+        }
+        diag = milestones.decode_milestone_samples(observer.binding, PROGRAM_OUTPUT, observer.samples,
+                                                  capture_meta=meta, correlation=correlation)
+        # Host read completion is an upper bound. EOF and shutdown reads may
+        # explain the final output but cannot be backdated to the stop.
+        diag["verified_lines_by_stop"] = sum(
+            1 for line in diag["milestones"] if observer.decision_ns is not None
+            and line["timestamp_available"] and line["observed_interval_ns"][1] <= observer.decision_ns
+            and line["watchdog_state"].get("phase") != "after-stop")
+        diag["teardown_ns"] = meta.get("teardown_ns")
+        diag["watchdog_samples"] = meta.get("ticks")
+        diag["next_line_index"] = (diag["complete_lines"] + 1
+                                   if diag["complete_lines"] < diag["expected_complete_lines"] else None)
+        diag.pop("expected_byte")
+        diag.pop("observed_byte")
+    except (KeyError, OSError, ValueError, TypeError, struct.error, subprocess.SubprocessError):
+        diag = {"diagnosis_status": "did-not-run", "reason": "ObservationUnavailable"}
+    event["milestones"] = diag
+    try:
+        with (observer.path.parent / "milestones.json").open("x", encoding="utf-8") as f:
+            json.dump(diag, f, sort_keys=True)
+    except OSError:
+        event["milestone_save_failed"] = True
+
+
 def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
                    timeout_s: float = 20.0, program: Path | None = None) -> None:
     import test_frm02_e2e as frame
@@ -659,9 +764,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     disk = frame.disk_facts(guest)
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
-    network = tcp_args(frame.LAB_GATEWAY) if case == "dev-linux" else []
+    observer = linux_observer(event, guest)
+    network = tcp_args(frame.LAB_GATEWAY, observer) if case == "dev-linux" else []
     result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
-                                 rel01_selector=selector)
+                                 rel01_selector=selector, observer=observer)
     loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
     required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
@@ -671,6 +777,15 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                  stages=result["judged"]["stages_passed"], returncode=result["returncode"],
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
+    grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
+             "authority=execute init=pinned" if case in PROGRAM_CASES else "authority=execute init=sealed")
+    expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
+                      f"{grant} ok"] if event["mode"] in ("pass", "loaded", "program") else [])
+    if case in PROGRAM_CASES and case in GRANTED_CASES:
+        expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
+                             f"sha256={event['program_sha256']} ok")
+    if observer is not None:
+        record_milestones(observer, event, result, linux, before, after, expected_slot)
     # A signal this harness did not send means the host stopped QEMU early: the guest was never
     # judged. Running past the deadline is the guest's own failure, kept as observed (fos-h47gg.1),
     # unless the firmware never handed over and the disk is untouched: then no guest ran (fos-zzfwd).
@@ -683,17 +798,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
             return
         why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
-    grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
-             "authority=execute init=pinned" if case in PROGRAM_CASES else "authority=execute init=sealed")
-    expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
-                      f"{grant} ok"] if event["mode"] in ("pass", "loaded", "program") else [])
-    if case in PROGRAM_CASES and case in GRANTED_CASES:
-        expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
-                             f"sha256={event['program_sha256']} ok")
     if case == "dev-linux":
         printed = result.get("console") or b""
         if not printed.endswith(PROGRAM_OUTPUT):
-            raise ValueError(f"the program printed {printed[-240:]!r}; markers {lines[-1:]}")
+            raise ValueError(f"program transcript differs: console_bytes={len(printed)}, stages={len(lines)}")
         result.update(console=printed.removesuffix(PROGRAM_OUTPUT), program_facts=program_facts(linux))
     if case == "dev-root-init":
         # Only the sealed copy fails its own check 6: the loader's embedded program exits 0.
@@ -723,16 +831,18 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
 
 
 def guest_verdict(events: list[dict[str, Any]],
-                  arches: tuple[str, ...] = ("x86_64", "aarch64")) -> dict[str, Any]:
-    expected = Counter((arch, case) for arch in arches for case in planned_cases())
+                  arches: tuple[str, ...] = GUEST_ARCHES) -> dict[str, Any]:
+    cases = planned_cases()
+    expected = Counter((arch, case) for arch in arches for case in cases)
     observed = Counter((row["arch"], row["case"]) for row in events)
     missing = sorted((expected - observed).elements())
     unexpected = sorted((observed - expected).elements())
     counts = Counter(row["status"] for row in events)
-    if missing or unexpected or set(counts) - {"passed", "did-not-run"}:
+    if (missing or unexpected or set(counts) - {"passed", "did-not-run"}
+            or set(arches) - set(GUEST_ARCHES) or any(n != 1 for n in expected.values())):
         status = "failed"
     else:
-        status = "did-not-run" if counts["did-not-run"] else "passed"
+        status = "did-not-run" if not expected or counts["did-not-run"] else "passed"
     return {"status": status, "expected": len(expected), "passed": counts["passed"],
             "failed": counts["failed"], "unrun": counts["did-not-run"] + len(missing),
             "missing": missing, "unexpected": unexpected}
@@ -741,7 +851,9 @@ def guest_verdict(events: list[dict[str, Any]],
 def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
                timeout_s: float = 20.0, programs: dict[str, Path] | None = None) -> dict[str, Any]:
     events = []
-    arches = tuple(arch for arch in ("x86_64", "aarch64") if arch in images)
+    if images.keys() - set(GUEST_ARCHES) or (programs and programs.keys() - images.keys()):
+        raise ValueError("REL.01 requires a matching supported guest image for each program")
+    arches = tuple(arch for arch in GUEST_ARCHES if arch in images)
     for arch in arches:
         for case in planned_cases():
             started = time.monotonic()
@@ -1037,18 +1149,21 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
 def main() -> int:
     if sys.argv[1:] == ["--tcp-peer"]:
         return tcp_peer()
+    if (len(sys.argv) == 4 and sys.argv[1] == "--tcp-peer"
+            and milestones.HEX64_RE.fullmatch(sys.argv[3])):
+        return tcp_peer(Path(sys.argv[2]), sys.argv[3])
     parser = argparse.ArgumentParser(description="REL.01 G1+G2 Image Builder & Candidate Verifier E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-image binary")
     parser.add_argument("--efi-x86_64", type=Path)
     parser.add_argument("--efi-aarch64", type=Path)
     # The landing gate's per-ISA lane: only the Native generated-disk cases, one row each.
-    parser.add_argument("--arch", choices=("x86_64", "aarch64"))
+    parser.add_argument("--arch", choices=GUEST_ARCHES)
     parser.add_argument("--efi", type=Path)
     # The static PIE that the Linux cases put on the data volume (the fos-boot example linux_hello).
     # Without one, those cases do not run.
-    parser.add_argument("--program", type=Path)
-    parser.add_argument("--program-x86_64", type=Path)
-    parser.add_argument("--program-aarch64", type=Path)
+    parser.add_argument("--program", type=Path, help="Linux ELF for the selected --arch")
+    parser.add_argument("--program-x86_64", type=Path, help="Linux ELF for --efi-x86_64")
+    parser.add_argument("--program-aarch64", type=Path, help="Linux ELF for --efi-aarch64")
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
@@ -1056,6 +1171,13 @@ def main() -> int:
         parser.error("provide both --efi-x86_64 and --efi-aarch64")
     if bool(args.arch) != bool(args.efi) or (args.arch and args.efi_x86_64):
         parser.error("use --arch with --efi, or --efi-x86_64 with --efi-aarch64")
+    if args.program and not args.arch:
+        parser.error("--program requires --arch and --efi")
+    if (args.program_x86_64 or args.program_aarch64) and not args.efi_x86_64:
+        parser.error("--program-x86_64 and --program-aarch64 require the two-guest EFI options")
+    selected = ({args.arch: args.program} if args.arch else
+                {"x86_64": args.program_x86_64, "aarch64": args.program_aarch64})
+    programs = {arch: path for arch, path in selected.items() if path and path.is_file()}
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
         print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
@@ -1072,7 +1194,6 @@ def main() -> int:
             print(json.dumps({"run": run_id, "tree": tree, "arch": args.arch, "status": "did-not-run",
                               "reason": "unbound tree" if tree == "unbound" else f"missing {args.efi}"}))
             return 2
-        programs = {args.arch: args.program} if args.program and args.program.is_file() else {}
         native = run_guests(bin_path, {args.arch: args.efi}, run_id, canary, args.timeout, programs)
         print(json.dumps({"status": native["status"], "tree": tree, "native": native}, indent=2, sort_keys=True))
         if landing:
@@ -1174,7 +1295,7 @@ def main() -> int:
     }
     if args.efi_x86_64 and args.efi_aarch64:
         images = {"x86_64": args.efi_x86_64, "aarch64": args.efi_aarch64}
-        native = run_guests(bin_path, images, run_id, canary, args.timeout)
+        native = run_guests(bin_path, images, run_id, canary, args.timeout, programs)
         status = next(s for s in ("failed", "did-not-run", "passed")
                       if s in (summary["status"], native["status"]))
         print(json.dumps({"status": status, "hosted": summary, "native": native}, indent=2, sort_keys=True))

@@ -87,6 +87,12 @@ def product(arch):
     return f"target-frame-{arch}/{arch}-unknown-uefi/release/fos-boot.efi"
 
 
+def efi_build(arch):
+    return ["build", "-j", "1", "--manifest-path", "crates/frame/fos-boot/Cargo.toml",
+            "--target", arch + "-unknown-uefi", "--release", "-Zbuild-std=core,alloc,compiler_builtins",
+            "-Zbuild-std-features=compiler-builtins-mem", "--config", "unstable.build-dir-new-layout=false"]
+
+
 def program(arch):
     return f"target-program-{arch}/{arch}-unknown-linux-musl/release/examples/linux_hello"
 
