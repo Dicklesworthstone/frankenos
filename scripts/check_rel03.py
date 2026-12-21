@@ -45,9 +45,16 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
+import re
+import stat
+import struct
 import subprocess
 import sys
+import tarfile
+import tomllib
+import zlib
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +103,25 @@ def is_allowed_dsr_provenance(tool: Any) -> bool:
 
 # Fixture-only DSR signing key (distinct from G0 probe key; never a production key).
 FIXTURE_DSR_SIGNING_KEY = b"FOS-REL03-LOCAL-DSR-FIXTURE-SIGNING-KEY-V1"
+
+CANDIDATE_SCHEMA = 2
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+FIXTURE_TEXT_PREFIX = b"FRANKENOS-DSR-ARTIFACT-V1"
+FIXTURE_C_CENSUS_MARKER = "# C census snapshot (fixture)"
+MIN_IMAGE_BYTES = 524_288
+MIN_BINARY_BYTES = 4096
+
+CANDIDATE_EVIDENCE_FILES: tuple[str, ...] = (
+    "constellation.lock",
+    "Cargo.lock",
+    "unsafe_ledger.toml",
+    "unsafe-crates.toml",
+    "c_census.toml",
+    "qualification_table.json",
+    "payload_commitment.json",
+    "build_witness.json",
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -763,6 +789,834 @@ def verify_dsr_release(
     }
 
 
+def _validate_gpt_image(path: Path, expected_role: str) -> tuple[bool, dict[str, Any], str]:
+    """Independently verify a GPT disk image header (Protective MBR + LBA 1 EFI PART + CRC32)."""
+    data = path.read_bytes()
+    if data.startswith(FIXTURE_TEXT_PREFIX):
+        return False, {}, f"{expected_role}: text fixture payload rejected in candidate mode"
+    if len(data) < MIN_IMAGE_BYTES:
+        return False, {}, f"{expected_role}: image too small ({len(data)} < {MIN_IMAGE_BYTES} bytes)"
+    if data[510:512] != b"\x55\xaa":
+        return False, {}, f"{expected_role}: missing Protective MBR boot signature 0x55AA"
+    hdr = data[512:512 + 92]
+    if len(hdr) < 92 or hdr[0:8] != b"EFI PART":
+        return False, {}, f"{expected_role}: missing GPT 'EFI PART' signature at LBA 1"
+    hdr_size = struct.unpack_from("<I", hdr, 12)[0]
+    if hdr_size < 92 or hdr_size > 512 or 512 + hdr_size > len(data):
+        return False, {}, f"{expected_role}: invalid GPT header size {hdr_size}"
+    stored_crc = struct.unpack_from("<I", hdr, 16)[0]
+    hdr_full = bytearray(data[512:512 + hdr_size])
+    hdr_full[16:20] = b"\x00\x00\x00\x00"
+    calc_crc = zlib.crc32(bytes(hdr_full)) & 0xFFFFFFFF
+    if calc_crc != stored_crc:
+        return False, {}, f"{expected_role}: GPT header CRC32 mismatch (stored={stored_crc:#x} calc={calc_crc:#x})"
+    num_parts, part_sz = struct.unpack_from("<II", hdr, 80)
+    if num_parts == 0 or part_sz < 128:
+        return False, {}, f"{expected_role}: invalid GPT partition table geometry"
+    return True, {
+        "format": "gpt-disk-image",
+        "target": expected_role,
+        "entry_point": "gpt:lba1:EFI_PART",
+        "size_bytes": len(data),
+        "gpt_header_size": hdr_size,
+        "partition_entries": num_parts,
+    }, "ok"
+
+
+def _validate_linux_elf(path: Path) -> tuple[bool, dict[str, Any], str]:
+    """Independently verify a 64-bit Linux ELF executable (magic, class, machine, entry, mode)."""
+    st = path.stat()
+    if (st.st_mode & 0o111) == 0:
+        return False, {}, "hosted-plane-linux: missing executable permission bit"
+    data = path.read_bytes()
+    if data.startswith(FIXTURE_TEXT_PREFIX):
+        return False, {}, "hosted-plane-linux: text fixture payload rejected in candidate mode"
+    if len(data) < MIN_BINARY_BYTES:
+        return False, {}, f"hosted-plane-linux: binary too small ({len(data)} < {MIN_BINARY_BYTES} bytes)"
+    if data[0:4] != b"\x7fELF":
+        return False, {}, "hosted-plane-linux: not a Linux ELF executable"
+    if data[4] != 2 or data[5] != 1:
+        return False, {}, f"hosted-plane-linux: expected 64-bit little-endian ELF (class={data[4]}, endian={data[5]})"
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type not in (2, 3):
+        return False, {}, f"hosted-plane-linux: expected ET_EXEC/ET_DYN, got e_type={e_type}"
+    machine_names = {62: "x86_64-unknown-linux-gnu", 183: "aarch64-unknown-linux-gnu"}
+    if e_machine not in machine_names:
+        return False, {}, f"hosted-plane-linux: unsupported ELF e_machine={e_machine}"
+    e_entry = struct.unpack_from("<Q", data, 24)[0]
+    e_phnum = struct.unpack_from("<H", data, 56)[0]
+    if e_entry == 0 and e_phnum == 0:
+        return False, {}, "hosted-plane-linux: missing entry point and program headers"
+    return True, {
+        "format": "elf64",
+        "target": machine_names[e_machine],
+        "entry_point": f"elf:0x{e_entry:x}",
+        "size_bytes": len(data),
+        "mode_octal": oct(stat.S_IMODE(st.st_mode)),
+    }, "ok"
+
+
+def _validate_macos_macho(path: Path) -> tuple[bool, dict[str, Any], str]:
+    """Independently verify a 64-bit or Universal Mach-O executable (magic, filetype, mode)."""
+    st = path.stat()
+    if (st.st_mode & 0o111) == 0:
+        return False, {}, "hosted-plane-macos: missing executable permission bit"
+    data = path.read_bytes()
+    if data.startswith(FIXTURE_TEXT_PREFIX):
+        return False, {}, "hosted-plane-macos: text fixture payload rejected in candidate mode"
+    if len(data) < MIN_BINARY_BYTES:
+        return False, {}, f"hosted-plane-macos: binary too small ({len(data)} < {MIN_BINARY_BYTES} bytes)"
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+    if magic_le == 0xFEEDFACF:
+        cputype, _cpusub, filetype, ncmds = struct.unpack_from("<IIII", data, 4)
+        if filetype != 2 or ncmds == 0:
+            return False, {}, f"hosted-plane-macos: expected MH_EXECUTE with load commands (filetype={filetype}, ncmds={ncmds})"
+        cpu_map = {0x0100000C: "aarch64-apple-darwin", 0x01000007: "x86_64-apple-darwin"}
+        if cputype not in cpu_map:
+            return False, {}, f"hosted-plane-macos: unsupported Mach-O cputype=0x{cputype:x}"
+        return True, {
+            "format": "macho64",
+            "target": cpu_map[cputype],
+            "entry_point": f"macho:ncmds={ncmds}",
+            "size_bytes": len(data),
+            "mode_octal": oct(stat.S_IMODE(st.st_mode)),
+        }, "ok"
+    if magic_be == 0xCAFEBABE:
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        if nfat == 0 or nfat > 8:
+            return False, {}, f"hosted-plane-macos: invalid universal Mach-O slice count {nfat}"
+        return True, {
+            "format": "macho-universal",
+            "target": "universal-apple-darwin",
+            "entry_point": f"macho-fat:slices={nfat}",
+            "size_bytes": len(data),
+            "mode_octal": oct(stat.S_IMODE(st.st_mode)),
+        }, "ok"
+    return False, {}, "hosted-plane-macos: not a 64-bit or universal Mach-O executable"
+
+
+def _validate_sdk_tar(path: Path) -> tuple[bool, dict[str, Any], str]:
+    """Independently verify a POSIX tar archive for `fos-sdk.tar` with safe paths and SDK entries."""
+    raw = path.read_bytes()
+    if raw.startswith(FIXTURE_TEXT_PREFIX):
+        return False, {}, "fos-sdk.tar: text fixture payload rejected in candidate mode"
+    try:
+        with tarfile.open(path, "r:") as tf:
+            members = tf.getmembers()
+    except (OSError, tarfile.TarError) as exc:
+        return False, {}, f"fos-sdk.tar: unreadable tar archive ({exc})"
+    if not members:
+        return False, {}, "fos-sdk.tar: archive is empty"
+    names: list[str] = []
+    for m in members:
+        if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+            return False, {}, f"fos-sdk.tar: forbidden link or special entry {m.name!r}"
+        norm = m.name.lstrip("./")
+        parts = Path(m.name).parts
+        if m.name.startswith("/") or ".." in parts:
+            return False, {}, f"fos-sdk.tar: unsafe path traversal entry {m.name!r}"
+        names.append(norm)
+    has_manifest = any(n in ("sdk-manifest.json", "Cargo.toml") or n.endswith("/Cargo.toml") for n in names)
+    has_payload = any(
+        n.startswith(("crates/", "include/", "sdk/", "src/")) and not n.endswith("/")
+        for n in names
+    )
+    if not has_manifest or not has_payload:
+        return False, {}, "fos-sdk.tar: missing expected SDK entry points (manifest/Cargo.toml and sdk payload files)"
+    return True, {
+        "format": "posix-tar",
+        "target": "sdk-portable",
+        "entry_point": "tar:sdk-manifest",
+        "size_bytes": len(raw),
+        "member_count": len(members),
+    }, "ok"
+
+
+def validate_candidate_artifact(
+    name: str,
+    path: Path,
+    *,
+    fos_image_bin: Path | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Validate type, target, size, permissions, and entry points for one §32.9 candidate payload."""
+    if path.is_symlink():
+        return False, {}, f"{name}: symlink artifact not permitted"
+    if not path.is_file():
+        return False, {}, f"{name}: artifact file missing"
+    if name in ("guest-x86_64.img", "guest-aarch64.img"):
+        ok, meta, err = _validate_gpt_image(path, name)
+        if not ok:
+            return False, {}, err
+        if fos_image_bin is not None:
+            arch = "x86_64" if name == "guest-x86_64.img" else "aarch64"
+            proc = subprocess.run(
+                [str(fos_image_bin), "verify", "--image", str(path), "--arch", arch],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+            if proc.returncode != 0:
+                return False, {}, f"{name}: fos-image verify failed: {proc.stderr.strip()}"
+        return True, meta, "ok"
+    if name == "installer.img":
+        return _validate_gpt_image(path, "installer.img")
+    if name == "hosted-plane-linux":
+        return _validate_linux_elf(path)
+    if name == "hosted-plane-macos":
+        return _validate_macos_macho(path)
+    if name == "fos-sdk.tar":
+        return _validate_sdk_tar(path)
+    return False, {}, f"unexpected artifact name {name!r}"
+
+
+def validate_candidate_ledgers(
+    ledger_paths: dict[str, Path],
+    expected_source_tree: str,
+) -> tuple[bool, dict[str, str], str]:
+    """Verify non-placeholder ledgers: constellation.lock, Cargo.lock, unsafe_ledger, unsafe-crates, measured c_census."""
+    required = ("constellation.lock", "Cargo.lock", "unsafe_ledger.toml", "unsafe-crates.toml", "c_census.toml")
+    digests: dict[str, str] = {}
+    for name in required:
+        p = ledger_paths.get(name)
+        if p is None or p.is_symlink() or not p.is_file():
+            return False, {}, f"missing or symlink required ledger {name}"
+        raw = p.read_bytes()
+        if not raw.strip():
+            return False, {}, f"empty ledger {name}"
+        digests[name] = sha256_bytes(raw)
+
+    try:
+        unsafe_doc = tomllib.loads(ledger_paths["unsafe_ledger.toml"].read_text(encoding="utf-8"))
+        crates_doc = tomllib.loads(ledger_paths["unsafe-crates.toml"].read_text(encoding="utf-8"))
+        cargo_doc = tomllib.loads(ledger_paths["Cargo.lock"].read_text(encoding="utf-8"))
+        census_text = ledger_paths["c_census.toml"].read_text(encoding="utf-8")
+        census_doc = tomllib.loads(census_text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return False, {}, f"malformed ledger TOML: {exc}"
+
+    if not isinstance(unsafe_doc.get("sites"), list) or not unsafe_doc["sites"]:
+        return False, {}, "unsafe_ledger.toml lacks recorded [[sites]] entries (placeholder rejected)"
+    if not isinstance(crates_doc.get("crates"), list) or not crates_doc["crates"]:
+        return False, {}, "unsafe-crates.toml lacks admitted [[crates]] allowlist entries"
+    if not isinstance(cargo_doc.get("package"), list) or not cargo_doc["package"]:
+        return False, {}, "Cargo.lock lacks [[package]] dependency closure entries"
+    if FIXTURE_C_CENSUS_MARKER in census_text:
+        return False, {}, "c_census.toml is a fixture placeholder, not a measured C census"
+    if census_doc.get("measured") is not True or census_doc.get("source_tree") != expected_source_tree:
+        return False, {}, "c_census.toml must declare measured=true bound to the exact source_tree"
+    if not isinstance(census_doc.get("linked_c_units"), list):
+        return False, {}, "c_census.toml must include linked_c_units list"
+    return True, digests, "ok"
+
+
+def _is_valid_dsr_invocation(inv: Any) -> tuple[bool, str]:
+    if not isinstance(inv, dict):
+        return False, "dsr_invocation must be an object"
+    tool = inv.get("tool")
+    if not is_allowed_dsr_provenance(tool):
+        return False, f"forbidden or invalid dsr_invocation.tool={tool!r}"
+    cmd = inv.get("command")
+    if not isinstance(cmd, str) or not cmd.strip() or any(t in cmd.lower() for t in FORBIDDEN_PROVENANCE_TOKENS):
+        return False, "invalid or forbidden dsr_invocation.command"
+    if inv.get("mode") != "local-nonpublishing":
+        return False, f"expected dsr_invocation.mode='local-nonpublishing', got {inv.get('mode')!r}"
+    if (
+        inv.get("no_github_actions") is not True
+        or inv.get("public_publish") is not False
+        or inv.get("external_upload") is not False
+        or inv.get("device_writes") is not False
+    ):
+        return False, "dsr_invocation violates nonpublishing/local/no-GHA guardrails"
+    return True, "ok"
+
+
+def assemble_candidate_release(
+    out_dir: Path,
+    *,
+    build_id: str,
+    source_commit: str,
+    source_tree: str,
+    dsr_invocation: dict[str, Any],
+    toolchain: dict[str, Any],
+    targets: list[str],
+    features: list[str],
+    artifact_inputs: dict[str, dict[str, Any]],
+    ledger_paths: dict[str, Path],
+    signing_boundary: str = "unavailable",
+    signing_key: bytes | None = None,
+    fos_image_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Assemble an isolated REL.03 G2 local DSR candidate bundle from real built payloads (`fos-mirt9`).
+
+    Separates payload commitment (`payload_commitment.json`) from attestation, rejects
+    placeholder ledgers/fixtures/mixed builds, truthfully names unavailable producers as
+    `did not run` (exit 2), and never claims `published=true`, `signed=true` without an
+    authorized non-fixture signer, or `qualified_production_release=true`.
+    """
+    if not HEX40_RE.fullmatch(source_commit) or not HEX40_RE.fullmatch(source_tree):
+        return {
+            "status": "failed",
+            "error_code": "InvalidSourceIdentity",
+            "detail": "candidate release requires explicit 40-hex source_commit and source_tree",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    inv_ok, inv_err = _is_valid_dsr_invocation(dsr_invocation)
+    if not inv_ok:
+        return {
+            "status": "failed",
+            "error_code": "PolicyViolation",
+            "detail": inv_err,
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    if not isinstance(toolchain, dict) or not toolchain.get("rustc") or not toolchain.get("host"):
+        return {
+            "status": "failed",
+            "error_code": "InvalidToolchain",
+            "detail": "toolchain must declare rustc and host",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    if not targets or not all(isinstance(t, str) and t for t in targets):
+        return {
+            "status": "failed",
+            "error_code": "InvalidTargets",
+            "detail": "targets must be a non-empty list of target triples",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    if signing_boundary == "fixture" or (signing_key is not None and signing_key == FIXTURE_DSR_SIGNING_KEY):
+        return {
+            "status": "failed",
+            "error_code": "FixtureSignerForbiddenForCandidate",
+            "detail": "fixture signing key cannot attest a G2 candidate bundle",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    ledgers_ok, ledger_digests, ledger_err = validate_candidate_ledgers(ledger_paths, source_tree)
+    if not ledgers_ok:
+        return {
+            "status": "failed",
+            "error_code": "InvalidOrPlaceholderLedger",
+            "detail": ledger_err,
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    if out_dir.exists() and any(out_dir.iterdir()):
+        return {
+            "status": "failed",
+            "error_code": "NonEmptyOutputDirectory",
+            "detail": "candidate bundle must be emitted into a new isolated empty directory",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy validated non-placeholder ledgers.
+    for lname, lpath in ledger_paths.items():
+        if lname in ("constellation.lock", "Cargo.lock", "unsafe_ledger.toml", "unsafe-crates.toml", "c_census.toml"):
+            (out_dir / lname).write_bytes(lpath.read_bytes())
+
+    extra_inputs = sorted(set(artifact_inputs.keys()) - set(REQUIRED_ARTIFACTS))
+    failures: list[dict[str, str]] = []
+    unrun_producers: list[str] = []
+    if extra_inputs:
+        failures.append({"artifact": ",".join(extra_inputs), "error_code": "UnexpectedArtifactEntry", "detail": f"unexpected inputs: {extra_inputs}"})
+
+    committed_artifacts: dict[str, dict[str, Any]] = {}
+    seen_digests: dict[str, str] = {}
+    seen_inodes: dict[tuple[int, int], str] = {}
+
+    for name in REQUIRED_ARTIFACTS:
+        spec = artifact_inputs.get(name)
+        if spec is None or spec.get("available") is False:
+            unrun_producers.append(name)
+            continue
+        src_path = Path(spec["path"]) if spec.get("path") else None
+        p_commit = spec.get("source_commit")
+        p_tree = spec.get("source_tree")
+        p_receipt = spec.get("producer_receipt_sha256")
+        if p_commit != source_commit or p_tree != source_tree:
+            failures.append({"artifact": name, "error_code": "MixedBuildSourceMismatch", "detail": f"{name} source {p_commit}/{p_tree} != {source_commit}/{source_tree}"})
+            continue
+        if not isinstance(p_receipt, str) or not HEX64_RE.fullmatch(p_receipt):
+            failures.append({"artifact": name, "error_code": "MissingProducerReceipt", "detail": f"{name} missing 64-hex producer_receipt_sha256"})
+            continue
+        if src_path is None:
+            unrun_producers.append(name)
+            continue
+        if src_path.is_symlink():
+            failures.append({"artifact": name, "error_code": "SymlinkNotPermitted", "detail": f"{name} source path is a symlink"})
+            continue
+        if not src_path.is_file():
+            unrun_producers.append(name)
+            continue
+        st = src_path.stat()
+        inode_key = (st.st_dev, st.st_ino)
+        if inode_key in seen_inodes:
+            failures.append({"artifact": name, "error_code": "DuplicateOrLinkedArtifact", "detail": f"{name} shares inode with {seen_inodes[inode_key]}"})
+            continue
+        seen_inodes[inode_key] = name
+
+        ok, meta, err = validate_candidate_artifact(name, src_path, fos_image_bin=fos_image_bin)
+        if not ok:
+            failures.append({"artifact": name, "error_code": "InvalidArtifactFormat", "detail": err})
+            continue
+
+        digest = sha256_file(src_path)
+        if digest in seen_digests:
+            failures.append({"artifact": name, "error_code": "DuplicateArtifactDigest", "detail": f"{name} duplicates bytes of {seen_digests[digest]}"})
+            continue
+        seen_digests[digest] = name
+
+        dest = out_dir / name
+        dest.write_bytes(src_path.read_bytes())
+        os.chmod(dest, stat.S_IMODE(st.st_mode))
+        (out_dir / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="utf-8")
+        committed_artifacts[name] = {
+            "sha256": digest,
+            "producer_receipt_sha256": p_receipt,
+            "source_commit": p_commit,
+            "source_tree": p_tree,
+            **meta,
+        }
+
+    # Three-state qualification table (§31.8): independent failures dominate incomplete observations!
+    qual_rows: list[dict[str, Any]] = []
+    failed_by_name = {f["artifact"]: f for f in failures}
+    for name in REQUIRED_ARTIFACTS:
+        if name in committed_artifacts:
+            qual_rows.append({"criterion": f"artifact:{name}", "verdict": "passed", "sha256": committed_artifacts[name]["sha256"], "decision": "verified_real_payload"})
+        elif name in failed_by_name:
+            qual_rows.append({"criterion": f"artifact:{name}", "verdict": "failed", "sha256": None, "decision": failed_by_name[name]["error_code"]})
+        else:
+            qual_rows.append({"criterion": f"artifact:{name}", "verdict": "did not run", "sha256": None, "decision": "unavailable_producer"})
+
+    signed = bool(signing_boundary == "authorized" and signing_key is not None and not failures and not unrun_producers)
+    qual_rows.extend([
+        {"criterion": "provenance:dsr_only_no_github_actions", "verdict": "passed", "decision": dsr_invocation["tool"]},
+        {"criterion": "ledgers:non_placeholder_and_measured_c_census", "verdict": "passed", "decision": "verified"},
+        {"criterion": "signing:authorized_release_boundary", "verdict": "passed" if signed else "did not run", "decision": signing_boundary},
+        {"criterion": "reproducibility:double_build_g3", "verdict": "did not run", "decision": "independent_g3_obligation"},
+        {"criterion": "hardware:bare_metal_qualification", "verdict": "did not run", "decision": "independent_hardware_obligation"},
+        {"criterion": "release:production_publication", "verdict": "did not run", "decision": "local_nonpublishing_mode"},
+    ])
+    qual_doc = {
+        "schema": CANDIDATE_SCHEMA,
+        "build_id": build_id,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+        "missing_artifacts": sorted(set(unrun_producers) | set(f["artifact"] for f in failures if f["artifact"] in REQUIRED_ARTIFACTS)),
+        "unrun_producers": sorted(unrun_producers),
+        "failed_checks": failures,
+        "rows": qual_rows,
+    }
+    qual_bytes = (json.dumps(qual_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (out_dir / "qualification_table.json").write_bytes(qual_bytes)
+
+    # Detached payload commitment (STRICTLY separate from attestation/signatures!).
+    commitment_doc = {
+        "schema": CANDIDATE_SCHEMA,
+        "kind": "payload_commitment",
+        "build_id": build_id,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+        "dsr_invocation": dsr_invocation,
+        "toolchain": toolchain,
+        "targets": sorted(targets),
+        "features": sorted(features),
+        "ledgers": ledger_digests,
+        "artifacts": committed_artifacts,
+    }
+    commitment_bytes = (json.dumps(commitment_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (out_dir / "payload_commitment.json").write_bytes(commitment_bytes)
+    payload_commitment_sha256 = sha256_bytes(commitment_bytes)
+
+    # Detached Build Witness Merkle DAG (commits source, DSR invocation, toolchain, ledgers, commitment, payloads).
+    dag_leaves: list[tuple[str, str]] = [
+        ("source_commit", sha256_bytes(source_commit.encode("utf-8"))),
+        ("source_tree", sha256_bytes(source_tree.encode("utf-8"))),
+        ("dsr_invocation", sha256_bytes(json.dumps(dsr_invocation, sort_keys=True, separators=(",", ":")).encode("utf-8"))),
+        ("toolchain", sha256_bytes(json.dumps(toolchain, sort_keys=True, separators=(",", ":")).encode("utf-8"))),
+        ("targets", sha256_bytes(json.dumps(sorted(targets), separators=(",", ":")).encode("utf-8"))),
+        ("features", sha256_bytes(json.dumps(sorted(features), separators=(",", ":")).encode("utf-8"))),
+        ("qualification_table.json", sha256_bytes(qual_bytes)),
+        ("payload_commitment.json", payload_commitment_sha256),
+    ]
+    for lname, ldig in sorted(ledger_digests.items()):
+        dag_leaves.append((f"ledger:{lname}", ldig))
+    for aname, ainfo in sorted(committed_artifacts.items()):
+        dag_leaves.append((f"artifact:{aname}", ainfo["sha256"]))
+    build_witness_root = compute_merkle_root(dag_leaves)
+    candidate_digest = sha256_bytes(
+        f"FOS-G2-CANDIDATE-V2:{build_id}:{source_commit}:{source_tree}:{build_witness_root}".encode("utf-8")
+    )
+
+    build_witness = {
+        "schema": CANDIDATE_SCHEMA,
+        "provenance_tool": dsr_invocation["tool"],
+        "dsr_invocation": dsr_invocation,
+        "env": dict(EXPECTED_BUILD_WITNESS_ENV),
+        "build_id": build_id,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+        "toolchain": toolchain,
+        "targets": sorted(targets),
+        "features": sorted(features),
+        "payload_commitment_sha256": payload_commitment_sha256,
+        "candidate_digest": candidate_digest,
+        "build_witness_root": build_witness_root,
+        "leaves": [{"label": k, "sha256": v} for k, v in sorted(dag_leaves)],
+    }
+    (out_dir / "build_witness.json").write_text(json.dumps(build_witness, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Separate attestation file (unsigned when authorized signing boundary is unavailable).
+    artifact_sigs: dict[str, str] = {}
+    if signed and signing_key is not None:
+        for name, ainfo in sorted(committed_artifacts.items()):
+            sig = sign_artifact_record(
+                signing_key,
+                build_id=build_id,
+                candidate_digest=candidate_digest,
+                artifact_name=name,
+                artifact_sha256=ainfo["sha256"],
+                build_witness_root=build_witness_root,
+            )
+            artifact_sigs[name] = sig
+            (out_dir / f"{name}.sig.json").write_text(
+                json.dumps({
+                    "schema": CANDIDATE_SCHEMA,
+                    "build_id": build_id,
+                    "candidate_digest": candidate_digest,
+                    "artifact": name,
+                    "sha256": ainfo["sha256"],
+                    "build_witness_root": build_witness_root,
+                    "signature": sig,
+                }, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+    attestation_doc = {
+        "schema": CANDIDATE_SCHEMA,
+        "signing_boundary": signing_boundary,
+        "signed": signed,
+        "signing_status": "passed" if signed else "did not run",
+        "payload_commitment_sha256": payload_commitment_sha256,
+        "build_witness_root": build_witness_root,
+        "candidate_digest": candidate_digest,
+        "artifact_signatures": artifact_sigs,
+        "envelope_signature": (
+            sign_bundle_envelope(signing_key, {
+                "build_id": build_id,
+                "candidate_digest": candidate_digest,
+                "payload_commitment_sha256": payload_commitment_sha256,
+                "build_witness_root": build_witness_root,
+            }) if signed and signing_key is not None else None
+        ),
+    }
+    (out_dir / "attestation.json").write_text(json.dumps(attestation_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Overall status: independent failures ALWAYS dominate incomplete/unrun producers!
+    if failures:
+        status = "failed"
+    elif unrun_producers:
+        status = "did-not-run"
+    else:
+        status = "passed"
+
+    summary = {
+        "schema": CANDIDATE_SCHEMA,
+        "status": status,
+        "local": True,
+        "signed": signed,
+        "signing_status": "passed" if signed else "did not run",
+        "published": False,
+        "qualified_g2": bool(status == "passed" and signed),
+        "qualified_g3_reproducible": False,
+        "qualified_production_release": False,
+        "build_id": build_id,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+        "payload_commitment_sha256": payload_commitment_sha256,
+        "candidate_digest": candidate_digest,
+        "build_witness_root": build_witness_root,
+        "verified_artifacts": sorted(committed_artifacts.keys()),
+        "unrun_producers": sorted(unrun_producers),
+        "failures": failures,
+        "embedding": "Hosted",
+    }
+    (out_dir / "candidate_manifest.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return summary
+
+
+def verify_candidate_release(
+    bundle_dir: Path,
+    *,
+    signing_key: bytes | None = None,
+    fos_image_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Independently verify a G2 candidate bundle (`fos-mirt9`): formats, targets, permissions,
+    ledgers, commitment/attestation separation, Merkle DAG, and unexpected files."""
+    def fail(code: str, detail: str, stage: str) -> dict[str, Any]:
+        return {
+            "status": "failed",
+            "error_code": code,
+            "stage": stage,
+            "detail": detail,
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    if not bundle_dir.is_dir():
+        return {
+            "status": "did-not-run",
+            "error_code": "MissingBundleDir",
+            "stage": "preflight",
+            "detail": f"missing {bundle_dir}",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    manifest_path = bundle_dir / "candidate_manifest.json"
+    if not manifest_path.is_file():
+        return {
+            "status": "did-not-run",
+            "error_code": "MissingCandidateManifest",
+            "stage": "preflight",
+            "detail": f"missing {manifest_path}",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    c_doc, c_err = _load_json_object(manifest_path)
+    if c_doc is None:
+        return fail("MalformedCandidateManifest", c_err or "invalid json", "manifest")
+    if c_doc.get("schema") != CANDIDATE_SCHEMA:
+        return fail("MalformedCandidateManifest", f"unexpected schema {c_doc.get('schema')!r}", "manifest")
+    if c_doc.get("published") is not False or c_doc.get("qualified_production_release") is not False:
+        return fail("DishonestReleaseClaim", "local G2 candidate cannot claim published=true or qualified_production_release=true", "manifest")
+
+    # Reject any unexpected extra files in the bundle directory!
+    allowed_names = (
+        set(REQUIRED_ARTIFACTS)
+        | {f"{a}.sha256" for a in REQUIRED_ARTIFACTS}
+        | {f"{a}.sig.json" for a in REQUIRED_ARTIFACTS}
+        | set(CANDIDATE_EVIDENCE_FILES)
+        | {"attestation.json", "candidate_manifest.json"}
+    )
+    actual_entries = {p.name for p in bundle_dir.iterdir()}
+    unexpected_files = sorted(actual_entries - allowed_names)
+    if unexpected_files:
+        return fail("UnexpectedBundleFiles", f"unexpected files in candidate bundle: {unexpected_files}", "bundle")
+
+    for ev in (*CANDIDATE_EVIDENCE_FILES, "attestation.json"):
+        ep = bundle_dir / ev
+        if ep.is_symlink():
+            return fail("SymlinkNotPermitted", f"symlink evidence file {ev}", "evidence")
+        if not ep.is_file():
+            return fail("MissingEvidenceFile", f"missing required candidate evidence file {ev}", "evidence")
+
+    pc_doc, pc_err = _load_json_object(bundle_dir / "payload_commitment.json")
+    bw_doc, bw_err = _load_json_object(bundle_dir / "build_witness.json")
+    att_doc, att_err = _load_json_object(bundle_dir / "attestation.json")
+    qual_doc, q_err = _load_json_object(bundle_dir / "qualification_table.json")
+    if not pc_doc or not bw_doc or not att_doc or not qual_doc:
+        return fail("MalformedEvidence", pc_err or bw_err or att_err or q_err or "invalid json", "evidence")
+
+    # Payload commitment MUST remain strictly separate from attestation/signatures!
+    for forbidden_key in ("signature", "signatures", "artifact_signatures", "envelope_signature"):
+        if forbidden_key in pc_doc:
+            return fail("CommitmentAttestationConflation", f"payload_commitment.json contains attestation key {forbidden_key!r}", "commitment")
+
+    source_commit = pc_doc.get("source_commit", "")
+    source_tree = pc_doc.get("source_tree", "")
+    build_id = pc_doc.get("build_id", "")
+    if not HEX40_RE.fullmatch(str(source_commit)) or not HEX40_RE.fullmatch(str(source_tree)) or not build_id:
+        return fail("InvalidSourceIdentity", "invalid source_commit/source_tree/build_id", "commitment")
+
+    inv_ok, inv_err = _is_valid_dsr_invocation(pc_doc.get("dsr_invocation"))
+    if not inv_ok:
+        return fail("PolicyViolation", inv_err, "provenance")
+    if bw_doc.get("dsr_invocation") != pc_doc.get("dsr_invocation"):
+        return fail("BuildWitnessMismatch", "build_witness dsr_invocation differs from payload_commitment", "witness")
+
+    ledgers_ok, ledger_digests, ledger_err = validate_candidate_ledgers(
+        {k: bundle_dir / k for k in ("constellation.lock", "Cargo.lock", "unsafe_ledger.toml", "unsafe-crates.toml", "c_census.toml")},
+        source_tree,
+    )
+    if not ledgers_ok:
+        return fail("InvalidOrPlaceholderLedger", ledger_err, "ledgers")
+    if pc_doc.get("ledgers") != ledger_digests:
+        return fail("LedgerDigestMismatch", "payload_commitment ledgers disagree with disk bytes", "ledgers")
+
+    # Verify every present artifact on disk for format, target, size, permissions, uniqueness, and digest.
+    committed = pc_doc.get("artifacts")
+    if not isinstance(committed, dict):
+        return fail("MalformedCommitment", "artifacts must be a dict", "commitment")
+    seen_digests: dict[str, str] = {}
+    unrun_producers: list[str] = []
+    for name in REQUIRED_ARTIFACTS:
+        ap = bundle_dir / name
+        if name not in committed:
+            if ap.exists() or ap.is_symlink():
+                return fail("UncommittedArtifactOnDisk", f"{name} exists on disk without commitment entry", "artifacts")
+            unrun_producers.append(name)
+            continue
+        ok, meta, err = validate_candidate_artifact(name, ap, fos_image_bin=fos_image_bin)
+        if not ok:
+            return fail("InvalidArtifactFormat", err, "artifacts")
+        actual_sha = sha256_file(ap)
+        if actual_sha in seen_digests:
+            return fail("DuplicateArtifactDigest", f"{name} duplicates bytes of {seen_digests[actual_sha]}", "artifacts")
+        seen_digests[actual_sha] = name
+        cinfo = committed[name]
+        if not isinstance(cinfo, dict) or not _const_eq(cinfo.get("sha256"), actual_sha):
+            return fail("ArtifactDigestMismatch", f"{name} digest disagrees with payload_commitment", "artifacts")
+        if cinfo.get("source_commit") != source_commit or cinfo.get("source_tree") != source_tree:
+            return fail("MixedBuildSourceMismatch", f"{name} source identity disagrees with bundle", "artifacts")
+        if cinfo.get("format") != meta["format"] or cinfo.get("target") != meta["target"]:
+            return fail("ArtifactMetadataMismatch", f"{name} format/target disagrees with inspected binary", "artifacts")
+        sha_path = bundle_dir / f"{name}.sha256"
+        if sha_path.is_symlink() or not sha_path.is_file():
+            return fail("MissingSidecar", f"missing {name}.sha256", "sidecar")
+        sha_parts = sha_path.read_text(encoding="utf-8").strip().split()
+        if len(sha_parts) != 2 or not _const_eq(sha_parts[0], actual_sha) or sha_parts[1] != name:
+            return fail("ChecksumMismatch", f"{name}.sha256 mismatch", "checksum")
+
+    # Verify Build Witness Merkle DAG, env, leaves, and ensure attestation never leaks into commitment or witness.
+    pc_text = (bundle_dir / "payload_commitment.json").read_text(encoding="utf-8")
+    bw_text = (bundle_dir / "build_witness.json").read_text(encoding="utf-8")
+    env_sig_val = att_doc.get("envelope_signature")
+    if isinstance(env_sig_val, str) and env_sig_val and (env_sig_val in pc_text or env_sig_val in bw_text):
+        return fail("SelfReferentialBuildWitness", "attestation signature leaked into payload_commitment or build_witness", "witness")
+    bw_env = bw_doc.get("env")
+    if not isinstance(bw_env, dict) or bw_env != EXPECTED_BUILD_WITNESS_ENV or any(
+        type(bw_env.get(k)) is not type(v) for k, v in EXPECTED_BUILD_WITNESS_ENV.items()
+    ):
+        return fail("BuildWitnessEnvMismatch", f"build_witness env tampered: {bw_env!r}", "witness")
+    pc_sha = sha256_file(bundle_dir / "payload_commitment.json")
+    if not _const_eq(bw_doc.get("payload_commitment_sha256"), pc_sha):
+        return fail("CommitmentDigestMismatch", "build_witness payload_commitment_sha256 disagrees with disk bytes", "witness")
+    qual_sha = sha256_file(bundle_dir / "qualification_table.json")
+    recomputed_leaves: list[tuple[str, str]] = [
+        ("source_commit", sha256_bytes(source_commit.encode("utf-8"))),
+        ("source_tree", sha256_bytes(source_tree.encode("utf-8"))),
+        ("dsr_invocation", sha256_bytes(json.dumps(pc_doc["dsr_invocation"], sort_keys=True, separators=(",", ":")).encode("utf-8"))),
+        ("toolchain", sha256_bytes(json.dumps(pc_doc["toolchain"], sort_keys=True, separators=(",", ":")).encode("utf-8"))),
+        ("targets", sha256_bytes(json.dumps(sorted(pc_doc["targets"]), separators=(",", ":")).encode("utf-8"))),
+        ("features", sha256_bytes(json.dumps(sorted(pc_doc["features"]), separators=(",", ":")).encode("utf-8"))),
+        ("qualification_table.json", qual_sha),
+        ("payload_commitment.json", pc_sha),
+    ]
+    for lname, ldig in sorted(ledger_digests.items()):
+        recomputed_leaves.append((f"ledger:{lname}", ldig))
+    for aname in sorted(committed.keys()):
+        recomputed_leaves.append((f"artifact:{aname}", committed[aname]["sha256"]))
+    expected_leaves = [{"label": k, "sha256": v} for k, v in sorted(recomputed_leaves)]
+    if bw_doc.get("leaves") != expected_leaves:
+        return fail("BuildWitnessLeavesMismatch", "build_witness.json leaves disagree with verified inputs", "witness")
+    recomputed_root = compute_merkle_root(recomputed_leaves)
+    if not _const_eq(bw_doc.get("build_witness_root"), recomputed_root):
+        return fail("BuildWitnessRootMismatch", "recomputed Merkle root disagrees with build_witness.json", "witness")
+    expected_cand = sha256_bytes(
+        f"FOS-G2-CANDIDATE-V2:{build_id}:{source_commit}:{source_tree}:{recomputed_root}".encode("utf-8")
+    )
+    if not _const_eq(bw_doc.get("candidate_digest"), expected_cand):
+        return fail("CandidateDigestMismatch", "recomputed candidate_digest disagrees with build_witness.json", "witness")
+
+    # Verify attestation independently without letting fixture signers claim signed=True!
+    att_signed = att_doc.get("signed") is True
+    if att_doc.get("signing_boundary") == "fixture" and att_signed:
+        return fail("FixtureSignerForbiddenForCandidate", "fixture signer cannot assert signed=true", "attestation")
+    if att_signed and unrun_producers:
+        return fail("SignedIncompleteBundle", f"signed candidate cannot omit required producers: {unrun_producers}", "attestation")
+    if att_signed:
+        if signing_key is None or signing_key == FIXTURE_DSR_SIGNING_KEY:
+            return fail("SigningKeyUnavailableForSignedBundle", "signed bundle requires matching non-fixture verification key", "attestation")
+        exp_env = sign_bundle_envelope(signing_key, {
+            "build_id": build_id,
+            "candidate_digest": expected_cand,
+            "payload_commitment_sha256": pc_sha,
+            "build_witness_root": recomputed_root,
+        })
+        if not _const_eq(att_doc.get("envelope_signature"), exp_env):
+            return fail("AttestationSignatureInvalid", "attestation envelope signature mismatch", "attestation")
+        for aname, ainfo in sorted(committed.items()):
+            sig_path = bundle_dir / f"{aname}.sig.json"
+            if sig_path.is_symlink() or not sig_path.is_file():
+                return fail("MissingSidecar", f"missing {aname}.sig.json for signed bundle", "attestation")
+            sdoc, serr = _load_json_object(sig_path)
+            if not sdoc:
+                return fail("MalformedSignature", serr or "invalid sig json", "attestation")
+            exp_asig = sign_artifact_record(
+                signing_key,
+                build_id=build_id,
+                candidate_digest=expected_cand,
+                artifact_name=aname,
+                artifact_sha256=ainfo["sha256"],
+                build_witness_root=recomputed_root,
+            )
+            if not _const_eq(sdoc.get("signature"), exp_asig) or not _const_eq(att_doc.get("artifact_signatures", {}).get(aname), exp_asig):
+                return fail("ArtifactSignatureInvalid", f"{aname} attestation signature mismatch", "attestation")
+
+    qual_failures = [r for r in qual_doc.get("rows", []) if isinstance(r, dict) and r.get("verdict") == "failed"]
+    if qual_failures:
+        return fail("QualificationCriterionFailed", f"qualification failed: {qual_failures[0].get('criterion')}", "qualification")
+
+    status = "did-not-run" if unrun_producers else "passed"
+    return {
+        "status": status,
+        "local": True,
+        "signed": att_signed,
+        "signing_status": "passed" if att_signed else "did not run",
+        "published": False,
+        "qualified_g2": bool(status == "passed" and att_signed),
+        "qualified_g3_reproducible": False,
+        "qualified_production_release": False,
+        "build_id": build_id,
+        "source_commit": source_commit,
+        "source_tree": source_tree,
+        "payload_commitment_sha256": pc_sha,
+        "candidate_digest": expected_cand,
+        "build_witness_root": recomputed_root,
+        "verified_artifacts": sorted(committed.keys()),
+        "unrun_producers": sorted(unrun_producers),
+        "embedding": "Hosted",
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.03 G2 local DSR release assembler and verifier")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -779,6 +1633,10 @@ def main() -> int:
     p_ver.add_argument("--bundle", required=True)
     p_ver.add_argument("--fos-image-bin", default=None)
 
+    p_vc = sub.add_parser("verify-candidate")
+    p_vc.add_argument("--bundle", required=True)
+    p_vc.add_argument("--fos-image-bin", default=None)
+
     args = parser.parse_args()
     if args.cmd == "assemble":
         res = assemble_dsr_release(
@@ -791,6 +1649,14 @@ def main() -> int:
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else 1
+
+    if args.cmd == "verify-candidate":
+        res = verify_candidate_release(
+            Path(args.bundle),
+            fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
     res = verify_dsr_release(
         Path(args.bundle),

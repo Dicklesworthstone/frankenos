@@ -15,12 +15,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
 import uuid
+import zlib
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -268,6 +271,321 @@ class Rel03UnitTests(unittest.TestCase):
         pdoc["signature"] = rel03.sign_bundle_envelope(rel03.FIXTURE_DSR_SIGNING_KEY, pdoc["envelope"])
         ppath.write_text(json.dumps(pdoc), encoding="utf-8")
         self.assertEqual(rel03.verify_dsr_release(bundle_prod)["error_code"], "DishonestReleaseQualification")
+
+    def _make_valid_gpt(self, path: Path, salt: bytes) -> Path:
+        buf = bytearray(524_288)
+        buf[510:512] = b"\x55\xaa"
+        hdr = bytearray(92)
+        hdr[0:8] = b"EFI PART"
+        struct.pack_into("<I", hdr, 8, 0x00010000)
+        struct.pack_into("<I", hdr, 12, 92)
+        struct.pack_into("<Q", hdr, 24, 1)
+        struct.pack_into("<Q", hdr, 32, 1023)
+        struct.pack_into("<Q", hdr, 40, 34)
+        struct.pack_into("<Q", hdr, 48, 990)
+        hdr[56:72] = hashlib.sha256(salt).digest()[:16]
+        struct.pack_into("<Q", hdr, 72, 2)
+        struct.pack_into("<I", hdr, 80, 128)
+        struct.pack_into("<I", hdr, 84, 128)
+        crc = zlib.crc32(bytes(hdr)) & 0xFFFFFFFF
+        struct.pack_into("<I", hdr, 16, crc)
+        buf[512:512 + 92] = hdr
+        buf[4096:4096 + len(salt)] = salt
+        path.write_bytes(bytes(buf))
+        return path
+
+    def _make_valid_elf(self, path: Path, *, machine: int = 62, mode: int = 0o755) -> Path:
+        buf = bytearray(8192)
+        buf[0:4] = b"\x7fELF"
+        buf[4] = 2  # ELFCLASS64
+        buf[5] = 1  # ELFDATA2LSB
+        buf[6] = 1
+        struct.pack_into("<HH", buf, 16, 3, machine)  # ET_DYN
+        struct.pack_into("<Q", buf, 24, 0x401000)  # e_entry
+        struct.pack_into("<H", buf, 56, 2)  # e_phnum
+        path.write_bytes(bytes(buf))
+        os.chmod(path, mode)
+        return path
+
+    def _make_valid_macho(self, path: Path, *, mode: int = 0o755) -> Path:
+        buf = bytearray(8192)
+        struct.pack_into("<IIIII", buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 4)  # MH_MAGIC_64, arm64, MH_EXECUTE, 4 cmds
+        path.write_bytes(bytes(buf))
+        os.chmod(path, mode)
+        return path
+
+    def _make_valid_sdk_tar(self, path: Path, *, bad_path: str | None = None) -> Path:
+        src = self.tmp / f"sdk-src-{uuid.uuid4().hex[:6]}"
+        (src / "crates" / "fos-sdk").mkdir(parents=True)
+        (src / "sdk-manifest.json").write_text('{"schema":1,"sdk":"fos-sdk"}\n', encoding="utf-8")
+        (src / "crates" / "fos-sdk" / "lib.rs").write_text("pub fn sdk_ready() -> bool { true }\n", encoding="utf-8")
+        with tarfile.open(path, "w:") as tf:
+            tf.add(src / "sdk-manifest.json", arcname="sdk-manifest.json")
+            tf.add(src / "crates" / "fos-sdk" / "lib.rs", arcname=bad_path or "crates/fos-sdk/lib.rs")
+        return path
+
+    def _candidate_fixture_inputs(self) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Path]]:
+        commit = "a" * 40
+        tree = "b" * 40
+        stage = self.tmp / f"cand-inputs-{uuid.uuid4().hex[:6]}"
+        stage.mkdir()
+        inputs = {
+            "guest-x86_64.img": {
+                "path": self._make_valid_gpt(stage / "guest-x86_64.img", b"x86_64-guest"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-x86"),
+            },
+            "guest-aarch64.img": {
+                "path": self._make_valid_gpt(stage / "guest-aarch64.img", b"aarch64-guest"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-arm"),
+            },
+            "installer.img": {
+                "path": self._make_valid_gpt(stage / "installer.img", b"installer-gpt"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-inst"),
+            },
+            "hosted-plane-linux": {
+                "path": self._make_valid_elf(stage / "hosted-plane-linux"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-linux"),
+            },
+            "hosted-plane-macos": {
+                "path": self._make_valid_macho(stage / "hosted-plane-macos"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-macos"),
+            },
+            "fos-sdk.tar": {
+                "path": self._make_valid_sdk_tar(stage / "fos-sdk.tar"),
+                "source_commit": commit, "source_tree": tree,
+                "producer_receipt_sha256": rel03.sha256_bytes(b"rcpt-sdk"),
+            },
+        }
+        c_census = stage / "c_census.toml"
+        c_census.write_text(
+            f'schema = 1\nmeasured = true\nsource_tree = "{tree}"\nlinked_c_units = []\n',
+            encoding="utf-8",
+        )
+        ledgers = {
+            "constellation.lock": ROOT / "constellation.lock",
+            "Cargo.lock": ROOT / "Cargo.lock",
+            "unsafe_ledger.toml": ROOT / "registries/unsafe_ledger.toml",
+            "unsafe-crates.toml": ROOT / "registries/unsafe-crates.toml",
+            "c_census.toml": c_census,
+        }
+        dsr_inv = {
+            "tool": "dsr-local",
+            "command": "dsr build --local --nonpublishing",
+            "mode": "local-nonpublishing",
+            "no_github_actions": True,
+            "public_publish": False,
+            "external_upload": False,
+            "device_writes": False,
+        }
+        return commit, tree, dsr_inv, inputs, ledgers
+
+    def test_fos_mirt9_candidate_contract_unsigned_signed_and_unavailable_producer(self) -> None:
+        commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
+        tc = {"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"}
+        targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+        # 1. All 6 real payloads with unavailable signing boundary -> verifies cleanly with
+        #    local=True, signed=False, published=False, qualified_g2=False, qualified_production_release=False!
+        out_u = self.tmp / "cand-unsigned"
+        asm_u = rel03.assemble_candidate_release(
+            out_u, build_id="dsr-cand-unsigned", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="unavailable",
+        )
+        self.assertEqual(asm_u["status"], "passed")
+        self.assertTrue(asm_u["local"])
+        self.assertFalse(asm_u["signed"])
+        self.assertEqual(asm_u["signing_status"], "did not run")
+        self.assertFalse(asm_u["published"])
+        self.assertFalse(asm_u["qualified_g2"])
+        self.assertFalse(asm_u["qualified_production_release"])
+        ver_u = rel03.verify_candidate_release(out_u)
+        self.assertEqual(ver_u["status"], "passed")
+        self.assertFalse(ver_u["signed"])
+        self.assertFalse(ver_u["published"])
+        self.assertFalse(ver_u["qualified_production_release"])
+
+        # 2. Separate non-fixture authorized signer verifies commitment + detached attestation cleanly,
+        #    while STILL keeping local nonpublishing published=False and qualified_production_release=False!
+        auth_key = b"FOS-TEST-AUTHORIZED-NON-FIXTURE-SIGNER-KEY-V2"
+        out_s = self.tmp / "cand-signed"
+        asm_s = rel03.assemble_candidate_release(
+            out_s, build_id="dsr-cand-signed", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers, signing_boundary="authorized", signing_key=auth_key,
+        )
+        self.assertEqual(asm_s["status"], "passed")
+        self.assertTrue(asm_s["signed"])
+        self.assertFalse(asm_s["published"])
+        self.assertFalse(asm_s["qualified_production_release"])
+        ver_s = rel03.verify_candidate_release(out_s, signing_key=auth_key)
+        self.assertEqual(ver_s["status"], "passed")
+        self.assertTrue(ver_s["signed"])
+        self.assertFalse(ver_s["published"])
+
+        # 3. Unavailable producer -> explicitly named in unrun_producers and status=did-not-run!
+        partial_inputs = dict(inputs)
+        partial_inputs["hosted-plane-linux"] = {"available": False}
+        out_p = self.tmp / "cand-partial"
+        asm_p = rel03.assemble_candidate_release(
+            out_p, build_id="dsr-cand-partial", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=partial_inputs, ledger_paths=ledgers, signing_boundary="unavailable",
+        )
+        self.assertEqual(asm_p["status"], "did-not-run")
+        self.assertEqual(asm_p["unrun_producers"], ["hosted-plane-linux"])
+        self.assertFalse(asm_p["published"])
+        ver_p = rel03.verify_candidate_release(out_p)
+        self.assertEqual(ver_p["status"], "did-not-run")
+        self.assertEqual(ver_p["unrun_producers"], ["hosted-plane-linux"])
+
+    def test_fos_mirt9_rejects_text_fixtures_swaps_links_permissions_extra_files_and_placeholders(self) -> None:
+        commit, tree, dsr_inv, inputs, ledgers = self._candidate_fixture_inputs()
+        tc = {"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"}
+        targets = ["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+        # 1. 161-byte text fixture masquerading as installer.img or hosted-plane-linux -> rejected!
+        bad_text = self.tmp / "fake-fixture.bin"
+        bad_text.write_bytes(b"FRANKENOS-DSR-ARTIFACT-V1\nname=installer.img\n" + b"x" * 120)
+        os.chmod(bad_text, 0o755)
+        inp_txt = {k: dict(v) for k, v in inputs.items()}
+        inp_txt["installer.img"]["path"] = bad_text
+        res_txt = rel03.assemble_candidate_release(
+            self.tmp / "bad-txt", build_id="dsr-b1", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_txt, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_txt["status"], "failed")
+        self.assertEqual(res_txt["failures"][0]["error_code"], "InvalidArtifactFormat")
+
+        # 2. Target swap: Linux ELF placed in hosted-plane-macos slot -> rejected!
+        inp_swap = {k: dict(v) for k, v in inputs.items()}
+        elf_copy = self.tmp / "elf-as-macos"
+        elf_copy.write_bytes(Path(inputs["hosted-plane-linux"]["path"]).read_bytes())
+        os.chmod(elf_copy, 0o755)
+        inp_swap["hosted-plane-macos"]["path"] = elf_copy
+        res_swap = rel03.assemble_candidate_release(
+            self.tmp / "bad-swap", build_id="dsr-b2", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_swap, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_swap["status"], "failed")
+        self.assertEqual(res_swap["failures"][0]["error_code"], "InvalidArtifactFormat")
+
+        # 3. Duplicate guest bytes copied into installer.img -> DuplicateArtifactDigest!
+        inp_dup = {k: dict(v) for k, v in inputs.items()}
+        dup_img = self.tmp / "dup-installer.img"
+        dup_img.write_bytes(Path(inputs["guest-x86_64.img"]["path"]).read_bytes())
+        inp_dup["installer.img"]["path"] = dup_img
+        res_dup = rel03.assemble_candidate_release(
+            self.tmp / "bad-dup", build_id="dsr-b3", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_dup, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_dup["status"], "failed")
+        self.assertEqual(res_dup["failures"][0]["error_code"], "DuplicateArtifactDigest")
+
+        # 4. Missing executable permission bit on hosted-plane-linux -> rejected!
+        inp_perm = {k: dict(v) for k, v in inputs.items()}
+        non_exec = self._make_valid_elf(self.tmp / "non-exec-linux", mode=0o644)
+        inp_perm["hosted-plane-linux"]["path"] = non_exec
+        res_perm = rel03.assemble_candidate_release(
+            self.tmp / "bad-perm", build_id="dsr-b4", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_perm, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_perm["status"], "failed")
+        self.assertEqual(res_perm["failures"][0]["error_code"], "InvalidArtifactFormat")
+
+        # 5. Path traversal inside fos-sdk.tar -> rejected!
+        inp_tar = {k: dict(v) for k, v in inputs.items()}
+        inp_tar["fos-sdk.tar"]["path"] = self._make_valid_sdk_tar(self.tmp / "bad-sdk.tar", bad_path="../escape.rs")
+        res_tar = rel03.assemble_candidate_release(
+            self.tmp / "bad-tar", build_id="dsr-b5", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_tar, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_tar["status"], "failed")
+        self.assertEqual(res_tar["failures"][0]["error_code"], "InvalidArtifactFormat")
+
+        # 6. Mixed-build source_tree on one artifact -> MixedBuildSourceMismatch!
+        inp_mix = {k: dict(v) for k, v in inputs.items()}
+        inp_mix["fos-sdk.tar"]["source_tree"] = "c" * 40
+        res_mix = rel03.assemble_candidate_release(
+            self.tmp / "bad-mix", build_id="dsr-b6", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inp_mix, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_mix["status"], "failed")
+        self.assertEqual(res_mix["failures"][0]["error_code"], "MixedBuildSourceMismatch")
+
+        # 7. Placeholder 61-byte c_census.toml -> InvalidOrPlaceholderLedger!
+        bad_census = self.tmp / "fixture-census.toml"
+        bad_census.write_text("# C census snapshot (fixture)\nschema = 1\nlinked_c_units = []\n", encoding="utf-8")
+        res_cen = rel03.assemble_candidate_release(
+            self.tmp / "bad-cen", build_id="dsr-b7", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=dict(ledgers, **{"c_census.toml": bad_census}),
+        )
+        self.assertEqual(res_cen["status"], "failed")
+        self.assertEqual(res_cen["error_code"], "InvalidOrPlaceholderLedger")
+
+        # 8. Fixture signer forbidden for candidate bundle + unexpected file in verified bundle rejected!
+        res_fix = rel03.assemble_candidate_release(
+            self.tmp / "bad-fix", build_id="dsr-b8", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers,
+            signing_boundary="fixture", signing_key=rel03.FIXTURE_DSR_SIGNING_KEY,
+        )
+        self.assertEqual(res_fix["status"], "failed")
+        self.assertEqual(res_fix["error_code"], "FixtureSignerForbiddenForCandidate")
+
+        out_extra = self.tmp / "cand-extra-file"
+        rel03.assemble_candidate_release(
+            out_extra, build_id="dsr-b9", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers,
+        )
+        (out_extra / "rogue-extra.bin").write_bytes(b"rogue")
+        ver_extra = rel03.verify_candidate_release(out_extra)
+        self.assertEqual(ver_extra["status"], "failed")
+        self.assertEqual(ver_extra["error_code"], "UnexpectedBundleFiles")
+
+        # 9. GitHub Actions or copied tool name in dsr_invocation -> PolicyViolation!
+        bad_inv = dict(dsr_inv, tool="dsr-github-actions")
+        res_gha = rel03.assemble_candidate_release(
+            self.tmp / "bad-gha", build_id="dsr-b10", source_commit=commit, source_tree=tree,
+            dsr_invocation=bad_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers,
+        )
+        self.assertEqual(res_gha["status"], "failed")
+        self.assertEqual(res_gha["error_code"], "PolicyViolation")
+
+        # 10. Commitment/attestation conflation and CLI verify-candidate exit codes (0, 2, 1)!
+        out_conf = self.tmp / "cand-conflate"
+        rel03.assemble_candidate_release(
+            out_conf, build_id="dsr-b11", source_commit=commit, source_tree=tree,
+            dsr_invocation=dsr_inv, toolchain=tc, targets=targets, features=["default"],
+            artifact_inputs=inputs, ledger_paths=ledgers,
+        )
+        rc_ok, _, _, _, _ = run_cli(["verify-candidate", "--bundle", str(out_conf)], "CANARY")
+        self.assertEqual(rc_ok, 0)
+        rc_miss, _, _, _, _ = run_cli(["verify-candidate", "--bundle", str(self.tmp / "does-not-exist")], "CANARY")
+        self.assertEqual(rc_miss, 2)
+        pc_path = out_conf / "payload_commitment.json"
+        pc_doc = json.loads(pc_path.read_text(encoding="utf-8"))
+        pc_doc["signature"] = "smuggled-attestation"
+        pc_path.write_text(json.dumps(pc_doc, indent=2, sort_keys=True), encoding="utf-8")
+        ver_conf = rel03.verify_candidate_release(out_conf)
+        self.assertEqual(ver_conf["status"], "failed")
+        self.assertEqual(ver_conf["error_code"], "CommitmentAttestationConflation")
+        rc_fail, _, _, _, _ = run_cli(["verify-candidate", "--bundle", str(out_conf)], "CANARY")
+        self.assertEqual(rc_fail, 1)
 
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
