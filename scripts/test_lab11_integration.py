@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import platform
@@ -128,6 +129,7 @@ def compute_coverage_sha256(
     for rec in sorted_recs:
         h.update(struct.pack("<QI", rec["seed"], rec["steps"]))
         h.update(bytes.fromhex(rec["chain_sha256"]))
+        h.update(struct.pack("<BB", int(rec["committed"]), int(rec["home_first_revoked"])))
     return h.hexdigest()
 
 
@@ -141,22 +143,44 @@ def verify_seed_records(
     claimed_counts: dict | None = None,
 ) -> dict[str, object]:
     """Independently verify per-seed coverage proof, detecting duplicates, omissions, truncation,
-    all-zero receipts, swapped histories, moved divergent steps, and false caller counts.
-    Accepts legitimate reorderings of independent seed reports."""
+    all-zero receipts, swapped histories, per-seed outcome reassignments, moved divergent steps,
+    and false caller counts. Accepts legitimate reorderings of independent seed reports.
+
+    Compares EVERY result field (`steps`, `chain_sha256`, `committed`, `home_first_revoked`)
+    by `(page_size, seed)` in canonical seed order BEFORE reducing to summary totals (`fos-yoqv9`/`fos-ldap6`)."""
     errors: list[dict[str, object]] = []
     if type(page_size) is not int or page_size not in PAGE_SIZES:
-        return dict(status="failed", first_mismatch=dict(code="WrongGranule", observed=page_size), errors=[])
+        return dict(
+            status="failed",
+            evidence_scope="per_seed_verified_records" if reference_records is not None else "per_seed_coverage_digest_only",
+            first_mismatch=dict(code="WrongGranule", observed=page_size),
+            errors=[],
+        )
     if type(expected_seeds) is not int or expected_seeds < 1:
-        return dict(status="failed", first_mismatch=dict(code="InvalidSeedCount", observed=expected_seeds), errors=[])
+        return dict(
+            status="failed",
+            evidence_scope="per_seed_verified_records" if reference_records is not None else "per_seed_coverage_digest_only",
+            first_mismatch=dict(code="InvalidSeedCount", observed=expected_seeds),
+            errors=[],
+        )
     if not isinstance(records, list) or len(records) != expected_seeds:
         err = dict(code="SeedCountMismatch", expected=expected_seeds, observed=len(records) if isinstance(records, list) else None)
-        return dict(status="failed", first_mismatch=err, errors=[err])
+        return dict(
+            status="failed",
+            evidence_scope="per_seed_verified_records" if reference_records is not None else "per_seed_coverage_digest_only",
+            first_mismatch=err,
+            errors=[err],
+        )
 
     seen_seeds: Counter[int] = Counter()
     parsed: list[dict] = []
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
             errors.append(dict(code="MalformedSeedRecord", index=idx))
+            continue
+        rec_ps = rec.get("page_size", page_size)
+        if type(rec_ps) is not int or rec_ps != page_size:
+            errors.append(dict(code="WrongGranule", index=idx, expected=page_size, observed=rec_ps))
             continue
         seed = rec.get("seed")
         steps = rec.get("steps")
@@ -168,25 +192,89 @@ def verify_seed_records(
             continue
         seen_seeds[seed] += 1
         if type(steps) is not int or steps != STEPS_PER_SEED:
-            errors.append(dict(code="TruncatedTerminalStep", seed=seed, expected=STEPS_PER_SEED, observed=steps))
+            errors.append(dict(code="TruncatedTerminalStep", page_size=page_size, seed=seed, expected=STEPS_PER_SEED, observed=steps))
             continue
         if not isinstance(chain, str) or not re.fullmatch(r"[0-9a-f]{64}", chain) or chain == "0" * 64:
-            errors.append(dict(code="AllZeroOrInvalidSeedDigest", seed=seed, observed=chain))
+            errors.append(dict(code="AllZeroOrInvalidSeedDigest", page_size=page_size, seed=seed, observed=chain))
             continue
         if type(committed) is not bool or type(revoked) is not bool:
-            errors.append(dict(code="MalformedOutcomeFlag", seed=seed))
+            errors.append(dict(code="MalformedOutcomeFlag", page_size=page_size, seed=seed))
             continue
         parsed.append(rec)
 
     dups = sorted(s for s, n in seen_seeds.items() if n > 1)
     missing = sorted(set(range(expected_seeds)) - set(seen_seeds))
     if dups or missing:
-        errors.append(dict(code="DuplicateOrOmittedSeed", duplicated=dups, omitted=missing))
+        errors.append(dict(code="DuplicateOrOmittedSeed", page_size=page_size, duplicated=dups, omitted=missing))
 
     if errors:
-        return dict(status="failed", first_mismatch=errors[0], errors=errors)
+        return dict(
+            status="failed",
+            evidence_scope="per_seed_verified_records" if reference_records is not None else "per_seed_coverage_digest_only",
+            first_mismatch=errors[0],
+            errors=errors,
+        )
 
     sorted_recs = sorted(parsed, key=lambda r: r["seed"])
+
+    # Compare EVERY result field by `(page_size, seed)` in canonical seed order BEFORE reducing!
+    if reference_records is not None:
+        ref_by_key = {
+            (r.get("page_size", page_size), r["seed"]): r
+            for r in reference_records
+            if isinstance(r, dict) and type(r.get("seed")) is int
+        }
+        for rec in sorted_recs:
+            seed = rec["seed"]
+            ref = ref_by_key.get((page_size, seed))
+            if ref is None:
+                errors.append(dict(code="MissingReferenceSeed", page_size=page_size, seed=seed))
+                continue
+            if rec["steps"] != ref["steps"]:
+                errors.append(
+                    dict(
+                        code="SeedFieldMismatch",
+                        page_size=page_size,
+                        seed=seed,
+                        field="steps",
+                        expected=ref["steps"],
+                        observed=rec["steps"],
+                    )
+                )
+            if rec["chain_sha256"] != ref["chain_sha256"]:
+                errors.append(
+                    dict(
+                        code="SeedHistoryMismatch",
+                        page_size=page_size,
+                        seed=seed,
+                        field="chain_sha256",
+                        expected_chain=ref["chain_sha256"],
+                        observed_chain=rec["chain_sha256"],
+                    )
+                )
+            if rec["committed"] != ref["committed"]:
+                errors.append(
+                    dict(
+                        code="SeedOutcomeMismatch",
+                        page_size=page_size,
+                        seed=seed,
+                        field="committed",
+                        expected=ref["committed"],
+                        observed=rec["committed"],
+                    )
+                )
+            if rec["home_first_revoked"] != ref["home_first_revoked"]:
+                errors.append(
+                    dict(
+                        code="SeedOutcomeMismatch",
+                        page_size=page_size,
+                        seed=seed,
+                        field="home_first_revoked",
+                        expected=ref["home_first_revoked"],
+                        observed=rec["home_first_revoked"],
+                    )
+                )
+
     obs_commits = sum(1 for r in sorted_recs if r["committed"])
     obs_aborts = len(sorted_recs) - obs_commits
     obs_revoked = sum(1 for r in sorted_recs if r["home_first_revoked"])
@@ -204,24 +292,7 @@ def verify_seed_records(
         )
         for k, v in want.items():
             if k in claimed_counts and (type(claimed_counts[k]) is not int or claimed_counts[k] != v):
-                errors.append(dict(code="FalseCallerCount", field=k, expected=v, observed=claimed_counts[k]))
-
-    if reference_records is not None:
-        ref_by_seed = {r["seed"]: r for r in reference_records if isinstance(r, dict) and type(r.get("seed")) is int}
-        for rec in sorted_recs:
-            ref = ref_by_seed.get(rec["seed"])
-            if ref is None:
-                errors.append(dict(code="MissingReferenceSeed", seed=rec["seed"]))
-            elif rec["chain_sha256"] != ref["chain_sha256"]:
-                errors.append(
-                    dict(
-                        code="SeedHistoryMismatch",
-                        page_size=page_size,
-                        seed=rec["seed"],
-                        expected_chain=ref["chain_sha256"],
-                        observed_chain=rec["chain_sha256"],
-                    )
-                )
+                errors.append(dict(code="FalseCallerCount", page_size=page_size, field=k, expected=v, observed=claimed_counts[k]))
 
     computed_cov = compute_coverage_sha256(page_size, expected_seeds, sorted_recs)
     if expected_coverage_sha256 is not None and computed_cov != expected_coverage_sha256:
@@ -236,6 +307,7 @@ def verify_seed_records(
 
     return dict(
         status="passed" if not errors else "failed",
+        evidence_scope="per_seed_verified_records" if reference_records is not None else "per_seed_coverage_digest_only",
         page_size=page_size,
         seeds=expected_seeds,
         total_steps=obs_steps,
@@ -246,6 +318,54 @@ def verify_seed_records(
         coverage_sha256=computed_cov,
         first_mismatch=errors[0] if errors else None,
         errors=errors,
+    )
+
+
+def verify_bounded_seed_records_e2e(refine_bin: Path, seeds: int = 4) -> dict[str, object]:
+    """Bounded diagnostic control: invoke `fos-refine seed-records` twice independently at both
+    page sizes and compare every reported per-seed outcome against independently replayed records.
+    Explicitly non-promoting (`promotion_eligible=False`) and never substitutes for 16,384-seed G0."""
+    if not refine_bin.is_file():
+        return dict(
+            status="did-not-run",
+            promotion_eligible=False,
+            evidence_scope="bounded_seed_records_control_not_full_campaign",
+            reason=f"missing binary {refine_bin.name}",
+        )
+    per_size: dict[int, dict[str, object]] = {}
+    all_ok = True
+    for ps in PAGE_SIZES:
+        p1 = subprocess.run(
+            [str(refine_bin), "seed-records", str(seeds), str(ps)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        p2 = subprocess.run(
+            [str(refine_bin), "seed-records", str(seeds), str(ps)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if p1.returncode != 0 or p2.returncode != 0:
+            all_ok = False
+            per_size[ps] = dict(status="failed", rc1=p1.returncode, rc2=p2.returncode)
+            continue
+        d1 = json.loads(p1.stdout)
+        d2 = json.loads(p2.stdout)
+        ver = verify_seed_records(
+            d1.get("records", []),
+            page_size=ps,
+            expected_seeds=seeds,
+            expected_coverage_sha256=d2.get("coverage_sha256"),
+            reference_records=d2.get("records", []),
+            claimed_counts=d1,
+        )
+        per_size[ps] = ver
+        if ver["status"] != "passed":
+            all_ok = False
+    return dict(
+        status="passed" if all_ok else "failed",
+        promotion_eligible=False,
+        evidence_scope="bounded_seed_records_control_not_full_campaign",
+        seeds=seeds,
+        per_size=per_size,
     )
 
 
@@ -927,6 +1047,117 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         )
         self.assertEqual(r_count["status"], "failed")
         self.assertEqual(r_count["first_mismatch"]["code"], "FalseCallerCount")
+
+        # 7) fos-yoqv9 / fos-ldap6 exhaustive 864-case combinatorial matrix per page size (4096 & 16384):
+        #    Commits belong to seeds {0, 2}, home-first revocations to {0, 3}.
+        #    Hold reference, per-seed chain_sha256 history, and totals fixed.
+        #    Cross all 24 row permutations x 6 commit pairs x 6 revocation pairs = 864 inputs per size:
+        #    EXACTLY 24 pure permutations pass; EXACTLY 840 wrong associations fail at the exact
+        #    canonical first differing (seed, field). Also verify 96 structural negatives per size!
+        ref_commits = {0, 2}
+        ref_revoked = {0, 3}
+        all_perms = list(itertools.permutations(range(4)))
+        all_pairs = list(itertools.combinations(range(4), 2))
+        self.assertEqual(len(all_perms), 24)
+        self.assertEqual(len(all_pairs), 6)
+
+        for ps in PAGE_SIZES:
+            ref_ps = [
+                dict(
+                    page_size=ps,
+                    seed=i,
+                    steps=64,
+                    chain_sha256=hashlib.sha256(f"seed-{i}-{ps}".encode()).hexdigest(),
+                    committed=(i in ref_commits),
+                    home_first_revoked=(i in ref_revoked),
+                )
+                for i in range(4)
+            ]
+            cov_ps = compute_coverage_sha256(ps, 4, ref_ps)
+            fixed_totals = dict(seeds=4, total_steps=256, commits=2, aborts=2,
+                                home_first_revoked=2, receiver_first_stale=2)
+
+            passed_864 = 0
+            rejected_840 = 0
+            for perm in all_perms:
+                for c_pair in all_pairs:
+                    c_set = set(c_pair)
+                    for r_pair in all_pairs:
+                        r_set = set(r_pair)
+                        cand = [
+                            dict(
+                                page_size=ps,
+                                seed=s,
+                                steps=64,
+                                chain_sha256=ref_ps[s]["chain_sha256"],
+                                committed=(s in c_set),
+                                home_first_revoked=(s in r_set),
+                            )
+                            for s in perm
+                        ]
+                        res = verify_seed_records(
+                            cand,
+                            page_size=ps,
+                            expected_seeds=4,
+                            reference_records=ref_ps,
+                            claimed_counts=fixed_totals,
+                        )
+                        if c_set == ref_commits and r_set == ref_revoked:
+                            self.assertEqual(res["status"], "passed", (ps, perm, c_pair, r_pair, res))
+                            self.assertEqual(res["evidence_scope"], "per_seed_verified_records")
+                            self.assertEqual(res["coverage_sha256"], cov_ps)
+                            passed_864 += 1
+                        else:
+                            self.assertEqual(res["status"], "failed", (ps, perm, c_pair, r_pair))
+                            fm = res["first_mismatch"]
+                            self.assertEqual(fm["code"], "SeedOutcomeMismatch")
+                            self.assertEqual(fm["page_size"], ps)
+                            # Compute expected canonical first differing (seed, field) independently!
+                            want_seed, want_field = next(
+                                (s, fld)
+                                for s in range(4)
+                                for fld, exp_v, obs_v in (
+                                    ("committed", s in ref_commits, s in c_set),
+                                    ("home_first_revoked", s in ref_revoked, s in r_set),
+                                )
+                                if exp_v != obs_v
+                            )
+                            self.assertEqual(fm["seed"], want_seed, (ps, perm, c_pair, r_pair, fm))
+                            self.assertEqual(fm["field"], want_field, (ps, perm, c_pair, r_pair, fm))
+                            # Coverage digest also independently rejects the outcome reassignment!
+                            self.assertNotEqual(res["coverage_sha256"], cov_ps)
+                            rejected_840 += 1
+
+            self.assertEqual(passed_864, 24)
+            self.assertEqual(rejected_840, 840)
+
+            # All 4 structural negative classes MUST reject across ALL 24 row orders (96 per size)!
+            for perm in all_perms:
+                ordered = [dict(ref_ps[s]) for s in perm]
+                # (a) Duplicate + omitted seed
+                d_case = [dict(ordered[0]), dict(ordered[1]), dict(ordered[2]), dict(ordered[0])]
+                self.assertEqual(
+                    verify_seed_records(d_case, page_size=ps, expected_seeds=4, reference_records=ref_ps)["first_mismatch"]["code"],
+                    "DuplicateOrOmittedSeed",
+                )
+                # (b) Truncated 63 steps
+                t_case = [dict(r, steps=63) if r["seed"] == 3 else dict(r) for r in ordered]
+                self.assertEqual(
+                    verify_seed_records(t_case, page_size=ps, expected_seeds=4, reference_records=ref_ps)["first_mismatch"]["code"],
+                    "TruncatedTerminalStep",
+                )
+                # (c) Non-Boolean outcome (int 1 instead of True)
+                b_case = [dict(r, committed=1) if r["seed"] == 0 else dict(r) for r in ordered]
+                self.assertEqual(
+                    verify_seed_records(b_case, page_size=ps, expected_seeds=4, reference_records=ref_ps)["first_mismatch"]["code"],
+                    "MalformedOutcomeFlag",
+                )
+                # (d) False commit count
+                c_res = verify_seed_records(
+                    ordered, page_size=ps, expected_seeds=4, reference_records=ref_ps,
+                    claimed_counts=dict(fixed_totals, commits=3),
+                )
+                self.assertEqual(c_res["first_mismatch"]["code"], "FalseCallerCount")
 
 
 if __name__ == "__main__":

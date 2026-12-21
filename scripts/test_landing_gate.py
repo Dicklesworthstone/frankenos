@@ -1106,23 +1106,130 @@ class Landing(unittest.TestCase):
                 )
                 self.assertEqual(gate.python_controls(base_fix, old_log), gate.PASS)
 
-                # Adding an authentic new test updates digest + cases and invalidates the old log.
-                anchor = '\nif __name__ == "__main__":'
-                self.assertIn(anchor, graft_src)
-                new_method = (
-                    "\n    def test_authentic_new_graft_control(self):\n"
-                    "        '''New control added after saved report.'''\n"
-                    "        self.assertTrue(True)\n"
+                # Negative discovery control (fos-4johf): appending a function under the module
+                # `__main__` guard changes the file fixture digest while preserving the exact
+                # 26-method GraftSpec inventory (its AST parent is NOT class GraftSpec).
+                out_of_class_src = (
+                    graft_src
+                    + "\n    def test_out_of_class_under_main_guard(self):\n"
+                    + "        '''Not a method of GraftSpec; sits under module __main__ guard.'''\n"
+                    + "        self.assertTrue(True)\n"
                 )
-                copied.write_text(
-                    graft_src.replace(anchor, new_method + anchor, 1),
-                    encoding="utf-8",
+                copied.write_text(out_of_class_src, encoding="utf-8")
+                ooc_tree = ast.parse(out_of_class_src, filename="scripts/test_graft_spec.py")
+                ooc_parents = {
+                    child: parent
+                    for parent in ast.walk(ooc_tree)
+                    for child in ast.iter_child_nodes(parent)
+                }
+                ooc_fn = next(
+                    n for n in ast.walk(ooc_tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == "test_out_of_class_under_main_guard"
                 )
+                self.assertIsInstance(ooc_parents[ooc_fn], ast.If)
+                ooc_fix = gate.freeze_python()["graft-spec"]
+                self.assertNotEqual(ooc_fix["fixture"], base_fix["fixture"])
+                self.assertEqual(ooc_fix["cases"], derived)
+                # Method-level comparison stays independent of whole-tree/fixture digest check.
+                self.assertEqual(gate.python_controls(ooc_fix, old_log), gate.PASS)
+
+                # Positive discovery control (fos-4johf): select the insertion line directly from
+                # the AST (`cls.end_lineno`), append a genuine method inside `class GraftSpec`,
+                # verify its AST parent, `unittest.TestLoader` discovery, `freeze_python` inventory
+                # (+1 method and changed fixture digest), and invalidation of the older 26-method log.
+                src_lines = graft_src.splitlines(keepends=True)
+                insert_at = cls.end_lineno
+                assert insert_at is not None
+                new_method_lines = [
+                    "\n",
+                    "    def test_authentic_new_graft_control(self):\n",
+                    "        '''New control added after saved report.'''\n",
+                    "        self.assertTrue(True)\n",
+                ]
+                in_class_src = "".join(src_lines[:insert_at] + new_method_lines + src_lines[insert_at:])
+                copied.write_text(in_class_src, encoding="utf-8")
+                inc_tree = ast.parse(in_class_src, filename="scripts/test_graft_spec.py")
+                inc_parents = {
+                    child: parent
+                    for parent in ast.walk(inc_tree)
+                    for child in ast.iter_child_nodes(parent)
+                }
+                inc_fn = next(
+                    n for n in ast.walk(inc_tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == "test_authentic_new_graft_control"
+                )
+                self.assertIsInstance(inc_parents[inc_fn], ast.ClassDef)
+                self.assertEqual(inc_parents[inc_fn].name, "GraftSpec")
+
                 new_fix = gate.freeze_python()["graft-spec"]
                 self.assertNotEqual(new_fix["fixture"], base_fix["fixture"])
                 self.assertEqual(len(new_fix["cases"]), len(derived) + 1)
                 self.assertIn("test_authentic_new_graft_control", new_fix["cases"])
                 self.assertEqual(gate.python_controls(new_fix, old_log), gate.MISSING)
+
+                # Verify real unittest discovery AND live execution (both pass and fail) on a
+                # disposable self-contained GraftSpec copy with the same AST-derived insertion!
+                exec_suite = root / "scripts/disposable_graft.py"
+                exec_base = (
+                    "import unittest\n\n"
+                    "class GraftSpec(unittest.TestCase):\n"
+                    "    def test_existing_one(self):\n"
+                    "        '''Existing documented control.'''\n"
+                    "        self.assertTrue(True)\n\n"
+                    'if __name__ == "__main__":\n'
+                    "    unittest.main()\n"
+                )
+                exec_ast = ast.parse(exec_base)
+                exec_cls = next(n for n in exec_ast.body if isinstance(n, ast.ClassDef) and n.name == "GraftSpec")
+                exec_lines = exec_base.splitlines(keepends=True)
+                exec_pass_src = "".join(
+                    exec_lines[: exec_cls.end_lineno]
+                    + [
+                        "\n",
+                        "    def test_authentic_new_graft_control(self):\n",
+                        "        '''Executes genuinely through unittest.'''\n",
+                        "        self.assertEqual(2 + 2, 4)\n",
+                    ]
+                    + exec_lines[exec_cls.end_lineno :]
+                )
+                exec_suite.write_text(exec_pass_src, encoding="utf-8")
+                with mock.patch.dict(
+                    gate.PYTHON_SUITES,
+                    {"graft-spec": ("scripts/disposable_graft.py", "GraftSpec", 2)},
+                    clear=True,
+                ):
+                    exec_fix = gate.freeze_python()["graft-spec"]
+                    self.assertEqual(exec_fix["cases"], ["test_existing_one", "test_authentic_new_graft_control"])
+                    # Load through unittest.TestLoader directly to confirm discovery parity.
+                    spec = __import__("importlib.util").util.spec_from_file_location("disp_graft_pass", exec_suite)
+                    mod = __import__("importlib.util").util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    loaded_names = sorted(unittest.defaultTestLoader.getTestCaseNames(mod.GraftSpec))
+                    self.assertEqual(loaded_names, sorted(exec_fix["cases"]))
+                    # Execute via production runner in a real subprocess: passes when true, fails when assertion fails!
+                    runner_code = (
+                        "import sys; from pathlib import Path; "
+                        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
+                        "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
+                        "sys.exit(g.run_python_suite(sys.argv[2:]))"
+                    )
+                    p_pass = subprocess.run(
+                        [sys.executable, "-B", "-c", runner_code, td, "scripts/disposable_graft.py", "GraftSpec"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(p_pass.returncode, 0, p_pass.stderr)
+                    self.assertEqual(gate.python_controls(exec_fix, p_pass.stderr), gate.PASS)
+
+                    exec_suite.write_text(
+                        exec_pass_src.replace("self.assertEqual(2 + 2, 4)", "self.fail('new_method_failed')"),
+                        encoding="utf-8",
+                    )
+                    p_fail = subprocess.run(
+                        [sys.executable, "-B", "-c", runner_code, td, "scripts/disposable_graft.py", "GraftSpec"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(p_fail.returncode, 1, p_fail.stderr)
+                    self.assertEqual(gate.python_controls(exec_fix, p_fail.stderr), gate.FAIL)
 
                 # Duplicate test method definition in source must fail closed at discovery.
                 dup_src = (

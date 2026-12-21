@@ -250,6 +250,22 @@ fn nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab
     assert_ne!(good_chain, late_div);
     assert_ne!(early_div, late_div);
     assert_eq!(recs_16k.len(), 8);
+
+    // Reassigning per-seed boolean outcomes between two seeds while holding totals and
+    // transition chain hashes fixed MUST change coverage_sha256 (fos-yoqv9 / fos-ldap6).
+    let mut swapped_outcome = recs_4k.clone();
+    if let (Some(i_true), Some(i_false)) = (
+        swapped_outcome.iter().position(|r| r.committed),
+        swapped_outcome.iter().position(|r| !r.committed),
+    ) {
+        swapped_outcome[i_true].committed = false;
+        swapped_outcome[i_false].committed = true;
+        let orig_agg = aggregate_seed_records(4096, 8, &recs_4k).expect("orig agg");
+        let swap_agg = aggregate_seed_records(4096, 8, &swapped_outcome).expect("swap agg");
+        assert_eq!(orig_agg.commits, swap_agg.commits);
+        assert_eq!(orig_agg.aborts, swap_agg.aborts);
+        assert_ne!(orig_agg.coverage_sha256, swap_agg.coverage_sha256);
+    }
 }
 
 /// `fos-93u` / `fos-yoqv9` / `fos-ldap6`: the shrinker keeps only what the failure needs,

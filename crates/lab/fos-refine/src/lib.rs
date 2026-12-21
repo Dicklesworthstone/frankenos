@@ -1449,6 +1449,8 @@ pub fn aggregate_seed_records(
         cov.update_u64(rec.seed);
         cov.update_u32(rec.steps);
         cov.update(&rec.chain_sha256);
+        cov.update_u8(u8::from(rec.committed));
+        cov.update_u8(u8::from(rec.home_first_revoked));
         total_steps += u64::from(rec.steps);
         if rec.committed {
             commits += 1;
