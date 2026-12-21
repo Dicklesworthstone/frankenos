@@ -935,6 +935,7 @@ ISOLATED = {
                 "fos_x7yw_fos_ea7s_fos_g6br_ucr37_private_abort_and_journal_prefix_recovery",
                 "fos_mhng_fos_3gdx_hosted_ext4_remount_and_python_e2e_harness",
                 "fos_7tr81_ext4_socket_server_idempotency_fencing_and_corrupt_refusal",
+                "fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency",
                 "ext4_corrupt_inode_extent_and_append_fail_closed",
                 "ffsd_json_parser_linear_on_large_payload_and_decodes_surrogate_pairs",
             ],
