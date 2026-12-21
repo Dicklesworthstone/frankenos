@@ -587,6 +587,117 @@ class Rel03UnitTests(unittest.TestCase):
         rc_fail, _, _, _, _ = run_cli(["verify-candidate", "--bundle", str(out_conf)], "CANARY")
         self.assertEqual(rc_fail, 1)
 
+    def test_fos_mirt9_1e6x4_consumer_binding_rotation_relocation_and_interruption(self) -> None:
+        src_commit, src_tree, dsr_inv, artifacts, ledgers = self._candidate_fixture_inputs()
+        out_dir = self.tmp / "c1e6x4-bundle"
+        asm = rel03.assemble_candidate_release(
+            out_dir,
+            build_id="dsr-cand-consumer-1",
+            source_commit=src_commit,
+            source_tree=src_tree,
+            dsr_invocation=dsr_inv,
+            toolchain={"rustc": "rustc 1.90.0-nightly", "host": "aarch64-apple-darwin"},
+            targets=["x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            features=["default"],
+            artifact_inputs=artifacts,
+            ledger_paths=ledgers,
+            signing_boundary="unavailable",
+        )
+        self.assertEqual(asm["status"], "passed", asm)
+
+        def make_receipts(bdir: Path) -> list[dict[str, Any]]:
+            rcpts = []
+            for role in rel03.REQUIRED_ARTIFACTS:
+                spec = rel03.CANDIDATE_CONSUMER_SPECS[role]
+                ap = (bdir / role).resolve()
+                rcpts.append({
+                    "role": role,
+                    "platform": spec["platform"],
+                    "consumer_kind": spec["consumer_kind"],
+                    "build_id": "dsr-cand-consumer-1",
+                    "source_commit": src_commit,
+                    "source_tree": src_tree,
+                    "consumed_path": str(ap),
+                    "observed_sha256": rel03.sha256_file(ap),
+                    "status": "passed",
+                })
+            return rcpts
+
+        # 1. Clean 6-role independent consumer verification passes (still unsigned -> qualified_g2=False, published=False).
+        clean_rcpts = make_receipts(out_dir)
+        res_ok = rel03.verify_candidate_consumers(out_dir, clean_rcpts)
+        self.assertEqual(res_ok["status"], "passed", res_ok)
+        self.assertEqual(len(res_ok["verified_consumers"]), 6)
+        self.assertEqual(len(res_ok["deliverable_rows"]), 6)
+        self.assertFalse(res_ok["published"])
+        self.assertFalse(res_ok["qualified_production_release"])
+
+        # 2. Rotate TWO consumer-to-artifact bindings while keeping total inventory & all individual digests valid!
+        rotated = json.loads(json.dumps(clean_rcpts))
+        rotated[0]["observed_sha256"], rotated[1]["observed_sha256"] = rotated[1]["observed_sha256"], rotated[0]["observed_sha256"]
+        res_rot = rel03.verify_candidate_consumers(out_dir, rotated)
+        self.assertEqual(res_rot["status"], "failed")
+        self.assertEqual(res_rot["error_code"], "ConsumerBindingMismatch")
+        self.assertEqual(res_rot["first_mismatch"]["role"], "guest-x86_64.img")
+        self.assertFalse(res_rot["signed"])
+
+        # 3. Equivalent role from an older build rejected cleanly naming the role!
+        older = json.loads(json.dumps(clean_rcpts))
+        older[3]["build_id"] = "dsr-cand-older-0"
+        res_old = rel03.verify_candidate_consumers(out_dir, older)
+        self.assertEqual(res_old["status"], "failed")
+        self.assertEqual(res_old["error_code"], "OlderBuildConsumerReceipt")
+        self.assertEqual(res_old["first_mismatch"]["role"], "hosted-plane-linux")
+
+        # 4. Relocate the ENTIRE unchanged candidate to a brand-new empty directory:
+        #    - receipts still pointing to the old build dir (or $PATH) MUST fail closed!
+        #    - fresh receipts rooted in the relocated dir pass cleanly!
+        reloc_dir = self.tmp / "c1e6x4-relocated-empty" / "candidate"
+        shutil.copytree(out_dir, reloc_dir)
+        res_stale_path = rel03.verify_candidate_consumers(reloc_dir, clean_rcpts)
+        self.assertEqual(res_stale_path["status"], "failed")
+        self.assertEqual(res_stale_path["error_code"], "ConsumerPathOutsideBundle")
+        res_reloc_ok = rel03.verify_candidate_consumers(reloc_dir, make_receipts(reloc_dir))
+        self.assertEqual(res_reloc_ok["status"], "passed", res_reloc_ok)
+
+        # 5. Per-platform unavailability yields did-not-run (exit 2), separate from proven failure;
+        #    a later successful artifact NEVER erases an earlier failed consumer!
+        unavail = json.loads(json.dumps(clean_rcpts))
+        unavail[4]["status"] = "did-not-run"
+        unavail[4]["reason"] = "macos_host_unavailable"
+        res_unavail = rel03.verify_candidate_consumers(out_dir, unavail)
+        self.assertEqual(res_unavail["status"], "did-not-run")
+        self.assertEqual(res_unavail["unavailable_consumers"], ["hosted-plane-macos"])
+        self.assertEqual(res_unavail["failed_consumers"], [])
+
+        failed_plus_later_pass = json.loads(json.dumps(unavail))
+        failed_plus_later_pass[0]["status"] = "failed"
+        failed_plus_later_pass[0]["reason"] = "qemu_boot_trap_failed"
+        res_fdom = rel03.verify_candidate_consumers(out_dir, failed_plus_later_pass)
+        self.assertEqual(res_fdom["status"], "failed")
+        self.assertEqual(res_fdom["failed_consumers"], ["guest-x86_64.img"])
+        self.assertEqual(res_fdom["unavailable_consumers"], ["hosted-plane-macos"])
+        self.assertFalse(res_fdom["qualified_g2"])
+
+        # 6. CLI verify-candidate --consumers returns exit 0 / 2 / 1 truthfully!
+        c_ok_p = self.tmp / "c_ok.json"
+        c_un_p = self.tmp / "c_un.json"
+        c_bad_p = self.tmp / "c_bad.json"
+        c_ok_p.write_text(json.dumps(clean_rcpts), encoding="utf-8")
+        c_un_p.write_text(json.dumps(unavail), encoding="utf-8")
+        c_bad_p.write_text(json.dumps(rotated), encoding="utf-8")
+        for cfile, exp_rc in ((c_ok_p, 0), (c_un_p, 2), (c_bad_p, 1)):
+            rc, out_s, err_s, _, _ = run_cli(["verify-candidate", "--bundle", str(out_dir), "--consumers", str(cfile)], "CANARY")
+            self.assertEqual(rc, exp_rc, out_s + err_s)
+
+        # 7. Interrupted assembly marker isolates partial candidate (never passes or signs)!
+        interrupted_dir = self.tmp / "c1e6x4-interrupted"
+        shutil.copytree(out_dir, interrupted_dir)
+        (interrupted_dir / ".assembling.in_progress").write_text("interrupted\n", encoding="utf-8")
+        res_int = rel03.verify_candidate_consumers(interrupted_dir, make_receipts(interrupted_dir))
+        self.assertEqual(res_int["status"], "failed")
+        self.assertEqual(res_int["error_code"], "InterruptedCandidateAssembly")
+
 
 def run_cli(args: list[str], canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()

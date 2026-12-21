@@ -1617,6 +1617,253 @@ def verify_candidate_release(
     }
 
 
+CANDIDATE_CONSUMER_SPECS: dict[str, dict[str, str]] = {
+    "guest-x86_64.img": {"platform": "x86_64-unknown-uefi", "consumer_kind": "qemu-boot-x86_64"},
+    "guest-aarch64.img": {"platform": "aarch64-unknown-uefi", "consumer_kind": "qemu-boot-aarch64"},
+    "installer.img": {"platform": "installer-isolated-image", "consumer_kind": "installer-open-isolated"},
+    "hosted-plane-linux": {"platform": "x86_64-unknown-linux-gnu", "consumer_kind": "hosted-launch-linux"},
+    "hosted-plane-macos": {"platform": "aarch64-apple-darwin", "consumer_kind": "hosted-launch-macos"},
+    "fos-sdk.tar": {"platform": "sdk-tar-portable", "consumer_kind": "sdk-unpack-build-sample"},
+}
+
+
+def verify_candidate_consumers(
+    bundle_dir: Path,
+    consumer_receipts: list[dict[str, Any]],
+    *,
+    signing_key: bytes | None = None,
+    fos_image_bin: Path | None = None,
+) -> dict[str, Any]:
+    """Bind each required role, declared platform, build receipt, exact bytes, and independent consumer observation
+    (`fos-mirt9` AC4, `fos-1e6x4`).
+
+    Catches:
+      - Rotated consumer-to-artifact bindings while total inventory & individual digests remain valid
+      - Equivalent role from an older build (`build_id`, `source_commit`, `source_tree`, or digest mismatch)
+      - Consumer reading an artifact outside the relocated candidate directory (`$PATH` or previous build dir)
+      - Failed consumer erased by a later successful artifact (failures ALWAYS dominate unavailability/success)
+      - Per-platform unavailability kept strictly separate (`did-not-run`, exit 2) from proven mismatches (`failed`, exit 1)
+      - Interrupted assembly (missing manifest/marker) isolated without granting signing or publication.
+    """
+    bundle_resolved = bundle_dir.resolve()
+    if (bundle_resolved / ".assembling.in_progress").exists():
+        return {
+            "status": "failed",
+            "error_code": "InterruptedCandidateAssembly",
+            "detail": "partial candidate assembly marker .assembling.in_progress present; candidate isolated",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    base = verify_candidate_release(bundle_resolved, signing_key=signing_key, fos_image_bin=fos_image_bin)
+    if base.get("status") == "failed":
+        return base
+
+    pc_doc, pc_err = _load_json_object(bundle_resolved / "payload_commitment.json")
+    if pc_doc is None:
+        return {
+            "status": "failed",
+            "error_code": "MalformedCommitment",
+            "detail": pc_err or "missing payload_commitment.json",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+    committed = pc_doc.get("artifacts") if isinstance(pc_doc.get("artifacts"), dict) else {}
+    expected_build_id = base["build_id"]
+    expected_commit = base["source_commit"]
+    expected_tree = base["source_tree"]
+
+    if not isinstance(consumer_receipts, list):
+        return {
+            "status": "failed",
+            "error_code": "MalformedConsumerReceipts",
+            "detail": "consumer_receipts must be a list",
+            "local": True,
+            "signed": False,
+            "published": False,
+            "qualified_g2": False,
+            "qualified_production_release": False,
+        }
+
+    receipts_by_role: dict[str, dict[str, Any]] = {}
+    mismatches: list[dict[str, Any]] = []
+    failed_consumers: list[str] = []
+    unavailable_consumers: list[str] = []
+    verified_consumers: list[str] = []
+    deliverable_rows: list[dict[str, Any]] = []
+
+    for idx, rcpt in enumerate(consumer_receipts):
+        if not isinstance(rcpt, dict):
+            mismatches.append({"code": "MalformedConsumerReceipt", "index": idx, "detail": "receipt must be an object"})
+            continue
+        role = str(rcpt.get("role") or "")
+        if role not in CANDIDATE_CONSUMER_SPECS:
+            mismatches.append({"code": "UnexpectedConsumerRole", "role": role, "detail": f"unknown role {role!r}"})
+            continue
+        if role in receipts_by_role:
+            mismatches.append({"code": "DuplicateConsumerRole", "role": role, "detail": f"duplicate consumer receipt for {role}"})
+            continue
+        receipts_by_role[role] = rcpt
+
+    for role in REQUIRED_ARTIFACTS:
+        spec = CANDIDATE_CONSUMER_SPECS[role]
+        rcpt = receipts_by_role.get(role)
+        cinfo = committed.get(role)
+        if rcpt is None:
+            unavailable_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "did-not-run", "reason": "missing_consumer_receipt"})
+            continue
+
+        r_status = str(rcpt.get("status") or "")
+        if r_status == "did-not-run":
+            unavailable_consumers.append(role)
+            deliverable_rows.append({
+                "role": role,
+                "platform": spec["platform"],
+                "status": "did-not-run",
+                "reason": str(rcpt.get("reason") or "platform_unavailable"),
+            })
+            continue
+
+        # Check build identity (catches equivalent role from an older build!).
+        r_build = rcpt.get("build_id")
+        r_commit = rcpt.get("source_commit")
+        r_tree = rcpt.get("source_tree")
+        if r_build != expected_build_id or r_commit != expected_commit or r_tree != expected_tree:
+            mismatches.append({
+                "code": "OlderBuildConsumerReceipt",
+                "role": role,
+                "expected_build_id": expected_build_id,
+                "observed_build_id": r_build,
+                "expected_source_commit": expected_commit,
+                "observed_source_commit": r_commit,
+                "expected_source_tree": expected_tree,
+                "observed_source_tree": r_tree,
+            })
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "older_build_receipt"})
+            continue
+
+        # Check declared platform & invocation kind (catches rotated consumer bindings!).
+        r_plat = rcpt.get("platform")
+        r_kind = rcpt.get("consumer_kind")
+        if r_plat != spec["platform"] or r_kind != spec["consumer_kind"]:
+            mismatches.append({
+                "code": "ConsumerBindingMismatch",
+                "role": role,
+                "expected_platform": spec["platform"],
+                "observed_platform": r_plat,
+                "expected_consumer_kind": spec["consumer_kind"],
+                "observed_consumer_kind": r_kind,
+            })
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "platform_or_invocation_mismatch"})
+            continue
+
+        # Verify consumer opened the EXACT file inside the (possibly relocated) candidate bundle directory!
+        consumed_path_raw = rcpt.get("consumed_path")
+        if not isinstance(consumed_path_raw, str) or not consumed_path_raw.strip():
+            mismatches.append({"code": "MissingConsumedPath", "role": role, "detail": "consumed_path is required"})
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "missing_consumed_path"})
+            continue
+        expected_file = (bundle_resolved / role).resolve()
+        try:
+            consumed_resolved = Path(consumed_path_raw).resolve()
+        except OSError:
+            consumed_resolved = Path("/__invalid__")
+        if consumed_resolved != expected_file:
+            mismatches.append({
+                "code": "ConsumerPathOutsideBundle",
+                "role": role,
+                "expected_path": str(expected_file),
+                "observed_path": str(consumed_resolved),
+            })
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "path_outside_bundle"})
+            continue
+
+        # Verify exact observed bytes match the committed artifact bytes for THIS role!
+        obs_sha = rcpt.get("observed_sha256")
+        if not isinstance(cinfo, dict) or not _const_eq(obs_sha, cinfo.get("sha256")):
+            mismatches.append({
+                "code": "ConsumerBindingMismatch",
+                "role": role,
+                "expected_sha256": cinfo.get("sha256") if isinstance(cinfo, dict) else None,
+                "observed_sha256": obs_sha,
+            })
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "artifact_digest_mismatch"})
+            continue
+
+        if r_status == "failed":
+            mismatches.append({
+                "code": "ConsumerExecutionFailed",
+                "role": role,
+                "detail": str(rcpt.get("reason") or "consumer_failed"),
+            })
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": str(rcpt.get("reason") or "consumer_failed")})
+            continue
+
+        if r_status != "passed":
+            mismatches.append({"code": "InvalidConsumerStatus", "role": role, "observed_status": r_status})
+            failed_consumers.append(role)
+            deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "invalid_status"})
+            continue
+
+        verified_consumers.append(role)
+        deliverable_rows.append({
+            "role": role,
+            "platform": spec["platform"],
+            "consumer_kind": spec["consumer_kind"],
+            "status": "passed",
+            "observed_sha256": obs_sha,
+        })
+
+    # Hard failures / mismatches ALWAYS dominate unavailable platforms or later passing artifacts!
+    if mismatches or failed_consumers:
+        overall_status = "failed"
+        err_code = mismatches[0]["code"] if mismatches else "ConsumerExecutionFailed"
+    elif base["status"] == "did-not-run" or unavailable_consumers:
+        overall_status = "did-not-run"
+        err_code = "ConsumerOrProducerUnavailable"
+    else:
+        overall_status = "passed"
+        err_code = None
+
+    return {
+        "status": overall_status,
+        "error_code": err_code,
+        "local": True,
+        "signed": base["signed"] if overall_status != "failed" else False,
+        "signing_status": base["signing_status"],
+        "published": False,
+        "qualified_g2": bool(overall_status == "passed" and base["signed"]),
+        "qualified_g3_reproducible": False,
+        "qualified_production_release": False,
+        "build_id": expected_build_id,
+        "source_commit": expected_commit,
+        "source_tree": expected_tree,
+        "candidate_digest": base["candidate_digest"],
+        "build_witness_root": base["build_witness_root"],
+        "verified_consumers": verified_consumers,
+        "failed_consumers": failed_consumers,
+        "unavailable_consumers": unavailable_consumers,
+        "unrun_producers": base["unrun_producers"],
+        "deliverable_rows": deliverable_rows,
+        "mismatches": mismatches,
+        "first_mismatch": mismatches[0] if mismatches else None,
+        "embedding": "Hosted",
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="REL.03 G2 local DSR release assembler and verifier")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1635,6 +1882,7 @@ def main() -> int:
 
     p_vc = sub.add_parser("verify-candidate")
     p_vc.add_argument("--bundle", required=True)
+    p_vc.add_argument("--consumers", default=None, help="Path to JSON list of independent consumer receipts (fos-1e6x4)")
     p_vc.add_argument("--fos-image-bin", default=None)
 
     args = parser.parse_args()
@@ -1651,10 +1899,21 @@ def main() -> int:
         return 0 if res["status"] == "passed" else 1
 
     if args.cmd == "verify-candidate":
-        res = verify_candidate_release(
-            Path(args.bundle),
-            fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-        )
+        if args.consumers:
+            cpath = Path(args.consumers)
+            if not cpath.is_file():
+                res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}
+            else:
+                res = verify_candidate_consumers(
+                    Path(args.bundle),
+                    json.loads(cpath.read_text(encoding="utf-8")),
+                    fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                )
+        else:
+            res = verify_candidate_release(
+                Path(args.bundle),
+                fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+            )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
 
