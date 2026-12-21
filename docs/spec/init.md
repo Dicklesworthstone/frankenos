@@ -39,6 +39,48 @@ This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, deci
 
 ## Lab scenarios
 
+### First Breath dispatch evidence (`fos-yhb71`, `fos-nfxov`)
+
+In the two-challenge Simulated control, the role selected for restart
+(`blockd`, `ffsd` or `netd`) must own both replies. Only that role changes
+generation. Identify a request by the SHA-256 of the existing public challenge
+body, which includes the boot, round and fresh nonce. For each request join
+the client's `send_witness` to exactly one `service_receive` and one
+`service_send` in the restricted audit slice. Require agreement on boot,
+service, generation, owning `region_id`, `request_id` and each sequence point.
+Join that region to the selected service's ready record and to the old or new
+region in the restart receipt. Require an audited closure of the stopped
+predecessor before its successor is ready. A closed generation cannot be
+reactivated. Both dispatch events must
+occur while the owner is ready, in order from challenge through receive
+and send to client echo. Recording an already dispatched reply may happen
+after the owner stops. A write, a successful echo or a serial line cannot
+locate the service send.
+
+The optional broker can settle one outstanding receipt for the old
+generation. Its independently funded region must differ from both service
+regions. Match the pending intent and original send sequence to the first
+dispatch, including the audit observation if the client witness was lost.
+The broker must explicitly deny originating new work or using old authority.
+An absent send still withholds credit.
+
+Require the bounded collector's capacity, first and last sequence, gap and
+truncation indicators. Sequence points are shared with other observations,
+so adjacent audit rows need not be consecutive. Erase each witness and audit
+event separately and together, lose the slice metadata, and substitute a
+sibling, a different challenge or a duplicate send. Missing observations
+withhold ownership (`did_not_run`). A contradiction still fails, even when
+another observation is unavailable. Synthetic fixtures exercise the judge.
+Native credit requires independent guest and endpoint observations, which
+the Simulated campaign cannot provide.
+
+`fos-nucleus-region first-breath --self-test` requests one Simulated matrix
+from the correlator. Report x86-64/4 KiB and Arm/4 and 16 KiB separately.
+A failed cell takes precedence (exit 1). With no failures, any unrun cell
+withholds the matrix (exit 2). Only three completed passes return 0.
+
+### Bootstrap supervision
+
 * `fos-k82z`: Register a bootstrap service graph with an added reverse edge; verify `DependencyCycleDetected` with zero started services. Verify ambient authority escalation is refused. Validate a clean early-boot graph (`devd` → `blockd` → `early_journal` → `witnessd` → `secretd` → `ffsd`), start services in strict topological order, and verify every service holds only attenuated handles.
 * `fos-psn9`: Bring up the pinned early boot chain, stop `witnessd`, fill ordinary audit slots to 100%, confirm ordinary audit writes refuse without consuming `init`'s reserve, fault `blockd`, confirm overlapping replacement before region closure fails (`PredecessorRegionNotClosed`), complete predecessor closure, spawn non-overlapping replacement using `init`'s audit reserve with `recursive_witness_waits == 0`, drain scrubbed metadata lines to the serial sink in order, and verify `audit-volatile` posture and `max_concurrent_instances == 1`.
 
