@@ -612,13 +612,15 @@ pub fn run_fos_7lj5_derive_differential(seeds: u64) -> Result<DeriveDiffStats, N
                             observed: format!("{nproj:?}"),
                         });
                     }
-                    check_monotonic(&parent_limits, &nproj.limits).map_err(|m| Nuc13Divergence {
-                        case: CASE,
-                        seed,
-                        step: depth_step,
-                        op: "derive_strict-monotonic".to_string(),
-                        expected: "monotonic".to_string(),
-                        observed: m.to_string(),
+                    check_monotonic(&parent_limits, &nproj.limits).map_err(|m| {
+                        Nuc13Divergence {
+                            case: CASE,
+                            seed,
+                            step: depth_step,
+                            op: "derive_strict-monotonic".to_string(),
+                            expected: "monotonic".to_string(),
+                            observed: m.to_string(),
+                        }
                     })?;
                     cur_r = rid;
                     cur_n = nid;

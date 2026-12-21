@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 import unittest
 import uuid
 
@@ -1035,7 +1036,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 85),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 86),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -1045,7 +1046,7 @@ PYTHON_SUITES = {
     "boot-judge": ("scripts/test_lab06_e2e.py", "Lab06UnitTests", 9, "--unit"),
     "lab10-integration": ("scripts/test_lab10_integration.py", "Lab10IntegrationUnitTests", 12, "--unit"),
     "lab04-integration": ("scripts/test_lab04_integration.py", "Lab04IntegrationUnitTests", 9, "--unit"),
-    "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 9, "--unit"),
+    "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 13, "--unit"),
     "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
 }
@@ -2776,6 +2777,56 @@ def invariant_executions(expected, results):
     return FAIL if FAIL in verdicts else MISSING if MISSING in verdicts else PASS
 
 
+def lab11_executions(expected, results):
+    """fos-yoqv9 / fos-ldap6: NUC.01/02 differential + LAB.11 G0 requires that on this same
+    selector, source closure and run, the actual fos-reference `divergences` Rust test inventory
+    (matching registries/divergences.toml 1-to-1) AND every joined LAB.11 G0 producer harness
+    (readiness/LAB.04, LAB.04 kernel oracles, NUC.01, NUC.02, lab11-integration,
+    divergences-registry) also executed and passed."""
+    reg_path = ROOT / "registries/divergences.toml"
+    if not reg_path.is_file():
+        return FAIL
+    try:
+        reg_doc = tomllib.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return FAIL
+    rows = reg_doc.get("divergence")
+    if not isinstance(rows, list) or len(rows) != 8:
+        return FAIL
+    want_div_tests = []
+    for row in rows:
+        spec = row.get("test") if isinstance(row, dict) else None
+        if not isinstance(spec, str) or not spec.startswith("divergences::"):
+            return FAIL
+        want_div_tests.append(spec.split("::", 1)[1])
+    if len(want_div_tests) != len(set(want_div_tests)):
+        return FAIL
+    div_fixture = expected.get("fixtures", {}).get("divergences")
+    if not isinstance(div_fixture, dict) or sorted(div_fixture.get("cases", [])) != sorted(want_div_tests):
+        return FAIL
+
+    verdicts = [results.get("divergences", MISSING)]
+    required_isolated = (
+        ("fos-oracle-readiness", ("lab04_lab11", "lab04_lab11_e2e")),
+        ("fos-nucleus-object", ("nuc01", "nuc01_e2e")),
+        ("fos-nucleus-region", ("nuc02", "nuc02_e2e", "nuc02_units")),
+    )
+    isolated = expected.get("isolated", {})
+    for crate, suites in required_isolated:
+        entry = isolated.get(crate)
+        if not isinstance(entry, dict) or not isinstance(entry.get("fixtures"), dict):
+            return FAIL
+        for suite in suites:
+            if suite not in entry["fixtures"]:
+                return FAIL
+            verdicts.append(results.get(suite, MISSING))
+    for lane in (lab04.OBLIGATION, "lab11-integration", "divergences-registry"):
+        if lane not in expected.get("subjects", {}):
+            return FAIL
+        verdicts.append(results.get(lane, MISSING))
+    return FAIL if FAIL in verdicts else MISSING if MISSING in verdicts else PASS
+
+
 def rel_row(line, manifest, arch, step):
     if not line.startswith("row=rel01 "):
         raise ValueError("row prefix")
@@ -3056,6 +3107,9 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
     if (results.get(g0_inv.OBLIGATION) == PASS
             and lanes.get(g0_inv.OBLIGATION, {}).get("checker") == g0_inv.CHECKER):
         results[g0_inv.OBLIGATION] = invariant_executions(expected, results)
+    if (results.get(nuc_diff.OBLIGATION) == PASS
+            and lanes.get(nuc_diff.OBLIGATION, {}).get("checker") == nuc_diff.CHECKER):
+        results[nuc_diff.OBLIGATION] = lab11_executions(expected, results)
     extra = ([*expected["mir_fixtures"], "fos-mir-gate-test"]
              if "mir_fixtures" in expected else [])
     for target, crate in isolated_tests.items():

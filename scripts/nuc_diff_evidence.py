@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Independent G0 verifier and evidence contract for NUC.01/02 differential (fos-60ssf).
+"""Independent G0 verifier and evidence contract for NUC.01/02 differential & LAB.11 (`fos-60ssf`, `fos-yoqv9`, `fos-ldap6`).
 
 Exercises the compiled `fos-refine` binary (real `fos-nucleus-object` + `fos-nucleus-region`
-checked side-by-side against `fos-reference::Model` and `fos-lab::oracle::check`) across:
+checked side-by-side against `fos-reference::Model` and `fos-lab::oracle::check`) plus the
+divergence registry (`registries/divergences.toml` + `crates/lab/fos-reference/tests/divergences.rs`)
+across all eight frozen G0 cases:
   1. `hand-worked-two-granule-and-7-faults`: 4 KiB + 16 KiB hand-worked traces, empty
-     rights intersection, all 7 seeded oracle faults and an additional wrong-granule
-     registration control. Keep the original case ID for the frozen inventory.
+     rights intersection, all 7 seeded oracle faults plus the wrong-granule registration control.
   2. `funded-guests-grace-and-leak-oracle`: funded-close, guest scopes, grace, deadlines,
      and `ObligationLeaked` persistence across region close.
-  3. `objects-v1-4k-1024-seeds`: 1,024 seeds x 64 steps = 65,536 differential operations
-     at 4 KiB page size with zero divergences and zero oracle faults.
-  4. `objects-v1-16k-256-seeds`: 256 seeds x 64 steps = 16,384 differential operations
-     at 16 KiB page size with zero divergences and zero oracle faults.
+  3. `objects-v1-4k-16384-seeds`: full 16,384 seeds x 64 steps = 1,048,576 differential operations
+     at 4 KiB page size with zero divergences, zero oracle faults, and bound `coverage_sha256`.
+  4. `objects-v1-16k-16384-seeds`: full 16,384 seeds x 64 steps = 1,048,576 differential operations
+     at 16 KiB page size with zero divergences, zero oracle faults, and distinct `coverage_sha256`.
   5. `neg-drop-last-op-matching-digest` (exact `fos-60ssf` Notes control): drop the last
-     differential operation (`65535` instead of `65536`) while retaining the exact matching
-     digest -> independent operation-count check rejects short coverage (`ShortOperationCount`).
-  6. `objects-v1-4k-repeat-determinism`: fresh-process repeat verifying identical counts,
-     step denominator (`65536`), and digest.
+     differential operation (`1048575` instead of `1048576`) while retaining the exact matching
+     summary digest -> independent operation-count check rejects short coverage (`ShortOperationCount`).
+  6. `objects-v1-4k-repeat-determinism`: fresh-process repeat at 4 KiB verifying identical counts,
+     step denominator (`1048576`), summary digest, and `coverage_sha256`.
+  7. `objects-v1-16k-repeat-determinism`: fresh-process repeat at 16 KiB verifying identical counts,
+     step denominator (`1048576`), summary digest, and `coverage_sha256` (distinct from 4 KiB).
+  8. `divergences-registry-and-campaigns`: runs `check_divergences.py` against
+     `registries/divergences.toml`, `fos-reference` independence, `tests/divergences.rs` 8/8
+     inventory, all 4 seeded divergence controls, and the actual 1,048,576-op 4 KiB & 16 KiB
+     campaign outputs.
+
+Short developer runs (`--seeds N` with `N < 16384`) are preserved as explicitly scoped local
+diagnostics (`promotion_eligible=false`) and are NEVER accepted by `complete()` or `judge()`.
 
 Usage:
-    python3 -IB scripts/nuc_diff_evidence.py --bin <path-to-fos-refine>
+    python3 -IB scripts/nuc_diff_evidence.py --bin <path-to-fos-refine> [--seeds N]
     python3 -IB scripts/nuc_diff_evidence.py --self-test
 """
 from __future__ import annotations
@@ -34,25 +44,33 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import check_divergences as div_check  # noqa: E402
+
 OBLIGATION = "NUC.01/02 differential"
 CHECKER = "nuc-diff"
 TEST = "refine_e2e_harness_passes_controls"
 HARNESS_KEY = "tests/refine_e2e.rs refine_e2e"
 EMBEDDING = "Simulated"
 TARGET = "crates/lab/fos-refine"
+TARGET_IDENTITY = "fos-nucleus-object+fos-nucleus-region"
 KIND = "differential"
 ROW_PREFIX = "row=nuc-diff "
 SUMMARY_PREFIX = "row=nuc-diff-summary "
 REPLAY_CMD = "python3 -IB scripts/nuc_diff_evidence.py --bin crates/lab/fos-refine/target/debug/fos-refine"
 
 STEPS_PER_SEED = 64
-SEEDS_4K = 1024
-SEEDS_16K = 256
+SEEDS_4K = 16384
+SEEDS_16K = 16384
+FULL_OPS_PER_GRANULE = SEEDS_4K * STEPS_PER_SEED  # 1,048,576
 
 EXPECTED_SEEDED_FAULTS = [
     "RefusalMutated",
@@ -85,29 +103,44 @@ FUNDED_GUESTS_DIGEST = hashlib.sha256(
 ).hexdigest()
 FUNDED_GUESTS_DIAGNOSTIC = "funded_guests=ok obligation_leaked=verified"
 
-FROZEN_INPUT_PATHS: tuple[str, ...] = (
+DIVERGENCES_DIAGNOSTIC = "rows=8/8 independence=ok controls=4/4 pages=4096,16384 steps=1048576"
+
+STATIC_CLOSURE_EXTRAS: tuple[str, ...] = (
     "scripts/nuc_diff_evidence.py",
-    "crates/lab/fos-lab/src/lib.rs",
-    "crates/nucleus/fos-nucleus-region/src/ring.rs",
-    "crates/lab/fos-refine/src/lib.rs",
-    "crates/lab/fos-refine/src/main.rs",
-    "crates/lab/fos-refine/tests/refine_e2e.rs",
+    "scripts/check_divergences.py",
+    "scripts/test_lab11_integration.py",
+    "scripts/test_lab11_e2e.py",
+    "registries/divergences.toml",
+    "crates/lab/fos-reference/tests/divergences.rs",
     "crates/lab/fos-refine/Cargo.lock",
+    "crates/lab/fos-refine/tests/refine.rs",
+    "crates/lab/fos-refine/tests/refine_e2e.rs",
 )
 
 # Frozen case inventory: (case_id, expected_exit_code, expected_ops)
 CASES: tuple[tuple[str, int, int], ...] = (
     ("hand-worked-two-granule-and-7-faults", 0, 2),
     ("funded-guests-grace-and-leak-oracle", 0, 23),
-    ("objects-v1-4k-1024-seeds", 0, SEEDS_4K * STEPS_PER_SEED),
-    ("objects-v1-16k-256-seeds", 0, SEEDS_16K * STEPS_PER_SEED),
+    ("objects-v1-4k-16384-seeds", 0, SEEDS_4K * STEPS_PER_SEED),
+    ("objects-v1-16k-16384-seeds", 0, SEEDS_16K * STEPS_PER_SEED),
     ("neg-drop-last-op-matching-digest", 1, SEEDS_4K * STEPS_PER_SEED),
     ("objects-v1-4k-repeat-determinism", 0, SEEDS_4K * STEPS_PER_SEED),
+    ("objects-v1-16k-repeat-determinism", 0, SEEDS_16K * STEPS_PER_SEED),
+    ("divergences-registry-and-campaigns", 0, len(div_check.EXPECTED_IDS)),
 )
+
+CAMPAIGN_CASES = frozenset({
+    "objects-v1-4k-16384-seeds",
+    "objects-v1-16k-16384-seeds",
+    "neg-drop-last-op-matching-digest",
+    "objects-v1-4k-repeat-determinism",
+    "objects-v1-16k-repeat-determinism",
+})
 
 ROW_KEYS = frozenset({
     "attempt",
     "case",
+    "coverage_sha256",
     "diagnostic",
     "elapsed_ms",
     "embedding",
@@ -144,11 +177,59 @@ SUMMARY_KEYS = frozenset({
 })
 
 
+def compute_source_closure(root: Path = ROOT) -> tuple[str, ...]:
+    """Walk `fos-refine`'s full transitive Cargo path-dependency closure plus registry/scripts.
+
+    Includes transitive `fos-lab` files such as `crashpack.rs` and `qemu_capture.rs`,
+    `fos-reference`, `fos-nucleus-object`, `fos-nucleus-region`, `fos-frame-sync`, and
+    `registries/divergences.toml`. Never relies on mtimes or `.git`.
+    """
+    root = Path(root).resolve()
+    crates_seen: set[Path] = set()
+    files: set[str] = set(STATIC_CLOSURE_EXTRAS)
+
+    def visit_crate(crate_dir: Path) -> None:
+        crate_dir = crate_dir.resolve()
+        if crate_dir in crates_seen:
+            return
+        crates_seen.add(crate_dir)
+        manifest = crate_dir / "Cargo.toml"
+        if not manifest.is_file() or manifest.is_symlink():
+            return
+        try:
+            rel_manifest = manifest.relative_to(root).as_posix()
+        except ValueError:
+            return
+        files.add(rel_manifest)
+        lock = crate_dir / "Cargo.lock"
+        if lock.is_file() and not lock.is_symlink():
+            files.add(lock.relative_to(root).as_posix())
+        src_dir = crate_dir / "src"
+        if src_dir.is_dir():
+            for rs in sorted(src_dir.rglob("*.rs")):
+                if rs.is_file() and not rs.is_symlink():
+                    files.add(rs.relative_to(root).as_posix())
+        try:
+            doc = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return
+        for section in ("dependencies", "build-dependencies"):
+            deps = doc.get(section)
+            if not isinstance(deps, dict):
+                continue
+            for spec in deps.values():
+                if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                    visit_crate(crate_dir / spec["path"])
+
+    visit_crate(root / "crates/lab/fos-refine")
+    return tuple(sorted(files))
+
+
 def fixture_digest(root: Path = ROOT) -> str:
-    """Deterministic SHA-256 over the frozen NUC.01/02 differential harness inputs."""
+    """Deterministic SHA-256 over the full transitive NUC.01/02 & LAB.11 source closure."""
     h = hashlib.sha256()
     root = Path(root).resolve()
-    for rel in FROZEN_INPUT_PATHS:
+    for rel in compute_source_closure(root):
         path = root / rel
         h.update(rel.encode("utf-8") + b"\0")
         if path.is_file() and not path.is_symlink():
@@ -166,7 +247,7 @@ def tree_identity(root: Path = ROOT) -> str:
 
 
 def payload_digest(payload: dict) -> str:
-    """Compute a digest over the differential outcome counters (excluding total_steps)."""
+    """Compute a digest over the differential outcome counters (excluding total_steps and coverage_sha256)."""
     keys = (
         "check",
         "status",
@@ -192,7 +273,9 @@ EXPECTED_OBJECTS_KEYS = frozenset({
     "check",
     "status",
     "page_size",
+    "seed_start",
     "seeds",
+    "steps_per_seed",
     "total_steps",
     "commits",
     "aborts",
@@ -200,6 +283,9 @@ EXPECTED_OBJECTS_KEYS = frozenset({
     "receiver_first_stale",
     "divergences",
     "oracle_faults",
+    "target",
+    "permitted_divergences",
+    "coverage_sha256",
 })
 
 
@@ -209,11 +295,15 @@ def validate_objects_v1_payload(
     expected_seeds: int,
     expected_page_size: int,
     expected_digest: str | None = None,
+    expected_coverage_sha256: str | None = None,
+    forbidden_coverage_sha256: str | None = None,
 ) -> tuple[bool, int, str, str | None]:
     """Independently validate a `fos-refine objects-v1` JSON payload.
 
     Explicitly verifies `total_steps == expected_seeds * 64` BEFORE accepting a matching
-    digest, so dropping the last operation while reporting a matching digest is ALWAYS rejected.
+    summary digest, so dropping the last operation while reporting a matching digest is ALWAYS
+    rejected. Also verifies `seed_start == 0`, `steps_per_seed == 64`, target identity, empty
+    `permitted_divergences`, and nonzero `coverage_sha256` distinct across page sizes.
     """
     expected_ops = expected_seeds * STEPS_PER_SEED
     obs_ops = payload.get("total_steps")
@@ -227,13 +317,27 @@ def validate_objects_v1_payload(
         set(payload.keys()) != EXPECTED_OBJECTS_KEYS
         or payload.get("check") != "objects-v1-diff"
         or payload.get("status") != "passed"
-        or any(type(payload.get(k)) is not int for k in ("page_size", "seeds", "divergences", "oracle_faults"))
+        or any(
+            type(payload.get(k)) is not int
+            for k in ("page_size", "seed_start", "seeds", "steps_per_seed", "divergences", "oracle_faults")
+        )
         or payload.get("page_size") != expected_page_size
+        or payload.get("seed_start") != 0
         or payload.get("seeds") != expected_seeds
+        or payload.get("steps_per_seed") != STEPS_PER_SEED
         or payload.get("divergences") != 0
         or payload.get("oracle_faults") != 0
+        or payload.get("target") != TARGET_IDENTITY
+        or payload.get("permitted_divergences") != []
     ):
         return False, obs_ops, "unexpected_diff_payload", f"invalid payload {payload}"
+    cov = payload.get("coverage_sha256")
+    if not isinstance(cov, str) or not re.fullmatch(r"[0-9a-f]{64}", cov) or cov == "0" * 64:
+        return False, obs_ops, "invalid_coverage_sha256", f"invalid coverage_sha256 {cov!r}"
+    if forbidden_coverage_sha256 is not None and cov == forbidden_coverage_sha256:
+        return False, obs_ops, "duplicate_granule_coverage", "coverage_sha256 duplicates other granule"
+    if expected_coverage_sha256 is not None and cov != expected_coverage_sha256:
+        return False, obs_ops, "coverage_digest_mismatch", f"expected {expected_coverage_sha256}, observed {cov}"
     for counter in ("commits", "aborts", "home_first_revoked", "receiver_first_stale"):
         val = payload.get(counter)
         if type(val) is not int or val <= 0:
@@ -260,7 +364,7 @@ def _decode_unique(text: str) -> dict:
     return json.loads(text, object_pairs_hook=_unique, parse_constant=_reject_constant)
 
 
-def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 180) -> tuple[int, dict | None, bool, str]:
+def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 300) -> tuple[int, dict | None, bool, str]:
     env = {**os.environ, "FOS_NUC_DIFF_CANARY": canary}
     try:
         proc = subprocess.run(
@@ -290,8 +394,6 @@ def _run_bin(binary: Path, args: list[str], canary: str, timeout: int = 180) -> 
 
 def _check_cargo_harness(log: str, rc: int | None) -> str:
     """Verify the remote RCH cargo test harness executed exactly refine_e2e_harness_passes_controls."""
-    # Any explicit failure, ignored test, failure summary, or duplicate banner/result
-    # must fail closed even when a passing line for TEST also appears in the log.
     if (
         re.search(r"(?m)^test .+ \.\.\. (?:FAILED|ignored)\b", log)
         or re.search(r"(?m)^(?:failures:|error: test failed|test result: FAILED\.)", log)
@@ -331,13 +433,70 @@ def _check_cargo_harness(log: str, rc: int | None) -> str:
     return "did not run"
 
 
+def evaluate_granule_verdicts(rows: list[dict], manifest: dict) -> dict[int, str]:
+    """Evaluate 4 KiB and 16 KiB campaign rows independently so a short 16 KiB run preserves 4 KiB."""
+    run = manifest["run"]
+    expected_fixture = manifest["subjects"][OBLIGATION]["fixture"]
+    by_case = {r.get("case"): r for r in rows if isinstance(r, dict)}
+    out: dict[int, str] = {}
+    cov_by_page: dict[int, str] = {}
+    for page, primary, repeat, seeds in (
+        (4096, "objects-v1-4k-16384-seeds", "objects-v1-4k-repeat-determinism", SEEDS_4K),
+        (16384, "objects-v1-16k-16384-seeds", "objects-v1-16k-repeat-determinism", SEEDS_16K),
+    ):
+        r1, r2 = by_case.get(primary), by_case.get(repeat)
+        if r1 is None and r2 is None:
+            out[page] = "did not run"
+            continue
+        if r1 is None or r2 is None:
+            out[page] = "failed"
+            continue
+        want_ops = seeds * STEPS_PER_SEED
+        want_diag = objects_diagnostic(page, seeds)
+        ok = True
+        for r in (r1, r2):
+            cov = r.get("coverage_sha256")
+            if (
+                r.get("run") != run
+                or r.get("fixture") != expected_fixture
+                or r.get("expected") != 0
+                or r.get("observed") != 0
+                or r.get("expected_ops") != want_ops
+                or r.get("observed_ops") != want_ops
+                or r.get("diagnostic") != want_diag
+                or r.get("matched") is not True
+                or r.get("first_divergence") is not None
+                or r.get("leaked_canary") is not False
+                or not isinstance(cov, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", cov)
+                or cov == "0" * 64
+            ):
+                ok = False
+        if ok and (
+            r1.get("result_digest") != r2.get("result_digest")
+            or r1.get("coverage_sha256") != r2.get("coverage_sha256")
+        ):
+            ok = False
+        if ok:
+            cov_by_page[page] = r1["coverage_sha256"]
+        out[page] = "passed" if ok else "failed"
+    if (
+        out.get(4096) == "passed"
+        and out.get(16384) == "passed"
+        and cov_by_page[4096] == cov_by_page[16384]
+    ):
+        out[16384] = "failed"
+    return out
+
+
 def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool = False) -> bool:
     """Independently verify captured `row=nuc-diff` evidence against the frozen manifest.
 
-    Returns True iff all 6 frozen cases executed in exact order with verified operation counts,
-    zero divergences, matching repeat digest, exact Notes short-coverage rejection, and
-    matching summary. Returns False for honest incomplete/zero runs. Raises ValueError on
-    any contradiction, short operation count, foreign receipt, forged summary, or leaked canary.
+    Returns True iff all 8 frozen cases executed in exact order with verified 1,048,576-op
+    counts at both 4 KiB and 16 KiB, distinct nonzero `coverage_sha256` per granule, identical
+    repeat digests, exact Notes short-coverage rejection, passing divergence registry/campaign
+    check, and matching summary. Returns False for honest incomplete/zero runs. Raises ValueError
+    on any contradiction, short operation count, foreign receipt, forged summary, or leaked canary.
     """
     run = manifest["run"]
     base = manifest["base"]
@@ -391,6 +550,9 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
     identity: tuple[str, str] | None = None
     prev_step = 0
     digest_4k: str | None = None
+    digest_16k: str | None = None
+    cov_4k: str | None = None
+    cov_16k: str | None = None
 
     for line in lines:
         if not line.startswith(ROW_PREFIX):
@@ -430,25 +592,32 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
             or not isinstance(row["result_digest"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", row["result_digest"])
             or row["result_digest"] == "0" * 64
+            or not isinstance(row["coverage_sha256"], str)
             or row["matched"] is not True
             or row["first_divergence"] is not None
             or row["leaked_canary"] is not False
         ):
             raise ValueError(f"invalid nuc-diff observation at step {step}")
 
+        cov = row["coverage_sha256"]
+        if case_id in CAMPAIGN_CASES:
+            if not re.fullmatch(r"[0-9a-f]{64}", cov) or cov == "0" * 64:
+                raise ValueError(f"missing or zero coverage_sha256 at step {step}")
+        elif cov != "":
+            raise ValueError(f"unexpected coverage_sha256 on non-campaign step {step}")
+
         if case_id == "neg-drop-last-op-matching-digest":
-            # Exact Notes control: must have dropped 1 op (expected_ops - 1), kept matching digest,
-            # and rejected short coverage with ShortOperationCount!
             want_short = expected_ops - 1
             if (
                 row["observed_ops"] != want_short
                 or digest_4k is None
+                or cov_4k is None
                 or row["result_digest"] != digest_4k
+                or cov != cov_4k
                 or row["diagnostic"] != f"ShortOperationCount:expected={expected_ops},observed={want_short}"
             ):
                 raise ValueError("invalid short-coverage negative control row")
         else:
-            # Independent operation count check: NEVER accept short coverage even with matching digest!
             if row["observed_ops"] != expected_ops:
                 raise ValueError(
                     f"short differential coverage at step {step}: expected {expected_ops}, observed {row['observed_ops']}"
@@ -462,23 +631,49 @@ def complete(log: str, manifest: dict, decode=_decode_unique, interrupted: bool 
                     or row["diagnostic"] != FUNDED_GUESTS_DIAGNOSTIC
                 ):
                     raise ValueError("missing funded guest control")
-            elif case_id == "objects-v1-16k-256-seeds":
-                # The digest includes both page size and seed count and must not reuse an earlier step's digest.
-                if (
-                    row["diagnostic"] != objects_diagnostic(16384, SEEDS_16K)
-                    or row["result_digest"] in (digest_4k, HAND_DIGEST, FUNDED_GUESTS_DIGEST)
-                ):
-                    raise ValueError("missing or repeated 16 KiB campaign")
-            else:
+            elif case_id == "objects-v1-4k-16384-seeds":
                 if (
                     row["diagnostic"] != objects_diagnostic(4096, SEEDS_4K)
                     or row["result_digest"] in (HAND_DIGEST, FUNDED_GUESTS_DIGEST)
                 ):
                     raise ValueError("inconsistent 4 KiB campaign")
-                if case_id == "objects-v1-4k-1024-seeds":
-                    digest_4k = row["result_digest"]
-                elif digest_4k is None or row["result_digest"] != digest_4k:
-                    raise ValueError("non-deterministic repeat digest on objects-v1")
+                digest_4k = row["result_digest"]
+                cov_4k = cov
+            elif case_id == "objects-v1-16k-16384-seeds":
+                # Keep 4 KiB and 16 KiB distinct via coverage_sha256 even if summary counts match.
+                if (
+                    row["diagnostic"] != objects_diagnostic(16384, SEEDS_16K)
+                    or row["result_digest"] in (digest_4k, HAND_DIGEST, FUNDED_GUESTS_DIGEST)
+                    or cov == cov_4k
+                ):
+                    raise ValueError("missing or repeated 16 KiB campaign")
+                digest_16k = row["result_digest"]
+                cov_16k = cov
+            elif case_id == "objects-v1-4k-repeat-determinism":
+                if (
+                    row["diagnostic"] != objects_diagnostic(4096, SEEDS_4K)
+                    or digest_4k is None
+                    or cov_4k is None
+                    or row["result_digest"] != digest_4k
+                    or cov != cov_4k
+                ):
+                    raise ValueError("non-deterministic repeat digest on 4 KiB objects-v1")
+            elif case_id == "objects-v1-16k-repeat-determinism":
+                if (
+                    row["diagnostic"] != objects_diagnostic(16384, SEEDS_16K)
+                    or digest_16k is None
+                    or cov_16k is None
+                    or row["result_digest"] != digest_16k
+                    or cov != cov_16k
+                    or cov == cov_4k
+                ):
+                    raise ValueError("non-deterministic repeat digest on 16 KiB objects-v1")
+            elif case_id == "divergences-registry-and-campaigns":
+                if (
+                    row["diagnostic"] != DIVERGENCES_DIAGNOSTIC
+                    or row["result_digest"] in (HAND_DIGEST, FUNDED_GUESTS_DIGEST, digest_4k, digest_16k)
+                ):
+                    raise ValueError("invalid divergences-registry-and-campaigns row")
 
     if summary is not None:
         if len(seen) != count:
@@ -524,18 +719,30 @@ def judge(log: str, rc: int | None, expected: dict, lane_row: dict) -> str:
     return "passed" if (done and harness == "passed") else "did not run"
 
 
-def run_cli(binary: Path, root: Path = ROOT) -> int:
-    """Run all 6 frozen NUC.01/02 differential cases against `binary` and emit `row=nuc-diff` lines."""
+def run_cli(binary: Path, root: Path = ROOT, *, seeds: int = SEEDS_4K) -> int:
+    """Run all 8 frozen NUC.01/02 & LAB.11 cases against `binary` and emit `row=nuc-diff` lines.
+
+    When `seeds != 16384`, runs as an explicitly scoped local developer diagnostic
+    (`promotion_eligible=false`) whose rows can never satisfy `complete()` or G0.
+    """
     binary = binary.resolve()
     if not binary.is_file():
         print(json.dumps(dict(status="unavailable", error="fos-refine binary not found")), file=sys.stderr)
         return 2
+    if type(seeds) is not int or seeds < 1:
+        print(json.dumps(dict(status="failed", error="seeds must be a positive integer")), file=sys.stderr)
+        return 1
 
+    developer_diagnostic = seeds != SEEDS_4K
     raw_run = os.getenv("FOS_NUC_DIFF_RUN")
     run_id = str(uuid.UUID(raw_run)) if raw_run else str(uuid.uuid4())
     tree = tree_identity(root)
     fixture = fixture_digest(root)
-    attempt = f"fos-nuc-diff-{uuid.uuid4().hex[:12]}"
+    attempt = (
+        f"fos-nuc-diff-dev-{uuid.uuid4().hex[:12]}"
+        if developer_diagnostic
+        else f"fos-nuc-diff-{uuid.uuid4().hex[:12]}"
+    )
     canary = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
 
     passed = 0
@@ -543,12 +750,26 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
     unrun: list[str] = []
     first_4k_payload: dict | None = None
     first_4k_digest: str | None = None
+    first_4k_cov: str | None = None
+    first_16k_payload: dict | None = None
+    first_16k_digest: str | None = None
+    first_16k_cov: str | None = None
 
-    for step, (case_id, expected_rc, expected_ops) in enumerate(CASES, 1):
+    active_cases = (
+        tuple(
+            (case_id, exp_rc, seeds * STEPS_PER_SEED if case_id in CAMPAIGN_CASES else exp_ops)
+            for case_id, exp_rc, exp_ops in CASES
+        )
+        if developer_diagnostic
+        else CASES
+    )
+
+    for step, (case_id, expected_rc, expected_ops) in enumerate(active_cases, 1):
         t0 = time.monotonic()
         observed_rc = 2
         observed_ops = 0
         res_digest = "0" * 64
+        cov_digest = ""
         diag = "unrun"
         div: str | None = None
         leaked = False
@@ -577,45 +798,56 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
             else:
                 div = f"funded-guests-grace exited {rc}"
 
-        elif case_id == "objects-v1-4k-1024-seeds":
-            rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(SEEDS_4K), "4096"], canary)
+        elif case_id == "objects-v1-4k-16384-seeds":
+            rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(seeds), "4096"], canary)
             observed_rc = rc
             if rc == 0 and isinstance(payload, dict):
                 ok, observed_ops, diag, div = validate_objects_v1_payload(
-                    payload, expected_seeds=SEEDS_4K, expected_page_size=4096
+                    payload, expected_seeds=seeds, expected_page_size=4096
                 )
                 res_digest = payload_digest(payload)
+                cov_digest = str(payload.get("coverage_sha256", ""))
                 if ok:
                     first_4k_payload = payload
                     first_4k_digest = res_digest
+                    first_4k_cov = cov_digest
             else:
                 div = f"objects-v1 4k exited {rc}"
 
-        elif case_id == "objects-v1-16k-256-seeds":
-            rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(SEEDS_16K), "16384"], canary)
+        elif case_id == "objects-v1-16k-16384-seeds":
+            rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(seeds), "16384"], canary)
             observed_rc = rc
             if rc == 0 and isinstance(payload, dict):
                 ok, observed_ops, diag, div = validate_objects_v1_payload(
-                    payload, expected_seeds=SEEDS_16K, expected_page_size=16384
+                    payload,
+                    expected_seeds=seeds,
+                    expected_page_size=16384,
+                    forbidden_coverage_sha256=first_4k_cov,
                 )
                 res_digest = payload_digest(payload)
+                cov_digest = str(payload.get("coverage_sha256", ""))
+                if ok:
+                    first_16k_payload = payload
+                    first_16k_digest = res_digest
+                    first_16k_cov = cov_digest
             else:
                 div = f"objects-v1 16k exited {rc}"
 
         elif case_id == "neg-drop-last-op-matching-digest":
-            # Exact fos-60ssf Notes control: drop the last differential op while keeping exact digest.
-            if first_4k_payload is None or first_4k_digest is None:
+            if first_4k_payload is None or first_4k_digest is None or first_4k_cov is None:
                 observed_rc = 2
                 diag = "missing_baseline_payload"
                 div = "baseline objects-v1-4k payload unavailable"
             else:
                 short_payload = dict(first_4k_payload, total_steps=expected_ops - 1)
                 res_digest = payload_digest(short_payload)
+                cov_digest = first_4k_cov
                 ok, observed_ops, diag, err = validate_objects_v1_payload(
                     short_payload,
-                    expected_seeds=SEEDS_4K,
+                    expected_seeds=seeds,
                     expected_page_size=4096,
                     expected_digest=first_4k_digest,
+                    expected_coverage_sha256=first_4k_cov,
                 )
                 want_diag = f"ShortOperationCount:expected={expected_ops},observed={expected_ops - 1}"
                 if (not ok) and res_digest == first_4k_digest and diag == want_diag:
@@ -626,22 +858,105 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
                     div = f"short coverage was not rejected: ok={ok} diag={diag} err={err}"
 
         elif case_id == "objects-v1-4k-repeat-determinism":
-            if first_4k_digest is None:
+            if first_4k_digest is None or first_4k_cov is None:
                 observed_rc = 1
                 div = "baseline objects-v1-4k digest unavailable"
             else:
-                rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(SEEDS_4K), "4096"], canary)
+                rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(seeds), "4096"], canary)
                 observed_rc = rc
                 if rc == 0 and isinstance(payload, dict):
                     ok, observed_ops, diag, div = validate_objects_v1_payload(
                         payload,
-                        expected_seeds=SEEDS_4K,
+                        expected_seeds=seeds,
                         expected_page_size=4096,
                         expected_digest=first_4k_digest,
+                        expected_coverage_sha256=first_4k_cov,
                     )
                     res_digest = payload_digest(payload)
+                    cov_digest = str(payload.get("coverage_sha256", ""))
                 else:
-                    div = f"objects-v1 repeat exited {rc}"
+                    div = f"objects-v1 4k repeat exited {rc}"
+
+        elif case_id == "objects-v1-16k-repeat-determinism":
+            if first_16k_digest is None or first_16k_cov is None:
+                observed_rc = 1
+                div = "baseline objects-v1-16k digest unavailable"
+            else:
+                rc, payload, leaked, _ = _run_bin(binary, ["objects-v1", str(seeds), "16384"], canary)
+                observed_rc = rc
+                if rc == 0 and isinstance(payload, dict):
+                    ok, observed_ops, diag, div = validate_objects_v1_payload(
+                        payload,
+                        expected_seeds=seeds,
+                        expected_page_size=16384,
+                        expected_digest=first_16k_digest,
+                        expected_coverage_sha256=first_16k_cov,
+                        forbidden_coverage_sha256=first_4k_cov,
+                    )
+                    res_digest = payload_digest(payload)
+                    cov_digest = str(payload.get("coverage_sha256", ""))
+                else:
+                    div = f"objects-v1 16k repeat exited {rc}"
+
+        elif case_id == "divergences-registry-and-campaigns":
+            reg_path = root / "registries/divergences.toml"
+            test_file = root / "crates/lab/fos-reference/tests/divergences.rs"
+            ref_crate = root / "crates/lab/fos-reference"
+            if (
+                first_4k_payload is None
+                or first_16k_payload is None
+                or not reg_path.is_file()
+                or not test_file.is_file()
+            ):
+                observed_rc = 2
+                diag = "missing_divergence_inputs"
+                div = "missing campaign payloads, registry, or divergences.rs"
+            else:
+                reg_toml = reg_path.read_text(encoding="utf-8")
+                div_src = test_file.read_text(encoding="utf-8")
+                div_tests = div_check.discover_rust_tests(div_src)
+                reg_res = div_check.validate_registry(reg_toml, {"divergences": div_tests})
+                indep_errs = div_check.check_fos_reference_independence(ref_crate)
+                camp_res = div_check.validate_differential_campaign(
+                    [first_4k_payload, first_16k_payload], expected_seeds=seeds
+                )
+                ctrls = div_check.run_seeded_controls(reg_toml, div_src, [first_4k_payload, first_16k_payload])
+                all_ok = (
+                    reg_res["status"] == "passed"
+                    and reg_res["row_count"] == len(div_check.EXPECTED_IDS)
+                    and not indep_errs
+                    and camp_res["status"] == "passed"
+                    and len(ctrls) == 4
+                    and all(c["caught"] for c in ctrls)
+                )
+                joined_obj = dict(
+                    registry_rows=reg_res["ids"],
+                    independence_errors=indep_errs,
+                    campaign=camp_res,
+                    controls=ctrls,
+                    cov_4k=first_4k_cov,
+                    cov_16k=first_16k_cov,
+                )
+                res_digest = hashlib.sha256(
+                    json.dumps(joined_obj, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                if all_ok:
+                    observed_rc = 0
+                    observed_ops = len(div_check.EXPECTED_IDS)
+                    diag = (
+                        f"rows={reg_res['row_count']}/{len(div_check.EXPECTED_IDS)} "
+                        f"independence=ok controls={len(ctrls)}/{len(ctrls)} "
+                        f"pages=4096,16384 steps={seeds * STEPS_PER_SEED}"
+                    )
+                    div = None
+                else:
+                    observed_rc = 1
+                    observed_ops = 0
+                    diag = "divergence_check_failed"
+                    div = (
+                        f"reg={reg_res['status']} indep={len(indep_errs)} "
+                        f"camp={camp_res['status']} ctrls={ctrls}"
+                    )
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         if leaked:
@@ -671,6 +986,7 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
             expected_ops=expected_ops,
             observed_ops=observed_ops,
             result_digest=res_digest,
+            coverage_sha256=cov_digest,
             diagnostic=diag,
             matched=matched,
             first_divergence=div,
@@ -678,6 +994,9 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
             elapsed_ms=elapsed_ms,
             replay_cmd=REPLAY_CMD,
         )
+        if developer_diagnostic:
+            row["scope"] = "developer_diagnostic"
+            row["promotion_eligible"] = False
         print(ROW_PREFIX + json.dumps(row, sort_keys=True), flush=True)
 
     summary = dict(
@@ -687,7 +1006,7 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
         embedding=EMBEDDING,
         target=TARGET,
         fixture=fixture,
-        expected=len(CASES),
+        expected=len(active_cases),
         passed=passed,
         failed=failed,
         unrun=unrun,
@@ -695,10 +1014,13 @@ def run_cli(binary: Path, root: Path = ROOT) -> int:
         foreign=[],
         replay_cmd=REPLAY_CMD,
     )
+    if developer_diagnostic:
+        summary["scope"] = "developer_diagnostic"
+        summary["promotion_eligible"] = False
     print(SUMMARY_PREFIX + json.dumps(summary, sort_keys=True), flush=True)
     if failed:
         return 1
-    if unrun or passed != len(CASES):
+    if unrun or passed != len(active_cases):
         return 2
     return 0
 
@@ -728,7 +1050,7 @@ def verifier_descriptor(remote: list[str], run: str, root: Path = ROOT) -> dict:
 
 
 class NucDiffEvidenceTests(unittest.TestCase):
-    """Self-contained controls for fos-60ssf (valid, short-op Notes control, omitted, foreign, zero, canary)."""
+    """Self-contained controls for fos-60ssf, fos-yoqv9, and fos-ldap6."""
 
     def _sample(self):
         run = "00000000-0000-0000-0000-000000006001"
@@ -737,6 +1059,9 @@ class NucDiffEvidenceTests(unittest.TestCase):
         fx = fixture_digest(ROOT)
         d4k = "1" * 64
         d16k = "2" * 64
+        ddiv = "3" * 64
+        c4k = "a" * 64
+        c16k = "b" * 64
         manifest = dict(
             mode="committed",
             base=base,
@@ -762,15 +1087,18 @@ class NucDiffEvidenceTests(unittest.TestCase):
         diags = [
             HAND_DIAGNOSTIC,
             FUNDED_GUESTS_DIAGNOSTIC,
-            f"page_size=4096 seeds={SEEDS_4K} total_steps={SEEDS_4K * 64} divergences=0 oracle_faults=0",
-            f"page_size=16384 seeds={SEEDS_16K} total_steps={SEEDS_16K * 64} divergences=0 oracle_faults=0",
+            objects_diagnostic(4096, SEEDS_4K),
+            objects_diagnostic(16384, SEEDS_16K),
             f"ShortOperationCount:expected={SEEDS_4K * 64},observed={SEEDS_4K * 64 - 1}",
-            f"page_size=4096 seeds={SEEDS_4K} total_steps={SEEDS_4K * 64} divergences=0 oracle_faults=0",
+            objects_diagnostic(4096, SEEDS_4K),
+            objects_diagnostic(16384, SEEDS_16K),
+            DIVERGENCES_DIAGNOSTIC,
         ]
-        digests = [HAND_DIGEST, FUNDED_GUESTS_DIGEST, d4k, d16k, d4k, d4k]
+        digests = [HAND_DIGEST, FUNDED_GUESTS_DIGEST, d4k, d16k, d4k, d4k, d16k, ddiv]
+        covs = ["", "", c4k, c16k, c4k, c4k, c16k, ""]
         rows = []
-        for step, ((case_id, exp_rc, exp_ops), diag, dig) in enumerate(
-            zip(CASES, diags, digests, strict=True), 1
+        for step, ((case_id, exp_rc, exp_ops), diag, dig, cov) in enumerate(
+            zip(CASES, diags, digests, covs, strict=True), 1
         ):
             obs_ops = exp_ops - 1 if case_id == "neg-drop-last-op-matching-digest" else exp_ops
             rows.append(dict(
@@ -787,6 +1115,7 @@ class NucDiffEvidenceTests(unittest.TestCase):
                 expected_ops=exp_ops,
                 observed_ops=obs_ops,
                 result_digest=dig,
+                coverage_sha256=cov,
                 diagnostic=diag,
                 matched=True,
                 first_divergence=None,
@@ -817,6 +1146,22 @@ class NucDiffEvidenceTests(unittest.TestCase):
             out += SUMMARY_PREFIX + json.dumps(summary, sort_keys=True) + "\n"
         return out
 
+    def test_transitive_closure_includes_fos_lab_and_divergences(self):
+        closure = set(compute_source_closure(ROOT))
+        for required in (
+            "crates/lab/fos-lab/src/crashpack.rs",
+            "crates/lab/fos-lab/src/qemu_capture.rs",
+            "crates/lab/fos-lab/src/oracle.rs",
+            "crates/lab/fos-lab/src/objects.rs",
+            "crates/lab/fos-reference/src/lib.rs",
+            "crates/lab/fos-reference/tests/divergences.rs",
+            "crates/nucleus/fos-nucleus-object/src/lib.rs",
+            "crates/nucleus/fos-nucleus-region/src/lib.rs",
+            "crates/frame/fos-frame-sync/src/lib.rs",
+            "registries/divergences.toml",
+        ):
+            self.assertIn(required, closure)
+
     def test_granule_control_is_required_on_replay(self):
         manifest, harness, rows, summary = self._sample()
         lane = manifest["subjects"][OBLIGATION]
@@ -834,18 +1179,40 @@ class NucDiffEvidenceTests(unittest.TestCase):
         ):
             reject(result_digest=hashlib.sha256(json.dumps(bad, sort_keys=True).encode()).hexdigest())
 
-    def test_contradictory_campaign_evidence(self):
+    def test_contradictory_campaign_evidence_and_independent_granule_verdicts(self):
         manifest, harness, rows, summary = self._sample()
         lane = manifest["subjects"][OBLIGATION]
+        self.assertEqual(evaluate_granule_verdicts(rows, manifest), {4096: "passed", 16384: "passed"})
+
+        # Replacing ONLY the 16 KiB campaign with a shorter genuine run preserves 4 KiB independently!
+        short_16k = [dict(r) for r in rows]
+        for idx in (3, 6):
+            short_16k[idx]["observed_ops"] = 256 * 64
+            short_16k[idx]["expected_ops"] = 256 * 64
+            short_16k[idx]["diagnostic"] = objects_diagnostic(16384, 256)
+        self.assertEqual(evaluate_granule_verdicts(short_16k, manifest), {4096: "passed", 16384: "failed"})
+        self.assertEqual(judge(self._render(harness, short_16k, summary), 0, manifest, lane), "failed")
+
         for change in (
             dict(diagnostic=rows[2]["diagnostic"]),
             dict(result_digest=rows[2]["result_digest"]),
+            dict(coverage_sha256=rows[2]["coverage_sha256"]),
+            dict(coverage_sha256="0" * 64),
             dict(result_digest=HAND_DIGEST),
             dict(result_digest=FUNDED_GUESTS_DIGEST),
             dict(result_digest="0" * 64),
         ):
             altered = [*rows[:3], dict(rows[3], **change), *rows[4:]]
             self.assertEqual(judge(self._render(harness, altered, summary), 0, manifest, lane), "failed")
+
+        # 16 KiB repeat must match 16 KiB primary coverage_sha256.
+        bad_repeat = [*rows[:6], dict(rows[6], coverage_sha256="f" * 64), rows[7]]
+        self.assertEqual(judge(self._render(harness, bad_repeat, summary), 0, manifest, lane), "failed")
+
+        # Step 8 (divergences) must reject wrong diagnostic or borrowed digest.
+        bad_div = [*rows[:7], dict(rows[7], diagnostic="rows=7/8 independence=ok controls=4/4 pages=4096,16384 steps=1048576")]
+        self.assertEqual(judge(self._render(harness, bad_div, summary), 0, manifest, lane), "failed")
+
         # Step 2 (funded-guests-grace) must not accept a substituted digest.
         for bad_step2 in (HAND_DIGEST, rows[2]["result_digest"], "4" * 64):
             altered2 = [rows[0], dict(rows[1], result_digest=bad_step2), *rows[2:]]
@@ -862,10 +1229,7 @@ class NucDiffEvidenceTests(unittest.TestCase):
             "     Running tests/other.rs (target/debug/deps/other-deadbeef)",
         ):
             self.assertEqual(judge(log + contradiction + "\n", 0, manifest, lane), "failed")
-        bad_summary_harness = harness.replace(
-            "1 passed; 0 failed;",
-            "1 passed; 1 failed;",
-        )
+        bad_summary_harness = harness.replace("1 passed; 0 failed;", "1 passed; 1 failed;")
         self.assertEqual(
             judge(self._render(bad_summary_harness, rows, summary), 0, manifest, lane),
             "failed",
@@ -884,22 +1248,32 @@ class NucDiffEvidenceTests(unittest.TestCase):
         short_rows[2]["observed_ops"] = SEEDS_4K * 64 - 1
         self.assertEqual(judge(self._render(harness, short_rows, summary), 0, manifest, lane), "failed")
 
-        # Direct validator Notes control: payload with dropped last op & matching digest fails!
+        # Direct validator Notes control: payload with dropped last op & matching summary digest fails!
         clean_payload = dict(
-            check="objects-v1-diff", status="passed", page_size=4096, seeds=SEEDS_4K,
-            total_steps=SEEDS_4K * 64, commits=10, aborts=SEEDS_4K - 10, home_first_revoked=5,
-            receiver_first_stale=SEEDS_4K - 5, divergences=0, oracle_faults=0,
+            check="objects-v1-diff", status="passed", page_size=4096, seed_start=0, seeds=SEEDS_4K,
+            steps_per_seed=64, total_steps=SEEDS_4K * 64, commits=10, aborts=SEEDS_4K - 10,
+            home_first_revoked=5, receiver_first_stale=SEEDS_4K - 5, divergences=0, oracle_faults=0,
+            target=TARGET_IDENTITY, permitted_divergences=[], coverage_sha256="a" * 64,
         )
         clean_dig = payload_digest(clean_payload)
         ok_clean, _, _, _ = validate_objects_v1_payload(
-            clean_payload, expected_seeds=SEEDS_4K, expected_page_size=4096, expected_digest=clean_dig
+            clean_payload, expected_seeds=SEEDS_4K, expected_page_size=4096,
+            expected_digest=clean_dig, expected_coverage_sha256="a" * 64,
         )
         self.assertTrue(ok_clean)
-        for change in (dict(aborts=10), dict(receiver_first_stale=5), dict(divergences=False),
-                       dict(page_size=4096.0), dict(seeds=float(SEEDS_4K))):
+        for change in (
+            dict(aborts=10), dict(receiver_first_stale=5), dict(divergences=False),
+            dict(page_size=4096.0), dict(seeds=float(SEEDS_4K)), dict(seed_start=1),
+            dict(steps_per_seed=63), dict(target="wrong"), dict(permitted_divergences=["DIV-ASY-03"]),
+            dict(coverage_sha256="0" * 64),
+        ):
             self.assertFalse(validate_objects_v1_payload(
                 dict(clean_payload, **change), expected_seeds=SEEDS_4K, expected_page_size=4096,
             )[0])
+        self.assertFalse(validate_objects_v1_payload(
+            clean_payload, expected_seeds=SEEDS_4K, expected_page_size=4096,
+            forbidden_coverage_sha256="a" * 64,
+        )[0])
         short_payload = dict(clean_payload, total_steps=SEEDS_4K * 64 - 1)
         self.assertEqual(payload_digest(short_payload), clean_dig)
         ok_short, _, diag_short, _ = validate_objects_v1_payload(
@@ -946,9 +1320,11 @@ class NucDiffEvidenceTests(unittest.TestCase):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NUC.01/02 differential verifier (fos-60ssf).")
+    parser = argparse.ArgumentParser(description="NUC.01/02 & LAB.11 G0 differential verifier (fos-60ssf, fos-yoqv9, fos-ldap6).")
     parser.add_argument("--bin", dest="binary", type=Path, default=None)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--seeds", type=int, default=SEEDS_4K,
+                        help="Seeds per page size (16384 for G0 landing; smaller runs are local diagnostics only).")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
@@ -957,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.wasSuccessful() else 1
     if args.binary is None:
         parser.error("--bin is required unless --self-test is set")
-    return run_cli(args.binary, args.root)
+    return run_cli(args.binary, args.root, seeds=args.seeds)
 
 
 if __name__ == "__main__":

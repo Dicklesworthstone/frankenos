@@ -90,6 +90,13 @@ CASES = {
     "mir-g2-build-missing": (2, "did not run  " + gate.G2_BUILD),
     "crypto-clippy-fail": (1, "failed  fos-kernel-crypto-clippy"),
     "crypto-vector-fail": (1, "failed  vectors"),
+    "nuc-diff-missing": (2, "did not run  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-zero": (2, "did not run  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-short-16k": (1, "failed  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-duplicate-coverage": (1, "failed  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-drop-last-op": (1, "failed  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-stale-closure": (1, "failed  " + gate.nuc_diff.OBLIGATION),
+    "nuc-diff-interrupted-failure": (1, "failed  " + gate.nuc_diff.OBLIGATION),
     "mixed": (1, "failed  runner-controls"),
     "wrong-worker": (1, "remote worker mismatch"),
     "interrupted": (1, "malformed receipt JSON"),
@@ -137,6 +144,7 @@ BASELINES = {
     "mir-g2-build-missing": (gate.G2_BUILD,),
     "crypto-clippy-fail": ("fos-kernel-crypto-clippy",),
     "crypto-vector-fail": ("vectors", "fos-kernel-crypto-test"),
+    **{name: (gate.nuc_diff.OBLIGATION,) for name in CASES if name.startswith("nuc-diff-")},
     "mixed": ("runner-controls", "check", "cargo-test"),
     "wrong-worker": ("check",),
     "forged": ("cargo-test",),
@@ -474,6 +482,45 @@ def variant(name, original, failure, canary):
         old = "test sha256_hmac_hkdf_published_vectors_and_controls ... ok"
         gate.require(log.count(old) == 1, "missing fos-kernel-crypto vectors test line")
         replace("fos-kernel-crypto-test", 101, log.replace(old, old.replace("... ok", "... FAILED")))
+    elif name == "nuc-diff-missing":
+        rows.pop(by_name[gate.nuc_diff.OBLIGATION])
+    elif name.startswith("nuc-diff-"):
+        ob = gate.nuc_diff.OBLIGATION
+        lines = rows[by_name[ob]]["log"].splitlines()
+        rc = 0
+        if name == "nuc-diff-zero":
+            lines = [ln for ln in lines if not ln.startswith("row=nuc-diff")]
+        else:
+            row_idxs = [i for i, ln in enumerate(lines) if ln.startswith(gate.nuc_diff.ROW_PREFIX)]
+            gate.require(len(row_idxs) == len(gate.nuc_diff.CASES), "incomplete nuc-diff baseline")
+            if name == "nuc-diff-short-16k":
+                for pos in (3, 6):
+                    ev = gate.decode(lines[row_idxs[pos]][len(gate.nuc_diff.ROW_PREFIX):])
+                    ev["observed_ops"] = 256 * 64
+                    ev["expected_ops"] = 256 * 64
+                    ev["diagnostic"] = gate.nuc_diff.objects_diagnostic(16384, 256)
+                    lines[row_idxs[pos]] = gate.nuc_diff.ROW_PREFIX + json.dumps(ev, sort_keys=True)
+            elif name == "nuc-diff-duplicate-coverage":
+                ev4 = gate.decode(lines[row_idxs[2]][len(gate.nuc_diff.ROW_PREFIX):])
+                ev16 = gate.decode(lines[row_idxs[3]][len(gate.nuc_diff.ROW_PREFIX):])
+                ev16["coverage_sha256"] = ev4["coverage_sha256"]
+                lines[row_idxs[3]] = gate.nuc_diff.ROW_PREFIX + json.dumps(ev16, sort_keys=True)
+            elif name == "nuc-diff-drop-last-op":
+                ev4 = gate.decode(lines[row_idxs[2]][len(gate.nuc_diff.ROW_PREFIX):])
+                ev4["observed_ops"] -= 1
+                lines[row_idxs[2]] = gate.nuc_diff.ROW_PREFIX + json.dumps(ev4, sort_keys=True)
+            elif name == "nuc-diff-stale-closure":
+                ev4 = gate.decode(lines[row_idxs[2]][len(gate.nuc_diff.ROW_PREFIX):])
+                ev4["fixture"] = "f" * 64
+                lines[row_idxs[2]] = gate.nuc_diff.ROW_PREFIX + json.dumps(ev4, sort_keys=True)
+            else:
+                # Interrupted hard failure: short 16k + truncated next line + runner timeout.
+                ev16 = gate.decode(lines[row_idxs[3]][len(gate.nuc_diff.ROW_PREFIX):])
+                ev16["observed_ops"] = 256 * 64
+                lines[row_idxs[3]] = gate.nuc_diff.ROW_PREFIX + json.dumps(ev16, sort_keys=True)
+                lines = lines[:row_idxs[3] + 1] + ['row=nuc-diff {"step":', "runner timeout"]
+                rc = None
+        replace(ob, rc, "\n".join(lines))
     elif name == "mir-missing":
         rows.pop(by_name[gate.mir.LANE])
     elif name.startswith("mir-"):
@@ -634,6 +681,13 @@ def campaign(path):
                 elif name in ("graft-fail-then-ok", "graft-interrupted-failure"):
                     valid &= verdicts == ["failed  graft-spec" if line == "passed  graft-spec"
                                           else line for line in original_verdicts]
+                elif name.startswith("nuc-diff-"):
+                    new_state = "did not run  " if name in ("nuc-diff-missing", "nuc-diff-zero") else "failed  "
+                    target_line = "passed  " + gate.nuc_diff.OBLIGATION
+                    valid &= verdicts == [
+                        line.replace("passed  ", new_state, 1) if line == target_line else line
+                        for line in original_verdicts
+                    ]
                 if name == "mixed":
                     valid &= "did not run  check" in output and "passed  cargo-test" in output
                 state = "matched" if valid else "diverged"

@@ -42,10 +42,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -68,6 +70,8 @@ OBJECTS_V1 = "fos-refine objects-v1"
 DIVERGENCES = "scripts/check_divergences.py"
 PAGE_SIZES = (4096, 16384)
 STEPS_PER_SEED = 64
+FULL_G0_SEEDS = 16384
+TARGET_IDENTITY = "fos-nucleus-object+fos-nucleus-region"
 # rights resurrection, double refund, premature close (fos-46o design)
 SEEDED = ("Rights", "Settlement", "Quiescence")
 EXPECTED: dict[tuple[str, str], str] = {
@@ -79,6 +83,195 @@ EXPECTED: dict[tuple[str, str], str] = {
 }
 DIVERGENCE_TESTS = "crates/lab/fos-reference/tests/divergences.rs"
 REGISTRY = "registries/divergences.toml"
+
+
+def source_closure_digest(crates: list[Path], extra_files: list[Path] | None = None) -> str:
+    """Deterministic SHA-256 over the full transitive path-dep closure + extra files (no mtime/git)."""
+    all_crates = sorted({dep for c in crates for dep in base.path_dependencies(c)})
+    paths: set[Path] = set()
+    for crate in all_crates:
+        for candidate in (crate / "Cargo.toml", crate / "Cargo.lock"):
+            if candidate.is_file() and not candidate.is_symlink():
+                paths.add(candidate.resolve())
+        src = crate / "src"
+        if src.is_dir():
+            for rs in src.rglob("*.rs"):
+                if rs.is_file() and not rs.is_symlink():
+                    paths.add(rs.resolve())
+    for extra in extra_files or ():
+        if extra.is_file() and not extra.is_symlink():
+            paths.add(extra.resolve())
+    h = hashlib.sha256()
+    root_res = ROOT.resolve()
+    for p in sorted(paths):
+        try:
+            label = p.relative_to(root_res).as_posix()
+        except ValueError:
+            label = p.name
+        h.update(label.encode("utf-8") + b"\0")
+        h.update(base.sha256_bytes(p.read_bytes()).encode("ascii") + b"\n")
+    return h.hexdigest()
+
+
+def compute_coverage_sha256(
+    page_size: int,
+    expected_seeds: int,
+    records: list[dict],
+    target: str = TARGET_IDENTITY,
+) -> str:
+    """Order-independent canonical SHA-256 matching `fos-refine::aggregate_seed_records`."""
+    sorted_recs = sorted(records, key=lambda r: r["seed"])
+    h = hashlib.sha256()
+    h.update(b"fos-lab11-coverage-v1\0")
+    h.update(struct.pack("<IQ", page_size, expected_seeds))
+    h.update(target.encode("utf-8") + b"\0")
+    for rec in sorted_recs:
+        h.update(struct.pack("<QI", rec["seed"], rec["steps"]))
+        h.update(bytes.fromhex(rec["chain_sha256"]))
+    return h.hexdigest()
+
+
+def verify_seed_records(
+    records: list[dict],
+    *,
+    page_size: int,
+    expected_seeds: int,
+    expected_coverage_sha256: str | None = None,
+    reference_records: list[dict] | None = None,
+    claimed_counts: dict | None = None,
+) -> dict[str, object]:
+    """Independently verify per-seed coverage proof, detecting duplicates, omissions, truncation,
+    all-zero receipts, swapped histories, moved divergent steps, and false caller counts.
+    Accepts legitimate reorderings of independent seed reports."""
+    errors: list[dict[str, object]] = []
+    if type(page_size) is not int or page_size not in PAGE_SIZES:
+        return dict(status="failed", first_mismatch=dict(code="WrongGranule", observed=page_size), errors=[])
+    if type(expected_seeds) is not int or expected_seeds < 1:
+        return dict(status="failed", first_mismatch=dict(code="InvalidSeedCount", observed=expected_seeds), errors=[])
+    if not isinstance(records, list) or len(records) != expected_seeds:
+        err = dict(code="SeedCountMismatch", expected=expected_seeds, observed=len(records) if isinstance(records, list) else None)
+        return dict(status="failed", first_mismatch=err, errors=[err])
+
+    seen_seeds: Counter[int] = Counter()
+    parsed: list[dict] = []
+    for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            errors.append(dict(code="MalformedSeedRecord", index=idx))
+            continue
+        seed = rec.get("seed")
+        steps = rec.get("steps")
+        chain = rec.get("chain_sha256")
+        committed = rec.get("committed")
+        revoked = rec.get("home_first_revoked")
+        if type(seed) is not int or seed < 0 or seed >= expected_seeds:
+            errors.append(dict(code="ForeignSeed", index=idx, seed=seed))
+            continue
+        seen_seeds[seed] += 1
+        if type(steps) is not int or steps != STEPS_PER_SEED:
+            errors.append(dict(code="TruncatedTerminalStep", seed=seed, expected=STEPS_PER_SEED, observed=steps))
+            continue
+        if not isinstance(chain, str) or not re.fullmatch(r"[0-9a-f]{64}", chain) or chain == "0" * 64:
+            errors.append(dict(code="AllZeroOrInvalidSeedDigest", seed=seed, observed=chain))
+            continue
+        if type(committed) is not bool or type(revoked) is not bool:
+            errors.append(dict(code="MalformedOutcomeFlag", seed=seed))
+            continue
+        parsed.append(rec)
+
+    dups = sorted(s for s, n in seen_seeds.items() if n > 1)
+    missing = sorted(set(range(expected_seeds)) - set(seen_seeds))
+    if dups or missing:
+        errors.append(dict(code="DuplicateOrOmittedSeed", duplicated=dups, omitted=missing))
+
+    if errors:
+        return dict(status="failed", first_mismatch=errors[0], errors=errors)
+
+    sorted_recs = sorted(parsed, key=lambda r: r["seed"])
+    obs_commits = sum(1 for r in sorted_recs if r["committed"])
+    obs_aborts = len(sorted_recs) - obs_commits
+    obs_revoked = sum(1 for r in sorted_recs if r["home_first_revoked"])
+    obs_stale = len(sorted_recs) - obs_revoked
+    obs_steps = sum(r["steps"] for r in sorted_recs)
+
+    if claimed_counts is not None:
+        want = dict(
+            seeds=expected_seeds,
+            total_steps=obs_steps,
+            commits=obs_commits,
+            aborts=obs_aborts,
+            home_first_revoked=obs_revoked,
+            receiver_first_stale=obs_stale,
+        )
+        for k, v in want.items():
+            if k in claimed_counts and (type(claimed_counts[k]) is not int or claimed_counts[k] != v):
+                errors.append(dict(code="FalseCallerCount", field=k, expected=v, observed=claimed_counts[k]))
+
+    if reference_records is not None:
+        ref_by_seed = {r["seed"]: r for r in reference_records if isinstance(r, dict) and type(r.get("seed")) is int}
+        for rec in sorted_recs:
+            ref = ref_by_seed.get(rec["seed"])
+            if ref is None:
+                errors.append(dict(code="MissingReferenceSeed", seed=rec["seed"]))
+            elif rec["chain_sha256"] != ref["chain_sha256"]:
+                errors.append(
+                    dict(
+                        code="SeedHistoryMismatch",
+                        page_size=page_size,
+                        seed=rec["seed"],
+                        expected_chain=ref["chain_sha256"],
+                        observed_chain=rec["chain_sha256"],
+                    )
+                )
+
+    computed_cov = compute_coverage_sha256(page_size, expected_seeds, sorted_recs)
+    if expected_coverage_sha256 is not None and computed_cov != expected_coverage_sha256:
+        errors.append(
+            dict(
+                code="CoverageDigestMismatch",
+                page_size=page_size,
+                expected=expected_coverage_sha256,
+                observed=computed_cov,
+            )
+        )
+
+    return dict(
+        status="passed" if not errors else "failed",
+        page_size=page_size,
+        seeds=expected_seeds,
+        total_steps=obs_steps,
+        commits=obs_commits,
+        aborts=obs_aborts,
+        home_first_revoked=obs_revoked,
+        receiver_first_stale=obs_stale,
+        coverage_sha256=computed_cov,
+        first_mismatch=errors[0] if errors else None,
+        errors=errors,
+    )
+
+
+def granule_verdicts(
+    cells: list[dict],
+    trees: set[str],
+    runs: set[str],
+    required_seeds: int = FULL_G0_SEEDS,
+) -> dict[int, str]:
+    """Evaluate 4 KiB and 16 KiB cells independently so a short 16 KiB run preserves 4 KiB."""
+    mismatches = match_inventory(cells, trees, runs, required_seeds)
+    bad_by_name: dict[str, list[dict]] = {}
+    for m in mismatches:
+        if m.get("scope") == "nucleus" and isinstance(m.get("name"), str):
+            bad_by_name.setdefault(m["name"], []).append(m)
+    present = {c.get("name") for c in cells if isinstance(c, dict) and c.get("scope") == "nucleus"}
+    out: dict[int, str] = {}
+    for size in PAGE_SIZES:
+        cname = f"objects-v1/{size}"
+        if cname not in present:
+            out[size] = "did-not-run"
+        elif cname in bad_by_name:
+            out[size] = "failed"
+        else:
+            out[size] = "passed"
+    return out
 
 
 def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | None:
@@ -115,6 +308,30 @@ def cell_problem(identity: tuple[str, str], cell: dict, seeds: int) -> str | Non
         }
         if wrong:
             return f"expected {want}, observed {wrong}"
+        if "coverage_sha256" in observed:
+            cov = observed["coverage_sha256"]
+            if not isinstance(cov, str) or not re.fullmatch(r"[0-9a-f]{64}", cov) or cov == "0" * 64:
+                return f"invalid coverage_sha256={cov!r}"
+        if "seed_start" in observed and (type(observed["seed_start"]) is not int or observed["seed_start"] != 0):
+            return f"invalid seed_start={observed['seed_start']!r}"
+        if "steps_per_seed" in observed and (
+            type(observed["steps_per_seed"]) is not int or observed["steps_per_seed"] != STEPS_PER_SEED
+        ):
+            return f"invalid steps_per_seed={observed['steps_per_seed']!r}"
+        if "target" in observed and observed["target"] != TARGET_IDENTITY:
+            return f"wrong target={observed['target']!r}"
+        if "permitted_divergences" in observed and observed["permitted_divergences"] != []:
+            return f"unexpected permitted_divergences={observed['permitted_divergences']!r}"
+        if "seed_records" in observed:
+            res = verify_seed_records(
+                observed["seed_records"],
+                page_size=want["page_size"],
+                expected_seeds=seeds,
+                expected_coverage_sha256=observed.get("coverage_sha256"),
+                claimed_counts=observed,
+            )
+            if res["status"] != "passed":
+                return f"seed_records mismatch: {res['first_mismatch']}"
     elif name == "divergences":
         reg = observed.get("registry") or {}
         campaign = observed.get("campaign") or {}
@@ -173,11 +390,37 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
         if stale:
             bad("StaleBinary", cell, "binaries built after their sources", stale)
             continue
+        # Never trust a newer timestamp over a mismatched transitive source closure digest!
+        bad_digest = sorted(
+            name for name, rec in (binaries or {}).items()
+            if isinstance(rec, dict)
+            and rec.get("expected_source_digest") is not None
+            and rec.get("source_closure_sha256") != rec.get("expected_source_digest")
+        )
+        if bad_digest:
+            bad("StaleSourceDigest", cell, "matching transitive source closure digest", bad_digest)
+            continue
         problem = cell_problem(identity, cell, seeds)
         if problem is not None:
             passed = cell.get("cases_passed")
             empty = identity[0] == "product" and (type(passed) is not int or passed <= 0)
             bad("EmptyResult" if empty else "FailedResult", cell, "passed", problem)
+    # Keep 4 KiB and 16 KiB coverage commitments distinct even when summary counts match.
+    covs_seen: dict[int, str] = {}
+    for cell in cells:
+        if not isinstance(cell, dict) or cell.get("scope") != "nucleus":
+            continue
+        cname = cell.get("name")
+        if isinstance(cname, str) and cname.startswith("objects-v1/"):
+            obs = cell.get("observed")
+            if isinstance(obs, dict) and isinstance(obs.get("coverage_sha256"), str):
+                sz = int(cname.split("/")[1])
+                cov = obs["coverage_sha256"]
+                if cov and cov != "0" * 64:
+                    for other_sz, other_cov in covs_seen.items():
+                        if other_sz != sz and other_cov == cov:
+                            bad("DuplicateGranuleCoverage", cell, f"distinct coverage_sha256 from {other_sz}", cov)
+                    covs_seen[sz] = cov
     for identity in EXPECTED:
         n = counts[identity]
         if n != 1:
@@ -249,7 +492,20 @@ def main(argv: list[str] | None = None) -> int:
               "frame-sync": ["crates/frame/fos-frame-sync"], "refine": ["crates/lab/fos-refine"],
               "oracle": ["crates/lab/fos-oracle-readiness"], "oracle-tests": ["crates/lab/fos-oracle-readiness"],
               "divergences-tests": ["crates/lab/fos-reference"]}
-    records = {name: base.binary_record(path.resolve(), [ROOT / c for c in crates[name]]) for name, path in bins.items()}
+    extras = {
+        "oracle-tests": [ROOT / "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs"],
+        "divergences-tests": [ROOT / DIVERGENCE_TESTS, ROOT / REGISTRY],
+        "refine": [ROOT / REGISTRY, ROOT / DIVERGENCE_TESTS],
+    }
+    records = {}
+    for name, path in bins.items():
+        rec = base.binary_record(path.resolve(), [ROOT / c for c in crates[name]])
+        closure_dig = source_closure_digest([ROOT / c for c in crates[name]], extras.get(name))
+        rec["source_closure_sha256"] = closure_dig
+        rec["expected_source_digest"] = closure_dig
+        rec["target"] = f"{platform.machine()}-{platform.system().lower()}"
+        rec["features"] = "default"
+        records[name] = rec
     for name, source in (("oracle-tests", "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs"),
                          ("divergences-tests", DIVERGENCE_TESTS)):
         records[name]["stale"] |= bins[name].stat().st_mtime < (ROOT / source).stat().st_mtime
@@ -327,8 +583,12 @@ def main(argv: list[str] | None = None) -> int:
         path = out_dir / f"objects-v1-{size}.json"
         path.write_bytes(raw)
         campaign_paths[size] = path
-        observed = {k: (report or {}).get(k) for k in ("check", "status", "page_size", "seeds", "total_steps",
-                                                        "divergences", "oracle_faults", "first_divergence")}
+        observed = {k: (report or {}).get(k) for k in ("check", "status", "page_size", "seed_start", "seeds",
+                                                        "steps_per_seed", "total_steps", "commits", "aborts",
+                                                        "home_first_revoked", "receiver_first_stale",
+                                                        "divergences", "oracle_faults", "target",
+                                                        "permitted_divergences", "coverage_sha256",
+                                                        "first_divergence")}
         camp_res = "did-not-run" if rc is None else ("failed" if report is None else report.get("status", "failed"))
         events.append(dict(cell=f"nucleus/objects-v1/{size}", command=cmd, returncode=rc, elapsed_ms=elapsed,
                            subject_digest=base.sha256_bytes(raw), observed=observed,
@@ -405,9 +665,14 @@ def main(argv: list[str] | None = None) -> int:
                 + [e["cell"] for e in events if e.get("result") == "failed"]
                 + [f"substitution accepted: {label}" for label, ok in controls.items() if not ok])
     status, rc = (("failed", 1) if failures else ("did-not-run", 2) if unrun else ("passed", 0))
+    promotion_eligible = (args.seeds == FULL_G0_SEEDS and status == "passed")
+    run_scope = "g0_full_campaign" if args.seeds == FULL_G0_SEEDS else "developer_short_diagnostic"
+    g_verdicts = granule_verdicts(cells, trees, runs, required_seeds=FULL_G0_SEEDS)
     print(json.dumps(dict(
         status=status, run=run_id, tree=full_tree, target=f"{platform.machine()}-{platform.system().lower()}",
-        embedding="Simulated", evidence_class="Simulated+Differential", cells_expected=len(EXPECTED),
+        embedding="Simulated", evidence_class="Simulated+Differential",
+        run_scope=run_scope, promotion_eligible=promotion_eligible,
+        granule_verdicts_g0=g_verdicts, cells_expected=len(EXPECTED),
         cells_matched=len(EXPECTED) - len({(m["scope"], m["name"]) for m in mismatches}),
         operations_compared={size: args.seeds * STEPS_PER_SEED for size in PAGE_SIZES},
         mismatches=mismatches, first_mismatch=mismatches[0] if mismatches else None,
@@ -432,8 +697,13 @@ def _inventory(seeds: int = 8) -> tuple[list[dict], set[str], set[str]]:
         elif name == "hand-worked":
             cell["observed"] = dict(page_sizes=list(PAGE_SIZES), seeded_faults_caught=[*SEEDED, "Budget"])
         elif name.startswith("objects-v1/"):
-            cell["observed"] = dict(page_size=int(name.split("/")[1]), seeds=seeds,
-                                    total_steps=seeds * STEPS_PER_SEED, divergences=0, oracle_faults=0)
+            sz = int(name.split("/")[1])
+            cell["observed"] = dict(
+                page_size=sz, seed_start=0, seeds=seeds, steps_per_seed=STEPS_PER_SEED,
+                total_steps=seeds * STEPS_PER_SEED, divergences=0, oracle_faults=0,
+                target=TARGET_IDENTITY, permitted_divergences=[],
+                coverage_sha256=("a" if sz == 4096 else "b") * 64,
+            )
         elif name == "divergences":
             cell["observed"] = dict(registry=dict(status="passed"), campaign=dict(status="passed"),
                                     independence_errors=[], seeded_controls=[dict(caught=True)])
@@ -534,6 +804,129 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         banner = re.compile(r"^\s*Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)\s*$")
         self.assertTrue(banner.match("     Running tests/divergences.rs (/x/deps/divergences-0a1b2c)"))
         self.assertFalse(banner.match("     Running tests/divergences.rs (/x/deps/renamed)"))
+
+    def test_newer_timestamp_cannot_override_wrong_transitive_source_digest(self) -> None:
+        # fos-yoqv9 / fos-ldap6: even when mtime looks fresh (`stale=False`), a mismatched
+        # transitive source closure digest (e.g. changed fos-lab/src/crashpack.rs) is refused!
+        cells, trees, runs = _inventory(seeds=FULL_G0_SEEDS)
+        cells[_find(cells, "nucleus", "objects-v1/4096")]["binaries"] = {
+            "refine": dict(
+                stale=False,
+                source_closure_sha256="1" * 64,
+                expected_source_digest="2" * 64,
+                target="aarch64-darwin",
+                features="default",
+            )
+        }
+        self.assertEqual(
+            self.codes(cells, trees, runs, seeds=FULL_G0_SEEDS),
+            [("StaleSourceDigest", "nucleus", "objects-v1/4096")],
+        )
+        # Real closure digest is deterministic and changes if any transitive file changes.
+        d1 = source_closure_digest([ROOT / "crates/lab/fos-refine"], [ROOT / REGISTRY])
+        d2 = source_closure_digest([ROOT / "crates/lab/fos-refine"], [ROOT / REGISTRY])
+        d3 = source_closure_digest([ROOT / "crates/lab/fos-refine"])
+        self.assertEqual(d1, d2)
+        self.assertNotEqual(d1, d3)
+
+    def test_short_16k_replacement_preserves_valid_4k_and_blocks_g0_promotion(self) -> None:
+        # fos-ldap6: a genuine short 16 KiB run (e.g. 1 seed = 64 steps) passes its own local
+        # diagnostic but fails G0 (16,384 seeds) while keeping the 4 KiB verdict passed!
+        cells, trees, runs = _inventory(seeds=FULL_G0_SEEDS)
+        short_16k = dict(
+            page_size=16384, seed_start=0, seeds=1, steps_per_seed=64, total_steps=64,
+            divergences=0, oracle_faults=0, target=TARGET_IDENTITY, permitted_divergences=[],
+            coverage_sha256="c" * 64,
+        )
+        cells[_find(cells, "nucleus", "objects-v1/16384")]["observed"] = short_16k
+        self.assertEqual(
+            granule_verdicts(cells, trees, runs, required_seeds=FULL_G0_SEEDS),
+            {4096: "passed", 16384: "failed"},
+        )
+        self.assertEqual(
+            self.codes(cells, trees, runs, seeds=FULL_G0_SEEDS),
+            [("FailedResult", "nucleus", "objects-v1/16384")],
+        )
+
+    def test_identical_coverage_digest_or_all_zero_receipt_rejected(self) -> None:
+        # Even when summary counts match across 4 KiB and 16 KiB, coverage_sha256 must differ.
+        cells, trees, runs = _inventory(seeds=FULL_G0_SEEDS)
+        cells[_find(cells, "nucleus", "objects-v1/16384")]["observed"]["coverage_sha256"] = "a" * 64
+        self.assertEqual(
+            self.codes(cells, trees, runs, seeds=FULL_G0_SEEDS),
+            [("DuplicateGranuleCoverage", "nucleus", "objects-v1/16384")],
+        )
+        cells_z, trees_z, runs_z = _inventory(seeds=FULL_G0_SEEDS)
+        cells_z[_find(cells_z, "nucleus", "objects-v1/4096")]["observed"]["coverage_sha256"] = "0" * 64
+        self.assertEqual(
+            self.codes(cells_z, trees_z, runs_z, seeds=FULL_G0_SEEDS),
+            [("FailedResult", "nucleus", "objects-v1/4096")],
+        )
+
+    def test_seed_records_reordering_duplicate_omit_truncation_swap_and_false_counts(self) -> None:
+        # fos-yoqv9 / fos-ldap6: per-seed verification controls.
+        recs = [
+            dict(
+                seed=i,
+                steps=64,
+                chain_sha256=hashlib.sha256(f"seed-{i}-4096".encode()).hexdigest(),
+                committed=(i % 2 == 0),
+                home_first_revoked=(i % 3 == 0),
+            )
+            for i in range(4)
+        ]
+        cov = compute_coverage_sha256(4096, 4, recs)
+        # 1) Legitimate reordering of independent seed reports MUST verify identically!
+        reordered = list(reversed(recs))
+        ok = verify_seed_records(
+            reordered, page_size=4096, expected_seeds=4,
+            expected_coverage_sha256=cov, reference_records=recs,
+            claimed_counts=dict(seeds=4, total_steps=256, commits=2, aborts=2,
+                                home_first_revoked=2, receiver_first_stale=2),
+        )
+        self.assertEqual(ok["status"], "passed")
+        self.assertEqual(ok["coverage_sha256"], cov)
+
+        # 2) Equal count with duplicated seed 0 and omitted seed 3 -> DuplicateOrOmittedSeed!
+        dup_omit = [recs[0], recs[1], recs[2], dict(recs[0])]
+        r_dup = verify_seed_records(dup_omit, page_size=4096, expected_seeds=4)
+        self.assertEqual(r_dup["status"], "failed")
+        self.assertEqual(r_dup["first_mismatch"]["code"], "DuplicateOrOmittedSeed")
+
+        # 3) Truncated terminal step (63 instead of 64) -> TruncatedTerminalStep!
+        trunc = [*recs[:3], dict(recs[3], steps=63)]
+        r_trunc = verify_seed_records(trunc, page_size=4096, expected_seeds=4)
+        self.assertEqual(r_trunc["status"], "failed")
+        self.assertEqual(r_trunc["first_mismatch"]["code"], "TruncatedTerminalStep")
+
+        # 4) All-zero receipt -> AllZeroOrInvalidSeedDigest!
+        zero = [dict(recs[0], chain_sha256="0" * 64), *recs[1:]]
+        r_zero = verify_seed_records(zero, page_size=4096, expected_seeds=4)
+        self.assertEqual(r_zero["status"], "failed")
+        self.assertEqual(r_zero["first_mismatch"]["code"], "AllZeroOrInvalidSeedDigest")
+
+        # 5) Exchange two complete same-length per-seed histories under unchanged summary counts -> SeedHistoryMismatch!
+        swapped = [
+            dict(recs[0], chain_sha256=recs[2]["chain_sha256"]),
+            recs[1],
+            dict(recs[2], chain_sha256=recs[0]["chain_sha256"]),
+            recs[3],
+        ]
+        r_swap = verify_seed_records(
+            swapped, page_size=4096, expected_seeds=4,
+            expected_coverage_sha256=cov, reference_records=recs,
+        )
+        self.assertEqual(r_swap["status"], "failed")
+        self.assertEqual(r_swap["first_mismatch"]["code"], "SeedHistoryMismatch")
+        self.assertEqual(r_swap["first_mismatch"]["seed"], 0)
+
+        # 6) False caller-supplied count cannot override independent terminal seed data!
+        r_count = verify_seed_records(
+            recs, page_size=4096, expected_seeds=4,
+            claimed_counts=dict(seeds=4, total_steps=256, commits=3, aborts=1),
+        )
+        self.assertEqual(r_count["status"], "failed")
+        self.assertEqual(r_count["first_mismatch"]["code"], "FalseCallerCount")
 
 
 if __name__ == "__main__":

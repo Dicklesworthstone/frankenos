@@ -519,12 +519,16 @@ def validate_differential_campaign(
     """
     errors: list[dict[str, str]] = []
     seen_pages: set[int] = set()
+    seen_coverages: dict[int, str] = {}
+    granule_verdicts: dict[int, str] = {p: "did_not_run" for p in required_page_sizes}
     expected_steps = expected_seeds * STEPS_PER_SEED
 
     for idx, payload in enumerate(payloads, 1):
         if not isinstance(payload, dict):
             errors.append(dict(code="MalformedPayload", detail=f"payload #{idx} is not an object"))
             continue
+        raw_page = payload.get("page_size")
+        page_slot = raw_page if type(raw_page) is int and raw_page in required_page_sizes else None
         status = payload.get("status")
         divergences = payload.get("divergences")
         oracle_faults = payload.get("oracle_faults")
@@ -536,6 +540,8 @@ def validate_differential_campaign(
             or payload.get("first_divergence") is not None
             or "error" in payload
         ):
+            if page_slot is not None:
+                granule_verdicts[page_slot] = "failed"
             errors.append(
                 dict(
                     code="UnregisteredDifferentialDivergence",
@@ -549,11 +555,15 @@ def validate_differential_campaign(
             )
             continue
         if payload.get("check") != "objects-v1-diff":
+            if page_slot is not None:
+                granule_verdicts[page_slot] = "failed"
             errors.append(
                 dict(code="UnexpectedCheck", detail=f"payload #{idx}: check={payload.get('check')!r}")
             )
             continue
         if type(oracle_faults) is not int or oracle_faults != 0:
+            if page_slot is not None:
+                granule_verdicts[page_slot] = "failed"
             errors.append(
                 dict(code="OracleFault", detail=f"payload #{idx}: oracle_faults={oracle_faults!r}")
             )
@@ -567,11 +577,13 @@ def validate_differential_campaign(
             )
             continue
         if page in seen_pages:
+            granule_verdicts[page] = "failed"
             errors.append(
                 dict(code="DuplicatePageSize", detail=f"payload #{idx}: duplicate page_size={page}")
             )
             continue
         if type(seeds) is not int or seeds != expected_seeds:
+            granule_verdicts[page] = "failed"
             errors.append(
                 dict(
                     code="UnexpectedSeedCount",
@@ -580,6 +592,7 @@ def validate_differential_campaign(
             )
             continue
         if type(steps) is not int or steps != expected_steps:
+            granule_verdicts[page] = "failed"
             errors.append(
                 dict(
                     code="ShortOperationCount",
@@ -596,6 +609,7 @@ def validate_differential_campaign(
             or commits + aborts != expected_seeds
             or revoked + stale != expected_seeds
         ):
+            granule_verdicts[page] = "failed"
             errors.append(
                 dict(
                     code="IncompleteOutcomeCoverage",
@@ -603,20 +617,61 @@ def validate_differential_campaign(
                 )
             )
             continue
+        if "seed_start" in payload and (type(payload["seed_start"]) is not int or payload["seed_start"] != 0):
+            granule_verdicts[page] = "failed"
+            errors.append(dict(code="InvalidSeedStart", detail=f"page={page}: seed_start={payload['seed_start']!r}"))
+            continue
+        if "steps_per_seed" in payload and (
+            type(payload["steps_per_seed"]) is not int or payload["steps_per_seed"] != STEPS_PER_SEED
+        ):
+            granule_verdicts[page] = "failed"
+            errors.append(
+                dict(code="InvalidStepsPerSeed", detail=f"page={page}: steps_per_seed={payload['steps_per_seed']!r}")
+            )
+            continue
+        if "permitted_divergences" in payload and payload["permitted_divergences"] != []:
+            granule_verdicts[page] = "failed"
+            errors.append(
+                dict(
+                    code="UnexpectedPermittedDivergence",
+                    detail=f"page={page}: permitted_divergences must be [], got {payload['permitted_divergences']!r}",
+                )
+            )
+            continue
+        if "coverage_sha256" in payload:
+            cov = payload["coverage_sha256"]
+            if not isinstance(cov, str) or not re.fullmatch(r"[0-9a-f]{64}", cov) or cov == "0" * 64:
+                granule_verdicts[page] = "failed"
+                errors.append(dict(code="InvalidCoverageDigest", detail=f"page={page}: invalid coverage_sha256"))
+                continue
+            if cov in seen_coverages.values():
+                granule_verdicts[page] = "failed"
+                errors.append(
+                    dict(
+                        code="DuplicateGranuleCoverage",
+                        detail=f"page={page}: coverage_sha256 duplicates another page size",
+                    )
+                )
+                continue
+            seen_coverages[page] = cov
         seen_pages.add(page)
+        granule_verdicts[page] = "passed"
 
     missing_pages = sorted(set(required_page_sizes) - seen_pages)
-    if missing_pages:
-        errors.append(
-            dict(
-                code="MissingGranuleCoverage",
-                detail=f"missing differential campaign coverage for page sizes {missing_pages}",
+    for mp in missing_pages:
+        if granule_verdicts.get(mp) == "did_not_run":
+            errors.append(
+                dict(
+                    code="MissingGranuleCoverage",
+                    detail=f"missing differential campaign coverage for page sizes {missing_pages}",
+                )
             )
-        )
+            break
 
     return dict(
         status="passed" if not errors else "failed",
         page_sizes=sorted(seen_pages),
+        granule_verdicts=granule_verdicts,
         expected_seeds=expected_seeds,
         expected_steps_per_granule=expected_steps,
         errors=errors,
@@ -928,15 +983,32 @@ subject_gate = "G1 (FRM.06)"
         self.assertIn("ShortOperationCount", {e["code"] for e in res_short["errors"]})
 
     def test_valid_million_op_campaign_both_granules_and_all_four_controls(self) -> None:
-        p4k = _sample_campaign_payload(4096)
-        p16k = _sample_campaign_payload(16384)
+        p4k = dict(_sample_campaign_payload(4096), coverage_sha256="a" * 64)
+        p16k = dict(_sample_campaign_payload(16384), coverage_sha256="b" * 64)
         ok = validate_differential_campaign([p4k, p16k])
         self.assertEqual(ok["status"], "passed", ok["errors"])
         self.assertEqual(ok["page_sizes"], [4096, 16384])
+        self.assertEqual(ok["granule_verdicts"], {4096: "passed", 16384: "passed"})
         self.assertEqual(ok["expected_steps_per_granule"], 1_048_576)
+
+        # Replacing only 16 KiB with a shorter genuine run preserves the 4 KiB pass independently.
+        short_16k = dict(_sample_campaign_payload(16384, seeds=256), coverage_sha256="c" * 64)
+        mixed = validate_differential_campaign([p4k, short_16k])
+        self.assertEqual(mixed["status"], "failed")
+        self.assertEqual(mixed["granule_verdicts"], {4096: "passed", 16384: "failed"})
+        self.assertIn("UnexpectedSeedCount", {e["code"] for e in mixed["errors"]})
+
+        # Identical coverage_sha256 across 4 KiB and 16 KiB, or all-zero digest, must fail closed.
+        dup_cov = validate_differential_campaign([p4k, dict(p16k, coverage_sha256="a" * 64)])
+        self.assertEqual(dup_cov["status"], "failed")
+        self.assertIn("DuplicateGranuleCoverage", {e["code"] for e in dup_cov["errors"]})
+        zero_cov = validate_differential_campaign([dict(p4k, coverage_sha256="0" * 64), p16k])
+        self.assertEqual(zero_cov["status"], "failed")
+        self.assertIn("InvalidCoverageDigest", {e["code"] for e in zero_cov["errors"]})
 
         missing_16k = validate_differential_campaign([p4k])
         self.assertEqual(missing_16k["status"], "failed")
+        self.assertEqual(missing_16k["granule_verdicts"], {4096: "passed", 16384: "did_not_run"})
         self.assertIn("MissingGranuleCoverage", {e["code"] for e in missing_16k["errors"]})
 
         controls = run_seeded_controls(self.registry_toml, self.div_source, [p4k, p16k])

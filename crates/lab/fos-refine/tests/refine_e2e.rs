@@ -54,6 +54,9 @@ fn refine_e2e_harness_passes_controls() {
             &["objects-v1", "1", "invalid"],
             &["objects-v1", "1", "8192"],
             &["objects-v1", "1", "4096", "extra"],
+            &["seed-records", "0", "4096"],
+            &["seed-records", "257", "4096"],
+            &["seed-records", "1", "8192"],
             &["hand-worked", "extra"],
             &["funded-guests-grace", "extra"],
         ] {
@@ -85,7 +88,7 @@ fn refine_e2e_harness_passes_controls() {
             "NUC.01/02 differential E2E harness exited with {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
             output.status.code()
         );
-        assert_eq!(count, 6, "missing or extra NUC.01/02 differential cases");
+        assert_eq!(count, 8, "missing or extra NUC.01/02 differential cases");
         assert_eq!(summaries, 1, "missing NUC.01/02 differential summary");
         assert!(
             stdout.contains("\"failed\": []")

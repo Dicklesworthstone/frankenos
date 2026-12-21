@@ -10,8 +10,9 @@ use fos_refine::nuc13::{
     run_nuc13_negative_controls,
 };
 use fos_refine::{
-    OBJECTS_V1_SEEDS, minimal_objects_v1_divergence, run_funded_guests_grace_differential,
-    run_hand_worked_and_seeded_faults, run_objects_v1_differential,
+    OBJECTS_V1_SEEDS, OBJECTS_V1_STEPS, TARGET_IDENTITY, minimal_objects_v1_divergence,
+    run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
+    run_objects_v1_differential, run_objects_v1_seed_records,
 };
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -43,28 +44,76 @@ fn run(args: &[String]) -> Result<(), String> {
             run_objects_v1_differential(seeds, page_size)
                 .map(|stats| {
                     println!(
-                        "{{\"check\":\"objects-v1-diff\",\"status\":\"passed\",\"page_size\":{page_size},\"seeds\":{},\"total_steps\":{},\"commits\":{},\"aborts\":{},\"home_first_revoked\":{},\"receiver_first_stale\":{},\"divergences\":0,\"oracle_faults\":0}}",
+                        "{{\"check\":\"objects-v1-diff\",\"status\":\"passed\",\"page_size\":{page_size},\"seed_start\":0,\"seeds\":{},\"steps_per_seed\":{OBJECTS_V1_STEPS},\"total_steps\":{},\"commits\":{},\"aborts\":{},\"home_first_revoked\":{},\"receiver_first_stale\":{},\"divergences\":0,\"oracle_faults\":0,\"target\":\"{TARGET_IDENTITY}\",\"permitted_divergences\":[],\"coverage_sha256\":\"{}\"}}",
                         stats.seeds,
                         stats.total_steps,
                         stats.commits,
                         stats.aborts,
                         stats.home_first_revoked,
-                        stats.receiver_first_stale
+                        stats.receiver_first_stale,
+                        stats.coverage_hex()
                     );
                 })
                 .map_err(|d| {
-                    // Replay the shrunk input that still diverges (`fos-93u`).
+                    // Replay the shrunk input that still diverges preserving cause (`fos-93u`/`fos-ldap6`).
                     let minimal = minimal_objects_v1_divergence(d.seed, page_size)
-                        .map(|(ops, m)| format!("{} ops {ops:?} first differing at step {} op={:?}", ops.len(), m.step, m.op));
+                        .map(|(ops, m)| {
+                            format!(
+                                "{} ops {ops:?} first differing at step {} kind={} op={:?}",
+                                ops.len(),
+                                m.step,
+                                m.kind.as_str(),
+                                m.op
+                            )
+                        });
                     format!(
-                        "divergence at seed={} step={} op={:?}: {}; minimal replay: {}",
+                        "divergence kind={} page_size={} seed={} step={} op={:?} expected={} observed={}: {}; minimal replay: {}",
+                        d.kind.as_str(),
+                        d.page_size,
                         d.seed,
                         d.step,
                         d.op,
+                        d.expected_transition,
+                        d.observed_transition,
                         d.detail,
                         minimal.unwrap_or_else(|| "did not reproduce".into())
                     )
                 })
+        }
+        Some("seed-records") if args.len() == 4 => {
+            let seeds = args[2]
+                .parse::<u64>()
+                .map_err(|_| "expected an unsigned integer seed count")?;
+            let page_size = args[3]
+                .parse::<u32>()
+                .map_err(|_| "expected page size 4096 or 16384")?;
+            let (records, stats) = run_objects_v1_seed_records(seeds, page_size)
+                .map_err(|d| format!("kind={} seed={} step={}: {}", d.kind.as_str(), d.seed, d.step, d.detail))?;
+            let rows: Vec<String> = records
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{{\"seed\":{},\"steps\":{},\"chain_sha256\":\"{}\",\"committed\":{},\"home_first_revoked\":{}}}",
+                        r.seed,
+                        r.steps,
+                        r.chain_hex(),
+                        r.committed,
+                        r.home_first_revoked
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"check\":\"objects-v1-seed-records\",\"status\":\"passed\",\"page_size\":{page_size},\"seed_start\":0,\"seeds\":{},\"steps_per_seed\":{OBJECTS_V1_STEPS},\"total_steps\":{},\"commits\":{},\"aborts\":{},\"home_first_revoked\":{},\"receiver_first_stale\":{},\"target\":\"{TARGET_IDENTITY}\",\"permitted_divergences\":[],\"coverage_sha256\":\"{}\",\"seed_records\":[{}]}}",
+                stats.seeds,
+                stats.total_steps,
+                stats.commits,
+                stats.aborts,
+                stats.home_first_revoked,
+                stats.receiver_first_stale,
+                stats.coverage_hex(),
+                rows.join(",")
+            );
+            Ok(())
         }
         Some("nuc13") => match args.get(2).map(String::as_str) {
             Some("derive-diff") if args.len() <= 4 => {
@@ -134,7 +183,7 @@ fn run(args: &[String]) -> Result<(), String> {
             ),
         },
         _ => Err(
-            "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]|nuc13 ...>"
+            "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]|seed-records <seeds> <page_size>|nuc13 ...>"
                 .into(),
         ),
     }

@@ -3,10 +3,14 @@
 
 #[cfg(not(miri))]
 use fos_refine::OBJECTS_V1_SEEDS;
+use fos_refine::sha256::{digest as sha256_digest, hex_encode};
 use fos_refine::{
-    minimal_objects_v1_divergence, minimize, run_close_with_held_guest_differential,
+    Divergence, DivergenceKind, TransitionSample, aggregate_seed_records, hash_transition_trace,
+    minimal_objects_v1_divergence, minimize, minimize_divergence_preserving_cause,
+    objects_v1_schedule, run_close_with_held_guest_differential,
     run_funded_guests_grace_differential, run_guest_transitions_differential,
-    run_hand_worked_and_seeded_faults, run_objects_v1_differential,
+    run_hand_worked_and_seeded_faults, run_objects_v1_differential, run_objects_v1_seed,
+    run_objects_v1_seed_records, verify_reduced_or_retain_unminimized,
 };
 
 #[cfg(miri)]
@@ -45,7 +49,14 @@ fn nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_an
     let _ = pair
         .nucleus
         .objects
-        .create_object(&mut ledger, pair.nucleus.table_id, 0, opts, None, &mut unlim)
+        .create_object(
+            &mut ledger,
+            pair.nucleus.table_id,
+            0,
+            opts,
+            None,
+            &mut unlim,
+        )
         .expect("create with extra right");
     assert!(
         fos_refine::try_project_state(&pair.nucleus).is_err(),
@@ -60,21 +71,190 @@ fn nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab0
 
 #[test]
 fn nuc01_nuc02_objects_v1_differential_campaign_matches_reference_and_passes_lab04() {
+    // FIPS 180-4 SHA-256 vectors for coverage proof integrity.
+    assert_eq!(
+        hex_encode(&sha256_digest(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_encode(&sha256_digest(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
     let stats = run_objects_v1_differential(TEST_SEEDS, 4096).unwrap_or_else(|d| {
         panic!(
             "{d:?}\nminimal replay: {:?}",
             minimal_objects_v1_divergence(d.seed, 4096)
         )
     });
+    assert_eq!(stats.page_size, 4096);
     assert_eq!(stats.seeds, TEST_SEEDS);
     assert_eq!(stats.total_steps, TEST_SEEDS * 64);
     assert!(stats.commits > 0 && stats.aborts > 0);
     assert!(stats.home_first_revoked > 0 && stats.receiver_first_stale > 0);
+    assert_ne!(stats.coverage_sha256, [0u8; 32]);
+
+    // fos-yoqv9 / fos-ldap6: distinct page sizes produce distinct coverage commitments even when
+    // summary counters agree; reordered independent seed records aggregate identically; duplicate
+    // seed + omitted seed, truncated terminal step, zero digest, and swapped per-seed histories
+    // are rejected; and moving a divergent op to a later step while preserving final state changes
+    // the chain digest at the earlier step.
+    let (mut recs_4k, stats_4k_small) = run_objects_v1_seed_records(8, 4096).unwrap();
+    let (recs_16k, stats_16k_small) = run_objects_v1_seed_records(8, 16384).unwrap();
+    assert_eq!(
+        (
+            stats_4k_small.commits,
+            stats_4k_small.aborts,
+            stats_4k_small.home_first_revoked,
+            stats_4k_small.receiver_first_stale
+        ),
+        (
+            stats_16k_small.commits,
+            stats_16k_small.aborts,
+            stats_16k_small.home_first_revoked,
+            stats_16k_small.receiver_first_stale
+        )
+    );
+    assert_ne!(
+        stats_4k_small.coverage_sha256, stats_16k_small.coverage_sha256,
+        "4 KiB and 16 KiB coverage digests must stay distinct even when summary counts match"
+    );
+
+    // Legitimate reordering of independent seed reports MUST verify identically.
+    recs_4k.reverse();
+    let reordered = aggregate_seed_records(4096, 8, &recs_4k).unwrap();
+    assert_eq!(reordered.coverage_sha256, stats_4k_small.coverage_sha256);
+    assert_eq!(reordered, stats_4k_small);
+    recs_4k.reverse();
+
+    // Equal count with duplicated seed 0 and omitted seed 7 MUST fail closed.
+    let mut dup_omit = recs_4k.clone();
+    dup_omit[7] = dup_omit[0];
+    assert!(aggregate_seed_records(4096, 8, &dup_omit).is_err());
+
+    // Truncated terminal step on last seed MUST fail closed.
+    let mut trunc = recs_4k.clone();
+    trunc[7].steps = 63;
+    assert!(aggregate_seed_records(4096, 8, &trunc).is_err());
+
+    // All-zero receipt digest MUST fail closed.
+    let mut zero_dig = recs_4k.clone();
+    zero_dig[0].chain_sha256 = [0u8; 32];
+    assert!(aggregate_seed_records(4096, 8, &zero_dig).is_err());
+
+    // Swapping two same-length per-seed histories (preserving counts) changes coverage_sha256.
+    let mut swapped_hist = recs_4k.clone();
+    let c0 = swapped_hist[0].chain_sha256;
+    let c1 = swapped_hist[1].chain_sha256;
+    assert_ne!(c0, c1);
+    swapped_hist[0].chain_sha256 = c1;
+    swapped_hist[1].chain_sha256 = c0;
+    let swapped_stats = aggregate_seed_records(4096, 8, &swapped_hist).unwrap();
+    assert_ne!(
+        swapped_stats.coverage_sha256,
+        stats_4k_small.coverage_sha256
+    );
+    assert_ne!(
+        swapped_hist[0].chain_sha256,
+        run_objects_v1_seed(0, 4096).unwrap().chain_sha256
+    );
+
+    // Moving a divergent step earlier vs later while keeping identical final state MUST produce
+    // distinct transition chain digests (a final matching state can never erase an earlier mismatch).
+    let mut pair = fos_refine::DifferentialPair::new_cost(12, 4096).unwrap();
+    let op_a = fos_reference::Op::Carve(0, 5);
+    let op_b = fos_reference::Op::Spend(1, 2);
+    let rep_a = pair.step_checked(99, 1, op_a, false).unwrap();
+    let st_a = pair.reference.state().clone();
+    let rep_b = pair.step_checked(99, 2, op_b, false).unwrap();
+    let st_b = pair.reference.state().clone();
+    let good_chain = hash_transition_trace(
+        4096,
+        99,
+        &[
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 1,
+                op: op_a,
+                ref_reply: rep_a,
+                nuc_reply: rep_a,
+                after_state: &st_a,
+                permitted_divergence: None,
+            },
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 2,
+                op: op_b,
+                ref_reply: rep_b,
+                nuc_reply: rep_b,
+                after_state: &st_b,
+                permitted_divergence: None,
+            },
+        ],
+    );
+    let early_div = hash_transition_trace(
+        4096,
+        99,
+        &[
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 1,
+                op: op_a,
+                ref_reply: rep_a,
+                nuc_reply: Err(fos_reference::Refusal::Exhausted),
+                after_state: &st_a,
+                permitted_divergence: None,
+            },
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 2,
+                op: op_b,
+                ref_reply: rep_b,
+                nuc_reply: rep_b,
+                after_state: &st_b,
+                permitted_divergence: None,
+            },
+        ],
+    );
+    let late_div = hash_transition_trace(
+        4096,
+        99,
+        &[
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 1,
+                op: op_a,
+                ref_reply: rep_a,
+                nuc_reply: rep_a,
+                after_state: &st_a,
+                permitted_divergence: None,
+            },
+            TransitionSample {
+                page_size: 4096,
+                seed: 99,
+                step: 2,
+                op: op_b,
+                ref_reply: rep_b,
+                nuc_reply: Err(fos_reference::Refusal::Exhausted),
+                after_state: &st_b,
+                permitted_divergence: None,
+            },
+        ],
+    );
+    assert_ne!(good_chain, early_div);
+    assert_ne!(good_chain, late_div);
+    assert_ne!(early_div, late_div);
+    assert_eq!(recs_16k.len(), 8);
 }
 
-/// `fos-93u`: the shrinker keeps only what the failure needs, so removing any
-/// one remaining element makes it pass; a passing input yields nothing, and
-/// clean `objects-v1` seeds have no divergence to shrink.
+/// `fos-93u` / `fos-yoqv9` / `fos-ldap6`: the shrinker keeps only what the failure needs,
+/// preserves the failure cause `(kind, page_size, op)`, and retains the unminimized failure
+/// if a candidate reduction changes the cause.
 #[test]
 fn fos_93u_minimizer_returns_a_one_minimal_failing_input() {
     // Fails when a 3 is followed later by a 7: the 1-minimal input is [3, 7].
@@ -88,6 +268,57 @@ fn fos_93u_minimizer_returns_a_one_minimal_failing_input() {
     for seed in 0..4 {
         assert!(minimal_objects_v1_divergence(seed, 4096).is_none());
     }
+
+    // Synthetic cause-preserving minimization: dropping unrelated ops shrinks to [Carve, Spend]
+    // while keeping ReplyMismatch; a reduced candidate that switches cause to OracleFault retains
+    // the original unminimized trace honestly.
+    let sched = objects_v1_schedule(0);
+    let orig = vec![sched[0], sched[1], sched[2], fos_reference::Op::Spend(1, 1)];
+    let eval = |ops: &[fos_reference::Op]| -> Result<(), Box<Divergence>> {
+        let has_carve = ops.contains(&sched[0]);
+        let has_spend = ops.contains(&fos_reference::Op::Spend(1, 1));
+        if has_carve && has_spend {
+            return Err(Box::new(Divergence {
+                kind: DivergenceKind::ReplyMismatch,
+                page_size: 4096,
+                seed: 0,
+                step: ops.len(),
+                op: fos_reference::Op::Spend(1, 1),
+                expected_transition: "Ok(Done)".into(),
+                observed_transition: "Err(Exhausted)".into(),
+                detail: "synthetic reply mismatch".into(),
+            }));
+        }
+        if !has_carve && has_spend {
+            return Err(Box::new(Divergence {
+                kind: DivergenceKind::OracleFault,
+                page_size: 4096,
+                seed: 0,
+                step: ops.len(),
+                op: fos_reference::Op::Spend(1, 1),
+                expected_transition: "oracle::Ok(())".into(),
+                observed_transition: "oracle::Err(Budget)".into(),
+                detail: "reduced example changed cause".into(),
+            }));
+        }
+        Ok(())
+    };
+    let rep = minimize_divergence_preserving_cause(&orig, eval).expect("minimized");
+    assert!(rep.minimized);
+    assert!(rep.cause_preserved);
+    assert!(!rep.unminimized_retained);
+    assert_eq!(rep.ops, vec![sched[0], fos_reference::Op::Spend(1, 1)]);
+    assert_eq!(rep.divergence.kind, DivergenceKind::ReplyMismatch);
+
+    // If a reduced candidate drops Carve and changes the cause to OracleFault, retain unminimized!
+    let bad_reduced = vec![fos_reference::Op::Spend(1, 1)];
+    let retained =
+        verify_reduced_or_retain_unminimized(&orig, &bad_reduced, eval).expect("retained");
+    assert!(retained.unminimized_retained);
+    assert!(!retained.cause_preserved);
+    assert_eq!(retained.reduced_cause, Some(DivergenceKind::OracleFault));
+    assert_eq!(retained.ops, orig);
+    assert_eq!(retained.divergence.kind, DivergenceKind::ReplyMismatch);
 }
 
 /// `fos-8s40`: the close path agrees with `fos-reference` at both granules, and the

@@ -4068,9 +4068,16 @@ class Landing(unittest.TestCase):
             run=sample_m["run"], commands={ob: cmd}, subjects=lanes,
         )
         valid_log = signed(cmd, helper._render(harness_no_rch, rows, summary))
+        # Standalone nuc_diff verifier passes its 8 cases (including both 1,048,576-op campaigns),
+        # while the product gate refuses to pass NUC.01/02 differential without the joined LAB.11
+        # harnesses in the manifest (fos-yoqv9 / fos-ldap6).
+        self.assertEqual(
+            gate.nuc_diff.judge(valid_log, 0, manifest, lanes[ob]),
+            gate.PASS,
+        )
         self.assertEqual(
             gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, valid_log)]))[ob],
-            gate.PASS,
+            gate.FAIL,
         )
         # Notes control: drop last differential op while keeping matching digest -> FAIL!
         short_rows = [dict(r) for r in rows]
@@ -4091,6 +4098,93 @@ class Landing(unittest.TestCase):
         )
         self.assertEqual(
             gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, rows, summary).replace(sample_m["base"], "c" * 40)))]))[ob],
+            gate.FAIL,
+        )
+
+    def test_fos_yoqv9_ldap6_lab11_full_campaigns_and_joined_executions(self):
+        # fos-yoqv9 / fos-ldap6: NUC.01/02 differential + LAB.11 G0 requires:
+        # 1) both 1,048,576-op 4 KiB and 16 KiB campaigns with distinct coverage_sha256,
+        # 2) transitive fos-lab source closure (no mtime trust, works on exported tree),
+        # 3) joined execution of `divergences` (all 8 DIV-ASY-01..08 tests), readiness/LAB.04,
+        #    LAB.04 kernel oracles, NUC.01, NUC.02, lab11-integration, and divergences-registry.
+        ob = gate.nuc_diff.OBLIGATION
+        helper = gate.nuc_diff.NucDiffEvidenceTests()
+        sample_m, harness, rows, summary = helper._sample()
+        harness_no_rch = harness.replace("[RCH] remote worker (1.0s)\n", "")
+        cmd = ["rch", "exec", "--require-remote", "--base", sample_m["base"],
+               "--clean-overlay", "--source-content-receipt", "--no-overlay", "--", "cargo"]
+        root_fx = gate.freeze()
+        fixtures = {"divergences": root_fx["divergences"]}
+        joined_crates = ("fos-oracle-readiness", "fos-nucleus-object", "fos-nucleus-region")
+        isolated = {
+            crate: dict(
+                fixtures=gate.freeze_isolated(crate),
+                harnesses=gate.expected_isolated_harnesses(crate, gate.ISOLATED[crate]),
+            )
+            for crate in joined_crates
+        }
+        lanes = gate.subjects(False)
+        manifest = dict(
+            self.expected, mode="fixture", tree=sample_m["base"], base=sample_m["base"],
+            run=sample_m["run"], commands={ob: cmd}, fixtures=fixtures, isolated=isolated,
+            subjects=lanes,
+        )
+        valid_log = signed(cmd, helper._render(harness_no_rch, rows, summary))
+        # Present in inventory, but joined harnesses did not run yet -> MISSING (never PASS!).
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, valid_log)]))[ob],
+            gate.MISSING,
+        )
+        joined_lanes = (
+            "divergences", "lab04_lab11", "lab04_lab11_e2e",
+            "nuc01", "nuc01_e2e", "nuc02", "nuc02_e2e", "nuc02_units",
+            gate.lab04.OBLIGATION, "lab11-integration", "divergences-registry",
+        )
+        all_ok = {k: gate.PASS for k in joined_lanes}
+        self.assertEqual(gate.lab11_executions(manifest, all_ok), gate.PASS)
+        for lane_name in joined_lanes:
+            for bad_state in (gate.MISSING, gate.FAIL):
+                with self.subTest(lane=lane_name, state=bad_state):
+                    self.assertEqual(gate.lab11_executions(manifest, all_ok | {lane_name: bad_state}), bad_state)
+        # Failure outranks missing.
+        self.assertEqual(
+            gate.lab11_executions(manifest, all_ok | {"divergences": gate.MISSING, "nuc02": gate.FAIL}),
+            gate.FAIL,
+        )
+        # Renaming one divergence test in the manifest inventory breaks 1-to-1 registry match -> FAIL!
+        renamed_div = copy.deepcopy(manifest)
+        renamed_div["fixtures"]["divergences"]["cases"][0] = "div_asy_01_renamed"
+        self.assertEqual(gate.lab11_executions(renamed_div, all_ok), gate.FAIL)
+
+        # Replacing ONLY the 16 KiB campaign with a shorter genuine run preserves 4 KiB independently
+        # while failing the aggregate lane!
+        short_16k = [dict(r) for r in rows]
+        for idx in (3, 6):
+            short_16k[idx]["observed_ops"] = 256 * 64
+            short_16k[idx]["expected_ops"] = 256 * 64
+            short_16k[idx]["diagnostic"] = gate.nuc_diff.objects_diagnostic(16384, 256)
+        self.assertEqual(gate.nuc_diff.evaluate_granule_verdicts(short_16k, manifest), {4096: "passed", 16384: "failed"})
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, short_16k, summary)))]))[ob],
+            gate.FAIL,
+        )
+        # Hard failure retained even after timeout/interruption (rc=None).
+        interrupted_fail = signed(cmd, helper._render(harness_no_rch, short_16k, None)) + "\nrunner timeout"
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, None, interrupted_fail)]))[ob],
+            gate.FAIL,
+        )
+        # Identical coverage_sha256 across 4 KiB and 16 KiB or stale transitive source digest -> FAIL!
+        dup_cov = [dict(r) for r in rows]
+        dup_cov[3]["coverage_sha256"] = dup_cov[2]["coverage_sha256"]
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, dup_cov, summary)))]))[ob],
+            gate.FAIL,
+        )
+        stale_fx = [dict(r, fixture="f" * 64) for r in rows]
+        stale_sum = dict(summary, fixture="f" * 64)
+        self.assertEqual(
+            gate.judge(manifest, dict(manifest=manifest, receipts=[gate.record(manifest, ob, 0, signed(cmd, helper._render(harness_no_rch, stale_fx, stale_sum)))]))[ob],
             gate.FAIL,
         )
 

@@ -19,3 +19,8 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 all = "deny"
+
+[profile.dev]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

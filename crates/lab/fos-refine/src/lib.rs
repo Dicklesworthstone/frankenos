@@ -7,9 +7,12 @@
 #![forbid(unsafe_code)]
 
 pub mod nuc13;
+pub mod sha256;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+use sha256::{Sha256, hex_encode};
 
 use fos_frame_sync::AllocBudget;
 use fos_lab::oracle::{self, Fault};
@@ -34,6 +37,8 @@ use fos_reference::{
 
 pub const OBJECTS_V1_SEEDS: u64 = 16_384;
 pub const OBJECTS_V1_STEPS: usize = 64;
+pub const TARGET_IDENTITY: &str = "fos-nucleus-object+fos-nucleus-region";
+pub const MAX_SEED_RECORDS_CLI: u64 = 256;
 
 fn draw(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -490,13 +495,498 @@ pub fn project_state(rt: &RegionRuntime) -> RefState {
     try_project_state(rt).expect("unmodeled nucleus state in project_state")
 }
 
+/// Classification of a differential divergence or oracle fault (`fos-yoqv9` / `fos-ldap6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DivergenceKind {
+    InitError,
+    InvalidCampaign,
+    PreProjection,
+    PostProjection,
+    UnrepresentableError,
+    ReplyMismatch,
+    StateMismatch,
+    OracleFault,
+    InvariantViolation,
+}
+
+impl DivergenceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InitError => "InitError",
+            Self::InvalidCampaign => "InvalidCampaign",
+            Self::PreProjection => "PreProjection",
+            Self::PostProjection => "PostProjection",
+            Self::UnrepresentableError => "UnrepresentableError",
+            Self::ReplyMismatch => "ReplyMismatch",
+            Self::StateMismatch => "StateMismatch",
+            Self::OracleFault => "OracleFault",
+            Self::InvariantViolation => "InvariantViolation",
+        }
+    }
+}
+
 /// First divergence or oracle fault recorded during differential refinement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Divergence {
+    pub kind: DivergenceKind,
+    pub page_size: u32,
     pub seed: u64,
     pub step: usize,
     pub op: RefOp,
+    pub expected_transition: String,
+    pub observed_transition: String,
     pub detail: String,
+}
+
+/// Cause-preserving minimization outcome (`fos-yoqv9`, `fos-ldap6`).
+/// If a reduced candidate alters the failure cause, the unminimized failing input is retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinimizedReport {
+    pub minimized: bool,
+    pub unminimized_retained: bool,
+    pub cause_preserved: bool,
+    pub ops: Vec<RefOp>,
+    pub divergence: Box<Divergence>,
+    pub reduced_cause: Option<DivergenceKind>,
+}
+
+/// Per-seed sequential commitment binding page size, seed, step count, and every transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedRecord {
+    pub seed: u64,
+    pub steps: u32,
+    pub chain_sha256: [u8; 32],
+    pub committed: bool,
+    pub home_first_revoked: bool,
+}
+
+impl SeedRecord {
+    pub fn chain_hex(&self) -> String {
+        hex_encode(&self.chain_sha256)
+    }
+}
+
+fn hash_traffic(h: &mut Sha256, t: RefTraffic) {
+    h.update_u64(t.io_bytes);
+    h.update_u64(t.io_ops);
+    h.update_u64(t.network_bytes);
+    h.update_u64(t.audit_bytes);
+}
+
+fn hash_budget(h: &mut Sha256, b: RefBudget) {
+    h.update_u64(b.cost);
+    h.update_u64(b.cpu);
+    hash_traffic(h, b.traffic);
+    h.update_u64(b.memory_guarantee);
+    h.update_u64(b.memory_limit);
+    h.update_u8(b.priority_ceiling);
+    h.update_u64(b.deadline);
+}
+
+fn hash_payer(h: &mut Sha256, p: RefPayer) {
+    match p {
+        RefPayer::Member(r) => {
+            h.update_u8(1);
+            h.update_usize(r);
+        }
+        RefPayer::Guest(g) => {
+            h.update_u8(2);
+            h.update_usize(g.0);
+        }
+    }
+}
+
+fn hash_handle(h: &mut Sha256, handle: RefHandle) {
+    h.update_usize(handle.slot);
+    h.update_u64(handle.generation);
+}
+
+fn hash_op(h: &mut Sha256, op: RefOp) {
+    match op {
+        RefOp::AdvanceTo(t) => {
+            h.update_u8(1);
+            h.update_u64(t);
+        }
+        RefOp::Carve(r, c) => {
+            h.update_u8(2);
+            h.update_usize(r);
+            h.update_u64(c);
+        }
+        RefOp::CarveBudget(r, b) => {
+            h.update_u8(3);
+            h.update_usize(r);
+            hash_budget(h, b);
+        }
+        RefOp::CarveWithGrace(r, b, g) => {
+            h.update_u8(4);
+            h.update_usize(r);
+            hash_budget(h, b);
+            h.update_u64(g);
+        }
+        RefOp::Spend(r, a) => {
+            h.update_u8(5);
+            h.update_usize(r);
+            h.update_u64(a);
+        }
+        RefOp::SpendCpu(r, a) => {
+            h.update_u8(6);
+            h.update_usize(r);
+            h.update_u64(a);
+        }
+        RefOp::Charge(r, t) => {
+            h.update_u8(7);
+            h.update_usize(r);
+            hash_traffic(h, t);
+        }
+        RefOp::SpendCleanup(r, a) => {
+            h.update_u8(8);
+            h.update_usize(r);
+            h.update_u64(a);
+        }
+        RefOp::EnterGuest { home, region } => {
+            h.update_u8(9);
+            h.update_usize(home);
+            h.update_usize(region);
+        }
+        RefOp::SpendGuestCpu(g, u) => {
+            h.update_u8(10);
+            h.update_usize(g.0);
+            h.update_u64(u);
+        }
+        RefOp::ChargeGuest(g, t) => {
+            h.update_u8(11);
+            h.update_usize(g.0);
+            hash_traffic(h, t);
+        }
+        RefOp::LeaveGuest(g) => {
+            h.update_u8(12);
+            h.update_usize(g.0);
+        }
+        RefOp::Reserve(r, a) => {
+            h.update_u8(13);
+            h.update_usize(r);
+            h.update_u64(a);
+        }
+        RefOp::Commit(t) => {
+            h.update_u8(14);
+            h.update_usize(t);
+        }
+        RefOp::Abort(t) => {
+            h.update_u8(15);
+            h.update_usize(t);
+        }
+        RefOp::QueueService(p) => {
+            h.update_u8(16);
+            hash_payer(h, p);
+        }
+        RefOp::FinishService(t) => {
+            h.update_u8(17);
+            h.update_usize(t);
+        }
+        RefOp::AbandonService(t) => {
+            h.update_u8(18);
+            h.update_usize(t);
+        }
+        RefOp::Create(r, v) => {
+            h.update_u8(19);
+            h.update_usize(r);
+            h.update_u64(v);
+        }
+        RefOp::Duplicate(handle, rights) => {
+            h.update_u8(20);
+            hash_handle(h, handle);
+            h.update_u8(rights.bits());
+        }
+        RefOp::Transfer(handle, dst) => {
+            h.update_u8(21);
+            hash_handle(h, handle);
+            h.update_usize(dst);
+        }
+        RefOp::Rehome(handle) => {
+            h.update_u8(22);
+            hash_handle(h, handle);
+        }
+        RefOp::Read(handle) => {
+            h.update_u8(23);
+            hash_handle(h, handle);
+        }
+        RefOp::Write(handle, v) => {
+            h.update_u8(24);
+            hash_handle(h, handle);
+            h.update_u64(v);
+        }
+        RefOp::Revoke(handle) => {
+            h.update_u8(25);
+            hash_handle(h, handle);
+        }
+        RefOp::Release(handle) => {
+            h.update_u8(26);
+            hash_handle(h, handle);
+        }
+        RefOp::Cancel(r) => {
+            h.update_u8(27);
+            h.update_usize(r);
+        }
+        RefOp::Drain(r) => {
+            h.update_u8(28);
+            h.update_usize(r);
+        }
+        RefOp::DrainUntil(r, d) => {
+            h.update_u8(29);
+            h.update_usize(r);
+            h.update_u64(d);
+        }
+        RefOp::FinishCleanup(r) => {
+            h.update_u8(30);
+            h.update_usize(r);
+        }
+        RefOp::ExitMember(r) => {
+            h.update_u8(31);
+            h.update_usize(r);
+        }
+        RefOp::ExpireDrain(r) => {
+            h.update_u8(32);
+            h.update_usize(r);
+        }
+        RefOp::Finalize(r) => {
+            h.update_u8(33);
+            h.update_usize(r);
+        }
+        RefOp::Close(r) => {
+            h.update_u8(34);
+            h.update_usize(r);
+        }
+    }
+}
+
+fn hash_outcome(h: &mut Sha256, res: Result<RefReply, Refusal>) {
+    match res {
+        Ok(reply) => {
+            h.update_u8(0);
+            match reply {
+                RefReply::Done => h.update_u8(1),
+                RefReply::Exited { leaked } => {
+                    h.update_u8(2);
+                    h.update_usize(leaked);
+                }
+                RefReply::Child(r) => {
+                    h.update_u8(3);
+                    h.update_usize(r);
+                }
+                RefReply::Permit(t) => {
+                    h.update_u8(4);
+                    h.update_usize(t);
+                }
+                RefReply::Queued(t) => {
+                    h.update_u8(5);
+                    h.update_usize(t);
+                }
+                RefReply::Entered(g) => {
+                    h.update_u8(6);
+                    h.update_usize(g.0);
+                }
+                RefReply::Handle(handle) => {
+                    h.update_u8(7);
+                    hash_handle(h, handle);
+                }
+                RefReply::Value(v) => {
+                    h.update_u8(8);
+                    h.update_u64(v);
+                }
+            }
+        }
+        Err(refusal) => {
+            h.update_u8(1);
+            h.update_u8(match refusal {
+                Refusal::Exhausted => 1,
+                Refusal::DeadlineElapsed => 2,
+                Refusal::ClockRegression => 3,
+                Refusal::Closing => 4,
+                Refusal::Busy => 5,
+                Refusal::ForcedFinalizationRequired => 6,
+                Refusal::WrongPhase => 7,
+                Refusal::NoRegion => 8,
+                Refusal::NoTicket => 9,
+                Refusal::Settled => 10,
+                Refusal::Stale => 11,
+                Refusal::Revoked => 12,
+                Refusal::Denied => 13,
+            });
+        }
+    }
+}
+
+fn hash_state(h: &mut Sha256, s: &RefState) {
+    h.update_u64(s.now);
+    h.update_usize(s.accounts.len());
+    for a in &s.accounts {
+        match a.parent {
+            None => h.update_u8(0),
+            Some(p) => {
+                h.update_u8(1);
+                h.update_usize(p);
+            }
+        }
+        h.update_u8(match a.phase {
+            RefPhase::Open => 0,
+            RefPhase::Closing => 1,
+            RefPhase::Draining => 2,
+            RefPhase::Finalizing => 3,
+            RefPhase::Closed => 4,
+        });
+        h.update_u8(match a.first_cancel {
+            None => 0,
+            Some(RefCancel::User) => 1,
+            Some(RefCancel::ParentCancelled) => 2,
+            Some(RefCancel::Deadline) => 3,
+        });
+        match a.cleanup {
+            RefCleanup::Untimed => h.update_u8(0),
+            RefCleanup::PendingUntil(d) => {
+                h.update_u8(1);
+                h.update_u64(d);
+            }
+            RefCleanup::GuestsUntil(d) => {
+                h.update_u8(2);
+                h.update_u64(d);
+            }
+            RefCleanup::Finished => h.update_u8(3),
+            RefCleanup::Expired => h.update_u8(4),
+        }
+        hash_budget(h, a.grant);
+        h.update_u64(a.free);
+        h.update_u64(a.spent);
+        h.update_u64(a.escrow);
+        h.update_u64(a.memory_unassigned);
+        h.update_u64(a.memory_local);
+        h.update_u64(a.cpu_free);
+        match a.cpu_grace {
+            None => h.update_u8(0),
+            Some(v) => {
+                h.update_u8(1);
+                h.update_u64(v);
+            }
+        }
+        match a.cpu_protected {
+            None => h.update_u8(0),
+            Some(v) => {
+                h.update_u8(1);
+                h.update_u64(v);
+            }
+        }
+        h.update_u64(a.cpu_spent);
+        hash_traffic(h, a.traffic_free);
+        hash_traffic(h, a.traffic_spent);
+    }
+    h.update_usize(s.tickets.len());
+    for t in &s.tickets {
+        h.update_usize(t.owner);
+        match t.holder {
+            RefHolder::SoleMember(r) => {
+                h.update_u8(1);
+                h.update_usize(r);
+            }
+            RefHolder::Scheduler(p) => {
+                h.update_u8(2);
+                hash_payer(h, p);
+            }
+        }
+        h.update_u8(match t.kind {
+            RefObKind::SemaphorePermit => 1,
+            RefObKind::ServiceTurn => 2,
+        });
+        h.update_u64(t.amount);
+        h.update_u8(match t.decision {
+            RefDecision::Reserved => 0,
+            RefDecision::Committed => 1,
+            RefDecision::Aborted => 2,
+            RefDecision::Retired => 3,
+            RefDecision::Leaked => 4,
+        });
+    }
+    h.update_usize(s.guests.len());
+    for g in &s.guests {
+        h.update_usize(g.home);
+        h.update_usize(g.region);
+        h.update_u8(u8::from(g.active));
+    }
+    h.update_usize(s.entries.len());
+    for (&slot, e) in &s.entries {
+        h.update_usize(slot);
+        h.update_usize(e.owner);
+        h.update_usize(e.object);
+        h.update_u64(e.generation);
+        h.update_u8(e.rights.bits());
+    }
+    h.update_usize(s.generations.len());
+    for &g in &s.generations {
+        h.update_u64(g);
+    }
+    h.update_usize(s.objects.len());
+    for o in &s.objects {
+        h.update_usize(o.home);
+        h.update_u64(o.value);
+        h.update_u8(u8::from(o.revoked));
+    }
+}
+
+/// One bound per-step differential transition sample for deterministic hashing.
+#[derive(Clone, Copy, Debug)]
+pub struct TransitionSample<'a> {
+    pub page_size: u32,
+    pub seed: u64,
+    pub step: u32,
+    pub op: RefOp,
+    pub ref_reply: Result<RefReply, Refusal>,
+    pub nuc_reply: Result<RefReply, Refusal>,
+    pub after_state: &'a RefState,
+    pub permitted_divergence: Option<&'a str>,
+}
+
+/// Sequentially absorb one bound transition comparison into a per-seed SHA-256 chain.
+/// Binds page size, seed, operation ordinal, target identity, operation, reference reply,
+/// Nucleus reply, full post-step state, and any permitted divergence tag so an earlier
+/// mismatch can never be erased by a matching final state.
+pub fn hash_transition_step(h: &mut Sha256, sample: &TransitionSample<'_>) {
+    h.update(b"step\0");
+    h.update_u32(sample.page_size);
+    h.update_u64(sample.seed);
+    h.update_u32(sample.step);
+    hash_op(h, sample.op);
+    hash_outcome(h, sample.ref_reply);
+    hash_outcome(h, sample.nuc_reply);
+    hash_state(h, sample.after_state);
+    match sample.permitted_divergence {
+        None => h.update_u8(0),
+        Some(tag) => {
+            h.update_u8(1);
+            h.update_usize(tag.len());
+            h.update(tag.as_bytes());
+        }
+    }
+}
+
+fn new_seed_hasher(page_size: u32, seed: u64) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(b"fos-lab11-seed-v1\0");
+    h.update_u32(page_size);
+    h.update_u64(seed);
+    h.update(TARGET_IDENTITY.as_bytes());
+    h.update_u8(0);
+    h
+}
+
+/// Hash an explicit ordered transition sequence for one seed, returning its chain digest.
+pub fn hash_transition_trace(
+    page_size: u32,
+    seed: u64,
+    transitions: &[TransitionSample<'_>],
+) -> [u8; 32] {
+    let mut h = new_seed_hasher(page_size, seed);
+    for sample in transitions {
+        hash_transition_step(&mut h, sample);
+    }
+    h.finalize()
 }
 
 /// Lockstep differential pair running Nucleus (`NUC.01` + `NUC.02`) alongside `fos-reference::Model`
@@ -505,6 +995,7 @@ pub struct DifferentialPair {
     pub reference: RefModel,
     pub nucleus: RegionRuntime,
     budget: AllocBudget,
+    page_size: u32,
 }
 
 impl DifferentialPair {
@@ -517,6 +1008,7 @@ impl DifferentialPair {
             reference,
             nucleus,
             budget,
+            page_size,
         })
     }
 
@@ -539,6 +1031,7 @@ impl DifferentialPair {
             reference,
             nucleus,
             budget,
+            page_size,
         })
     }
 
@@ -554,46 +1047,67 @@ impl DifferentialPair {
         op: RefOp,
         allow_obligation_leaked: bool,
     ) -> Result<Result<RefReply, Refusal>, Box<Divergence>> {
+        let page_size = self.page_size;
         let before_nuc = try_project_state(&self.nucleus).map_err(|detail| {
             Box::new(Divergence {
+                kind: DivergenceKind::PreProjection,
+                page_size,
                 seed,
                 step,
                 op,
+                expected_transition: "projectable pre-step state".into(),
+                observed_transition: detail.clone(),
                 detail: format!("pre-step projection failed: {detail}"),
             })
         })?;
         let ref_reply = self.reference.step(op);
-        let nuc_reply = to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget))
-            .map_err(|fatal| {
+        let nuc_reply =
+            to_ref_result(self.nucleus.step(to_nuc_op(op), &mut self.budget)).map_err(|fatal| {
                 Box::new(Divergence {
+                    kind: DivergenceKind::UnrepresentableError,
+                    page_size,
                     seed,
                     step,
                     op,
+                    expected_transition: format!("{ref_reply:?}"),
+                    observed_transition: format!("RegionError::{fatal:?}"),
                     detail: format!("unrepresentable nucleus error: {fatal:?} (ref={ref_reply:?})"),
                 })
             })?;
         let after_nuc = try_project_state(&self.nucleus).map_err(|detail| {
             Box::new(Divergence {
+                kind: DivergenceKind::PostProjection,
+                page_size,
                 seed,
                 step,
                 op,
+                expected_transition: format!("{ref_reply:?}"),
+                observed_transition: detail.clone(),
                 detail: format!("post-step projection failed: {detail}"),
             })
         })?;
 
         if nuc_reply != ref_reply {
             return Err(Box::new(Divergence {
+                kind: DivergenceKind::ReplyMismatch,
+                page_size,
                 seed,
                 step,
                 op,
+                expected_transition: format!("{ref_reply:?}"),
+                observed_transition: format!("{nuc_reply:?}"),
                 detail: format!("reply mismatch: ref={ref_reply:?} nuc={nuc_reply:?}"),
             }));
         }
         if after_nuc != *self.reference.state() {
             return Err(Box::new(Divergence {
+                kind: DivergenceKind::StateMismatch,
+                page_size,
                 seed,
                 step,
                 op,
+                expected_transition: format!("state={:?}", self.reference.state()),
+                observed_transition: format!("state={after_nuc:?}"),
                 detail: format!(
                     "state mismatch:\nref={:?}\nnuc={:?}",
                     self.reference.state(),
@@ -606,18 +1120,26 @@ impl DifferentialPair {
             Err(Fault::ObligationLeaked { .. }) if allow_obligation_leaked => {}
             Err(fault) => {
                 return Err(Box::new(Divergence {
+                    kind: DivergenceKind::OracleFault,
+                    page_size,
                     seed,
                     step,
                     op,
+                    expected_transition: "oracle::Ok(())".into(),
+                    observed_transition: format!("oracle::Err({fault:?})"),
                     detail: format!("LAB.04 oracle rejected Nucleus transition: {fault:?}"),
                 }));
             }
         }
         if let Err(v) = self.nucleus.verify_invariants() {
             return Err(Box::new(Divergence {
+                kind: DivergenceKind::InvariantViolation,
+                page_size,
                 seed,
                 step,
                 op,
+                expected_transition: "verify_invariants::Ok(())".into(),
+                observed_transition: format!("verify_invariants::Err({v:?})"),
                 detail: format!("Nucleus internal invariant violation: {v:?}"),
             }));
         }
@@ -628,12 +1150,20 @@ impl DifferentialPair {
 /// Summary of the `objects-v1` differential campaign against Nucleus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CampaignStats {
+    pub page_size: u32,
     pub seeds: u64,
     pub total_steps: u64,
     pub commits: u64,
     pub aborts: u64,
     pub home_first_revoked: u64,
     pub receiver_first_stale: u64,
+    pub coverage_sha256: [u8; 32],
+}
+
+impl CampaignStats {
+    pub fn coverage_hex(&self) -> String {
+        hex_encode(&self.coverage_sha256)
+    }
 }
 
 /// Shrinks a failing input to a 1-minimal subsequence (`fos-93u`): `fails`
@@ -657,13 +1187,101 @@ pub fn minimize<T: Clone>(input: &[T], fails: impl Fn(&[T]) -> bool) -> Option<V
     Some(current)
 }
 
+/// Shrink `ops` ONLY while every reduction preserves `(kind, page_size, op)` (`fos-yoqv9`/`fos-ldap6`).
+/// If a supplied reduced candidate changes the failure cause, retain the unminimized trace.
+pub fn minimize_divergence_preserving_cause<F>(ops: &[RefOp], eval: F) -> Option<MinimizedReport>
+where
+    F: Fn(&[RefOp]) -> Result<(), Box<Divergence>>,
+{
+    let orig = eval(ops).err()?;
+    let target_kind = orig.kind;
+    let target_page = orig.page_size;
+    let target_op = orig.op;
+    let mut current = ops.to_vec();
+    let mut current_div = orig;
+    let mut index = 0;
+    while index < current.len() {
+        let mut candidate = current.clone();
+        candidate.remove(index);
+        match eval(&candidate) {
+            Err(div)
+                if div.kind == target_kind
+                    && div.page_size == target_page
+                    && div.op == target_op =>
+            {
+                current = candidate;
+                current_div = div;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    let shrunk = current.len() < ops.len();
+    Some(MinimizedReport {
+        minimized: shrunk,
+        unminimized_retained: !shrunk,
+        cause_preserved: true,
+        ops: current,
+        divergence: current_div,
+        reduced_cause: None,
+    })
+}
+
+/// Verify a proposed reduced example against the original failure. If the reduction changes
+/// `(kind, page_size, op)` or stops reproducing, retain the unminimized failure honestly.
+pub fn verify_reduced_or_retain_unminimized<F>(
+    original_ops: &[RefOp],
+    reduced_ops: &[RefOp],
+    eval: F,
+) -> Option<MinimizedReport>
+where
+    F: Fn(&[RefOp]) -> Result<(), Box<Divergence>>,
+{
+    let orig = eval(original_ops).err()?;
+    match eval(reduced_ops) {
+        Err(div)
+            if div.kind == orig.kind && div.page_size == orig.page_size && div.op == orig.op =>
+        {
+            Some(MinimizedReport {
+                minimized: reduced_ops.len() < original_ops.len(),
+                unminimized_retained: false,
+                cause_preserved: true,
+                ops: reduced_ops.to_vec(),
+                divergence: div,
+                reduced_cause: Some(orig.kind),
+            })
+        }
+        Err(other) => Some(MinimizedReport {
+            minimized: false,
+            unminimized_retained: true,
+            cause_preserved: false,
+            ops: original_ops.to_vec(),
+            divergence: orig,
+            reduced_cause: Some(other.kind),
+        }),
+        Ok(()) => Some(MinimizedReport {
+            minimized: false,
+            unminimized_retained: true,
+            cause_preserved: false,
+            ops: original_ops.to_vec(),
+            divergence: orig,
+            reduced_cause: None,
+        }),
+    }
+}
+
 /// Replays `ops` from a fresh `objects-v1` pair and returns the first divergence.
 pub fn replay_objects_v1(seed: u64, ops: &[RefOp], page_size: u32) -> Result<(), Box<Divergence>> {
     let mut pair = DifferentialPair::new_cost(32, page_size).map_err(|detail| {
         Box::new(Divergence {
+            kind: DivergenceKind::InitError,
+            page_size,
             seed,
             step: 0,
             op: RefOp::AdvanceTo(0),
+            expected_transition: "DifferentialPair::Ok".into(),
+            observed_transition: detail.clone(),
             detail,
         })
     })?;
@@ -674,78 +1292,259 @@ pub fn replay_objects_v1(seed: u64, ops: &[RefOp], page_size: u32) -> Result<(),
     Ok(())
 }
 
-/// The minimal differing input for a diverging `objects-v1` seed, replayed:
-/// the shrunk operations and the divergence they reproduce (`fos-93u`).
+/// The minimal differing input for a diverging `objects-v1` seed, replayed preserving cause.
 pub fn minimal_objects_v1_divergence(
     seed: u64,
     page_size: u32,
 ) -> Option<(Vec<RefOp>, Box<Divergence>)> {
     let ops = objects_v1_schedule(seed);
-    let minimal = minimize(&ops, |ops| replay_objects_v1(seed, ops, page_size).is_err())?;
-    let divergence = replay_objects_v1(seed, &minimal, page_size).err()?;
-    Some((minimal, divergence))
+    let report = minimize_divergence_preserving_cause(&ops, |cand| {
+        replay_objects_v1(seed, cand, page_size)
+    })?;
+    Some((report.ops, report.divergence))
+}
+
+/// Execute one complete 64-step `objects-v1` seed and return its bound `SeedRecord`.
+pub fn run_objects_v1_seed(seed: u64, page_size: u32) -> Result<SeedRecord, Box<Divergence>> {
+    let ops = objects_v1_schedule(seed);
+    let mut pair = DifferentialPair::new_cost(32, page_size).map_err(|detail| {
+        Box::new(Divergence {
+            kind: DivergenceKind::InitError,
+            page_size,
+            seed,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "DifferentialPair::Ok".into(),
+            observed_transition: detail.clone(),
+            detail,
+        })
+    })?;
+    let mut hasher = new_seed_hasher(page_size, seed);
+    let mut home_first_revoked = None;
+    for (idx, op) in ops.into_iter().enumerate() {
+        let step = (idx + 1) as u32;
+        let reply = pair.step_checked(seed, idx + 1, op, false)?;
+        hash_transition_step(
+            &mut hasher,
+            &TransitionSample {
+                page_size,
+                seed,
+                step,
+                op,
+                ref_reply: reply,
+                nuc_reply: reply,
+                after_state: pair.reference.state(),
+                permitted_divergence: None,
+            },
+        );
+        if idx + 1 >= 57
+            && matches!(
+                op,
+                RefOp::Read(RefHandle {
+                    slot: 2,
+                    generation: 1
+                })
+            )
+        {
+            match reply {
+                Err(Refusal::Revoked) => home_first_revoked = Some(true),
+                Err(Refusal::Stale) => home_first_revoked = Some(false),
+                _ => {}
+            }
+        }
+    }
+    let committed = match pair.reference.state().tickets[0].decision {
+        RefDecision::Committed => true,
+        RefDecision::Aborted => false,
+        other => {
+            return Err(Box::new(Divergence {
+                kind: DivergenceKind::InvariantViolation,
+                page_size,
+                seed,
+                step: OBJECTS_V1_STEPS,
+                op: ops[OBJECTS_V1_STEPS - 1],
+                expected_transition: "Committed|Aborted".into(),
+                observed_transition: format!("{other:?}"),
+                detail: format!("ticket 0 unsettled at seed {seed}: {other:?}"),
+            }));
+        }
+    };
+    let Some(revoked) = home_first_revoked else {
+        return Err(Box::new(Divergence {
+            kind: DivergenceKind::InvariantViolation,
+            page_size,
+            seed,
+            step: OBJECTS_V1_STEPS,
+            op: ops[OBJECTS_V1_STEPS - 1],
+            expected_transition: "Revoked|Stale on foreign probe".into(),
+            observed_transition: "missing foreign probe outcome".into(),
+            detail: format!("foreign handle probe missing at seed {seed}"),
+        }));
+    };
+    Ok(SeedRecord {
+        seed,
+        steps: OBJECTS_V1_STEPS as u32,
+        chain_sha256: hasher.finalize(),
+        committed,
+        home_first_revoked: revoked,
+    })
+}
+
+/// Order-independent canonical aggregation over per-seed `SeedRecord`s (`fos-yoqv9`/`fos-ldap6`).
+/// Accepts any permutation of independent seeds `0..expected_seeds`, rejects duplicate/omitted
+/// seeds, truncated terminal steps, zero digests, or mismatched counts, and computes `coverage_sha256`.
+pub fn aggregate_seed_records(
+    page_size: u32,
+    expected_seeds: u64,
+    records: &[SeedRecord],
+) -> Result<CampaignStats, String> {
+    if !SUPPORTED_PAGE_SIZES.contains(&page_size) {
+        return Err(format!("unsupported page_size {page_size}"));
+    }
+    if expected_seeds == 0
+        || expected_seeds
+            .checked_mul(OBJECTS_V1_STEPS as u64)
+            .is_none()
+    {
+        return Err("expected a nonempty campaign with a representable step count".into());
+    }
+    if records.len() as u64 != expected_seeds {
+        return Err(format!(
+            "seed record count mismatch: expected {expected_seeds}, observed {}",
+            records.len()
+        ));
+    }
+    let mut sorted = records.to_vec();
+    sorted.sort_by_key(|r| r.seed);
+    let mut cov = Sha256::new();
+    cov.update(b"fos-lab11-coverage-v1\0");
+    cov.update_u32(page_size);
+    cov.update_u64(expected_seeds);
+    cov.update(TARGET_IDENTITY.as_bytes());
+    cov.update_u8(0);
+
+    let mut total_steps = 0u64;
+    let mut commits = 0u64;
+    let mut aborts = 0u64;
+    let mut home_first_revoked = 0u64;
+    let mut receiver_first_stale = 0u64;
+
+    for (expected_seed, rec) in sorted.iter().enumerate() {
+        let want = expected_seed as u64;
+        if rec.seed != want {
+            return Err(format!(
+                "seed coverage mismatch at index {want}: observed seed {} (duplicate or omitted seed)",
+                rec.seed
+            ));
+        }
+        if rec.steps != OBJECTS_V1_STEPS as u32 {
+            return Err(format!(
+                "truncated seed {}: expected {} steps, observed {}",
+                rec.seed, OBJECTS_V1_STEPS, rec.steps
+            ));
+        }
+        if rec.chain_sha256 == [0u8; 32] {
+            return Err(format!("all-zero chain digest on seed {}", rec.seed));
+        }
+        cov.update_u64(rec.seed);
+        cov.update_u32(rec.steps);
+        cov.update(&rec.chain_sha256);
+        total_steps += u64::from(rec.steps);
+        if rec.committed {
+            commits += 1;
+        } else {
+            aborts += 1;
+        }
+        if rec.home_first_revoked {
+            home_first_revoked += 1;
+        } else {
+            receiver_first_stale += 1;
+        }
+    }
+
+    Ok(CampaignStats {
+        page_size,
+        seeds: expected_seeds,
+        total_steps,
+        commits,
+        aborts,
+        home_first_revoked,
+        receiver_first_stale,
+        coverage_sha256: cov.finalize(),
+    })
 }
 
 /// Run the exact `objects-v1` schedule across `seed_count` seeds (16,384 => 1,048,576 steps!)
 /// comparing real `fos-nucleus-object` + `fos-nucleus-region` vs `fos-reference::Model`
-/// and running `fos-lab::oracle::check` on EVERY step.
+/// and running `fos-lab::oracle::check` on EVERY step, returning the bound `coverage_sha256`.
 pub fn run_objects_v1_differential(
     seed_count: u64,
     page_size: u32,
 ) -> Result<CampaignStats, Box<Divergence>> {
     if seed_count == 0 || seed_count.checked_mul(OBJECTS_V1_STEPS as u64).is_none() {
         return Err(Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
             seed: 0,
             step: 0,
             op: RefOp::AdvanceTo(0),
+            expected_transition: "seed_count >= 1".into(),
+            observed_transition: format!("seed_count={seed_count}"),
             detail: "expected a nonempty campaign with a representable step count".into(),
         }));
     }
-    let mut stats = CampaignStats {
-        seeds: seed_count,
-        total_steps: 0,
-        commits: 0,
-        aborts: 0,
-        home_first_revoked: 0,
-        receiver_first_stale: 0,
-    };
-
+    let mut records = Vec::with_capacity(seed_count as usize);
     for seed in 0..seed_count {
-        let ops = objects_v1_schedule(seed);
-        let mut pair = DifferentialPair::new_cost(32, page_size).map_err(|detail| {
-            Box::new(Divergence {
-                seed,
-                step: 0,
-                op: RefOp::AdvanceTo(0),
-                detail,
-            })
-        })?;
-        for (idx, op) in ops.into_iter().enumerate() {
-            let reply = pair.step_checked(seed, idx + 1, op, false)?;
-            stats.total_steps += 1;
-            if idx + 1 >= 57
-                && matches!(
-                    op,
-                    RefOp::Read(RefHandle {
-                        slot: 2,
-                        generation: 1
-                    })
-                )
-            {
-                match reply {
-                    Err(Refusal::Revoked) => stats.home_first_revoked += 1,
-                    Err(Refusal::Stale) => stats.receiver_first_stale += 1,
-                    _ => {}
-                }
-            }
-        }
-        match pair.reference.state().tickets[0].decision {
-            RefDecision::Committed => stats.commits += 1,
-            RefDecision::Aborted => stats.aborts += 1,
-            _ => {}
-        }
+        records.push(run_objects_v1_seed(seed, page_size)?);
     }
-    Ok(stats)
+    aggregate_seed_records(page_size, seed_count, &records).map_err(|detail| {
+        Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "valid coverage aggregation".into(),
+            observed_transition: detail.clone(),
+            detail,
+        })
+    })
+}
+
+/// Execute `0..seed_count` and return both the per-seed `SeedRecord`s and aggregated `CampaignStats`.
+pub fn run_objects_v1_seed_records(
+    seed_count: u64,
+    page_size: u32,
+) -> Result<(Vec<SeedRecord>, CampaignStats), Box<Divergence>> {
+    if seed_count == 0 || seed_count > MAX_SEED_RECORDS_CLI {
+        return Err(Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: format!("1..={MAX_SEED_RECORDS_CLI}"),
+            observed_transition: format!("seed_count={seed_count}"),
+            detail: format!("seed-records supports 1..={MAX_SEED_RECORDS_CLI} seeds"),
+        }));
+    }
+    let mut records = Vec::with_capacity(seed_count as usize);
+    for seed in 0..seed_count {
+        records.push(run_objects_v1_seed(seed, page_size)?);
+    }
+    let stats = aggregate_seed_records(page_size, seed_count, &records).map_err(|detail| {
+        Box::new(Divergence {
+            kind: DivergenceKind::InvalidCampaign,
+            page_size,
+            seed: 0,
+            step: 0,
+            op: RefOp::AdvanceTo(0),
+            expected_transition: "valid coverage aggregation".into(),
+            observed_transition: detail.clone(),
+            detail,
+        })
+    })?;
+    Ok((records, stats))
 }
 
 type Registration = Result<(usize, u64), RingError>;
