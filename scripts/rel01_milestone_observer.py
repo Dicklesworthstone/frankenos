@@ -36,6 +36,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -395,6 +397,107 @@ class ConsoleSampleRecorder:
             "terminal_watchdog_state": self.terminal_watchdog_state,
             "total_poll_overhead_ns": self.total_poll_overhead_ns,
         }
+
+
+# One fixed-size write, well below POSIX PIPE_BUF. The reader can lose a
+# snapshot but cannot apply backpressure to the process watching QEMU.
+_TICK = struct.Struct("!dddd?Q")
+
+
+def _collect(path: Path, binding: AttemptBinding) -> None:
+    """Read only this attempt's private console. Return bytes over the private pipe only."""
+    reader = ConsoleSampleRecorder(path, binding, enabled=True)
+    ticks = 0
+    while snapshot := sys.stdin.buffer.read(_TICK.size):
+        start, now, last, limit, quiet, size = _TICK.unpack(snapshot)
+        if ticks == 0:
+            # A slow interpreter start must not buy a new 120-second interval.
+            reader._start_ns = int(start * 1_000_000_000)
+        ticks += 1
+        reader.poll({"sample_ns": int(now * 1_000_000_000), "serial_bytes": size,
+                     "last_growth_ns": int(last * 1_000_000_000), "limit_ns": int(limit * 1_000_000_000),
+                     "limit_kind": "quiet" if quiet else "cap"})
+    # EOF occurs only after the primary wait has stopped. Late bytes can
+    # explain a final transcript, never an earlier milestone.
+    reader.finalize({"phase": "after-stop"}, drain_remaining=bool(ticks))
+    json.dump({"ticks": ticks, "meta": reader.capture_meta(),
+               "records": [dict(vars(s), data=s.data.hex()) for s in reader.records]}, sys.stdout)
+
+
+class LiveObserver:
+    """An owned, interruptible file reader for exactly one REL.01 launch."""
+
+    def __init__(self, path: Path, binding: AttemptBinding, *, reap_seconds: float = 5.0) -> None:
+        binding.validate()
+        self.binding = binding
+        self.path = path
+        self.reap_seconds = reap_seconds
+        self.process: subprocess.Popen | None = None
+        self.pipe: int | None = None
+        self.decision_ns: int | None = None
+        self.ticks = 0
+        self.samples: list[ConsoleSample] = []
+        self.meta: dict[str, Any] = {}
+        self.loss: str | None = None
+
+    def command(self) -> list[str]:
+        return [sys.executable, "-IB", str(Path(__file__).resolve()), "--sample",
+                str(self.path), json.dumps(self.binding.to_dict())]
+
+    def __enter__(self) -> LiveObserver:
+        try:
+            self.process = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL)
+            fd = self.process.stdin.fileno()
+            os.set_blocking(fd, False)
+            self.pipe = fd
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.loss = "ReaderUnavailable"
+        return self
+
+    def publish(self, start: float, now: float, last: float, limit: float, kind: str, size: int) -> None:
+        if self.pipe is None or self.loss is not None:
+            return
+        try:
+            if os.write(self.pipe, _TICK.pack(start, now, last, limit, kind == "quiet", size)) == _TICK.size:
+                self.ticks += 1
+                return
+        except (OSError, struct.error, OverflowError):
+            pass
+        self.loss = "WatchdogSnapshotLost"
+
+    def __exit__(self, *_exc) -> None:
+        started = time.monotonic_ns()
+        self.pipe = None
+        try:
+            if self.process is not None:
+                with self.process as child:
+                    try:
+                        raw, _ = child.communicate(timeout=self.reap_seconds)
+                    except subprocess.TimeoutExpired:
+                        self.loss = "ReaderTimeout"
+                        return
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+                    if child.returncode:
+                        self.loss = "ReaderFailed"
+                        return
+                body = json.loads(raw)
+                records = body["records"]
+                if (not isinstance(body["meta"], dict) or len(records) > MAX_OBSERVATIONS
+                        or body["ticks"] != self.ticks or not self.ticks):
+                    self.loss = self.loss or "ReaderIncomplete"
+                    return
+                self.samples = [ConsoleSample(**dict(row, data=bytes.fromhex(row["data"]))) for row in records]
+                self.meta = body["meta"]
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            self.loss = "ReaderOutputUnavailable"
+        finally:
+            if self.loss:
+                self.meta.update(truncated=True, capture_status="did-not-run", capture_reason=self.loss)
+            self.meta.update(teardown_ns=time.monotonic_ns() - started, ticks=self.ticks)
 
 
 def _milestone_name(line_index: int, line_bytes: bytes) -> str:
@@ -1235,6 +1338,9 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--sample":
+        _collect(Path(sys.argv[2]), AttemptBinding(**json.loads(sys.argv[3])))
+        return 0
     if "--unit" in sys.argv[1:]:
         argv = [sys.argv[0], *[a for a in sys.argv[1:] if a != "--unit"]]
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(DevLinuxMilestoneObserverTests)

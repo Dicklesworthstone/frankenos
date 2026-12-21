@@ -81,7 +81,7 @@ def safe_scratch_base() -> Path:
     return Path("/tmp")
 
 
-def current_git_tree() -> str:
+def current_git_tree(*additional_paths: str) -> str:
     # check.sh runs in a git-archive export. The parent verifies all exported
     # files against the worker receipt independently of this correlation tag.
     if not (ROOT / ".git").exists() and os.environ.get("FOS_FRAME_RUN"):
@@ -99,7 +99,8 @@ def current_git_tree() -> str:
         return "unbound"
     tree = proc.stdout.strip()
     paths = ["crates/frame", "scripts/check_lab06.py", "scripts/check_frm01.py",
-             "scripts/test_frm02_e2e.py", "scripts/test_frm03_e2e.py", "scripts/frame_evidence.py"]
+             "scripts/test_frm02_e2e.py", "scripts/test_frm03_e2e.py", "scripts/frame_evidence.py",
+             *additional_paths]
     matches = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", tree, "--", *paths],
                              capture_output=True, timeout=15)
     return tree if matches.returncode == 0 else "unbound"
@@ -820,6 +821,7 @@ def run_qemu_case(
     rel01_selector: bytes | None = None,
     supervised: bool = False,
     still: StillDisk | None = None,
+    observer=None,
 ) -> dict[str, object]:
     """Boot one case. The guest fails once its serial stream stays silent for timeout_s, or at cap_s
     in all (fos-t9jbc): a loaded host stretches a TCG guest's run, not the silences of a healthy one."""
@@ -856,9 +858,10 @@ def run_qemu_case(
             drive,
             *extra_args,
         ]
-        t0 = time.monotonic()
-        rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        with (observer if observer is not None else contextlib.nullcontext()):
+            t0 = time.monotonic()
+            rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still, observer=observer)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
     judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=True,

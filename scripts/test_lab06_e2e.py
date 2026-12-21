@@ -2003,8 +2003,18 @@ class Lab06UnitTests(unittest.TestCase):
             def serial_stat(fd):
                 self.assertEqual(fd, serial_fd)
                 size = len(serial_bytes())
-                reader.poll({"tick": tick, "serial_seen": size})
                 return SimpleNamespace(st_size=size)
+
+            class Observer:
+                def publish(self, start, now, last, limit, kind, size):
+                    self_test.assertEqual((start, now, size), (0, tick / 10, len(serial_bytes())))
+                    self_test.assertEqual(last, max((i for i in growth if i <= tick), default=0) / 10)
+                    self_test.assertEqual(limit, min(120, last + 20))
+                    self_test.assertEqual(kind, "quiet" if last + 20 < 120 else "cap")
+                    reader.poll({"tick": tick, "serial_seen": size})
+
+            self_test = self
+            observer = Observer() if reveal is not None else None
 
             def console_stat(_):
                 size = len(content) if tick >= reveal else len(binding.expected_handoff)
@@ -2023,7 +2033,7 @@ class Lab06UnitTests(unittest.TestCase):
                                time=SimpleNamespace(monotonic=lambda: tick / 10),
                                tempfile=SimpleNamespace(TemporaryFile=Serial), subprocess=proc),
             ):
-                rc, raw, stop = lab06.watch_qemu_serial(["virtual"], 120, 20)
+                rc, raw, stop = lab06.watch_qemu_serial(["virtual"], 120, 20, observer=observer)
                 reader.finalize({"stop": stop, "returncode": rc})
             self.assertEqual(closed, [console_fd] if reveal is not None else [])
             self.assertEqual(killed, rc is None)
@@ -2071,6 +2081,125 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual(baseline[:4], expected)
                 for reveal in (0, 1, expected[0] - 1):
                     self.assertEqual(observe(growth, at, code, reveal), baseline)
+
+    def test_rel01_reader_on_real_files_is_bounded_and_disposable(self) -> None:
+        """fos-55nt7. Exercise the live pipe and host reader without credit for a guest."""
+        from unittest.mock import patch
+        import rel01_milestone_observer as console
+        import test_rel01_e2e as rel
+
+        root = Path(tempfile.mkdtemp(prefix="rel01-reader-", dir=os.environ.get("BIG_SCRATCH")))
+        owner = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, "aarch64", "run", "run-aarch64-dev-linux")
+        source = root / "console"
+        content = owner.expected_handoff + rel.PROGRAM_OUTPUT
+        with source.open("xb") as log:
+            log.write(content)
+        with console.LiveObserver(source, owner) as observer:
+            start = time.monotonic()
+            observer.publish(start, start, start, start + 20, "quiet", 27)
+            observer.decision_ns = time.monotonic_ns()
+        self.assertEqual(observer.process.returncode, 0)
+        self.assertEqual(b"".join(s.data for s in observer.samples), content)
+        self.assertEqual(observer.samples[0].watchdog_state["serial_bytes"], 27)
+        self.assertEqual(observer.meta["capture_status"], "ok")
+        self.assertEqual(observer.meta["captured_records"], 1)
+        self.assertIn("teardown_ns", observer.meta)
+        # Closing the pipe early and saturating it both lose observation only.
+        for reason in ("closed", "full"):
+            with self.subTest(reason=reason), console.LiveObserver(source, owner) as failed:
+                with patch.object(console.os, "write", side_effect=BrokenPipeError if reason == "closed"
+                                  else BlockingIOError):
+                    failed.publish(start, start, start, start + 20, "quiet", 0)
+            self.assertEqual(failed.meta["capture_status"], "did-not-run")
+            self.assertIsNotNone(failed.process.poll())
+        # A stalled collector must be killed and reaped without a second guest attempt.
+        with patch.object(console.LiveObserver, "command", return_value=[
+                sys.executable, "-IB", "-c", "import time; time.sleep(30)"]):
+            with console.LiveObserver(source, owner, reap_seconds=0.2) as stalled:
+                stalled.publish(start, start, start, start + 20, "quiet", 0)
+            self.assertEqual(stalled.meta["capture_reason"], "ReaderTimeout")
+            self.assertIsNotNone(stalled.process.returncode)
+
+    def test_rel01_terminal_join_never_changes_guest_credit(self) -> None:
+        """fos-g7zzo. Exercise the final consumer with independent serial, disk and peer inputs."""
+        from unittest.mock import patch
+        import rel01_milestone_observer as console
+        import test_rel01_e2e as rel
+        import test_frm02_e2e as frame
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        # A small synthetic GPT with independent WITNESS and DATA slots.
+        image = bytearray(96 * 512)
+        image[512:520] = b"EFI PART"
+        struct.pack_into("<QII", image, 512 + 72, 2, 3, 128)
+        for idx, (kind, name, sector) in enumerate(((frame.ESP_TYPE, "ESP", 32),
+                                                     (frame.DATA_TYPE, "DATA", 52),
+                                                     (bytes(16), "WITNESS", 72))):
+            off = 1024 + idx * 128
+            struct.pack_into("<16s16xQQ8x72s", image, off, kind, sector, sector + 16, name.encode("utf-16-le"))
+        before = bytes(image)
+        written = frame.written_image(rel.audited(before))
+        self.assertNotEqual(before, written)
+        base = Path(tempfile.mkdtemp(prefix="rel01-join-", dir=os.environ.get("BIG_SCRATCH")))
+        for fault in ("none", "peer", "extra", "missing", "disk", "serial", "slot", "process", "signal",
+                      "deadline", "late", "changed", "program", "wrong-isa", "unbound", "disabled"):
+            with self.subTest(control=fault), patch.object(
+                frame, "current_git_tree", return_value="unbound" if fault == "unbound" else "1" * 40
+            ), patch.dict(os.environ, {console.OFF_SWITCH_ENV: "0" if fault == "disabled" else "1"}):
+                root = base / fault
+                root.mkdir()
+                linux = bytearray(64)
+                linux[:6] = b"\x7fELF\x02\x01"
+                struct.pack_into("<H", linux, 18, 183 if fault == "wrong-isa" else 62)
+                after = before if fault == "disk" else written
+                event = dict(run="run", arch="x86_64", attempt="run-x86_64-dev-linux",
+                             case="dev-linux", step=1, status="failed", stop="exit",
+                             loader_sha256="d" * 64, efi_sha256="d" * 64, program_sha256=sha(linux),
+                             before_sha256=sha(before), after_sha256=sha(after))
+                observer = rel.linux_observer(event, root / "disk")
+                if fault in ("disabled", "unbound"):
+                    self.assertIsNone(observer)
+                    self.assertEqual("milestones" in event, fault == "unbound")
+                    continue
+                self.assertIsNone(rel.linux_observer(dict(event, case="dev-linux-short"), root / "disk"))
+                b = observer.binding
+                data = b.expected_handoff + rel.PROGRAM_OUTPUT
+                observer.samples = [console.ConsoleSample(1, 0, data, 1, 10, True, {}, b.binding_digest)]
+                observer.decision_ns = 9 if fault == "late" else 10
+                observer.meta = {"capture_status": "ok", "captured_records": 1}
+                if fault != "missing":
+                    digest = "f" * 64 if fault == "peer" else b.binding_digest
+                    response = f"{digest} 300000 1 {sha(rel.TCP_UPLOAD)}\n"
+                    for i in range(2 if fault == "extra" else 1):
+                        with (root / f"tcp-{i}.obs").open("x") as out:
+                            out.write(response)
+                if fault == "program":
+                    linux[30] = 1
+                marker = f"FOS_PROC:exit arch={b.arch} attempt={b.attempt} {rel.program_facts(linux)}"
+                result = dict(console=data + (b"private-probe" if fault == "changed" else b""),
+                              proc_lines=[] if fault == "process" else [marker],
+                              judged={"verdict": "failed" if fault == "serial" else "passed"},
+                              slot_lines=[] if fault == "slot" else ["verified"], returncode=0, stop=None)
+                if fault == "deadline":
+                    event["stop"] = "deadline"
+                    result.update(stop="quiet", returncode=None)
+                if fault == "signal":
+                    event["stop"] = "host"
+                    result.update(returncode=-9)
+                native = dict(events=[event], builder_sha256="0" * 64)
+                prior = rel.gate_rows(native, b.tree)
+                rel.record_milestones(observer, event, result, linux, before, after, ["verified"])
+                self.assertEqual(rel.gate_rows(native, b.tree), prior)
+                diag = event["milestones"]
+                self.assertEqual(json.loads((root / "milestones.json").read_text()), diag)
+                self.assertNotIn("private-probe", json.dumps(diag))
+                self.assertNotIn("observed_byte", diag)
+                self.assertIs(diag["qualifies_deadline_pass"], False)
+                self.assertIs(diag["correlation"]["all_correlated_passed"], fault in ("none", "late"))
+                self.assertEqual(diag["verified_lines_by_stop"],
+                                 0 if fault == "late" else rel.PROGRAM_OUTPUT.count(b"\n"))
 
     def test_console_advance_requires_the_next_complete_line_from_this_attempt(self) -> None:
         """fos-g7zzo. Compare four insufficient signals with the bound decoder."""

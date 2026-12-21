@@ -131,6 +131,27 @@ open. Losing that file or reading no bytes despite reported growth
 ends observation without inventing progress. Preserve the earlier prefix
 and the primary watchdog decision.
 
+On the real REL.01 path collect only for the granted `dev-linux` case.
+Use `FOS_REL01_MILESTONE_OBSERVER=0` to run without the reader or peer
+diagnostic. Each watchdog tick may publish its original start, sample,
+last growth, limit and serial length to a nonblocking pipe. The reader
+owns the separate console descriptor. A full pipe, stalled reader,
+lost file or missed interval cannot delay the decision, extend a deadline
+or reclassify the guest. Reap the reader after the primary child stops.
+Distinguish lines observed by the stop from bytes read during shutdown.
+An untimed transcript can never supply a pre-stop observation.
+
+The host consumes the result in the case's `milestones` field. Keep the
+same scrubbed diagnostic beside its private disk for failed landing runs.
+It contains the attempt binding, verified intervals, first divergence
+offset, terminal correlation and capture costs. Omit payload bytes and
+host paths. The independent TCP peer records the count, digest and
+measured whole seconds for its one exchange in the attempt directory.
+Check these against the expected upload independently of console text.
+Cross-check the supplied executable and the exact process exit, slot,
+serial, disk and peer results after the watchdog returns. Keep the
+existing `row=rel01` fields and pass criteria unchanged.
+
 ## Objects and transitions
 
 Ordinary boot uses the [published cold selector](boot.md#cold-selector-recovery-ucr-20-fos-8anmv)
