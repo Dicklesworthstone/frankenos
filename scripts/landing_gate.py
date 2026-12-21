@@ -1488,6 +1488,7 @@ CASES = {
         "tests::gov02_tests::gov02_g1_placement_catches_transitive_macro_and_service_undeclared_reexports",
         "tests::gov02_tests::gov02_g1_reviewed_frame_modules_and_target_specific_init_program_ownership",
         "tests::gov02_tests::sta01_perf_ledger_accepts_hosted_pl_effect_and_rejects_promotion_or_missing_barriers",
+        "tests::gov02_tests::gov02_g1_invariants_appendix_c_derivation_seeded_liveness_and_missing_gate_controls",
     ],
 }
 
@@ -2468,7 +2469,7 @@ def subjects(staged, *, missing=None, verifiers=None, mode=None):
              fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases),
     )
     gov02_cases = [case for case, _, _ in gov02.CASES]
-    require(len(set(gov02_cases)) == len(gov02_cases) == 42
+    require(len(set(gov02_cases)) == len(gov02_cases) == 48
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = _attach_obligation(

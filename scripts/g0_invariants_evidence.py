@@ -402,7 +402,10 @@ def evaluate_invariants(
         else:
             reg_by_id[ident] = entry
 
-    extra = sorted(set(reg_by_id) - set(G0_INVARIANTS))
+    extra = sorted(
+        iid for iid, entry in reg_by_id.items()
+        if entry.get("required_from") == "G0" and iid not in G0_INVARIANTS
+    )
     if extra:
         defects.append(f"invariant={extra[0]} reason=UnexpectedInvariant")
 
@@ -516,6 +519,8 @@ def evaluate_proof_manifest(root: Path) -> tuple[int, str, str | None]:
         mid = m["id"]
         if mid in models:
             return 1, f"model={mid} reason=DuplicateModel", f"duplicate model {mid} in proof_manifest.toml"
+        if m.get("due_gate") != "G0":
+            continue
         if mid not in G0_MODELS:
             return 1, f"model={mid} reason=UnexpectedModel", f"unexpected model {mid} in proof_manifest.toml"
         models[mid] = m
@@ -619,10 +624,13 @@ def run_case(
         _copy_invariants_sandbox(root, box)
         inv_toml = box / "registries/invariants.toml"
         orig = inv_toml.read_text("utf-8")
-        idx = orig.find('[[invariants]]\nid = "FOS-INV-09"')
+        marker = '[[invariants]]\nid = "FOS-INV-09"'
+        idx = orig.find(marker)
         if idx < 0:
             return 0, "failed_to_seed_missing_inv", "failed", 0, "FOS-INV-09 block not found"
-        inv_toml.write_text(orig[:idx], "utf-8")
+        next_idx = orig.find("\n[[invariants]]", idx + len(marker))
+        mutated = orig[:idx] + (orig[next_idx + 1:] if next_idx != -1 else "")
+        inv_toml.write_text(mutated, "utf-8")
         res = evaluate_invariants(box)
         row = res["rows"].get("FOS-INV-09", {})
         if res["exit"] == 1 and row.get("reason") == "MissingRegisteredInvariant":

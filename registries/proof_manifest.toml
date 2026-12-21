@@ -1,7 +1,11 @@
-# Proof-lane subject manifest for G0 (plan §29.7, §32.6), consumed by registry-check (GOV.02).
+# Proof-lane subject manifest (all 22 models M1-M22, plan §29.7 & §32.6),
+# consumed by registry-check (GOV.02) and LAB.10 (fos-encgl.1).
 # Tracks due (model, task, due_gate, owner) tuples and their referenced invariants.
-# receipt_status stays "pending" until the corresponding LAB.10 proof checker runs.
+# receipt_status stays "pending" in the static manifest until the corresponding
+# LAB.10 proof checker runs and emits a live receipt bound to model digests.
 schema = 1
+
+# --- G0 models (2) ---
 
 [[models]]
 id = "M1"
@@ -21,4 +25,208 @@ owner = "NUC.01"
 tool = "TLA+"
 invariants = ["FOS-INV-02", "FOS-INV-03"]
 receipt_gate = "G0"
+receipt_status = "pending"
+
+# --- G1 models (9) ---
+
+[[models]]
+id = "M3"
+task = "NUC.07"
+due_gate = "G1"
+owner = "NUC.07"
+tool = "TLA+"
+invariants = ["FOS-INV-28"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M4"
+task = "NUC.09"
+due_gate = "G1"
+owner = "NUC.09"
+tool = "TLA+"
+invariants = ["FOS-INV-16", "FOS-INV-31"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M5"
+task = "SEC.03"
+due_gate = "G1"
+owner = "SEC.03"
+tool = "TLA+"
+invariants = ["FOS-INV-13", "FOS-INV-29"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M7"
+task = "SEC.04"
+due_gate = "G1"
+owner = "SEC.04"
+tool = "Lean"
+invariants = ["FOS-INV-12"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M17"
+task = "NUC.05"
+due_gate = "G1"
+owner = "NUC.05"
+tool = "TLA+"
+invariants = ["FOS-INV-11", "FOS-INV-27"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M18"
+task = "SEC.04"
+due_gate = "G1"
+owner = "SEC.04"
+tool = "TLA+"
+invariants = ["FOS-INV-12"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M19"
+task = "NUC.19"
+due_gate = "G1"
+owner = "NUC.19"
+tool = "TLA+"
+invariants = ["FOS-INV-24"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M20"
+task = "STO.04"
+due_gate = "G1"
+owner = "STO.04"
+tool = "TLA+"
+invariants = ["FOS-INV-50"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+[[models]]
+id = "M22"
+task = "LAB.14"
+due_gate = "G1"
+owner = "LAB.14"
+tool = "TLA+"
+invariants = ["FOS-INV-57"]
+receipt_gate = "G1"
+receipt_status = "pending"
+
+# --- G2-G5 models (11) ---
+
+[[models]]
+id = "M6"
+task = "STA.08"
+due_gate = "G3"
+owner = "STA.08"
+tool = "TLA+"
+invariants = ["FOS-INV-26"]
+receipt_gate = "G3"
+receipt_status = "pending"
+
+[[models]]
+id = "M8"
+task = "STO.14"
+due_gate = "G2"
+owner = "STO.14"
+tool = "TLA+"
+invariants = ["FOS-INV-18"]
+receipt_gate = "G2"
+receipt_status = "pending"
+
+[[models]]
+id = "M9"
+task = "STA.06"
+due_gate = "G2"
+owner = "STA.06"
+tool = "TLA+"
+invariants = ["FOS-INV-40", "FOS-INV-43"]
+receipt_gate = "G2"
+receipt_status = "pending"
+
+[[models]]
+id = "M10"
+task = "AGT.18"
+due_gate = "G3"
+owner = "AGT.18"
+tool = "TLA+"
+invariants = ["FOS-INV-44"]
+receipt_gate = "G3"
+receipt_status = "pending"
+
+[[models]]
+id = "M11"
+task = "SEC.15"
+due_gate = "G4"
+owner = "SEC.15"
+tool = "TLA+"
+invariants = ["FOS-INV-45"]
+receipt_gate = "G4"
+receipt_status = "pending"
+
+[[models]]
+id = "M12"
+task = "RUN.12"
+due_gate = "G4"
+owner = "RUN.12"
+tool = "TLA+"
+invariants = ["FOS-INV-46"]
+receipt_gate = "G4"
+receipt_status = "pending"
+
+[[models]]
+id = "M13"
+task = "NET.14"
+due_gate = "G5"
+owner = "NET.14"
+tool = "TLA+"
+invariants = ["FOS-INV-47"]
+receipt_gate = "G5"
+receipt_status = "pending"
+
+[[models]]
+id = "M14"
+task = "RUN.13"
+due_gate = "G3"
+owner = "RUN.13"
+tool = "TLA+"
+invariants = ["FOS-INV-51"]
+receipt_gate = "G3"
+receipt_status = "pending"
+
+[[models]]
+id = "M15"
+task = "AGT.10"
+due_gate = "G3"
+owner = "AGT.10"
+tool = "TLA+"
+invariants = ["FOS-INV-53", "FOS-INV-54"]
+receipt_gate = "G3"
+receipt_status = "pending"
+
+[[models]]
+id = "M16"
+task = "NUC.24"
+due_gate = "G2"
+owner = "NUC.24"
+tool = "TLA+"
+invariants = ["FOS-INV-55", "FOS-INV-56"]
+receipt_gate = "G2"
+receipt_status = "pending"
+
+[[models]]
+id = "M21"
+task = "AGT.05"
+due_gate = "G2"
+owner = "AGT.05"
+tool = "TLA+"
+invariants = ["FOS-INV-13", "FOS-INV-29"]
+receipt_gate = "G2"
 receipt_status = "pending"

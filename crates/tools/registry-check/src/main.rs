@@ -14,11 +14,38 @@ use registry_check::placement::{
     crate_ident,
 };
 use registry_check::registries::{
-    CargoEdgeObservation, DepClosureObservation, GateLaneObservation, GenmcRecordTools,
-    RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text, check_deps_text,
-    check_genmc_record_tools, check_perf_ledger_text, check_registry_texts,
-    parse_genmc_record_tools, scan_rust_unsafe_lines,
+    CargoEdgeObservation, DepClosureObservation, GateInvariantReport, GateLaneObservation,
+    GenmcRecordTools, RegistryGroup, RegistryTexts, UnsafeSiteObservation, check_claims_text,
+    check_deps_text, check_genmc_record_tools, check_invariants_for_gate, check_perf_ledger_text,
+    check_registry_texts, parse_genmc_record_tools, scan_rust_unsafe_lines,
 };
+
+fn read_workspace_rel_file(root: &Path, rel: &str) -> Option<String> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let root_canon = root.canonicalize().ok()?;
+    if has_symlink_component_under(&root_canon, rel_path) {
+        return None;
+    }
+    let full = root_canon.join(rel_path);
+    let canon = full.canonicalize().ok()?;
+    if !canon.starts_with(&root_canon) || !canon.is_file() {
+        return None;
+    }
+    fs::read_to_string(&canon).ok()
+}
+
+fn format_missing_by_owner(report: &GateInvariantReport) -> (usize, String) {
+    let mut parts = Vec::new();
+    for (owner, items) in &report.missing_by_owner {
+        for (inv_id, bead) in items {
+            parts.push(format!("{owner}:{inv_id}:{bead}"));
+        }
+    }
+    (parts.len(), parts.join(","))
+}
 
 fn read_registry(root: &Path, file: &str, group: RegistryGroup) -> Result<String, ExitCode> {
     let path = root.join("registries").join(file);
@@ -599,6 +626,9 @@ fn run() -> ExitCode {
     let mut placement_json_path: Option<PathBuf> = None;
     let mut placement_inventory_only = false;
     let mut perf_ledger_path: Option<PathBuf> = None;
+    let mut target_gate: Option<String> = None;
+    let mut plan_path: Option<PathBuf> = None;
+    let mut source_root: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -701,6 +731,27 @@ fn run() -> ExitCode {
                 };
                 perf_ledger_path = Some(PathBuf::from(val));
             }
+            Some("--gate") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingGateArg");
+                    return ExitCode::from(2);
+                };
+                target_gate = Some(val.to_string_lossy().into_owned());
+            }
+            Some("--plan") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingPlanArg");
+                    return ExitCode::from(2);
+                };
+                plan_path = Some(PathBuf::from(val));
+            }
+            Some("--source-root") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingSourceRootArg");
+                    return ExitCode::from(2);
+                };
+                source_root = Some(PathBuf::from(val));
+            }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
                 return ExitCode::from(2);
@@ -775,6 +826,62 @@ fn run() -> ExitCode {
             }
             Ok(report)
         };
+
+    // Standalone target-gate invariant check mode (`fos-gmu0o.4`: `--gate G0|G1|...`).
+    if let Some(ref gate) = target_gate
+        && placement_targets_path.is_none()
+        && perf_ledger_path.is_none()
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let invariants = match read_registry(&root, "invariants.toml", RegistryGroup::Invariants) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let plan_text = match plan_path {
+            Some(ref p) => match fs::read_to_string(p) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=Invariants row=0 key=plan reason=MissingFile"
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            None => fs::read_to_string(root.join("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md")).ok(),
+        };
+        let src_root = source_root.as_deref().unwrap_or(root.as_path());
+        return match check_invariants_for_gate(&invariants, plan_text.as_deref(), gate, |rel| {
+            read_workspace_rel_file(src_root, rel)
+        }) {
+            Ok(rep) => {
+                let (missing_count, missing_list) = format_missing_by_owner(&rep);
+                if missing_count > 0 {
+                    eprintln!(
+                        "registry-check status=did-not-run group=Invariants gate={} registered={} due={} live={} missing={} missing_by_owner={}",
+                        rep.gate,
+                        rep.total_registered,
+                        rep.due_count,
+                        rep.live_count,
+                        missing_count,
+                        missing_list
+                    );
+                    ExitCode::from(2)
+                } else {
+                    println!(
+                        "registry-check status=passed group=Invariants gate={} registered={} due={} live={} missing=0",
+                        rep.gate, rep.total_registered, rep.due_count, rep.live_count
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(finding) => {
+                eprintln!("registry-check status=failed {finding}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     // Standalone perf-ledger check mode when no G0 edges/sites or placement args are supplied.
     if let Some(ref pl_path) = perf_ledger_path
@@ -1038,6 +1145,46 @@ fn run() -> ExitCode {
             {
                 eprintln!("registry-check status=failed {finding}");
                 return ExitCode::from(1);
+            }
+            if let Some(ref gate) = target_gate {
+                let plan_text = match plan_path {
+                    Some(ref p) => match fs::read_to_string(p) {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            eprintln!(
+                                "registry-check status=unavailable group=Invariants row=0 key=plan reason=MissingFile"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    },
+                    None => {
+                        fs::read_to_string(root.join("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md")).ok()
+                    }
+                };
+                let src_root = source_root.as_deref().unwrap_or(root.as_path());
+                match check_invariants_for_gate(&invariants, plan_text.as_deref(), gate, |rel| {
+                    read_workspace_rel_file(src_root, rel)
+                }) {
+                    Ok(rep) => {
+                        let (missing_count, missing_list) = format_missing_by_owner(&rep);
+                        if missing_count > 0 {
+                            eprintln!(
+                                "registry-check status=did-not-run group=Invariants gate={} registered={} due={} live={} missing={} missing_by_owner={}",
+                                rep.gate,
+                                rep.total_registered,
+                                rep.due_count,
+                                rep.live_count,
+                                missing_count,
+                                missing_list
+                            );
+                            return ExitCode::from(2);
+                        }
+                    }
+                    Err(finding) => {
+                        eprintln!("registry-check status=failed {finding}");
+                        return ExitCode::from(1);
+                    }
+                }
             }
             if let Some(ref pl_path) = perf_ledger_path {
                 let raw = match fs::read_to_string(pl_path) {

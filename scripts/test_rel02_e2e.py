@@ -513,8 +513,16 @@ def _build_controlled_fixture(dest: Path, *, clm07_native: bool) -> dict:
             c_rows, t_rows, unrun,
             commit=manifest["base"], tree=manifest["tree"],
             lanes=lanes,
-            invariant_count=len(inv_d.get("invariants", [])),
-            model_count=len(proof_d.get("models", [])),
+            invariant_count=sum(
+                1
+                for row in inv_d.get("invariants", [])
+                if isinstance(row, dict) and row.get("required_from") == "G0"
+            ),
+            model_count=sum(
+                1
+                for row in proof_d.get("models", [])
+                if isinstance(row, dict) and row.get("due_gate") == "G0"
+            ),
             summary=summary,
             embed_subject_hash=False,
         )

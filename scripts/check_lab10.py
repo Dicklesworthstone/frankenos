@@ -981,7 +981,11 @@ def check_manifest(
     except ValueError:
         raw = {}
     models = raw.get("models")
-    due_g0 = models if isinstance(models, list) else []
+    due_g0 = (
+        [row for row in models if isinstance(row, dict) and row.get("due_gate") == "G0"]
+        if isinstance(models, list)
+        else []
+    )
     due_ids = set(G0_SUBJECTS)
 
     by_id: dict[str, dict[str, object]] = {}

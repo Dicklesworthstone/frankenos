@@ -44,9 +44,9 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4", "ledger_sites=134", "unsafe_sites=134")),
-    "clean-workspace": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4")),
-    "wct-duplicate-id": (1, ("group=Invariants", "row=9", "key=FOS-INV-01", "reason=DuplicateId")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=134", "unsafe_sites=134")),
+    "clean-workspace": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
+    "wct-duplicate-id": (1, ("group=Invariants", "row=58", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
         1,
         ("group=ProofManifest", "row=1", "key=M1:FOS-INV-04", "reason=MissingInvariantRef"),
@@ -163,7 +163,40 @@ CASES = {
     "fn3-missing-source": (2, ("group=Targets", "reason=ScanError")),
     "7nn-no-edges": (2, ("group=Edges", "reason=MissingInventory")),
     "7nn-forged-proof": (1, ("group=ProofManifest", "row=1", "key=M1", "reason=ParseError")),
-    "repeat-clean-control": (0, ("status=passed", "invariants=8", "models=2", "abi_paths=4")),
+    "g1-invariants-gate-g0-unchanged": (
+        0,
+        ("status=passed", "group=Invariants", "gate=G0", "registered=57", "due=8", "live=8", "missing=0"),
+    ),
+    "g1-invariants-gate-did-not-run-missing": (
+        2,
+        (
+            "status=did-not-run",
+            "group=Invariants",
+            "gate=G1",
+            "registered=57",
+            "due=32",
+            "live=29",
+            "missing=3",
+            "missing_by_owner=AGT.02:FOS-INV-21:fos-zckc7.5,AGT.02:FOS-INV-38:fos-zckc7.5,STO.10:FOS-INV-17:fos-3uj6m.1",
+        ),
+    ),
+    "g1-invariants-dropped-row": (
+        1,
+        ("status=failed", "group=Invariants", "key=FOS-INV-19", "reason=MissingRequiredInvariant"),
+    ),
+    "g1-invariants-wrong-gate": (
+        1,
+        ("status=failed", "group=Invariants", "key=FOS-INV-19", "reason=InvalidStage"),
+    ),
+    "g1-invariants-renamed-checker": (
+        1,
+        ("status=failed", "group=Invariants", "key=FOS-INV-19", "reason=UnknownChecker"),
+    ),
+    "g1-invariants-seeded-violation-passed-not-live": (
+        1,
+        ("status=failed", "group=Invariants", "key=FOS-INV-19", "reason=CheckerNotLive"),
+    ),
+    "repeat-clean-control": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
 }
 
 
@@ -608,8 +641,10 @@ def prepare_case(
     elif case == "7nn-missing-model-subject":
         path = reg / "proof_manifest.toml"
         text = path.read_text(encoding="utf-8")
-        cut = text.index('\n[[models]]\nid = "M2"')
-        path.write_text(text[:cut] + "\n", encoding="utf-8")
+        marker = '\n[[models]]\nid = "M2"'
+        cut = text.index(marker)
+        nxt = text.find("\n[[models]]", cut + len(marker))
+        path.write_text(text[:cut] + (text[nxt:] if nxt != -1 else "\n"), encoding="utf-8")
     elif case == "7nn-missing-model-owner-m1":
         path = reg / "proof_manifest.toml"
         text = path.read_text(encoding="utf-8")
@@ -622,6 +657,54 @@ def prepare_case(
         path = reg / "proof_manifest.toml"
         text = path.read_text(encoding="utf-8")
         path.write_text(text.replace('receipt_gate = "G0"', 'receipt_gate = "G1"', 1), encoding="utf-8")
+    elif case == "g1-invariants-gate-g0-unchanged":
+        return ["--root", str(ROOT), "--gate", "G0"]
+    elif case == "g1-invariants-gate-did-not-run-missing":
+        return ["--root", str(ROOT), "--gate", "G1"]
+    elif case in (
+        "g1-invariants-dropped-row",
+        "g1-invariants-wrong-gate",
+        "g1-invariants-renamed-checker",
+        "g1-invariants-seeded-violation-passed-not-live",
+    ):
+        path = reg / "invariants.toml"
+        text = path.read_text(encoding="utf-8")
+        if case == "g1-invariants-dropped-row":
+            marker = '\n[[invariants]]\nid = "FOS-INV-19"'
+            cut = text.index(marker)
+            nxt = text.find("\n[[invariants]]", cut + len(marker))
+            mutated = text[:cut] + (text[nxt:] if nxt != -1 else "\n")
+        elif case == "g1-invariants-wrong-gate":
+            mutated = text.replace(
+                'id = "FOS-INV-19"\nclass = "safety"\nowner = "NUC.13"\nextended_by = []\nrequired_from = "G1"',
+                'id = "FOS-INV-19"\nclass = "safety"\nowner = "NUC.13"\nextended_by = []\nrequired_from = "G2"',
+                1,
+            )
+        elif case == "g1-invariants-renamed-checker":
+            mutated = text.replace(
+                "CxManager::verify_attribution_completeness",
+                f"CxManager::verify_renamed_{canary}",
+                1,
+            )
+        else:
+            mutated = text.replace(
+                'seeded_violation = "scripts/test_nuc13_e2e.py#nuc13-negative-controls"\nseeded_violation_pass = false',
+                'seeded_violation = "scripts/test_nuc13_e2e.py#nuc13-negative-controls"\nseeded_violation_pass = true',
+                1,
+            )
+        if mutated == text:
+            raise RuntimeError(f"mutation did not apply: {case}")
+        path.write_text(mutated, encoding="utf-8")
+        return [
+            "--root",
+            str(case_dir),
+            "--source-root",
+            str(ROOT),
+            "--plan",
+            str(ROOT / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"),
+            "--gate",
+            "G1",
+        ]
     else:
         raise ValueError(f"unhandled case {case}")
 
@@ -687,9 +770,13 @@ def main() -> int:
             proc = subprocess.run([str(binary), *cli_args], capture_output=True, text=True, timeout=60)
             combined = proc.stdout + proc.stderr
             leaked_canary = canary in combined
-            status = ("passed", "failed", "unavailable")[expected_rc]
+            allowed_statuses = (
+                ("passed",),
+                ("failed",),
+                ("unavailable", "did-not-run"),
+            )[expected_rc]
             tokens_ok = (len(combined.splitlines()) == 1
-                         and combined.startswith(f"registry-check status={status} ")
+                         and any(combined.startswith(f"registry-check status={s} ") for s in allowed_statuses)
                          and set(required_tokens) <= set(combined.split())
                          and bool(proc.stdout) == (expected_rc == 0))
             compile_ok = compiled if case in COMPILED_CASES else not compiled

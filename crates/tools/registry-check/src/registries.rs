@@ -70,6 +70,8 @@ pub enum RegistryReason {
     UnledgeredMeasurement,
     InvalidTargetClaim,
     InvalidPerfLedgerRow,
+    CheckerNotLive,
+    MissingCheckerBead,
     MissingRequiredArea,
     UnknownArea,
     MissingReviewer,
@@ -116,6 +118,8 @@ impl fmt::Display for RegistryReason {
             Self::UnledgeredMeasurement => "UnledgeredMeasurement",
             Self::InvalidTargetClaim => "InvalidTargetClaim",
             Self::InvalidPerfLedgerRow => "InvalidPerfLedgerRow",
+            Self::CheckerNotLive => "CheckerNotLive",
+            Self::MissingCheckerBead => "MissingCheckerBead",
             Self::MissingRequiredArea => "MissingRequiredArea",
             Self::UnknownArea => "UnknownArea",
             Self::MissingReviewer => "MissingReviewer",
@@ -272,6 +276,271 @@ pub const REQUIRED_G0_MODELS: &[(&str, &str, &str, &str)] = &[
     ("M1", "NUC.02", "G0", "NUC.02"),
     ("M2", "NUC.01", "G0", "NUC.01"),
 ];
+
+/// Tuple spec for one Appendix C invariant row: `(id, class, owner, extended_by, first_due_gate)`.
+pub type AppendixCSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+);
+
+/// Tuple spec for one LAB.10 proof-lane model subject:
+/// `(id, task, due_gate, owner, tool, invariants)`.
+pub type ProofModelSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Canonical Appendix C invariant specification (id, class, owner, extended_by, first due gate).
+/// Kept in 1-to-1 correspondence with `COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` Appendix C (57 rows)
+/// and cross-checked live by `parse_appendix_c_invariants` when the plan file is provided.
+pub const APPENDIX_C_INVARIANTS: &[AppendixCSpec] = &[
+    // G0 (8)
+    ("FOS-INV-01", "safety", "GOV.02", &["FRM.11"], "G0"),
+    ("FOS-INV-02", "safety", "NUC.01", &[], "G0"),
+    ("FOS-INV-03", "safety", "NUC.01", &[], "G0"),
+    ("FOS-INV-04", "safety", "NUC.02", &["NUC.20"], "G0"),
+    ("FOS-INV-05", "safety", "NUC.02", &[], "G0"),
+    ("FOS-INV-06", "safety", "NUC.02", &[], "G0"),
+    ("FOS-INV-07", "safety", "NUC.02", &[], "G0"),
+    ("FOS-INV-09", "safety", "LAB.02", &[], "G0"),
+    // G1 (24)
+    (
+        "FOS-INV-08",
+        "liveness",
+        "NUC.02",
+        &["NUC.03", "NUC.20"],
+        "G1",
+    ),
+    ("FOS-INV-10", "safety", "GFT.01", &["SEC.10"], "G1"),
+    (
+        "FOS-INV-11",
+        "safety",
+        "NUC.05",
+        &["SEC.09", "VMM.01", "VMM.02", "VMM.05", "VMM.08"],
+        "G1",
+    ),
+    ("FOS-INV-13", "safety", "SEC.03", &[], "G1"),
+    ("FOS-INV-14", "safety", "STA.01", &["STA.03"], "G1"),
+    ("FOS-INV-15", "safety", "STA.03", &[], "G1"),
+    ("FOS-INV-16", "safety", "NUC.09", &["STO.04"], "G1"),
+    (
+        "FOS-INV-17",
+        "safety",
+        "STO.10",
+        &["STA.01", "STA.08"],
+        "G1",
+    ),
+    ("FOS-INV-19", "safety", "NUC.13", &[], "G1"),
+    ("FOS-INV-21", "safety", "AGT.02", &[], "G1"),
+    (
+        "FOS-INV-24",
+        "safety",
+        "FRM.09",
+        &["DRV.01", "NUC.19"],
+        "G1",
+    ),
+    ("FOS-INV-25", "liveness", "NUC.03", &[], "G1"),
+    ("FOS-INV-27", "safety", "FRM.05", &["NUC.05"], "G1"),
+    ("FOS-INV-28", "safety", "NUC.07", &["NUC.08"], "G1"),
+    ("FOS-INV-29", "security", "SEC.03", &[], "G1"),
+    ("FOS-INV-31", "safety", "NUC.09", &["STO.04"], "G1"),
+    ("FOS-INV-32", "security", "STA.03", &[], "G1"),
+    ("FOS-INV-33", "liveness", "NUC.12", &[], "G1"),
+    ("FOS-INV-34", "liveness", "NUC.03", &[], "G1"),
+    ("FOS-INV-37", "safety", "STA.01", &[], "G1"),
+    ("FOS-INV-38", "security", "AGT.02", &[], "G1"),
+    ("FOS-INV-48", "safety", "FRM.16", &["NUC.16"], "G1"),
+    ("FOS-INV-50", "safety", "STO.04", &["STO.05"], "G1"),
+    (
+        "FOS-INV-57",
+        "safety",
+        "LAB.14",
+        &["LAB.15", "LAB.16", "LAB.17"],
+        "G1",
+    ),
+    // G2-G5 (25)
+    ("FOS-INV-12", "safety", "NUC.14", &["SEC.04"], "G2"),
+    ("FOS-INV-18", "safety", "STO.14", &[], "G2"),
+    ("FOS-INV-20", "safety", "NUC.15", &["LAB.04"], "G2"),
+    (
+        "FOS-INV-22",
+        "safety",
+        "FRM.01",
+        &["SEC.09", "SEC.07"],
+        "G2",
+    ),
+    ("FOS-INV-23", "safety", "SEC.05", &[], "G2"),
+    ("FOS-INV-26", "safety", "STA.08", &[], "G3"),
+    (
+        "FOS-INV-30",
+        "security",
+        "SEC.06",
+        &["UIX.03", "UIX.07"],
+        "G2",
+    ),
+    ("FOS-INV-35", "safety", "NUC.04", &["GFT.08"], "G3"),
+    ("FOS-INV-36", "safety", "LBC.03", &["LBC.04"], "G2"),
+    ("FOS-INV-39", "security", "SEC.03", &["SEC.06"], "G2"),
+    ("FOS-INV-40", "safety", "STA.06", &["LAB.10"], "G2"),
+    ("FOS-INV-41", "security", "AGT.17", &[], "G3"),
+    ("FOS-INV-42", "security", "UIX.14", &[], "G4"),
+    ("FOS-INV-43", "liveness", "STA.06", &["LAB.10"], "G2"),
+    ("FOS-INV-44", "safety", "AGT.18", &[], "G3"),
+    ("FOS-INV-45", "security", "SEC.15", &[], "G4"),
+    ("FOS-INV-46", "security", "RUN.12", &["AGT.19"], "G4"),
+    ("FOS-INV-47", "safety", "NET.14", &["AGT.20"], "G5"),
+    (
+        "FOS-INV-49",
+        "security",
+        "NET.05",
+        &["NET.06", "VMM.02"],
+        "G2",
+    ),
+    (
+        "FOS-INV-51",
+        "safety",
+        "RUN.13",
+        &["RUN.14", "RUN.15"],
+        "G3",
+    ),
+    (
+        "FOS-INV-52",
+        "security",
+        "NET.15",
+        &["RUN.13", "HST.06", "HST.07", "RUN.15"],
+        "G3",
+    ),
+    (
+        "FOS-INV-53",
+        "security",
+        "AGT.10",
+        &["AGT.22", "AGT.24", "AGT.25"],
+        "G3",
+    ),
+    (
+        "FOS-INV-54",
+        "safety",
+        "AGT.21",
+        &["AGT.22", "AGT.23", "AGT.25"],
+        "G3",
+    ),
+    (
+        "FOS-INV-55",
+        "safety",
+        "NUC.24",
+        &["UIX.15", "UIX.04", "AGT.26", "UIX.17"],
+        "G2",
+    ),
+    (
+        "FOS-INV-56",
+        "security",
+        "UIX.15",
+        &["UIX.04", "AGT.26", "UIX.16", "UIX.17"],
+        "G2",
+    ),
+];
+
+/// All 22 LAB.10 proof-lane model subjects (plan §29.7 & §32.6):
+/// (id, task, due_gate, owner, tool, invariants).
+pub const REQUIRED_ALL_MODELS: &[ProofModelSpec] = &[
+    // G0 (2)
+    (
+        "M1",
+        "NUC.02",
+        "G0",
+        "NUC.02",
+        "TLA+",
+        &["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"],
+    ),
+    (
+        "M2",
+        "NUC.01",
+        "G0",
+        "NUC.01",
+        "TLA+",
+        &["FOS-INV-02", "FOS-INV-03"],
+    ),
+    // G1 (9)
+    ("M3", "NUC.07", "G1", "NUC.07", "TLA+", &["FOS-INV-28"]),
+    (
+        "M4",
+        "NUC.09",
+        "G1",
+        "NUC.09",
+        "TLA+",
+        &["FOS-INV-16", "FOS-INV-31"],
+    ),
+    (
+        "M5",
+        "SEC.03",
+        "G1",
+        "SEC.03",
+        "TLA+",
+        &["FOS-INV-13", "FOS-INV-29"],
+    ),
+    ("M7", "SEC.04", "G1", "SEC.04", "Lean", &["FOS-INV-12"]),
+    (
+        "M17",
+        "NUC.05",
+        "G1",
+        "NUC.05",
+        "TLA+",
+        &["FOS-INV-11", "FOS-INV-27"],
+    ),
+    ("M18", "SEC.04", "G1", "SEC.04", "TLA+", &["FOS-INV-12"]),
+    ("M19", "NUC.19", "G1", "NUC.19", "TLA+", &["FOS-INV-24"]),
+    ("M20", "STO.04", "G1", "STO.04", "TLA+", &["FOS-INV-50"]),
+    ("M22", "LAB.14", "G1", "LAB.14", "TLA+", &["FOS-INV-57"]),
+    // G2-G5 (11)
+    ("M6", "STA.08", "G3", "STA.08", "TLA+", &["FOS-INV-26"]),
+    ("M8", "STO.14", "G2", "STO.14", "TLA+", &["FOS-INV-18"]),
+    (
+        "M9",
+        "STA.06",
+        "G2",
+        "STA.06",
+        "TLA+",
+        &["FOS-INV-40", "FOS-INV-43"],
+    ),
+    ("M10", "AGT.18", "G3", "AGT.18", "TLA+", &["FOS-INV-44"]),
+    ("M11", "SEC.15", "G4", "SEC.15", "TLA+", &["FOS-INV-45"]),
+    ("M12", "RUN.12", "G4", "RUN.12", "TLA+", &["FOS-INV-46"]),
+    ("M13", "NET.14", "G5", "NET.14", "TLA+", &["FOS-INV-47"]),
+    ("M14", "RUN.13", "G3", "RUN.13", "TLA+", &["FOS-INV-51"]),
+    (
+        "M15",
+        "AGT.10",
+        "G3",
+        "AGT.10",
+        "TLA+",
+        &["FOS-INV-53", "FOS-INV-54"],
+    ),
+    (
+        "M16",
+        "NUC.24",
+        "G2",
+        "NUC.24",
+        "TLA+",
+        &["FOS-INV-55", "FOS-INV-56"],
+    ),
+    (
+        "M21",
+        "AGT.05",
+        "G2",
+        "AGT.05",
+        "TLA+",
+        &["FOS-INV-13", "FOS-INV-29"],
+    ),
+];
+
+const VALID_INVARIANT_EMBEDDINGS: &[&str] = &["Static", "Simulated", "Hosted", "Native", "Formal"];
 
 /// Closed bootstrap list (plan §32.1). Only the named default target is admitted.
 const BOUNDARIES: &[(&str, &str, &str)] = &[
@@ -1668,7 +1937,7 @@ pub fn check_registry_texts(
         }
     }
 
-    // 1. Validate invariants.toml rows and collect stable IDs.
+    // 1. Validate invariants.toml rows (all 57 Appendix C invariants) and collect stable IDs.
     let inv_rows = inv_doc
         .arrays
         .get("invariants")
@@ -1681,7 +1950,11 @@ pub fn check_registry_texts(
             RegistryReason::MissingRequiredInvariant,
         ));
     }
-    let checkers = REQUIRED_G0_INVARIANTS.iter().map(|r| r.checker).collect();
+    let g0_checkers: BTreeSet<&str> = REQUIRED_G0_INVARIANTS.iter().map(|r| r.checker).collect();
+    let expected_specs: BTreeMap<&str, (&str, &str, &[&str], &str)> = APPENDIX_C_INVARIANTS
+        .iter()
+        .map(|&(id, class, owner, ext, gate)| (id, (class, owner, ext, gate)))
+        .collect();
     let mut invariant_ids = BTreeSet::new();
     for (idx, table) in inv_rows.iter().enumerate() {
         let row = idx + 1;
@@ -1700,6 +1973,14 @@ pub fn check_registry_texts(
                 RegistryReason::DuplicateId,
             ));
         }
+        let Some(&(exp_class, exp_owner, exp_ext, exp_gate)) = expected_specs.get(id) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                "id",
+                RegistryReason::ParseError,
+            ));
+        };
         let class = req_non_empty(
             table,
             "class",
@@ -1707,7 +1988,7 @@ pub fn check_registry_texts(
             row,
             RegistryReason::ParseError,
         )?;
-        if class != "safety" {
+        if class != exp_class {
             return Err(finding(
                 RegistryGroup::Invariants,
                 row,
@@ -1722,7 +2003,7 @@ pub fn check_registry_texts(
             row,
             RegistryReason::InvalidStage,
         )?;
-        if stage != "G0" {
+        if !VALID_STAGES.contains(&stage) || stage != exp_gate {
             return Err(finding(
                 RegistryGroup::Invariants,
                 row,
@@ -1751,46 +2032,58 @@ pub fn check_registry_texts(
             row,
             RegistryReason::ParseError,
         )?;
-        let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) else {
-            return Err(finding(
-                RegistryGroup::Invariants,
-                row,
-                "id",
-                RegistryReason::ParseError,
-            ));
-        };
-        check_binding(Invariant { id, owner, checker }, binding, &checkers).map_err(|fault| {
-            let reason = match fault {
-                Reason::WrongOwner => RegistryReason::WrongOwner,
-                Reason::UnknownChecker => RegistryReason::UnknownChecker,
-                Reason::WrongChecker => RegistryReason::WrongChecker,
-                _ => RegistryReason::ParseError,
-            };
-            finding(RegistryGroup::Invariants, row, id, reason)
-        })?;
-        if emb
-            != if id == "FOS-INV-01" {
-                "Static"
-            } else {
-                "Simulated"
+        if let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) {
+            check_binding(Invariant { id, owner, checker }, binding, &g0_checkers).map_err(
+                |fault| {
+                    let reason = match fault {
+                        Reason::WrongOwner => RegistryReason::WrongOwner,
+                        Reason::UnknownChecker => RegistryReason::UnknownChecker,
+                        Reason::WrongChecker => RegistryReason::WrongChecker,
+                        _ => RegistryReason::ParseError,
+                    };
+                    finding(RegistryGroup::Invariants, row, id, reason)
+                },
+            )?;
+            if emb
+                != if id == "FOS-INV-01" {
+                    "Static"
+                } else {
+                    "Simulated"
+                }
+            {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
             }
-        {
-            return Err(finding(
+        } else {
+            if owner != exp_owner {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::WrongOwner,
+                ));
+            }
+            if !VALID_INVARIANT_EMBEDDINGS.contains(&emb) {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+            req_non_empty(
+                table,
+                "first_subject",
                 RegistryGroup::Invariants,
                 row,
-                id,
-                RegistryReason::EmbeddingMismatch,
-            ));
+                RegistryReason::ParseError,
+            )?;
         }
-        let extensions: &[&str] = match id {
-            "FOS-INV-01" => &["FRM.11"],
-            "FOS-INV-04" => &["NUC.20"],
-            _ => &[],
-        };
-        if !table
-            .get_array("extended_by")
-            .is_some_and(|a| a == extensions)
-        {
+        if !table.get_array("extended_by").is_some_and(|a| a == exp_ext) {
             return Err(finding(
                 RegistryGroup::Invariants,
                 row,
@@ -1798,6 +2091,7 @@ pub fn check_registry_texts(
                 RegistryReason::ParseError,
             ));
         }
+        validate_invariant_checker_metadata(table, row, id, exp_gate, checker)?;
     }
 
     // 2. Validate unsafe-crates.toml allowlist (exact target tuple, no facades, no wildcards).
@@ -2014,7 +2308,7 @@ pub fn check_registry_texts(
         }
     }
 
-    // 4. Validate proof_manifest.toml models, owners, stages, invariant refs, and G0 subjects.
+    // 4. Validate proof_manifest.toml models (all 22 models M1-M22), owners, stages, and refs.
     let model_rows = proof_doc
         .arrays
         .get("models")
@@ -2108,8 +2402,18 @@ pub fn check_registry_texts(
             row,
             RegistryReason::ParseError,
         )?;
+        let Some(&(_, exp_task, exp_gate, _, exp_tool, required_refs)) =
+            REQUIRED_ALL_MODELS.iter().find(|&&(m, ..)| m == id)
+        else {
+            return Err(finding(
+                RegistryGroup::ProofManifest,
+                row,
+                "id",
+                RegistryReason::MissingModelSubject,
+            ));
+        };
         // Schema 1 registers subjects only. It has no LAB.10 proof receipts.
-        if status != "pending" || tool != "TLA+" {
+        if status != "pending" || tool != exp_tool {
             return Err(finding(
                 RegistryGroup::ProofManifest,
                 row,
@@ -2138,18 +2442,6 @@ pub fn check_registry_texts(
                 ));
             }
         }
-        let required_refs: &[&str] = match id {
-            "M1" => &["FOS-INV-04", "FOS-INV-06", "FOS-INV-07"],
-            "M2" => &["FOS-INV-02", "FOS-INV-03"],
-            _ => {
-                return Err(finding(
-                    RegistryGroup::ProofManifest,
-                    row,
-                    "id",
-                    RegistryReason::MissingModelSubject,
-                ));
-            }
-        };
         for required in required_refs {
             if !refs.iter().any(|r| r == required) {
                 return Err(finding(
@@ -2160,11 +2452,7 @@ pub fn check_registry_texts(
                 ));
             }
         }
-        if refs.len() != required_refs.len()
-            || !REQUIRED_G0_MODELS
-                .iter()
-                .any(|&(m, t, g, _)| (m, t, g) == (id, task, due_gate))
-        {
+        if refs.len() != required_refs.len() || (task, due_gate) != (exp_task, exp_gate) {
             return Err(finding(
                 RegistryGroup::ProofManifest,
                 row,
@@ -2185,7 +2473,8 @@ pub fn check_registry_texts(
             ));
         }
     }
-    for (idx, &(model, task, gate, expected_owner)) in REQUIRED_G0_MODELS.iter().enumerate() {
+    for (idx, &(model, task, gate, expected_owner, _, _)) in REQUIRED_ALL_MODELS.iter().enumerate()
+    {
         let key = (model.to_owned(), task.to_owned(), gate.to_owned());
         match seen_subjects.get(&key) {
             None => {
@@ -2208,13 +2497,13 @@ pub fn check_registry_texts(
         }
     }
 
-    // 5. Verify complete required G0 Appendix C invariant set.
-    for (idx, &required) in REQUIRED_G0_INVARIANTS.iter().enumerate() {
-        if !invariant_ids.contains(required.id) {
+    // 5. Verify complete required Appendix C invariant set (G0 first, then G1-G5).
+    for (idx, &(id, _, _, _, _)) in APPENDIX_C_INVARIANTS.iter().enumerate() {
+        if !invariant_ids.contains(id) {
             return Err(finding(
                 RegistryGroup::Invariants,
                 idx + 1,
-                required.id,
+                id,
                 RegistryReason::MissingRequiredInvariant,
             ));
         }
@@ -3859,4 +4148,744 @@ pub fn check_genmc_record_text(
         )
     })?;
     check_genmc_record_tools(deps_toml, &record, require_decided)
+}
+
+/// One invariant row parsed directly from Appendix C of `COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppendixCInvariant {
+    pub id: String,
+    pub class: String,
+    pub owner: String,
+    pub extended_by: Vec<String>,
+    pub required_from: String,
+}
+
+/// Gate-scoped invariant verification summary (`fos-gmu0o.4`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GateInvariantReport {
+    pub gate: String,
+    pub total_registered: usize,
+    pub due_count: usize,
+    pub live_count: usize,
+    pub missing_by_owner: BTreeMap<String, Vec<(String, String)>>,
+}
+
+fn gate_rank(stage: &str) -> Option<u8> {
+    match stage {
+        "G0" => Some(0),
+        "G1" => Some(1),
+        "G2" => Some(2),
+        "G3" => Some(3),
+        "G4" => Some(4),
+        "G5" => Some(5),
+        _ => None,
+    }
+}
+
+fn is_safe_repo_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && path.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn is_valid_checker_path(checker: &str) -> bool {
+    let parts: Vec<&str> = checker.split("::").collect();
+    parts.len() >= 2 && parts.iter().all(|seg| abi_ident(seg))
+}
+
+fn validate_invariant_checker_metadata(
+    table: &Table,
+    row: usize,
+    id: &str,
+    exp_gate: &str,
+    checker: &str,
+) -> Result<(), RegistryFinding> {
+    if checker == "missing" {
+        let Some(bead) = table.get_str("bead").filter(|b| {
+            b.starts_with("fos-")
+                && b.len() > 4
+                && b.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+        }) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::MissingCheckerBead,
+            ));
+        };
+        let _ = bead;
+        if table.fields.contains_key("checker_source")
+            || table.fields.contains_key("seeded_violation")
+            || table.fields.contains_key("seeded_violation_pass")
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        return Ok(());
+    }
+
+    if !is_valid_checker_path(checker) {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            row,
+            id,
+            RegistryReason::UnknownChecker,
+        ));
+    }
+
+    let require_seeded = exp_gate != "G0"
+        || table.fields.contains_key("checker_source")
+        || table.fields.contains_key("seeded_violation")
+        || table.fields.contains_key("seeded_violation_pass");
+
+    if require_seeded {
+        let Some(src) = table
+            .get_str("checker_source")
+            .filter(|s| is_safe_repo_rel_path(s))
+        else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::UnknownChecker,
+            ));
+        };
+        let _ = src;
+        let Some(sv) = table.get_str("seeded_violation") else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::CheckerNotLive,
+            ));
+        };
+        let Some((sv_file, sv_target)) = sv.split_once('#') else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::CheckerNotLive,
+            ));
+        };
+        if !is_safe_repo_rel_path(sv_file)
+            || sv_target.is_empty()
+            || !sv_target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::CheckerNotLive,
+            ));
+        }
+        if table.get_bool("seeded_violation_pass") != Some(false) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::CheckerNotLive,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_task_tokens(cell: &str) -> Vec<String> {
+    let bytes = cell.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + 6 == bytes.len() || !bytes[i + 6].is_ascii_alphanumeric();
+        if prev_ok
+            && next_ok
+            && bytes[i].is_ascii_uppercase()
+            && bytes[i + 1].is_ascii_uppercase()
+            && bytes[i + 2].is_ascii_uppercase()
+            && bytes[i + 3] == b'.'
+            && bytes[i + 4].is_ascii_digit()
+            && bytes[i + 5].is_ascii_digit()
+        {
+            if let Ok(tok) = std::str::from_utf8(&bytes[i..i + 6]) {
+                let s = tok.to_owned();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_first_gate_token(cell: &str) -> Option<String> {
+    let bytes = cell.as_bytes();
+    let mut i = 0usize;
+    while i + 2 <= bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphanumeric();
+        if prev_ok && next_ok && bytes[i] == b'G' && matches!(bytes[i + 1], b'0'..=b'5') {
+            return std::str::from_utf8(&bytes[i..i + 2])
+                .ok()
+                .map(str::to_owned);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Derive the expected Appendix C invariant set directly from `COMPREHENSIVE_PLAN_FOR_FRANKENOS.md`.
+pub fn parse_appendix_c_invariants(
+    plan_text: &str,
+) -> Result<Vec<AppendixCInvariant>, RegistryFinding> {
+    let Some(start) = plan_text.find("## Appendix C") else {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            "appendix-c",
+            RegistryReason::ParseError,
+        ));
+    };
+    let tail = &plan_text[start..];
+    let section = match tail.find("\n## Appendix D") {
+        Some(end) => &tail[..end],
+        None => tail,
+    };
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (idx, line) in section.lines().enumerate() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("| FOS-INV-") && !trimmed.starts_with("| `FOS-INV-") {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        if cols.len() < 7 {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                "appendix-c",
+                RegistryReason::ParseError,
+            ));
+        }
+        let id = cols[0].trim_matches('`');
+        let class = cols[1].trim_matches('`');
+        if !id.starts_with("FOS-INV-")
+            || !matches!(class, "safety" | "liveness" | "security")
+            || !seen.insert(id.to_owned())
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let owners = extract_task_tokens(cols[5]);
+        let Some(owner) = owners.first().cloned() else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                id,
+                RegistryReason::ParseError,
+            ));
+        };
+        let extended_by = owners[1..].to_vec();
+        let Some(required_from) = extract_first_gate_token(cols[6]) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        };
+        out.push(AppendixCInvariant {
+            id: id.to_owned(),
+            class: class.to_owned(),
+            owner,
+            extended_by,
+            required_from,
+        });
+    }
+    if out.is_empty() {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            "appendix-c",
+            RegistryReason::MissingRequiredInvariant,
+        ));
+    }
+    Ok(out)
+}
+
+/// Extract code-level identifier tokens from Rust source, skipping comments and string/char literals.
+fn scan_rust_code_idents(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some((end, _)) = skip_raw_string(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            if i + 3 < len && bytes[i + 1] == b'\\' {
+                i += 3;
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
+                i += 3;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if let Ok(tok) = std::str::from_utf8(&bytes[start..i]) {
+                out.push(tok);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn rust_source_defines_symbol(source: &str, checker_path: &str) -> bool {
+    let parts: Vec<&str> = checker_path.split("::").collect();
+    let Some(&leaf) = parts.last() else {
+        return false;
+    };
+    let idents = scan_rust_code_idents(source);
+    if !idents.contains(&leaf) {
+        return false;
+    }
+    if parts.len() >= 2 {
+        let parent = parts[parts.len() - 2];
+        if parent
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+            && !idents.contains(&parent)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn source_contains_seeded_violation(source: &str, rel_path: &str, target: &str) -> bool {
+    if rel_path.ends_with(".rs") {
+        let idents = scan_rust_code_idents(source);
+        return idents.windows(2).any(|w| w[0] == "fn" && w[1] == target);
+    }
+    let dq = format!("\"{target}\"");
+    let sq = format!("'{target}'");
+    let def = format!("def {target}(");
+    source.contains(&dq) || source.contains(&sq) || source.contains(&def)
+}
+
+/// Validate `registries/invariants.toml` against Appendix C for a target gate (`G0`..`G5`),
+/// verifying every due live checker symbol and seeded-violation control in the source tree
+/// and grouping due `"missing"` checkers by owner and bead (`fos-gmu0o.4`).
+pub fn check_invariants_for_gate<F>(
+    invariants_text: &str,
+    plan_text: Option<&str>,
+    target_gate: &str,
+    mut read_repo_file: F,
+) -> Result<GateInvariantReport, RegistryFinding>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let Some(target_rank) = gate_rank(target_gate) else {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            target_gate,
+            RegistryReason::InvalidStage,
+        ));
+    };
+
+    let expected_list: Vec<AppendixCInvariant> = match plan_text {
+        Some(plan) => parse_appendix_c_invariants(plan)?,
+        None => APPENDIX_C_INVARIANTS
+            .iter()
+            .map(|&(id, class, owner, ext, gate)| AppendixCInvariant {
+                id: id.to_owned(),
+                class: class.to_owned(),
+                owner: owner.to_owned(),
+                extended_by: ext.iter().map(|s| (*s).to_owned()).collect(),
+                required_from: gate.to_owned(),
+            })
+            .collect(),
+    };
+    let expected_map: BTreeMap<&str, &AppendixCInvariant> = expected_list
+        .iter()
+        .map(|spec| (spec.id.as_str(), spec))
+        .collect();
+
+    let inv_doc = parse_registry(
+        invariants_text,
+        "invariants.toml",
+        RegistryGroup::Invariants,
+    )?;
+    if inv_doc.root.fields.len() != 1
+        || !inv_doc.tables.is_empty()
+        || inv_doc.arrays.keys().any(|key| key != "invariants")
+    {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            "invariants",
+            RegistryReason::UnsupportedSchema,
+        ));
+    }
+    let inv_rows = inv_doc
+        .arrays
+        .get("invariants")
+        .map_or(&[][..], Vec::as_slice);
+    if inv_rows.is_empty() {
+        return Err(finding(
+            RegistryGroup::Invariants,
+            1,
+            "invariants",
+            RegistryReason::MissingRequiredInvariant,
+        ));
+    }
+
+    let g0_checkers: BTreeSet<&str> = REQUIRED_G0_INVARIANTS.iter().map(|r| r.checker).collect();
+    let mut seen_ids = BTreeSet::new();
+    let mut due_count = 0usize;
+    let mut live_count = 0usize;
+    let mut missing_by_owner: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    for (idx, table) in inv_rows.iter().enumerate() {
+        let row = idx + 1;
+        let id = req_non_empty(
+            table,
+            "id",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::DuplicateId,
+            ));
+        }
+        let Some(&spec) = expected_map.get(id) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                "id",
+                RegistryReason::ParseError,
+            ));
+        };
+        let class = req_non_empty(
+            table,
+            "class",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if class != spec.class {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        let stage = req_non_empty(
+            table,
+            "required_from",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::InvalidStage,
+        )?;
+        let Some(row_rank) = gate_rank(stage) else {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        };
+        if stage != spec.required_from {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::InvalidStage,
+            ));
+        }
+        let owner = req_non_empty(
+            table,
+            "owner",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let checker = req_non_empty(
+            table,
+            "checker",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        let emb = req_non_empty(
+            table,
+            "embedding",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if let Some(&binding) = REQUIRED_G0_INVARIANTS.iter().find(|r| r.id == id) {
+            check_binding(Invariant { id, owner, checker }, binding, &g0_checkers).map_err(
+                |fault| {
+                    let reason = match fault {
+                        Reason::WrongOwner => RegistryReason::WrongOwner,
+                        Reason::UnknownChecker => RegistryReason::UnknownChecker,
+                        Reason::WrongChecker => RegistryReason::WrongChecker,
+                        _ => RegistryReason::ParseError,
+                    };
+                    finding(RegistryGroup::Invariants, row, id, reason)
+                },
+            )?;
+            if emb
+                != if id == "FOS-INV-01" {
+                    "Static"
+                } else {
+                    "Simulated"
+                }
+            {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+        } else {
+            if owner != spec.owner {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::WrongOwner,
+                ));
+            }
+            if !VALID_INVARIANT_EMBEDDINGS.contains(&emb) {
+                return Err(finding(
+                    RegistryGroup::Invariants,
+                    row,
+                    id,
+                    RegistryReason::EmbeddingMismatch,
+                ));
+            }
+        }
+        req_non_empty(
+            table,
+            "first_subject",
+            RegistryGroup::Invariants,
+            row,
+            RegistryReason::ParseError,
+        )?;
+        if !table
+            .get_array("extended_by")
+            .is_some_and(|a| a == spec.extended_by.as_slice())
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                row,
+                id,
+                RegistryReason::ParseError,
+            ));
+        }
+        validate_invariant_checker_metadata(table, row, id, &spec.required_from, checker)?;
+
+        if row_rank <= target_rank {
+            due_count += 1;
+            if checker == "missing" {
+                let bead = table.get_str("bead").unwrap_or_default().to_owned();
+                missing_by_owner
+                    .entry(owner.to_owned())
+                    .or_default()
+                    .push((id.to_owned(), bead));
+            } else {
+                let src_path = table.get_str("checker_source").ok_or_else(|| {
+                    finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::UnknownChecker,
+                    )
+                })?;
+                let src_text = read_repo_file(src_path).ok_or_else(|| {
+                    finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::UnknownChecker,
+                    )
+                })?;
+                if !rust_source_defines_symbol(&src_text, checker) {
+                    return Err(finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::UnknownChecker,
+                    ));
+                }
+                let sv = table.get_str("seeded_violation").ok_or_else(|| {
+                    finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::CheckerNotLive,
+                    )
+                })?;
+                let Some((sv_file, sv_target)) = sv.split_once('#') else {
+                    return Err(finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::CheckerNotLive,
+                    ));
+                };
+                let sv_text = read_repo_file(sv_file).ok_or_else(|| {
+                    finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::CheckerNotLive,
+                    )
+                })?;
+                if !source_contains_seeded_violation(&sv_text, sv_file, sv_target) {
+                    return Err(finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::CheckerNotLive,
+                    ));
+                }
+                if table.get_bool("seeded_violation_pass") != Some(false) {
+                    return Err(finding(
+                        RegistryGroup::Invariants,
+                        row,
+                        id,
+                        RegistryReason::CheckerNotLive,
+                    ));
+                }
+                live_count += 1;
+            }
+        }
+    }
+
+    // Check due invariants first, then later invariants so a dropped row at or before target_gate
+    // always surfaces deterministically.
+    for (idx, spec) in expected_list.iter().enumerate() {
+        if gate_rank(&spec.required_from).is_some_and(|r| r <= target_rank)
+            && !seen_ids.contains(&spec.id)
+        {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                &spec.id,
+                RegistryReason::MissingRequiredInvariant,
+            ));
+        }
+    }
+    for (idx, spec) in expected_list.iter().enumerate() {
+        if !seen_ids.contains(&spec.id) {
+            return Err(finding(
+                RegistryGroup::Invariants,
+                idx + 1,
+                &spec.id,
+                RegistryReason::MissingRequiredInvariant,
+            ));
+        }
+    }
+
+    for entries in missing_by_owner.values_mut() {
+        entries.sort();
+    }
+
+    Ok(GateInvariantReport {
+        gate: target_gate.to_owned(),
+        total_registered: seen_ids.len(),
+        due_count,
+        live_count,
+        missing_by_owner,
+    })
 }

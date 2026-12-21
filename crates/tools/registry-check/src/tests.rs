@@ -618,11 +618,11 @@ mod gov02_tests {
             &live_scaffold_edges(),
         )
         .expect("live workspace + freestanding registries must pass");
-        assert_eq!(report.invariants, 8);
+        assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
         assert_eq!(report.ledger_sites, 134);
         assert_eq!(report.unsafe_sites, 134);
-        assert_eq!(report.models, 2);
+        assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 
         // Negative control 1 (fos-aw9zc): an unledgered/dropped ledger row fails closed.
@@ -680,16 +680,19 @@ mod gov02_tests {
         );
         let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
         assert_eq!(err.group, RegistryGroup::Invariants);
-        assert_eq!(err.row, 9);
+        assert_eq!(err.row, 58);
         assert_eq!(err.key, "FOS-INV-01");
         assert_eq!(err.reason, RegistryReason::DuplicateId);
 
         // 2. Removed referenced invariant (FOS-INV-04 referenced by M1)
         let mut regs = load_repo_registries();
-        let cut = regs.invariants.replace(
-            "[[invariants]]\nid = \"FOS-INV-04\"\nclass = \"safety\"\nowner = \"NUC.02\"\nextended_by = [\"NUC.20\"]\nrequired_from = \"G0\"\nchecker = \"fos_lab::oracle::Fault::Quiescence\"\nembedding = \"Simulated\"\n",
-            "",
-        );
+        let needle = "[[invariants]]\nid = \"FOS-INV-04\"";
+        let start = regs.invariants.find(needle).expect("FOS-INV-04 block");
+        let rest = &regs.invariants[start + needle.len()..];
+        let cut = match rest.find("\n[[invariants]]") {
+            Some(off) => format!("{}{}", &regs.invariants[..start], &rest[off + 1..]),
+            None => regs.invariants[..start].to_owned(),
+        };
         assert_ne!(cut, regs.invariants);
         regs.invariants = cut;
         let err = check_registry_texts(&regs.as_texts(), &[], &live_scaffold_edges()).unwrap_err();
@@ -3003,5 +3006,152 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
             check_perf_ledger_text(&live_text).expect("live registries/perf_ledger.toml passes");
         assert!(live_rep.rows >= 1);
         assert!(live_rep.hosted >= 1);
+    }
+
+    #[test]
+    fn gov02_g1_invariants_appendix_c_derivation_seeded_liveness_and_missing_gate_controls() {
+        use crate::registries::{
+            APPENDIX_C_INVARIANTS, RegistryGroup, RegistryReason, check_invariants_for_gate,
+            parse_appendix_c_invariants,
+        };
+
+        let root = repo_root();
+        let plan_text =
+            fs::read_to_string(root.join("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md")).expect("plan");
+        let inv_text =
+            fs::read_to_string(root.join("registries/invariants.toml")).expect("invariants.toml");
+
+        // 1. Live Appendix C parses cleanly to 57 rows and matches APPENDIX_C_INVARIANTS 1-to-1.
+        let parsed = parse_appendix_c_invariants(&plan_text).expect("parse Appendix C");
+        assert_eq!(parsed.len(), 57);
+        assert_eq!(parsed.len(), APPENDIX_C_INVARIANTS.len());
+        for &(id, class, owner, ext, gate) in APPENDIX_C_INVARIANTS {
+            let row = parsed
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing {id} in live Appendix C"));
+            assert_eq!(row.class, class, "{id} class");
+            assert_eq!(row.owner, owner, "{id} owner");
+            let exp_ext: Vec<String> = ext.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(row.extended_by, exp_ext, "{id} extended_by");
+            assert_eq!(row.required_from, gate, "{id} gate");
+        }
+
+        let reader = |rel: &str| fs::read_to_string(root.join(rel)).ok();
+
+        // 2. G0 verdicts do not change: 8 due, 8 live, 0 missing.
+        let g0 = check_invariants_for_gate(&inv_text, Some(&plan_text), "G0", reader)
+            .expect("G0 invariant gate must pass");
+        assert_eq!(g0.total_registered, 57);
+        assert_eq!(g0.due_count, 8);
+        assert_eq!(g0.live_count, 8);
+        assert!(g0.missing_by_owner.is_empty());
+
+        // 3. G1 gate checks all 32 due invariants (8 G0 + 24 G1), verifies every live symbol and
+        //    seeded violation on disk, and lists the 3 missing G1 checkers grouped by owner + bead.
+        let g1 = check_invariants_for_gate(&inv_text, Some(&plan_text), "G1", reader)
+            .expect("G1 registry structure passes and surfaces missing checkers");
+        assert_eq!(g1.total_registered, 57);
+        assert_eq!(g1.due_count, 32);
+        assert_eq!(g1.live_count, 29);
+        assert_eq!(
+            g1.missing_by_owner.get("AGT.02").map(Vec::as_slice),
+            Some(
+                &[
+                    ("FOS-INV-21".to_owned(), "fos-zckc7.5".to_owned()),
+                    ("FOS-INV-38".to_owned(), "fos-zckc7.5".to_owned()),
+                ][..]
+            )
+        );
+        assert_eq!(
+            g1.missing_by_owner.get("STO.10").map(Vec::as_slice),
+            Some(&[("FOS-INV-17".to_owned(), "fos-3uj6m.1".to_owned())][..])
+        );
+        assert_eq!(g1.missing_by_owner.len(), 2);
+
+        // 4. Dropped G1 row fails closed with MissingRequiredInvariant.
+        let drop_marker = "[[invariants]]\nid = \"FOS-INV-19\"";
+        let drop_start = inv_text.find(drop_marker).expect("FOS-INV-19 block");
+        let drop_rest = &inv_text[drop_start + drop_marker.len()..];
+        let next_off = drop_rest.find("\n[[invariants]]").expect("next block");
+        let dropped_inv = format!("{}{}", &inv_text[..drop_start], &drop_rest[next_off + 1..]);
+        let err = check_invariants_for_gate(&dropped_inv, Some(&plan_text), "G1", reader)
+            .expect_err("dropped G1 row must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::MissingRequiredInvariant);
+
+        // 5. Deriving from Appendix C catches an unmirrored new invariant row in the plan.
+        let synthetic_plan = plan_text.replacen(
+            "| FOS-INV-57 |",
+            "| FOS-INV-58 | safety | Synthetic test invariant | Guard | Test | GOV.02 | G1 |\n| FOS-INV-57 |",
+            1,
+        );
+        let err = check_invariants_for_gate(&inv_text, Some(&synthetic_plan), "G1", reader)
+            .expect_err("unmirrored Appendix C row must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-58");
+        assert_eq!(err.reason, RegistryReason::MissingRequiredInvariant);
+
+        // 6. Wrong gate on a G1 row fails closed with InvalidStage.
+        let wrong_gate = inv_text.replacen(
+            "id = \"FOS-INV-19\"\nclass = \"safety\"\nowner = \"NUC.13\"\nextended_by = []\nrequired_from = \"G1\"",
+            "id = \"FOS-INV-19\"\nclass = \"safety\"\nowner = \"NUC.13\"\nextended_by = []\nrequired_from = \"G2\"",
+            1,
+        );
+        assert_ne!(wrong_gate, inv_text);
+        let err = check_invariants_for_gate(&wrong_gate, Some(&plan_text), "G1", reader)
+            .expect_err("wrong gate must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::InvalidStage);
+
+        // 7. Renamed checker symbol (does not exist in checker_source) fails closed with UnknownChecker.
+        let renamed_checker = inv_text.replacen(
+            "CxManager::verify_attribution_completeness",
+            "CxManager::verify_attribution_renamed_nonexistent",
+            1,
+        );
+        assert_ne!(renamed_checker, inv_text);
+        let err = check_invariants_for_gate(&renamed_checker, Some(&plan_text), "G1", reader)
+            .expect_err("renamed checker must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::UnknownChecker);
+
+        // 8. Checker that passes on its seeded violation is reported as not live (CheckerNotLive).
+        let passing_seeded = inv_text.replacen(
+            "seeded_violation = \"scripts/test_nuc13_e2e.py#nuc13-negative-controls\"\nseeded_violation_pass = false",
+            "seeded_violation = \"scripts/test_nuc13_e2e.py#nuc13-negative-controls\"\nseeded_violation_pass = true",
+            1,
+        );
+        assert_ne!(passing_seeded, inv_text);
+        let err = check_invariants_for_gate(&passing_seeded, Some(&plan_text), "G1", reader)
+            .expect_err("passing seeded violation must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-19");
+        assert_eq!(err.reason, RegistryReason::CheckerNotLive);
+
+        // 9. Missing seeded violation test function in source file fails with CheckerNotLive.
+        let bad_seeded_fn = inv_text.replacen(
+            "fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root",
+            "nonexistent_seeded_violation_fn",
+            1,
+        );
+        assert_ne!(bad_seeded_fn, inv_text);
+        let err = check_invariants_for_gate(&bad_seeded_fn, Some(&plan_text), "G1", reader)
+            .expect_err("nonexistent seeded violation target must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-14");
+        assert_eq!(err.reason, RegistryReason::CheckerNotLive);
+
+        // 10. Missing checker without a bead link fails with MissingCheckerBead.
+        let no_bead = inv_text.replacen("bead = \"fos-3uj6m.1\"\n", "", 1);
+        assert_ne!(no_bead, inv_text);
+        let err = check_invariants_for_gate(&no_bead, Some(&plan_text), "G1", reader)
+            .expect_err("missing checker without bead must fail");
+        assert_eq!(err.group, RegistryGroup::Invariants);
+        assert_eq!(err.key, "FOS-INV-17");
+        assert_eq!(err.reason, RegistryReason::MissingCheckerBead);
     }
 }

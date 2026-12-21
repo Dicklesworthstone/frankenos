@@ -1,7 +1,22 @@
-# Appendix C invariants due at G0, consumed by registry-check (GOV.02).
-# Evidence classes stay honest: Simulated covers fos-reference / fos-lab only
-# until Nucleus and Frame implementations land.
+# Appendix C invariant registry (all 57 invariants, GOV.02 / fos-gmu0o.4).
+# Expected IDs, classes, owners, extended_by, and first due gates derive directly
+# from Appendix C of COMPREHENSIVE_PLAN_FOR_FRANKENOS.md.
+#
+# Rows 1-8 remain the eight G0 invariants in their exact G0 order so G0 verdicts
+# and row indices do not change.
+# Rows 9-32 are the 24 invariants first due at G1 (21 live with verified source
+# symbols and seeded-violation negative controls; 3 honestly marked "missing"
+# with their open owning beads so `--gate G1` reports did-not-run).
+# Rows 33-57 are the 25 invariants first due at G2-G5 (6 early-landed live
+# checkers; 19 marked "missing" with their open owning beads).
+#
+# Evidence classes stay honest (Doctrine C5): Simulated covers fos-reference /
+# fos-lab / simulated Nucleus only; Hosted covers hosted-plane; Static covers
+# source/registry checks. A checker counts only if its source symbol exists and
+# its recorded seeded violation fails (seeded_violation_pass = false).
 schema = 1
+
+# --- G0 invariants (8 of 8 live) ---
 
 [[invariants]]
 id = "FOS-INV-01"
@@ -11,6 +26,10 @@ extended_by = ["FRM.11"]
 required_from = "G0"
 checker = "registry_check::registries::check_registry_texts"
 embedding = "Static"
+first_subject = "GOV.02 unsafe-crate allowlist and site ledger"
+checker_source = "crates/tools/registry-check/src/registries.rs"
+seeded_violation = "scripts/test_gov02_e2e.py#fn3-missing-ledger-site"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-02"
@@ -20,6 +39,10 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::Authority"
 embedding = "Simulated"
+first_subject = "NUC.01 capability handle authorization and M2"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-03"
@@ -29,6 +52,10 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::Rights"
 embedding = "Simulated"
+first_subject = "NUC.01 handle duplication/transfer rights monotonicity"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_lt0_attenuated_transferred_handle_and_obsolete_generation_controls"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-04"
@@ -38,6 +65,10 @@ extended_by = ["NUC.20"]
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::Quiescence"
 embedding = "Simulated"
+first_subject = "NUC.02 region close quiescence and M1"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_ofj_quiescence_and_obligation_linearity_controls"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-05"
@@ -47,6 +78,10 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::Ownership"
 embedding = "Simulated"
+first_subject = "NUC.02 live object ownership census"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_vfw_live_census_and_foreign_reference_survival"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-06"
@@ -56,6 +91,10 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::ObligationLeaked"
 embedding = "Simulated"
+first_subject = "NUC.02 obligation linearity and leak reporting"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_ofj_quiescence_and_obligation_linearity_controls"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-07"
@@ -65,6 +104,10 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::oracle::Fault::Budget"
 embedding = "Simulated"
+first_subject = "NUC.02 funded budget conservation and rollback"
+checker_source = "crates/lab/fos-lab/src/oracle.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_1iq_budget_terms_and_double_refund_detection"
+seeded_violation_pass = false
 
 [[invariants]]
 id = "FOS-INV-09"
@@ -74,3 +117,604 @@ extended_by = []
 required_from = "G0"
 checker = "fos_lab::replay"
 embedding = "Simulated"
+first_subject = "LAB.02 deterministic double-run replay"
+checker_source = "crates/lab/fos-lab/src/lib.rs"
+seeded_violation = "crates/lab/fos-lab/tests/replay.rs#replay_rejects_reassigned_or_prematurely_refunded_scheduler_tickets"
+seeded_violation_pass = false
+
+# --- G1 invariants (24 due at G1: 21 live, 3 missing) ---
+
+[[invariants]]
+id = "FOS-INV-08"
+class = "liveness"
+owner = "NUC.02"
+extended_by = ["NUC.03", "NUC.20"]
+required_from = "G1"
+checker = "fos_oracle_readiness::g1::check_cancel_bound_trace"
+embedding = "Simulated"
+first_subject = "NUC.02/NUC.20 bounded cancellation and forced detach"
+checker_source = "crates/lab/fos-oracle-readiness/src/g1.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_ofj_quiescence_and_obligation_linearity_controls"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-10"
+class = "safety"
+owner = "GFT.01"
+extended_by = ["SEC.10"]
+required_from = "G1"
+checker = "registry_check::placement::check_workspace_placement"
+embedding = "Static"
+first_subject = "GFT.01 Graft-to-Nucleus capability boundary and Cargo edges"
+checker_source = "crates/tools/registry-check/src/placement.rs"
+seeded_violation = "crates/tools/registry-check/src/tests.rs#gov02_g1_placement_catches_same_crate_policy_graft_and_target_only_bypasses"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-11"
+class = "safety"
+owner = "NUC.05"
+extended_by = ["SEC.09", "VMM.01", "VMM.02", "VMM.05", "VMM.08"]
+required_from = "G1"
+checker = "fos_nucleus_vm::Vm::vm_map"
+embedding = "Simulated"
+first_subject = "NUC.05 virtual-memory W^X mapping rules and M17"
+checker_source = "crates/nucleus/fos-nucleus-vm/src/lib.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-vm/tests/nuc05.rs#nuc05_wx_rules_and_per_page_census"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-13"
+class = "safety"
+owner = "SEC.03"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::warden::WardenEngine::verify_invariants"
+embedding = "Simulated"
+first_subject = "SEC.03 Warden intent-before-effect permit protocol and M5"
+checker_source = "crates/nucleus/fos-nucleus-region/src/warden.rs"
+seeded_violation = "scripts/test_sec03_e2e.py#fos-vtzj-denied-proposal-replay-bit-identical-no-sampling-leak"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-14"
+class = "safety"
+owner = "STA.01"
+extended_by = ["STA.03"]
+required_from = "G1"
+checker = "fos_nucleus_region::witness::WitnessStore::verify_chain"
+embedding = "Simulated"
+first_subject = "STA.01 Witness hash chain and versioned BLAKE3 MMR root"
+checker_source = "crates/nucleus/fos-nucleus-region/src/witness.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/sta01_mmr.rs#fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-15"
+class = "safety"
+owner = "STA.03"
+extended_by = []
+required_from = "G1"
+checker = "hosted_plane::atlas::HostedAtlas::rebuild_from_witness"
+embedding = "Hosted"
+first_subject = "STA.03 Atlas delete-and-rebuild projection from Witness"
+checker_source = "crates/services/hosted-plane/src/atlas.rs"
+seeded_violation = "crates/services/hosted-plane/tests/hst02.rs#fos_b327_isolated_witness_depot_and_empty_atlas_rebuild"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-16"
+class = "safety"
+owner = "NUC.09"
+extended_by = ["STO.04"]
+required_from = "G1"
+checker = "fos_nucleus_region::page_cache::PageCacheRuntime::verify_invariants"
+embedding = "Simulated"
+first_subject = "NUC.09 single page-cache coherence and M4 pager epochs"
+checker_source = "crates/nucleus/fos-nucleus-region/src/page_cache.rs"
+seeded_violation = "scripts/test_nuc09_e2e.py#fos-unu8-remount-reused-object-reject-stale-pager-reply"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-17"
+class = "safety"
+owner = "STO.10"
+extended_by = ["STA.01", "STA.08"]
+required_from = "G1"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "STO.10 real ext4 write/flush power-cut matrix (Witness half live in sta01_mmr; real ext4 pending)"
+bead = "fos-3uj6m.1"
+
+[[invariants]]
+id = "FOS-INV-19"
+class = "safety"
+owner = "NUC.13"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::cx::CxManager::verify_attribution_completeness"
+embedding = "Simulated"
+first_subject = "NUC.13 Cx attribution completeness across delegated calls"
+checker_source = "crates/nucleus/fos-nucleus-region/src/cx.rs"
+seeded_violation = "scripts/test_nuc13_e2e.py#nuc13-negative-controls"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-21"
+class = "safety"
+owner = "AGT.02"
+extended_by = []
+required_from = "G1"
+checker = "missing"
+embedding = "Hosted"
+first_subject = "AGT.02 Nerve Appendix D envelope, epistemic states and exit codes over all hosted surfaces"
+bead = "fos-zckc7.5"
+
+[[invariants]]
+id = "FOS-INV-24"
+class = "safety"
+owner = "FRM.09"
+extended_by = ["DRV.01", "NUC.19"]
+required_from = "G1"
+checker = "fos_nucleus_region::virtqueue_guard::VirtqueueGuard::verify_invariants"
+embedding = "Simulated"
+first_subject = "NUC.19 virtqueue guard DMA bounds and M19 (G3 FRM.09 adds hardware IOMMU)"
+checker_source = "crates/nucleus/fos-nucleus-region/src/virtqueue_guard.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/nuc19_ring_io.rs#nuc19_ring_io_hostile_device_quarantines_and_frees_nothing"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-25"
+class = "liveness"
+owner = "NUC.03"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_sched::SchedulerOracle::verify"
+embedding = "Simulated"
+first_subject = "NUC.03 DEC-55 dispatch lane-starvation bound"
+checker_source = "crates/nucleus/fos-nucleus-sched/src/lib.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs#fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-27"
+class = "safety"
+owner = "FRM.05"
+extended_by = ["NUC.05"]
+required_from = "G1"
+checker = "fos_frame_api::mmu::PageTable::break_entry"
+embedding = "Simulated"
+first_subject = "FRM.05 break-before-make TLB retirement tokens and M17"
+checker_source = "crates/frame/fos-frame-api/src/mmu.rs"
+seeded_violation = "crates/frame/fos-frame-api/tests/frm05_frm17.rs#fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-28"
+class = "safety"
+owner = "NUC.07"
+extended_by = ["NUC.08"]
+required_from = "G1"
+checker = "fos_nucleus_region::ring::CompletionRing::verify_invariants"
+embedding = "Simulated"
+first_subject = "NUC.07/NUC.08 completion ring census at region close and M3"
+checker_source = "crates/nucleus/fos-nucleus-region/src/ring.rs"
+seeded_violation = "scripts/test_nuc08_e2e.py#fos-hfgw-pre-consumption-cancel-and-stale-gen-refusal"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-29"
+class = "security"
+owner = "SEC.03"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::warden::WardenEngine::verify_invariants"
+embedding = "Simulated"
+first_subject = "SEC.03 single-use Warden permit spend and double-spend refusal"
+checker_source = "crates/nucleus/fos-nucleus-region/src/warden.rs"
+seeded_violation = "scripts/test_sec03_e2e.py#fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-31"
+class = "safety"
+owner = "NUC.09"
+extended_by = ["STO.04"]
+required_from = "G1"
+checker = "fos_oracle_readiness::g1::check_dirty_page_census_trace"
+embedding = "Simulated"
+first_subject = "NUC.09 dirty-page census under injected I/O errors and M4"
+checker_source = "crates/lab/fos-oracle-readiness/src/g1.rs"
+seeded_violation = "crates/lab/fos-oracle-readiness/tests/lab04_lab11.rs#fos_ofj_quiescence_and_obligation_linearity_controls"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-32"
+class = "security"
+owner = "STA.03"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::atlas::AtlasReplica::verify_invariants"
+embedding = "Simulated"
+first_subject = "STA.03 Atlas per-principal query isolation differential oracle"
+checker_source = "crates/nucleus/fos-nucleus-region/src/atlas.rs"
+seeded_violation = "scripts/test_sta03_e2e.py#fos-ho0r-scope-precedes-join-and-aggregate-excludes-hidden-duplicate"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-33"
+class = "liveness"
+owner = "NUC.12"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::evidence::EvidenceRuntime::verify_invariants"
+embedding = "Simulated"
+first_subject = "NUC.12 evidence-ring reserve with consumer stopped"
+checker_source = "crates/nucleus/fos-nucleus-region/src/evidence.rs"
+seeded_violation = "scripts/test_nuc12_e2e.py#fos-5danj-region-teardown-completes-with-consumer-stopped"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-34"
+class = "liveness"
+owner = "NUC.03"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_sched::SchedulerOracle::verify"
+embedding = "Simulated"
+first_subject = "NUC.03 donated caller budget non-throttling of server thread"
+checker_source = "crates/nucleus/fos-nucleus-sched/src/lib.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs#fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-37"
+class = "safety"
+owner = "STA.01"
+extended_by = []
+required_from = "G1"
+checker = "fos_nucleus_region::witness::WitnessStore::verify_invariants"
+embedding = "Simulated"
+first_subject = "STA.01 Witness Sync barrier ordering and two-slot commit durability"
+checker_source = "crates/nucleus/fos-nucleus-region/src/witness.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/sta01_mmr.rs#fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-38"
+class = "security"
+owner = "AGT.02"
+extended_by = []
+required_from = "G1"
+checker = "missing"
+embedding = "Hosted"
+first_subject = "AGT.02 untrusted-string tagging across all hosted replies and lease reason text"
+bead = "fos-zckc7.5"
+
+[[invariants]]
+id = "FOS-INV-48"
+class = "safety"
+owner = "FRM.16"
+extended_by = ["NUC.16"]
+required_from = "G1"
+checker = "fos_frame_api::unwind::ComponentStackPool::verify_resumable"
+embedding = "Simulated"
+first_subject = "FRM.16/NUC.16 component stack pivot and abandonment containment"
+checker_source = "crates/frame/fos-frame-api/src/unwind.rs"
+seeded_violation = "crates/frame/fos-frame-api/tests/frm16_unwind.rs#fos_3ujm_interrupt_stack_pivot_at_every_ownership_change"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-50"
+class = "safety"
+owner = "STO.04"
+extended_by = ["STO.05"]
+required_from = "G1"
+checker = "fos_nucleus_region::fs_proto::FsProtoMount::verify_invariants"
+embedding = "Simulated"
+first_subject = "STO.04/STO.05 private staging and cancelled publication refusal with M20"
+checker_source = "crates/nucleus/fos-nucleus-region/src/fs_proto.rs"
+seeded_violation = "scripts/test_sto04_e2e.py#fos-9zk6-recycled-staging-slot-rejects-predecessor-prepared"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-57"
+class = "safety"
+owner = "LAB.14"
+extended_by = ["LAB.15", "LAB.16", "LAB.17"]
+required_from = "G1"
+checker = "nervec::validator::validate_binding_trace_json"
+embedding = "Simulated"
+first_subject = "LAB.14 independent binding-obligation trace validator and M22"
+checker_source = "crates/tools/nervec/src/validator.rs"
+seeded_violation = "crates/tools/nervec/tests/agt01.rs#fos_mqo_evolution_checker_and_independent_binding_validator"
+seeded_violation_pass = false
+
+# --- G2-G5 invariants (25 later invariants: 6 early-landed live, 19 missing with beads) ---
+
+[[invariants]]
+id = "FOS-INV-12"
+class = "safety"
+owner = "NUC.14"
+extended_by = ["SEC.04"]
+required_from = "G2"
+checker = "fos_nucleus_region::labels::LabelPolicyEngine::verify_invariants"
+embedding = "Simulated"
+first_subject = "NUC.14/SEC.04 monotone label floor and M7/M18"
+checker_source = "crates/nucleus/fos-nucleus-region/src/labels.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/nuc14.rs#fos_o8z8_private_read_raced_against_queued_public_output_forbids_private_egress"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-18"
+class = "safety"
+owner = "STO.14"
+extended_by = []
+required_from = "G2"
+checker = "ffsd::lease_fence::PathLeaseFencer::check_write_authorized"
+embedding = "Simulated"
+first_subject = "STO.14 path-lease fencing and M8"
+checker_source = "crates/services/ffsd/src/lease_fence.rs"
+seeded_violation = "crates/services/ffsd/tests/sto14.rs#fos_isds_bind_alias_ancestor_rename_hardlink_and_frozen_base_fenced"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-20"
+class = "safety"
+owner = "NUC.15"
+extended_by = ["LAB.04"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "NUC.15/LAB.04 controller registry and all-controllers-disabled lab fallback"
+bead = "fos-wvnr"
+
+[[invariants]]
+id = "FOS-INV-22"
+class = "safety"
+owner = "FRM.01"
+extended_by = ["SEC.09", "SEC.07"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "FRM.01/SEC.09 executable admission and supply-chain tamper matrix"
+bead = "fos-xzlj"
+
+[[invariants]]
+id = "FOS-INV-23"
+class = "safety"
+owner = "SEC.05"
+extended_by = []
+required_from = "G2"
+checker = "hosted_plane::secrets::SecretsVault::scrub_text"
+embedding = "Hosted"
+first_subject = "SEC.05 isolated secrets vault custody and canary redaction"
+checker_source = "crates/services/hosted-plane/src/secrets.rs"
+seeded_violation = "crates/services/hosted-plane/tests/sec05.rs#fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-26"
+class = "safety"
+owner = "STA.08"
+extended_by = []
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "STA.08 M6 update state machine and power-cut matrix"
+bead = "fos-ovtbx"
+
+[[invariants]]
+id = "FOS-INV-30"
+class = "security"
+owner = "SEC.06"
+extended_by = ["UIX.03", "UIX.07"]
+required_from = "G2"
+checker = "hosted_plane::approvals::ApprovalBroker::submit_vote"
+embedding = "Hosted"
+first_subject = "SEC.06 independent approval challenge and self-approval refusal"
+checker_source = "crates/services/hosted-plane/src/approvals.rs"
+seeded_violation = "crates/services/hosted-plane/tests/sec06.rs#fos_2hpa_fos_x5o8_challenge_summary_auth_replay_and_independent_reviewer"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-35"
+class = "safety"
+owner = "NUC.04"
+extended_by = ["GFT.08"]
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "NUC.04/GFT.08 slot ownership and rseq per-CPU probe under QEMU"
+bead = "fos-mqhd"
+
+[[invariants]]
+id = "FOS-INV-36"
+class = "safety"
+owner = "LBC.03"
+extended_by = ["LBC.04"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "LBC.03 dynamic loader qualification before first resolver"
+bead = "fos-zfuh"
+
+[[invariants]]
+id = "FOS-INV-39"
+class = "security"
+owner = "SEC.03"
+extended_by = ["SEC.06"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "SEC.03/SEC.06 Warden generated rule-form test and S11 campaign"
+bead = "fos-1m5k"
+
+[[invariants]]
+id = "FOS-INV-40"
+class = "safety"
+owner = "STA.06"
+extended_by = ["LAB.10"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "STA.06 durable subscription base-match and M9 model"
+bead = "fos-m6bl"
+
+[[invariants]]
+id = "FOS-INV-41"
+class = "security"
+owner = "AGT.17"
+extended_by = []
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "AGT.17 WF-10 speculative fork isolation and promotion oracle"
+bead = "fos-ncoov"
+
+[[invariants]]
+id = "FOS-INV-42"
+class = "security"
+owner = "UIX.14"
+extended_by = []
+required_from = "G4"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "UIX.14 WF-11 paired graph and live evidence surface tests"
+bead = "fos-h8u83"
+
+[[invariants]]
+id = "FOS-INV-43"
+class = "liveness"
+owner = "STA.06"
+extended_by = ["LAB.10"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "STA.06 stalled subscriber convergence under M9 and restart"
+bead = "fos-49w0"
+
+[[invariants]]
+id = "FOS-INV-44"
+class = "safety"
+owner = "AGT.18"
+extended_by = []
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "AGT.18 M10 mission verification and independent completion oracle"
+bead = "fos-mx3bv"
+
+[[invariants]]
+id = "FOS-INV-45"
+class = "security"
+owner = "SEC.15"
+extended_by = []
+required_from = "G4"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "SEC.15 M11 paired public/private execution non-interference"
+bead = "fos-5w9ew"
+
+[[invariants]]
+id = "FOS-INV-46"
+class = "security"
+owner = "RUN.12"
+extended_by = ["AGT.19"]
+required_from = "G4"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "RUN.12/AGT.19 M12 shared computation authorization and debit equality"
+bead = "fos-6f7uu"
+
+[[invariants]]
+id = "FOS-INV-47"
+class = "safety"
+owner = "NET.14"
+extended_by = ["AGT.20"]
+required_from = "G5"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "NET.14/AGT.20 M13 portable authority consensus and effect accounting"
+bead = "fos-03bvo"
+
+[[invariants]]
+id = "FOS-INV-49"
+class = "security"
+owner = "NET.05"
+extended_by = ["NET.06", "VMM.02"]
+required_from = "G2"
+checker = "fos_nucleus_region::egress_broker::EgressBroker::dispatch_http"
+embedding = "Simulated"
+first_subject = "NET.05/NET.06 per-zone synthetic DNS and authenticated egress accept"
+checker_source = "crates/nucleus/fos-nucleus-region/src/egress_broker.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/net06.rs#fos_bhb2_substituted_zone_generation_rejected_without_contacting_endpoint"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-51"
+class = "safety"
+owner = "RUN.13"
+extended_by = ["RUN.14", "RUN.15"]
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "RUN.13 M14 pool admission, private staging and single publication"
+bead = "fos-jm37g"
+
+[[invariants]]
+id = "FOS-INV-52"
+class = "security"
+owner = "NET.15"
+extended_by = ["RUN.13", "HST.06", "HST.07", "RUN.15"]
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "NET.15/RUN.13 per-attempt grants, owner reserves and settlement"
+bead = "fos-dettk"
+
+[[invariants]]
+id = "FOS-INV-53"
+class = "security"
+owner = "AGT.10"
+extended_by = ["AGT.22", "AGT.24", "AGT.25"]
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "AGT.10/AGT.22 M15 memory scope-before-selection and revocation fence"
+bead = "fos-jaad8"
+
+[[invariants]]
+id = "FOS-INV-54"
+class = "safety"
+owner = "AGT.21"
+extended_by = ["AGT.22", "AGT.23", "AGT.25"]
+required_from = "G3"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "AGT.21/AGT.22 typed citations, proof lookup and advisory-only integration"
+bead = "fos-pznmi"
+
+[[invariants]]
+id = "FOS-INV-55"
+class = "safety"
+owner = "NUC.24"
+extended_by = ["UIX.15", "UIX.04", "AGT.26", "UIX.17"]
+required_from = "G2"
+checker = "fos_nucleus_region::pty_custody::PtyCustody::enqueue_input"
+embedding = "Simulated"
+first_subject = "NUC.24 single control generation and guarded PTY input admission"
+checker_source = "crates/nucleus/fos-nucleus-region/src/pty_custody.rs"
+seeded_violation = "crates/nucleus/fos-nucleus-region/tests/nuc24.rs#fos_oc23_foreground_change_between_auth_and_enqueue_admits_zero_stale_bytes"
+seeded_violation_pass = false
+
+[[invariants]]
+id = "FOS-INV-56"
+class = "security"
+owner = "UIX.15"
+extended_by = ["UIX.04", "AGT.26", "UIX.16", "UIX.17"]
+required_from = "G2"
+checker = "missing"
+embedding = "Simulated"
+first_subject = "UIX.15/UIX.04 M16/S23 projection before composition and hidden-pane differential"
+bead = "fos-nmka"

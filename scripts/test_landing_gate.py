@@ -418,7 +418,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(len(builds), 2)
 
     def test_registry_cli_requires_current_complete_events(self):
-        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 42)
+        self.assertEqual(len(set(case for case, _, _ in gate.GOV02_CASES)), 48)
         base = "9" * 40
         run = "00000000-1111-2222-3333-444444444444"
         common = dict(tree=base, run=run, embedding="Static",
@@ -432,7 +432,7 @@ class Landing(unittest.TestCase):
                  diagnostic=gate.gov02_diagnostic(code, fields))
             for i, (case, code, fields) in enumerate(gate.GOV02_CASES, 1)
         ]
-        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=42, passed=42,
+        summary = dict(common, attempt="fos-gov02-e2e-fixture", expected=48, passed=48,
                        failed=[], unrun=[], duplicates=[], foreign=[], events="events.jsonl")
 
         def judge(rows, terminal=summary):
@@ -1898,8 +1898,8 @@ class Landing(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             gate.gov02.diagnostic(code, fields),
-            "registry-check status=passed invariants=8 allowlist=16 ledger_sites=2 "
-            "models=2 abi_paths=4 unsafe_sites=2 edges=4 claims=unrequested",
+            "registry-check status=passed invariants=57 allowlist=16 ledger_sites=2 "
+            "models=22 abi_paths=4 unsafe_sites=2 edges=4 claims=unrequested",
         )
         code, fields = by_case["fn3-omitted-compiled-unsafe-site"]
         self.assertEqual(code, 1)
@@ -1921,7 +1921,7 @@ class Landing(unittest.TestCase):
     def test_gov02_attempt_inputs_overlay_and_incomplete_evidence(self):
         run = "cf38b934-d853-44c9-8390-baea7f455184"
         inputs = gate.gov02_fixtures.fixture_digests(run)
-        self.assertEqual(len(inputs), 42)
+        self.assertEqual(len(inputs), 48)
         self.assertEqual(inputs, gate.gov02_fixtures.fixture_digests(run))
         self.assertNotEqual(
             inputs["fn3-omitted-compiled-unsafe-site"],
@@ -2022,8 +2022,8 @@ class Landing(unittest.TestCase):
             attempt=attempt,
             tree=base,
             embedding="Static",
-            expected=42,
-            passed=42,
+            expected=48,
+            passed=48,
             failed=[],
             unrun=[],
             duplicates=[],
@@ -3363,7 +3363,7 @@ class Landing(unittest.TestCase):
         self.assertEqual(lanes["GOV.09 G2 GenMC verification"]["checker"], "gov09-g2")
         self.assertEqual(len(lanes["GOV.09 G2 GenMC verification"]["cases"]), 16)
         self.assertEqual(lanes["GOV.02 registries and unsafe ledger"]["checker"], "gov02")
-        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 42)
+        self.assertEqual(len(lanes["GOV.02 registries and unsafe ledger"]["cases"]), 48)
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["checker"], "agt01")
         self.assertEqual(lanes["AGT.01 Nerve surfaces"]["embedding"], "Hosted+Contract")
         self.assertEqual(len(lanes["AGT.01 Nerve surfaces"]["cases"]), 23)

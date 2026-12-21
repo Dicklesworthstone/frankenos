@@ -734,8 +734,16 @@ def main() -> int:
             targets,
             unrun,
             commit=args.commit,
-            invariant_count=len(inv_data.get("invariants", [])),
-            model_count=len(proof_data.get("models", [])),
+            invariant_count=sum(
+                1
+                for row in inv_data.get("invariants", [])
+                if isinstance(row, dict) and row.get("required_from") == "G0"
+            ),
+            model_count=sum(
+                1
+                for row in proof_data.get("models", [])
+                if isinstance(row, dict) and row.get("due_gate") == "G0"
+            ),
             summary=summary,
             lanes=lanes,
             tree=tree,
