@@ -253,6 +253,14 @@ def _detect_prerequisite_cycles(
         if not isinstance(row, dict):
             continue
         node = str(row.get("row_id") or f"{row.get('row_kind')}:{row.get('subject_id')}:{row.get('target')}")
+        if node in self_tokens:
+            findings.append({
+                "code": "CIRCULAR_VERDICT_PREREQUISITE",
+                "subject": node,
+                "prerequisite": node,
+                "detail": f"evidence row masquerades as own report/verdict {node!r}",
+            })
+            continue
         prereqs = row.get("prerequisites")
         if prereqs is None:
             prereqs = []
@@ -336,7 +344,12 @@ def evaluate_g3_qualification(
     candidate_tree = str(bundle.get("candidate_tree") or "")
     report_id = str(bundle.get("report_id") or "")
     evidence_class = str(bundle.get("evidence_class") or "Simulated")
-    is_fixture_signer = all(k == DEFAULT_FIXTURE_HMAC_KEY_ID for k in active_keys)
+    rows_raw = bundle.get("evidence_rows") if isinstance(bundle.get("evidence_rows"), list) else []
+    used_fixture_key = any(
+        isinstance(r, dict) and r.get("signer_key_id") == DEFAULT_FIXTURE_HMAC_KEY_ID
+        for r in rows_raw
+    )
+    is_fixture_signer = all(k == DEFAULT_FIXTURE_HMAC_KEY_ID for k in active_keys) or used_fixture_key
     synthetic = bundle.get("synthetic") is True or evidence_class == "Simulated" or is_fixture_signer
     replay_cmd = f"python3 -IB scripts/check_rel07.py qualify --bundle <redacted:{report_id or 'rel07'}>"
 
@@ -756,7 +769,20 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(out, indent=2, sort_keys=True))
             return 2
-        bundle = json.loads(bpath.read_text(encoding="utf-8"))
+        try:
+            bundle = json.loads(bpath.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            out = {
+                "schema": "fos.rel07.qualification_report.v1",
+                "status": "failed",
+                "code": "MALFORMED_QUALIFICATION_BUNDLE",
+                "detail": f"unreadable or invalid JSON bundle: {exc}",
+                "promotion_eligible": False,
+                "qualifies_v1_0_release": False,
+                "evidence_class": "Simulated",
+            }
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 1
     else:
         bundle = build_clean_fixture_bundle()
         if args.mutate == "drop-invariant":

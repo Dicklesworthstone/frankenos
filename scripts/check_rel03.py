@@ -1774,11 +1774,12 @@ def verify_candidate_consumers(
             deliverable_rows.append({"role": role, "platform": spec["platform"], "status": "failed", "reason": "missing_consumed_path"})
             continue
         expected_file = (bundle_resolved / role).resolve()
+        raw_path_obj = Path(consumed_path_raw)
         try:
-            consumed_resolved = Path(consumed_path_raw).resolve()
+            consumed_resolved = raw_path_obj.resolve()
         except OSError:
             consumed_resolved = Path("/__invalid__")
-        if consumed_resolved != expected_file:
+        if raw_path_obj.is_symlink() or consumed_resolved != expected_file:
             mismatches.append({
                 "code": "ConsumerPathOutsideBundle",
                 "role": role,
@@ -1904,11 +1905,22 @@ def main() -> int:
             if not cpath.is_file():
                 res = {"status": "did-not-run", "error_code": "MissingConsumerReceiptsFile", "published": False, "qualified_production_release": False}
             else:
-                res = verify_candidate_consumers(
-                    Path(args.bundle),
-                    json.loads(cpath.read_text(encoding="utf-8")),
-                    fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
-                )
+                try:
+                    c_payload = json.loads(cpath.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    res = {
+                        "status": "failed",
+                        "error_code": "MalformedConsumerReceipts",
+                        "detail": str(exc),
+                        "published": False,
+                        "qualified_production_release": False,
+                    }
+                else:
+                    res = verify_candidate_consumers(
+                        Path(args.bundle),
+                        c_payload,
+                        fos_image_bin=Path(args.fos_image_bin) if args.fos_image_bin else None,
+                    )
         else:
             res = verify_candidate_release(
                 Path(args.bundle),

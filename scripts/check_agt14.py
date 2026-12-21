@@ -3125,11 +3125,22 @@ def main(argv: list[str] | None = None) -> int:
                 "qualifies_live_model_g3": False,
             }
         else:
-            bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
-            res = judge_observed_g1_baseline(
-                bundle_doc,
-                require_live_model=(not args.allow_simulated),
-            )
+            try:
+                bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                res = {
+                    "status": "failed",
+                    "code": "MALFORMED_G1_BUNDLE",
+                    "evidence_class": "Simulated",
+                    "qualifies_g1_baseline": False,
+                    "g1_exit_hold_released": False,
+                    "qualifies_live_model_g3": False,
+                }
+            else:
+                res = judge_observed_g1_baseline(
+                    bundle_doc,
+                    require_live_model=(not args.allow_simulated),
+                )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
     elif args.cmd == "evaluate-g3":
@@ -3143,11 +3154,20 @@ def main(argv: list[str] | None = None) -> int:
                     "evidence_class": "Simulated",
                 }
             else:
-                bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
-                res = adjudicate_observed_g3_bundle(
-                    bundle_doc,
-                    require_live_observed=(args.mode == "live-g3"),
-                )
+                try:
+                    bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    res = {
+                        "status": "failed",
+                        "code": "MALFORMED_OBSERVED_BUNDLE",
+                        "qualifies_live_model_g3": False,
+                        "evidence_class": "Simulated",
+                    }
+                else:
+                    res = adjudicate_observed_g3_bundle(
+                        bundle_doc,
+                        require_live_observed=(args.mode == "live-g3"),
+                    )
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
         suite = default_g3_suite()
