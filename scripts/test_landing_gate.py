@@ -1107,11 +1107,15 @@ class Landing(unittest.TestCase):
                 self.assertEqual(gate.python_controls(base_fix, old_log), gate.PASS)
 
                 # Adding an authentic new test updates digest + cases and invalidates the old log.
+                anchor = '\nif __name__ == "__main__":'
+                self.assertIn(anchor, graft_src)
+                new_method = (
+                    "\n    def test_authentic_new_graft_control(self):\n"
+                    "        '''New control added after saved report.'''\n"
+                    "        self.assertTrue(True)\n"
+                )
                 copied.write_text(
-                    graft_src
-                    + "\n    def test_authentic_new_graft_control(self):\n"
-                    + "        '''New control added after saved report.'''\n"
-                    + "        self.assertTrue(True)\n",
+                    graft_src.replace(anchor, new_method + anchor, 1),
                     encoding="utf-8",
                 )
                 new_fix = gate.freeze_python()["graft-spec"]
