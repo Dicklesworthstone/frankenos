@@ -44,7 +44,7 @@ pub enum RouteError {
     Overlap,
     /// No instance is ready to take a request.
     NotReady,
-    /// Not the instance that is ready now.
+    /// A different run's identity or supervisor snapshot.
     StaleInstance,
     /// The instance is suspended.
     Paused,
@@ -156,6 +156,10 @@ impl ServiceRoute {
         })
     }
 
+    pub const fn service_id(&self) -> u64 {
+        self.service
+    }
+
     /// `init` started a run of the service, which is in `region`. It takes no
     /// request yet.
     pub fn start(&mut self, slot: &ServiceSlot, region: RegionId) -> Result<Instance, RouteError> {
@@ -165,13 +169,21 @@ impl ServiceRoute {
             || region == ROOT_REGION
             || slot.active_instances != 1
             || slot.active_region_id == 0
-            || old.is_some_and(|old| old.region == region || old.token == slot.active_region_id)
+            // RegionRuntime appends children. Intervening services can
+            // consume IDs, but a retired child cannot become fresh again.
+            || old.is_some_and(|old| region <= old.region)
         {
             return Err(RouteError::Overlap);
         }
         let generation = old.map_or(0, |old| old.generation).checked_add(1);
+        if generation != Some(slot.start_count)
+            || slot.retired_region_id != old.map_or(0, |old| old.token)
+            || old.is_some_and(|old| slot.active_region_id <= old.token)
+        {
+            return Err(RouteError::StaleInstance);
+        }
         let instance = Instance {
-            generation: generation.ok_or(RouteError::Overlap)?,
+            generation: slot.start_count,
             token: slot.active_region_id,
             region,
         };
@@ -187,7 +199,8 @@ impl ServiceRoute {
         if self.phase != Phase::Starting {
             return Err(RouteError::Supervisor);
         }
-        if self.instance.map(|run| run.token) != Some(slot.active_region_id) {
+        if slot.active_instances != 1 || !self.matches_run(slot.start_count, slot.active_region_id)
+        {
             return Err(RouteError::StaleInstance);
         }
         self.phase = Phase::Ready { paused: false };
@@ -307,6 +320,12 @@ impl ServiceRoute {
         if !gone || slot.manifest.service_id != self.service || self.phase != Phase::Draining {
             return Err(RouteError::Supervisor);
         }
+        if slot.active_instances != 0
+            || slot.active_region_id != 0
+            || !self.matches_run(slot.start_count, slot.retired_region_id)
+        {
+            return Err(RouteError::StaleInstance);
+        }
         self.phase = Phase::Closed;
         self.record(RouteEventKind::Closed, None);
         Ok(())
@@ -349,6 +368,11 @@ impl ServiceRoute {
         (slot.manifest.service_id == self.service && slot.state == state)
             .then_some(())
             .ok_or(RouteError::Supervisor)
+    }
+
+    fn matches_run(&self, generation: u32, token: u64) -> bool {
+        self.instance
+            .is_some_and(|run| run.generation == generation && run.token == token)
     }
 
     /// `by` is the instance that takes requests, and is not suspended.

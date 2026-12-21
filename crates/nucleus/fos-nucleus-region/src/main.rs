@@ -78,6 +78,7 @@ use fos_nucleus_region::ring::{
     CompletionRing, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState, RingError,
     RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp, ring_distance, ring_slot,
 };
+use fos_nucleus_region::service_route::{Ended, Instance, RequestEnd, RouteError, ServiceRoute};
 use fos_nucleus_region::vfs::{NodeKind, PosixCred, ProbeState, VfsError, VfsRuntime};
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MAX_GPU_SG_PAGES, MsixWindow, TransportMode,
@@ -13477,11 +13478,22 @@ struct FbService {
     generation: u32,
 }
 
+impl FbService {
+    fn instance(self) -> Instance {
+        Instance {
+            generation: self.generation,
+            token: self.slot,
+            region: self.region,
+        }
+    }
+}
+
 struct FbLab<'a> {
     boot: &'a str,
     fault: &'a str,
     alloc: AllocBudget,
     sup: InitSupervisor,
+    route: ServiceRoute,
     regions: RegionRuntime,
     ipc: IpcRuntime,
     disk: BlockDeviceRuntime,
@@ -13618,19 +13630,32 @@ impl FbLab<'_> {
         }
         .map_err(fb_err)?;
         self.serial.push("FOS_SVC_START");
+        if id == self.route.service_id() {
+            let starting = self.sup.service_slot(id).ok_or("missing starting slot")?;
+            self.route.start(&starting, region).map_err(fb_err)?;
+            if self.route.serving().is_some() {
+                return Err("route ready before supervisor".into());
+            }
+        }
         let tick = self.tick();
         self.sup
             .signal_ready(id, tick, &mut self.alloc)
             .map_err(fb_err)?;
-        let generation = self.sup.service_slot(id).ok_or("service slot")?.start_count;
+        let ready = self.sup.service_slot(id).ok_or("service slot")?;
         let service = FbService {
             name,
             id,
             slot,
             region,
-            generation,
+            generation: ready.start_count,
         };
         self.require_ready(service)?;
+        if id == self.route.service_id() {
+            self.route.ready(&ready).map_err(fb_err)?;
+            if self.route.serving() != Some(service.instance()) {
+                return Err("route and funded service disagree".into());
+            }
+        }
         self.lifecycle(service, AuditEventKind::ServiceReady)?;
         self.serial.push(if restart.is_some() {
             "FOS_SVC_RESTART"
@@ -13866,6 +13891,7 @@ impl FbLab<'_> {
         owner: FbService,
         volume: VolumeCapability,
         nonce: &str,
+        predecessor: Option<FbService>,
     ) -> Result<FbRound, String> {
         self.require_ready(client)?;
         self.require_ready(owner)?;
@@ -13939,10 +13965,26 @@ impl FbLab<'_> {
             .ipc
             .create_channel(caller, server, 1, 512, 0, &mut self.alloc)
             .map_err(fb_err)?;
+        let run = owner.instance();
+        self.route.pause(run, true).map_err(fb_err)?;
+        let pending = self.route.submit(client.region).map_err(fb_err)?;
         let (call, path) = self
             .ipc
             .channel_call(send, body.as_slice(), &[], DEADLINE_NEVER, &mut self.alloc)
             .map_err(fb_err)?;
+        if self.route.receive(run, pending) != Err(RouteError::Paused)
+            || self.route.waiting() != Some(pending)
+            || self.ipc.call_terminal(call).map_err(fb_err)?.is_some()
+        {
+            return Err("delivery while the service was paused".into());
+        }
+        self.route.pause(run, false).map_err(fb_err)?;
+        if let Some(old) = predecessor
+            && self.route.receive(old.instance(), pending) != Err(RouteError::StaleInstance)
+        {
+            return Err("retired instance could take a fresh request".into());
+        }
+        self.route.receive(run, pending).map_err(fb_err)?;
         let msg = self
             .ipc
             .channel_receive(receive, &mut self.alloc)
@@ -13972,11 +14014,14 @@ impl FbLab<'_> {
             .ipc
             .cx_exit_suspend(server, activation)
             .map_err(fb_err)?;
+        self.route.pause(run, true).map_err(fb_err)?;
         // A client cannot manufacture its own success while the server is parked.
-        if self
-            .ipc
-            .channel_reply(caller, token, body.as_slice(), &[], &mut self.alloc)
-            != Err(ChannelError::ReplyTokenNotOwned)
+        if self.route.dispatch(run, pending) != Err(RouteError::Paused)
+            || self.route.reply(run, pending) != Err(RouteError::Paused)
+            || self
+                .ipc
+                .channel_reply(caller, token, body.as_slice(), &[], &mut self.alloc)
+                != Err(ChannelError::ReplyTokenNotOwned)
             || self.ipc.call_terminal(call).map_err(fb_err)?.is_some()
             || self.ipc.region_guest_count(client.region) != 0
             || self
@@ -13995,6 +14040,7 @@ impl FbLab<'_> {
         if resumed == cookie || self.ipc.region_guest_count(client.region) != 1 {
             return Err("activation did not resume exclusively".into());
         }
+        self.route.pause(run, false).map_err(fb_err)?;
         let entered = self.tick();
         self.ipc
             .charge_work(server, 6, 1, &mut self.alloc)
@@ -14013,6 +14059,7 @@ impl FbLab<'_> {
                 &mut self.alloc,
             )
             .map_err(fb_err)?;
+        self.route.dispatch(run, pending).map_err(fb_err)?;
         let (write, frontier, cut, reply) = self.persist(owner, volume, msg.payload.as_slice())?;
         let reopen = self.tick();
         let client_io = format!(
@@ -14023,6 +14070,7 @@ impl FbLab<'_> {
             self.ipc
                 .cx_exit_suspend(server, activation)
                 .map_err(fb_err)?;
+            self.route.pause(run, true).map_err(fb_err)?;
             let parked = self.tick();
             let tick = self.tick();
             let slot = self
@@ -14031,8 +14079,17 @@ impl FbLab<'_> {
                 .map_err(fb_err)?;
             self.lifecycle(owner, AuditEventKind::ServiceFault)?;
             self.serial.push("FOS_SVC_STOP");
+            // IPC failed, but the device may already have done the work.
+            let ends = self.route.stop(run).map_err(fb_err)?;
+            let expected = Ended {
+                id: pending,
+                client: client.region,
+                end: RequestEnd::Uncertain,
+            };
             let settled = self.ipc.close_endpoint(receive, true).map_err(fb_err)?;
             if slot != owner.slot
+                || !ends.into_iter().flatten().eq([expected])
+                || self.route.reply(run, pending) != Err(RouteError::NotReady)
                 || settled != 1
                 || self.ipc.call_terminal(call).map_err(fb_err)?
                     != Some(&CallTerminal::ServerPanicked)
@@ -14062,6 +14119,9 @@ impl FbLab<'_> {
         }
 
         self.require_ready(owner)?;
+        if self.route.reply(run, pending).map_err(fb_err)? != client.region {
+            return Err("wrong reply destination".into());
+        }
         self.ipc
             .channel_reply(server, token, &reply, &[], &mut self.alloc)
             .map_err(fb_err)?;
@@ -14168,7 +14228,18 @@ impl FbLab<'_> {
             .complete_region_closure(old.id, old.slot, tick, &mut self.alloc)
             .map_err(fb_err)?;
         self.lifecycle(old, AuditEventKind::RegionClosed)?;
+        self.route
+            .closed(&self.sup.service_slot(old.id).ok_or("closed slot")?)
+            .map_err(fb_err)?;
         Ok(earliest)
+    }
+
+    fn stop_after_calls(&mut self, owner: FbService) -> Result<(), String> {
+        let ends = self.route.stop(owner.instance()).map_err(fb_err)?;
+        if ends.iter().any(Option::is_some) {
+            return Err("unexpected outstanding route request".into());
+        }
+        Ok(())
     }
 
     fn shutdown(&mut self, services: [FbService; 4]) -> Result<u64, String> {
@@ -14185,11 +14256,18 @@ impl FbLab<'_> {
                 self.close_predecessor(service)?;
             } else {
                 self.require_ready(service)?;
+                if service.id == self.route.service_id() {
+                    self.stop_after_calls(service)?;
+                }
                 self.close_region(service)?;
                 let tick = self.tick();
                 self.sup
                     .stop_service(service.id, tick, &mut self.alloc)
                     .map_err(fb_err)?;
+                if service.id == self.route.service_id() {
+                    let stopped = self.sup.service_slot(service.id).ok_or("stopped slot")?;
+                    self.route.closed(&stopped).map_err(fb_err)?;
+                }
             }
             if self
                 .sup
@@ -14205,7 +14283,10 @@ impl FbLab<'_> {
         self.sup.verify_invariants().map_err(fb_err)?;
         let census = self.regions.census();
         let root = self.account(ROOT_REGION)?;
-        if census.live_regions != 1
+        if self.route.open_requests() != 0
+            || self.route.serving().is_some()
+            || self.route.lost_events() != 0
+            || census.live_regions != 1
             || census.active_guests != 0
             || census.live_handles != 0
             || census.reserved_obligations != 0
@@ -14365,11 +14446,13 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     }
     let regions = RegionRuntime::new_cost(64, granule, &mut alloc).map_err(fb_err)?;
     let disk = BlockDeviceRuntime::try_new(1, 1, 32, 2, &mut alloc).map_err(fb_err)?;
+    let route = ServiceRoute::new(2, &mut alloc).map_err(fb_err)?;
     let mut lab = FbLab {
         boot: &boot_id,
         fault: &fault,
         alloc,
         sup,
+        route,
         regions,
         disk,
         ipc: IpcRuntime::new(1),
@@ -14399,7 +14482,7 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     };
     let first_volume = lab.volume(Some(old))?;
     let before_dispatch = lab.ipc.dispatch_trace().len();
-    let first = lab.round(client, caller, old, first_volume, &nonce1)?;
+    let first = lab.round(client, caller, old, first_volume, &nonce1, None)?;
     let Some(receipt) = first.receipt else {
         // A stop without a replacement still has a real predecessor. Keep
         // that binding so the judge can join the receive to its owner.
@@ -14433,6 +14516,10 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
         return Err("fault stopped another service".into());
     }
     lab.lifecycle(old, AuditEventKind::ServiceFault)?;
+    lab.stop_after_calls(old)?;
+    if lab.route.submit(client.region) != Err(RouteError::NotReady) {
+        return Err("request accepted during predecessor drain".into());
+    }
     lab.serial.push("FOS_SVC_STOP");
     let prior_echoes = lab.echoes;
     lab.retire_call(&receipt, true)?;
@@ -14484,7 +14571,7 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     // Count actual dispatches across the stop, separately from the single
     // terminal decision. A replay could have its own well-paired call.
     let dispatches = lab.ipc.dispatch_trace().len() - before_dispatch;
-    let second = lab.round(client, caller, new, second_volume, &nonce2)?;
+    let second = lab.round(client, caller, new, second_volume, &nonce2, Some(old))?;
     let second_receipt = second.receipt.ok_or("incomplete second call")?;
     lab.retire_call(&second_receipt, false)?;
     let preserved = matches!(

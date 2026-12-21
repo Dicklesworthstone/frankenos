@@ -218,6 +218,8 @@ pub struct ServiceSlot {
     pub manifest: ServiceManifest,
     pub state: ServiceLifecycle,
     pub active_region_id: u64,
+    /// Evidence for the most recent completed stop, never an active grant.
+    pub(crate) retired_region_id: u64,
     pub active_instances: u32,
     pub granted_rights_mask: u64,
     pub start_count: u32,
@@ -362,6 +364,7 @@ impl InitSupervisor {
                     manifest,
                     state: ServiceLifecycle::Stopped,
                     active_region_id: 0,
+                    retired_region_id: 0,
                     active_instances: 0,
                     granted_rights_mask: 0,
                     start_count: 0,
@@ -683,6 +686,7 @@ impl InitSupervisor {
         }
 
         let region_id = self.next_region_id;
+        let (next_id, starts) = self.next_run_counters(&slot)?;
         let _ = self.emit_audit(
             now_tick,
             service_id,
@@ -691,7 +695,7 @@ impl InitSupervisor {
             slot.manifest.pinned_boot_chain,
             budget,
         )?;
-        self.next_region_id += 1;
+        self.next_region_id = next_id;
 
         let granted = slot.manifest.capability_rights_mask & self.root_rights_mask;
         if let Some(sm) = self.services.get_mut(pos) {
@@ -699,13 +703,26 @@ impl InitSupervisor {
             sm.active_region_id = region_id;
             sm.active_instances = 1;
             sm.granted_rights_mask = granted;
-            sm.start_count += 1;
+            sm.start_count = starts;
             sm.last_start_tick = now_tick;
             if sm.active_instances > sm.max_concurrent_instances {
                 sm.max_concurrent_instances = sm.active_instances;
             }
         }
         Ok(region_id)
+    }
+
+    /// Check both counters before publishing either start audit record.
+    fn next_run_counters(&self, slot: &ServiceSlot) -> Result<(u64, u32), InitError> {
+        let next_id = self
+            .next_region_id
+            .checked_add(1)
+            .ok_or(InitError::InvalidStateTransition)?;
+        let starts = slot
+            .start_count
+            .checked_add(1)
+            .ok_or(InitError::InvalidStateTransition)?;
+        Ok((next_id, starts))
     }
 
     /// Signal readiness on the supervision channel (`§17.3`).
@@ -767,6 +784,7 @@ impl InitSupervisor {
         if let Some(sm) = self.services.get_mut(pos) {
             sm.state = ServiceLifecycle::Stopped;
             sm.active_instances = 0;
+            sm.retired_region_id = slot.active_region_id;
             sm.active_region_id = 0;
         }
         Ok(())
@@ -856,6 +874,7 @@ impl InitSupervisor {
         if let Some(sm) = self.services.get_mut(pos) {
             sm.state = ServiceLifecycle::Closed;
             sm.active_instances = 0;
+            sm.retired_region_id = region_id;
             sm.active_region_id = 0;
             sm.next_restart_earliest_tick = earliest;
         }
@@ -934,6 +953,7 @@ impl InitSupervisor {
         }
 
         let new_region_id = self.next_region_id;
+        let (next_id, starts) = self.next_run_counters(&slot)?;
         // Atomically verify headroom for BOTH prerequisite grant re-derivation AND exec audit records
         // before emitting either, so partial audit records cannot leak on exhaustion!
         let ord_free = self.ordinary_capacity.saturating_sub(self.ordinary_used);
@@ -983,7 +1003,7 @@ impl InitSupervisor {
             slot.manifest.pinned_boot_chain,
             budget,
         )?;
-        self.next_region_id += 1;
+        self.next_region_id = next_id;
 
         let granted = slot.manifest.capability_rights_mask & self.root_rights_mask;
         if let Some(sm) = self.services.get_mut(pos) {
@@ -991,7 +1011,7 @@ impl InitSupervisor {
             sm.active_region_id = new_region_id;
             sm.active_instances = 1;
             sm.granted_rights_mask = granted;
-            sm.start_count += 1;
+            sm.start_count = starts;
             sm.restart_count += 1;
             sm.window_start_tick = new_window_start;
             sm.restarts_in_window = new_restarts_in_window;

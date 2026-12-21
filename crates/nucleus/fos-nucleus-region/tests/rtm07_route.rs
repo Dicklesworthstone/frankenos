@@ -366,6 +366,42 @@ fn a_delayed_close_cannot_retire_the_current_run() {
 }
 
 #[test]
+fn matching_generation_alone_cannot_close_or_replace_a_run() {
+    let mut boot = Boot::new(6);
+    let mut other = Boot::new(7);
+    let mut route = ServiceRoute::new(SERVICE, &mut AllocBudget::unlimited()).unwrap();
+    let region = boot.carve();
+    let run = route.start(&boot.start(SERVICE), region).unwrap();
+    route.stop(run).unwrap();
+    boot.fault(SERVICE);
+    let closed = boot.closed(SERVICE, region);
+
+    // The same per-service start count, but another service started first.
+    other.start(OTHER);
+    let elsewhere = other.carve();
+    let different = other.start(SERVICE);
+    assert_eq!(different.start_count, run.generation);
+    assert_ne!(different.active_region_id, run.token);
+    other.fault(SERVICE);
+    let wrong_close = other.closed(SERVICE, elsewhere);
+    let before = route.events().to_vec();
+    assert_eq!(route.closed(&wrong_close), Err(RouteError::StaleInstance));
+    assert_eq!(route.events(), before);
+    route.closed(&closed).unwrap();
+
+    let next = boot.carve();
+    let before = route.events().to_vec();
+    let wrong_start = other.start(SERVICE);
+    assert_eq!(
+        route.start(&wrong_start, next),
+        Err(RouteError::StaleInstance)
+    );
+    assert_eq!(route.events(), before);
+    let replacement = route.start(&boot.start(SERVICE), next).unwrap();
+    assert_eq!(replacement.generation, 2);
+}
+
+#[test]
 fn neither_an_old_start_nor_an_old_child_can_return_after_two_stops() {
     let mut boot = Boot::new(5);
     let mut route = ServiceRoute::new(SERVICE, &mut AllocBudget::unlimited()).unwrap();
@@ -393,6 +429,23 @@ fn neither_an_old_start_nor_an_old_child_can_return_after_two_stops() {
     let fresh = route.submit(client).unwrap();
     route.receive(run, fresh).unwrap();
     assert_eq!(route.reply(run, fresh), Ok(client));
+}
+
+#[test]
+fn first_breath_runs_the_supervised_route_across_all_simulated_profiles() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_fos-nucleus-region"))
+        .args(["first-breath", "--self-test"])
+        .current_dir(root)
+        .output()
+        .expect("run the First Breath simulator and correlator");
+    assert!(
+        out.status.success(),
+        "First Breath matrix ({}):\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }
 
 /// A defect the campaign must notice.
