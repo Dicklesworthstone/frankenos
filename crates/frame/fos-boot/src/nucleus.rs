@@ -791,22 +791,30 @@ fn read_os_release_from_bootfs(
     Ok(Some(out))
 }
 
+type ReadInitResult = Option<(Vec<u8>, [u8; 32], [u8; 32])>;
+
 #[inline(never)]
 fn read_init_from_bootfs(
     archive: &mut BootfsArchive,
     bootfs: &[u8],
+    arch: crate::kernel::Architecture,
     budget: &mut AllocBudget,
-) -> Result<Vec<u8>, &'static str> {
-    use fos_nucleus_region::bootfs::{MODE_EXEC, MODE_READ};
+) -> Result<ReadInitResult, &'static str> {
+    use fos_kernel_crypto::blake3;
+    use fos_kernel_crypto::sha256::{ct_eq, sha256};
+    use fos_nucleus_region::bootfs::{BootfsError, MODE_EXEC, MODE_READ};
 
-    let init = archive
-        .open_sealed("/sbin/init", budget)
-        .map_err(|_| "raw_init")?;
+    let init = match archive.open_sealed("/sbin/init", budget) {
+        Ok(file) => file,
+        Err(BootfsError::FileNotFound) => return Ok(None),
+        Err(_) => return Err("raw_init"),
+    };
     let len = usize::try_from(init.body_len).map_err(|_| "raw_init")?;
     if init.mode != MODE_READ | MODE_EXEC
+        || len == 0
         || init.page_count == 0
         || init.page_count > SEALED_INIT_PAGES
-        || len > init.page_count as usize * BOOTFS_PAGE_SIZE
+        || len.div_ceil(BOOTFS_PAGE_SIZE) != init.page_count as usize
     {
         return Err("raw_init");
     }
@@ -815,19 +823,126 @@ fn read_init_from_bootfs(
     bytes
         .try_reserve_exact(init.page_count as usize * BOOTFS_PAGE_SIZE)
         .map_err(|_| "raw_budget")?;
+    let mut page_hashes = [0u8; SEALED_INIT_PAGES as usize * 32];
     for index in 0..init.page_count {
         let page = archive
             .fault_page_from_image(&init, index, bootfs, budget)
             .map_err(|_| "raw_init")?;
+        let hash = blake3::hash(&page);
+        let off = index as usize * 32;
+        page_hashes[off..off + 32].copy_from_slice(&hash);
         bytes.extend_from_slice(&page);
     }
+    if bytes[len..].iter().any(|&b| b != 0) {
+        return Err("raw_init");
+    }
+    let artifact_digest = if init.page_count == 1 {
+        let mut single = [0u8; 32];
+        single.copy_from_slice(&page_hashes[..32]);
+        single
+    } else {
+        blake3::hash(&page_hashes[..init.page_count as usize * 32])
+    };
+    if !ct_eq(&artifact_digest, &init.file_hash) {
+        return Err("raw_init");
+    }
     bytes.truncate(len);
-    Ok(bytes)
+    let expected_machine: u16 = match arch {
+        crate::kernel::Architecture::X86_64 => 62,
+        crate::kernel::Architecture::Aarch64 => 183,
+    };
+    if len < 64
+        || &bytes[0..4] != b"\x7fELF"
+        || bytes[4] != 2
+        || bytes[5] != 1
+        || u16::from_le_bytes([bytes[18], bytes[19]]) != expected_machine
+    {
+        return Err("raw_init");
+    }
+    let digest = sha256(&bytes);
+    Ok(Some((bytes, digest, artifact_digest)))
+}
+
+struct ManifestBuf {
+    buf: [u8; 320],
+    len: usize,
+}
+
+impl core::fmt::Write for ManifestBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Enforce the sealed `/boot/manifests/init.toml` descriptor against the
+/// running architecture and the verified `/sbin/init` object (`fos-axctx`).
+#[inline(never)]
+fn verify_init_manifest(
+    archive: &mut BootfsArchive,
+    bootfs: &[u8],
+    arch: crate::kernel::Architecture,
+    init_meta: Option<(usize, [u8; 32], [u8; 32])>,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    use core::fmt::Write as _;
+    use fos_nucleus_region::bootfs::MODE_READ;
+
+    let arch_name = match arch {
+        crate::kernel::Architecture::X86_64 => "x86_64",
+        crate::kernel::Architecture::Aarch64 => "aarch64",
+    };
+    let mut expected = ManifestBuf {
+        buf: [0u8; 320],
+        len: 0,
+    };
+    write!(
+        expected,
+        "service = \"init\"\narch = \"{arch_name}\"\nsealed = true\n"
+    )
+    .map_err(|_| "raw_init")?;
+    if let Some((byte_len, sha, artifact)) = init_meta {
+        write!(
+            expected,
+            "path = \"/sbin/init\"\nsize = {byte_len}\nsha256 = \""
+        )
+        .map_err(|_| "raw_init")?;
+        for b in sha {
+            write!(expected, "{b:02x}").map_err(|_| "raw_init")?;
+        }
+        write!(expected, "\"\nartifact_digest = \"").map_err(|_| "raw_init")?;
+        for b in artifact {
+            write!(expected, "{b:02x}").map_err(|_| "raw_init")?;
+        }
+        writeln!(expected, "\"").map_err(|_| "raw_init")?;
+    }
+    let manifest = archive
+        .open_sealed("/boot/manifests/init.toml", budget)
+        .map_err(|_| "raw_init")?;
+    if manifest.mode != MODE_READ
+        || manifest.page_count != 1
+        || manifest.body_len != expected.len as u64
+    {
+        return Err("raw_init");
+    }
+    let page = archive
+        .fault_page_from_image(&manifest, 0, bootfs, budget)
+        .map_err(|_| "raw_init")?;
+    if page[expected.len..].iter().any(|&b| b != 0)
+        || page[..expected.len] != expected.buf[..expected.len]
+    {
+        return Err("raw_init");
+    }
+    Ok(())
 }
 
 #[inline(never)]
 fn verify_slot_bootfs_and_init(
     selected: CommittedSlot<'_>,
+    arch: crate::kernel::Architecture,
     authority: crate::cold::Authority,
     budget: &mut AllocBudget,
 ) -> Result<(SealedInit, Option<Vec<u8>>), &'static str> {
@@ -847,13 +962,21 @@ fn verify_slot_bootfs_and_init(
     if !capture {
         return Ok((None, None));
     }
-    let program = match read_program_pin(&mut archive, selected.bootfs, budget)? {
-        Some(pin) => SealedProgram::Pinned(pin),
-        None => SealedProgram::Init(read_init_from_bootfs(
-            &mut archive,
-            selected.bootfs,
-            budget,
-        )?),
+    let pin = read_program_pin(&mut archive, selected.bootfs, budget)?;
+    let init = read_init_from_bootfs(&mut archive, selected.bootfs, arch, budget)?;
+    // A granted slot never seals both `/etc/program` and `/sbin/init` (`fos-axctx`).
+    if pin.is_some() && init.is_some() {
+        return Err("raw_program");
+    }
+    let init_meta = init
+        .as_ref()
+        .map(|(bytes, sha, artifact)| (bytes.len(), *sha, *artifact));
+    verify_init_manifest(&mut archive, selected.bootfs, arch, init_meta, budget)?;
+    let program = match (pin, init) {
+        (Some(pin), None) => SealedProgram::Pinned(pin),
+        (None, Some((bytes, _, _))) => SealedProgram::Init(bytes),
+        (None, None) => return Err("raw_init"),
+        (Some(_), Some(_)) => return Err("raw_program"),
     };
     Ok((Some(program), os_release))
 }
@@ -883,6 +1006,9 @@ fn read_program_pin(
         .ok()
         .and_then(|len| page.get(..len))
         .ok_or("raw_program")?;
+    if page[text.len()..].iter().any(|&b| b != 0) {
+        return Err("raw_program");
+    }
     let mut sealed = alloc_zeroed_buf(text.len(), budget).ok_or("raw_program")?;
     sealed.copy_from_slice(text);
     ProgramPin::parse(sealed).map(Some).ok_or("raw_program")
@@ -910,7 +1036,7 @@ fn read_and_verify_ab_slot<B: BlockBackend<SECTOR>>(
             min_rollback,
         )
         .map_err(map_cold_error)?;
-    verify_slot_bootfs_and_init(selected, selection.authority(), budget)
+    verify_slot_bootfs_and_init(selected, selection.arch(), selection.authority(), budget)
 }
 
 fn slot_partition(parts: &[GptPartitionSpec], slot: u8) -> Result<GptPartitionSpec, &'static str> {
@@ -984,7 +1110,7 @@ fn check_raw_slot<B: BlockBackend<SECTOR>>(
             .verify_fresh(&journal, &slot)
             .map_err(map_cold_error)?;
         let (init, os_release) =
-            verify_slot_bootfs_and_init(selected, selection.authority(), budget)?;
+            verify_slot_bootfs_and_init(selected, selection.arch(), selection.authority(), budget)?;
         return Ok((
             VerifiedSlotSummary {
                 slot: 1,
@@ -7100,6 +7226,56 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         let (newest, used) = with_disk_backend(disk, DISK_POLLS, op)?;
         area.known = Some(newest);
         Ok((newest, used))
+    }
+}
+
+/// Select the loaded program's optional defective copy and personality
+/// (`fos-bx7y4`, `fos-axctx`).
+///
+/// A `BOOT.CFG` `probe_loaded` defect may only mutate the linked control
+/// program (`sealed.is_none()`). Any `probe_loaded` directive alongside a
+/// root-granted `/sbin/init` or `/etc/program` fails closed (`reason=loaded_probe`)
+/// so an unsigned ESP probe cannot alter a verified granted executable.
+/// Likewise, a granted `/sbin/init` always runs native and a granted
+/// `/etc/program` always runs Linux, regardless of `BOOT.CFG` `personality=`.
+pub fn select_loaded_source(
+    sealed: Option<&SealedProgram>,
+    linked_elf: &[u8],
+    defect: Option<LoadedDefect>,
+    cfg_linux_personality: bool,
+) -> Result<(Option<Vec<u8>>, bool), &'static str> {
+    match sealed {
+        None => {
+            let copy = match defect {
+                None => None,
+                Some(defect) => Some(defect.apply(linked_elf).ok_or("reason=loaded_probe")?),
+            };
+            Ok((copy, cfg_linux_personality))
+        }
+        Some(SealedProgram::Init(_)) => {
+            if defect.is_some() {
+                return Err("reason=loaded_probe");
+            }
+            Ok((None, false))
+        }
+        Some(SealedProgram::Pinned(_)) => {
+            if defect.is_some() {
+                return Err("reason=loaded_probe");
+            }
+            Ok((None, true))
+        }
+    }
+}
+
+/// Borrow the unmodified [`ProgramSource`] for the chosen slot or linked control.
+pub fn source_from_sealed<'a>(
+    sealed: Option<&'a SealedProgram>,
+    linked_elf: &'a [u8],
+) -> ProgramSource<'a> {
+    match sealed {
+        None => ProgramSource::Memory(linked_elf),
+        Some(SealedProgram::Init(elf)) => ProgramSource::Memory(elf),
+        Some(SealedProgram::Pinned(pin)) => ProgramSource::Volume(pin),
     }
 }
 
@@ -29647,5 +29823,82 @@ mod tests {
             }
         }
         panic!("never reached a fully funded boot");
+    }
+
+    #[test]
+    fn fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables() {
+        let linked = three_segment_elf(62, 6);
+        let init_prog = SealedProgram::Init(linked.clone());
+        let mut pin_text = b"path=bin/hello\nsha256=".to_vec();
+        pin_text.extend_from_slice(&[b'a'; 64]);
+        pin_text.push(b'\n');
+        let pinned_prog = SealedProgram::Pinned(ProgramPin::parse(pin_text).unwrap());
+
+        let all_defects = [
+            LoadedDefect::WriteExecute,
+            LoadedDefect::Entry,
+            LoadedDefect::Trap,
+            LoadedDefect::Divide,
+            LoadedDefect::Status,
+        ];
+
+        // 1. Linked control (`sealed == None`): retains every `probe_loaded` control
+        //    and respects `BOOT.CFG` `personality=`.
+        for defect in all_defects {
+            let (copy, linux) = select_loaded_source(None, &linked, Some(defect), false).unwrap();
+            assert!(
+                copy.is_some(),
+                "linked control defect {defect:?} must produce copy"
+            );
+            assert!(!linux);
+        }
+        assert_eq!(
+            select_loaded_source(None, &linked, None, false),
+            Ok((None, false))
+        );
+        assert_eq!(
+            select_loaded_source(None, &linked, None, true),
+            Ok((None, true))
+        );
+
+        // 2. Root-granted `/sbin/init`: refuses every `BOOT.CFG` `probe_loaded` defect
+        //    and stays native even if `BOOT.CFG` asks for `personality=linux`.
+        for defect in all_defects {
+            assert_eq!(
+                select_loaded_source(Some(&init_prog), &linked, Some(defect), false),
+                Err("reason=loaded_probe"),
+                "granted /sbin/init must refuse probe_loaded={defect:?}"
+            );
+            assert_eq!(
+                select_loaded_source(Some(&init_prog), &linked, Some(defect), true),
+                Err("reason=loaded_probe")
+            );
+        }
+        assert_eq!(
+            select_loaded_source(Some(&init_prog), &linked, None, false),
+            Ok((None, false))
+        );
+        assert_eq!(
+            select_loaded_source(Some(&init_prog), &linked, None, true),
+            Ok((None, false))
+        );
+
+        // 3. Root-granted `/etc/program`: refuses every `BOOT.CFG` `probe_loaded` defect
+        //    and stays Linux even if `BOOT.CFG` asks for `personality=native`.
+        for defect in all_defects {
+            assert_eq!(
+                select_loaded_source(Some(&pinned_prog), &linked, Some(defect), false),
+                Err("reason=loaded_probe"),
+                "granted /etc/program must refuse probe_loaded={defect:?}"
+            );
+        }
+        assert_eq!(
+            select_loaded_source(Some(&pinned_prog), &linked, None, false),
+            Ok((None, true))
+        );
+        assert_eq!(
+            select_loaded_source(Some(&pinned_prog), &linked, None, true),
+            Ok((None, true))
+        );
     }
 }

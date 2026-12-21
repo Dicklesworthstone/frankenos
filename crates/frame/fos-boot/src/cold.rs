@@ -478,6 +478,10 @@ impl QemuSelection {
         self.authority
     }
 
+    pub fn arch(&self) -> Architecture {
+        self.committed.arch
+    }
+
     pub fn is_ab(&self) -> bool {
         self.ab_mode
     }

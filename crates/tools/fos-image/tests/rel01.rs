@@ -3196,3 +3196,499 @@ sys.stdout.buffer.write(files['COLD    BIN'])"#,
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archives_both_isas() {
+    use fos_boot::cold::{Authority, QemuSelection, dev_certificate_message};
+    use fos_boot::nucleus::{LoadedDefect, SealedProgram, boot_volumes, select_loaded_source};
+    use fos_kernel_crypto::blake3;
+    use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
+
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let (isa, other_arch, arch_str, other_arch_str) = match arch {
+            Arch::X86_64 => (Architecture::X86_64, Arch::Aarch64, "x86_64", "aarch64"),
+            Arch::Aarch64 => (Architecture::Aarch64, Arch::X86_64, "aarch64", "x86_64"),
+        };
+        let root_seed = [0x67; 32];
+        let root_pub = public_key_from_seed(&root_seed);
+        let release_seed = [0x41; 32];
+        let release_pub = public_key_from_seed(&release_seed);
+        let init_elf = build_minimal_elf64(arch, "axctx-init");
+        let other_elf = build_minimal_elf64(other_arch, "axctx-other");
+
+        // Build a valid baseline disk with `/sbin/init` signed by `release_seed`.
+        let mut base_spec = sample_spec(arch, 0x2d);
+        base_spec.signing_seed = release_seed;
+        base_spec.init_elf = Some(init_elf.clone());
+        let base_built = build_guest_image(&base_spec).unwrap();
+
+        // Reseal SLOT-A of a built disk with an arbitrary `bootfs` entry list,
+        // recomputing EVERY outer commitment (bootfs_root_blake3, bootfs_sha256,
+        // payload_sha256, sidecar_sha256, Ed25519 envelope signature, COLD-JOURNAL
+        // HMAC-SHA256, and FOSRAW02 dev-root-certified Execute selector).
+        let reseal_and_boot = |disk_template: &[u8],
+                               entries: &[BootfsEntry],
+                               authority: Authority| {
+            let mut img = disk_template.to_vec();
+            let gpt = validate_gpt_image(&img).unwrap();
+            let slot_a = gpt.partition("SLOT-A").unwrap();
+            let slot_off = slot_a.byte_offset();
+            let slot_len = slot_a.byte_len();
+
+            let payload_off =
+                u64::from_le_bytes(img[slot_off + 40..slot_off + 48].try_into().unwrap()) as usize;
+            let old_payload_len =
+                u64::from_le_bytes(img[slot_off + 48..slot_off + 56].try_into().unwrap()) as usize;
+            let sidecar_off =
+                u64::from_le_bytes(img[slot_off + 56..slot_off + 64].try_into().unwrap()) as usize;
+            let sidecar_len =
+                u64::from_le_bytes(img[slot_off + 64..slot_off + 72].try_into().unwrap()) as usize;
+
+            // Extract existing `[kernel_len | kernel]` prefix from SLOT-A payload.
+            let old_payload =
+                &img[slot_off + payload_off..slot_off + payload_off + old_payload_len];
+            let kernel_len = u32::from_le_bytes(old_payload[0..4].try_into().unwrap()) as usize;
+            let kernel_bytes = old_payload[4..4 + kernel_len].to_vec();
+
+            // Encode modified bootfs archive.
+            let bootfs_bytes = encode_bootfs(entries).unwrap();
+            let body_offset = u64::from_le_bytes(bootfs_bytes[32..40].try_into().unwrap()) as usize;
+            let bootfs_root = blake3::hash(&bootfs_bytes[..body_offset]);
+            let bootfs_sha = sha256(&bootfs_bytes);
+
+            let mut new_payload = Vec::new();
+            new_payload.extend_from_slice(&(kernel_bytes.len() as u32).to_le_bytes());
+            new_payload.extend_from_slice(&kernel_bytes);
+            new_payload.extend_from_slice(&(bootfs_bytes.len() as u32).to_le_bytes());
+            new_payload.extend_from_slice(&bootfs_bytes);
+            assert!(
+                payload_off + new_payload.len() <= sidecar_off,
+                "resealed payload ({}) overlaps sidecar ({sidecar_off})",
+                payload_off + new_payload.len()
+            );
+            let payload_sha = sha256(&new_payload);
+
+            // Write updated payload (zero-filling slack up to sidecar_off).
+            img[slot_off + payload_off..slot_off + sidecar_off].fill(0);
+            img[slot_off + payload_off..slot_off + payload_off + new_payload.len()]
+                .copy_from_slice(&new_payload);
+
+            // Update DetachedSidecar commitments (`bootfs_sha256` at 88..120,
+            // `bootfs_root_blake3` at 184..216).
+            let sc_start = slot_off + sidecar_off;
+            img[sc_start + 88..sc_start + 120].copy_from_slice(&bootfs_sha);
+            img[sc_start + 184..sc_start + 216].copy_from_slice(&bootfs_root);
+            let sidecar_sha = sha256(&img[sc_start..sc_start + sidecar_len]);
+
+            // Update SignedSlotEnvelope and re-sign with `release_seed`.
+            img[slot_off + 48..slot_off + 56]
+                .copy_from_slice(&(new_payload.len() as u64).to_le_bytes());
+            img[slot_off + 104..slot_off + 136].copy_from_slice(&payload_sha);
+            img[slot_off + 136..slot_off + 168].copy_from_slice(&sidecar_sha);
+            img[slot_off + 168..slot_off + 200].copy_from_slice(&bootfs_sha);
+            let sig = sign(
+                &release_seed,
+                &img[slot_off..slot_off + ENVELOPE_BODY_BYTES],
+            );
+            img[slot_off + ENVELOPE_BODY_BYTES..slot_off + ENVELOPE_TOTAL_BYTES]
+                .copy_from_slice(&sig);
+            let env_sha = sha256(&img[slot_off..slot_off + ENVELOPE_TOTAL_BYTES]);
+            assert!(slot_len >= ENVELOPE_TOTAL_BYTES);
+
+            // Recompute COLD-JOURNAL Idle record with updated payload digest.
+            let cold = gpt.partition("COLD-JOURNAL").unwrap();
+            let journal = ColdUpdateJournal::new_idle(SlotId::SlotA, payload_sha, 2);
+            journal
+                .write_to_partition(
+                    &mut img[cold.byte_offset()..cold.byte_offset() + cold.byte_len()],
+                    &TEST_JOURNAL_KEY,
+                )
+                .unwrap();
+            let sector_digest = sha256(&journal.encode_segment(&TEST_JOURNAL_KEY));
+
+            // Build partition map digest and selector.
+            let mut map = gpt.total_sectors.to_le_bytes().to_vec();
+            for entry in img[1024..].as_chunks::<128>().0.iter().take(10) {
+                map.extend_from_slice(&entry[..48]);
+            }
+            let mut wire = match authority {
+                Authority::Validate => b"FOSRAW01".to_vec(),
+                Authority::Execute => b"FOSRAW02".to_vec(),
+            };
+            wire.extend_from_slice(&sector_digest);
+            wire.extend_from_slice(&env_sha);
+            wire.extend_from_slice(&gpt.layout_identity);
+            wire.extend_from_slice(&sha256(&map));
+            if authority == Authority::Execute {
+                wire.extend_from_slice(&release_pub);
+                wire.extend_from_slice(&sign(
+                    &root_seed,
+                    &dev_certificate_message(isa, &release_pub),
+                ));
+            }
+            let selection = QemuSelection::parse_with_root(&wire, isa, Some(root_pub)).unwrap();
+            assert_eq!(selection.authority(), authority);
+
+            let mut budget = AllocBudget::unlimited();
+            let sectors = img.len() as u64 / 512;
+            let mut sim = SimDisk::<512>::try_new(sectors, &mut budget).unwrap();
+            sim.write_blocks(0, img.as_chunks::<512>().0).unwrap();
+            boot_volumes(&mut sim, None, Some(&selection), &mut budget, |_| {
+                Err("stop_before_write")
+            })
+            .map(|(_, written, sealed)| {
+                assert_eq!(written, Err("stop_before_write"));
+                sealed
+            })
+        };
+
+        // Decode baseline bootfs entries from SLOT-A.
+        let extract_entries = |built_bytes: &[u8]| -> Vec<BootfsEntry> {
+            let gpt = validate_gpt_image(built_bytes).unwrap();
+            let slot_a = gpt.partition("SLOT-A").unwrap();
+            let slot = &built_bytes[slot_a.byte_offset()..slot_a.byte_offset() + slot_a.byte_len()];
+            let p_off = u64::from_le_bytes(slot[40..48].try_into().unwrap()) as usize;
+            let p_len = u64::from_le_bytes(slot[48..56].try_into().unwrap()) as usize;
+            let payload = &slot[p_off..p_off + p_len];
+            let k_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let b_len =
+                u32::from_le_bytes(payload[4 + k_len..8 + k_len].try_into().unwrap()) as usize;
+            decode_bootfs(&payload[8 + k_len..8 + k_len + b_len]).unwrap()
+        };
+
+        let good_init_entries = extract_entries(&base_built.image_bytes);
+        // 1. Control: resealed valid `/sbin/init` succeeds under Execute!
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &good_init_entries,
+                Authority::Execute
+            ),
+            Ok(Some(SealedProgram::Init(init_elf.clone()))),
+            "{arch_str}: valid resealed /sbin/init must pass"
+        );
+
+        // Build a valid pinned-program baseline disk.
+        let pin = ProgramPin::new("bin/hello", [0x5a; 32], &["arg1".to_string()]).unwrap();
+        let mut pin_spec = sample_spec(arch, 0x2e);
+        pin_spec.signing_seed = release_seed;
+        pin_spec.program = Some(pin.clone());
+        let pin_built = build_guest_image(&pin_spec).unwrap();
+        let good_pin_entries = extract_entries(&pin_built.image_bytes);
+        let pin_entry = good_pin_entries
+            .iter()
+            .find(|e| e.path == "etc/program")
+            .unwrap()
+            .clone();
+        // 2. Control: resealed valid `/etc/program` succeeds under Execute!
+        match reseal_and_boot(
+            &pin_built.image_bytes,
+            &good_pin_entries,
+            Authority::Execute,
+        ) {
+            Ok(Some(SealedProgram::Pinned(read))) => {
+                assert_eq!((read.path(), read.sha256), (pin.path(), pin.sha256));
+            }
+            other => panic!("{arch_str}: valid resealed /etc/program failed: {other:?}"),
+        }
+
+        // Helper to flip one hex digit inside a named key of `boot/manifests/init.toml`.
+        let mutate_manifest = |entries: &[BootfsEntry], f: &dyn Fn(&mut BootfsEntry)| {
+            let mut v = entries.to_vec();
+            let m = v
+                .iter_mut()
+                .find(|e| e.path == "boot/manifests/init.toml")
+                .unwrap();
+            f(m);
+            v
+        };
+
+        // 3. Incorrect file length in `init.toml` (`size = N+1` and `size = N-1`).
+        let bad_len_plus = mutate_manifest(&good_init_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            let old = format!("size = {}\n", init_elf.len());
+            let new = format!("size = {}\n", init_elf.len() + 1);
+            assert!(s.contains(&old));
+            m.bytes = s.replace(&old, &new).into_bytes();
+        });
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &bad_len_plus, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched init length (+1) must be rejected"
+        );
+
+        let bad_len_minus = mutate_manifest(&good_init_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            let old = format!("size = {}\n", init_elf.len());
+            let new = format!("size = {}\n", init_elf.len() - 1);
+            m.bytes = s.replace(&old, &new).into_bytes();
+        });
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &bad_len_minus, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched init length (-1) must be rejected"
+        );
+
+        // 4. Trailing zero byte appended to `/sbin/init` (same padded page hash, different length/sha256).
+        let mut trailing_zero = good_init_entries.clone();
+        trailing_zero
+            .iter_mut()
+            .find(|e| e.path == "sbin/init")
+            .unwrap()
+            .bytes
+            .push(0);
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &trailing_zero, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: trailing zero byte in /sbin/init must be rejected"
+        );
+
+        // 5. Incorrect `sha256` digest in `init.toml`.
+        let bad_sha = mutate_manifest(&good_init_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            let idx = s.find("sha256 = \"").unwrap() + "sha256 = \"".len();
+            let mut b = s.into_bytes();
+            b[idx] = if b[idx] == b'0' { b'1' } else { b'0' };
+            m.bytes = b;
+        });
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &bad_sha, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched init sha256 must be rejected"
+        );
+
+        // 6. Incorrect `artifact_digest` in `init.toml`.
+        let bad_art = mutate_manifest(&good_init_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            let idx = s.find("artifact_digest = \"").unwrap() + "artifact_digest = \"".len();
+            let mut b = s.into_bytes();
+            b[idx] = if b[idx] == b'0' { b'1' } else { b'0' };
+            m.bytes = b;
+        });
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &bad_art, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched artifact_digest must be rejected"
+        );
+
+        // 7. Incorrect ISA in `init.toml` (both `/sbin/init` slot and `/etc/program` slot).
+        let bad_isa_init = mutate_manifest(&good_init_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            m.bytes = s
+                .replace(
+                    &format!("arch = \"{arch_str}\""),
+                    &format!("arch = \"{other_arch_str}\""),
+                )
+                .into_bytes();
+        });
+        assert_eq!(
+            reseal_and_boot(&base_built.image_bytes, &bad_isa_init, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched ISA in init.toml must be rejected"
+        );
+        let bad_isa_pin = mutate_manifest(&good_pin_entries, &|m| {
+            let s = String::from_utf8(m.bytes.clone()).unwrap();
+            m.bytes = s
+                .replace(
+                    &format!("arch = \"{arch_str}\""),
+                    &format!("arch = \"{other_arch_str}\""),
+                )
+                .into_bytes();
+        });
+        assert_eq!(
+            reseal_and_boot(&pin_built.image_bytes, &bad_isa_pin, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: mismatched ISA in pinned init.toml must be rejected"
+        );
+
+        // 8. Cross-ISA `/sbin/init` ELF bytes with matching `arch = "<slot>"` and updated digests in `init.toml`.
+        let mut cross_isa_entries = good_init_entries.clone();
+        {
+            let other_sha = sha256(&other_elf);
+            let mut padded =
+                vec![0u8; other_elf.len().div_ceil(BOOTFS_PAGE_SIZE) * BOOTFS_PAGE_SIZE];
+            padded[..other_elf.len()].copy_from_slice(&other_elf);
+            let mut ph = Vec::new();
+            for page in padded.as_chunks::<BOOTFS_PAGE_SIZE>().0 {
+                ph.extend_from_slice(&blake3::hash(page));
+            }
+            let other_art = if ph.len() == 32 {
+                <[u8; 32]>::try_from(ph.as_slice()).unwrap()
+            } else {
+                blake3::hash(&ph)
+            };
+            let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            cross_isa_entries
+                .iter_mut()
+                .find(|e| e.path == "sbin/init")
+                .unwrap()
+                .bytes = other_elf.clone();
+            cross_isa_entries
+                .iter_mut()
+                .find(|e| e.path == "boot/manifests/init.toml")
+                .unwrap()
+                .bytes = format!(
+                "service = \"init\"\narch = \"{arch_str}\"\nsealed = true\npath = \"/sbin/init\"\nsize = {}\nsha256 = \"{}\"\nartifact_digest = \"{}\"\n",
+                other_elf.len(),
+                hex(&other_sha),
+                hex(&other_art)
+            )
+            .into_bytes();
+        }
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &cross_isa_entries,
+                Authority::Execute
+            ),
+            Err("raw_init"),
+            "{arch_str}: cross-ISA ELF bytes in /sbin/init must be rejected"
+        );
+
+        // 9. Incorrect descriptor modes: `init.toml` mode 0o555, `/sbin/init` mode 0o444 & 0o111, `/etc/program` mode 0o555.
+        let bad_manifest_mode = mutate_manifest(&good_init_entries, &|m| {
+            m.mode = 0o555;
+        });
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &bad_manifest_mode,
+                Authority::Execute
+            ),
+            Err("raw_init"),
+            "{arch_str}: executable mode on init.toml must be rejected"
+        );
+        for wrong_mode in [0o444u32, 0o111u32] {
+            let mut bad_init_mode = good_init_entries.clone();
+            bad_init_mode
+                .iter_mut()
+                .find(|e| e.path == "sbin/init")
+                .unwrap()
+                .mode = wrong_mode;
+            assert_eq!(
+                reseal_and_boot(&base_built.image_bytes, &bad_init_mode, Authority::Execute),
+                Err("raw_init"),
+                "{arch_str}: wrong mode {wrong_mode:#o} on /sbin/init must be rejected"
+            );
+        }
+        let mut bad_pin_mode = good_pin_entries.clone();
+        bad_pin_mode
+            .iter_mut()
+            .find(|e| e.path == "etc/program")
+            .unwrap()
+            .mode = 0o555;
+        assert_eq!(
+            reseal_and_boot(&pin_built.image_bytes, &bad_pin_mode, Authority::Execute),
+            Err("raw_program"),
+            "{arch_str}: executable mode on /etc/program must be rejected"
+        );
+
+        // 10. Missing `boot/manifests/init.toml` on both init and pinned slots.
+        let no_manifest_init: Vec<_> = good_init_entries
+            .iter()
+            .filter(|e| e.path != "boot/manifests/init.toml")
+            .cloned()
+            .collect();
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &no_manifest_init,
+                Authority::Execute
+            ),
+            Err("raw_init"),
+            "{arch_str}: missing init.toml with /sbin/init must be rejected"
+        );
+        let no_manifest_pin: Vec<_> = good_pin_entries
+            .iter()
+            .filter(|e| e.path != "boot/manifests/init.toml")
+            .cloned()
+            .collect();
+        assert_eq!(
+            reseal_and_boot(&pin_built.image_bytes, &no_manifest_pin, Authority::Execute),
+            Err("raw_init"),
+            "{arch_str}: missing init.toml with /etc/program must be rejected"
+        );
+
+        // 11. Simultaneous competing entry points: `/sbin/init` AND `/etc/program` together
+        //     (both when `init.toml` names `/sbin/init` and when `init.toml` is declarative).
+        let mut both_with_init_manifest = good_init_entries.clone();
+        both_with_init_manifest.push(pin_entry.clone());
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &both_with_init_manifest,
+                Authority::Execute
+            ),
+            Err("raw_program"),
+            "{arch_str}: simultaneous /sbin/init and /etc/program must be rejected"
+        );
+        let mut both_with_decl_manifest = both_with_init_manifest.clone();
+        both_with_decl_manifest
+            .iter_mut()
+            .find(|e| e.path == "boot/manifests/init.toml")
+            .unwrap()
+            .bytes =
+            format!("service = \"init\"\narch = \"{arch_str}\"\nsealed = true\n").into_bytes();
+        assert_eq!(
+            reseal_and_boot(
+                &base_built.image_bytes,
+                &both_with_decl_manifest,
+                Authority::Execute
+            ),
+            Err("raw_program"),
+            "{arch_str}: simultaneous /sbin/init and /etc/program with declarative manifest must be rejected"
+        );
+
+        // 12. `/etc/program` without `/sbin/init`, but `init.toml` still declares an executable `/sbin/init`.
+        let mut pin_with_exec_manifest = good_pin_entries.clone();
+        let exec_manifest_bytes = good_init_entries
+            .iter()
+            .find(|e| e.path == "boot/manifests/init.toml")
+            .unwrap()
+            .bytes
+            .clone();
+        pin_with_exec_manifest
+            .iter_mut()
+            .find(|e| e.path == "boot/manifests/init.toml")
+            .unwrap()
+            .bytes = exec_manifest_bytes;
+        assert_eq!(
+            reseal_and_boot(
+                &pin_built.image_bytes,
+                &pin_with_exec_manifest,
+                Authority::Execute
+            ),
+            Err("raw_init"),
+            "{arch_str}: /etc/program paired with executable init.toml must be rejected"
+        );
+
+        // 13. `BOOT.CFG` `probe_loaded` cannot alter a granted executable while linked controls remain active.
+        let granted_init = SealedProgram::Init(init_elf.clone());
+        let granted_pin = SealedProgram::Pinned(
+            fos_boot::nucleus::ProgramPin::parse(pin_entry.bytes.clone()).unwrap(),
+        );
+        for defect in [
+            LoadedDefect::WriteExecute,
+            LoadedDefect::Entry,
+            LoadedDefect::Trap,
+            LoadedDefect::Status,
+        ] {
+            assert_eq!(
+                select_loaded_source(Some(&granted_init), &init_elf, Some(defect), false),
+                Err("reason=loaded_probe")
+            );
+            assert_eq!(
+                select_loaded_source(Some(&granted_pin), &init_elf, Some(defect), false),
+                Err("reason=loaded_probe")
+            );
+        }
+        assert_eq!(
+            select_loaded_source(Some(&granted_init), &init_elf, None, true),
+            Ok((None, false))
+        );
+        assert_eq!(
+            select_loaded_source(Some(&granted_pin), &init_elf, None, false),
+            Ok((None, true))
+        );
+    }
+}

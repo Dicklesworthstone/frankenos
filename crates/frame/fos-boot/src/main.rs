@@ -2496,27 +2496,27 @@ fn enter_nucleus(
             enter: user,
             handoff: seal.map(|seal| (seal, images)),
         };
-        // `fos-jotdz`: then the sealed init, the program it pins, or else
-        // the static program linked into this image. A `probe_loaded`
-        // control (`fos-bx7y4`) runs a defective copy of one in memory
-        // instead, which lives on the heap until the programs are done.
-        use fos_boot::nucleus::{ProgramSource, SealedProgram};
-        let source = match &sealed {
-            None => ProgramSource::Memory(init_elf()),
-            Some(SealedProgram::Init(elf)) => ProgramSource::Memory(elf),
-            Some(SealedProgram::Pinned(pin)) => ProgramSource::Volume(pin),
-        };
-        // A pinned program is always a Linux one, whatever BOOT.CFG says.
-        let linux_personality = cfg.linux_personality || matches!(source, ProgramSource::Volume(_));
+        // `fos-jotdz`, `fos-axctx`: run the sealed init, the program it pins, or
+        // the linked control. `BOOT.CFG` `probe_loaded` (`fos-bx7y4`) applies
+        // only to the linked control; granted personality is fixed by the slot.
         let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
-        let defective = defect.map(|defect| match source {
-            ProgramSource::Memory(elf) => defect.apply(elf),
-            ProgramSource::Volume(_) => None,
-        });
+        let selected = fos_boot::nucleus::select_loaded_source(
+            sealed.as_ref(),
+            init_elf(),
+            defect,
+            cfg.linux_personality,
+        );
+        let (defective, linux_personality) = match selected {
+            Ok((copy, linux)) => (Ok(copy), linux),
+            Err(reason) => (Err(reason), false),
+        };
         let source = match &defective {
-            None => Ok(source),
-            Some(Some(copy)) => Ok(ProgramSource::Memory(copy)),
-            Some(None) => Err("reason=loaded_probe"),
+            Ok(Some(copy)) => Ok(fos_boot::nucleus::ProgramSource::Memory(copy)),
+            Ok(None) => Ok(fos_boot::nucleus::source_from_sealed(
+                sealed.as_ref(),
+                init_elf(),
+            )),
+            Err(reason) => Err(*reason),
         };
         let result = {
             let mut native_io = if slot_os_release.is_some() || linux_personality {
