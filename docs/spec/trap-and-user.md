@@ -107,7 +107,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   in which the image names a page has an aligned 2 MiB run of its own, and
   any other block has none. Frame takes the run from its pool when the program
   is staged, or when `Remap` first names a page in the block, never on a
-  fault, and gives it back, scrubbed, only when the program ends. The pool is
+  fault, and gives it back, scrubbed, when `munmap` leaves the block with no
+  mapped or `PROT_NONE` pages (`LoadedStep::Release`, `fos-yjloe`) or when the
+  program ends. The pool is
   the `USER_SPARES` + 1 (32) runs that `carve_user` and `carve_spares` take
   out of the frame pool for good before anything else allocates, the highest
   first, leaving at least half of the frame pool. A boot without one run

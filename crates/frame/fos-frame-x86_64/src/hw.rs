@@ -3521,6 +3521,7 @@ impl LoadedRun {
             LoadedStep::Clock { until } => self.time(until),
             LoadedStep::Context(to) => self.context(to),
             LoadedStep::Remap(image) => self.remap(image),
+            LoadedStep::Release(blocks) => self.release_blocks(blocks),
             LoadedStep::ResumeAt(at) => self.resume_at(at),
             LoadedStep::AfterTick => self.after_tick(),
             _ => Err(Self::ORDER),
@@ -3898,5 +3899,41 @@ impl LoadedRun {
         };
         let stop = self.enter(&image, plan, &regs)?;
         self.finish(LoadedStep::ResumeAt(at), stop)
+    }
+
+    fn release_blocks(&mut self, blocks: u16) -> Result<LoadedStop, &'static str> {
+        let image = self.image.ok_or(Self::ORDER)?;
+        let Some((_, LoadedStop::LinuxSyscall { .. })) = &self.last else {
+            return Err(Self::ORDER);
+        };
+        if blocks >> LOADED_BLOCKS != 0 || (blocks & image.blocks(LOADED)) != 0 {
+            return Err(Self::ORDER);
+        }
+        let has_any = (0..LOADED_BLOCKS)
+            .any(|block| (blocks & (1 << block)) != 0 && self.runs[block].is_some());
+        if !has_any {
+            return Ok(LoadedStop::MemoryOk(0));
+        }
+        let frames = self.frames()?;
+        with_live_tables(|tables, root| tables.hide_loaded(root, frames, &image))?;
+        let mut released = Ok(());
+        for block in 0..LOADED_BLOCKS {
+            if (blocks & (1 << block)) != 0
+                && let Some(run) = self.runs[block].take()
+                && let Err(e) = self.give(run)
+            {
+                released = Err(e);
+                break;
+            }
+        }
+        if let Err(e) = released {
+            self.last = None;
+            self.image = None;
+            let _ = self.release();
+            return Err(e);
+        }
+        let frames = self.frames()?;
+        with_live_tables(|tables, root| tables.show_loaded(root, frames, &image))?;
+        Ok(LoadedStop::MemoryOk(0))
     }
 }

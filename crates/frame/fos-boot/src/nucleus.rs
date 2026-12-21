@@ -14,13 +14,13 @@ use fos_frame_api::mm::{
     FrameKind, FrameSource, FrameToken, KernelSlabHeap, MmError, SLAB_CLASSES, SlabHandle,
 };
 use fos_frame_api::trap::{
-    ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, CHANNEL_CREATE_ID, CHANNEL_CREATE_OFFSET,
-    CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID, CHANNEL_SEND_OFFSET,
-    HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID, HANDLE_DUPLICATE_OFFSET,
-    HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID, HANDLE_REVOKE_OFFSET,
-    MAILBOX_READ_MASK, MAX_LOADED_IO, Personality as TrapPersonality, REGION_CLOSE_ID,
-    REGION_CLOSE_OFFSET, REGION_OPEN_ID, REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET,
-    THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
+    ABI_QUERY_ID, ABI_QUERY_OFFSET, BAD_HANDLE_RESULT, BLOCK_PAGES, CHANNEL_CREATE_ID,
+    CHANNEL_CREATE_OFFSET, CHANNEL_RECEIVE_ID, CHANNEL_RECEIVE_OFFSET, CHANNEL_SEND_ID,
+    CHANNEL_SEND_OFFSET, HANDLE_CLOSE_ID, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_ID,
+    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_ID, HANDLE_REPLACE_OFFSET, HANDLE_REVOKE_ID,
+    HANDLE_REVOKE_OFFSET, LOADED_BLOCKS, MAILBOX_READ_MASK, MAX_LOADED_IO,
+    Personality as TrapPersonality, REGION_CLOSE_ID, REGION_CLOSE_OFFSET, REGION_OPEN_ID,
+    REGION_OPEN_OFFSET, THREAD_EXIT_ID, THREAD_EXIT_OFFSET, THREAD_YIELD_ID, THREAD_YIELD_OFFSET,
 };
 pub use fos_frame_api::trap::{
     LOADED_SPANS, LOADED_SPARES, LOADED_WINDOW, LoadedEntry, LoadedImage, LoadedSpan, LoadedStep,
@@ -11816,6 +11816,8 @@ struct LinuxTask {
     mmap_used: [u64; LOADED_WINDOW.div_ceil(64)],
     cwd: [u8; 64],
     cwd_len: u8,
+    /// Bitmask of 2 MiB window blocks (`0..LOADED_BLOCKS`) currently backed by a Frame run.
+    backed_blocks: u8,
     signals: signal::Signals,
     /// How much the write that it waits in has put in its pipe.
     wrote: usize,
@@ -11834,7 +11836,13 @@ struct LinuxTask {
 impl LinuxTask {
     /// Give `image` the process's memory, with `mmap` for its anonymous pages
     /// and `restorer` for its kernel-supplied signal trampoline if any.
-    fn runs(&mut self, image: LoadedImage, mmap: (u64, u16), restorer: Option<u64>) {
+    fn runs(
+        &mut self,
+        image: LoadedImage,
+        window: LoadedWindow,
+        mmap: (u64, u16),
+        restorer: Option<u64>,
+    ) {
         // With no anonymous pages the heap is empty, at the end of the data.
         let brk = if mmap.0 != 0 {
             mmap.0
@@ -11847,6 +11855,7 @@ impl LinuxTask {
         (self.mmap_base, self.mmap_pages) = mmap;
         self.restorer = restorer;
         self.mmap_used = [0; LOADED_WINDOW.div_ceil(64)];
+        self.backed_blocks = image.blocks(window) as u8;
         self.fs_base = 0;
         self.image = image;
     }
@@ -12335,6 +12344,7 @@ fn alloc_linux_proc_state(
         mmap_used: [0; LOADED_WINDOW.div_ceil(64)],
         cwd: [0u8; 64],
         cwd_len: 0,
+        backed_blocks: 0,
         signals: signal::Signals::default(),
         wrote: 0,
         fs_base: 0,
@@ -12343,7 +12353,7 @@ fn alloc_linux_proc_state(
         cloexec: 0,
         umask: 0o022,
     };
-    task.runs(image, mmap, restorer);
+    task.runs(image, window, mmap, restorer);
     slot.push(LinuxProcState {
         isa,
         task,
@@ -17664,6 +17674,7 @@ fn linux_protect(
     match enter(LoadedStep::Remap(&image))? {
         LoadedStop::MemoryOk(_) => {
             proc.task.image = image;
+            proc.task.backed_blocks |= image.blocks(proc.window) as u8;
             Ok(Ok(()))
         }
         LoadedStop::MemoryDenied => Ok(Err(-LINUX_ENOMEM)),
@@ -17890,20 +17901,54 @@ fn linux_munmap(
     if final_spans > LOADED_SPANS {
         return Ok(-LINUX_ENOMEM);
     }
-    // Pre-check every intermediate RW-remap step over actually-mapped pages (skipping
-    // unbacked PROT_NONE pages) BEFORE mutating any permissions or zeroing any bytes.
+    // Identify any backed 2 MiB blocks that will hold zero remaining mapped or
+    // `PROT_NONE` pages after this `munmap` (`fos-yjloe`). Frame scrubs and
+    // returns those runs wholesale via `LoadedStep::Release`, so individual
+    // page zeroing is only needed for partially-occupied backed blocks.
+    let pool_from = ((proc.task.mmap_base - base) / PAGE as u64) as usize;
+    let pool_end = pool_from + total;
+    let mut empty_blocks = 0u16;
+    for block in 0..LOADED_BLOCKS {
+        if (proc.task.backed_blocks & (1u8 << block)) == 0 {
+            continue;
+        }
+        let b_start = block * BLOCK_PAGES;
+        let b_end = ((block + 1) * BLOCK_PAGES).min(LOADED_WINDOW);
+        let mut has_remaining = false;
+        for page in b_start..b_end {
+            if range.contains(&page) {
+                continue;
+            }
+            let at = base + (page * PAGE) as u64;
+            if proc.task.image.access(at).is_some()
+                || ((pool_from..pool_end).contains(&page) && proc.mmap_taken(page - pool_from))
+            {
+                has_remaining = true;
+                break;
+            }
+        }
+        if !has_remaining {
+            empty_blocks |= 1u16 << block;
+        }
+    }
+    // Pre-check every intermediate RW-remap step over allocated pages in retained
+    // backed blocks (scrubbing both mapped pages and backed `PROT_NONE` pages
+    // while never touching unbacked `PROT_NONE` blocks or blocks released whole).
     let fresh = Some(PageAccess::ReadWrite);
-    let page_is_mapped = |p: &LinuxProcState, idx: usize| -> bool {
-        let at = addr + (idx * PAGE) as u64;
-        p.mmap_taken(first + idx) && p.task.image.access(at).is_some()
+    let page_needs_zero = |p: &LinuxProcState, idx: usize| -> bool {
+        let block = (from + idx) / BLOCK_PAGES;
+        if (empty_blocks & (1u16 << block)) != 0 {
+            return false;
+        }
+        p.mmap_taken(first + idx) && (p.task.backed_blocks & (1u8 << block)) != 0
     };
     let mut check_i = 0usize;
     while check_i < count {
-        if !page_is_mapped(proc, check_i) {
+        if !page_needs_zero(proc, check_i) {
             check_i += 1;
             continue;
         }
-        while check_i < count && page_is_mapped(proc, check_i) {
+        while check_i < count && page_needs_zero(proc, check_i) {
             check_i += 1;
         }
         let rw_end = from + check_i;
@@ -17912,7 +17957,7 @@ fn linux_munmap(
         for page in 0..=LOADED_WINDOW {
             let now = if page == LOADED_WINDOW {
                 None
-            } else if page >= from && page < rw_end && page_is_mapped(proc, page - from) {
+            } else if page >= from && page < rw_end && page_needs_zero(proc, page - from) {
                 fresh
             } else {
                 let at = base + (page * PAGE) as u64;
@@ -17929,16 +17974,14 @@ fn linux_munmap(
             return Ok(-LINUX_ENOMEM);
         }
     }
-    // Only remap RW and scrub sub-runs that are actually mapped (`image.access(at).is_some()`),
-    // so unmapped holes and unbacked PROT_NONE pages are never mapped or touched before unmapping.
     let mut i = 0usize;
     while i < count {
-        if !page_is_mapped(proc, i) {
+        if !page_needs_zero(proc, i) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < count && page_is_mapped(proc, i) {
+        while i < count && page_needs_zero(proc, i) {
             i += 1;
         }
         let run_from = from + start;
@@ -17955,6 +17998,14 @@ fn linux_munmap(
         return Ok(errno);
     }
     proc.mmap_mark(first..first + count, false);
+    if empty_blocks != 0 {
+        match enter(LoadedStep::Release(empty_blocks))? {
+            LoadedStop::MemoryOk(_) => {
+                proc.task.backed_blocks &= !(empty_blocks as u8);
+            }
+            _ => return Err("reason=loaded_process"),
+        }
+    }
     Ok(0)
 }
 
@@ -19729,6 +19780,7 @@ fn linux_share_back(
         // Which pages there are, and how, is as much the memory's as its bytes.
         lender.task.image = proc.task.image;
         lender.task.mmap_used = proc.task.mmap_used;
+        lender.task.backed_blocks = proc.task.backed_blocks;
     }
     Ok(true)
 }
@@ -20101,7 +20153,7 @@ fn linux_execve<I: LoadedIo>(
     linux_move(enter, LoadedStep::Replace { slot })?;
     let (image, mmap, restorer) = (composed.image, composed.mmap, composed.restorer);
     drop(composed);
-    proc.task.runs(image, mmap, restorer);
+    proc.task.runs(image, window, mmap, restorer);
     proc.task.signals.exec();
     proc.actions.exec(proc.task.pid);
     for number in 0..BOOT_MAX_FDS as u64 {
@@ -22626,6 +22678,8 @@ mod tests {
         Back(u64, u64),
         /// A program goes on where a tick stopped it.
         GoesOn,
+        /// Empty 2 MiB blocks scrubbed and returned to Frame's pool (`fos-yjloe`).
+        Release(u16),
     }
 
     /// Where a test's handlers start, from the program's code on.
@@ -23438,6 +23492,7 @@ mod tests {
                 | LoadedStep::Discard { .. }
                 | LoadedStep::Clock { .. }
                 | LoadedStep::Remap(_)
+                | LoadedStep::Release(_)
                 | LoadedStep::Context(_)
                 | LoadedStep::ResumeAt(_)
                 | LoadedStep::AfterTick
@@ -24051,6 +24106,23 @@ mod tests {
                             return Ok(LoadedStop::MemoryDenied);
                         }
                         live_image = Some(*image);
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::Release(blocks) => {
+                        let img = live_image.ok_or("reason=loaded_order")?;
+                        if blocks >> LOADED_BLOCKS != 0 || (blocks & img.blocks(WINDOW)) != 0 {
+                            return Err("reason=loaded_order");
+                        }
+                        for block in 0..LOADED_BLOCKS {
+                            if (blocks & (1u16 << block)) != 0 {
+                                let start = block * LoadedWindow::BLOCK_BYTES;
+                                let end = ((block + 1) * LoadedWindow::BLOCK_BYTES).min(ram.len());
+                                if start < end {
+                                    ram[start..end].fill(0);
+                                }
+                            }
+                        }
+                        seen.push(Seen::Release(blocks));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
                     LoadedStep::Share { slot } => {
@@ -25129,6 +25201,96 @@ mod tests {
             let (prot_res, prot_seen, _) =
                 boot_linux(&elf, TargetIsa::X86_64, &calls, false, None, None);
             assert_eq!((prot_res, prot_seen), (Ok(()), expected), "{base:#x}");
+        }
+        // `fos-yjloe`: `munmap` releases empty 2 MiB blocks via `LoadedStep::Release`,
+        // keeps blocks that still hold a `PROT_NONE` page intact across `PROT_NONE -> RW`,
+        // scrubs `PROT_NONE` pages inside retained backed blocks on `munmap`, and never
+        // releases unbacked `PROT_NONE` blocks.
+        {
+            let b1_first = WINDOW.base + (BLOCK_PAGES as u64) * page;
+            let b1_rest = b1_first + page;
+            let b2_first = WINDOW.base + (2 * BLOCK_PAGES as u64) * page;
+            let unmap_call =
+                |va: u64, pages: u64| lsys(11, [va, pages * page, 0, 0, 0, 0], None, false);
+            let map_prot = |pages: u64, prot: u64| {
+                lsys(
+                    9,
+                    [0, pages * page, prot, anon_flags, u64::MAX, 0],
+                    None,
+                    false,
+                )
+            };
+            let mut rel_ram = Vec::new();
+            let rel_calls = [
+                map(1040),
+                touch(mmap_va),
+                touch(b1_first),
+                touch(b2_first),
+                protect(b1_first, page, 0),
+                unmap_call(b1_rest, (BLOCK_PAGES as u64 - 1) + 20),
+                protect(mmap_va, page, 0),
+                unmap_call(mmap_va, 1),
+                map(1),
+                protect(b1_first, page, anon_rw),
+                unmap_call(b1_first, 1),
+                map_prot(512, 0),
+                unmap_call(b1_first, 512),
+                lsys(231, [0; 6], Some(0), false),
+            ];
+            let (rel_res, rel_seen, _) = boot_linux(
+                &g_lin_elf,
+                TargetIsa::X86_64,
+                &rel_calls,
+                false,
+                None,
+                Some(&mut rel_ram),
+            );
+            assert_eq!(rel_res, Ok(()));
+            let releases: std::vec::Vec<u16> = rel_seen
+                .iter()
+                .filter_map(|s| match *s {
+                    Seen::Release(mask) => Some(mask),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(releases, [1u16 << 2, 1u16 << 1]);
+            let mmap_off = (mmap_va - WINDOW.base) as usize;
+            assert!(
+                rel_ram[mmap_off..mmap_off + PAGE].iter().all(|&b| b == 0),
+                "re-mmap'd page that was previously PROT_NONE must be zeroed on munmap"
+            );
+            let b1_off = BLOCK_PAGES * PAGE;
+            let b2_off = 2 * BLOCK_PAGES * PAGE;
+            assert!(rel_ram[b1_off..b1_off + PAGE].iter().all(|&b| b == 0));
+            assert!(rel_ram[b2_off..b2_off + PAGE].iter().all(|&b| b == 0));
+
+            let mut keep_ram = Vec::new();
+            let keep_calls = [
+                map(1040),
+                touch(b1_first),
+                protect(b1_first, page, 0),
+                unmap_call(b1_rest, (BLOCK_PAGES as u64 - 1) + 20),
+                protect(b1_first, page, anon_rw),
+                lsys(231, [0; 6], Some(0), false),
+            ];
+            let (keep_res, keep_seen, _) = boot_linux(
+                &g_lin_elf,
+                TargetIsa::X86_64,
+                &keep_calls,
+                false,
+                None,
+                Some(&mut keep_ram),
+            );
+            assert_eq!(keep_res, Ok(()));
+            let keep_releases: std::vec::Vec<u16> = keep_seen
+                .iter()
+                .filter_map(|s| match *s {
+                    Seen::Release(mask) => Some(mask),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(keep_releases, [1u16 << 2]);
+            assert_eq!(&keep_ram[b1_off..b1_off + 2], b"/\0");
         }
         let gl_slice = |va: u64, len: usize| {
             let off = (va - WINDOW.base) as usize;

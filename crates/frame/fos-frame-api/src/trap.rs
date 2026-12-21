@@ -933,10 +933,16 @@ pub enum LoadedStep<'a> {
     /// on: what `mprotect` asks for (`fos-m9w0`). The bytes of every page stay,
     /// also of one that is in no span any more. A block in which it names a
     /// page for the first time takes an all-zero run from the pool, and keeps
-    /// it until the program ends (`fos-1njuo`). The answer is
+    /// it until [`Self::Release`] returns an empty block or the program ends
+    /// (`fos-1njuo`, `fos-yjloe`). The answer is
     /// [`LoadedStop::MemoryDenied`], and nothing has changed, if the program may
     /// not become this or the pool has too few runs.
     Remap(&'a LoadedImage),
+    /// Scrub and return to the pool any 2 MiB run for blocks set in the bitmask
+    /// that hold neither mapped pages in the live image nor live `PROT_NONE`
+    /// allocations (`fos-yjloe`). Fails with `ORDER` if any requested block is
+    /// still mapped in the current image or exceeds `LOADED_BLOCKS`.
+    Release(u16),
     /// Copy out the registers of the Linux program that stopped at a call, as
     /// they were when it made it (`fos-m9w0`), or at a tick.
     Context(&'a mut LoadedContext),
