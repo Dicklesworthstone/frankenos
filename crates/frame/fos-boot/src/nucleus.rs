@@ -2877,6 +2877,24 @@ fn ext4_read_block<B: BlockBackend<SECTOR>>(
     if dst.len() != EXT4_BLOCK_BYTES {
         return Err("ext4_io");
     }
+    ext4_read_run(backend, ext4_first_lba, ext4_sectors, blk_idx, dst, budget)
+}
+
+/// Read consecutive volume blocks from `blk_idx` into `dst`, one or more
+/// whole blocks, as one `blockd` request.
+#[inline(never)]
+fn ext4_read_run<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    ext4_first_lba: u64,
+    ext4_sectors: u64,
+    blk_idx: u32,
+    dst: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    let len = u32::try_from(dst.len()).map_err(|_| "ext4_io")?;
+    if len == 0 || !dst.len().is_multiple_of(EXT4_BLOCK_BYTES) {
+        return Err("ext4_io");
+    }
     let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
         .map_err(|_| "ext4_io")?;
     let volume = blockd
@@ -2896,7 +2914,7 @@ fn ext4_read_block<B: BlockBackend<SECTOR>>(
         volume_slot: volume.slot_index,
         volume_gen: volume.volume_gen,
         lba: u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK,
-        blocks: EXT4_SECTORS_PER_BLOCK as u32,
+        blocks: len / SECTOR as u32,
         region_id: 0,
         trace_id: 0,
         user_data: 1,
@@ -2904,7 +2922,7 @@ fn ext4_read_block<B: BlockBackend<SECTOR>>(
     let read = blockd
         .submit_read(0, sqe, dst, budget)
         .map_err(|_| "ext4_io")?;
-    if read.status != BlockStatus::Ok || read.bytes_transferred != EXT4_BLOCK_BYTES as u32 {
+    if read.status != BlockStatus::Ok || read.bytes_transferred != len {
         return Err("ext4_io");
     }
     Ok(())
@@ -3870,7 +3888,7 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
                 if to - from < EXT4_BLOCK_BYTES {
                     block.fill(0);
                     if at < old.size as usize {
-                        ext4_read_file_block_backend(
+                        ext4_read_file_blocks_backend(
                             backend,
                             data_first_lba,
                             data_blocks,
@@ -3953,7 +3971,9 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
 /// Read the file's block `index` into `out`, with zeros for a hole, an
 /// unwritten extent and everything past the end of the file.
 #[inline(never)]
-fn ext4_read_file_block_backend<B: BlockBackend<SECTOR>>(
+/// Whole blocks of `file` from `index` on into `out`, zeros past its end.
+/// Blocks that follow each other on the volume are read together.
+fn ext4_read_file_blocks_backend<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     data_first_lba: u64,
     data_blocks: u64,
@@ -3967,10 +3987,25 @@ fn ext4_read_file_block_backend<B: BlockBackend<SECTOR>>(
         .checked_sub(index as usize * EXT4_BLOCK_BYTES)
         .filter(|&left| left != 0)
         .ok_or("bad_arg")?;
-    match file.volume_block(index) {
-        Some(block) => ext4_read_block(backend, first, sectors, block, out, budget)?,
-        None if out.len() == EXT4_BLOCK_BYTES => out.fill(0),
-        None => return Err("bad_arg"),
+    let (blocks, rest) = out.as_chunks_mut::<EXT4_BLOCK_BYTES>();
+    if blocks.is_empty() || !rest.is_empty() {
+        return Err("bad_arg");
+    }
+    let held = left.div_ceil(EXT4_BLOCK_BYTES).min(blocks.len());
+    let on_volume = |at: usize| file.volume_block(index + at as u32);
+    let mut at = 0;
+    while at < held {
+        let mut run = 1;
+        if let Some(block) = on_volume(at) {
+            while at + run < held && on_volume(at + run) == block.checked_add(run as u32) {
+                run += 1;
+            }
+            let part = blocks[at..at + run].as_flattened_mut();
+            ext4_read_run(backend, first, sectors, block, part, budget)?;
+        } else {
+            blocks[at].fill(0);
+        }
+        at += run;
     }
     if let Some(past) = out.get_mut(left..) {
         past.fill(0);
@@ -3994,7 +4029,7 @@ fn ext4_read_file_backend<B: BlockBackend<SECTOR>>(
     }
     let mut block = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     for (index, dst) in (0u32..).zip(out[..len].chunks_mut(EXT4_BLOCK_BYTES)) {
-        ext4_read_file_block_backend(
+        ext4_read_file_blocks_backend(
             backend,
             data_first_lba,
             data_blocks,
@@ -5169,7 +5204,7 @@ impl DiskBackendOp for Ext4OpenOp<'_> {
     }
 }
 
-struct Ext4ReadBlockOp<'a> {
+struct Ext4ReadBlocksOp<'a> {
     data_first_lba: u64,
     data_blocks: u64,
     file: &'a Ext4File,
@@ -5177,7 +5212,7 @@ struct Ext4ReadBlockOp<'a> {
     out: &'a mut [u8],
 }
 
-impl DiskBackendOp for Ext4ReadBlockOp<'_> {
+impl DiskBackendOp for Ext4ReadBlocksOp<'_> {
     type Output = ();
     #[inline(never)]
     fn run<B: BlockBackend<SECTOR>>(
@@ -5185,7 +5220,7 @@ impl DiskBackendOp for Ext4ReadBlockOp<'_> {
         backend: &mut B,
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
-        ext4_read_file_block_backend(
+        ext4_read_file_blocks_backend(
             backend,
             self.data_first_lba,
             self.data_blocks,
@@ -6165,10 +6200,10 @@ pub trait LoadedIo {
     fn ext4_stat(&mut self, rel_path: &str) -> Result<Ext4Stat, &'static str>;
     fn ext4_list_dir(&mut self, dir_rel: &str) -> Result<Vec<Ext4DirEntry>, &'static str>;
     fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str>;
-    /// A regular file's size and map, for [`Self::ext4_read_block`].
+    /// A regular file's size and map, for [`Self::ext4_read_blocks`].
     fn ext4_open_file(&mut self, name: &str) -> Result<Ext4File, &'static str>;
-    /// One whole block of `file`, zeros past its end.
-    fn ext4_read_block(
+    /// Whole blocks of `file` from `index` on, zeros past its end.
+    fn ext4_read_blocks(
         &mut self,
         file: &Ext4File,
         index: u32,
@@ -6342,7 +6377,7 @@ impl LoadedIo for NoLoadedIo {
         Err("no_dev")
     }
 
-    fn ext4_read_block(
+    fn ext4_read_blocks(
         &mut self,
         _file: &Ext4File,
         _index: u32,
@@ -6864,7 +6899,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn ext4_read_block(
+    fn ext4_read_blocks(
         &mut self,
         file: &Ext4File,
         index: u32,
@@ -6882,7 +6917,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         with_disk_backend(
             disk,
             DISK_POLLS,
-            Ext4ReadBlockOp {
+            Ext4ReadBlocksOp {
                 data_first_lba: first_lba,
                 data_blocks: blocks,
                 file,
@@ -7096,7 +7131,7 @@ impl<'a> ProgramSource<'a> {
             return Err(FILE);
         }
         let mut head = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("reason=loaded_memory")?;
-        io.ext4_read_block(&file, 0, &mut head).map_err(|_| FILE)?;
+        io.ext4_read_blocks(&file, 0, &mut head).map_err(|_| FILE)?;
         head.truncate(file.size as usize);
         Ok(LoadedFile::Volume {
             head,
@@ -7118,6 +7153,11 @@ impl<'a> ProgramSource<'a> {
 /// The largest program file read from the data volume. The window holds less;
 /// the rest is symbols and section headers, read only for the digest.
 const LOADED_FILE_MAX: usize = 8 << 20;
+
+/// How much of a program file one disk loan reads while it is staged. Every
+/// loan opens the disk anew, so block by block that is most of what a start
+/// costs (`fos-zmr0x`). One block if the heap has no such run.
+const LOADED_RUN: usize = 8 * EXT4_BLOCK_BYTES;
 
 /// An opened program file.
 pub enum LoadedFile<'a> {
@@ -7456,19 +7496,27 @@ impl ComposedProgram<'_> {
                 use fos_kernel_crypto::sha256::Sha256;
 
                 let io = services.ok_or(FILE)?;
-                let mut block =
-                    alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("reason=loaded_memory")?;
+                let mut run = alloc_zeroed_buf(LOADED_RUN, budget)
+                    .or_else(|| alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget))
+                    .ok_or("reason=loaded_memory")?;
                 let mut hash = Sha256::new();
                 let len = file.size as usize;
-                for (index, at) in (0u32..).zip((0..len).step_by(EXT4_BLOCK_BYTES)) {
-                    let end = len.min(at + EXT4_BLOCK_BYTES);
-                    let bytes = if index == 0 {
+                let mut at = 0;
+                while at < len {
+                    let bytes = if at == 0 {
                         head.as_slice()
                     } else {
-                        io.ext4_read_block(file, index, &mut block)
+                        let left = len - at;
+                        let room = run.len().min(left.next_multiple_of(EXT4_BLOCK_BYTES));
+                        let index = (at / EXT4_BLOCK_BYTES) as u32;
+                        io.ext4_read_blocks(file, index, &mut run[..room])
                             .map_err(|_| FILE)?;
-                        &block[..end - at]
+                        &run[..room.min(left)]
                     };
+                    let end = at + bytes.len();
+                    if end == at || end > len {
+                        return Err(FILE);
+                    }
                     hash.update(bytes);
                     for (va, from, to) in pieces() {
                         let (low, high) = (from.max(at), to.min(end));
@@ -7477,6 +7525,7 @@ impl ComposedProgram<'_> {
                             put(va + (low - from) as u64, src)?;
                         }
                     }
+                    at = end;
                 }
                 if hash.finalize() != *sha256 {
                     return Err("reason=loaded_digest");
@@ -14403,7 +14452,7 @@ fn linux_read_large<I: LoadedIo>(
         let offset = at % EXT4_BLOCK_BYTES;
         let part = (take - done).min(EXT4_BLOCK_BYTES - offset);
         let index = (at / EXT4_BLOCK_BYTES) as u32;
-        let failed = match svc.ext4_read_block(&file.map, index, &mut block) {
+        let failed = match svc.ext4_read_blocks(&file.map, index, &mut block) {
             Ok(()) => {
                 let Some(to) = buf_va.checked_add(done as u64) else {
                     return Ok(-LINUX_EFAULT);
@@ -19993,7 +20042,7 @@ fn linux_execve<I: LoadedIo>(
     let Some(mut head) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
         return refuse(-LINUX_ENOMEM);
     };
-    if io.ext4_read_block(&file, 0, &mut head).is_err() {
+    if io.ext4_read_blocks(&file, 0, &mut head).is_err() {
         return refuse(-LINUX_EIO);
     }
     head.truncate(file.size as usize);
@@ -22018,6 +22067,42 @@ mod tests {
         assert!(done > 100 && full > 5, "{done} {full}");
     }
 
+    /// `count` blocks of `file` from `index` on, and the sectors of each read
+    /// the disk served for them.
+    fn read_counted(
+        io: &mut SimLoadedIo,
+        file: &Ext4File,
+        index: u32,
+        count: usize,
+    ) -> (std::vec::Vec<usize>, std::vec::Vec<u8>) {
+        struct Counted<'a, B>(&'a mut B, std::vec::Vec<usize>);
+        impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Counted<'_, B> {
+            fn blocks(&self) -> u64 {
+                self.0.blocks()
+            }
+
+            fn read_blocks(
+                &mut self,
+                lba: u64,
+                dst: &mut [[u8; SECTOR]],
+            ) -> Result<(), BlockStatus> {
+                self.1.push(dst.len());
+                self.0.read_blocks(lba, dst)
+            }
+
+            fn write_blocks(&mut self, _: u64, _: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+                Err(BlockStatus::Denied)
+            }
+        }
+        let (first, blocks) = (io.ext4_first_lba, io.ext4_data_blocks);
+        let mut disk = Counted(&mut io.ext4_disk, std::vec::Vec::new());
+        let mut out = std::vec![0xFF; count * EXT4_BLOCK_BYTES];
+        let budget = &mut AllocBudget::unlimited();
+        ext4_read_file_blocks_backend(&mut disk, first, blocks, file, index, &mut out, budget)
+            .unwrap();
+        (disk.1, out)
+    }
+
     #[test]
     fn fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks() {
         let mut io = SimLoadedIo::new(b"");
@@ -22055,6 +22140,38 @@ mod tests {
         assert_eq!(out[size - 100..size], [0; 100]);
         assert_eq!(out[size..], [0xFF; 10]);
 
+        // `fos-zmr0x`: many blocks in one call are the same bytes, zeros past
+        // the end. Only blocks that follow each other on the volume share a
+        // request.
+        let file = io.ext4_open_file("f.bin").unwrap();
+        out.truncate(size);
+        out.resize(8 * EXT4_BLOCK_BYTES, 0);
+        let (reads, many) = read_counted(&mut io, &file, 0, 8);
+        assert_eq!((reads, many == out), (std::vec![8, 8], true));
+        let (reads, many) = read_counted(&mut io, &file, 3, 3);
+        assert_eq!(reads, [8]);
+        assert!(many == out[3 * EXT4_BLOCK_BYTES..6 * EXT4_BLOCK_BYTES]);
+        for len in [0, 1, EXT4_BLOCK_BYTES + 1] {
+            let mut odd = std::vec![0xFF; len];
+            assert_eq!(io.ext4_read_blocks(&file, 0, &mut odd), Err("bad_arg"));
+            assert!(odd.iter().all(|&b| b == 0xFF));
+        }
+        // One extent, two that touch, and two apart.
+        for (extents, want) in [
+            (&[(0, 3, start)][..], &[24][..]),
+            (&[(0, 1, start), (1, 2, start + 1)], &[24]),
+            (&[(0, 1, start), (1, 1, start + 2)], &[8, 8]),
+        ] {
+            patch_inode(&mut io, "f.bin", |inode| put(inode, extents));
+            let file = io.ext4_open_file("f.bin").unwrap();
+            let (reads, many) = read_counted(&mut io, &file, 0, 3);
+            assert_eq!(reads, want, "{extents:?}");
+            let last = if want.len() == 1 { b"BC" } else { b"C\0" };
+            for (block, want) in many.chunks(EXT4_BLOCK_BYTES).zip([b'A', last[0], last[1]]) {
+                assert!(block.iter().all(|&b| b == want), "{extents:?}");
+            }
+        }
+
         // Bytes of the last block past the end are not the file's.
         patch_inode(&mut io, "f.bin", |inode| {
             put(inode, &[(0, 1, start)]);
@@ -22062,10 +22179,10 @@ mod tests {
         });
         let file = io.ext4_open_file("f.bin").unwrap();
         let mut block = std::vec![0xFF; EXT4_BLOCK_BYTES];
-        assert_eq!(io.ext4_read_block(&file, 0, &mut block), Ok(()));
+        assert_eq!(io.ext4_read_blocks(&file, 0, &mut block), Ok(()));
         assert_eq!(block[..10], [b'A'; 10]);
         assert!(block[10..].iter().all(|&b| b == 0));
-        assert_eq!(io.ext4_read_block(&file, 1, &mut block), Err("bad_arg"));
+        assert_eq!(io.ext4_read_blocks(&file, 1, &mut block), Err("bad_arg"));
 
         // Overlapping, unordered, wrapping, empty and out-of-volume extents.
         for bad in [
@@ -23119,13 +23236,13 @@ mod tests {
             )
         }
 
-        fn ext4_read_block(
+        fn ext4_read_blocks(
             &mut self,
             file: &Ext4File,
             index: u32,
             out: &mut [u8],
         ) -> Result<(), &'static str> {
-            ext4_read_file_block_backend(
+            ext4_read_file_blocks_backend(
                 &mut self.ext4_disk,
                 self.ext4_first_lba,
                 self.ext4_data_blocks,

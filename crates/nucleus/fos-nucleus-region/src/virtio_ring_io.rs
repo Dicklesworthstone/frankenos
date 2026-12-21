@@ -534,9 +534,12 @@ pub fn harvest_entropy(
 
 /// Bytes in a virtio-blk sector, the unit of `sector` and `capacity`.
 pub const SECTOR: usize = 512;
+/// The most sectors one read request carries: the header and the status byte
+/// share the buffer frame with the data (`fos-zmr0x`).
+const SECTORS_PER_READ: usize = PAGE as usize / SECTOR - 1;
 /// Within the buffer frame: the data, then the request header, then the
 /// status byte the device writes.
-const HEADER_AT: u64 = 1024;
+const HEADER_AT: u64 = (SECTORS_PER_READ * SECTOR) as u64;
 const STATUS_AT: u64 = HEADER_AT + 16;
 const BLK_T_IN: u32 = 0;
 const BLK_T_OUT: u32 = 1;
@@ -699,13 +702,14 @@ pub fn read_sector(
 }
 
 /// Read consecutive sectors of a virtio-blk disk from `first` into `out`, a
-/// whole number of sectors and at most one page, in one session through the
-/// guard. Each sector is one request: header readable, data and status
-/// writable, the status preset to `0xFF`, a bounded number of polls. A range
-/// reaching past the capacity is refused before anything is published. A
-/// sector is copied only after its OK status; on any refusal no device byte
-/// remains in `out`, because sectors already copied are zeroed. The device is
-/// always reset before returning. Returns the capacity in sectors.
+/// whole number of sectors and at most [`SECTORS_PER_READ_SESSION`], in one
+/// session through the guard. Each request carries up to
+/// [`SECTORS_PER_READ`]: header readable, data and status writable, the status
+/// preset to `0xFF`, a bounded number of polls. A range reaching past the
+/// capacity is refused before anything is published. A request's sectors are
+/// copied only after its OK status; on any refusal no device byte remains in
+/// `out`, because sectors already copied are zeroed. The device is always
+/// reset before returning. Returns the capacity in sectors.
 pub fn read_sectors(
     layout: &Layout,
     regs: &mut impl Regs,
@@ -748,7 +752,7 @@ fn read_sectors_routed(
 ) -> Result<u64, ProbeError> {
     let len = out.len();
     let (sectors, rest) = out.as_chunks_mut::<SECTOR>();
-    if sectors.is_empty() || !rest.is_empty() || len as u64 > PAGE {
+    if sectors.is_empty() || !rest.is_empty() || sectors.len() > SECTORS_PER_READ_SESSION {
         return Err(ProbeError::Request(len));
     }
     let count = sectors.len() as u64;
@@ -760,10 +764,12 @@ fn read_sectors_routed(
     let outcome = with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
         let capacity = block_capacity(s, regs, first, count)?;
-        for (data, sector) in sectors.iter_mut().zip(first..) {
+        let starts = (first..).step_by(SECTORS_PER_READ);
+        for (part, sector) in sectors.chunks_mut(SECTORS_PER_READ).zip(starts) {
+            let data = part.as_flattened_mut();
             let chain = [
                 device_read(lane.buffer, HEADER_AT, 16),
-                device_write(lane.buffer, 0, SECTOR as u64),
+                device_write(lane.buffer, 0, data.len() as u64),
                 device_write(lane.buffer, STATUS_AT, 1),
             ];
             block_request(
@@ -777,7 +783,7 @@ fn read_sectors_routed(
                 polls,
             )?;
             mem.read(frames.buffer, data);
-            copied += SECTOR;
+            copied += data.len();
         }
         Ok(capacity)
     });
@@ -789,13 +795,16 @@ fn read_sectors_routed(
     outcome
 }
 
-/// Sectors in one guarded session: one page.
-const SECTORS_PER_SESSION: usize = PAGE as usize / SECTOR;
+/// Sectors in one guarded write session: one page.
+const SECTORS_PER_WRITE_SESSION: usize = PAGE as usize / SECTOR;
+/// Sectors in one guarded read session: eight pages. Starting a session costs
+/// more than several requests, so a long read shares one (`fos-zmr0x`).
+pub const SECTORS_PER_READ_SESSION: usize = 8 * PAGE as usize / SECTOR;
 
 /// A virtio-blk disk as a `blockd` backend (`fos-g5l9f`: DRV.03 hosted in
-/// STO.01). Each call runs guarded sessions of [`read_sectors`] or
-/// [`write_sectors`], a page at a time, so a write is durable when it
-/// returns. A device that never answers is gone. A device whose reset was not
+/// STO.01). Each call runs guarded sessions of [`read_sectors`], up to eight
+/// pages each, or of [`write_sectors`], a page each, so a write is durable
+/// when it returns. A device that never answers is gone. A device whose reset was not
 /// confirmed has poisoned the frames: it is gone for good, and the backend
 /// never touches its registers or frames again. A device that offers only
 /// reading denies every write before a request is queued. Any other refusal
@@ -857,6 +866,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
         capacity: u64,
         abs_lba: u64,
         blocks: usize,
+        per_session: usize,
     ) -> Result<impl Iterator<Item = u64>, BlockStatus> {
         let end = abs_lba
             .checked_add(blocks as u64)
@@ -864,7 +874,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
         if end > capacity {
             return Err(BlockStatus::OutOfRange);
         }
-        Ok((abs_lba..end).step_by(SECTORS_PER_SESSION))
+        Ok((abs_lba..end).step_by(per_session))
     }
 }
 
@@ -877,8 +887,9 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
         if self.poisoned {
             return Err(BlockStatus::DeviceGone);
         }
-        let sessions = Self::sessions(self.capacity, abs_lba, dst.len())?;
-        for (first, part) in sessions.zip(dst.chunks_mut(SECTORS_PER_SESSION)) {
+        let per = SECTORS_PER_READ_SESSION;
+        let sessions = Self::sessions(self.capacity, abs_lba, dst.len(), per)?;
+        for (first, part) in sessions.zip(dst.chunks_mut(per)) {
             let (regs, mem) = (&mut self.regs, &mut self.mem);
             let got = read_sectors(
                 &self.layout,
@@ -902,8 +913,9 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
         if self.poisoned {
             return Err(BlockStatus::DeviceGone);
         }
-        let sessions = Self::sessions(self.capacity, abs_lba, src.len())?;
-        for (first, part) in sessions.zip(src.chunks(SECTORS_PER_SESSION)) {
+        let per = SECTORS_PER_WRITE_SESSION;
+        let sessions = Self::sessions(self.capacity, abs_lba, src.len(), per)?;
+        for (first, part) in sessions.zip(src.chunks(per)) {
             let (regs, mem) = (&mut self.regs, &mut self.mem);
             let got = write_sectors(
                 &self.layout,

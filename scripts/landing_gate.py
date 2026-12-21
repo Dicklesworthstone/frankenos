@@ -445,6 +445,7 @@ ISOLATED = {
                 "nuc19_block_probe_reads_a_sector",
                 "nuc19_block_probe_fails_closed",
                 "nuc19_block_probe_rereads_a_bootfs_page",
+                "nuc19_block_probe_reads_a_whole_session",
                 "nuc19_block_probe_multi_sector_fails_closed",
                 "nuc19_a_disk_that_stands_still_is_waited_for_by_time",
                 "nuc19_block_probe_writes_durably",

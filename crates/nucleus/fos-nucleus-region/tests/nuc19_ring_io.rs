@@ -19,9 +19,9 @@ use fos_nucleus_region::net_proto::{
 use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
     AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
-    RingMemory, SECTOR, VirtioBlkBackend, WAIT_NS, exchange_frame, harvest_entropy, init_rings,
-    init_rings_with, net_mac, publish, read_console, read_sector, read_sectors,
-    read_sectors_by_interrupt, reap, write_console, write_sectors,
+    RingMemory, SECTOR, SECTORS_PER_READ_SESSION, VirtioBlkBackend, WAIT_NS, exchange_frame,
+    harvest_entropy, init_rings, init_rings_with, net_mac, publish, read_console, read_sector,
+    read_sectors, read_sectors_by_interrupt, reap, write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
@@ -257,10 +257,11 @@ impl Machine {
         let (status_at, data_written) = match (kind, walked) {
             (0 | 1, [hdr, data, status]) => {
                 let reading = kind == 0;
+                let count = data.1 as usize / 512;
                 let shape = readable(hdr, 16)
                     && writable(status, 1)
                     && if reading {
-                        writable(data, 512)
+                        (1..=7).contains(&count) && writable(data, count as u32 * 512)
                     } else {
                         readable(data, 512)
                     };
@@ -271,8 +272,9 @@ impl Machine {
                 }
                 let at = sector as usize;
                 self.dev.asked.push(sector);
-                let fits = (at + 1) * 512 <= self.dev.disk.as_ref().map_or(0, Vec::len);
-                let failing = matches!(fault, BlkFault::IoErrFrom(n) if at >= n);
+                let end = at + count;
+                let fits = end * 512 <= self.dev.disk.as_ref().map_or(0, Vec::len);
+                let failing = matches!(fault, BlkFault::IoErrFrom(n) if end > n);
                 let read_only = !reading && self.bus.extra & BLK_F_RO != 0;
                 if read_only {
                     self.dev
@@ -280,11 +282,14 @@ impl Machine {
                         .push(format!("write to read-only {sector}"));
                 }
                 let ok = fits && !failing && !read_only;
-                if ok && reading {
-                    let bytes = self.dev.cache.get(&at).cloned().unwrap_or_else(|| {
-                        self.dev.disk.as_ref().unwrap()[at * 512..(at + 1) * 512].to_vec()
-                    });
-                    self.put(data.0, &bytes);
+                // A device may fill the buffer and still report an error.
+                if fits && reading {
+                    for (i, at) in (at..end).enumerate() {
+                        let bytes = self.dev.cache.get(&at).cloned().unwrap_or_else(|| {
+                            self.dev.disk.as_ref().unwrap()[at * 512..(at + 1) * 512].to_vec()
+                        });
+                        self.put(data.0 + i as u64 * 512, &bytes);
+                    }
                 }
                 if ok && !reading {
                     let bytes = self.get(data.0, 512);
@@ -295,9 +300,9 @@ impl Machine {
                             .copy_from_slice(&bytes);
                     }
                 }
-                let silent = matches!(fault, BlkFault::SkipStatusFrom(n) if at >= n);
+                let silent = matches!(fault, BlkFault::SkipStatusFrom(n) if end > n);
                 let status = (!silent).then_some((status.0, if ok { 0 } else { 1 }));
-                (status, if ok && reading { 512 } else { 0 })
+                (status, if ok && reading { data.1 } else { 0 })
             }
             (4, [hdr, status]) => {
                 if !readable(hdr, 16) || !writable(status, 1) || sector != 0 {
@@ -1193,9 +1198,9 @@ fn nuc19_block_probe_reads_a_sector() {
         assert_eq!(
             m.dev.chains,
             vec![vec![
-                (DATA + 1024, 16, 1, 1),
+                (DATA + 3584, 16, 1, 1),
                 (DATA, 512, 3, 2),
-                (DATA + 1040, 1, 2, 0)
+                (DATA + 3600, 1, 2, 0)
             ]],
             "{device:#x}: header readable, then data and status writable"
         );
@@ -1310,12 +1315,13 @@ fn read_routed(
 
 #[test]
 fn nuc19_block_read_completes_by_the_queue_interrupt() {
-    // Two sectors, each reaped only after one more interrupt: the queue
+    // Two requests, each reaped only after one more interrupt: the queue
     // named the entry, read back, and the driver asked for interrupts.
-    let mut out = [0u8; 2 * SECTOR];
-    let (got, m) = read_routed(block(BlkFault::None), 3, &mut out, 1);
+    let mut out = [0u8; 8 * SECTOR];
+    let (got, m) = read_routed(block(BlkFault::None), 0, &mut out, 1);
     assert_eq!(got, Ok(8));
-    assert_eq!(out.to_vec(), disk(8)[3 * 512..5 * 512].to_vec());
+    assert_eq!(out.to_vec(), disk(8));
+    assert_eq!(sectors_asked(&m), [0, 7]);
     assert_eq!(m.u16_at(AVAIL), 0);
     let b = &m.bus;
     assert_eq!((b.vectors.clone(), b.interrupts, b.waits), (vec![1], 2, 2));
@@ -1360,18 +1366,18 @@ fn nuc19_block_read_completes_by_the_queue_interrupt() {
     assert_eq!((m.bus.waits, m.bus.resets), (1, 2));
     assert_eq!(out, [0xEE; SECTOR]);
     // One interrupt for two requests: the second wait sees no new delivery
-    // and the first sector, already copied, is zeroed.
+    // and the first request's sectors, already copied, are zeroed.
     let mut once = block(BlkFault::None);
     once.bus.quiet_after = Some(1);
-    let mut out = [0xEEu8; 2 * SECTOR];
-    let (got, m) = read_routed(once, 2, &mut out, 0);
+    let mut out = [0xEEu8; 8 * SECTOR];
+    let (got, m) = read_routed(once, 0, &mut out, 0);
     assert_eq!(got, Err(ProbeError::NoInterrupt));
     assert_eq!((m.bus.interrupts, m.bus.waits, m.bus.resets), (1, 2, 2));
-    assert_eq!(out[..SECTOR], [0; SECTOR]);
-    assert_eq!(out[SECTOR..], [0xEE; SECTOR]);
+    assert_eq!(out[..7 * SECTOR], [0; 7 * SECTOR]);
+    assert_eq!(out[7 * SECTOR..], [0xEE; SECTOR]);
 }
 
-/// The sector each served block request named, in order.
+/// The first sector of each served block request, in order.
 fn sectors_asked(m: &Machine) -> Vec<u64> {
     m.dev.asked.clone()
 }
@@ -1413,9 +1419,9 @@ fn nuc19_block_probe_rereads_a_bootfs_page() {
         archive.verify_and_fault_page(&init_obj, 1, &page, &mut alloc),
         Ok(&init[BOOTFS_PAGE_SIZE..])
     );
-    // Eight requests in one session, one per sector: the ring wrapped once.
-    assert_eq!(sectors_asked(&m), (first..first + 8).collect::<Vec<_>>());
-    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (8, 2, 0));
+    // Two requests in one session: seven sectors, then the last.
+    assert_eq!(sectors_asked(&m), [first, first + 7]);
+    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (2, 2, 0));
     assert_eq!(m.dev.violations, Vec::<String>::new());
     assert_eq!(m.bus.unexpected, Vec::<String>::new());
 
@@ -1444,29 +1450,68 @@ fn nuc19_block_probe_rereads_a_bootfs_page() {
 }
 
 #[test]
+fn nuc19_block_probe_reads_a_whole_session() {
+    // `fos-zmr0x`: the longest read one session takes. Its ten requests, of
+    // seven sectors and at last one, wrap the ring of eight.
+    let long = SECTORS_PER_READ_SESSION;
+    let mut machine = block(BlkFault::None);
+    machine.dev.disk = Some(disk(long + 3));
+    let mut out = vec![0xEEu8; long * SECTOR];
+    let (got, m) = read_many(machine, 2, &mut out);
+    assert_eq!(got, Ok(long as u64 + 3));
+    assert!(out == disk(long + 3)[2 * SECTOR..(2 + long) * SECTOR]);
+    let asked: Vec<u64> = (0..10).map(|i| 2 + 7 * i).collect();
+    assert_eq!(sectors_asked(&m), asked);
+    let data: Vec<u32> = m.dev.chains.iter().map(|c| c[1].1).collect();
+    assert_eq!(data, [[3584; 9].as_slice(), &[512]].concat());
+    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (10, 2, 0));
+    assert_eq!(m.dev.violations, Vec::<String>::new());
+    assert_eq!(m.bus.unexpected, Vec::<String>::new());
+}
+
+#[test]
 fn nuc19_block_probe_multi_sector_fails_closed() {
     // A failure partway: the sectors already copied are zeroed, the rest
-    // are untouched, and the device is reset.
-    for (fault, want) in [
-        (BlkFault::IoErrFrom(3), ProbeError::BlockStatus(1)),
-        (BlkFault::SkipStatusFrom(3), ProbeError::BlockStatus(0xFF)),
+    // are untouched, and the device is reset. A request that fails at any of
+    // its sectors gives none of them, though the device filled its buffer.
+    for (fault, want, copied, asked) in [
+        (
+            BlkFault::IoErrFrom(3),
+            ProbeError::BlockStatus(1),
+            0,
+            vec![0],
+        ),
+        (
+            BlkFault::SkipStatusFrom(3),
+            ProbeError::BlockStatus(0xFF),
+            0,
+            vec![0],
+        ),
+        (
+            BlkFault::IoErrFrom(7),
+            ProbeError::BlockStatus(1),
+            7,
+            vec![0, 7],
+        ),
+        (
+            BlkFault::SkipStatusFrom(7),
+            ProbeError::BlockStatus(0xFF),
+            7,
+            vec![0, 7],
+        ),
     ] {
         let mut out = [0xEEu8; 4096];
         let (got, m) = read_many(block(fault), 0, &mut out);
         assert_eq!(got, Err(want), "{fault:?}");
         assert!(
-            out[..3 * 512].iter().all(|b| *b == 0),
+            out[..copied * 512].iter().all(|b| *b == 0),
             "{fault:?}: copied sectors zeroed"
         );
         assert!(
-            out[3 * 512..].iter().all(|b| *b == 0xEE),
+            out[copied * 512..].iter().all(|b| *b == 0xEE),
             "{fault:?}: the rest untouched"
         );
-        assert_eq!(
-            sectors_asked(&m),
-            vec![0, 1, 2, 3],
-            "{fault:?}: stops at the failure"
-        );
+        assert_eq!(sectors_asked(&m), asked, "{fault:?}: stops at the failure");
         assert_eq!(
             (m.bus.status, m.bus.enable, m.bus.resets),
             (0, 0, 2),
@@ -1490,8 +1535,8 @@ fn nuc19_block_probe_multi_sector_fails_closed() {
             (0, 0, 0)
         );
     }
-    // Not a whole number of sectors, or more than a page: no register touched.
-    for len in [0, 511, 513, 4096 + 512] {
+    // Not a whole number of sectors, or more than a session: no register touched.
+    for len in [0, 511, 513, (SECTORS_PER_READ_SESSION + 1) * SECTOR] {
         let mut out = vec![0xEEu8; len];
         let (got, m) = read_many(block(BlkFault::None), 0, &mut out);
         assert_eq!(got, Err(ProbeError::Request(len)));
@@ -2793,8 +2838,8 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
         Some((BlockStatus::Ok, 42))
     );
 
-    // Ten blocks from volume block 2 are sectors 10..20, read in two
-    // sessions: a page, then two sectors.
+    // Ten blocks from volume block 2 are sectors 10..20, read in one
+    // session: seven sectors, then three.
     hw.borrow_mut().dev.ops.clear();
     let (resets, _) = traffic(&hw);
     let mut back = vec![0u8; 10 * SECTOR];
@@ -2807,16 +2852,13 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     let mut want = disk(32)[10 * 512..20 * 512].to_vec();
     want[512..1024].copy_from_slice(&data);
     assert_eq!(back, want);
-    assert_eq!(
-        hw.borrow().dev.ops,
-        (10..20).map(|s| (0, s)).collect::<Vec<_>>()
-    );
-    let two = traffic(&hw).0 - resets;
+    assert_eq!(hw.borrow().dev.ops, [(0, 10), (0, 17)]);
+    let ten = traffic(&hw).0 - resets;
     let mut one = [0u8; SECTOR];
     let single = vol_sqe(BlockOp::Read, g, 3, 1, 44);
     blockd.submit_read(0, single, &mut one, &mut alloc).unwrap();
     assert_eq!(one, data);
-    assert_eq!(two, 2 * (traffic(&hw).0 - resets - two), "two sessions");
+    assert_eq!(ten, traffic(&hw).0 - resets - ten, "one session each");
 
     // A write held for later persistence reaches the device only when it is
     // confirmed, and holds every flush until then. A confirmation the device
@@ -3650,10 +3692,7 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
             VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
         hw.borrow_mut().dev.ops.clear();
         let src = [[0x55u8; 512]; 12];
-        assert_eq!(
-            backend.write_blocks(0, &src),
-            Err(BlockStatus::OutOfRange)
-        );
+        assert_eq!(backend.write_blocks(0, &src), Err(BlockStatus::OutOfRange));
         assert!(hw.borrow().dev.ops.is_empty());
         assert!(
             hw.borrow()
@@ -3666,16 +3705,21 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
             "out-of-range multi-page write must not mutate earlier sectors"
         );
 
-        let mut machine2 = disk_offering(0, BlkFault::IoErrFrom(9));
-        machine2.dev.disk = Some(vec![0xCC; 16 * 512]);
+        // Past one session: the second fails after the first was copied.
+        let long = SECTORS_PER_READ_SESSION + 6;
+        let mut machine2 = disk_offering(0, BlkFault::IoErrFrom(SECTORS_PER_READ_SESSION + 2));
+        machine2.dev.disk = Some(vec![0xCC; (long + 4) * 512]);
         let hw2 = Rc::new(RefCell::new(machine2));
         let mut backend2 =
             VirtioBlkBackend::open(layout, Hw(hw2.clone()), Hw(hw2.clone()), FRAMES, 4).unwrap();
-        let mut dst = [[0xEEu8; 512]; 12];
+        hw2.borrow_mut().dev.ops.clear();
+        let mut dst = vec![[0xEEu8; 512]; long];
         assert_eq!(
             backend2.read_blocks(0, &mut dst),
             Err(BlockStatus::MediaError)
         );
+        let asked = (0..11).map(|i| (0, if i < 10 { 7 * i } else { 64 }));
+        assert_eq!(hw2.borrow().dev.ops, asked.collect::<Vec<_>>());
         assert!(
             dst.iter().all(|blk| blk.iter().all(|&b| b == 0)),
             "failed multi-page read must wipe earlier pages so zero device bytes leak"
