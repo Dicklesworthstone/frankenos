@@ -139,6 +139,11 @@ def _safe_int(val: Any, default: int = 0) -> int:
     return val if type(val) is int else default
 
 
+def _active_region_id(value: Any) -> bool:
+    # InitSupervisor reserves zero for an inactive slot.
+    return type(value) is int and 0 < value < 2**64
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -170,6 +175,23 @@ def contains_canary(obj: Any, canary: str) -> bool:
     if isinstance(obj, (list, tuple)):
         return any(contains_canary(item, canary) for item in obj)
     return False
+
+
+def _producer_observation(
+    stdout: str, *, canary: str, run: str, build_digest: str, fixture_digest: str, replay_cmd: str,
+) -> dict[str, Any] | None:
+    """Decode before overlaying runner facts. None signals a detected privacy marker."""
+    obs = _strict_json_loads(stdout)
+    # JSON escapes can hide a marker from a raw substring search. Reject
+    # it even in a producer field that the runner would otherwise replace.
+    if contains_canary(obs, canary):
+        return None
+    if not isinstance(obs, dict):
+        raise ValueError("first-breath did not emit a JSON object")
+    manifest = obs.get("manifest")
+    if isinstance(manifest, dict):
+        manifest.update(run=run, build_digest=build_digest, fixture_digest=fixture_digest, replay_cmd=replay_cmd)
+    return obs
 
 
 def make_challenge_body(boot_id: str, round_num: int, nonce: str) -> bytes:
@@ -241,13 +263,18 @@ def correlate_first_breath(
     client = _dict_or_empty(obs.get("client"))
     restart = _dict_or_empty(obs.get("restart"))
 
+    # A failure report is itself output. Never project a tainted producer's
+    # metadata into it, even when the marker appeared in an unrelated field.
+    leaked = contains_canary(observation, canary)
+    if leaked:
+        manifest, client = {}, {}
     boot_id = manifest.get("boot_id", "")
     nonce1_expected, nonce2_expected = expected_nonces
 
     base_report: dict[str, Any] = {
         "tree": str(manifest.get("tree", "")),
         "run": str(manifest.get("run", "")),
-        "embedding": str(manifest.get("embedding", "Simulated")),
+        "embedding": str(manifest.get("embedding", "unknown")),
         "architecture": str(manifest.get("architecture", "")),
         "boot_id": str(boot_id),
         "build_digest": str(manifest.get("build_digest", "")),
@@ -272,7 +299,7 @@ def correlate_first_breath(
     }
 
     # --- Global fail-closed audit-volatile canary check ---
-    if canary and contains_canary(observation, canary):
+    if leaked:
         return _fail(
             "T8_TEARDOWN_AND_AUDIT_POSTURE",
             "CANARY_LEAKED",
@@ -299,6 +326,8 @@ def correlate_first_breath(
         or not manifest["tree"].strip()
         or not isinstance(manifest.get("run"), str)
         or not manifest["run"].strip()
+        or not isinstance(manifest.get("replay_cmd"), str)
+        or not manifest["replay_cmd"].strip()
         or type(granule) is not int
         or not valid_arch_granule
         or not isinstance(launch_route, str)
@@ -313,7 +342,7 @@ def correlate_first_breath(
         return _fail(
             "T1_BOOT_AND_SUPERVISED_READY",
             "INVALID_BOOT_MANIFEST",
-            "missing or unauthorized boot_id, tree, run, granule, launch_route, arch, embedding, or digests",
+            "missing or unauthorized boot_id, tree, run, replay_cmd, granule, launch_route, arch, embedding, or digests",
             1,
             base_report,
             expected="authorized_boot_manifest",
@@ -1172,17 +1201,31 @@ def correlate_first_breath(
             expected="audit_ring.service_stopped(gen=1)",
         )
 
-    if (
-        not _int_eq(probe.get("handle_generation"), 1)
-        or probe.get("refused") is not True
-        or probe.get("error_code") not in ALLOWED_RETIRED_REFUSAL_CODES
-        or type(probe.get("seq")) is not int
-        or probe["seq"] <= stop_seq
-    ):
+    # A malformed probe cannot satisfy the seeded retired-handle control.
+    post_stop_probe = (
+        _int_eq(probe.get("handle_generation"), 1)
+        and type(probe.get("seq")) is int and probe["seq"] > stop_seq
+    )
+    if post_stop_probe and probe.get("refused") is False:
         return _fail(
             "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
             "RETIRED_HANDLE_ACCEPTED",
-            f"retired generation-1 handle probe was not refused cleanly: {probe}",
+            "retired generation-1 handle accepted after stop",
+            5,
+            base_report,
+            owner_generation=1,
+            sync_frontier=sync1_frontier,
+            expected="retired_handle refused with typed stale/revoked error",
+        )
+    if (
+        not post_stop_probe or probe.get("refused") is not True
+        or not isinstance(probe.get("error_code"), str)
+        or probe["error_code"] not in ALLOWED_RETIRED_REFUSAL_CODES
+    ):
+        return _fail(
+            "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
+            "INVALID_RETIRED_PROBE",
+            "invalid generation, sequence, refusal flag or refusal code",
             5,
             base_report,
             owner_generation=1,
@@ -1200,7 +1243,7 @@ def correlate_first_breath(
     if not has_refused_audit:
         return _fail(
             "T5_SERVICE_STOP_AND_RETIRED_AUTHORITY",
-            "RETIRED_HANDLE_ACCEPTED",
+            "MISSING_RETIRED_REFUSAL",
             f"audit ring missing retired_handle_refused(service={target_svc}, gen=1, seq={probe['seq']})",
             5,
             base_report,
@@ -1298,7 +1341,7 @@ def correlate_first_breath(
         audited_sends = [event["seq"] for event in dispatches
                          if event["event"] == "service_send" and event["seq"] < stop_seq]
         if (
-            type(broker.get("owner_region_id")) is not int
+            not _active_region_id(broker.get("owner_region_id"))
             or broker["owner_region_id"] in (restart.get("old_region_id"), restart.get("new_region_id"))
             or type(broker.get("funding_budget")) is not int
             or broker["funding_budget"] <= 0
@@ -1334,8 +1377,8 @@ def correlate_first_breath(
     restart_ready_seq = restart.get("restart_ready_seq")
     if (
         not _int_eq(new_gen, 2)
-        or type(old_region) is not int
-        or type(new_region) is not int
+        or not _active_region_id(old_region)
+        or not _active_region_id(new_region)
         or new_region == old_region
         or restart.get("predecessor_closed") is not True
         or not _int_eq(restart.get("max_concurrent_instances"), 1)
@@ -1377,8 +1420,26 @@ def correlate_first_breath(
         return lc_err_t6
     if 1 not in svc_closed_gens[target_svc]:
         coverage_gaps.append(("UNWITNESSED_CLOSURE", f"missing audit closure for {target_svc} generation 1"))
+    # Join sibling identities to both restart regions even if a target
+    # readiness row lacks its own ID. An observed alias still contradicts isolation.
+    ready_regions = {old_region, new_region}
     for event in audit_ring:
-        if event.get("service") != target_svc or event.get("event") not in (
+        service = event.get("service")
+        if service != target_svc:
+            if event.get("event") == "service_ready" and service in REQUIRED_SERVICES:
+                sibling = event.get("region_id")
+                if sibling is None:
+                    coverage_gaps.append(("UNBOUND_SERVICE_REGION", f"{service} at seq={event['seq']} lacks region_id"))
+                elif not _active_region_id(sibling) or sibling in ready_regions:
+                    return _fail(
+                        "T6_SERVICE_RESTART_FRESH_GENERATION", "SERVICE_REGION_MISMATCH",
+                        f"{service} at seq={event['seq']} has an invalid or shared region", 6, base_report,
+                        owner_generation=_safe_int(event.get("generation")),
+                    )
+                else:
+                    ready_regions.add(sibling)
+            continue
+        if event.get("event") not in (
             "service_ready", "service_stopped", "service_closed", "predecessor_closed", "retired_handle_refused",
         ):
             continue
@@ -1659,12 +1720,12 @@ def correlate_first_breath(
             received_sha256=expected_sha2,
             expected="approved_public_serial_codes",
         )
-    for line in serial_lines:
+    for index, line in enumerate(serial_lines):
         if not isinstance(line, str) or line not in APPROVED_SERIAL_CODES:
             return _fail(
                 "T8_TEARDOWN_AND_AUDIT_POSTURE",
                 "NON_PUBLIC_SERIAL_CODE",
-                f"unapproved serial line under audit-volatile posture: {line!r}",
+                f"unapproved serial record at index {index} under audit-volatile posture",
                 8,
                 base_report,
                 owner_generation=2,
@@ -1693,18 +1754,14 @@ def correlate_first_breath(
             expected="all_approved_public_serial_codes",
         )
 
-    has_teardown_audit = any(
-        ev.get("event") == "teardown_clean"
-        and _int_eq(ev.get("generation"), 2)
-        and type(ev.get("seq")) is int
-        and ev["seq"] > echo2_rx_seq
-        for ev in audit_ring
-    )
-    if not has_teardown_audit:
+    teardowns = [ev for ev in audit_ring if ev.get("event") == "teardown_clean"]
+    if (len(teardowns) != 1 or teardowns[0].get("service") != "init"
+            or not _int_eq(teardowns[0].get("generation"), 2)
+            or teardowns[0]["seq"] <= echo2_rx_seq):
         return _fail(
             "T8_TEARDOWN_AND_AUDIT_POSTURE",
             "UNCLEAN_TEARDOWN",
-            f"audit ring missing teardown_clean(gen=2, seq>{echo2_rx_seq})",
+            f"expected one init teardown_clean(gen=2, seq>{echo2_rx_seq})",
             8,
             base_report,
             owner_generation=2,
@@ -2119,24 +2176,18 @@ def run_simulated_campaign(
         if raw_canary_leaked:
             return None, (nonce1, nonce2), boot_id, True
         if proc.returncode != 0:
-            safe_stderr = proc.stderr[:300]
-            raise RuntimeError(f"first-breath fault={fault} rc={proc.returncode} stderr={safe_stderr!r}")
-        obs = _strict_json_loads(proc.stdout)
-        if not isinstance(obs, dict):
-            raise ValueError(f"first-breath fault={fault} did not emit a JSON object")
-        obs.setdefault("manifest", {})
-        if isinstance(obs["manifest"], dict):
-            obs["manifest"]["run"] = run_id
-            obs["manifest"]["build_digest"] = build_digest
-            obs["manifest"]["fixture_digest"] = fix_digest
-            obs["manifest"]["replay_cmd"] = replay
-        return obs, (nonce1, nonce2), boot_id, False
+            raise RuntimeError(f"first-breath fault={fault} rc={proc.returncode}")
+        obs = _producer_observation(
+            proc.stdout, canary=canary, run=run_id, build_digest=build_digest,
+            fixture_digest=fix_digest, replay_cmd=replay,
+        )
+        return obs, (nonce1, nonce2), boot_id, obs is None
 
     def _raw_canary_fail_report(boot_id: str, fault: str) -> dict[str, Any]:
         return _fail(
             "T8_TEARDOWN_AND_AUDIT_POSTURE",
             "CANARY_LEAKED",
-            f"unredacted canary observed in raw subprocess stdout/stderr (fault={fault})",
+            f"unredacted canary observed in subprocess output (fault={fault})",
             8,
             {
                 "tree": "",
@@ -2809,6 +2860,88 @@ class FirstBreathCorrelatorUnitTests(unittest.TestCase):
         rc, report = run_simulated_matrix(Path(__file__) / "missing-binary")
         self.assertEqual((rc, report["status"]), (2, "did_not_run"))
         self.assertEqual([(c["architecture"], c["granule"]) for c in report["cells"]], list(SIMULATED_PROFILES))
+
+    def test_27_rejected_observations_do_not_republish_private_bytes(self) -> None:
+        marker = "unit-only-private-marker"
+        base, nonces = self._base()
+        for section in ("manifest", "client"):
+            for key in base[section]:
+                obs = copy.deepcopy(base)
+                obs[section][key] = marker
+                rep = correlate_first_breath(obs, expected_nonces=nonces, canary=marker)
+                self.assertEqual((rep["verdict"], rep["first_mismatch_code"]), ("failed", "CANARY_LEAKED"))
+                self.assertNotIn(marker, json.dumps(rep), (section, key))
+        obs = copy.deepcopy(base)
+        obs["serial_lines"].append(marker)
+        rep = correlate_first_breath(obs, expected_nonces=nonces)
+        self.assertEqual(rep["first_mismatch_code"], "NON_PUBLIC_SERIAL_CODE")
+        self.assertNotIn(marker, json.dumps(rep))
+
+    def test_28_invalid_refusal_is_not_the_seeded_acceptance(self) -> None:
+        base, nonces = self._base()
+        for bad in ({}, [], None, True, 0, "UNRECOGNIZED"):
+            obs = copy.deepcopy(base)
+            obs["restart"]["retired_probe"]["error_code"] = bad
+            rep = correlate_first_breath(obs, expected_nonces=nonces)
+            self.assertEqual((rep["verdict"], rep["first_mismatch_code"]), ("failed", "INVALID_RETIRED_PROBE"))
+        for field in ("seq", "handle_generation", "refused"):
+            obs = copy.deepcopy(base)
+            del obs["restart"]["retired_probe"][field]
+            rep = correlate_first_breath(obs, expected_nonces=nonces)
+            self.assertEqual(rep["first_mismatch_code"], "INVALID_RETIRED_PROBE")
+        obs = copy.deepcopy(base)
+        obs["audit_ring"] = [e for e in obs["audit_ring"] if e["event"] != "retired_handle_refused"]
+        self.assertEqual(correlate_first_breath(obs, expected_nonces=nonces)["first_mismatch_code"],
+                         "MISSING_RETIRED_REFUSAL")
+        for code in ALLOWED_RETIRED_REFUSAL_CODES:
+            obs = copy.deepcopy(base)
+            obs["restart"]["retired_probe"]["error_code"] = code
+            self.assertEqual(correlate_first_breath(obs, expected_nonces=nonces)["verdict"], "passed")
+
+    def test_29_only_init_can_attest_teardown_once(self) -> None:
+        for service in (None, "client", "ffsd", "blockd", "netd", "unknown"):
+            obs, nonces = self._base()
+            obs["audit_ring"][-1]["service"] = service
+            rep = correlate_first_breath(obs, expected_nonces=nonces)
+            self.assertEqual(rep["first_mismatch_code"], "UNCLEAN_TEARDOWN", service)
+        obs, nonces = self._base()
+        obs["audit_ring"].append(dict(obs["audit_ring"][-1], seq=25))
+        obs["audit_meta"]["last_seq"] = 25
+        self.assertEqual(correlate_first_breath(obs, expected_nonces=nonces)["first_mismatch_code"],
+                         "UNCLEAN_TEARDOWN")
+
+    def test_30_services_cannot_share_a_ready_region(self) -> None:
+        for role in RESTARTABLE_SERVICES:
+            base = build_valid_simulated_fixture(nonce1="one", nonce2="two", restart_service=role)
+            for sibling in REQUIRED_SERVICES:
+                if sibling == role:
+                    continue
+                for value in (2, 6, 0, True, -1, 2**64, [], "2", None, 2**64 - 1):
+                    obs = copy.deepcopy(base)
+                    ready = next(e for e in obs["audit_ring"] if e["service"] == sibling)
+                    ready["region_id"] = value
+                    rep = correlate_first_breath(obs, expected_nonces=("one", "two"))
+                    expected = "did_not_run" if value is None else "passed" if value == 2**64 - 1 else "failed"
+                    self.assertEqual(rep["verdict"], expected, (role, sibling, value))
+                    self.assertIs(rep["ownership_proven"], expected == "passed")
+
+    def test_31_scan_decoded_json_before_replacing_runner_fields(self) -> None:
+        marker = "unit-private"
+        trusted = dict(run="runner-id", build_digest="a" * 64, fixture_digest="b" * 64, replay_cmd="test")
+        base, nonces = self._base()
+        clean = _producer_observation(json.dumps(base), canary=marker, **trusted)
+        self.assertIsNotNone(clean)
+        self.assertEqual({k: clean["manifest"][k] for k in trusted}, trusted)
+        self.assertEqual(correlate_first_breath(clean, expected_nonces=nonces)["verdict"], "passed")
+        for key in trusted:
+            obs = copy.deepcopy(base)
+            obs["manifest"][key] = marker
+            raw = json.dumps(obs).replace(marker, r"\u0075nit-private")
+            self.assertNotIn(marker, raw)
+            self.assertIsNone(_producer_observation(raw, canary=marker, **trusted), key)
+        for malformed in ("null", "[]", '{"manifest": {}, "manifest": {}}', '{"unknown": NaN}'):
+            with self.assertRaises(ValueError):
+                _producer_observation(malformed, canary=marker, **trusted)
 
 
 def main() -> int:

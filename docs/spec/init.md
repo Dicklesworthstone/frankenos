@@ -51,8 +51,11 @@ service, generation, owning `region_id`, `request_id` and each sequence point.
 Join that region to the selected service's ready record and to the old or new
 region in the restart receipt. Require an audited closure of the stopped
 predecessor before its successor is ready. A closed generation cannot be
-reactivated. Both dispatch events must
-occur while the owner is ready, in order from challenge through receive
+reactivated. Each supervised readiness record identifies a distinct live
+region, including the client and the unaffected siblings. Init allocates
+positive 64-bit region IDs and reserves zero for an inactive slot. An absent
+binding withholds credit. A reused slot identity contradicts isolation.
+Both dispatch events must occur while the owner is ready, in order from challenge through receive
 and send to client echo. Recording an already dispatched reply may happen
 after the owner stops. A write, a successful echo or a serial line cannot
 locate the service send.
@@ -73,6 +76,15 @@ withhold ownership (`did_not_run`). A contradiction still fails, even when
 another observation is unavailable. Synthetic fixtures exercise the judge.
 Native credit requires independent guest and endpoint observations, which
 the Simulated campaign cannot provide.
+
+Only an explicit acceptance of the old generation's handle at the controlled
+post-stop probe detects the seeded leak. Malformed refusal codes or an
+unmatched refusal record fail separately. Require one generation-two
+`teardown_clean` record from `init` after the second echo. Check the raw
+producer streams and the decoded observation for the test canary before
+replacing any fields with runner metadata. On a hit, return a typed failure
+without copying producer fields. A serial rejection identifies the position
+of the offending record without republishing it.
 
 `fos-nucleus-region first-breath --self-test` requests one Simulated matrix
 from the correlator. Report x86-64/4 KiB and Arm/4 and 16 KiB separately.

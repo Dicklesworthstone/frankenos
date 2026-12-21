@@ -64,6 +64,14 @@
   receive and send for each owner before granting credit. Preserve observed
   failures even with incomplete coverage. These controls establish no Native
   process ownership.
+- C5 / C8 / `fos-yhb71`. At `cab562b`, replacing a refusal code with
+  an object or array stopped the Simulated judge with a type error. Other
+  malformed refusals could be counted as the planted acceptance. A canary
+  placed in each of 237 observation fields separately survived in 11 failure
+  reports. The judge also accepted an unrelated teardown sender or a
+  sibling sharing the dispatch region. Distinguish malformed evidence
+  from an observed acceptance, check the sender and region allocation,
+  and remove producer metadata from canary failures.
 
 ## Abandoned Optimizations and Killed Hypotheses
 
