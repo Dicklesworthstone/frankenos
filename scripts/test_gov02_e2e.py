@@ -196,6 +196,51 @@ CASES = {
         1,
         ("status=failed", "group=Invariants", "key=FOS-INV-19", "reason=CheckerNotLive"),
     ),
+    "g1-scripts-disposition-clean": (
+        0,
+        (
+            "status=passed",
+            "group=ScriptDispositions",
+            "total=158",
+            "gated=122",
+            "scheduled=28",
+            "superseded=8",
+            "overdue=0",
+        ),
+    ),
+    "g1-scripts-planted-unreferenced": (
+        1,
+        (
+            "status=failed",
+            "group=ScriptDispositions",
+            "row=1",
+            "key=scripts/check_aaa_planted_orphan.py",
+            "reason=MissingScriptDisposition",
+        ),
+    ),
+    "g1-scripts-comment-only-not-reachable": (
+        1,
+        (
+            "status=failed",
+            "group=ScriptDispositions",
+            "row=1",
+            "key=scripts/test_comment_only.py",
+            "reason=UnreachableGatedScript",
+        ),
+    ),
+    "g1-scripts-scheduled-overdue-did-not-run": (
+        2,
+        (
+            "status=did-not-run",
+            "group=ScriptDispositions",
+            "total=1",
+            "gated=0",
+            "scheduled=1",
+            "superseded=0",
+            "overdue=1",
+            "overdue_scripts=scripts/test_overdue_fixture.py:00000000:2026-12-01",
+        ),
+    ),
     "repeat-clean-control": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
 }
 
@@ -704,6 +749,78 @@ def prepare_case(
             str(ROOT / "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"),
             "--gate",
             "G1",
+        ]
+    elif case == "g1-scripts-disposition-clean":
+        return [
+            "--root",
+            str(ROOT),
+            "--check-scripts",
+            "--as-of-date",
+            "2026-12-21",
+        ]
+    elif case == "g1-scripts-planted-unreferenced":
+        shutil.copy2(
+            ROOT / "registries" / "script_dispositions.toml",
+            reg / "script_dispositions.toml",
+        )
+        sdir = case_dir / "scripts"
+        sdir.mkdir(parents=True)
+        for p in sorted((ROOT / "scripts").iterdir()):
+            if p.is_file() and p.suffix in (".py", ".sh"):
+                shutil.copy2(p, sdir / p.name)
+        (sdir / "check_aaa_planted_orphan.py").write_text(
+            f"# planted orphan canary {canary}\nprint('orphan')\n",
+            encoding="utf-8",
+        )
+        return [
+            "--root",
+            str(case_dir),
+            "--crates-root",
+            str(ROOT / "crates"),
+            "--check-scripts",
+            "--as-of-date",
+            "2026-12-21",
+        ]
+    elif case == "g1-scripts-comment-only-not-reachable":
+        sdir = case_dir / "scripts"
+        sdir.mkdir(parents=True)
+        (sdir / "landing_gate.py").write_text(
+            f"# canary {canary}\n# scripts/test_comment_only.py\n",
+            encoding="utf-8",
+        )
+        (sdir / "test_comment_only.py").write_text("print('never reached')\n", encoding="utf-8")
+        (reg / "script_dispositions.toml").write_text(
+            'schema = 1\n\n[[scripts]]\npath = "scripts/test_comment_only.py"\n'
+            'disposition = "gated"\nowner = "GOV.05"\nentry = "scripts/landing_gate.py"\n',
+            encoding="utf-8",
+        )
+        return [
+            "--root",
+            str(case_dir),
+            "--check-scripts",
+            "--as-of-date",
+            "2026-12-21",
+        ]
+    elif case == "g1-scripts-scheduled-overdue-did-not-run":
+        sdir = case_dir / "scripts"
+        sdir.mkdir(parents=True)
+        (sdir / "test_overdue_fixture.py").write_text(
+            f"# canary {canary}\nprint('scheduled')\n",
+            encoding="utf-8",
+        )
+        (reg / "script_dispositions.toml").write_text(
+            'schema = 1\n\n[[scripts]]\npath = "scripts/test_overdue_fixture.py"\n'
+            'disposition = "scheduled"\nowner = "LAB.10"\ncadence_days = 7\n'
+            'last_pass_commit = "0000000000000000000000000000000000000001"\n'
+            'last_pass_date = "2026-12-01"\nreason = "Overdue control."\n',
+            encoding="utf-8",
+        )
+        return [
+            "--root",
+            str(case_dir),
+            "--check-scripts",
+            "--as-of-date",
+            "2026-12-21",
         ]
     else:
         raise ValueError(f"unhandled case {case}")

@@ -80,12 +80,33 @@ CASES = (
     ("g1-invariants-wrong-gate", 1, "Invariants 17 FOS-INV-19 InvalidStage"),
     ("g1-invariants-renamed-checker", 1, "Invariants 17 FOS-INV-19 UnknownChecker"),
     ("g1-invariants-seeded-violation-passed-not-live", 1, "Invariants 17 FOS-INV-19 CheckerNotLive"),
+    (
+        "g1-scripts-disposition-clean",
+        0,
+        "group=ScriptDispositions total=158 gated=122 scheduled=28 superseded=8 overdue=0",
+    ),
+    (
+        "g1-scripts-planted-unreferenced",
+        1,
+        "ScriptDispositions 1 scripts/check_aaa_planted_orphan.py MissingScriptDisposition",
+    ),
+    (
+        "g1-scripts-comment-only-not-reachable",
+        1,
+        "ScriptDispositions 1 scripts/test_comment_only.py UnreachableGatedScript",
+    ),
+    (
+        "g1-scripts-scheduled-overdue-did-not-run",
+        2,
+        "status=did-not-run group=ScriptDispositions total=1 gated=0 scheduled=1 superseded=0 overdue=1 "
+        "overdue_scripts=scripts/test_overdue_fixture.py:00000000:2026-12-01",
+    ),
     ("repeat-clean-control", 0, CLEAN),
 )
 
 
 def diagnostic(code, fields):
-    if code == 0 and not fields.startswith("group=Invariants "):
+    if code == 0 and not fields.startswith(("group=Invariants ", "group=ScriptDispositions ")):
         fields += " claims=unrequested"
     if code == 1:
         group, row, key, reason = fields.split()

@@ -20,6 +20,7 @@ pub enum RegistryGroup {
     Deps,
     Targets,
     Edges,
+    ScriptDispositions,
 }
 
 impl fmt::Display for RegistryGroup {
@@ -35,6 +36,7 @@ impl fmt::Display for RegistryGroup {
             Self::Deps => "Deps",
             Self::Targets => "Targets",
             Self::Edges => "Edges",
+            Self::ScriptDispositions => "ScriptDispositions",
         })
     }
 }
@@ -84,6 +86,10 @@ pub enum RegistryReason {
     InvalidToolRow,
     UnledgeredDevTool,
     UnreviewedDevTool,
+    MissingScriptDisposition,
+    StaleScriptDisposition,
+    UnreachableGatedScript,
+    InvalidScriptDisposition,
 }
 
 impl fmt::Display for RegistryReason {
@@ -132,6 +138,10 @@ impl fmt::Display for RegistryReason {
             Self::InvalidToolRow => "InvalidToolRow",
             Self::UnledgeredDevTool => "UnledgeredDevTool",
             Self::UnreviewedDevTool => "UnreviewedDevTool",
+            Self::MissingScriptDisposition => "MissingScriptDisposition",
+            Self::StaleScriptDisposition => "StaleScriptDisposition",
+            Self::UnreachableGatedScript => "UnreachableGatedScript",
+            Self::InvalidScriptDisposition => "InvalidScriptDisposition",
         })
     }
 }

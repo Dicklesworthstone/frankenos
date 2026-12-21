@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use registry_check::json::MAX_JSON_BYTES;
 use registry_check::placement::{
@@ -19,6 +20,113 @@ use registry_check::registries::{
     check_deps_text, check_genmc_record_tools, check_invariants_for_gate, check_perf_ledger_text,
     check_registry_texts, parse_genmc_record_tools, scan_rust_unsafe_lines,
 };
+use registry_check::scripts_gate::{
+    ScriptDispositionReport, check_script_dispositions, format_iso_date_from_days,
+};
+
+fn current_utc_iso_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_iso_date_from_days(secs.div_euclid(86_400))
+}
+
+fn load_scripts_dir(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let scripts_dir = root.join("scripts");
+    let entries = fs::read_dir(&scripts_dir).map_err(|_| "cannot read scripts dir".to_owned())?;
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "cannot read scripts entry".to_owned())?;
+        let path = entry.path();
+        if path.is_symlink() {
+            return Err("symlink in scripts dir".to_owned());
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext != "py" && ext != "sh" {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let content =
+            fs::read_to_string(&path).map_err(|_| "cannot read script file".to_owned())?;
+        out.insert(format!("scripts/{name}"), content);
+    }
+    Ok(out)
+}
+
+fn collect_rust_files_recursive(
+    base_root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|_| "cannot read crates dir".to_owned())?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| "cannot read crates entry".to_owned())?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_symlink() {
+            return Err("symlink in crates dir".to_owned());
+        }
+        if path.is_dir() {
+            if path.file_name().and_then(|s| s.to_str()) == Some("target") {
+                continue;
+            }
+            collect_rust_files_recursive(base_root, &path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") && path.is_file() {
+            let rel = path
+                .strip_prefix(base_root)
+                .map(|p| {
+                    p.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .map_err(|_| "rust file outside root".to_owned())?;
+            let content =
+                fs::read_to_string(&path).map_err(|_| "cannot read rust source file".to_owned())?;
+            out.insert(rel, content);
+        }
+    }
+    Ok(())
+}
+
+fn load_crates_rust_files(crates_root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    if !crates_root.exists() {
+        return Ok(out);
+    }
+    let parent = crates_root
+        .parent()
+        .ok_or_else(|| "crates_root has no parent".to_owned())?;
+    collect_rust_files_recursive(parent, crates_root, &mut out)?;
+    Ok(out)
+}
+
+fn format_overdue_scripts(report: &ScriptDispositionReport) -> String {
+    report
+        .overdue_scheduled
+        .iter()
+        .map(|o| {
+            format!(
+                "{}:{}:{}",
+                o.path,
+                &o.last_pass_commit[..8],
+                o.last_pass_date
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn read_workspace_rel_file(root: &Path, rel: &str) -> Option<String> {
     let rel_path = Path::new(rel);
@@ -629,6 +737,9 @@ fn run() -> ExitCode {
     let mut target_gate: Option<String> = None;
     let mut plan_path: Option<PathBuf> = None;
     let mut source_root: Option<PathBuf> = None;
+    let mut check_scripts = false;
+    let mut as_of_date: Option<String> = None;
+    let mut crates_root: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -752,6 +863,23 @@ fn run() -> ExitCode {
                 };
                 source_root = Some(PathBuf::from(val));
             }
+            Some("--check-scripts") => {
+                check_scripts = true;
+            }
+            Some("--as-of-date") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingAsOfDateArg");
+                    return ExitCode::from(2);
+                };
+                as_of_date = Some(val.to_string_lossy().into_owned());
+            }
+            Some("--crates-root") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingCratesRootArg");
+                    return ExitCode::from(2);
+                };
+                crates_root = Some(PathBuf::from(val));
+            }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
                 return ExitCode::from(2);
@@ -826,6 +954,71 @@ fn run() -> ExitCode {
             }
             Ok(report)
         };
+
+    // Standalone script reachability & disposition check mode (`fos-gmu0o.6`: `--check-scripts`).
+    if check_scripts
+        && target_gate.is_none()
+        && placement_targets_path.is_none()
+        && perf_ledger_path.is_none()
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let disp_text = match read_registry(
+            &root,
+            "script_dispositions.toml",
+            RegistryGroup::ScriptDispositions,
+        ) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let scripts_map = match load_scripts_dir(&root) {
+            Ok(m) => m,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=ScriptDispositions row=0 key=scripts reason=ScanError"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let crates_dir = crates_root.clone().unwrap_or_else(|| root.join("crates"));
+        let rust_map = match load_crates_rust_files(&crates_dir) {
+            Ok(m) => m,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=ScriptDispositions row=0 key=crates reason=ScanError"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let today = as_of_date.clone().unwrap_or_else(current_utc_iso_date);
+        return match check_script_dispositions(&disp_text, &scripts_map, &rust_map, &today) {
+            Ok(rep) => {
+                if !rep.overdue_scheduled.is_empty() {
+                    eprintln!(
+                        "registry-check status=did-not-run group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue={} overdue_scripts={}",
+                        rep.total,
+                        rep.gated,
+                        rep.scheduled,
+                        rep.superseded,
+                        rep.overdue_scheduled.len(),
+                        format_overdue_scripts(&rep)
+                    );
+                    ExitCode::from(2)
+                } else {
+                    println!(
+                        "registry-check status=passed group=ScriptDispositions total={} gated={} scheduled={} superseded={} overdue=0",
+                        rep.total, rep.gated, rep.scheduled, rep.superseded
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(finding) => {
+                eprintln!("registry-check status=failed {finding}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     // Standalone target-gate invariant check mode (`fos-gmu0o.4`: `--gate G0|G1|...`).
     if let Some(ref gate) = target_gate

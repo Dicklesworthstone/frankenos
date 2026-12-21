@@ -3154,4 +3154,212 @@ notes = "Hosted Sync two-barrier witness append with MMR frontier and dual-slot 
         assert_eq!(err.key, "FOS-INV-17");
         assert_eq!(err.reason, RegistryReason::MissingCheckerBead);
     }
+
+    #[test]
+    fn gov05_g1_script_reachability_and_dispositions_enforces_imports_comments_orphans_and_overdue()
+    {
+        use crate::registries::{RegistryGroup, RegistryReason};
+        use crate::scripts_gate::{
+            ReachOrigin, check_script_dispositions, compute_script_reachability,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Synthetic reachability walk:
+        //    - exec string reaches test_exec.py
+        //    - import-only reaches check_imported.py
+        //    - Python # comment, Python docstring, Rust // & /* */ comments, and shell # comment
+        //      MUST NOT count as reachability!
+        let mut scripts = BTreeMap::new();
+        scripts.insert(
+            "scripts/check.sh".to_owned(),
+            "#!/usr/bin/env bash\n# scripts/test_sh_comment.py\nexec python3 scripts/landing_gate.py\n"
+                .to_owned(),
+        );
+        scripts.insert(
+            "scripts/landing_gate.py".to_owned(),
+            "\"\"\"Docstring naming scripts/test_doc_only.py\"\"\"\n# scripts/test_py_comment.py\nimport check_imported\nCMD = ['python3', 'scripts/test_exec.py']\n"
+                .to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_exec.py".to_owned(),
+            "print('ok')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/check_imported.py".to_owned(),
+            "def helper():\n    return 1\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_py_comment.py".to_owned(),
+            "print('comment only')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_doc_only.py".to_owned(),
+            "print('docstring only')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_sh_comment.py".to_owned(),
+            "print('sh comment only')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_rust_comment.py".to_owned(),
+            "print('rust comment only')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_rust_exec.py".to_owned(),
+            "print('rust exec')\n".to_owned(),
+        );
+        scripts.insert(
+            "scripts/test_orphan.py".to_owned(),
+            "print('unreferenced')\n".to_owned(),
+        );
+
+        let mut rust_files = BTreeMap::new();
+        rust_files.insert(
+            "crates/lab/sample/tests/t.rs".to_owned(),
+            "// scripts/test_rust_comment.py\n/* scripts/test_orphan.py */\nfn t() { let _ = \"scripts/test_rust_exec.py\"; }\n"
+                .to_owned(),
+        );
+
+        let reached = compute_script_reachability(&scripts, &rust_files);
+        assert_eq!(
+            reached.get("scripts/test_exec.py"),
+            Some(&ReachOrigin::Exec("scripts/landing_gate.py".to_owned()))
+        );
+        assert_eq!(
+            reached.get("scripts/check_imported.py"),
+            Some(&ReachOrigin::Import("scripts/landing_gate.py".to_owned()))
+        );
+        assert_eq!(
+            reached.get("scripts/test_rust_exec.py"),
+            Some(&ReachOrigin::RustCode(
+                "crates/lab/sample/tests/t.rs".to_owned()
+            ))
+        );
+        for unreached in [
+            "scripts/test_py_comment.py",
+            "scripts/test_doc_only.py",
+            "scripts/test_sh_comment.py",
+            "scripts/test_rust_comment.py",
+            "scripts/test_orphan.py",
+        ] {
+            assert!(
+                !reached.contains_key(unreached),
+                "{unreached} must NOT be counted as reachable"
+            );
+        }
+
+        // 2. Unreferenced script missing a disposition row fails closed.
+        let disp_missing = r#"
+schema = 1
+[[scripts]]
+path = "scripts/test_exec.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "scripts/landing_gate.py"
+"#;
+        let err = check_script_dispositions(disp_missing, &scripts, &rust_files, "2026-12-21")
+            .expect_err("unreferenced script must fail");
+        assert_eq!(err.group, RegistryGroup::ScriptDispositions);
+        assert_eq!(err.reason, RegistryReason::MissingScriptDisposition);
+
+        // 3. Comment-only script marked "gated" fails with UnreachableGatedScript.
+        let mut tiny_scripts = BTreeMap::new();
+        tiny_scripts.insert(
+            "scripts/landing_gate.py".to_owned(),
+            "# scripts/test_comment_only.py\n".to_owned(),
+        );
+        tiny_scripts.insert(
+            "scripts/test_comment_only.py".to_owned(),
+            "pass\n".to_owned(),
+        );
+        let disp_comment_gated = r#"
+schema = 1
+[[scripts]]
+path = "scripts/test_comment_only.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "scripts/landing_gate.py"
+"#;
+        let err = check_script_dispositions(
+            disp_comment_gated,
+            &tiny_scripts,
+            &BTreeMap::new(),
+            "2026-12-21",
+        )
+        .expect_err("comment-only gated script must fail");
+        assert_eq!(err.group, RegistryGroup::ScriptDispositions);
+        assert_eq!(err.key, "scripts/test_comment_only.py");
+        assert_eq!(err.reason, RegistryReason::UnreachableGatedScript);
+
+        // 4. Scheduled script passes within cadence and reports overdue -> did-not-run past cadence.
+        let disp_sched = r#"
+schema = 1
+[[scripts]]
+path = "scripts/test_comment_only.py"
+disposition = "scheduled"
+owner = "GOV.05"
+cadence_days = 7
+last_pass_commit = "0000000000000000000000000000000000000001"
+last_pass_date = "2026-12-10"
+reason = "Scheduled weekly."
+"#;
+        let on_time =
+            check_script_dispositions(disp_sched, &tiny_scripts, &BTreeMap::new(), "2026-12-17")
+                .expect("within cadence passes");
+        assert!(on_time.overdue_scheduled.is_empty());
+
+        let overdue =
+            check_script_dispositions(disp_sched, &tiny_scripts, &BTreeMap::new(), "2026-12-18")
+                .expect("overdue surfaces cleanly for did-not-run");
+        assert_eq!(overdue.overdue_scheduled.len(), 1);
+        assert_eq!(
+            overdue.overdue_scheduled[0].path,
+            "scripts/test_comment_only.py"
+        );
+        assert_eq!(overdue.overdue_scheduled[0].age_days, 8);
+
+        // 5. Live workspace registries/script_dispositions.toml reconciles all 158 scripts.
+        let root = repo_root();
+        let live_disp = fs::read_to_string(root.join("registries/script_dispositions.toml"))
+            .expect("read script_dispositions.toml");
+        let mut live_scripts = BTreeMap::new();
+        for entry in fs::read_dir(root.join("scripts")).expect("read scripts/") {
+            let p = entry.expect("entry").path();
+            if p.is_file() && matches!(p.extension().and_then(|s| s.to_str()), Some("py" | "sh")) {
+                let name = p.file_name().unwrap().to_str().unwrap();
+                live_scripts.insert(
+                    format!("scripts/{name}"),
+                    fs::read_to_string(&p).expect("read script"),
+                );
+            }
+        }
+        fn walk_rs(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            for entry in fs::read_dir(dir).expect("read dir") {
+                let p = entry.expect("entry").path();
+                if p.is_dir() {
+                    if p.file_name().and_then(|s| s.to_str()) != Some("target") {
+                        walk_rs(base, &p, out);
+                    }
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let rel = p
+                        .strip_prefix(base)
+                        .unwrap()
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.insert(rel, fs::read_to_string(&p).expect("read rs"));
+                }
+            }
+        }
+        let mut live_rs = BTreeMap::new();
+        walk_rs(&root, &root.join("crates"), &mut live_rs);
+        let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-21")
+            .expect("live workspace script dispositions must pass");
+        assert_eq!(rep.total, 158);
+        assert_eq!(rep.gated, 122);
+        assert_eq!(rep.scheduled, 28);
+        assert_eq!(rep.superseded, 8);
+        assert!(rep.overdue_scheduled.is_empty());
+    }
 }

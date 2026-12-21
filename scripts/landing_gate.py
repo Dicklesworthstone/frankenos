@@ -1118,6 +1118,17 @@ PYTHON_SUITES = {
     "lab11-integration": ("scripts/test_lab11_integration.py", "Lab11IntegrationUnitTests", 13, "--unit"),
     "divergences-registry": ("scripts/check_divergences.py", "DivergencesUnitTests", 8, "--unit"),
     "spec-template": ("scripts/test_spec_template.py", "SpecTemplate", 16),
+    # Fast (<2s each) static/contract suites promoted into the gate under fos-gmu0o.6:
+    "gov08-graph": ("scripts/test_gov08_graph.py", "Gov08GraphUnitTests", 9, "--unit"),
+    "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 7, "--unit"),
+    "sec01-controls": ("scripts/test_sec01_e2e.py", "Sec01UnitTests", 6, "--unit"),
+    "rel02-status": ("scripts/test_rel02_e2e.py", "Rel02UnitControls", 11, "--unit"),
+    "gft01-abi": ("scripts/test_gft01_e2e.py", "Gft01UnitControls", 3, "--unit"),
+    "lab01-seam": ("scripts/test_lab01_e2e.py", "Lab01UnitTests", 7, "--unit"),
+    "lab09-g1-fuzz": ("scripts/test_lab09_g1_e2e.py", "Lab09G1UnitTests", 3, "--unit"),
+    "lab13-oracle": ("scripts/test_lab13_e2e.py", "Lab13UnitTests", 7, "--unit"),
+    "lab14-contracts": ("scripts/test_lab14_e2e.py", "Lab14UnitTests", 3, "--unit"),
+    "agt14-eval": ("scripts/test_agt14_e2e.py", "Agt14UnitTests", 10, "--unit"),
 }
 # All five G0 obligations in PENDING_G0_OBLIGATIONS are now bound to independent
 # verifiers in QUALIFIED_G0_VERIFIERS (fos-60ssf, fos-7o1s9, fos-4otap, fos-z8knu,
@@ -1162,6 +1173,16 @@ PYTHON_INCREMENTS = {
     "lab11-integration": ("G0", "LAB.11"),
     "divergences-registry": ("G0", "LAB.11"),
     "spec-template": ("G0", "GOV.04"),
+    "gov08-graph": ("G1", "GOV.08"),
+    "gov03-constellation": ("G1", "GOV.03"),
+    "sec01-controls": ("G1", "SEC.01"),
+    "rel02-status": ("G1", "REL.02"),
+    "gft01-abi": ("G1", "GFT.01"),
+    "lab01-seam": ("G1", "LAB.01"),
+    "lab09-g1-fuzz": ("G1", "LAB.09"),
+    "lab13-oracle": ("G1", "LAB.13"),
+    "lab14-contracts": ("G1", "LAB.14"),
+    "agt14-eval": ("G1", "AGT.14"),
 }
 
 FROZEN_OBLIGATIONS = {
@@ -1489,6 +1510,7 @@ CASES = {
         "tests::gov02_tests::gov02_g1_reviewed_frame_modules_and_target_specific_init_program_ownership",
         "tests::gov02_tests::sta01_perf_ledger_accepts_hosted_pl_effect_and_rejects_promotion_or_missing_barriers",
         "tests::gov02_tests::gov02_g1_invariants_appendix_c_derivation_seeded_liveness_and_missing_gate_controls",
+        "tests::gov02_tests::gov05_g1_script_reachability_and_dispositions_enforces_imports_comments_orphans_and_overdue",
     ],
 }
 
@@ -2469,7 +2491,7 @@ def subjects(staged, *, missing=None, verifiers=None, mode=None):
              fixture=sha(ROOT / "scripts/test_gov09_g2_e2e.py"), cases=g2_cases),
     )
     gov02_cases = [case for case, _, _ in gov02.CASES]
-    require(len(set(gov02_cases)) == len(gov02_cases) == 48
+    require(len(set(gov02_cases)) == len(gov02_cases) == 52
             and gov02_cases == list(gov02_fixtures.CASES),
             "GOV.02 case inventory mismatch")
     rows[gov02.LANE] = _attach_obligation(

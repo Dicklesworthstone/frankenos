@@ -1,0 +1,1050 @@
+# Script reachability & disposition registry (GOV.05 / fos-gmu0o.6).
+# Every scripts/test_* and scripts/check_* file must carry one of three
+# dispositions, mechanically enforced by `registry-check --check-scripts`:
+#   - gated:      must be transitively reachable from scripts/check.sh,
+#                 scripts/landing_gate.py, or non-comment Rust test code.
+#   - scheduled:  carries cadence_days, last_pass_commit, last_pass_date;
+#                 overdue scheduled scripts fail closed as did-not-run (exit 2).
+#   - superseded: names an existing reachable/gated replacement (never deleted
+#                 without explicit owner permission).
+schema = 1
+
+[[scripts]]
+path = "scripts/check_agt14.py"
+disposition = "gated"
+owner = "AGT.14"
+entry = "exec:scripts/test_agt14_e2e.py"
+
+[[scripts]]
+path = "scripts/check_constellation.py"
+disposition = "gated"
+owner = "GOV.03"
+entry = "exec:scripts/test_gov03_e2e.py"
+
+[[scripts]]
+path = "scripts/check_divergences.py"
+disposition = "gated"
+owner = "LAB.11"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/check_frm01.py"
+disposition = "gated"
+owner = "FRM.01"
+entry = "exec:scripts/test_frm01_e2e.py"
+
+[[scripts]]
+path = "scripts/check_hst05.py"
+disposition = "scheduled"
+owner = "HST.05"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "HST.05 G2 readiness library exercised by scheduled scripts/test_hst05_e2e.py."
+
+[[scripts]]
+path = "scripts/check_lab06.py"
+disposition = "gated"
+owner = "LAB.06"
+entry = "import:scripts/test_frm01_e2e.py"
+
+[[scripts]]
+path = "scripts/check_lab07.py"
+disposition = "scheduled"
+owner = "LAB.07"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "LAB.07 G1 readiness library exercised by scheduled scripts/test_lab07_e2e.py."
+
+[[scripts]]
+path = "scripts/check_lab08.py"
+disposition = "scheduled"
+owner = "LAB.08"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "LAB.08 G1 readiness library exercised by scheduled scripts/test_lab08_e2e.py."
+
+[[scripts]]
+path = "scripts/check_lab10.py"
+disposition = "gated"
+owner = "LAB.10"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/check_lab10_g1.py"
+disposition = "gated"
+owner = "LAB.10"
+entry = "import:scripts/fos_refine.py"
+
+[[scripts]]
+path = "scripts/check_lab13.py"
+disposition = "gated"
+owner = "LAB.13"
+entry = "exec:scripts/test_lab13_e2e.py"
+
+[[scripts]]
+path = "scripts/check_lab14.py"
+disposition = "gated"
+owner = "LAB.14"
+entry = "exec:scripts/test_lab14_e2e.py"
+
+[[scripts]]
+path = "scripts/check_rel03.py"
+disposition = "scheduled"
+owner = "REL.03"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "REL.03 G2 release verifier library exercised by scheduled scripts/test_rel03_e2e.py."
+
+[[scripts]]
+path = "scripts/check_rel07.py"
+disposition = "scheduled"
+owner = "REL.07"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "REL.07 G3 qualification library exercised by scheduled scripts/test_rel07_e2e.py."
+
+[[scripts]]
+path = "scripts/check_rel08.py"
+disposition = "gated"
+owner = "REL.08"
+entry = "rust:crates/tools/nervec/tests/agt01.rs"
+
+[[scripts]]
+path = "scripts/check_sec09.py"
+disposition = "scheduled"
+owner = "SEC.09"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "SEC.09 G2 readiness library exercised by scheduled scripts/test_sec09_e2e.py."
+
+[[scripts]]
+path = "scripts/check_sta02.py"
+disposition = "scheduled"
+owner = "STA.02"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "STA.02 G1 readiness library exercised by scheduled scripts/test_sta02_e2e.py."
+
+[[scripts]]
+path = "scripts/test_agt01_e2e.py"
+disposition = "gated"
+owner = "AGT.01"
+entry = "rust:crates/tools/nervec/tests/agt01_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_agt01_g1_e2e.py"
+disposition = "gated"
+owner = "AGT.01"
+entry = "rust:crates/tools/nervec/tests/agt01.rs"
+
+[[scripts]]
+path = "scripts/test_agt02_e2e.py"
+disposition = "gated"
+owner = "AGT.02"
+entry = "rust:crates/tools/nervec/tests/agt01.rs"
+
+[[scripts]]
+path = "scripts/test_agt03_e2e.py"
+disposition = "gated"
+owner = "AGT.03"
+entry = "rust:crates/tools/nervec/src/main.rs"
+
+[[scripts]]
+path = "scripts/test_agt04_e2e.py"
+disposition = "gated"
+owner = "AGT.04"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_agt05_e2e.py"
+disposition = "gated"
+owner = "AGT.05"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_agt06_e2e.py"
+disposition = "gated"
+owner = "AGT.06"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_agt07_e2e.py"
+disposition = "gated"
+owner = "AGT.07"
+entry = "rust:crates/services/ffsd/tests/agt07.rs"
+
+[[scripts]]
+path = "scripts/test_agt08_agt09_e2e.py"
+disposition = "gated"
+owner = "AGT.08"
+entry = "rust:crates/services/hosted-plane/tests/agt08_agt09.rs"
+
+[[scripts]]
+path = "scripts/test_agt14_e2e.py"
+disposition = "gated"
+owner = "AGT.14"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_agt14_g3_e2e.py"
+disposition = "scheduled"
+owner = "AGT.14"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "AGT.14 G3 evaluation suite (5.6s); scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_audit_degraded_qemu.py"
+disposition = "scheduled"
+owner = "NUC.12"
+cadence_days = 14
+last_pass_commit = "084f1eba2863b6497c141ca0839b8f2f9ee0eb02"
+last_pass_date = "2026-12-20"
+reason = "Dual-arch live QEMU audit-degraded harness; scheduled bi-weekly outside fast landing gate."
+
+[[scripts]]
+path = "scripts/test_drv01_e2e.py"
+disposition = "gated"
+owner = "DRV.01"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_drv02_e2e.py"
+disposition = "superseded"
+owner = "DRV.02"
+replaced_by = "crates/drivers/fos-drv-virtio/tests/drv02.rs"
+reason = "All 7 drv02 and 4 drv02_console tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_drv03_e2e.py"
+disposition = "superseded"
+owner = "DRV.03"
+replaced_by = "crates/drivers/fos-drv-virtio/tests/drv03.rs"
+reason = "All 6 drv03 tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_drv04_e2e.py"
+disposition = "superseded"
+owner = "DRV.04"
+replaced_by = "crates/drivers/fos-drv-virtio/tests/drv04.rs"
+reason = "All 10 drv04 tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_fos_plane_e2e.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "rust:crates/services/hosted-plane/tests/hst02.rs"
+
+[[scripts]]
+path = "scripts/test_fos_refine.py"
+disposition = "gated"
+owner = "LAB.11"
+entry = "exec:scripts/test_lab10_e2e.py"
+
+[[scripts]]
+path = "scripts/test_frm01_e2e.py"
+disposition = "gated"
+owner = "FRM.01"
+entry = "rust:crates/frame/fos-boot/src/boot_info.rs"
+
+[[scripts]]
+path = "scripts/test_frm01_integration.py"
+disposition = "superseded"
+owner = "FRM.01"
+replaced_by = "scripts/landing_gate.py"
+reason = "Superseded by landing_gate.py lanes boot-fixtures, FRM.02, FRM.03, boot-judge, and lab09_e2e."
+
+[[scripts]]
+path = "scripts/test_frm02_e2e.py"
+disposition = "gated"
+owner = "FRM.02"
+entry = "import:scripts/test_rel01_e2e.py"
+
+[[scripts]]
+path = "scripts/test_frm03_e2e.py"
+disposition = "gated"
+owner = "FRM.03"
+entry = "import:scripts/test_rel01_e2e.py"
+
+[[scripts]]
+path = "scripts/test_frm04_e2e.py"
+disposition = "scheduled"
+owner = "FRM.04"
+cadence_days = 14
+last_pass_commit = "53a88abdea3753e50697e04b3d239f751ef379cc"
+last_pass_date = "2026-12-19"
+reason = "Dual-ISA QEMU + RCH frame allocator/slab E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm05_e2e.py"
+disposition = "scheduled"
+owner = "FRM.05"
+cadence_days = 14
+last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU MMU/TLB shootdown E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm06_e2e.py"
+disposition = "gated"
+owner = "FRM.06"
+entry = "import:scripts/test_lab06_e2e.py"
+
+[[scripts]]
+path = "scripts/test_frm07_e2e.py"
+disposition = "scheduled"
+owner = "FRM.07"
+cadence_days = 14
+last_pass_commit = "d5946ca8152e393b1a236d0d2e190c4dc96a6393"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU SMP bring-up E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm08_e2e.py"
+disposition = "scheduled"
+owner = "FRM.08"
+cadence_days = 14
+last_pass_commit = "9d48f7d119b62449b416f12eb1e6f36e5806377b"
+last_pass_date = "2026-12-16"
+reason = "Dual-ISA QEMU context-switch/trap E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm10_e2e.py"
+disposition = "scheduled"
+owner = "FRM.10"
+cadence_days = 14
+last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU ACPI/DTB/PCI/MSI E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm11_e2e.py"
+disposition = "gated"
+owner = "FRM.11"
+entry = "rust:crates/lab/fos-frm11/tests/frm11_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_frm11_g1_e2e.py"
+disposition = "gated"
+owner = "FRM.11"
+entry = "rust:crates/lab/fos-frm11/tests/frm11_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_frm14_e2e.py"
+disposition = "scheduled"
+owner = "FRM.14"
+cadence_days = 14
+last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU shutdown/reboot/idle E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm16_e2e.py"
+disposition = "scheduled"
+owner = "FRM.16"
+cadence_days = 14
+last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU component unwind/pivot E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm17_e2e.py"
+disposition = "scheduled"
+owner = "FRM.17"
+cadence_days = 14
+last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
+last_pass_date = "2026-12-21"
+reason = "Dual-ISA QEMU Frame seam conformance E2E; scheduled bi-weekly alongside Frame lanes."
+
+[[scripts]]
+path = "scripts/test_frm18_e2e.py"
+disposition = "gated"
+owner = "FRM.18"
+entry = "rust:crates/frame/fos-frame-sync/tests/frm18_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gft01_e2e.py"
+disposition = "gated"
+owner = "GFT.01"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_gft02_e2e.py"
+disposition = "gated"
+owner = "GFT.02"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gft03_e2e.py"
+disposition = "gated"
+owner = "GFT.03"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gft07_e2e.py"
+disposition = "gated"
+owner = "GFT.07"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gov02_e2e.py"
+disposition = "gated"
+owner = "GOV.02"
+entry = "rust:crates/tools/registry-check/tests/gov02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gov02_g1_placement.py"
+disposition = "scheduled"
+owner = "GOV.02"
+cadence_days = 14
+last_pass_commit = "55c71a51fad12c219b2b066e2c66be5d74a75e5e"
+last_pass_date = "2026-12-20"
+reason = "Full workspace rustc -Zunpretty=expanded placement build via RCH; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_gov03_e2e.py"
+disposition = "gated"
+owner = "GOV.03"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_gov04_e2e.py"
+disposition = "superseded"
+owner = "GOV.04"
+replaced_by = "scripts/test_spec_template.py"
+reason = "Superseded by spec-template in scripts/landing_gate.py covering all 72 specs and 32 packages."
+
+[[scripts]]
+path = "scripts/test_gov05_e2e.py"
+disposition = "scheduled"
+owner = "GOV.05"
+cadence_days = 14
+last_pass_commit = "8f15167183ca1c41116c6735ef075295fdc06b00"
+last_pass_date = "2026-12-20"
+reason = "Full gate-transition isolated-target RCH drill; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_gov06_e2e.py"
+disposition = "gated"
+owner = "GOV.06"
+entry = "rust:crates/lab/fos-kernel-crypto/tests/gov06_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gov07_e2e.py"
+disposition = "gated"
+owner = "GOV.07"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_gov08_graph.py"
+disposition = "gated"
+owner = "GOV.08"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_gov09_e2e.py"
+disposition = "gated"
+owner = "GOV.09"
+entry = "rust:crates/lab/fos-mir-gate/tests/gov09_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gov09_g1_e2e.py"
+disposition = "gated"
+owner = "GOV.09"
+entry = "rust:crates/lab/fos-mir-gate/tests/gov09_g1_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_gov09_g2_e2e.py"
+disposition = "gated"
+owner = "GOV.09"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_graft_spec.py"
+disposition = "gated"
+owner = "GFT.01"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_guest_nic_tcp_http.py"
+disposition = "gated"
+owner = "NET.01"
+entry = "exec:scripts/frame_evidence.py"
+
+[[scripts]]
+path = "scripts/test_hst01_e2e.py"
+disposition = "gated"
+owner = "HST.01"
+entry = "sh:scripts/check.sh"
+
+[[scripts]]
+path = "scripts/test_hst02_e2e.py"
+disposition = "gated"
+owner = "HST.02"
+entry = "rust:crates/services/hosted-plane/tests/hst02.rs"
+
+[[scripts]]
+path = "scripts/test_hst03_e2e.py"
+disposition = "gated"
+owner = "HST.03"
+entry = "rust:crates/services/hosted-plane/tests/hst03.rs"
+
+[[scripts]]
+path = "scripts/test_hst04_e2e.py"
+disposition = "gated"
+owner = "HST.04"
+entry = "rust:crates/services/hosted-plane/tests/hst04.rs"
+
+[[scripts]]
+path = "scripts/test_hst05_e2e.py"
+disposition = "scheduled"
+owner = "HST.05"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "HST.05 G2 readiness hosted-native parity suite; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_lab01_e2e.py"
+disposition = "gated"
+owner = "LAB.01"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab02_e2e.py"
+disposition = "gated"
+owner = "LAB.02"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab03_e2e.py"
+disposition = "gated"
+owner = "LAB.03"
+entry = "rust:crates/lab/fos-simdev/tests/lab03_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab03_g1_e2e.py"
+disposition = "gated"
+owner = "LAB.03"
+entry = "rust:crates/lab/fos-simdev/tests/lab03_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab04_e2e.py"
+disposition = "gated"
+owner = "LAB.04"
+entry = "rust:crates/lab/fos-oracle-readiness/tests/lab04_lab11_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab04_g1_e2e.py"
+disposition = "gated"
+owner = "LAB.04"
+entry = "rust:crates/lab/fos-oracle-readiness/tests/lab04_lab11_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab04_integration.py"
+disposition = "gated"
+owner = "LAB.04"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab05_e2e.py"
+disposition = "gated"
+owner = "LAB.05"
+entry = "rust:crates/lab/fos-lab/tests/replay.rs"
+
+[[scripts]]
+path = "scripts/test_lab06_e2e.py"
+disposition = "gated"
+owner = "LAB.06"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab07_e2e.py"
+disposition = "scheduled"
+owner = "LAB.07"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "LAB.07 G1 readiness conformance suite (3.9s); scheduled weekly."
+
+[[scripts]]
+path = "scripts/test_lab08_e2e.py"
+disposition = "scheduled"
+owner = "LAB.08"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "LAB.08 G1 readiness fixture suite; scheduled weekly."
+
+[[scripts]]
+path = "scripts/test_lab09_e2e.py"
+disposition = "gated"
+owner = "LAB.09"
+entry = "rust:crates/lab/fos-fuzz/tests/lab09_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab09_g1_e2e.py"
+disposition = "gated"
+owner = "LAB.09"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab09_integration.py"
+disposition = "scheduled"
+owner = "LAB.09"
+cadence_days = 14
+last_pass_commit = "f4ce92a3375013951abd4c899959158a9d20e9d6"
+last_pass_date = "2026-12-19"
+reason = "Full BootInfo fuzz + QEMU integration campaign; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_lab10_e2e.py"
+disposition = "gated"
+owner = "LAB.10"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab10_g1_e2e.py"
+disposition = "scheduled"
+owner = "LAB.10"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "Bounded G1 model checker + M7 Lean kernel proof (18.6s); scheduled weekly beside TLC lane."
+
+[[scripts]]
+path = "scripts/test_lab10_integration.py"
+disposition = "gated"
+owner = "LAB.10"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab11_e2e.py"
+disposition = "gated"
+owner = "LAB.11"
+entry = "rust:crates/lab/fos-oracle-readiness/tests/lab04_lab11_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_lab11_integration.py"
+disposition = "gated"
+owner = "LAB.11"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab13_e2e.py"
+disposition = "gated"
+owner = "LAB.13"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_lab14_e2e.py"
+disposition = "gated"
+owner = "LAB.14"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_landing_e2e.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "import:scripts/test_landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_landing_gate.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_net01_e2e.py"
+disposition = "gated"
+owner = "NET.01"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_net02_e2e.py"
+disposition = "gated"
+owner = "NET.02"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_net03_e2e.py"
+disposition = "gated"
+owner = "NET.03"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc01_e2e.py"
+disposition = "gated"
+owner = "NUC.01"
+entry = "rust:crates/nucleus/fos-nucleus-object/tests/nuc01_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc02_e2e.py"
+disposition = "gated"
+owner = "NUC.02"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc03_e2e.py"
+disposition = "superseded"
+owner = "NUC.03"
+replaced_by = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs"
+reason = "All 10 nuc03 scheduler tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_nuc05_e2e.py"
+disposition = "superseded"
+owner = "NUC.05"
+replaced_by = "crates/nucleus/fos-nucleus-vm/tests/nuc05.rs"
+reason = "All 9 nuc05 VM tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_nuc07_e2e.py"
+disposition = "gated"
+owner = "NUC.07"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc08_e2e.py"
+disposition = "gated"
+owner = "NUC.08"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc09_e2e.py"
+disposition = "gated"
+owner = "NUC.09"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc10_e2e.py"
+disposition = "gated"
+owner = "NUC.10"
+entry = "rust:crates/lab/fos-fuzz/tests/lab09_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc11_e2e.py"
+disposition = "gated"
+owner = "NUC.11"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc12_e2e.py"
+disposition = "gated"
+owner = "NUC.12"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc13_e2e.py"
+disposition = "gated"
+owner = "NUC.13"
+entry = "rust:crates/lab/fos-refine/tests/refine_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc16_e2e.py"
+disposition = "gated"
+owner = "NUC.16"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc17_e2e.py"
+disposition = "gated"
+owner = "NUC.17"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc19_e2e.py"
+disposition = "gated"
+owner = "NUC.19"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc20_e2e.py"
+disposition = "gated"
+owner = "NUC.20"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc21_e2e.py"
+disposition = "gated"
+owner = "NUC.21"
+entry = "rust:crates/nucleus/fos-nucleus-collections/tests/nuc21_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_nuc22_e2e.py"
+disposition = "superseded"
+owner = "NUC.22"
+replaced_by = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs"
+reason = "All NUC.22 port/wait/requeue tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_rel01_e2e.py"
+disposition = "gated"
+owner = "REL.01"
+entry = "rust:crates/tools/fos-image/tests/rel01.rs"
+
+[[scripts]]
+path = "scripts/test_rel01_g3_e2e.py"
+disposition = "gated"
+owner = "REL.01"
+entry = "rust:crates/tools/fos-image/tests/rel01_g3.rs"
+
+[[scripts]]
+path = "scripts/test_rel02_e2e.py"
+disposition = "gated"
+owner = "REL.02"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_rel03_e2e.py"
+disposition = "scheduled"
+owner = "REL.03"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "REL.03 G2 local DSR release pipeline bundle verifier (6.7s); scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_rel05_e2e.py"
+disposition = "gated"
+owner = "REL.05"
+entry = "rust:crates/services/hosted-plane/tests/rel05.rs"
+
+[[scripts]]
+path = "scripts/test_rel06_e2e.py"
+disposition = "gated"
+owner = "REL.06"
+entry = "rust:crates/services/hosted-plane/tests/rel06.rs"
+
+[[scripts]]
+path = "scripts/test_rel07_e2e.py"
+disposition = "scheduled"
+owner = "REL.07"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "REL.07 G3 qualification table verifier; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_rel08_e2e.py"
+disposition = "gated"
+owner = "REL.08"
+entry = "rust:crates/tools/nervec/tests/agt01.rs"
+
+[[scripts]]
+path = "scripts/test_rtm01_e2e.py"
+disposition = "gated"
+owner = "RTM.01"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_rtm07_e2e.py"
+disposition = "gated"
+owner = "RTM.07"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_run01_e2e.py"
+disposition = "gated"
+owner = "RUN.01"
+entry = "rust:crates/tools/fos-sh/tests/run01.rs"
+
+[[scripts]]
+path = "scripts/test_run02_e2e.py"
+disposition = "gated"
+owner = "RUN.02"
+entry = "rust:crates/tools/fos-utils/tests/run02.rs"
+
+[[scripts]]
+path = "scripts/test_sec01_e2e.py"
+disposition = "gated"
+owner = "SEC.01"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_sec02_e2e.py"
+disposition = "gated"
+owner = "SEC.02"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sec03_e2e.py"
+disposition = "gated"
+owner = "SEC.03"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sec04_e2e.py"
+disposition = "gated"
+owner = "SEC.04"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sec05_e2e.py"
+disposition = "gated"
+owner = "SEC.05"
+entry = "rust:crates/services/hosted-plane/tests/sec05.rs"
+
+[[scripts]]
+path = "scripts/test_sec06_e2e.py"
+disposition = "gated"
+owner = "SEC.06"
+entry = "rust:crates/services/hosted-plane/tests/sec06.rs"
+
+[[scripts]]
+path = "scripts/test_sec08_e2e.py"
+disposition = "gated"
+owner = "SEC.08"
+entry = "rust:crates/services/hosted-plane/tests/sec08.rs"
+
+[[scripts]]
+path = "scripts/test_sec09_e2e.py"
+disposition = "scheduled"
+owner = "SEC.09"
+cadence_days = 14
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "SEC.09 G2 readiness executable-admission fixture suite; scheduled bi-weekly."
+
+[[scripts]]
+path = "scripts/test_sec11_e2e.py"
+disposition = "gated"
+owner = "SEC.11"
+entry = "rust:crates/services/hosted-plane/tests/sec11.rs"
+
+[[scripts]]
+path = "scripts/test_security_spec.py"
+disposition = "gated"
+owner = "SEC.01"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_spec_template.py"
+disposition = "gated"
+owner = "GOV.04"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
+path = "scripts/test_sta01_e2e.py"
+disposition = "gated"
+owner = "STA.01"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sta02_e2e.py"
+disposition = "scheduled"
+owner = "STA.02"
+cadence_days = 7
+last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
+last_pass_date = "2026-12-21"
+reason = "STA.02 G1 readiness suite; scheduled weekly."
+
+[[scripts]]
+path = "scripts/test_sta03_e2e.py"
+disposition = "gated"
+owner = "STA.03"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sta05_e2e.py"
+disposition = "gated"
+owner = "STA.05"
+entry = "rust:crates/services/depotd/tests/sta05_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sta07_e2e.py"
+disposition = "gated"
+owner = "STA.07"
+entry = "rust:crates/services/hosted-plane/tests/sta07.rs"
+
+[[scripts]]
+path = "scripts/test_sta08_e2e.py"
+disposition = "gated"
+owner = "STA.08"
+entry = "rust:crates/tools/fos-image/tests/sta08.rs"
+
+[[scripts]]
+path = "scripts/test_sta09_e2e.py"
+disposition = "gated"
+owner = "STA.09"
+entry = "rust:crates/services/hosted-plane/tests/sta09.rs"
+
+[[scripts]]
+path = "scripts/test_sta10_sta11_e2e.py"
+disposition = "gated"
+owner = "STA.10"
+entry = "rust:crates/services/hosted-plane/tests/sta10_sta11.rs"
+
+[[scripts]]
+path = "scripts/test_sto01_e2e.py"
+disposition = "gated"
+owner = "STO.01"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sto02_e2e.py"
+disposition = "gated"
+owner = "STO.02"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sto03_e2e.py"
+disposition = "gated"
+owner = "STO.03"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sto04_e2e.py"
+disposition = "gated"
+owner = "STO.04"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sto05_e2e.py"
+disposition = "gated"
+owner = "STO.05"
+entry = "rust:crates/services/ffsd/tests/sto05.rs"
+
+[[scripts]]
+path = "scripts/test_sto06_e2e.py"
+disposition = "gated"
+owner = "STO.06"
+entry = "rust:crates/nucleus/fos-nucleus-region/tests/nuc02_e2e.rs"
+
+[[scripts]]
+path = "scripts/test_sto07_e2e.py"
+disposition = "gated"
+owner = "STO.07"
+entry = "rust:crates/services/ffsd/tests/sto07.rs"
+
+[[scripts]]
+path = "scripts/test_sto08_e2e.py"
+disposition = "gated"
+owner = "STO.08"
+entry = "rust:crates/services/ffsd/tests/sto08.rs"
+
+[[scripts]]
+path = "scripts/test_sto10_e2e.py"
+disposition = "gated"
+owner = "STO.10"
+entry = "rust:crates/services/ffsd/tests/sto10.rs"
+
+[[scripts]]
+path = "scripts/test_sto14_e2e.py"
+disposition = "gated"
+owner = "STO.14"
+entry = "rust:crates/services/ffsd/tests/sto14.rs"
+
+[[scripts]]
+path = "scripts/test_sto15_e2e.py"
+disposition = "gated"
+owner = "STO.15"
+entry = "rust:crates/services/ffsd/tests/sto15.rs"

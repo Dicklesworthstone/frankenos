@@ -4,6 +4,7 @@
 pub mod json;
 pub mod placement;
 pub mod registries;
+pub mod scripts_gate;
 pub mod toml;
 
 use std::collections::{BTreeMap, BTreeSet};
