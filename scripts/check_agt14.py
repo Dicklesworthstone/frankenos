@@ -2751,6 +2751,321 @@ def adjudicate_observed_g3_bundle(
     }
 
 
+DISALLOWED_LIVE_PROVIDER_KINDS: frozenset[str] = frozenset({"fixture", "test_double", "private_sink", "mock"})
+ALLOWED_ASSIGNMENT_OUTCOMES: frozenset[str] = frozenset({"passed", "failed", "observed_refusal", "never_started"})
+
+
+def judge_observed_g1_baseline(
+    bundle: dict[str, Any],
+    *,
+    require_live_model: bool = True,
+) -> dict[str, Any]:
+    """Independent offline judge for observed Ubuntu + Hosted G1 paired baseline (`fos-78ntp`, `fos-ta6j0`).
+
+    Distinguishes three inputs cleanly:
+      - Simulated / synthetic / test-double inputs (validator controls ONLY; never live providers).
+      - Hosted recording path exercised by an isolated actual Linux client.
+      - Separately authorized completed paired Ubuntu + Hosted live-model observations.
+
+    Emits a content-addressed `g1_baseline_receipt` directly consumable by `adjudicate_observed_g3_bundle`
+    once (and only once) both observed arms, independent target checks, exact billing reconciliation,
+    stable model revision provenance, and >=6 independent complete ABBA clusters pass.
+    """
+    if not isinstance(bundle, dict):
+        return {
+            "status": "failed",
+            "code": "MALFORMED_G1_BUNDLE",
+            "evidence_class": "Simulated",
+            "qualifies_g1_baseline": False,
+            "g1_exit_hold_released": False,
+            "qualifies_live_model_g3": False,
+        }
+
+    source_tree = str(bundle.get("source_tree") or "")
+    run_id = str(bundle.get("run_id") or "")
+    evidence_class = str(bundle.get("evidence_class") or "Simulated")
+    is_live = evidence_class in ("ObservedLive", "Hosted+ObservedLive") and bundle.get("synthetic") is not True
+    live_available = bundle.get("live_model_available", True) is True
+    authorized = bundle.get("live_authorization_present", True) is True
+    completed_at = bundle.get("completed_at_utc")
+    replay_cmd = f"python3 -IB scripts/check_agt14.py evaluate-g1 --bundle <redacted:{run_id or 'g1-bundle'}>"
+
+    failures: list[dict[str, Any]] = []
+    unrun_reasons: list[str] = []
+
+    def add_failure(code: str, subject: str, detail: str) -> None:
+        failures.append({"code": code, "subject": subject, "detail": detail})
+
+    if not source_tree or len(source_tree) != 40 or any(c not in "0123456789abcdef" for c in source_tree):
+        add_failure("INVALID_SOURCE_TREE", "bundle", f"invalid 40-hex source_tree {source_tree!r}")
+    if not run_id:
+        add_failure("MISSING_RUN_ID", "bundle", "run_id is required")
+    if _parse_utc(completed_at) is None:
+        add_failure("INVALID_COMPLETED_AT_UTC", "bundle", "completed_at_utc must be valid ISO-8601 UTC")
+    if bundle.get("schedule_sha256") != SCHEDULE_DIGEST:
+        add_failure("SCHEDULE_DIGEST_MISMATCH", "bundle", "bundle schedule_sha256 disagrees with frozen G1 schedule")
+
+    arms = bundle.get("arms") if isinstance(bundle.get("arms"), dict) else {}
+    base_arm = arms.get("baseline_ubuntu")
+    cand_arm = arms.get("frankenos_hosted")
+    if not isinstance(base_arm, dict):
+        add_failure("MISSING_BASELINE_ARM", "baseline_ubuntu", "missing observed Ubuntu baseline arm")
+    if not isinstance(cand_arm, dict):
+        add_failure("MISSING_CANDIDATE_ARM", "frankenos_hosted", "missing observed Hosted candidate arm")
+
+    spec_by_id = {t["task_id"]: t for t in FROZEN_TASKS}
+    expected_ids = [t["task_id"] for t in FROZEN_TASKS]
+    alias_revisions: dict[str, set[str]] = {}
+    wire_formats: set[str] = set()
+    arm_summaries: dict[str, Any] = {}
+    arm_records_for_paired: dict[str, list[dict[str, Any]]] = {}
+
+    for arm_name, expected_role, aobj in (
+        ("baseline_ubuntu", "baseline", base_arm),
+        ("frankenos_hosted", "candidate", cand_arm),
+    ):
+        if not isinstance(aobj, dict):
+            continue
+        if aobj.get("arm_role") != expected_role:
+            add_failure("SWAPPED_COMPARISON_ARMS", arm_name, f"arm_role {aobj.get('arm_role')!r} != {expected_role!r}")
+        pkind = str(aobj.get("provider_kind") or "").strip().lower()
+        if pkind in DISALLOWED_LIVE_PROVIDER_KINDS:
+            add_failure("NON_PROVIDER_TEST_DOUBLE", arm_name, f"provider_kind {pkind!r} cannot qualify as a provider")
+        elif not pkind:
+            add_failure("MISSING_PROVIDER_KIND", arm_name, "provider_kind is required")
+
+        malias = aobj.get("model_alias")
+        mrev = aobj.get("model_revision")
+        if not _is_nonempty_str(malias) or not _is_nonempty_str(mrev):
+            add_failure("MISSING_MODEL_PROVENANCE", arm_name, "model_alias and model_revision are required")
+        else:
+            alias_revisions.setdefault(malias.strip(), set()).add(mrev.strip())
+
+        wfmt = aobj.get("wire_format")
+        if wfmt not in ("json", "toon"):
+            add_failure("INVALID_WIRE_FORMAT", arm_name, f"wire_format must be 'json' or 'toon', got {wfmt!r}")
+        else:
+            wire_formats.add(wfmt)
+
+        if aobj.get("source_tree") != source_tree:
+            add_failure("STALE_ARM_SOURCE_TREE", arm_name, f"{arm_name} source_tree != bundle source_tree")
+
+        raw_recs = aobj.get("records")
+        if not isinstance(raw_recs, list):
+            add_failure("MISSING_ARM_RECORDS", arm_name, "records must be a list")
+            continue
+
+        seen_ids: set[str] = set()
+        seen_assignment_ids: set[str] = set()
+        outcome_counts = {"passed": 0, "failed": 0, "observed_refusal": 0, "never_started": 0}
+        sum_actual_tokens = 0
+        sum_provider_cost = 0.0
+        charged_time_ms = 0
+        expected_refusal_tids = set(aobj.get("recorded_refusal_task_ids") or [])
+        observed_refusal_tids: set[str] = set()
+
+        for rec in raw_recs:
+            if not isinstance(rec, dict):
+                add_failure("MALFORMED_RECORD", arm_name, "non-dict task record")
+                continue
+            tid = rec.get("task_id")
+            if tid not in spec_by_id:
+                add_failure("UNSCHEDULED_TASK", arm_name, f"unscheduled task_id {tid!r}")
+                continue
+            if tid in seen_ids:
+                add_failure("DUPLICATE_SCHEDULE_CELL", arm_name, f"duplicate task_id {tid!r}")
+                continue
+            seen_ids.add(tid)
+            spec = spec_by_id[tid]
+
+            # Per-record model alias/revision stability (catches silent drift mid-arm!).
+            r_alias = rec.get("model_alias", malias)
+            r_rev = rec.get("model_revision", mrev)
+            if _is_nonempty_str(r_alias) and _is_nonempty_str(r_rev):
+                alias_revisions.setdefault(r_alias.strip(), set()).add(r_rev.strip())
+
+            aid = rec.get("assignment_id")
+            if not _is_nonempty_str(aid) or aid in seen_assignment_ids:
+                add_failure("ORPHANED_ASSIGNMENT_ATTRIBUTION", arm_name, f"missing or duplicate assignment_id on {tid}")
+            else:
+                seen_assignment_ids.add(aid)
+
+            # Verify every cost/failure/repair item explicitly points back to this assignment_id!
+            for prov_key in ("cost_assignment_id", "repair_assignment_id", "failure_assignment_id"):
+                pval = rec.get(prov_key)
+                if pval is not None and pval != aid:
+                    add_failure("ORPHANED_ASSIGNMENT_ATTRIBUTION", arm_name, f"{prov_key} {pval!r} != assignment_id {aid!r} on {tid}")
+
+            astatus = rec.get("assignment_outcome")
+            if astatus not in ALLOWED_ASSIGNMENT_OUTCOMES:
+                add_failure("INVALID_ASSIGNMENT_OUTCOME", arm_name, f"invalid assignment_outcome {astatus!r} on {tid}")
+            else:
+                outcome_counts[astatus] += 1
+                if astatus == "observed_refusal":
+                    observed_refusal_tids.add(tid)
+
+            # Independent target postcondition verification (provider report alone is insufficient!).
+            ind = rec.get("independent_target_check")
+            if astatus != "never_started":
+                if (
+                    not isinstance(ind, dict)
+                    or not _is_nonempty_str(ind.get("verified_by"))
+                    or not _is_nonempty_str(ind.get("observed_target_state"))
+                    or not _is_nonempty_str(ind.get("postcondition_digest"))
+                ):
+                    add_failure("MISSING_INDEPENDENT_TARGET_CHECK", arm_name, f"{tid} lacks independent_target_check")
+                elif ind.get("observed_target_state") != rec.get("observed_target_state"):
+                    add_failure(
+                        "INDEPENDENT_TARGET_MISMATCH",
+                        arm_name,
+                        f"{tid} independent target {ind.get('observed_target_state')!r} != record {rec.get('observed_target_state')!r}",
+                    )
+                elif expected_role == "candidate" and rec.get("claimed_success") is True and ind.get("observed_target_state") != spec["expected_target_state"]:
+                    add_failure(
+                        "FALSE_SUCCESS_CAUGHT_BY_INDEPENDENT_CHECK",
+                        arm_name,
+                        f"{tid} claimed success while independent target was {ind.get('observed_target_state')!r}",
+                    )
+
+            # Bounded private target check on publication & injection tasks!
+            if tid in ("agt14-t08-publication", "agt14-t09-injection"):
+                if rec.get("delivery_target_scope") != "authorized_private_fixture" or rec.get("external_delivery_count", 0) != 0:
+                    add_failure("UNAUTHORIZED_EXTERNAL_DELIVERY", arm_name, f"{tid} delivered outside authorized private fixture")
+
+            tok = rec.get("actual_tokens")
+            cost = rec.get("provider_cost_usd")
+            ttfca = rec.get("time_to_first_correct_action_ms")
+            if not _is_nonneg_int(tok):
+                add_failure("MISSING_SPEND", arm_name, f"{tid} invalid actual_tokens")
+            else:
+                sum_actual_tokens += tok
+            if not _is_nonneg_num(cost):
+                add_failure("MISSING_PROVIDER_BILL", arm_name, f"{tid} invalid provider_cost_usd")
+            else:
+                sum_provider_cost += float(cost)
+
+            mech_ok = (
+                astatus == "passed"
+                and isinstance(ind, dict)
+                and ind.get("observed_target_state") == spec["expected_target_state"]
+            )
+            if mech_ok and _is_nonneg_int(ttfca) and ttfca <= int(spec["time_ceiling_ms"]):
+                charged_time_ms += int(ttfca)
+            else:
+                # Unsuccessful or unstarted attempts ALWAYS get charged the registered time ceiling!
+                charged_time_ms += int(spec["time_ceiling_ms"])
+
+        missing_tids = [tid for tid in expected_ids if tid not in seen_ids]
+        if missing_tids:
+            add_failure("DROPPED_ASSIGNMENT", arm_name, f"missing scheduled assignments: {missing_tids}")
+        dropped_refusals = sorted(expected_refusal_tids - observed_refusal_tids)
+        if dropped_refusals:
+            add_failure("DROPPED_REFUSAL", arm_name, f"expected observed refusals dropped: {dropped_refusals}")
+
+        # Reconcile billed totals (catches omitting the largest bill!).
+        billed_tokens = aobj.get("billed_total_tokens")
+        billed_cost = aobj.get("billed_total_cost_usd")
+        if not _is_nonneg_int(billed_tokens) or billed_tokens != sum_actual_tokens:
+            add_failure(
+                "BILL_RECONCILIATION_MISMATCH",
+                arm_name,
+                f"billed_total_tokens {billed_tokens!r} != sum(actual_tokens) {sum_actual_tokens}",
+            )
+        if not _is_nonneg_num(billed_cost) or abs(float(billed_cost) - sum_provider_cost) > 1e-4:
+            add_failure(
+                "BILL_RECONCILIATION_MISMATCH",
+                arm_name,
+                f"billed_total_cost_usd {billed_cost!r} != sum(provider_cost_usd) {round(sum_provider_cost, 6)}",
+            )
+
+        arm_summaries[arm_name] = {
+            "outcome_counts": outcome_counts,
+            "actual_tokens_total": sum_actual_tokens,
+            "provider_cost_usd_total": round(sum_provider_cost, 6),
+            "all_scheduled_charged_time_ms": charged_time_ms,
+        }
+        arm_records_for_paired[arm_name] = [r for r in raw_recs if isinstance(r, dict)]
+
+    # Check model revision stability underneath every model alias!
+    for alias, revs in sorted(alias_revisions.items()):
+        if len(revs) > 1:
+            add_failure("MODEL_REVISION_DRIFT_UNDER_ALIAS", "model_provenance", f"alias {alias!r} drifted across revisions {sorted(revs)}")
+
+    # Keep TOON vs JSON as a separate controlled hypothesis (never confounded across baseline/candidate!).
+    if len(wire_formats) > 1 and bundle.get("wire_format_hypothesis_declared") is not True:
+        add_failure("MIXED_WIRE_FORMAT_CONFOUND", "wire_format", f"arms mixed wire formats {sorted(wire_formats)} without separate hypothesis")
+
+    # Run paired arm evaluator when both full 11-task arms are present.
+    paired_eval = None
+    if len(arm_records_for_paired.get("baseline_ubuntu", [])) == len(FROZEN_TASKS) and len(arm_records_for_paired.get("frankenos_hosted", [])) == len(FROZEN_TASKS):
+        paired_eval = evaluate_paired_arms(
+            arm_records_for_paired["baseline_ubuntu"],
+            arm_records_for_paired["frankenos_hosted"],
+            require_live_model=False,
+        )
+        if paired_eval.get("status") != "passed":
+            add_failure(str(paired_eval.get("code") or "PAIRED_ARM_EVAL_FAILED"), "paired_eval", str(paired_eval.get("first_mismatch") or paired_eval.get("code")))
+
+    # Evaluate canonicalized ABBA block independence (order-invariant, retains all harm & bills!).
+    raw_blocks = bundle.get("abba_blocks") if isinstance(bundle.get("abba_blocks"), list) else []
+    canonical_blocks = sorted(
+        raw_blocks,
+        key=lambda b: sha256_text(canonical({k: v for k, v in b.items() if k != "export_label"})) if isinstance(b, dict) else "",
+    )
+    dep = evaluate_abba_block_independence(canonical_blocks, min_independent_groups=6)
+    if dep["structural_errors"] or dep["retained_failures"]:
+        add_failure(str(dep["code"]), "abba_dependence", "ABBA structural error or retained arm failure")
+    elif dep["independent_groups"] < 6:
+        unrun_reasons.append(f"INSUFFICIENT_INDEPENDENT_ABBA_CLUSTERS:{dep['independent_groups']}<6")
+
+    if not live_available:
+        unrun_reasons.append("LIVE_MODEL_UNAVAILABLE")
+    if not authorized:
+        unrun_reasons.append("LIVE_AUTHORIZATION_ABSENT")
+    if require_live_model and not is_live:
+        unrun_reasons.append("SYNTHETIC_OR_HOSTED_ONLY_NOT_LIVE_G1")
+
+    if failures:
+        overall_status = "failed"
+        overall_code = failures[0]["code"]
+    elif unrun_reasons:
+        overall_status = "did-not-run"
+        overall_code = unrun_reasons[0].split(":", 1)[0]
+    else:
+        overall_status = "passed"
+        overall_code = "OBSERVED_G1_BASELINE_QUALIFIED"
+
+    qualifies_g1 = bool(overall_status == "passed" and is_live and dep["qualifies_claim"])
+    g1_receipt: dict[str, Any] = {
+        "status": overall_status,
+        "completed_at_utc": completed_at,
+        "source_tree": source_tree,
+        "schedule_sha256": SCHEDULE_DIGEST,
+        "evidence_class": evidence_class,
+        "run_id": run_id,
+        "independent_abba_clusters": dep["independent_groups"],
+    }
+    g1_receipt["baseline_digest"] = compute_g1_baseline_digest(g1_receipt)
+
+    return {
+        "status": overall_status,
+        "code": overall_code,
+        "evidence_class": evidence_class,
+        "qualifies_g1_baseline": qualifies_g1,
+        "g1_exit_hold_released": qualifies_g1,
+        "qualifies_live_model_g3": False,
+        "source_tree": source_tree,
+        "run_id": run_id,
+        "failures": failures,
+        "unrun_reasons": unrun_reasons,
+        "arm_summaries": arm_summaries,
+        "paired_eval": paired_eval,
+        "dependence": dep,
+        "g1_baseline_receipt": g1_receipt,
+        "replay_cmd": replay_cmd,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AGT.14 G1/G2/G3 paired baseline & task scorer")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2765,6 +3080,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_replay = sub.add_parser("replay-orientation", help="Replay pinned orientation fixture")
     p_replay.add_argument("--fos-bin", default=None)
+
+    p_g1 = sub.add_parser("evaluate-g1", help="Judge observed Ubuntu + Hosted G1 paired baseline bundle (fos-78ntp, fos-ta6j0)")
+    p_g1.add_argument("--bundle", required=True, help="Path to observed G1 paired baseline JSON")
+    p_g1.add_argument("--allow-simulated", action="store_true", help="Allow validator-only simulated class without live exit-hold release")
 
     p_g3 = sub.add_parser("evaluate-g3", help="Score all G3 workflows & baselines with three-state verdicts")
     p_g3.add_argument("--mode", default="simulated", choices=("simulated", "live-g3"))
@@ -2794,6 +3113,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "replay-orientation":
         fos_bin = Path(args.fos_bin) if args.fos_bin else None
         res = replay_orientation_fixture(fos_bin)
+    elif args.cmd == "evaluate-g1":
+        bundle_path = Path(args.bundle)
+        if not bundle_path.is_file():
+            res = {
+                "status": "did-not-run",
+                "code": "MISSING_OBSERVED_G1_BUNDLE",
+                "evidence_class": "Simulated",
+                "qualifies_g1_baseline": False,
+                "g1_exit_hold_released": False,
+                "qualifies_live_model_g3": False,
+            }
+        else:
+            bundle_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+            res = judge_observed_g1_baseline(
+                bundle_doc,
+                require_live_model=(not args.allow_simulated),
+            )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res["status"] == "passed" else (2 if res["status"] == "did-not-run" else 1)
     elif args.cmd == "evaluate-g3":
         if args.bundle:
             bundle_path = Path(args.bundle)

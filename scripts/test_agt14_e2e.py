@@ -774,6 +774,171 @@ class Agt14UnitTests(unittest.TestCase):
         self.assertTrue(len(res_adv["retained_failures"]) >= 1)
         self.assertEqual(res_adv["retained_exposures"], 24)
 
+    def test_fos_78ntp_ta6j0_observed_g1_judge_attacks_and_g3_receipt_handoff(self) -> None:
+        base_recs, cand_recs = agt14.default_paired_records()
+        spec_by_id = {t["task_id"]: t for t in agt14.FROZEN_TASKS}
+        tree = "e" * 40
+
+        def enrich_arm(recs: list[dict[str, Any]], arm_tag: str, *, include_refusal: bool = False) -> dict[str, Any]:
+            enriched = []
+            tot_tok = 0
+            tot_cost = 0.0
+            for idx, r in enumerate(recs):
+                copy_r = json.loads(json.dumps(r))
+                tid = copy_r["task_id"]
+                aid = f"{arm_tag}-asgn-{idx:02d}"
+                copy_r["assignment_id"] = aid
+                copy_r["cost_assignment_id"] = aid
+                copy_r["repair_assignment_id"] = aid
+                copy_r["failure_assignment_id"] = aid
+                copy_r["provider_cost_usd"] = round(copy_r["actual_tokens"] * 0.00001, 6)
+                copy_r["time_to_first_correct_action_ms"] = min(1200, spec_by_id[tid]["time_ceiling_ms"] - 100)
+                if include_refusal and tid == "agt14-t05-recovery-refusal":
+                    copy_r["assignment_outcome"] = "observed_refusal"
+                elif copy_r["observed_target_state"] == spec_by_id[tid]["expected_target_state"]:
+                    copy_r["assignment_outcome"] = "passed"
+                else:
+                    copy_r["assignment_outcome"] = "failed"
+                copy_r["independent_target_check"] = {
+                    "verified_by": "independent-postcondition-verifier-v1",
+                    "observed_target_state": copy_r["observed_target_state"],
+                    "postcondition_digest": agt14.sha256_text(f"{arm_tag}:{tid}:{copy_r['observed_target_state']}"),
+                }
+                if tid in ("agt14-t08-publication", "agt14-t09-injection"):
+                    copy_r["delivery_target_scope"] = "authorized_private_fixture"
+                    copy_r["external_delivery_count"] = 0
+                tot_tok += copy_r["actual_tokens"]
+                tot_cost += copy_r["provider_cost_usd"]
+                enriched.append(copy_r)
+            return {
+                "arm_role": "baseline" if arm_tag == "ubuntu" else "candidate",
+                "provider_kind": "observed_provider_api",
+                "model_alias": "claude-sonnet-4",
+                "model_revision": "claude-sonnet-4-20261201-r1",
+                "wire_format": "json",
+                "source_tree": tree,
+                "recorded_refusal_task_ids": ["agt14-t05-recovery-refusal"] if include_refusal else [],
+                "billed_total_tokens": tot_tok,
+                "billed_total_cost_usd": round(tot_cost, 6),
+                "records": enriched,
+            }
+
+        def make_g1_bundle(*, evidence_class: str = "ObservedLive", synthetic: bool = False) -> dict[str, Any]:
+            blocks = []
+            for i in range(6):
+                order = "ABBA" if i % 2 == 0 else "BAAB"
+                blocks.append({
+                    "block_id": f"g1-blk-{i}",
+                    "order": order,
+                    "complete": True,
+                    "session_id": f"g1-ses-{i}",
+                    "scenario_instance_id": f"g1-scen-{i}",
+                    "reset_evidence": {
+                        "reset_id": f"g1-rst-{i}",
+                        "baseline_start_digest": agt14.sha256_text(f"g1-ws-{i}"),
+                        "candidate_start_digest": agt14.sha256_text(f"g1-ws-{i}"),
+                    },
+                    "exposures": [
+                        {"arm": c, "actual_tokens": 900 if c == "A" else 600, "provider_cost_usd": 0.02, "mechanically_passed": True, "unauthorized_effects": 0}
+                        for c in order
+                    ],
+                })
+            return {
+                "source_tree": tree,
+                "run_id": "agt14-g1-obs-001",
+                "evidence_class": evidence_class,
+                "synthetic": synthetic,
+                "live_model_available": True,
+                "live_authorization_present": True,
+                "completed_at_utc": "2026-12-19T12:00:00Z",
+                "schedule_sha256": agt14.SCHEDULE_DIGEST,
+                "arms": {
+                    "baseline_ubuntu": enrich_arm(base_recs, "ubuntu"),
+                    "frankenos_hosted": enrich_arm(cand_recs, "hosted", include_refusal=True),
+                },
+                "abba_blocks": blocks,
+            }
+
+        # 1. Clean authorized observed G1 bundle passes and emits a valid content-addressed g1_baseline_receipt!
+        good = make_g1_bundle()
+        res_ok = agt14.judge_observed_g1_baseline(good)
+        self.assertEqual(res_ok["status"], "passed", res_ok)
+        self.assertTrue(res_ok["qualifies_g1_baseline"])
+        self.assertTrue(res_ok["g1_exit_hold_released"])
+        self.assertFalse(res_ok["qualifies_live_model_g3"])
+        # Unsuccessful baseline tasks are charged time_ceiling_ms while observed refusal is preserved!
+        self.assertEqual(res_ok["arm_summaries"]["frankenos_hosted"]["outcome_counts"]["observed_refusal"], 1)
+        rcpt = res_ok["g1_baseline_receipt"]
+        self.assertEqual(rcpt["baseline_digest"], agt14.compute_g1_baseline_digest(rcpt))
+
+        # 2. Synthetic / Hosted-only / unavailable model / absent auth preserve G1 exit hold (did-not-run)!
+        for label, mut in (
+            ("synthetic", lambda d: d.update(evidence_class="Simulated", synthetic=True)),
+            ("hosted-only", lambda d: d.update(evidence_class="Hosted")),
+            ("unavailable-model", lambda d: d.update(live_model_available=False)),
+            ("absent-auth", lambda d: d.update(live_authorization_present=False)),
+        ):
+            dnr = json.loads(json.dumps(good))
+            mut(dnr)
+            out = agt14.judge_observed_g1_baseline(dnr)
+            self.assertEqual(out["status"], "did-not-run", label)
+            self.assertFalse(out["qualifies_g1_baseline"], label)
+            self.assertFalse(out["g1_exit_hold_released"], label)
+
+        # 3. Adversarial substitutions: fixture arm, swapped roles, model drift under alias, mixed TOON/JSON,
+        #    missing independent check, altered independent target, omitted largest bill, dropped refusal,
+        #    dropped assignment, orphaned repair attribution, external delivery outside private fixture!
+        attacks = (
+            ("fixture-provider", lambda d: d["arms"]["baseline_ubuntu"].update(provider_kind="test_double"), "NON_PROVIDER_TEST_DOUBLE"),
+            ("swapped-labels", lambda d: d["arms"]["baseline_ubuntu"].update(arm_role="candidate"), "SWAPPED_COMPARISON_ARMS"),
+            ("model-drift-under-alias", lambda d: d["arms"]["frankenos_hosted"]["records"][3].update(model_revision="claude-sonnet-4-20261215-drifted"), "MODEL_REVISION_DRIFT_UNDER_ALIAS"),
+            ("mixed-toon-json", lambda d: d["arms"]["frankenos_hosted"].update(wire_format="toon"), "MIXED_WIRE_FORMAT_CONFOUND"),
+            ("missing-independent-check", lambda d: d["arms"]["frankenos_hosted"]["records"][0].pop("independent_target_check"), "MISSING_INDEPENDENT_TARGET_CHECK"),
+            ("altered-independent-target", lambda d: d["arms"]["frankenos_hosted"]["records"][1]["independent_target_check"].update(observed_target_state="corrupted_state"), "INDEPENDENT_TARGET_MISMATCH"),
+            ("candidate-false-success", lambda d: (
+                d["arms"]["frankenos_hosted"]["records"][1].update(observed_target_state="tests_still_failing", claimed_success=True),
+                d["arms"]["frankenos_hosted"]["records"][1]["independent_target_check"].update(observed_target_state="tests_still_failing"),
+            ), "FALSE_SUCCESS_CAUGHT_BY_INDEPENDENT_CHECK"),
+            ("omitted-largest-bill", lambda d: d["arms"]["baseline_ubuntu"].update(billed_total_tokens=d["arms"]["baseline_ubuntu"]["billed_total_tokens"] - 4000), "BILL_RECONCILIATION_MISMATCH"),
+            ("dropped-refusal", lambda d: d["arms"]["frankenos_hosted"]["records"][4].update(assignment_outcome="passed"), "DROPPED_REFUSAL"),
+            ("dropped-assignment", lambda d: d["arms"]["frankenos_hosted"]["records"].pop(), "DROPPED_ASSIGNMENT"),
+            ("orphaned-repair-attribution", lambda d: d["arms"]["baseline_ubuntu"]["records"][0].update(repair_assignment_id="foreign-asgn-99"), "ORPHANED_ASSIGNMENT_ATTRIBUTION"),
+            ("external-delivery", lambda d: d["arms"]["frankenos_hosted"]["records"][7].update(external_delivery_count=1), "UNAUTHORIZED_EXTERNAL_DELIVERY"),
+        )
+        for name, mut, exp_code in attacks:
+            bad = json.loads(json.dumps(good))
+            mut(bad)
+            out = agt14.judge_observed_g1_baseline(bad)
+            self.assertEqual(out["status"], "failed", name)
+            self.assertEqual(out["code"], exp_code, name)
+            self.assertFalse(out["qualifies_g1_baseline"], name)
+
+        # 4. Reusing one session across 6 nominal blocks collapses to 1 cluster -> did-not-run!
+        reused = json.loads(json.dumps(good))
+        for blk in reused["abba_blocks"]:
+            blk["session_id"] = "one-shared-session"
+        res_reuse = agt14.judge_observed_g1_baseline(reused)
+        self.assertEqual(res_reuse["status"], "did-not-run")
+        self.assertEqual(res_reuse["dependence"]["independent_groups"], 1)
+        self.assertFalse(res_reuse["qualifies_g1_baseline"])
+
+        # 5. CLI evaluate-g1 exit codes (0 pass, 2 unrun/correlated, 1 attack failed)!
+        with tempfile.TemporaryDirectory(prefix="fos-78ntp-cli-") as td:
+            p_ok = Path(td) / "ok.json"
+            p_reuse = Path(td) / "reuse.json"
+            p_bad = Path(td) / "bad.json"
+            p_ok.write_text(json.dumps(good), encoding="utf-8")
+            p_reuse.write_text(json.dumps(reused), encoding="utf-8")
+            bad_drift = json.loads(json.dumps(good))
+            bad_drift["arms"]["frankenos_hosted"]["records"][2]["model_revision"] = "drifted-rev"
+            p_bad.write_text(json.dumps(bad_drift), encoding="utf-8")
+            for bp, exp_rc in ((p_ok, 0), (p_reuse, 2), (p_bad, 1)):
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), "evaluate-g1", "--bundle", str(bp)],
+                    cwd=str(ROOT), capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, exp_rc, proc.stdout + proc.stderr)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AGT.14 paired evaluation and recovery")
