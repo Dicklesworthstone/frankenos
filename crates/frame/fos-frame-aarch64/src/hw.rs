@@ -2897,7 +2897,7 @@ impl LoadedRun {
         self.release()?;
         self.parked[slot] = leaving;
         self.thread = crate::vectors::ThreadState::FRESH;
-        self.record = LoadedRecord::default();
+        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
         if let Some(program) = incoming {
             // A fork or a share wrote these runs' code as data.
             self.runs = program.runs;
@@ -2943,7 +2943,7 @@ impl LoadedRun {
         if !self.record.child {
             return Err(Self::ORDER);
         }
-        self.record = LoadedRecord::default();
+        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
         self.retire()
     }
 }

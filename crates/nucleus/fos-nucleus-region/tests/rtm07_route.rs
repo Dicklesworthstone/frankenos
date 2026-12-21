@@ -326,6 +326,75 @@ fn readiness_of_a_run_the_route_never_saw_opens_nothing() {
     assert_eq!(route.submit(client), Err(RouteError::NotReady));
 }
 
+#[test]
+fn a_delayed_close_cannot_retire_the_current_run() {
+    let mut boot = Boot::new(4);
+    let alloc = &mut AllocBudget::unlimited();
+    let mut route = ServiceRoute::new(SERVICE, alloc).unwrap();
+    let idle = boot.slot(SERVICE);
+    let client = boot.carve();
+    let mut stale = vec![idle];
+    for generation in 1..=3 {
+        let region = boot.carve();
+        let slot = if generation == 2 {
+            boot.init.start_service(SERVICE, boot.now, alloc).unwrap();
+            boot.slot(SERVICE)
+        } else {
+            boot.start(SERVICE)
+        };
+        let run = route.start(&slot, region).unwrap();
+        assert_eq!(run.generation, generation);
+        route.ready(&boot.ready(SERVICE)).unwrap();
+        route.stop(run).unwrap();
+        let before = route.events().to_vec();
+        for old in &stale {
+            assert_eq!(route.closed(old), Err(RouteError::StaleInstance));
+            assert_eq!(route.events(), before);
+            assert_eq!(route.submit(client), Err(RouteError::NotReady));
+        }
+        let closed = if generation == 1 {
+            boot.close(region);
+            boot.init.stop_service(SERVICE, boot.now, alloc).unwrap();
+            boot.slot(SERVICE)
+        } else {
+            boot.fault(SERVICE);
+            boot.closed(SERVICE, region)
+        };
+        route.closed(&closed).unwrap();
+        stale.push(closed);
+    }
+}
+
+#[test]
+fn neither_an_old_start_nor_an_old_child_can_return_after_two_stops() {
+    let mut boot = Boot::new(5);
+    let mut route = ServiceRoute::new(SERVICE, &mut AllocBudget::unlimited()).unwrap();
+    let first = boot.start(SERVICE);
+    let original = boot.carve();
+    for i in 0..2 {
+        let slot = if i == 0 { first } else { boot.start(SERVICE) };
+        let region = if i == 0 { original } else { boot.carve() };
+        let run = route.start(&slot, region).unwrap();
+        boot.fault(SERVICE);
+        route.stop(run).unwrap();
+        route.closed(&boot.closed(SERVICE, region)).unwrap();
+    }
+    boot.start(OTHER);
+    let client = boot.carve();
+    let next = boot.carve();
+    let third = boot.start(SERVICE);
+    let before = route.events().to_vec();
+    assert_eq!(route.start(&first, next), Err(RouteError::StaleInstance));
+    assert_eq!(route.start(&third, original), Err(RouteError::Overlap));
+    assert_eq!(route.events(), before);
+    let run = route.start(&third, next).unwrap();
+    assert_eq!(run.generation, 3);
+    route.ready(&boot.ready(SERVICE)).unwrap();
+    let fresh = route.submit(client).unwrap();
+    route.receive(run, fresh).unwrap();
+    assert_eq!(route.reply(run, fresh), Ok(client));
+}
+
 /// A defect the campaign must notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Defect {

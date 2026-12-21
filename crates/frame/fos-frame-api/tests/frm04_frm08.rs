@@ -2118,6 +2118,27 @@ fn fos_jotdz_loaded_record_order_and_line() {
         Err("reason=loaded_order")
     );
 
+    // `fos-nfxov`: a native program beside a parked one makes calls like any
+    // other, but it is not the boot's program: no line speaks of it, and it
+    // is reaped, never retired or killed. Alone, it is the first one.
+    assert_eq!(LoadedRecord::beside(false), LoadedRecord::default());
+    let mut second = LoadedRecord::beside(true);
+    assert!(second.child && second.startable());
+    for (step, stop) in [
+        (LoadedStep::Start(image), call(THREAD_YIELD_ID, 0)),
+        (LoadedStep::AfterYield, call(THREAD_EXIT_ID, 0)),
+    ] {
+        second.apply(step, stop).unwrap();
+        for end in [LoadedStep::Retire, LoadedStep::Kill] {
+            assert_eq!(
+                { second }.apply(end, LoadedStop::Retired),
+                Err("reason=loaded_order")
+            );
+        }
+    }
+    assert_eq!((second.yields, second.status), (1, Some(0)));
+    assert!(!second.complete() && second.forked().is_none());
+
     // Linux personality lifecycle: syscalls -> sched_yield -> kill -> restart -> exit_group(0).
     let linux_image = &LoadedImage {
         personality: Personality::Linux,

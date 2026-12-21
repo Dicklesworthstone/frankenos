@@ -3782,7 +3782,7 @@ impl LoadedRun {
         self.release()?;
         self.parked[slot] = leaving;
         self.thread = user::ThreadState::FRESH;
-        self.record = LoadedRecord::default();
+        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
         if let Some(program) = incoming {
             self.runs = program.runs;
             let frames = self.frames()?;
@@ -3826,7 +3826,7 @@ impl LoadedRun {
         if !self.record.child {
             return Err(Self::ORDER);
         }
-        self.record = LoadedRecord::default();
+        self.record = LoadedRecord::beside(self.parked.iter().any(Option::is_some));
         self.retire()
     }
 }

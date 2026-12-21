@@ -1111,7 +1111,8 @@ pub struct LoadedRecord {
     pub killed: Option<(usize, u64)>,
     /// The program ran under [`Personality::Linux`], which both lines say.
     pub linux: bool,
-    /// Another program forked this one, so no line speaks of it.
+    /// Another program was there before this one: it forked this one, or was
+    /// parked when this one started ([`Self::beside`]). No line speaks of it.
     pub child: bool,
 }
 
@@ -1125,6 +1126,17 @@ impl LoadedRecord {
     /// Started, not stopped for good, and not retired.
     fn open(&self) -> bool {
         self.pages != 0 && !self.refused && self.status.is_none() && !self.retired
+    }
+
+    /// The record of the next program to start in an empty window, while
+    /// `others` are parked or not (`fos-nfxov`). Beside another it is a
+    /// [`Self::child`], of either personality: it is reaped, and only the
+    /// program that was there first can be retired.
+    pub fn beside(others: bool) -> Self {
+        Self {
+            child: others,
+            ..Self::default()
+        }
     }
 
     /// The record of a child this program forks.

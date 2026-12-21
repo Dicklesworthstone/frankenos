@@ -112,7 +112,8 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   program ends. The pool is
   the `USER_SPARES` + 1 (32) runs that `carve_user` and `carve_spares` take
   out of the frame pool for good before anything else allocates, the highest
-  first, leaving at least half of the frame pool. A boot without one run
+  first, leaving at least a quarter of the remaining frame pool and at least
+  two 2 MiB runs (4 MiB) (`fos-d7lsh`). A boot without one run
   fails (`reason=user_run_missing`).
 * Nucleus validates the ELF with `load_static_elf64` for the boot ISA and
   4 KiB pages, with no interpreter and no executable stack, and the load

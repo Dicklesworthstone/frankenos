@@ -191,7 +191,7 @@ pub struct BootFrames {
     user_run: Cell<Option<u64>>,
     /// The base of each spare run, or zero.
     spares: [Cell<u64>; USER_SPARES],
-    /// Whether [`Self::carve_spares`] has already carved its half-pool quota.
+    /// Whether [`Self::carve_spares`] has already carved its spare-run quota.
     spares_carved: Cell<bool>,
     /// The run no program and no kernel allocation may use (`fos-1njuo`).
     hole: Cell<Option<u64>>,
@@ -376,15 +376,18 @@ impl BootFrames {
     }
 
     /// After [`Self::carve_user`], set further aligned runs aside, highest
-    /// first, for the blocks of programs that run or wait (`fos-tak1`). At
-    /// least half of the pool stays in it, so a small machine gets fewer.
+    /// first, for the blocks of programs that run or wait (`fos-tak1`,
+    /// `fos-d7lsh`). At least a quarter of the remaining pool (and at least
+    /// two 2 MiB runs, i.e. 4 MiB) stays in it, so small machines keep safe
+    /// boot-pool headroom while a 128 MiB x86_64 guest with a 16 MiB fixed
+    /// window hole keeps enough runs for concurrent `fork`+`execve` workloads.
     pub fn carve_spares(&mut self) {
         if self.spares_carved.get() || self.user_run().is_none() || self.available() != self.total {
             return;
         }
         self.spares_carved.set(true);
         let first = usize::from(self.base == 0);
-        let keep = self.total / 2;
+        let keep = (self.total / 4).max(2 * USER_PAGES);
         for slot in 0..USER_SPARES {
             if self.spares[slot].get() != 0 {
                 continue;
@@ -793,8 +796,9 @@ mod tests {
         assert_eq!(busy.carve_hole(2 * MIB, 1), Ok(()));
     }
 
-    /// `fos-tak1`: the spare runs are whole, aligned, apart from each other
-    /// and from the user run, and half of the pool stays.
+    /// `fos-tak1`, `fos-d7lsh`: the spare runs are whole, aligned, apart from
+    /// each other and from the user run, and at least a quarter of the
+    /// remaining pool (and at least 4 MiB) stays.
     #[test]
     fn carves_spare_runs_and_keeps_half_of_the_pool() {
         const MIB: u64 = 1 << 20;
@@ -808,8 +812,9 @@ mod tests {
             pool.carve_spares();
             let runs = pool.spare_runs();
             let taken = runs.iter().flatten().count();
+            let min_keep = (after_user / 4).max(2 * USER_PAGES).min(after_user);
             assert_eq!(pool.available(), after_user - taken * USER_PAGES);
-            assert!(pool.available() >= after_user / 2);
+            assert!(pool.available() >= min_keep);
             for run in runs.into_iter().flatten().chain(pool.user_run()) {
                 assert!(pool.excludes_boot_span(run, USER_BYTES));
             }
@@ -822,16 +827,29 @@ mod tests {
             runs.map(|run| run.map(|run| run / MIB))
         };
         // The highest whole runs below the user run's: 30 MiB, which ends at
-        // 32 where the range ends, is the user run. Of the 30 MiB left, seven
-        // runs leave just over half.
+        // 32 where the range ends, is the user run. Of the 30 MiB left, 11
+        // runs leave 8 MiB >= 7.5 MiB (one quarter).
         let first =
             |runs: &[u64]| core::array::from_fn::<_, USER_SPARES, _>(|i| runs.get(i).copied());
-        assert_eq!(spares(33), first(&[28, 26, 24, 22, 20, 18, 16]));
-        // Seven MiB are left after the user run at 8: one run leaves more than half.
+        assert_eq!(
+            spares(33),
+            first(&[28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8])
+        );
+        // Seven MiB are left after the user run at 8: one run leaves 5 MiB >= 4 MiB floor.
         assert_eq!(spares(10), first(&[6]));
         assert_eq!(spares(6), [None; USER_SPARES]);
         // Only as many runs as there are spares.
         assert_eq!(spares(200).iter().flatten().count(), USER_SPARES);
+        // `fos-d7lsh`: QEMU x86_64 128 MiB profile (~83 MiB usable minus 16 MiB fixed-window
+        // hole at 4..20 MiB) must carve >= 24 total runs while keeping >= 16 MiB free frames
+        // so concurrent fork+execve never exhausts the run pool at low host load.
+        let mut x86_128 =
+            BootFrames::with_hole(0, core::iter::once(MIB..84 * MIB), Some((4 * MIB, 8))).unwrap();
+        x86_128.carve_user().unwrap();
+        x86_128.carve_spares();
+        let total_runs = 1 + x86_128.spare_runs().iter().flatten().count();
+        assert_eq!(total_runs, 25);
+        assert!(x86_128.available() >= 4096);
     }
 
     #[test]
