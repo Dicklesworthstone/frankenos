@@ -78,6 +78,7 @@ CASES = {
     "gov02-interrupted-failure": (1, "failed  " + gate.gov02.LANE),
     "mir-missing": (2, "did not run  " + gate.mir.LANE),
     "mir-zero": (2, "did not run  " + gate.mir.LANE),
+    "mir-zero-forged-summary": (1, "failed  " + gate.mir.LANE),
     "mir-foreign": (1, "failed  " + gate.mir.LANE),
     "mir-wrong-rule": (1, "failed  " + gate.mir.LANE),
     "mir-stale": (1, "failed  " + gate.mir.LANE),
@@ -133,8 +134,8 @@ BASELINES = {
     "registry-interrupted-failure": ("cargo-test", "gov02_e2e"),
     **{name: (gate.gov02.LANE,) for name in CASES if name.startswith("gov02-")},
     **{name: (gate.mir.LANE, "fos-mir-gate-test") for name in (
-        "mir-missing", "mir-zero", "mir-foreign", "mir-wrong-rule",
-        "mir-stale", "mir-interrupted-failure",
+        "mir-missing", "mir-zero", "mir-zero-forged-summary", "mir-foreign",
+        "mir-wrong-rule", "mir-stale", "mir-interrupted-failure",
     )},
     "mir-clippy-fail": ("fos-mir-gate-clippy",),
     "mir-g2-unit-fail": ("gov09_g2_unit", "fos-mir-gate-test"),
@@ -527,7 +528,11 @@ def variant(name, original, failure, canary):
         lines = rows[by_name[gate.mir.LANE]]["log"].splitlines()
         rc = 0
         if name == "mir-zero":
-            # The outer Rust test and summary still claim success.
+            # Neither MIR event rows nor a MIR summary emitted; outer Cargo test still claims success.
+            lines = [line for line in lines
+                     if not line.startswith(("row=gov09 ", "row=gov09-summary "))]
+        elif name == "mir-zero-forged-summary":
+            # Zero MIR event rows while row=gov09-summary still claims all cases passed (e4d66b30).
             lines = [line for line in lines if not line.startswith("row=gov09 ")]
         else:
             case = ("ffp-hidden-macro-unsafe" if name == "mir-wrong-rule"
@@ -594,6 +599,7 @@ def campaign(path):
             seen.add(name)
             absent = [target for target in BASELINES.get(name, ()) if target not in baseline]
             observed, fixture, state = None, None, "unrun"
+            expected_rc = expected
             if absent:
                 diagnostic = "missing baseline: " + ", ".join(absent)
             else:
@@ -609,7 +615,13 @@ def campaign(path):
                 output = result.stdout + result.stderr
                 gate.require(canary not in output, "unredacted diagnostic")
                 observed = result.returncode
-                valid = observed == expected and diagnostic in output
+                g0_inv_passed = ("passed  " + gate.g0_inv.OBLIGATION) in original_verdicts
+                # When Appendix C G0 checkers passed in the baseline, an executed exit=0
+                # nuc-diff receipt with zero rows leaves NUC.01/02 differential `did not run`
+                # while Appendix C G0 checkers fails closed (`nuc_diff_campaign_invalid`),
+                # escalating the overall exit code to 1.
+                expected_rc = 1 if (name == "nuc-diff-zero" and g0_inv_passed) else expected
+                valid = observed == expected_rc and diagnostic in output
                 verdicts = [line for line in result.stdout.splitlines()
                             if line.startswith(("passed  ", "failed  ", "did not run  "))]
                 if name == "original":
@@ -620,14 +632,26 @@ def campaign(path):
                     valid &= verdicts == [line.replace("passed  ", state_prefix, 1)
                                           if line in changed else line for line in original_verdicts]
                 elif name.startswith("lab10-"):
-                    valid &= verdicts == [diagnostic if line == "passed  " + gate.LAB10_LANE
-                                          else line for line in original_verdicts]
+                    state_prefix = "failed  " if expected == 1 else "did not run  "
+                    changed = {"passed  " + gate.LAB10_LANE}
+                    if g0_inv_passed:
+                        changed.add("passed  " + gate.g0_inv.OBLIGATION)
+                    valid &= verdicts == [line.replace("passed  ", state_prefix, 1)
+                                          if line in changed else line for line in original_verdicts]
                 elif name.startswith("lab02-"):
-                    valid &= verdicts == [diagnostic if line == "passed  " + gate.LAB02_LANE
-                                          else line for line in original_verdicts]
+                    state_prefix = "failed  " if expected == 1 else "did not run  "
+                    changed = {"passed  " + gate.LAB02_LANE}
+                    if g0_inv_passed:
+                        changed.add("passed  " + gate.g0_inv.OBLIGATION)
+                    valid &= verdicts == [line.replace("passed  ", state_prefix, 1)
+                                          if line in changed else line for line in original_verdicts]
                 elif name.startswith("gov02-"):
-                    valid &= verdicts == [diagnostic if line == "passed  " + gate.gov02.LANE
-                                          else line for line in original_verdicts]
+                    state_prefix = "failed  " if expected == 1 else "did not run  "
+                    changed = {"passed  " + gate.gov02.LANE}
+                    if g0_inv_passed:
+                        changed.add("passed  " + gate.g0_inv.OBLIGATION)
+                    valid &= verdicts == [line.replace("passed  ", state_prefix, 1)
+                                          if line in changed else line for line in original_verdicts]
                 elif name == "mir-clippy-fail":
                     valid &= verdicts == ["failed  fos-mir-gate-clippy"
                                           if line == "passed  fos-mir-gate-clippy"
@@ -652,7 +676,7 @@ def campaign(path):
                     mir_cells = {f"passed  {k}" for k in (*manifest["mir_fixtures"], "fos-mir-gate-test")}
                     valid &= verdicts == [line.replace("passed  ", "did not run  ", 1)
                                           if line in mir_cells else line for line in original_verdicts]
-                elif name in ("mir-zero", "mir-foreign", "mir-wrong-rule", "mir-stale"):
+                elif name in ("mir-zero", "mir-zero-forged-summary", "mir-foreign", "mir-wrong-rule", "mir-stale"):
                     new_state = "did not run  " if name == "mir-zero" else "failed  "
                     affected = {f"passed  {gate.mir.LANE}", "passed  fos-mir-gate-test"}
                     valid &= verdicts == [line.replace("passed  ", new_state, 1)
@@ -682,12 +706,19 @@ def campaign(path):
                     valid &= verdicts == ["failed  graft-spec" if line == "passed  graft-spec"
                                           else line for line in original_verdicts]
                 elif name.startswith("nuc-diff-"):
-                    new_state = "did not run  " if name in ("nuc-diff-missing", "nuc-diff-zero") else "failed  "
-                    target_line = "passed  " + gate.nuc_diff.OBLIGATION
-                    valid &= verdicts == [
-                        line.replace("passed  ", new_state, 1) if line == target_line else line
-                        for line in original_verdicts
-                    ]
+                    nuc_state = "did not run  " if name in ("nuc-diff-missing", "nuc-diff-zero") else "failed  "
+                    g0_state = "did not run  " if name == "nuc-diff-missing" else "failed  "
+                    nuc_line = "passed  " + gate.nuc_diff.OBLIGATION
+                    g0_line = "passed  " + gate.g0_inv.OBLIGATION
+                    expected_verdicts = []
+                    for line in original_verdicts:
+                        if line == nuc_line:
+                            expected_verdicts.append(line.replace("passed  ", nuc_state, 1))
+                        elif g0_inv_passed and line == g0_line:
+                            expected_verdicts.append(line.replace("passed  ", g0_state, 1))
+                        else:
+                            expected_verdicts.append(line)
+                    valid &= verdicts == expected_verdicts
                 if name == "mixed":
                     valid &= "did not run  check" in output and "passed  cargo-test" in output
                 state = "matched" if valid else "diverged"
@@ -704,7 +735,7 @@ def campaign(path):
                 passed.add(name)
             event = dict(run=run, attempt=directory.name, case=name, step=step,
                          tree=manifest["tree"], fixture=fixture, state=state,
-                         expected=expected, observed=observed, reason=diagnostic,
+                         expected=expected_rc, observed=observed, reason=diagnostic,
                          matched=state == "matched", elapsed_ms=round((time.monotonic() - started) * 1000),
                          first_divergence=failed[0] if failed else None)
             print(json.dumps(event), file=events, flush=True)
