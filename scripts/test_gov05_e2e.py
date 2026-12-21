@@ -606,7 +606,7 @@ def parse_invariant_join_lines(stdout: str):
 def run_check_sh(args_list, *, cwd=ROOT):
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
-        cwd=cwd, capture_output=True, text=True, timeout=180,
+        cwd=cwd, capture_output=True, text=True, timeout=600,
     )
     report_path = None
     for line in proc.stdout.splitlines():

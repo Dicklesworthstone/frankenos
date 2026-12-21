@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -1377,9 +1378,11 @@ class Landing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             scripts_dir = Path(td) / "scripts"
             scripts_dir.mkdir(parents=True)
+            marker = Path(td) / "hang_started"
             (scripts_dir / "pair_suite.py").write_text(
-                "import time, unittest\n"
+                "import pathlib, time, unittest\n"
                 f"CANARY = {canary!r}\n"
+                f"MARKER = pathlib.Path({str(marker)!r})\n"
                 "class DocGoodSuite(unittest.TestCase):\n"
                 "    def test_plain(self):\n"
                 "        self.assertEqual(1, 1)\n"
@@ -1394,11 +1397,33 @@ class Landing(unittest.TestCase):
                 "        with self.subTest(secret=CANARY):\n"
                 "            self.fail(CANARY)\n"
                 "    def test_hangs(self):\n"
+                "        MARKER.write_text('ready', encoding='utf-8')\n"
                 "        time.sleep(30)\n",
                 encoding="utf-8",
             )
 
-            def run_old(suite_name, *, timeout=10):
+            def run_sub(cmd, *, wait_hang=False, timeout=30):
+                if wait_hang and marker.exists():
+                    marker.unlink()
+                if not wait_hang:
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + timeout
+                try:
+                    while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if proc.poll() is None:
+                        time.sleep(0.05)
+                        proc.kill()
+                    _, err = proc.communicate(timeout=10)
+                    return None, err.decode("utf-8", errors="replace") + "\nrunner timeout"
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+            def run_old(suite_name, *, wait_hang=False):
                 code = (
                     "import importlib.util, sys, unittest; "
                     "spec = importlib.util.spec_from_file_location('__main__', sys.argv[1]); "
@@ -1407,30 +1432,22 @@ class Landing(unittest.TestCase):
                     "res = unittest.TextTestRunner(verbosity=2, descriptions=True).run(suite); "
                     "sys.exit(0 if res.wasSuccessful() else 1)"
                 )
-                try:
-                    p = subprocess.run(
-                        [sys.executable, "-IB", "-c", code, str(scripts_dir / "pair_suite.py"), suite_name],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                    )
-                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
-                except subprocess.TimeoutExpired as exc:
-                    return None, (exc.stderr or b"").decode("utf-8", errors="replace") + "\nrunner timeout"
+                return run_sub(
+                    [sys.executable, "-IB", "-c", code, str(scripts_dir / "pair_suite.py"), suite_name],
+                    wait_hang=wait_hang,
+                )
 
-            def run_new(suite_name, *, timeout=10):
+            def run_new(suite_name, *, wait_hang=False):
                 code = (
                     "import sys; from pathlib import Path; "
                     f"sys.path.insert(0, {str(gate.ROOT / 'scripts')!r}); "
                     "import landing_gate as g; g.ROOT = Path(sys.argv[1]); "
                     "sys.exit(g.run_python_suite(sys.argv[2:]))"
                 )
-                try:
-                    p = subprocess.run(
-                        [sys.executable, "-B", "-c", code, td, "scripts/pair_suite.py", suite_name],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                    )
-                    return p.returncode, p.stderr.decode("utf-8", errors="replace")
-                except subprocess.TimeoutExpired as exc:
-                    return None, (exc.stderr or b"").decode("utf-8", errors="replace") + "\nrunner timeout"
+                return run_sub(
+                    [sys.executable, "-B", "-c", code, td, "scripts/pair_suite.py", suite_name],
+                    wait_hang=wait_hang,
+                )
 
             def judge_one(suite_name, cases, rc, raw_log):
                 sub = dict(checker="unittest", suite=suite_name, cases=cases)
@@ -1453,8 +1470,8 @@ class Landing(unittest.TestCase):
 
             # 2) Failing documented subtest followed by timeout: OLD drops failing line -> MISSING; NEW -> FAIL!
             fail_cases = ["test_doc_fails", "test_hangs"]
-            old_frc, old_flog = run_old("DocFailInterruptSuite", timeout=1.0)
-            new_frc, new_flog = run_new("DocFailInterruptSuite", timeout=1.0)
+            old_frc, old_flog = run_old("DocFailInterruptSuite", wait_hang=True)
+            new_frc, new_flog = run_new("DocFailInterruptSuite", wait_hang=True)
             old_fv, _ = judge_one("DocFailInterruptSuite", fail_cases, old_frc, old_flog)
             new_fv, new_fsan = judge_one("DocFailInterruptSuite", fail_cases, new_frc, new_flog)
             self.assertEqual(old_fv, gate.MISSING)
