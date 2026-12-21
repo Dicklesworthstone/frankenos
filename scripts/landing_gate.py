@@ -771,6 +771,7 @@ ISOLATED = {
             "src/lib.rs": ("lib", "fos_frame_api", None),
             "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
         },
+        doctests=("IrqCx", "src/time.rs", "time::IrqCx"),
         cases={
             "frm04_frm08": [
                 "fos_a1jl_reserved_boot_overlap_refusal_and_single_frame_accounting",
@@ -1494,6 +1495,20 @@ def freeze_mir():
     return fixtures
 
 
+def _isolated_doctests(spec):
+    """Return `(suite, source, cases)` for an isolated crate's CompileFail doctests, or None."""
+    doc = spec.get("doctests")
+    if not doc:
+        return None
+    suite, source, item = doc
+    path = ROOT / "crates" / spec["root"] / source
+    cases = [f"{source} - {item} (line {i}) - compile fail"
+             for i, line in enumerate(path.read_text().splitlines(), 1)
+             if re.fullmatch(r"/// ```compile_fail(?:,E[0-9]{4})*", line)]
+    require(bool(cases), f"missing required compile-fail doctests in {spec['root']}/{source}")
+    return suite, source, cases
+
+
 def isolated_inventory(crate, metadata):
     """Match every Cargo target of a separate-workspace crate to its reviewed suite."""
     spec = ISOLATED[crate]
@@ -1504,6 +1519,7 @@ def isolated_inventory(crate, metadata):
     declared_suites = [suite for _, _, suite in expected.values() if suite]
     require(len(declared_suites) == len(set(declared_suites)), f"duplicate {crate} suite registration")
     require(set(declared_suites) == set(spec["cases"]), f"missing or unreviewed {crate} suites")
+    doc_suite = spec["doctests"][0] if spec.get("doctests") else None
     harnesses = {}
     seen_suites = set()
     for package in metadata["packages"]:
@@ -1527,15 +1543,21 @@ def isolated_inventory(crate, metadata):
                 seen_suites.add(suite)
             harnesses[banner] = suite
             if kind == "lib":
-                harnesses[f"Doc-tests {stem}"] = None
+                if doc_suite is not None:
+                    require(doc_suite not in seen_suites and doc_suite not in spec["cases"],
+                            f"duplicate {crate} doctest suite {doc_suite}")
+                    seen_suites.add(doc_suite)
+                harnesses[f"Doc-tests {stem}"] = doc_suite
     require(not expected, f"omitted {crate} targets {sorted(expected)}")
-    require(seen_suites == set(spec["cases"]), f"incomplete {crate} suite coverage")
+    want_suites = set(spec["cases"]) | ({doc_suite} if doc_suite is not None else set())
+    require(seen_suites == want_suites, f"incomplete {crate} suite coverage")
     return harnesses
 
 
 def expected_isolated_harnesses(crate, spec=None):
     """Derive exact Cargo banner->suite bindings from the reviewed spec, never the manifest."""
     spec = ISOLATED[crate] if spec is None else spec
+    doc_suite = spec["doctests"][0] if spec.get("doctests") else None
     harnesses = {}
     seen_suites = set()
     for source, (kind, name, suite) in spec["targets"].items():
@@ -1550,7 +1572,11 @@ def expected_isolated_harnesses(crate, spec=None):
             seen_suites.add(suite)
         harnesses[banner] = suite
         if kind == "lib":
-            harnesses[f"Doc-tests {stem}"] = None
+            if doc_suite is not None:
+                require(doc_suite not in seen_suites and doc_suite not in spec["cases"],
+                        f"duplicate {crate} doctest suite {doc_suite}")
+                seen_suites.add(doc_suite)
+            harnesses[f"Doc-tests {stem}"] = doc_suite
     return harnesses
 
 
@@ -1575,21 +1601,26 @@ def validate_isolated_manifest(isolated_map, *, expected_specs=None, require_all
         want_harnesses = expected_isolated_harnesses(crate, spec)
         require(harnesses == want_harnesses,
                 f"isolated harness mismatch for {crate}")
+        doc = _isolated_doctests(spec)
+        doc_suite = doc[0] if doc is not None else None
         want_suites = {suite for suite in want_harnesses.values() if suite}
-        require(set(fixtures) == want_suites and set(spec["cases"]) == want_suites,
+        expected_suite_names = set(spec["cases"]) | ({doc_suite} if doc_suite is not None else set())
+        require(set(fixtures) == want_suites and expected_suite_names == want_suites,
                 f"isolated suite mismatch for {crate}")
         for suite in want_suites:
             require(suite not in seen_suites, f"duplicate isolated suite {suite}")
             seen_suites.add(suite)
             row = fixtures[suite]
             cases = row.get("cases") if isinstance(row, dict) else None
+            want_embedding = "CompileFail" if suite == doc_suite else "Static"
+            want_cases = doc[2] if suite == doc_suite else spec["cases"][suite]
             require(isinstance(row, dict)
-                    and row.get("embedding") == "Static"
+                    and row.get("embedding") == want_embedding
                     and isinstance(row.get("fixture"), str) and bool(row["fixture"])
                     and isinstance(cases, list) and bool(cases)
                     and len(cases) == len(set(cases))
                     and all(isinstance(c, str) and c for c in cases)
-                    and cases == spec["cases"][suite],
+                    and cases == want_cases,
                     f"isolated cases mismatch for {crate}/{suite}")
         if commands is not None and require_all:
             require(f"{crate}-test" in commands and f"{crate}-clippy" in commands,
@@ -1633,6 +1664,12 @@ def freeze_isolated(crate):
                 f"empty or duplicate {crate} cases")
         fixtures[suite] = dict(embedding="Static", cases=cases,
                                fixture=sha(ROOT / "crates" / spec["root"] / source))
+    doc = _isolated_doctests(spec)
+    if doc is not None:
+        doc_suite, doc_source, doc_cases = doc
+        require(doc_suite not in fixtures, f"duplicate {crate} doctest suite {doc_suite}")
+        fixtures[doc_suite] = dict(embedding="CompileFail", cases=doc_cases,
+                                   fixture=sha(ROOT / "crates" / spec["root"] / doc_source))
     return fixtures
 
 
@@ -1641,7 +1678,8 @@ def isolated_commands(remote):
     commands = {}
     for crate, spec in ISOLATED.items():
         manifest = f"crates/{spec['root']}/Cargo.toml"
-        common = ["--manifest-path", manifest, "--locked", "--offline", "-j", "2"]
+        common = ["--manifest-path", manifest, "--locked", "--offline", "-j", "2",
+                  "--config", "profile.dev.debug=0", "--config", "profile.test.debug=0"]
         commands[f"{crate}-clippy"] = remote + ["clippy", *common, "--all-targets",
                                                 "--", "-D", "warnings"]
         commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast"]

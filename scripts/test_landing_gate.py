@@ -4840,6 +4840,47 @@ class Landing(unittest.TestCase):
             gate.FAIL,
         )
 
+    def test_isolated_compile_fail_doctests_gate_fos_frame_api(self):
+        crate = "fos-frame-api"
+        remote = ["rch", "exec", "--require-remote", "--", "cargo"]
+        commands = gate.isolated_commands(remote)
+        target = f"{crate}-test"
+        self.assertIn("profile.test.debug=0", commands[target])
+        self.assertIn("profile.dev.debug=0", commands[target])
+        harnesses = gate.expected_isolated_harnesses(crate)
+        self.assertEqual(harnesses["Doc-tests fos_frame_api"], "IrqCx")
+        fixtures = gate.freeze_isolated(crate)
+        self.assertEqual(fixtures["IrqCx"]["embedding"], "CompileFail")
+        self.assertEqual(len(fixtures["IrqCx"]["cases"]), 4)
+        self.assertTrue(gate.validate_isolated_manifest({crate: dict(fixtures=fixtures, harnesses=harnesses)}))
+
+        blocks = []
+        for banner, suite in harnesses.items():
+            cases = fixtures[suite]["cases"] if suite else []
+            if banner.startswith("Doc-tests "):
+                head = f"   {banner}\n"
+            else:
+                path, stem = banner.rsplit(" ", 1)
+                head = f"     Running {path} (target/debug/deps/{stem}-0123abcd)\n"
+            body = "".join(f"test {case} ... ok\n" for case in cases)
+            blocks.append(f"{head}running {len(cases)} tests\n{body}test result: ok. {len(cases)} passed; "
+                          "0 failed; 0 ignored; 0 measured; 0 filtered out;\n")
+        complete = "".join(blocks)
+        expected = dict(self.expected, commands={target: commands[target]},
+                        isolated={crate: dict(fixtures=fixtures, harnesses=harnesses)})
+
+        def judged(rc, log):
+            row = gate.record(expected, target, rc, signed(commands[target], log))
+            res = gate.judge(expected, dict(manifest=expected, receipts=[row]))
+            return {k: res[k] for k in ("frm04_frm08", "IrqCx", target)}
+
+        self.assertEqual(judged(0, complete), {"frm04_frm08": gate.PASS, "IrqCx": gate.PASS, target: gate.PASS})
+        one_doc = f"test {fixtures['IrqCx']['cases'][0]} ... ok"
+        failed_doc = judged(101, complete.replace(one_doc, one_doc.replace("ok", "FAILED")))
+        self.assertEqual((failed_doc["IrqCx"], failed_doc[target]), (gate.FAIL, gate.FAIL))
+        dropped_doc = judged(0, complete.replace(one_doc + "\n", ""))
+        self.assertEqual((dropped_doc["IrqCx"], dropped_doc[target]), (gate.MISSING, gate.MISSING))
+
 
 if __name__ == "__main__":
     unittest.main()
