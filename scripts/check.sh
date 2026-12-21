@@ -24,4 +24,8 @@ if [[ ${1:-} == --hosted ]]; then
     shift
     exec python3 -IB "$export_dir/scripts/test_hst01_e2e.py" "$base" "$tree" "$mode" "$@"
 fi
+if [[ ${1:-} == --lab05 ]]; then
+    shift
+    exec python3 -IB "$export_dir/scripts/lab05_qemu_replay.py" --build-export "$base" "$tree" "$mode" "$@"
+fi
 exec python3 -IB "$export_dir/scripts/landing_gate.py" "$base" "$tree" "$mode" "$@"

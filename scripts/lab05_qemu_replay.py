@@ -3,7 +3,7 @@
 
 Implements plan §29.2 end-to-end on BOTH `x86_64` and `aarch64` over real file-backed QEMU TCG
 `-icount` guests:
-  1. Independent producer binding (`--producer-manifest`) validating every clean/fault EFI,
+  1. Independent producer binding (`bash scripts/check.sh [--staged] --lab05`) validating every clean/fault EFI,
      `fos-lab` verifier binary, and verifier script against an independent build/export receipt
      (tree, arch, attempt, tool, enabled features, and actual on-disk SHA-256) before exact-tree
      credit. Repeated external tags or rehashed manifests are refused. `--standalone-diagnostic`
@@ -38,6 +38,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -238,14 +239,7 @@ def current_tree_sha() -> str:
 
 
 def make_scratch_dir() -> Path:
-    for cand in (os.environ.get("BIG_SCRATCH"), "/Volumes/SANDISK_SSD/scratch", tempfile.gettempdir()):
-        if cand:
-            p = Path(cand)
-            if p.is_dir():
-                out = p / f"lab05-qemu-{uuid.uuid4().hex[:10]}"
-                out.mkdir(parents=True, exist_ok=True)
-                return out
-    return Path(tempfile.mkdtemp(prefix="lab05-qemu-"))
+    return Path(tempfile.mkdtemp(prefix="lab05-qemu-", dir=os.getenv("BIG_SCRATCH"))).resolve()
 
 
 def redact_replay_cmd(cmd: str) -> str:
@@ -263,12 +257,169 @@ def redact_replay_cmd(cmd: str) -> str:
     return out
 
 
+SCRIPT_ROLES = {
+    "script-lab05-qemu-replay": "scripts/lab05_qemu_replay.py",
+    "script-check-lab06": "scripts/check_lab06.py",
+    "script-test-lab05-e2e": "scripts/test_lab05_e2e.py",
+}
+PRODUCT_ROLES = {
+    "x86_64-clean-efi": "x86_clean_efi",
+    "aarch64-clean-efi": "arm_clean_efi",
+    "x86_64-fault-efi": "x86_fault_efi",
+    "aarch64-fault-efi": "arm_fault_efi",
+    "fos-lab": "fos_lab",
+}
+
+
+def _cargo_product(role: str, target: str, log: str, directory: Path) -> Path:
+    """Accept exactly the fresh binary Cargo named, inside this job's private target."""
+    import landing_gate as gate
+
+    spec = REQUIRED_PRODUCER_ROLES[role]
+    guest = spec["kind"] == "guest_efi"
+    name = "fos-boot" if guest else "fos-lab"
+    src = f"crates/{'frame' if guest else 'lab'}/{name}/src/main.rs"
+    product = Path(target) / ("release/fos-boot.efi" if guest else "debug/fos-lab")
+    messages = [gate.decode(line) for line in log.splitlines()
+                if line.startswith(('{"reason":"compiler-artifact"', '{"reason":"build-finished"'))]
+    binaries = [row for row in messages if row.get("executable")]
+    finished = [row["success"] for row in messages if row["reason"] == "build-finished"]
+    gate.require(len(binaries) == 1 and len(finished) == 1 and finished[0] is True,
+                 f"{role} missing or ambiguous Cargo outcome")
+    artifact = binaries[0]
+    subject = artifact["target"]
+    gate.require(subject["name"] == name and subject["kind"] == ["bin"]
+                 and subject["src_path"].endswith("/" + src)
+                 and artifact["executable"].endswith("/" + product.as_posix())
+                 and artifact["profile"]["test"] is False and artifact["fresh"] is False
+                 and artifact["features"] == list(spec["expected_features"]),
+                 f"{role} foreign, stale or wrong-feature artifact")
+    path = directory / product
+    gate.require(path.resolve() == path and path.is_file() and path.stat().st_size > 0,
+                 f"{role} missing returned binary")
+    if guest:
+        from check_frm01 import init_elf_from_efi
+        init_elf_from_efi(path.read_bytes(), spec["arch"])
+    else:
+        gate.require(os.access(path, os.X_OK), "verifier is not executable")
+    return path
+
+
+def _export_inputs(base: str, tree: str, mode: str) -> tuple[list[str], list[str], dict, dict]:
+    """Check the bytes of the exported runner as well as the worker source closure."""
+    import landing_gate as gate
+
+    gate.require(mode in ("staged", "committed") and is_nonzero_hex40(base) and is_nonzero_hex40(tree)
+                 and ROOT.name.startswith(f"frankenos-{tree}.") and gate.ROOT == ROOT,
+                 "expected check.sh export")
+    gate.require(gate.git("cat-file", "-t", base) == "commit" and gate.git("cat-file", "-t", tree) == "tree",
+                 "invalid Git subjects")
+    remote, paths = gate.remote_cargo(argparse.Namespace(base=base, tree=tree, mode=mode))
+    files = gate.exported_files()
+    blobs = {}
+    for entry in gate.git("ls-tree", "-rz", tree).rstrip("\0").split("\0"):
+        header, path = entry.split("\t", 1)
+        permissions, kind, blob = header.split()
+        gate.require(kind == "blob" and permissions in ("100755", "100644")
+                     and path in files and files[path][2] == (permissions == "100755")
+                     and git_blob_sha1_file(ROOT / path) == blob, "export differs from selected Git tree")
+        blobs[path] = blob
+    gate.require(files.keys() == blobs.keys(), "unexpected export files")
+    return remote, paths, files, blobs
+
+
+class BuildUnavailable(Exception):
+    """Remote admission, transport or availability did not yield an observed build."""
+
+
+def build_from_export(selection: list[str], scratch: Path, run: str) -> tuple[dict, dict[str, Path]]:
+    """Observe builds in-process. Never reload worker identities or command hashes from the candidate."""
+    import landing_gate as gate
+
+    base, tree, mode = selection
+    remote, overlay, files, blobs = _export_inputs(base, tree, mode)
+    gate.require(remote[:3] == ["rch", "exec", "--require-remote"], "remote-only builds required")
+    products = {}
+    observations = {}
+    builds: set[str] = set()
+    for role, path in SCRIPT_ROLES.items():
+        observations[role] = dict(
+            role=role, producer_kind="exported_tree_digest", tree=tree, arch="host",
+            attempt=run, tool="git-export", features=[], executable_sha256=files[path][0],
+            exported_tree_sha256=tree, git_blob_sha1=blobs[path],
+        )
+
+    for role in PRODUCT_ROLES:
+        spec = REQUIRED_PRODUCER_ROLES[role]
+        arch = spec["arch"]
+        features = list(spec["expected_features"])
+        compiler = remote.copy()
+        directory = scratch / role
+        directory.mkdir(mode=0o700)
+        env = dict(os.environ, RCH_REQUIRE_REMOTE="1", RCH_DISABLE_TARGET_REUSE="1",
+                   CARGO_TARGET_DIR=str(directory))
+        if arch == "host":
+            os_target = "-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu"
+            target = platform.machine().replace("arm64", "aarch64") + os_target
+            gate.require(re.fullmatch(r"(x86_64|aarch64)-(unknown-linux-gnu|apple-darwin)", target),
+                         "unsupported verifier host")
+            if sys.platform == "darwin":
+                env["RCH_WORKER"] = env.get("FOS_MACOS_CROSS_WORKER") or gate.G2_WORKERS
+            compiler += ["zigbuild" if sys.platform == "darwin" else "build", "--target", target,
+                         "-p", "fos-lab", "--bin", "fos-lab", "-j", "1",
+                         "--config", "unstable.build-dir-new-layout=false"]
+        else:
+            target = arch + "-unknown-uefi"
+            compiler += gate.frame.efi_build(arch)
+            if features:
+                compiler += ["--features", ",".join(features)]
+        compiler += ["--locked", "--offline", "--message-format=json"]
+        print(f"building {role} run={run}", file=sys.stderr, flush=True)
+        if not gate.matching_overlay(overlay):
+            raise BuildUnavailable(f"{role} overlay changed before transfer")
+        with (scratch / f"{role}.log").open("xb") as stream:
+            try:
+                proc = subprocess.run(compiler, stdout=stream, stderr=subprocess.STDOUT, env=env,
+                                      stdin=subprocess.DEVNULL, timeout=900, check=False)
+            except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+                raise BuildUnavailable(f"{role} {type(exc).__name__}") from exc
+        log = (scratch / f"{role}.log").read_text(errors="replace")
+        if (proc.returncode in (102, 103, 120, 124) or gate.RCH_UNCONFIRMED.search(log)
+                or not gate.matching_overlay(overlay)):
+            reason = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
+            raise BuildUnavailable(f"{role} {reason[0] if reason else 'no remote confirmation'}")
+        gate.require(proc.returncode == 0, f"{role} remote build exited {proc.returncode}")
+        if not gate.verify_source(log, compiler, files):
+            raise BuildUnavailable(f"{role} missing source receipt")
+        source = gate.decode(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
+        job = source["build_id"]
+        gate.require(isinstance(job, str) and re.fullmatch(r"[1-9][0-9]*", job) and job not in builds,
+                     f"{role} missing or reused build identity")
+        builds.add(job)
+        overlays = re.findall(r"(?m)^\[RCH\] clean-overlay receipt: base=([0-9a-f]{40}) "
+                              r"overlay-fingerprint=([0-9a-f]{64}) tree=([0-9a-f]{40})$", log)
+        gate.require(len(overlays) == 1 and overlays[0][0] == base
+                     and overlays[0][2] == gate.git("rev-parse", f"{base}^{{tree}}"),
+                     f"{role} mismatched clean overlay")
+        path = _cargo_product(role, target, log, directory)
+        products[role] = path
+        observations[role] = dict(
+            role=role, producer_kind="rch_clean_overlay_receipt", tree=tree, arch=arch,
+            attempt=f"{run}-{job}", tool="rch:" + gate.shell_join(compiler[compiler.index("--") + 1:]),
+            features=features, executable_sha256=sha256_file(path), rch_tree_sha256=tree,
+            rch_base_commit=base, rch_overlay_fingerprint=overlays[0][1], rch_worker=source["worker_id"],
+            rch_job_id=job, source_receipt_sha256=source["receipt_root"],
+        )
+    return observations, products
+
+
 def verify_producer_manifest(
     manifest_data: Any,
     role_paths: dict[str, Path],
     *,
     expected_tree: str | None = None,
     env_source_tree: str | None = None,
+    observed: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Independently bind every required guest EFI, `fos-lab` verifier, and script to an
     independent producer record (`fos-dem2b`).
@@ -521,24 +672,27 @@ def verify_producer_manifest(
         if required_role not in seen_roles:
             add_mismatch(required_role, "PRODUCER_ROLE_MISSING", f"missing independent producer record for {required_role}")
 
-    # Cross-role executable identity separation (clean vs fault, cross-arch, verifier vs guest).
-    distinct_pairs = (
-        ("x86_64-clean-efi", "x86_64-fault-efi"),
-        ("aarch64-clean-efi", "aarch64-fault-efi"),
-        ("x86_64-clean-efi", "aarch64-clean-efi"),
-        ("x86_64-fault-efi", "aarch64-fault-efi"),
-        ("fos-lab", "x86_64-clean-efi"),
-        ("fos-lab", "aarch64-clean-efi"),
-        ("fos-lab", "x86_64-fault-efi"),
-        ("fos-lab", "aarch64-fault-efi"),
-    )
-    for left, right in distinct_pairs:
-        if left in bound_digests and right in bound_digests and hmac.compare_digest(bound_digests[left], bound_digests[right]):
-            add_mismatch(
-                right,
-                "PRODUCER_ROLE_COLLISION",
-                f"distinct roles {left} and {right} share identical executable digest",
-            )
+    products: dict[str, str] = {}
+    for role, digest in bound_digests.items():
+        if role in REQUIRED_PRODUCER_ROLES and REQUIRED_PRODUCER_ROLES[role]["kind"] != "verifier_script":
+            if digest in products:
+                add_mismatch(role, "PRODUCER_ROLE_COLLISION",
+                             f"distinct roles {products[digest]} and {role} share identical executable digest")
+            products[digest] = role
+
+    # No field inside the candidate is a trust anchor, even if all labels and
+    # hashes agree. Only the live export runner supplies these observations.
+    for rec in records:
+        if not isinstance(rec, dict) or not isinstance(rec.get("role"), str):
+            continue
+        role = rec["role"]
+        if role not in bound_records:
+            continue
+        if not observed or role not in observed:
+            add_mismatch(role, "PRODUCER_OBSERVATION_MISSING", "missing independent export observation")
+        elif rec != observed[role] or bound_digests.get(role) != observed[role].get("executable_sha256"):
+            add_mismatch(role, "PRODUCER_OBSERVATION_MISMATCH",
+                         "artifact or receipt differs from the observed export build")
 
     admitted = len(mismatches) == 0
     return {
@@ -892,7 +1046,8 @@ def reconcile_events_bytes(
         admission_state = "mixed_or_unknown"
 
     promotion_eligible = (
-        admission_state == "verified"
+        require_exact_tree
+        and admission_state == "verified"
         and not truncated_tail
         and not interior_malformed
         and not invalid_status_rows
@@ -998,8 +1153,6 @@ def run_fos_lab(fos_lab_bin: Path, args: list[str], timeout: float = 30.0) -> tu
 
 
 def copy_capture_dir(src: Path, dst: Path) -> Path:
-    if dst.exists():
-        shutil.rmtree(dst)
     shutil.copytree(src, dst)
     return dst
 
@@ -1768,12 +1921,14 @@ def run_arch_drill(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LAB.05/LAB.06 G1 dual-ISA QEMU TCG capture & reduction drill.")
-    parser.add_argument("--fos-lab", type=Path, default=DEFAULT_FOS_LAB)
-    parser.add_argument("--x86-clean-efi", type=Path, default=DEFAULT_CLEAN_EFI["x86_64"])
-    parser.add_argument("--arm-clean-efi", type=Path, default=DEFAULT_CLEAN_EFI["aarch64"])
-    parser.add_argument("--x86-fault-efi", type=Path, default=DEFAULT_FAULT_EFI["x86_64"])
-    parser.add_argument("--arm-fault-efi", type=Path, default=DEFAULT_FAULT_EFI["aarch64"])
-    parser.add_argument("--producer-manifest", type=Path, default=None, help="Independent producer binding manifest JSON")
+    parser.add_argument("--build-export", nargs=3, metavar=("BASE", "TREE", "MODE"),
+                        help="Build via bash scripts/check.sh [--staged] --lab05")
+    parser.add_argument("--fos-lab", type=Path)
+    parser.add_argument("--x86-clean-efi", type=Path)
+    parser.add_argument("--arm-clean-efi", type=Path)
+    parser.add_argument("--x86-fault-efi", type=Path)
+    parser.add_argument("--arm-fault-efi", type=Path)
+    parser.add_argument("--producer-manifest", type=Path, help="Candidate to compare against observed build results")
     parser.add_argument("--expected-tree", default=None, help="Expected 40-hex source tree SHA-1 for exact-tree admission")
     parser.add_argument("--expected-run", default=None, help="Expected run_id for standalone --reconcile verification")
     parser.add_argument("--reconcile", type=Path, default=None, help="Independently reconcile an existing events.jsonl file and exit")
@@ -1808,7 +1963,41 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = f"lab05-qemu-{uuid.uuid4().hex[:8]}"
     env_tree = os.environ.get("FOS_SOURCE_TREE", "") or None
-    tree = args.expected_tree or current_tree_sha()
+    tree = args.build_export[1] if args.build_export else (args.expected_tree or current_tree_sha())
+    scratch = make_scratch_dir()
+    observed = None
+    products = {
+        "x86_64-clean-efi": DEFAULT_CLEAN_EFI["x86_64"], "aarch64-clean-efi": DEFAULT_CLEAN_EFI["aarch64"],
+        "x86_64-fault-efi": DEFAULT_FAULT_EFI["x86_64"], "aarch64-fault-efi": DEFAULT_FAULT_EFI["aarch64"],
+        "fos-lab": DEFAULT_FOS_LAB,
+    }
+    if args.build_export:
+        print(f"tree={tree} run={run_id} scratch={scratch}", file=sys.stderr, flush=True)
+        try:
+            if args.expected_tree is not None and args.expected_tree != tree:
+                raise ValueError("requested tree differs from export")
+            observed, products = build_from_export(args.build_export, scratch, run_id)
+            manifest_path = scratch / "producer.json"
+            with manifest_path.open("x", encoding="utf-8") as stream:
+                json.dump(dict(schema=PRODUCER_MANIFEST_SCHEMA, tree=tree, run_id=run_id,
+                               records=list(observed.values())), stream, sort_keys=True)
+            if args.producer_manifest is None:
+                args.producer_manifest = manifest_path
+        except (BuildUnavailable, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+            missing = isinstance(exc, (BuildUnavailable, FileNotFoundError, subprocess.TimeoutExpired))
+            rc = 2 if missing else 1
+            print(json.dumps(dict(run=run_id, tree=tree, exit_code=rc,
+                                  status="did-not-run" if missing else "failed",
+                                  evidence_class="StaticProducerAudit", promotion_eligible=False,
+                                  exact_tree_admission="did-not-run" if missing else "refused",
+                                  error_code="BUILD_UNAVAILABLE" if missing else "BUILD_REFUSED",
+                                  detail=lab06.scrub_public_text(str(exc)), qualifies_hardware_or_unmodeled_smp=False)))
+            return rc
+    for role, option in PRODUCT_ROLES.items():
+        if getattr(args, option) is None:
+            setattr(args, option, products[role])
+    role_paths = {r: getattr(args, option) for r, option in PRODUCT_ROLES.items()}
+    role_paths.update({r: ROOT / p for r, p in SCRIPT_ROLES.items()})
 
     # 1. Check ALL tool/binary prerequisites fail-closed (missing -> exit 2 did-not-run).
     missing: list[str] = []
@@ -1819,13 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
             missing.append(f"edk2-{arch}-code.fd")
     if shutil.which("qemu-img") is None:
         missing.append("qemu-img")
-    for label, p in (
-        ("fos-lab", args.fos_lab),
-        ("x86_64-clean-efi", args.x86_clean_efi),
-        ("aarch64-clean-efi", args.arm_clean_efi),
-        ("x86_64-fault-efi", args.x86_fault_efi),
-        ("aarch64-fault-efi", args.arm_fault_efi),
-    ):
+    for label, p in role_paths.items():
         if not p.is_file():
             missing.append(f"{label}:{p.name}")
 
@@ -1849,18 +2032,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    role_paths: dict[str, Path] = {
-        "x86_64-clean-efi": args.x86_clean_efi,
-        "aarch64-clean-efi": args.arm_clean_efi,
-        "x86_64-fault-efi": args.x86_fault_efi,
-        "aarch64-fault-efi": args.arm_fault_efi,
-        "fos-lab": args.fos_lab,
-        "script-lab05-qemu-replay": ROOT / "scripts" / "lab05_qemu_replay.py",
-        "script-check-lab06": ROOT / "scripts" / "check_lab06.py",
-        "script-test-lab05-e2e": ROOT / "scripts" / "test_lab05_e2e.py",
-    }
-
-    scratch = make_scratch_dir()
     events_path = args.events if args.events is not None else (scratch / "events.jsonl")
     first_error_path = events_path.with_name("first_recording_error.json")
 
@@ -1868,8 +2039,9 @@ def main(argv: list[str] | None = None) -> int:
     producer_audit: dict[str, Any]
     if args.producer_manifest is not None:
         try:
-            raw_manifest = json.loads(args.producer_manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            from landing_gate import decode
+            raw_manifest = decode(args.producer_manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
             raw_manifest = None
             producer_audit = {
                 "admitted": False,
@@ -1885,8 +2057,9 @@ def main(argv: list[str] | None = None) -> int:
             producer_audit = verify_producer_manifest(
                 raw_manifest,
                 role_paths,
-                expected_tree=args.expected_tree,
+                expected_tree=tree,
                 env_source_tree=env_tree,
+                observed=observed,
             )
         if producer_audit.get("expected_tree"):
             tree = producer_audit["expected_tree"]
@@ -2118,7 +2291,8 @@ def main(argv: list[str] | None = None) -> int:
         "events_jsonl": str(events_path),
         "first_recording_error_json": str(first_error_path) if first_error_path.is_file() else None,
         "qualifies_hardware_or_unmodeled_smp": False,
-        "replay_cmd": redact_replay_cmd(
+        "replay_cmd": ("bash scripts/check.sh " + ("--staged " if args.build_export[2] == "staged" else "")
+                       + "--lab05") if args.build_export else redact_replay_cmd(
             "python3 -IB scripts/lab05_qemu_replay.py --producer-manifest <manifest.json> "
             "--fos-lab <fos-lab> --x86-clean-efi <x86-clean> --arm-clean-efi <arm-clean> "
             "--x86-fault-efi <x86-fault> --arm-fault-efi <arm-fault>"
@@ -2181,11 +2355,50 @@ def _make_valid_producer_fixture(tmp: Path, tree: str = "a" * 40) -> tuple[dict[
 
 
 class Lab05BindingAndRetentionTests(unittest.TestCase):
+    def test_rewriting_artifact_and_receipt_never_supplies_an_observation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            real, paths = _make_valid_producer_fixture(tmp)
+            observed = {r["role"]: r for r in real["records"]}
+            unbound = verify_producer_manifest(real, paths, expected_tree=real["tree"])
+            self.assertFalse(unbound["admitted"])
+            self.assertEqual(unbound["error_code"], "PRODUCER_OBSERVATION_MISSING")
+            for role, original in paths.items():
+                foreign = tmp / ("other-" + role)
+                foreign.write_bytes(b"second tree " + original.read_bytes())
+                edited = json.loads(json.dumps(real))
+                row = next(r for r in edited["records"] if r["role"] == role)
+                row["executable_sha256"] = sha256_file(foreign)
+                if "git_blob_sha1" in row:
+                    row["git_blob_sha1"] = git_blob_sha1_file(foreign)
+                else:
+                    row["source_receipt_sha256"] = sha256_bytes(foreign.read_bytes())
+                for change in ("artifact", "receipt", "attempt"):
+                    with self.subTest(role=role, change=change):
+                        candidate = dict(paths)
+                        if change == "artifact":
+                            candidate[role] = foreign
+                        else:
+                            row["executable_sha256"] = sha256_file(original)
+                        if change == "attempt":
+                            row.update(observed[role], attempt="substituted")
+                        result = verify_producer_manifest(
+                            edited, candidate, expected_tree=real["tree"], observed=observed,
+                        )
+                        self.assertFalse(result["promotion_eligible"])
+                        self.assertEqual(
+                            [(m["role"], m["error_code"]) for m in result["mismatched_artifacts"]
+                             if m["error_code"] == "PRODUCER_OBSERVATION_MISMATCH"],
+                            [(role, "PRODUCER_OBSERVATION_MISMATCH")],
+                        )
+
     def test_producer_binding_accepts_valid_independent_records_and_refuses_swaps(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             manifest, role_paths = _make_valid_producer_fixture(tmp, tree="1" * 40)
-            ok = verify_producer_manifest(manifest, role_paths, expected_tree="1" * 40, env_source_tree="1" * 40)
+            observed = {r["role"]: dict(r) for r in manifest["records"]}
+            ok = verify_producer_manifest(manifest, role_paths, expected_tree="1" * 40,
+                                          env_source_tree="1" * 40, observed=observed)
             self.assertTrue(ok["admitted"], ok)
             self.assertEqual(ok["exact_tree_admission"], "verified")
             self.assertTrue(ok["promotion_eligible"])
@@ -2938,7 +3151,10 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                  mock.patch.object(subprocess, "run", return_value=fake_old_ok), \
                  mock.patch(f"{__name__}.run_arch_drill", side_effect=fake_run_arch), \
                  mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_int:
-                rc_int = main([*base_argv, "--producer-manifest", str(mf_path), "--events", str(ev_int)])
+                seen = {r["role"]: dict(r) for r in manifest["records"]}
+                with mock.patch(f"{__name__}.build_from_export", return_value=(seen, role_paths)):
+                    rc_int = main([*base_argv, "--build-export", "b" * 40, "9" * 40, "staged",
+                                   "--producer-manifest", str(mf_path), "--events", str(ev_int)])
 
             self.assertEqual(rc_int, 1)
             self.assertTrue(
@@ -3147,6 +3363,19 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             rec_diag_strict = reconcile_events_jsonl(ev_diag, require_exact_tree=True, expected_run=out_diag["run"], expected_tree="5" * 40)
             self.assertFalse(rec_diag_strict["promotion_eligible"])
             self.assertEqual(rec_diag_strict["status"], "failed")
+            # Standalone reconciliation (`--standalone-diagnostic`) MUST also withhold promotion_eligible
+            # even when given a verified 31-row journal!
+            ev_ver = tmp / "ev_verified.jsonl"
+            ver_j = EventJournal(ev_ver, tmp / "ev_ver_err.json", run_id="r-ver", tree="5" * 40,
+                                 exact_tree_admission="verified", promotion_eligible=True)
+            for arch_c, cname in EXPECTED_DRILL_CASES:
+                ver_j.append({"arch": arch_c, "attempt": "ok", "case": cname, "status": "passed"})
+            rec_ver_strict = reconcile_events_jsonl(ev_ver, require_exact_tree=True, expected_run="r-ver", expected_tree="5" * 40)
+            self.assertTrue(rec_ver_strict["promotion_eligible"])
+            self.assertEqual(rec_ver_strict["status"], "passed")
+            rec_ver_diag = reconcile_events_jsonl(ev_ver, require_exact_tree=False, expected_run="r-ver", expected_tree="5" * 40)
+            self.assertFalse(rec_ver_diag["promotion_eligible"])
+            self.assertEqual(rec_ver_diag["status"], "passed")
 
 
 if __name__ == "__main__":

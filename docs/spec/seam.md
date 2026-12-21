@@ -140,6 +140,28 @@ Repeat from fresh state. Reject the first changed or missing line and any
 trailing input on replay. This is bounded Simulated evidence for FOS-INV-09.
 The runtime binding, weak memory and full LAB.05 campaign remain separate.
 
+### LAB.05 guest capture inputs
+
+For fos-l86dy, select the Git export before starting the drill. Observe
+five separate remote builds in fresh private targets. Build the ordinary
+Frame image and the image with only `lab-boot-order` for each ISA, plus
+the host `fos-lab` verifier. Check each terminal worker receipt against
+the exact command and every file of the export. Require Cargo's binary
+artifact for the requested target, features and profile. Bind those bytes
+immediately and bind the three verifier scripts to their Git blobs.
+Admission compares the candidate with these independent observations.
+Rewriting the tree, receipt and digest fields together must still name
+the substituted role. A manifest alone can support local diagnosis only.
+The development runner assumes local custody of the export and returned
+files. It grants no release or hardware evidence.
+
+Use a fresh file-backed disk, replay log and private QMP endpoints per
+capture. Preserve existing captures on collision. Require the clean and
+fault paths to replay through the same first transition on each ISA.
+Keep an interrupted recording's original failure ahead of any playback
+symptom, including when there is no manifest. Reconcile the simulated
+regression and all fifteen cases per guest independently of wall time.
+
 ### LAB.02 translation changes and delayed interrupts
 
 In the single-owner frame model, initial installation acquires an unused

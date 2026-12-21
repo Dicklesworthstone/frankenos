@@ -1716,7 +1716,21 @@ def record_qemu_tcg_capture(
         )
 
     assert qemu_bin is not None and qemu_img is not None and fw_path is not None
-    capture_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        capture_dir.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        return _fail_record(
+            status="failed", exit_code=1, stage="capture", error_code="CaptureAlreadyExists",
+            raw_context="choose a new capture directory to preserve the previous attempt",
+        )
+    # A deep export path can overflow sockaddr_un.sun_path on Darwin. Keep the
+    # control sockets outside the bundle so copies never inherit live endpoints.
+    sockets = Path(tempfile.mkdtemp(prefix="qmp-", dir=os.getenv("BIG_SCRATCH")))
+    if len(os.fsencode(sockets / "qmp_load.sock")) >= 104 or "," in str(sockets):
+        return _fail_record(
+            status="did-not-run", exit_code=2, stage="prerequisites", error_code="InvalidQmpPath",
+            raw_context="QMP requires a short comma-free scratch directory",
+        )
     efi_bytes = efi_path.read_bytes()
     guest_efi_copy = capture_dir / "guest.efi"
     guest_efi_copy.write_bytes(efi_bytes)
@@ -1732,8 +1746,6 @@ def record_qemu_tcg_capture(
     )
 
     overlay_qcow2 = capture_dir / "snapshot_disk.qcow2"
-    if overlay_qcow2.exists():
-        overlay_qcow2.unlink()
     try:
         subprocess.run(
             [qemu_img, "create", "-f", "qcow2", "-b", str(initial_disk.resolve()), "-F", "raw", str(overlay_qcow2)],
@@ -1750,9 +1762,7 @@ def record_qemu_tcg_capture(
     rr_log = capture_dir / "replay.bin"
 
     def _run_with_qmp_savevm(rr_mode: str, sock_name: str) -> tuple[int, bytes, str, int, str, int, bool, str | None]:
-        qmp_sock = capture_dir / sock_name
-        if qmp_sock.exists():
-            qmp_sock.unlink()
+        qmp_sock = sockets / sock_name
         argv, _, _, _ = build_qemu_tcg_icount_argv(
             arch, qemu_bin, fw_path, overlay_qcow2, rr_mode, rr_log, rrsnapshot="init", qmp_sock=qmp_sock,
         )
@@ -1888,8 +1898,6 @@ def record_qemu_tcg_capture(
                     qmp.close()
                 except Exception:
                     pass
-            if qmp_sock.exists():
-                qmp_sock.unlink()
 
     # 1. Cold record (`rr=record,rrsnapshot=init`) and 2. Cold repeat replay (`rr=replay,rrsnapshot=init`).
     # On x86_64 (`shift=1`), capturing `savevm` during `rr=record` after the full `FOS_BOOT:loader\n`
@@ -2118,9 +2126,7 @@ def record_qemu_tcg_capture(
             )
         serial_ckpt_text = serial_text(serial_ckpt_raw)
     else:
-        qmp_load = capture_dir / "qmp_load.sock"
-        if qmp_load.exists():
-            qmp_load.unlink()
+        qmp_load = sockets / "qmp_load.sock"
         ckpt_argv, _, _, _ = build_qemu_tcg_icount_argv(
             arch, qemu_bin, fw_path, overlay_qcow2, "replay", rr_log, rrsnapshot="init", qmp_sock=qmp_load,
         )
@@ -2163,8 +2169,6 @@ def record_qemu_tcg_capture(
                     q2.close()
                 except Exception:
                     pass
-            if qmp_load.exists():
-                qmp_load.unlink()
         ckpt_ms = int((time.monotonic() - t2) * 1000)
         serial_ckpt_raw = ck_out or b""
         if p_ck.returncode != 0 or restored_icount != ckpt_icount:
