@@ -553,7 +553,9 @@ def reachable(adj: dict[str, list[str]], start: str, target: str) -> bool:
     return False
 
 
-ASSIGN_SCRIPT_RE = re.compile(r"\bScript\s+(fos-[a-z0-9.-]+)\s+joins\s+the\s+rows\s+for\s+([a-z0-9.-]+)\.")
+ASSIGN_SCRIPT_RE = re.compile(
+    r"\bScript\s+(fos-[a-z0-9.-]+)\s+(?:joins\s+the\s+rows\s+for\s+([a-z0-9.-]+)\.|exercises\s+the\s+rows\s+together\b)"
+)
 ASSIGN_IN_RE = re.compile(r"\bIn\s+(fos-[a-z0-9.-]+)\s+account\s+for\s+every\s+listed\s+case\b")
 
 
@@ -589,7 +591,7 @@ def extract_declared_unit_assignments(
         ms = ASSIGN_SCRIPT_RE.findall(notes)
         mi = ASSIGN_IN_RE.findall(ac)
         tests_found = sorted({m[0] for m in ms} | set(mi))
-        owners_found = sorted({m[1] for m in ms})
+        owners_found = sorted({m[1] for m in ms if m[1]})
         if len(tests_found) > 1 or len(owners_found) > 1:
             conflicts.append(
                 dict(
@@ -1266,6 +1268,27 @@ def verify_plan_vs_beads(
     assigned_direct = 0
     assigned_transitive = 0
     assigned_verified = 0
+    e2e_id_set = {r["id"] for r in e2e_beads}
+    e2e_assigned_direct = 0
+    e2e_assigned_transitive = 0
+    e2e_assigned_verified = 0
+    fwd_reach_cache: dict[str, set[str]] = {}
+
+    def _fwd_reachable_set(start: str) -> set[str]:
+        cached = fwd_reach_cache.get(start)
+        if cached is not None:
+            return cached
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nxt in blocks_adj.get(cur, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        fwd_reach_cache[start] = seen
+        return seen
+
     for unit_id, (test_id, decl_owner) in sorted(declared_assignments.items()):
         if test_id not in all_test_ids:
             msg = f"e2e_assigned_test_invalid:{test_id}:owner={decl_owner}:unit={unit_id}"
@@ -1290,7 +1313,7 @@ def verify_plan_vs_beads(
             )
             continue
 
-        fwd_ok = reachable(blocks_adj, test_id, unit_id)
+        fwd_ok = unit_id in _fwd_reachable_set(test_id)
         rev_ok = reachable(rev_blocks_adj, unit_id, test_id)
         if not (fwd_ok and rev_ok):
             owner_lbl = decl_owner or actual_owner or "unknown"
@@ -1308,10 +1331,17 @@ def verify_plan_vs_beads(
             )
             continue
         assigned_verified += 1
-        if unit_id in set(blocks_adj.get(test_id, ())):
+        is_direct = unit_id in set(blocks_adj.get(test_id, ()))
+        if is_direct:
             assigned_direct += 1
         else:
             assigned_transitive += 1
+        if test_id in e2e_id_set:
+            e2e_assigned_verified += 1
+            if is_direct:
+                e2e_assigned_direct += 1
+            else:
+                e2e_assigned_transitive += 1
 
     if reference_assignments is not None:
         for unit_id, ref_val in sorted(reference_assignments.items()):
@@ -1463,6 +1493,9 @@ def verify_plan_vs_beads(
         assigned_units_direct=assigned_direct,
         assigned_units_transitive=assigned_transitive,
         assigned_units_verified=assigned_verified,
+        integrated_assigned_units=e2e_assigned_verified,
+        integrated_assigned_direct=e2e_assigned_direct,
+        integrated_assigned_transitive=e2e_assigned_transitive,
         assignment_conflicts=assignment_conflicts,
         unassigned_siblings_reconciliation=unassigned_siblings_reconciliation,
         work_unit_failures=work_unit_failures[:15],
@@ -2173,6 +2206,9 @@ def run_integrated_coverage_mutation_audit(
 
     # 1. Single direct sibling-link omissions for every integrated test!
     omission_total = 0
+    sole_direct_total = 0
+    sole_direct_rejected = 0
+    multi_direct_total = 0
     omission_lost_path = 0
     omission_lost_rejected = 0
     omission_alt_transitive = 0
@@ -2189,8 +2225,13 @@ def run_integrated_coverage_mutation_audit(
             if d.get("type") == "blocks"
             and ref_assignments.get(d.get("depends_on_id", ""), (None, None))[0] == eid
         })
+        is_sole = len(direct_assigned) == 1
         for uid in direct_assigned:
             omission_total += 1
+            if is_sole:
+                sole_direct_total += 1
+            else:
+                multi_direct_total += 1
             new_deps = [d for d in deps if not (d.get("type") == "blocks" and d.get("depends_on_id") == uid)]
             mut = _mutate_rows({eid: dict(r, dependencies=new_deps)})
             mut_blocks = {k: list(v) for k, v in blocks_adj.items()}
@@ -2209,6 +2250,8 @@ def run_integrated_coverage_mutation_audit(
                 omission_lost_path += 1
                 if not res["ok"]:
                     omission_lost_rejected += 1
+                    if is_sole:
+                        sole_direct_rejected += 1
                     if eid == "fos-3j8" and uid == "fos-2d8":
                         fos_3j8_loses_2d8_caught = True
                 elif first_bad_omission is None:
@@ -2353,8 +2396,12 @@ def run_integrated_coverage_mutation_audit(
         and first_bad_swap is None
         and omission_lost_rejected == omission_lost_path
         and omission_alt_accepted == omission_alt_transitive
+        and sole_direct_rejected == sole_direct_total
+        and parent_swaps_total == len(e2e_rows)
         and parent_swaps_rejected == parent_swaps_total
+        and sibling_swaps_total == len(e2e_rows)
         and sibling_swaps_rejected == sibling_swaps_total
+        and benign_related_total == len(e2e_rows)
         and benign_related_accepted == benign_related_total
         and fos_3j8_loses_2d8_caught
         and concrete_swap_caught
@@ -2364,6 +2411,9 @@ def run_integrated_coverage_mutation_audit(
         ok=all_ok,
         single_direct_omissions=dict(
             total=omission_total,
+            sole_direct_total=sole_direct_total,
+            sole_direct_rejected=sole_direct_rejected,
+            multi_direct_total=multi_direct_total,
             lost_path=omission_lost_path,
             lost_path_rejected=omission_lost_rejected,
             alt_transitive_retained=omission_alt_transitive,
