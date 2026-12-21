@@ -44,6 +44,7 @@ pub mod pty_custody;
 pub mod reclaim_ctrl;
 pub mod ring;
 pub mod seccomp_landlock;
+pub mod service_route;
 pub mod sessiond;
 pub mod socket_obj;
 pub mod vfs;

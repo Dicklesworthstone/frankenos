@@ -180,6 +180,7 @@ impl PlacementBoundaryManifest {
                 "pty_custody",
                 "reclaim_ctrl",
                 "ring",
+                "service_route",
                 "socket_obj",
                 "vfs",
                 "virtio_pci",

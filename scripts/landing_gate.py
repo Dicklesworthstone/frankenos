@@ -366,8 +366,16 @@ ISOLATED = {
             "tests/nuc19_transport.rs": ("test", "nuc19_transport", "nuc19_transport"),
             "tests/nuc19_ring_io.rs": ("test", "nuc19_ring_io", "nuc19_ring_io"),
             "tests/nuc24.rs": ("test", "nuc24", "nuc24"),
+            "tests/rtm07_route.rs": ("test", "rtm07_route", "rtm07_route"),
         },
         cases={
+            "rtm07_route": [
+                "a_request_reaches_only_the_instance_that_is_ready",
+                "a_stop_tells_each_client_what_was_done_and_the_next_run_starts_clean",
+                "readiness_of_a_run_the_route_never_saw_opens_nothing",
+                "every_client_is_told_the_truth_under_crashes_pauses_and_restarts",
+                "the_campaign_notices_each_defect",
+            ],
             "gft04": [
                 "fos_tzap_signal_mask_order_and_writable_ucontext_sigreturn",
                 "fos_jsup_fos_1onx_job_control_foreground_switch_and_pty_hangup",

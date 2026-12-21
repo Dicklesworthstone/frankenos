@@ -12,6 +12,11 @@ This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, deci
 
 * **`ServiceManifest`:** Signed per-service declaration binding `(service_id, artifact_digest, capability_rights_mask, requires, after, restart_policy, strategy, max_restarts, window_ticks, backoff_base_ticks, backoff_max_ticks, readiness_deadline_ticks, shutdown_budget_ticks, critical, pinned_boot_chain)`.
 * **`ServiceSlot` lifecycle:** `Stopped` → `Starting` → `Ready` → `Draining` (after fault/crash, waiting for predecessor region closure) → `Closed` → `Starting` (replacement with fresh `region_id` and re-derived attenuated handles). Clean shutdown transitions `Starting`/`Ready` → `Stopped` in reverse topological order.
+* **`ServiceRoute` (`fos-nfxov`, `src/service_route.rs`):** The way from a client to one supervised service. The kernel asks it before an instance takes a request, reaches a device for it, or answers it. It is mechanism only: `init` decides starts, readiness and closure, and the service speaks its own protocol in its own process.
+  * An *instance* is a generation, `init`'s token for the run, and the region it runs in. No two runs share a token or a region.
+  * `start`, `ready` and `closed` each take `init`'s own `ServiceSlot` and refuse one in another state, for another service, or for another run. A client's request is accepted only between `ready` and the stop of that instance. Before and after, it is refused and nothing is kept.
+  * A request goes from submitted to received to dispatched to answered, each once, and only by the instance that is ready and not suspended. An answer may skip the dispatch, for a request that needs no device. A suspended instance keeps its requests, and new ones wait.
+  * The kernel records the dispatch before it touches the device. A stop in between is therefore told as uncertain, never as nothing done.
 * **`SupervisorMode`:** `Normal`, `AuditDegradedRecovery` (bounded fallback on reserve exhaustion without waiting on stopped consumers), `RecoveryMode` (critical service exceeded restart intensity), `ShuttingDown`.
 * **`SerialAuditLine` & `AuditSituationSlice`:** Bounded protected memory ring (`SERIAL_AUDIT_RING_CAP = 64`) storing scrubbed metadata-only records (zero secret payloads) drained in strict sequence order with G1 posture `audit-volatile` (`durable_anchor_available = false`).
 
@@ -22,8 +27,14 @@ This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, deci
 * `FOS-INV-14`: Every start, ready, fault, region closure, grant re-derivation, restart exec, and shutdown emits a strictly ordered scrubbed audit record; `init`'s non-borrowable reserve is unreachable by ordinary producers.
 * `FOS-INV-39`: `init` partitions root handles by manifest attenuation (`granted_rights_mask = capability_rights_mask & root_rights_mask`), refusing any ambient authority escalation outside `root_rights_mask`.
 
+* `FOS-INV-28` on the route: a stop ends every open request once. It is `NotPerformed` if the request never reached a device and `Uncertain` if it may have. The kernel never makes a request again: a client that was told `NotPerformed` may ask anew, with a new number.
+
 ## Failures
 
+* `RouteError::NotReady` / `StaleInstance` / `Paused`: no instance is ready, the caller is not the one that is, or it is suspended. Nothing changes.
+* `RouteError::Overlap`: a run would start before the last one closed, in the kernel's region, or where the last one ran; or a service would be its own client.
+* `RouteError::Full` / `WrongOrder`: four requests are open already, or a step is repeated or skipped.
+* Lost route events: 64 events wait to be written out. Later ones are counted and leave a gap in the sequence, and then the events cannot show who sent what.
 * `DependencyCycleDetected`: Any self-loop or reverse-edge cycle in `requires`/`after` fails graph validation before starting any service (`started_service_count == 0`).
 * `UnknownDependency`: Manifest referencing an unregistered dependency fails validation before startup.
 * `AmbientAuthorityEscalation`: Manifest requesting rights outside `init`'s root handle set is refused on registration.
@@ -113,6 +124,10 @@ of the offending record without republishing it.
 from the correlator. Report x86-64/4 KiB and Arm/4 and 16 KiB separately.
 A failed cell takes precedence (exit 1). With no failures, any unrun cell
 withholds the matrix (exit 2). Only three completed passes return 0.
+
+### Request route (`fos-nfxov`)
+
+`tests/rtm07_route.rs` runs a client and a service instance as separate principals over the real `InitSupervisor` and `RegionRuntime`, in a seeded order, with crashes at every stage, suspension, lost readiness and restarts. Stopped instances go on trying. The test keeps its own record of what reached the disk and through whom. It requires each answer to agree with that record, each route event to match it, and every kind of outcome to occur. Six seeded defects must each be noticed: a stale or suspended instance reaching the disk, a dispatch hidden from the client, a silent repeat after a restart, a request accepted early, and an outcome never told. A readiness that belongs to a run the route never saw opens nothing. The result is Simulated. No guest uses the route yet.
 
 ### Bootstrap supervision
 
