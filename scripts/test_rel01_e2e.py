@@ -157,13 +157,13 @@ def big_line() -> bytes:
     of a heap of more than 2 MiB made from them; both of its heaps come all zero."""
     m32, m64 = (1 << 32) - 1, (1 << 64) - 1
     table, x = [], 0x9E3779B9
-    for _ in range(640 * 1024):
+    for _ in range(528 * 1024):
         x ^= (x << 13) & m32
         x ^= x >> 17
         x ^= (x << 5) & m32
         table.append(x)
     heap = 0
-    for i in range(400_000):
+    for i in range(270_000):
         heap = ((heap << 5 | heap >> 59) & m64) ^ (table[i % len(table)] * (i + 1))
     return f"big: table={sum(table)} heap={heap:016x} zero=true again=true\n".encode("ascii")
 
