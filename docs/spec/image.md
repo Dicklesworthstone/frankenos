@@ -53,7 +53,14 @@ slot before the first inactive-slot write. A different loader requires a
 separate provisioning decision.
 
 Run `scripts/test_rel01_e2e.py --bin BIN --efi-x86_64 X64 --efi-aarch64 AA64`
-to exercise both targets. Keep the Hosted checks and Native observations
+to exercise both targets. Supply `--program-x86_64 ELF64` and
+`--program-aarch64 ELFARM` to exercise the Linux program cases. Each
+target receives only its own file. A missing program leaves that ISA's
+program cases unrun without dropping them from the inventory or borrowing
+the other program. The per-ISA `--arch` and `--efi` form takes `--program`.
+Reject program options for a different mode. A Native pass requires a
+nonempty selection of distinct supported ISAs and every selected case.
+Keep the Hosted checks and Native observations
 separate. Compare identical builds before boot, run the generated image
 unchanged, check the guest markers, require exactly the expected DATA
 write, then verify the signed image again. A changed ESP must fail host
@@ -82,6 +89,27 @@ the four Linux program disks (`fos-a5chj`) are planned as well. The run's
 those rows carries its digest in place of the sealed init's. The harness
 writes the ext4 volume itself and works out the expected page count from the
 file's segments.
+
+### Observing the dev-linux console (`fos-55nt7`)
+
+The host may diagnose a stop by matching the console prefix after the
+exact handoff for the selected attempt. Record bounded reads with host
+time intervals, independently of the serial watchdog. A partial prefix
+can identify the last completed line. It supplies no guest timestamp,
+cannot reset or extend either deadline and cannot change the REL.01
+verdict. Preserve earlier contradictions if observation is lost.
+
+For a complete transcript, `all_correlated_passed` requires terminal
+evidence for the same tree, EFI, program, architecture, run and attempt.
+Compare its independently supplied `binding_digest` with the observer's.
+Require the literal boolean true for each process marker, serial audit,
+disk audit and independent TCP peer check. Retain both complete disk
+SHA-256 digests. Their syntax alone cannot establish a disk match.
+Require `stop_kind` to report `exit` with integer status zero. A recorded
+watchdog stop or a nonzero exit contradicts success. A host interruption
+or unavailable evidence leaves the correlation unresolved. Missing,
+ill-typed, foreign, truncated or contradictory observations never earn a
+positive correlation. A recorded failure takes precedence over a gap.
 
 ## Objects and transitions
 

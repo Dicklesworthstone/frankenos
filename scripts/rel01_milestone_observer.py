@@ -398,8 +398,26 @@ def decode_milestone_samples(
     `last_matched_newline_offset`. Divergence is terminal.
     """
     binding.validate()
-    meta = dict(capture_meta) if capture_meta is not None else {}
-    observer_enabled = bool(meta.get("observer_enabled", True))
+    contradictions: list[str] = []
+    unresolved: list[str] = []
+    if capture_meta is not None and not isinstance(capture_meta, dict):
+        unresolved.append("InvalidCaptureMetadata")
+        capture_meta = None
+    meta = capture_meta or {}
+    for field in ("observer_enabled", "file_shrank", "file_vanished", "truncated", "clock_unordered"):
+        if field in meta and type(meta[field]) is not bool:
+            unresolved.append(f"InvalidCaptureFlag:{field}")
+    observer_enabled = meta.get("observer_enabled") is not False
+
+    def counter(field: str, default: int) -> int | None:
+        value = meta.get(field, default)
+        if type(value) is int and value >= 0:
+            return value
+        unresolved.append(f"InvalidCaptureCount:{field}")
+        return None
+
+    if counter("captured_records", len(samples)) != len(samples):
+        unresolved.append("CaptureCountMismatch")
     expected_handoff = binding.expected_handoff
     expected_binding_digest = binding.binding_digest
 
@@ -443,35 +461,36 @@ def decode_milestone_samples(
         "last_verified_interval_ns": None,
         "last_verified_watchdog_state": None,
         "captured_records": len(samples),
-        "truncated": bool(meta.get("truncated", False)),
-        "unchanged_polls": int(meta.get("unchanged_polls", 0)),
+        "truncated": meta.get("truncated") is True,
+        "unchanged_polls": counter("unchanged_polls", 0),
         "prev_unchanged_poll": meta.get("prev_unchanged_poll"),
         "last_unchanged_poll": meta.get("last_unchanged_poll"),
         "terminal_watchdog_state": meta.get("terminal_watchdog_state"),
-        "total_poll_overhead_ns": int(meta.get("total_poll_overhead_ns", 0)),
+        "total_poll_overhead_ns": counter("total_poll_overhead_ns", 0),
         "correlation": None,
     }
 
     if not observer_enabled:
         return result
 
-    contradictions: list[str] = []
-    unresolved: list[str] = []
-
-    if meta.get("file_shrank"):
+    if meta.get("file_shrank") is True:
         contradictions.append("ConsoleFileShrankOrReordered")
-    if meta.get("truncated"):
+    if meta.get("truncated") is True:
         unresolved.append(str(meta.get("capture_reason") or "ObservationCapReached"))
-    if meta.get("file_vanished"):
+    if meta.get("file_vanished") is True:
         unresolved.append(str(meta.get("capture_reason") or "ConsoleFileVanished"))
-    if meta.get("clock_unordered"):
+    if meta.get("clock_unordered") is True:
         unresolved.append(str(meta.get("capture_reason") or "NonMonotonicClock"))
-    cap_status = meta.get("capture_status")
+    cap_status = meta.get("capture_status", "ok")
     cap_reason = meta.get("capture_reason")
-    if cap_status == "contradiction" and cap_reason and cap_reason not in contradictions:
-        contradictions.append(str(cap_reason))
-    elif cap_status == "did-not-run" and cap_reason and cap_reason not in unresolved:
-        unresolved.append(str(cap_reason))
+    if cap_status == "contradiction":
+        reason = str(cap_reason or "CaptureContradiction")
+        if reason not in contradictions:
+            contradictions.append(reason)
+    elif cap_status != "ok":
+        reason = str(cap_reason or "CaptureUnavailable")
+        if reason not in unresolved:
+            unresolved.append(reason)
 
     if len(samples) > MAX_OBSERVATIONS:
         unresolved.append("ObservationCapExceeded")
@@ -518,7 +537,11 @@ def decode_milestone_samples(
             break
 
         # Validate per-attempt host monotonic interval.
-        ts_ok = bool(sample.timestamp_available and sample.lower_ns is not None and sample.upper_ns is not None)
+        ts_ok = (
+            sample.timestamp_available is True
+            and type(sample.lower_ns) is int
+            and type(sample.upper_ns) is int
+        )
         if ts_ok:
             assert sample.lower_ns is not None and sample.upper_ns is not None
             if sample.lower_ns > sample.upper_ns:
@@ -627,46 +650,98 @@ def decode_milestone_samples(
 
     # Correlate terminal result with process marker, serial audit, disk before/after, and TCP peer.
     if correlation is not None:
+        if not isinstance(correlation, dict):
+            note_unresolved("InvalidTerminalCorrelation")
+            correlation = {}
         transcript_complete = (
             handoff_matched
             and not diverged
             and not stopped_on_gap
             and not result["truncated"]
+            and expected_output.endswith(b"\n")
             and result["matched_program_bytes"] == len(expected_output)
             and result["complete_lines"] == total_expected_lines
         )
-        proc_ok = bool(correlation.get("proc_marker_ok", False))
-        serial_ok = bool(correlation.get("serial_audit_ok", False))
-        disk_ok = bool(correlation.get("disk_audit_ok", False))
-        tcp_ok = bool(correlation.get("tcp_peer_ok", False))
+        corr_failures: list[str] = []
+        unavailable: list[str] = []
+
+        def checked_flag(name: str, reason: str) -> bool | None:
+            value = correlation.get(name)
+            if value is False:
+                corr_failures.append(reason)
+            elif value is not True:
+                unavailable.append(f"MissingOrInvalidFlag:{name}")
+                return None
+            return value
+
+        def checked_digest(name: str) -> str | None:
+            value = correlation.get(name)
+            if isinstance(value, str) and HEX64_RE.fullmatch(value):
+                return value
+            unavailable.append(f"MissingOrInvalidDigest:{name}")
+            return None
+
+        terminal_binding = checked_digest("binding_digest")
+        if terminal_binding is not None and terminal_binding != expected_binding_digest:
+            note_contradiction("ForeignTerminalEvidence")
+        before = checked_digest("disk_before_sha256")
+        after = checked_digest("disk_after_sha256")
         terminal_stop = correlation.get("terminal_stop")
         terminal_rc = correlation.get("terminal_returncode")
-        corr_failures: list[str] = []
         if terminal_stop in ("deadline", "quiet", "cap"):
             corr_failures.append(f"watchdog_stop:{terminal_stop}")
-        if not proc_ok:
-            corr_failures.append("missing_or_failed_proc_marker")
-        if not serial_ok:
-            corr_failures.append("serial_audit_failed")
-        if not disk_ok:
-            corr_failures.append("disk_audit_failed")
-        if not tcp_ok:
-            corr_failures.append("tcp_peer_failed")
-        if transcript_complete and corr_failures:
-            note_contradiction("TranscriptCompleteButTerminalCorrelationFailed")
+        elif terminal_stop == "host":
+            unavailable.append("HostStoppedQemu")
+        elif terminal_stop != "exit":
+            unavailable.append("MissingOrInvalidStop")
+        elif type(terminal_rc) is not int or terminal_rc < 0:
+            unavailable.append("MissingOrInvalidReturnCode")
+        elif terminal_rc != 0:
+            corr_failures.append("nonzero_exit")
+
+        # An independently retained watchdog decision cannot be overruled
+        # by an asserted clean exit in the post-processor inputs.
+        watchdog = result["terminal_watchdog_state"]
+        if watchdog is not None and terminal_stop == "exit":
+            if not isinstance(watchdog, dict):
+                unavailable.append("InvalidTerminalWatchdogState")
+            elif watchdog.get("stop") in ("deadline", "quiet", "cap"):
+                corr_failures.append("watchdog_stop:" + watchdog["stop"])
+            elif watchdog.get("stop") not in (None, "exit"):
+                unavailable.append("UnconfirmedWatchdogExit")
+            elif "returncode" in watchdog:
+                rc = watchdog["returncode"]
+                if type(rc) is not int or rc < 0:
+                    unavailable.append("UnconfirmedWatchdogExit")
+                elif rc != 0:
+                    corr_failures.append("nonzero_watchdog_exit")
+
+        proc_ok = checked_flag("proc_marker_ok", "missing_or_failed_proc_marker")
+        serial_ok = checked_flag("serial_audit_ok", "serial_audit_failed")
+        disk_ok = checked_flag("disk_audit_ok", "disk_audit_failed")
+        tcp_ok = checked_flag("tcp_peer_ok", "tcp_peer_failed")
+        # A timed-out prefix can identify its last line. Only a complete
+        # transcript presents a claim of completion to check here.
+        if transcript_complete:
+            if corr_failures:
+                note_contradiction("TranscriptCompleteButTerminalCorrelationFailed")
+            for reason in unavailable:
+                note_unresolved(reason)
         result["correlation"] = {
+            "binding_digest": terminal_binding,
             "transcript_complete": transcript_complete,
             "completed_transcript_alone_insufficient": True,
             "proc_marker_ok": proc_ok,
             "serial_audit_ok": serial_ok,
             "disk_audit_ok": disk_ok,
             "tcp_peer_ok": tcp_ok,
-            "disk_before_sha256": correlation.get("disk_before_sha256"),
-            "disk_after_sha256": correlation.get("disk_after_sha256"),
+            "disk_before_sha256": before,
+            "disk_after_sha256": after,
             "terminal_stop": terminal_stop,
             "terminal_returncode": terminal_rc,
             "correlation_failures": corr_failures,
-            "all_correlated_passed": bool(transcript_complete and not corr_failures and terminal_rc == 0),
+            "correlation_unavailable": unavailable,
+            "all_correlated_passed": transcript_complete and not (contradictions or unresolved),
         }
 
     result["contradictions"] = contradictions
@@ -851,6 +926,88 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
                 diag["observed_byte"],
             ))
         self.assertEqual(len(set(snapshots)), 1)
+
+    def test_terminal_correlation_requires_same_attempt_and_typed_evidence(self) -> None:
+        binding = self._binding()
+        expected = self._fixture_output()
+        sample = ConsoleSample(1, 0, binding.expected_handoff + expected, 10, 20, True, {}, binding.binding_digest)
+        flags = ("proc_marker_ok", "serial_audit_ok", "disk_audit_ok", "tcp_peer_ok")
+        evidence = {
+            **dict.fromkeys(flags, True),
+            "binding_digest": binding.binding_digest,
+            "disk_before_sha256": "a" * 64,
+            "disk_after_sha256": "b" * 64,
+            "terminal_stop": "exit",
+            "terminal_returncode": 0,
+        }
+
+        def check(row: dict[str, Any], status: str, *, passed: bool = False,
+                  meta: dict[str, Any] | None = None) -> None:
+            diag = decode_milestone_samples(binding, expected, [sample], correlation=row, capture_meta=meta)
+            self.assertIs(diag["qualifies_deadline_pass"], False)
+            self.assertIs(diag["extends_deadline"], False)
+            self.assertIs(diag["resets_watchdog"], False)
+            self.assertEqual(diag["complete_lines"], 8)
+            self.assertIs(diag["correlation"]["all_correlated_passed"], passed)
+            self.assertEqual(diag["diagnosis_status"], status)
+
+        check(evidence, "observed", passed=True)
+        for field in evidence:
+            with self.subTest(absent=field):
+                check({k: v for k, v in evidence.items() if k != field}, "did-not-run")
+        for field in flags:
+            with self.subTest(failed=field):
+                check(evidence | {field: False}, "contradiction")
+            for value in ("false", 1, None, [], {"ok": True}):
+                with self.subTest(field=field, value=value):
+                    check(evidence | {field: value}, "did-not-run")
+        for field in ("disk_before_sha256", "disk_after_sha256", "binding_digest"):
+            with self.subTest(malformed=field):
+                check(evidence | {field: "x" * 64}, "did-not-run")
+        foreign = self._binding(attempt="run2-x86_64-dev-linux")
+        with self.subTest(attempt=foreign.attempt):
+            check(evidence | {"binding_digest": foreign.binding_digest}, "contradiction")
+        for rc in (False, 0.0, "0", None, -9):
+            with self.subTest(returncode=rc):
+                check(evidence | {"terminal_returncode": rc}, "did-not-run")
+        with self.subTest(returncode=1):
+            check(evidence | {"terminal_returncode": 1}, "contradiction")
+        for stop in ("host", "unknown", None):
+            with self.subTest(unobserved=stop):
+                check(evidence | {"terminal_stop": stop}, "did-not-run")
+        for stop in ("deadline", "quiet", "cap"):
+            with self.subTest(stop=stop):
+                check(evidence | {"terminal_stop": stop, "terminal_returncode": None}, "contradiction")
+                check(evidence, "contradiction", meta={"terminal_watchdog_state": {"stop": stop}})
+        with self.subTest(missing_and_failed=True):
+            check(evidence | {"proc_marker_ok": False, "disk_audit_ok": None}, "contradiction")
+        for meta in (
+            {"file_shrank": True}, {"terminal_watchdog_state": {"returncode": 1}},
+            {"capture_status": "contradiction"},
+        ):
+            with self.subTest(meta=meta):
+                check(evidence, "contradiction", meta=meta)
+        for meta in (
+            {"clock_unordered": True}, {"file_vanished": True},
+            {"capture_status": "did-not-run"}, {"capture_status": "unknown"},
+            {"observer_enabled": "false"}, {"captured_records": 2}, {"unchanged_polls": []},
+            {"total_poll_overhead_ns": False}, {"terminal_watchdog_state": {"returncode": False}},
+            {"terminal_watchdog_state": {"stop": "host"}}, {"truncated": True},
+        ):
+            with self.subTest(meta=meta):
+                check(evidence, "did-not-run", meta=meta)
+        for available, lo, hi in (("false", 1, 2), (True, False, 2), (True, 1, []), (False, None, None)):
+            with self.subTest(available=available, lower=lo, upper=hi):
+                mistimed = ConsoleSample(1, 0, sample.data, lo, hi, available, {}, binding.binding_digest)
+                diag = decode_milestone_samples(binding, expected, [mistimed], correlation=evidence)
+                self.assertEqual(diag["diagnosis_status"], "did-not-run")
+                self.assertIsNone(diag["last_verified_interval_ns"])
+                self.assertIs(diag["correlation"]["all_correlated_passed"], False)
+        for malformed in ("bad", [], True):
+            with self.subTest(malformed=malformed):
+                diag = decode_milestone_samples(binding, expected, [sample], correlation=malformed)
+                self.assertEqual(diag["diagnosis_status"], "did-not-run")
+                self.assertIs(diag["correlation"]["all_correlated_passed"], False)
 
     def test_negative_controls_foreign_duplicate_partial_gap_truncation_vanish_clock_and_off_switch(self) -> None:
         binding = self._binding()

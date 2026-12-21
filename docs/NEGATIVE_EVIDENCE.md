@@ -54,6 +54,18 @@
   on read errors, accept duplicate keys or ignore an x86 granule request.
   Only a missing config selects file-level defaults.
 
+## REL.01 console observation
+
+- C5 / C8 / `fos-55nt7`. At `edf57c3` the diagnostic could pair a
+  complete transcript with another attempt's terminal evidence. It also
+  treated the string `"false"` as success, accepted a boolean exit status
+  as zero and could report agreement after a host interruption. Require
+  a matching attempt, explicit typed checks, both disk digests and a clean
+  exit. Preserve capture failures even without a reason string. In 2,812
+  synthetic terminal controls over two saved consoles, 270 false positives
+  and ten exceptions became refusals. Both valid controls still agreed.
+  These observations grant no guest or deadline credit.
+
 ## First Breath observation
 
 - C5 / C8 / `fos-yhb71`. At `99db044` the Simulated correlator withheld
