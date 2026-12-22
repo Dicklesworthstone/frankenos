@@ -1,5 +1,5 @@
 /** The machine the page boots: what the page says it does, checked on the same files the page serves. */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, ways } from "./attacks";
@@ -10,6 +10,8 @@ import { supply } from "./client/wasi";
 import { queries, songs, tour } from "./programs";
 import { records, session } from "./session";
 
+// Bun allows 5 seconds, which a busy machine can use up.
+setDefaultTimeout(20_000);
 const engine = join(import.meta.dir, "../engine");
 const kernel = await WebAssembly.compile(readFileSync(join(engine, "fos-guest.wasm")));
 const parts = await WebAssembly.compile(readFileSync(join(engine, "fos-web.wasm")));
@@ -40,26 +42,26 @@ test("SQLite answers from the earthquake list, and its database is sound", async
   expect(text).toMatch(/\| ok +\|/);
   expect(text).not.toContain("rror");
   expect(trace.some((t) => t.on === "write")).toBe(true);
-}, 20_000);
+});
 
 test("Lua runs each of the page's examples", async () => {
   const { text, stop } = await run("lua", { args: ["-i"] }, `${songs.map((s) => s.type).join("\n")}\n`);
   expect(stop.filter((s) => !s.includes("loaded_status"))).toEqual([]);
   if (process.env.SHOW) console.log(text);
   for (const s of songs) expect(text).toContain(s.says!);
-}, 20_000);
+});
 
 test("the console's tour works, across a reboot onto the same disk", async () => {
   const { text } = await run("console", { args: ["console"] }, `${tour.map((s) => s.type).join("\n")}\n`);
   if (process.env.SHOW) console.log(text);
   for (const s of tour) expect(text).toContain(s.says!);
-}, 20_000);
+});
 
 test("the same commands leave the same audit log as the recorded x86-64 run", async () => {
   const commands = session.map((s) => s.cmd).filter((c) => !/^(run|witness|atlas)/.test(c));
   const { trace } = await run("console", { args: ["console"] }, `${commands.join("\n")}\n`);
   expect(entries(trace).map((e) => e.hash)).toEqual(records.filter((r) => r.kind === 2).map((r) => r.hash));
-}, 20_000);
+});
 
 test("one flipped bit anywhere in a program keeps it from starting", async () => {
   const size = disk("lab")[0].bytes;
@@ -69,7 +71,7 @@ test("one flipped bit anywhere in a program keeps it from starting", async () =>
     expect(stop).toEqual([byte < 64 ? "reason=loaded_elf" : "reason=loaded_digest"]);
     expect(text).toBe("");
   }
-}, 20_000);
+});
 
 describe("the attacks on the page", () => {
   const each = async (id: string, ruled = true) => {

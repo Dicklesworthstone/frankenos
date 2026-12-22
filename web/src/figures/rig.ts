@@ -1,7 +1,9 @@
 /** The kernel, running in this tab: a console to type at, and the machine around it. */
+import { painted } from "../client/editor";
 import type { Setup, Trace } from "../client/guest";
 import { about, boot, earthquakes, entries, prepare, publish, type Entry, type Program, type Running } from "../client/machine";
 import { blockOf, callName, errorName, refused, WORK, workOf } from "../client/outcome";
+import { paint, type Language } from "../highlight";
 import type { Line } from "../programs";
 import { room } from "../scene/room";
 import { $, $$, embedded, esc, fmt, onShow, reduced, seg, sleep } from "./lib";
@@ -14,6 +16,8 @@ export interface Shelf {
   lines: Line[];
   setup: Setup;
 }
+/** What is typed at each program. */
+const WRITTEN: Partial<Record<Program, Language>> = { sqlite: "sql", lua: "lua" };
 
 export default async function rig(root: HTMLElement) {
   const shelf = embedded<Record<string, Shelf>>(root, "programs");
@@ -166,6 +170,12 @@ export default async function rig(root: HTMLElement) {
 
   /* ---------- The console ---------- */
   let name = "sqlite" as Program;
+  const language = () => WRITTEN[name] ?? "sh";
+  const recolour = painted(input, language);
+  function write(line: string) {
+    input.value = line;
+    recolour();
+  }
   let running: Running | undefined;
   let turn = 0;
   let tail: Text | undefined;
@@ -173,11 +183,11 @@ export default async function rig(root: HTMLElement) {
   /** Characters of one program's output that stay on the screen. */
   const KEPT = 40_000;
   const down = () => (screen.scrollTop = screen.scrollHeight);
-  function print(text: string, kind = "") {
+  function print(text: string, kind = "", html = esc(text)) {
     if (kind) {
       const line = document.createElement("p");
       line.className = kind;
-      line.textContent = text;
+      line.innerHTML = html;
       screen.append(line);
       tail = undefined;
     } else {
@@ -215,7 +225,8 @@ export default async function rig(root: HTMLElement) {
   const idle = () => new Promise<void>((resolve) => (busy ? waiters.push(resolve) : resolve()));
   function enter(line: string) {
     if (!running || busy) return;
-    print(`${prompt.textContent} ${line}`, "typed");
+    const mark = prompt.textContent!;
+    print(`${mark} ${line}`, "typed", `<b>${esc(mark)}</b> ${paint(line, language())}`);
     settle(false);
     running.type(`${line}\n`);
   }
@@ -230,17 +241,17 @@ export default async function rig(root: HTMLElement) {
     if (lost()) return false;
     typing = true;
     for (let i = 0; i <= line.length && !reduced; i += Math.max(1, Math.ceil(line.length / 26))) {
-      input.value = line.slice(0, i);
+      write(line.slice(0, i));
       await sleep(14);
       if (lost()) return false;
     }
     typing = false;
-    input.value = "";
+    write("");
     enter(line);
     return true;
   }
   const takeOver = (clear: boolean) => {
-    if (typing && clear) input.value = "";
+    if (typing && clear) write("");
     typing = false;
     hand++;
   };
@@ -268,7 +279,7 @@ export default async function rig(root: HTMLElement) {
     ticker.replaceChildren();
     screen.replaceChildren();
     tail = undefined;
-    input.value = "";
+    write("");
     typing = false;
     busy = true;
     form.dataset.busy = "";
@@ -328,7 +339,7 @@ export default async function rig(root: HTMLElement) {
     e.preventDefault();
     const line = input.value;
     if (busy || typing || !line.trim()) return;
-    input.value = "";
+    write("");
     enter(line);
   });
   screen.addEventListener("click", () => {

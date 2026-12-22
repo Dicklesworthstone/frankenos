@@ -1,5 +1,6 @@
 /** 10. What runs today, the six milestones, and how to join in. */
 import { gateWork } from "../facts";
+import { paint } from "../highlight";
 import { icon, type Icon } from "../icons";
 import { escape, repo } from "../layout";
 import { copy, figure, type Chapter } from "../parts";
@@ -81,7 +82,7 @@ const story: [glyph: Icon, text: string][] = [
   ["stop", "The parent cancels just as the helper commits"],
   ["search", "The trace shows who won, who paid, and what happens to a stale handle"],
 ];
-const tryit = `<div class="tryit reveal"><div class="shell"><div class="pane-head"><p class="micro">needs git and rustup</p><button type="button" class="copybtn" data-copy="${escape(lab.join("\n"))}">Copy</button></div><pre tabindex="0">${lab.map((l) => `<span>${escape(l)}</span>`).join("\n")}</pre></div><ol class="story">${story.map(([g, t]) => `<li>${icon(g)}<span>${escape(t)}</span></li>`).join("")}</ol></div>`;
+const tryit = `<div class="tryit reveal"><div class="shell"><div class="pane-head"><p class="micro">needs git and rustup</p><button type="button" class="copybtn" data-copy="${escape(lab.join("\n"))}">Copy</button></div><pre tabindex="0">${lab.map((l) => `<span>${paint(l, "sh")}</span>`).join("\n")}</pre></div><ol class="story">${story.map(([g, t]) => `<li>${icon(g)}<span>${escape(t)}</span></li>`).join("")}</ol></div>`;
 
 const faq: [q: string, a: string][] = [
   ["Is the demo on this page real?", `Yes. The kernel under SQLite, Lua and the attacks is the one in the repository, compiled to WebAssembly. The processor, disk and network card beneath it are [simulated in Rust](${repo}/tree/main/web/engine). Nothing is sent to a server.`],

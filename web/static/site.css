@@ -243,6 +243,33 @@ code {
   font-family: var(--mono);
   font-size: 0.9em;
 }
+/* The font would join two dashes into one long one. Every `font` shorthand would switch that on again. */
+:is(code, pre, textarea, input, .ink, .typed) {
+  font-variant-ligatures: none !important;
+}
+/* The colours of code (src/highlight.ts), everywhere on the site. */
+.tk-c {
+  color: #a39587;
+}
+.tk-s {
+  color: #f5d58f;
+}
+.tk-n {
+  color: #c9b6ff;
+}
+.tk-k {
+  color: #ff9b85;
+}
+.tk-t,
+.tk-a {
+  color: #8fd6fb;
+}
+.tk-f {
+  color: #8ce8d2;
+}
+.tk-p {
+  color: #aa9d92;
+}
 
 /* ---------- Buttons ---------- */
 .btn {
@@ -1439,18 +1466,6 @@ a.tag:hover {
 .code {
   position: relative;
   max-width: none !important;
-}
-.tk-c {
-  color: #9b8d7f;
-}
-.tk-s {
-  color: #ffe3a3;
-}
-.tk-n {
-  color: #8fd6fb;
-}
-.tk-k {
-  color: #ffb3a0;
 }
 .code .copy {
   position: absolute;

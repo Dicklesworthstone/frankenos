@@ -33,6 +33,7 @@ The pictures need Chrome. Build again after either, because pages link to pictur
 | The opening | `src/home.ts`, `src/figures/machine.ts`, and `src/scene/world.ts` for the 3D scene |
 | A section's one-line summary | `src/cards.ts`, used by its page, the library and its link preview |
 | Plan pages | `src/plan.ts` reads the plan, `src/reader.ts` lays it out |
+| The colours of code | `src/highlight.ts`, for the build and the editors alike; `src/client/editor.ts` paints a field as someone types. The build stops at a block without colour |
 | Styles | `static/site.css` for all pages, `static/home.css` for the home page |
 
 Numbers on the page (packages in the boot image, crates and their sizes, unsafe sites, answered system calls, closed tasks) come from the repository at build time through `src/facts.ts`. The build fails if a source it reads has moved, or if a third-party package reaches the boot image.

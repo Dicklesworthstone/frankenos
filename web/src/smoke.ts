@@ -297,6 +297,67 @@ const checks: Record<string, () => Promise<void>> = {
     await f.locator('[data-do="reset"]').click();
     await until(page, ".nerve-out code", /^fos lease acquire/);
   },
+  async code() {
+    // Whatever is typed is painted at once, and the painted copy moves with the field.
+    for (const phone of [false, true]) {
+      const page = await visit("/", phone);
+      const typed = `local x = "a" -- b\n`.repeat(60) + `print(${"1, ".repeat(80)}2)`;
+      for (const name of ["lab", "tools", "rig"]) {
+        const f = await figure(page, name);
+        if (name === "rig") {
+          await until(page, "[data-screen]", /0 to 360 degrees east/);
+          await page.waitForSelector(".rig-term form:not([data-busy])");
+        }
+        const box = f.locator(".editor[data-painted]");
+        const field = box.locator("textarea, input");
+        const line = name === "rig" ? "SELECT mag FROM quakes WHERE place LIKE \u0027%a<b%\u0027 ".repeat(6) : typed;
+        await field.fill(line);
+        assert.equal(await box.locator(".ink").textContent(), line, `${name} shows another text than it holds.`);
+        assert.ok((await box.locator(".ink [class^=tk-]").count()) > 5, `${name} is not coloured.`);
+        /** How far the field has scrolled, once it and its colours agree on that. */
+        const together = async () => {
+          const scrolled = await page.waitForFunction((el) => {
+            const field = el as HTMLInputElement;
+            const m = new DOMMatrix(getComputedStyle(field.parentElement!.querySelector(".ink > span")!).transform);
+            return Math.abs(field.scrollLeft + m.e) < 1 && Math.abs(field.scrollTop + m.f) < 1 && [field.scrollLeft, field.scrollTop];
+          }, await field.elementHandle(), { timeout: 3000 }).catch(() => assert.fail(`${name} leaves its colours behind.`));
+          return (await scrolled.jsonValue()) as number[];
+        };
+        await field.evaluate((el) => el.scrollTo(0, 0));
+        assert.deepEqual(await together(), [0, 0]);
+        await field.evaluate((el) => el.scrollTo(90, 200));
+        assert.ok((await together())[0]! > 80, `${name} did not scroll.`);
+        if (phone) continue;
+        // With the pointer alone, and the keyboard elsewhere.
+        await field.evaluate((el: HTMLElement) => (el.blur(), el.scrollTo(0, 0)));
+        await field.hover();
+        await page.mouse.wheel(70, 0);
+        await page.waitForFunction((el) => (el as HTMLElement).scrollLeft > 50, await field.elementHandle());
+        await together();
+      }
+      const plan = await visit("/plan/appendix-d/", phone);
+      const blocks = await plan.locator(".code pre").evaluateAll((all) => all.map((el) => el.querySelectorAll("[class^=tk-]").length));
+      assert.ok(blocks.length > 5 && blocks.every((n) => n > 5), `The colours of the plan: ${blocks}`);
+      await page.context().close();
+      await plan.context().close();
+    }
+    const page = await visit("/");
+    const ways = await figure(page, "ways");
+    assert.ok((await ways.locator(".way-code [class^=tk-]").count()) > 2);
+    const tools = await figure(page, "tools");
+    for (const v of ["mcp", "cli", "rust"]) {
+      await tools.locator(`[data-v="${v}"]`).click();
+      await page.waitForFunction(() => document.querySelectorAll(".nerve-out [class^=tk-]").length > 30);
+    }
+    await figure(page, "rig");
+    await page.waitForSelector('[data-screen] .typed .tk-k');
+    // Colours split a word into parts, and the search has to find it whole.
+    const found = await page.evaluate(async () => {
+      const search = await import(new URL("/pagefind/pagefind.js", location.href).href);
+      return Promise.all(["idempotency_key", "LEASE_HELD", "rel_path"].map(async (q) => (await search.search(`"${q}"`)).results.length));
+    });
+    assert.ok(found.every((n) => n > 0), `The search found ${found}.`);
+  },
   async proof() {
     const page = await visit("/");
     const f = await figure(page, "proof");

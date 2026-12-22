@@ -1,5 +1,6 @@
 /** Attacks on the running kernel. The visitor picks one, or rewrites it, and sees how far each attempt got. */
 import { attacks, leaked, setup, type Attack } from "../attacks";
+import { painted } from "../client/editor";
 import { entries, publish, run } from "../client/machine";
 import { attempts, type Attempt } from "../client/outcome";
 import { $, $$, esc, fmt, onShow } from "./lib";
@@ -34,11 +35,13 @@ export default function lab(root: HTMLElement) {
   let now = attacks[0]!;
   let ruled = true;
   let current: AbortController | undefined;
+  const colour = painted(editor, () => "lua");
 
   function choose(a: Attack) {
     now = a;
     ruled = true;
     editor.value = scripts.get(a.id)!;
+    colour();
     for (const p of picks) p.setAttribute("aria-pressed", String(p.dataset.attack === a.id));
     $(root, "[data-rule-name]").textContent = a.rule[0];
     $(root, "[data-rule-text]").textContent = a.rule[1];
@@ -104,6 +107,7 @@ export default function lab(root: HTMLElement) {
   reset.addEventListener("click", () => {
     scripts.set(now.id, now.script);
     editor.value = now.script;
+    colour();
     paint();
     void fire();
   });

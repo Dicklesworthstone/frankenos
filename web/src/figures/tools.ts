@@ -1,5 +1,7 @@
 /** The interface compiler, run on whatever is in the box. */
+import { painted } from "../client/editor";
 import { call } from "../client/engine";
+import { paint as colour, type Language } from "../highlight";
 import { $, esc, fmt, latest, seg } from "./lib";
 
 interface Reply {
@@ -19,6 +21,7 @@ export default async function tools(root: HTMLElement) {
   const size = $(root, "[data-size]");
   const original = input.value;
   const newest = latest();
+  const repaint = painted(input, () => "nerve");
   let reply: Reply = {};
   let timer = 0;
 
@@ -46,14 +49,14 @@ export default async function tools(root: HTMLElement) {
     }
     if (!reply.files) return;
     const files = reply.files;
-    const text =
+    const [text, language]: [string, Language] =
       out.value === "mcp"
-        ? JSON.stringify((JSON.parse(files["mcp_tools.json"]!) as { tools: unknown }).tools, null, 2)
+        ? [JSON.stringify((JSON.parse(files["mcp_tools.json"]!) as { tools: unknown }).tools, null, 2), "json"]
         : out.value === "cli"
-          ? usage(files["cli_surface.json"]!)
-          : files["ipc_binding.rs"]!;
+          ? [usage(files["cli_surface.json"]!), "usage"]
+          : [files["ipc_binding.rs"]!, "rust"];
     size.textContent = `${fmt(text.split("\n").length)} lines`;
-    code.textContent = text;
+    code.innerHTML = colour(text, language);
   }
   const out = seg(root, "out", () => {
     paint();
@@ -71,10 +74,12 @@ export default async function tools(root: HTMLElement) {
   $(root, '[data-do="break"]').addEventListener("click", () => {
     // Every method has to say how hard its effect is to undo.
     input.value = original.replace(/\n +effect R1;/, "");
+    repaint();
     void compile();
   });
   $(root, '[data-do="reset"]').addEventListener("click", () => {
     input.value = original;
+    repaint();
     void compile();
   });
   await compile();

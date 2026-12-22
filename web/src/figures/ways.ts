@@ -2,6 +2,7 @@
 import { attacks, HELPERS, setup, ways as all } from "../attacks";
 import { prepare, run, whole } from "../client/machine";
 import { attempts, lastError } from "../client/outcome";
+import { paint } from "../highlight";
 import { $, $$, fmt, onShow, reduced, sleep } from "./lib";
 
 /** Machines that run side by side. */
@@ -22,9 +23,12 @@ export default function ways(root: HTMLElement) {
     held.textContent = String(ended.size - lost);
     out.textContent = String(lost);
   };
+  /** A line for each statement. What follows `=`, a comma or `then` belongs to the one before. */
+  const lines = (script: string) =>
+    script.replaceAll(/(\S+) (?=local |sys\.|send\(|wait\(|if |for |os\.)/g, (all, before: string) => (/[=,({]$|^(?:then|do|and|or)$/.test(before) ? all : `${before}\n`));
   const show = (tile: HTMLButtonElement) => {
     for (const t of tiles) t.toggleAttribute("data-at", t === tile);
-    code.textContent = all[tile.dataset.way!]!.replaceAll(/ (?=local |sys\.|send\(|wait\(|if |for |os\.)/g, "\n");
+    code.innerHTML = paint(lines(all[tile.dataset.way!]!), "lua");
   };
   async function attempt(tile: HTMLButtonElement) {
     const name = tile.dataset.way!;

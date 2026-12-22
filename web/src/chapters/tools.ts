@@ -4,7 +4,7 @@ import { escape } from "../layout";
 import { button, figure, seg, type Chapter } from "../parts";
 import { ref } from "../plan";
 
-const nerve = `<div class="nerve"><div class="nerve-in"><div class="pane-head"><p class="micro">lease.nerve</p><div class="btnrow">${button("Break it", 'data-do="break"')}${button("Reset", 'data-do="reset"', "redo")}</div></div><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Interface definition">${escape(lease)}</textarea></div><div class="nerve-out"><div class="pane-head">${seg("out", "Generated file", [["mcp", "MCP tools"], ["cli", "Commands"], ["rust", "Rust"]])}<p class="micro" data-size></p></div><pre tabindex="0" aria-label="Generated output"><code></code></pre></div></div>`;
+const nerve = `<div class="nerve"><div class="nerve-in"><div class="pane-head"><p class="micro">lease.nerve</p><div class="btnrow">${button("Break it", 'data-do="break"')}${button("Reset", 'data-do="reset"', "redo")}</div></div><div class="editor"><textarea spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="Interface definition">${escape(lease)}</textarea></div></div><div class="nerve-out"><div class="pane-head">${seg("out", "Generated file", [["mcp", "MCP tools"], ["cli", "Commands"], ["rust", "Rust"]])}<p class="micro" data-size></p></div><pre tabindex="0" aria-label="Generated output"><code></code></pre></div></div>`;
 
 /** What an agent should do, by code. The codes and their names come from the plan's appendix D.2. */
 const DO: [what: string, tone: string, next: Record<number, string>][] = [

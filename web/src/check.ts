@@ -14,13 +14,28 @@ assert(
 
 const pages = new Map<string, { links: Set<string>; ids: Set<string> }>();
 let indexed = 0;
+let coloured = 0;
 for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
   const url = "/" + path.replace(/index\.html$/, "");
   const links = new Set<string>();
   const ids = new Set<string>();
   const meta = new Map<string, string>();
   let titles = 0;
+  const blocks: { text: string; colours: number }[] = [];
   await new HTMLRewriter()
+    .on("pre", {
+      element() {
+        blocks.push({ text: "", colours: 0 });
+      },
+      text(part) {
+        blocks.at(-1)!.text += part.text;
+      },
+    })
+    .on("pre span", {
+      element(el) {
+        if (/^tk-[a-z]$/.test(el.getAttribute("class") ?? "")) blocks.at(-1)!.colours++;
+      },
+    })
     .on("[id]", {
       element(el) {
         const id = el.getAttribute("id")!;
@@ -51,6 +66,11 @@ for (const path of new Bun.Glob("**/*.html").scanSync({ cwd: out })) {
     .transform(new Response(Bun.file(join(out, path))))
     .text();
   assert.equal(titles, 1, `${url} needs one document title.`);
+  // The empty ones are filled, in colour, by the scripts of their figures.
+  for (const b of blocks.filter((b) => b.text.trim())) {
+    assert(b.colours, `${url} shows code without colour: ${b.text.trim().slice(0, 60)}`);
+    coloured++;
+  }
   for (const key of ["og:image", "twitter:image"]) {
     const card = meta.get(key) ?? "";
     assert(card.startsWith(`${origin}/media/share/`) && /\?v=\w+$/.test(card), `${url} has no ${key}. Run \`bun run share\`.`);
@@ -73,4 +93,5 @@ for (const [from, { links }] of pages)
   }
 const search = JSON.parse(readFileSync(join(out, "pagefind/pagefind-entry.json"), "utf8"));
 assert.equal(search.languages.en.page_count, indexed, "Search missed some sections.");
-console.log(`Checked ${pages.size} pages, ${checked} internal links and ${indexed} searchable sections.`);
+assert(coloured > 10, `Only ${coloured} blocks of code were found.`);
+console.log(`Checked ${pages.size} pages, ${checked} internal links, ${indexed} searchable sections and ${coloured} blocks of code.`);

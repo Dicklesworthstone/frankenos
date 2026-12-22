@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import MarkdownIt from "markdown-it";
+import { guess, inline, named, paint } from "./highlight";
 import { escape, repo } from "./layout";
 
 type Token = ReturnType<typeof md.parse>[number];
@@ -219,8 +220,10 @@ rules.code_inline = (ts, i, _, env) => {
   const s = ts[i]!.content;
   const tag = s.match(/^\[(OBSERVED|REPORTED|TARGET|HYPOTHESIS|OPEN)\b(.*)\]$/);
   if (tag) return chip(tag[1]!, tag[1]! + tag[2]!);
-  const html = `<code>${escape(s)}</code>`;
-  return !env.links && !env.heading && definitions.has(s) ? idLink(s, html, env) : html;
+  // A link keeps the colour of links.
+  const linked = !env.links && !env.heading && definitions.has(s);
+  const html = `<code>${linked || env.links ? escape(s) : inline(s)}</code>`;
+  return linked ? idLink(s, html, env) : html;
 };
 rules.link_open = (ts, i, options, env, self) => {
   env.links = (env.links ?? 0) + 1;
@@ -252,29 +255,9 @@ rules.table_open = (ts, i) => {
 };
 rules.table_close = () => "</table></div></div>\n";
 
-const KEYWORDS: Record<string, string> = {
-  rust: "pub|fn|struct|enum|impl|trait|for|let|mut|const|type|use|where|match|if|else|return|self|Self|mod|crate|as|in|ref|move|dyn|static|loop|while|unsafe|async|await",
-  nerve: "interface|service|method|record|error|enum|effect|requires|idempotency|key|dry_run|errors|tier|Option|page",
-};
-/** Comments, strings, numbers and keywords. Enough to read by, and it never changes the text. */
-export function paint(code: string, lang: string) {
-  const kind = /^(rust|rs)$/.test(lang) ? "rust" : lang;
-  const comment = /^(rust|nerve|jsonc)$/.test(kind) ? "//[^\\n]*" : /^(sh|bash|toml|yaml|python|py)$/.test(kind) ? "#[^\\n]*" : "(?!)";
-  if (!kind || /^(text|txt|ebnf)$/.test(kind)) return escape(code);
-  const words = KEYWORDS[kind];
-  const re = new RegExp(`(${comment})|("(?:\\\\.|[^"\\\\\\n])*")|(\\b\\d[\\d_.]*(?:e-?\\d+)?\\b)${words ? `|\\b(${words})\\b` : ""}`, "g");
-  let out = "";
-  let last = 0;
-  for (const m of code.matchAll(re)) {
-    out += escape(code.slice(last, m.index));
-    out += `<span class="tk-${m[1] ? "c" : m[2] ? "s" : m[3] ? "n" : "k"}">${escape(m[0])}</span>`;
-    last = m.index + m[0].length;
-  }
-  return out + escape(code.slice(last));
-}
 rules.fence = rules.code_block = (ts, i) => {
   const t = ts[i]!;
-  const lang = (t.info ?? "").trim().split(/\s+/)[0] ?? "";
+  const lang = named((t.info ?? "").trim().split(/\s+/)[0] ?? "") ?? guess(t.content);
   return `<div class="code wide"><button type="button" class="copy" data-pagefind-ignore hidden>Copy</button><pre tabindex="0"><code>${paint(t.content, lang)}</code></pre></div>\n`;
 };
 

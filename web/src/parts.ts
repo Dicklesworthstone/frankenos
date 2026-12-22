@@ -1,3 +1,4 @@
+import { inline } from "./highlight";
 import { icon, type Icon } from "./icons";
 import { escape } from "./layout";
 
@@ -6,10 +7,16 @@ export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="
 
 /** Inline copy: `code`, **bold** and [links](url). */
 export const copy = (s: string) =>
-  escape(s)
-    .replace(/`(.+?)`/g, "<code>$1</code>")
-    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-    .replace(/\[(.+?)\]\((.+?)\)/g, (_, text, to) => `<a class="txt" href="${to}">${text}</a>`);
+  s
+    .split(/`(.+?)`/)
+    .map((part, i) =>
+      i % 2
+        ? `<code>${inline(part)}</code>`
+        : escape(part)
+            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+            .replace(/\[(.+?)\]\((.+?)\)/g, (_, text, to) => `<a class="txt" href="${to}">${text}</a>`),
+    )
+    .join("");
 
 /** How a figure knows what it shows. */
 export type Evidence = "live" | "recorded" | "registry" | "design";

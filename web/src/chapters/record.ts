@@ -1,4 +1,5 @@
 /** 07. The audit log the visitor's own programs left, and one session with the same log on two processors. */
+import { paint } from "../highlight";
 import { button, embed, figure, notes, type Chapter } from "../parts";
 import { escape } from "../layout";
 import { ref } from "../plan";
@@ -13,7 +14,7 @@ const chain = `<p class="micro chain-from" data-from>From a console session on $
 /** What the page types, and the records that both machines write for it. The last record is Atlas's own query. */
 const compared = records.filter((r) => r.kind === 2);
 const commands = session.map((s) => s.cmd).filter((c) => !/^(run|witness|atlas)/.test(c));
-const twice = `<div class="twice"><div class="twice-ends"><p><b>x86-64</b><span>QEMU, ${run.date}</span></p><p class="twice-typed">${commands.map((c) => `<code>${escape(c)}</code>`).join("")}</p><p><b>Arm64</b><span>this tab, just now</span></p></div><ol>${compared
+const twice = `<div class="twice"><div class="twice-ends"><p><b>x86-64</b><span>QEMU, ${run.date}</span></p><p class="twice-typed">${commands.map((c) => `<code>${paint(c, "sh")}</code>`).join("")}</p><p><b>Arm64</b><span>this tab, just now</span></p></div><ol>${compared
   .map((r) => `<li data-row><code>${r.hash}</code><span><b>${escape(r.what)}</b><i aria-hidden="true"></i></span><code class="mine">················</code></li>`)
   .join("")}</ol><div class="chain-foot">${button("Run it again", 'data-do="run"', "redo")}<p data-say aria-live="polite">The page types the same commands at its own kernel.</p></div></div>${embed("session", { commands, records: compared })}`;
 

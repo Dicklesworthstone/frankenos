@@ -1308,16 +1308,27 @@ small {
   font: 500 0.84rem/1.4 var(--mono);
   cursor: text;
 }
-.rig-term label span {
+.rig-term [data-prompt],
+.screen .typed b {
+  font-weight: inherit;
   color: var(--tone);
 }
-.rig-term input {
+.rig-term .editor {
   flex: 1;
   min-width: 0;
+}
+.rig-term .ink {
+  display: flex;
+  align-items: center;
+}
+.rig-term :is(input, .ink) {
+  width: 100%;
   min-height: 3rem;
+  padding: 0;
   border: 0;
   background: none;
   font: inherit;
+  letter-spacing: 0;
   /* Below 16px, Safari zooms the page when the box takes focus. */
   font-size: 16px;
   color: #fff;
@@ -1330,7 +1341,7 @@ small {
   box-shadow: inset 0 0 0 1.5px rgb(var(--wash) / 0.7);
   background: rgb(var(--wash) / 0.05);
 }
-.rig-term [data-busy] label span {
+.rig-term [data-busy] [data-prompt] {
   opacity: 0.4;
 }
 .rig-term .chips {
@@ -1414,7 +1425,7 @@ small {
     height: auto;
     min-height: 0;
   }
-  .rig-term input {
+  .rig-term :is(input, .ink) {
     font-size: 0.84rem;
   }
   .rig-term .chips {
@@ -1507,10 +1518,51 @@ small {
   border-block: 1px solid var(--line);
   background: #080607;
 }
+/* A field with coloured code (src/client/editor.ts). The painted copy lies under the field, letter under
+   letter, so whatever sets the type of one has to set the other. */
+.editor {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.editor > .ink[aria-hidden] {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  letter-spacing: 0;
+  word-spacing: 0;
+  text-indent: 0;
+  white-space: pre;
+  color: #efe6dc;
+  pointer-events: none;
+}
+/* A block, because a transform does nothing to an inline box. */
+.editor > .ink > span {
+  display: block;
+}
+.editor > :is(textarea, input) {
+  position: relative;
+}
+.editor[data-painted] > :is(textarea, input) {
+  background: none;
+  color: transparent;
+  caret-color: var(--tone);
+}
+@media (forced-colors: active) {
+  .editor > .ink[aria-hidden] {
+    display: none;
+  }
+  .editor[data-painted] > :is(textarea, input) {
+    color: FieldText;
+  }
+}
 .lab-code .pane-head {
   padding-inline: 1rem 0.7rem;
 }
-.lab-code textarea {
+.lab-code .editor {
+  flex: 1;
+}
+.lab-code :is(textarea, .ink) {
   flex: 1;
   width: 100%;
   min-height: 23rem;
@@ -1788,7 +1840,7 @@ small {
   .lab-picks b {
     font-size: 0.84rem;
   }
-  .lab-code textarea {
+  .lab-code :is(textarea, .ink) {
     font-size: 16px;
     line-height: 1.5;
   }
@@ -1812,7 +1864,7 @@ small {
     border-block: 0;
     border-inline: 1px solid var(--line);
   }
-  .lab-code textarea {
+  .lab-code :is(textarea, .ink) {
     min-height: 31rem;
   }
 }
@@ -4287,7 +4339,7 @@ small {
   text-transform: none;
   font-size: 0.78rem;
 }
-.nerve textarea,
+.nerve :is(textarea, .ink),
 .nerve pre {
   width: 100%;
   height: 21rem;
@@ -4316,7 +4368,7 @@ small {
   background: #0a0d10;
   color: #c4e4f5;
 }
-.fig-tools :is(textarea, pre) {
+.fig-tools :is(textarea, .ink, pre) {
   border-radius: 0 0 1.3rem 1.3rem;
 }
 [data-bad] .nerve-out pre {
@@ -4331,11 +4383,11 @@ small {
   .nerve-out {
     border-left: 1px solid var(--line);
   }
-  .nerve textarea,
+  .nerve :is(textarea, .ink),
   .nerve pre {
     height: 30rem;
   }
-  .nerve textarea {
+  .nerve :is(textarea, .ink) {
     border-radius: 0 0 0 1.3rem;
   }
   .nerve pre {
@@ -4346,7 +4398,7 @@ small {
   .nerve-out {
     border-top: 1px solid var(--line-2);
   }
-  .nerve textarea {
+  .nerve :is(textarea, .ink) {
     border-radius: 0;
     font-size: 16px;
   }
@@ -4943,7 +4995,7 @@ small {
   font: 400 0.88rem/2 var(--mono);
   color: #fff;
 }
-.shell pre span::before {
+.shell pre > span::before {
   content: "$ ";
   color: var(--tone);
 }

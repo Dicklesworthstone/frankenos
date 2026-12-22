@@ -1,5 +1,5 @@
 /** What the page says about FrankenOS, checked against the engine it ships. */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ask, type KernelOp, type Step } from "./client/engine";
@@ -7,6 +7,8 @@ import { BUDGET, Machine } from "./driver";
 import { records } from "./session";
 import { treemap } from "./treemap";
 
+// Bun allows 5 seconds, which a busy machine can use up.
+setDefaultTimeout(20_000);
 const root = join(import.meta.dir, "..");
 const engine = await WebAssembly.compile(readFileSync(join(root, "engine/fos-web.wasm")));
 const kernel = async (grant: number, ops: KernelOp[]) =>
