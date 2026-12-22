@@ -326,6 +326,15 @@ last_pass_date = "2026-12-16"
 reason = "Dual-ISA QEMU context-switch/trap E2E; scheduled bi-weekly alongside Frame lanes."
 
 [[scripts]]
+path = "scripts/test_frm09_e2e.py"
+disposition = "scheduled"
+owner = "FRM.09"
+cadence_days = 14
+last_pass_commit = "31aad5ea04bff3b76cad8320d6b41c20be60a356"
+last_pass_date = "2026-12-22"
+reason = "FRM.09 IOMMU/DMA/IRTE/quarantine contract E2E; scheduled bi-weekly alongside Frame lanes (native QEMU IOMMU remains did-not-run)."
+
+[[scripts]]
 path = "scripts/test_frm10_e2e.py"
 disposition = "scheduled"
 owner = "FRM.10"
