@@ -198,8 +198,8 @@ PROGRAM_OUTPUT = (
     + b"heap sum=134209536 monotonic=true\n"
     + big_line()
     + f'own file: {json.dumps([PROGRAM_PATH.rpartition("/")[2]])} magic={list(MAGIC)} whole=true\n'.encode("ascii")
-    # fos-mgrdz: the program's sleep of a second, as `tcp_peer` timed it and as the guest did.
-    + f'tcp: "{len(TCP_UPLOAD)} bytes slept=1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
+    # fos-mgrdz: the program's clock over a sleep of a second, as `tcp_peer` and the guest saw it.
+    + f'tcp: "{len(TCP_UPLOAD)} bytes clock=true {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
     + b'slept=1 closed="connection refused" denied="permission denied"\n'
     # fos-tak1: the same file twice as a child, from `posix_spawn` and from `fork`.
     + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n')
@@ -294,28 +294,52 @@ def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TC
     return before[:at] + log + before[at + len(log):]
 
 
+def clock_kept(began: int, ended: int, asked: int, told: int, reading: int) -> bool:
+    """Whether the program slept its second and its clock ran as fast as this one, to one part in 100.
+
+    The times are nanoseconds of this side's clock, from the moment it let the program start: the
+    marks of the sleep's start and end as they came, the question, and the program's own reading from
+    start to question as that came. The start lies before `began` and the question after `asked`, so
+    the reading covers at least the time between these two. It covers at most all the time to `told`.
+    A host that stops the guest for a while only moves the two limits apart. A limit on the time
+    itself fails then, with nothing wrong in the guest."""
+    return ended >= 1_000_000_000 and (asked - began) * 99 <= reading * 100 <= told * 101
+
+
 def tcp_peer(directory: Path | None = None, binding: str | None = None) -> int:
     """One connection, on standard input and output: let the sender's window fill, say when all has
-    come, and time the sender's sleep from there to the end of its stream. Answer in two parts with
-    the count, the whole seconds it slept and the digest of what came."""
+    come, and take the times of `clock_kept` up to the end of the stream. Answer in two parts with
+    the count, the word on the clock and the digest of what came."""
+    def take(size: int) -> tuple[bytes, int]:
+        data = b""
+        while len(data) < size and (piece := os.read(0, min(4096, size - len(data)))):
+            data += piece
+        return data, time.monotonic_ns()
+
     time.sleep(1.0)
-    count, digest, told = 0, hashlib.sha256(), 0.0
-    while piece := os.read(0, 4096):
-        count += len(piece)
-        digest.update(piece)
-        if count >= len(TCP_UPLOAD) and not told:
-            told = time.monotonic()
-            os.write(1, b".")
-    slept = int(time.monotonic() - told)
-    os.write(1, f"{count} bytes slept={slept} ".encode("ascii"))
+    upload = take(len(TCP_UPLOAD))[0]
+    start = time.monotonic_ns()
+    os.write(1, b".")
+    marks, times = b"", []
+    for _ in range(2):
+        mark, at = take(1)
+        marks += mark
+        times.append(at - start)
+    times.append(time.monotonic_ns() - start)
+    os.write(1, b".")
+    reading, at = take(8)
+    times += [at - start, int.from_bytes(reading, "little")]
+    whole = marks == b"<>" and len(reading) == 8 and not take(1)[0]
+    digest = hashlib.sha256(upload).hexdigest()
+    os.write(1, f"{len(upload)} bytes clock={str(whole and clock_kept(*times)).lower()} ".encode("ascii"))
     time.sleep(0.3)
-    sent = os.write(1, digest.hexdigest().encode("ascii"))
-    if directory is not None and sent == 64:
+    sent = os.write(1, digest.encode("ascii"))
+    if directory is not None and whole and sent == 64:
         # Never feed the receipt to the guest. One separate file per connection
         # makes a second completed exchange detectable without overwriting one.
         try:
             with (directory / f"tcp-{uuid.uuid4().hex}.obs").open("xb") as f:
-                f.write(f"{binding} {count} {slept} {digest.hexdigest()}\n".encode("ascii"))
+                f.write(f"{binding} {len(upload)} {digest} {' '.join(map(str, times))}\n".encode("ascii"))
         except OSError:
             pass  # The parent will withhold the diagnostic if the observation is missing.
     return 0
@@ -334,8 +358,12 @@ def peer_observation(directory: Path, binding: str) -> bool | None:
             value = f.read(256)
     except OSError:
         return None
-    expected = f"{binding} {len(TCP_UPLOAD)} 1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}\n".encode("ascii")
-    return value == expected if value.endswith(b"\n") else None
+    if not value.endswith(b"\n"):
+        return None
+    head = f"{binding} {len(TCP_UPLOAD)} {hashlib.sha256(TCP_UPLOAD).hexdigest()} ".encode("ascii")
+    times = value[len(head):-1].split(b" ")
+    return (value.startswith(head) and len(times) == 5 and all(t.isdigit() for t in times)
+            and clock_kept(*map(int, times)))
 
 
 def planned_cases(source: Path = ROOT) -> tuple[str, ...]:

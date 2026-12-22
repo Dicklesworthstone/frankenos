@@ -2260,7 +2260,11 @@ class Lab06UnitTests(unittest.TestCase):
         written = frame.written_image(rel.audited(before))
         self.assertNotEqual(before, written)
         base = Path(tempfile.mkdtemp(prefix="rel01-join-", dir=os.environ.get("BIG_SCRATCH")))
-        for fault in ("none", "peer", "extra", "missing", "disk", "serial", "slot", "process", "signal",
+        # The peer's five times, in milliseconds. A stalled host leaves a good clock good; the run of
+        # 2026-12-22 that a limit of two seconds refused looked like that.
+        times = {"stalled": (900, 2050, 2051, 2400, 1990), "slow-clock": (20, 1050, 1051, 1080, 520),
+                 "fast-clock": (20, 1050, 1051, 1080, 2080), "short-sleep": (20, 520, 521, 540, 530)}
+        for fault in ("none", *times, "peer", "extra", "missing", "disk", "serial", "slot", "process", "signal",
                       "deadline", "late", "changed", "program", "wrong-isa", "unbound", "disabled"):
             with self.subTest(control=fault), patch.object(
                 frame, "current_git_tree", return_value="unbound" if fault == "unbound" else "1" * 40
@@ -2288,7 +2292,8 @@ class Lab06UnitTests(unittest.TestCase):
                 observer.meta = {"capture_status": "ok", "captured_records": 1}
                 if fault != "missing":
                     digest = "f" * 64 if fault == "peer" else b.binding_digest
-                    response = f"{digest} 300000 1 {sha(rel.TCP_UPLOAD)}\n"
+                    taken = " ".join(f"{ms}000000" for ms in times.get(fault, (20, 1050, 1051, 1080, 1040)))
+                    response = f"{digest} 300000 {sha(rel.TCP_UPLOAD)} {taken}\n"
                     for i in range(2 if fault == "extra" else 1):
                         with (root / f"tcp-{i}.obs").open("x") as out:
                             out.write(response)
@@ -2314,7 +2319,7 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertNotIn("private-probe", json.dumps(diag))
                 self.assertNotIn("observed_byte", diag)
                 self.assertIs(diag["qualifies_deadline_pass"], False)
-                self.assertIs(diag["correlation"]["all_correlated_passed"], fault in ("none", "late"))
+                self.assertIs(diag["correlation"]["all_correlated_passed"], fault in ("none", "stalled", "late"))
                 self.assertEqual(diag["verified_lines_by_stop"],
                                  0 if fault == "late" else rel.PROGRAM_OUTPUT.count(b"\n"))
 

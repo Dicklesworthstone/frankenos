@@ -75,9 +75,10 @@ fn many_files() -> std::io::Result<String> {
 }
 
 /// What the one service in reach answers, in two parts, to an upload that it
-/// is slow to read. It says when it has it all, and times how long this side
-/// then sleeps before it ends its half of the stream. Nobody listens on the
-/// next port, and no policy allows the last address.
+/// is slow to read. It says when it has it all. This side then marks where it
+/// starts to sleep and where it wakes, and when asked tells its own time since
+/// the start, which the service holds against its clock. Nobody listens on
+/// the next port, and no policy allows the last address.
 fn tcp() -> std::io::Result<String> {
     let connect = |ip: [u8; 4], port: u16| TcpStream::connect(SocketAddr::from((ip, port)));
     let mut stream = connect([10, 0, 2, 2], 7)?;
@@ -85,8 +86,13 @@ fn tcp() -> std::io::Result<String> {
     stream.write_all(&upload)?;
     stream.read_exact(&mut [0])?;
     let begun = Instant::now();
+    stream.write_all(b"<")?;
     std::thread::sleep(Duration::from_secs(1));
     let slept = begun.elapsed().as_secs();
+    stream.write_all(b">")?;
+    stream.read_exact(&mut [0])?;
+    let reading = begun.elapsed().as_nanos() as u64;
+    stream.write_all(&reading.to_le_bytes())?;
     stream.shutdown(Shutdown::Write)?;
     let mut answer = String::new();
     stream.read_to_string(&mut answer)?;
