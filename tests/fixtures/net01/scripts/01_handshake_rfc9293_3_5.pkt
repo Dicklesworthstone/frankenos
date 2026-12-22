@@ -1,0 +1,10 @@
+script handshake_3way
+rfc RFC 9293 §3.5
+connect syn 0
+expect client_state SynSent
+deliver syn server 5 synack
+expect server_state SynReceived
+deliver synack client 10 ack
+expect client_state Established
+deliver ack server 15
+expect server_state Established

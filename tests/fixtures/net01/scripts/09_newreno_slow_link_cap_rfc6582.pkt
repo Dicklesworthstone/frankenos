@@ -1,0 +1,21 @@
+script newreno_slow_link_cap
+rfc RFC 6582 §3
+initial_cwnd 256
+link_queue_max 256
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+# Slow link only holds 256 bytes in flight. With NewReno enabled, s3 and s4 are
+# blocked until ACKs arrive; removing NewReno floods 512 bytes and fails link_queue_ok.
+send_repeat client s1 X 128 20
+send_repeat client s2 Y 128 21
+send_repeat client s3 Z 128 22
+send_repeat client s4 W 128 23
+expect link_queue_ok true
+expect congestion_blocked_ge 2
+deliver s1 server 30 a1
+deliver s2 server 31 a2
+deliver a1 client 40
+deliver a2 client 41
+expect server_delivered_len 256

@@ -1,0 +1,18 @@
+{
+  "evidence_origin": "RecordedLinuxObservation",
+  "graceful_close_both_closed": true,
+  "handshake_established": true,
+  "linux_kernel_version": "Linux 7.0.0-30-generic x86_64",
+  "ordered_stream_ascii": "ALPHA-BETA-GAMMA",
+  "ordered_stream_bytes": 16,
+  "peer_address": "127.0.0.1:36435",
+  "peer_impl": "linux-kernel-tcp",
+  "proc_version": "Linux version 7.0.0-30-generic (buildd@lcy02-amd64-048) (x86_64-linux-gnu-gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #30-Ubuntu SMP PREEMPT_DYNAMIC Fri Jul 31 18:22:54 UTC 2026",
+  "reset_aborted_closed": true,
+  "rfcs_exercised": [
+    "RFC 9293 \u00a73.5",
+    "RFC 9293 \u00a73.10.7",
+    "RFC 9293 \u00a73.6",
+    "RFC 9293 \u00a73.5.3"
+  ]
+}

@@ -1,0 +1,28 @@
+script newreno_slow_start
+rfc RFC 5681 §3.1
+initial_cwnd 256
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+expect client_cwnd_le 256
+send_repeat client s1 A 128 20
+send_repeat client s2 B 128 22
+deliver s1 server 25 a1
+deliver a1 client 30
+expect client_cwnd_ge 384
+deliver s2 server 32 a2
+deliver a2 client 36
+expect client_cwnd_ge 512
+# With cwnd >= 512 (4 MSS), four full segments fit in flight at once.
+send_repeat client s3 C 128 40
+send_repeat client s4 D 128 41
+send_repeat client s5 E 128 42
+send_repeat client s6 F 128 43
+deliver s3 server 50 a3
+deliver s4 server 51 a4
+deliver s5 server 52 a5
+deliver s6 server 53 a6
+deliver a6 client 60
+expect server_delivered_len 768
+expect client_cwnd_ge 640

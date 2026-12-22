@@ -1,0 +1,14 @@
+script duplicate_suppression
+rfc RFC 9293 §3.10.7
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+send client s1 EXACT-ONCE 20
+deliver s1 server 25 ack1
+dup s1 server 27 ack1_dup
+dup s1 server 29 ack1_dup2
+deliver ack1 client 35
+dup ack1 client 37
+expect server_delivered EXACT-ONCE
+expect server_delivered_len 10

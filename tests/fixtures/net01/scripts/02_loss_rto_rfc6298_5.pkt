@@ -1,0 +1,18 @@
+script loss_rto_retransmit
+rfc RFC 6298 §5
+initial_cwnd 512
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+send client s1 LOST-PAYLOAD 20
+drop s1
+timer client 219 none_early
+expect reply_present none_early false
+timer client 220 retx1
+expect reply_present retx1 true
+expect client_rto_retransmits_ge 1
+expect client_cwnd_le 128
+deliver retx1 server 230 ack1
+deliver ack1 client 240
+expect server_delivered LOST-PAYLOAD

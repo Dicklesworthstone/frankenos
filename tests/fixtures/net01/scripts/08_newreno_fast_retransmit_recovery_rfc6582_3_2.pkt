@@ -1,0 +1,40 @@
+script newreno_fast_retransmit_and_recovery
+rfc RFC 6582 §3.2
+initial_cwnd 640
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+# Put 5 full MSS segments (640B) in flight; lose BOTH s1 and s3 to test
+# 3-dupack Fast Retransmit AND NewReno Partial-ACK stay-in-recovery.
+send_repeat client s1 1 128 20
+send_repeat client s2 2 128 21
+send_repeat client s3 3 128 22
+send_repeat client s4 4 128 23
+send_repeat client s5 5 128 24
+drop s1
+drop s3
+deliver s2 server 30 dup1
+deliver s4 server 31 dup2
+deliver s5 server 32 dup3
+deliver dup1 client 40
+deliver dup2 client 41
+deliver dup3 client 42 fast_retx_s1
+expect reply_present fast_retx_s1 true
+expect client_in_recovery true
+expect client_fast_retransmits_ge 1
+expect client_ssthresh_le 320
+# Deliver retransmitted s1 -> server delivers s1+s2 and sends Partial ACK for s3!
+deliver fast_retx_s1 server 50 partial_ack
+expect server_delivered_len 256
+# Partial ACK must keep client in Fast Recovery and immediately fast-retransmit s3!
+deliver partial_ack client 55 fast_retx_s3
+expect reply_present fast_retx_s3 true
+expect client_in_recovery true
+expect client_fast_retransmits_ge 2
+# Deliver retransmitted s3 -> server delivers s3+s4+s5 and sends Full ACK!
+deliver fast_retx_s3 server 60 full_ack
+expect server_delivered_len 640
+deliver full_ack client 65
+expect client_in_recovery false
+expect client_cwnd_le 320

@@ -1,0 +1,20 @@
+script reset_validation_and_abort
+rfc RFC 9293 §3.5.3
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+# Out-of-window RST must be dropped silently.
+inject_rst server 8000 20 oow_reply
+expect server_state Established
+expect reply_present oow_reply false
+# In-window non-exact RST elicits RFC 5961 §3.2 challenge ACK without closing.
+inject_rst server 16 25 challenge_ack
+expect server_state Established
+expect reply_present challenge_ack true
+# Exact rcv_nxt RST immediately aborts the connection.
+inject_rst server 0 30 exact_reply
+expect server_state Closed
+expect reply_present exact_reply false
+reset client cli_rst
+expect client_state Closed

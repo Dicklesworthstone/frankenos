@@ -1,0 +1,20 @@
+script graceful_close_fin
+rfc RFC 9293 §3.6
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+send client s1 BYE-DATA 20
+deliver s1 server 25 ack1
+deliver ack1 client 30
+close client 35 c_fin
+expect client_state FinWait1
+deliver c_fin server 40 s_fin_ack
+expect server_state CloseWait
+deliver s_fin_ack client 45
+close server 50 s_fin
+expect server_state Closed
+deliver s_fin client 55 c_last_ack
+expect client_state Closed
+deliver c_last_ack server 60
+expect server_delivered BYE-DATA

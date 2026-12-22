@@ -1,0 +1,17 @@
+script reorder_ooo_reassembly
+rfc RFC 9293 §3.10.7
+connect syn 0
+deliver syn server 5 synack
+deliver synack client 10 ack
+deliver ack server 15
+send client s1 ALPHA- 20
+send client s2 BETA- 22
+send client s3 GAMMA 24
+deliver s3 server 30 ack3
+expect server_delivered_len 0
+deliver s2 server 32 ack2
+expect server_delivered_len 0
+deliver s1 server 34 ack1
+expect server_delivered ALPHA-BETA-GAMMA
+deliver ack1 client 40
+expect client_state Established
