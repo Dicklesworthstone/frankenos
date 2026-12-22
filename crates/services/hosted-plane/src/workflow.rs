@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use crate::agent_plane::{BudgetError, BudgetLedger};
+use crate::approvals::Effect;
 use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::config::trial_op_id;
@@ -1888,6 +1889,35 @@ pub(crate) fn lease_conflict(path: &str, lease: &Lease) -> WorkflowError {
     )
 }
 
+/// The leases of other agents that a change of these files goes against. Without
+/// `force` one of them refuses the change. With it, the record of the change has
+/// to name them (`fos-zckc7.12`).
+fn overridden_leases<'p>(
+    leases: &LeaseTable,
+    agent: &str,
+    paths: impl IntoIterator<Item = &'p str>,
+    now: u64,
+    force: bool,
+) -> Result<JsonValue, WorkflowError> {
+    let mut named = BTreeMap::new();
+    for path in paths {
+        let others = leases.against(agent, path, now);
+        if let (Some(nearest), false) = (others.last(), force) {
+            return Err(lease_conflict(path, nearest));
+        }
+        for lease in others {
+            let name = JsonValue::obj(vec![
+                ("lease_id", JsonValue::str_val(&lease.lease_id)),
+                ("leased_path", JsonValue::str_val(&lease.path)),
+                ("holder", JsonValue::str_val(&lease.holder)),
+                ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+            ]);
+            named.insert(lease.fence_token, name);
+        }
+    }
+    Ok(JsonValue::Array(named.into_values().collect()))
+}
+
 fn end_of_lease(now: u64, ttl_ms: Option<u64>) -> Result<u64, WorkflowError> {
     lease_end(now, ttl_ms)
         .map_err(|why| WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
@@ -2871,6 +2901,7 @@ fn undo_in(
     if let Some(a) = filter_agent {
         validate_agent_name(a)?;
     }
+    let now = writer.profile.now();
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (_, witness, depot, _) = writer.stores()?;
     let proj = WorkspaceProjection::replay(witness.records())?;
@@ -2918,6 +2949,7 @@ fn undo_in(
     // 2. Verify every required pre-edit blob in `depotd` (full BLAKE3 + per-page hashes!).
     // 3. Unless `force`, verify the latest on-disk file for each path still matches the
     //    expected post-edit digest so undo never silently clobbers out-of-band human edits.
+    // 4. Unless `force`, verify that no other agent has a lease on any of the files.
     struct PlannedRestore {
         edit: CommittedEdit,
         phys_path: PathBuf,
@@ -3005,8 +3037,13 @@ fn undo_in(
         });
     }
 
+    let leases = &proj.active_leases;
+    let paths = plan.iter().map(|step| step.edit.path.as_str());
+    let overridden = overridden_leases(leases, actor, paths, now, force)?;
+
     let mut restored_records: Vec<JsonValue> = Vec::with_capacity(plan.len());
     for step in plan {
+        let against = overridden_leases(leases, actor, [step.edit.path.as_str()], now, true)?;
         let undo_seq = witness.head_seq() + 1;
         let undo_op_id = format!("op-undo-{undo_seq}");
         witness
@@ -3018,6 +3055,7 @@ fn undo_in(
                     ("method", JsonValue::str_val("workspace.undo")),
                     ("undone_edit_op_id", JsonValue::str_val(&step.edit.op_id)),
                     ("path", JsonValue::str_val(&step.edit.path)),
+                    ("overridden_leases", against),
                 ]),
             )
             .map_err(WorkflowError::from_plane)?;
@@ -3079,6 +3117,7 @@ fn undo_in(
         JsonValue::obj(vec![
             ("undone_count", JsonValue::Int(restored_records.len() as i64)),
             ("restored", JsonValue::Array(restored_records)),
+            ("overridden_leases", overridden),
             ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
             ("workspace_file_count", JsonValue::Int(file_count as i64)),
             ("matches_initial_tree", JsonValue::Bool(matches_initial)),
@@ -4507,23 +4546,90 @@ pub fn workspace_compare<'a>(
     ))
 }
 
-/// Atomically promote a winning candidate fork branch into the primary workspace with
-/// optimistic base-tree conflict protection, secret scanning, `depotd` pre-promotion
-/// snapshots, and full `workspace_undo` reversibility.
-pub fn workspace_promote(
+/// One file that a promotion writes or removes, read and checked before anything
+/// changes.
+enum PromoteChange {
+    Write {
+        rel: String,
+        phys_primary: PathBuf,
+        pre_existed: bool,
+        pre_bytes: Option<Vec<u8>>,
+        new_bytes: Vec<u8>,
+    },
+    Remove {
+        rel: String,
+        phys_primary: PathBuf,
+        pre_bytes: Vec<u8>,
+    },
+}
+
+/// The files that a promotion changes, and the leases that it overrides.
+struct Promotion {
+    changes: Vec<PromoteChange>,
+    overridden: JsonValue,
+}
+
+/// So many files are named in the effect of a promotion. Its digest covers all.
+const NAMED_CHANGES: usize = 50;
+
+/// What a promotion does to the files, for the one who has to approve it.
+fn promotion_of(branch: &str, force: bool, plan: &Promotion) -> Effect {
+    let changes = &plan.changes;
+    let digest = |bytes: Option<&Vec<u8>>| {
+        bytes.map_or(JsonValue::Null, |b| JsonValue::str_val(blake3_hex(b)))
+    };
+    let row = |change: &PromoteChange| {
+        let (rel, before, after) = match change {
+            PromoteChange::Write {
+                rel,
+                pre_bytes,
+                new_bytes,
+                ..
+            } => (rel, pre_bytes.as_ref(), Some(new_bytes)),
+            PromoteChange::Remove { rel, pre_bytes, .. } => (rel, Some(pre_bytes), None),
+        };
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(rel)),
+            ("before", digest(before)),
+            ("after", digest(after)),
+        ])
+    };
+    let mut files: Vec<_> = changes.iter().map(row).collect();
+    let all = JsonValue::Array(files.clone()).to_canonical_string();
+    files.truncate(NAMED_CHANGES);
+    Effect {
+        method: "workspace.promote".into(),
+        target: branch.into(),
+        details: JsonValue::obj(vec![
+            ("force", JsonValue::Bool(force)),
+            ("files_changed", JsonValue::Int(changes.len() as i64)),
+            (
+                "files_not_named",
+                JsonValue::Int((changes.len() - files.len()) as i64),
+            ),
+            ("files", JsonValue::Array(files)),
+            (
+                "files_digest",
+                JsonValue::str_val(blake3_hex(all.as_bytes())),
+            ),
+            ("overridden_leases", plan.overridden.clone()),
+        ]),
+    }
+}
+
+/// Everything that `workspace_promote` checks and reads before it changes a file.
+fn plan_promotion(
     profile: WorkspaceProfile<'_>,
-    workspace_root: &Path,
+    jail: &ProfileJail,
+    records: &[WitnessRecord],
+    ws: &WorkspaceJail,
     branch: &str,
     actor: &str,
     force: bool,
-) -> Result<JsonValue, WorkflowError> {
-    validate_branch_name(branch)?;
-    validate_agent_name(actor)?;
-    let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
-    ensure_disjoint_roots(&jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
-    proj.require_initialized(&ws)?;
+) -> Result<Promotion, WorkflowError> {
+    ensure_disjoint_roots(jail, ws)?;
+    let proj = WorkspaceProjection::replay(records)?;
+    proj.require_initialized(ws)?;
 
     let Some(br) = proj.branches.get(branch).cloned() else {
         return Err(WorkflowError::new(
@@ -4562,28 +4668,11 @@ pub fn workspace_promote(
         ));
     }
 
-    let fork_dir = fork_dir_in_profile(&jail, branch)?;
+    let fork_dir = fork_dir_in_profile(jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     let primary_map = ws.tree_map()?;
     let branch_map = fork_jail.tree_map()?;
 
-    // Pre-flight verify every changed file before mutating primary disk!
-    enum PromoteChange {
-        Write {
-            rel: String,
-            phys_primary: PathBuf,
-            pre_existed: bool,
-            pre_bytes: Option<Vec<u8>>,
-            new_bytes: Vec<u8>,
-        },
-        Remove {
-            rel: String,
-            phys_primary: PathBuf,
-            pre_bytes: Vec<u8>,
-        },
-    }
-
-    profile.require_custody(&jail)?;
     // Collect removals first so file->dir and dir->file transitions execute cleanly
     // (removals clear old paths and empty parent dirs before writes create replacements)
     // and compose symmetrically with reverse-order `workspace_undo`.
@@ -4636,7 +4725,7 @@ pub fn workspace_promote(
         let new_bytes = fs::read(&b_phys).map_err(|e| {
             WorkflowError::new("IO_ERROR", format!("read fork file {rel} failed: {e}"), JsonValue::Null)
         })?;
-        if profile.protected(&new_bytes) {
+        if is_protected(profile.vault, &new_bytes) {
             return Err(WorkflowError::new(
                 "EXFIL_REFUSED",
                 format!("refused promoting protected material in `{branch}:{rel}`"),
@@ -4715,6 +4804,69 @@ pub fn workspace_promote(
             new_bytes,
         });
     }
+    let paths = changes.iter().map(|change| match change {
+        PromoteChange::Write { rel, .. } | PromoteChange::Remove { rel, .. } => rel.as_str(),
+    });
+    let overridden = overridden_leases(&proj.active_leases, actor, paths, profile.now(), force)?;
+    Ok(Promotion {
+        changes,
+        overridden,
+    })
+}
+
+/// What `workspace.promote` would do now for this actor. A promotion that would
+/// be refused now is refused here (`fos-9is0m.2`).
+pub(crate) fn promotion_effect(
+    profile: WorkspaceProfile<'_>,
+    jail: &ProfileJail,
+    records: &[WitnessRecord],
+    workspace_root: &Path,
+    branch: &str,
+    actor: &str,
+    force: bool,
+) -> Result<Effect, WorkflowError> {
+    validate_branch_name(branch)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let plan = plan_promotion(profile, jail, records, &ws, branch, actor, force)?;
+    Ok(promotion_of(branch, force, &plan))
+}
+
+/// Atomically promote a winning candidate fork branch into the primary workspace with
+/// optimistic base-tree conflict protection, secret scanning, `depotd` pre-promotion
+/// snapshots, and full `workspace_undo` reversibility.
+pub fn workspace_promote(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    branch: &str,
+    actor: &str,
+    force: bool,
+    approved: Option<&Effect>,
+) -> Result<JsonValue, WorkflowError> {
+    validate_branch_name(branch)?;
+    validate_agent_name(actor)?;
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
+    let records = witness.records();
+    let plan = plan_promotion(profile, &jail, records, &ws, branch, actor, force)?;
+    // The files were read again after the approval was compared.
+    if let Some(approved) = approved {
+        let effect = promotion_of(branch, force, &plan);
+        if effect != *approved {
+            return Err(WorkflowError::new(
+                "APPROVAL_EFFECT_MISMATCH",
+                "the files changed while this promotion was about to begin",
+                JsonValue::obj(vec![
+                    ("approved", approved.name()),
+                    ("requested", effect.name()),
+                ]),
+            ));
+        }
+    }
+    profile.require_custody(&jail)?;
+    let Promotion {
+        changes,
+        overridden,
+    } = plan;
 
     let promo_seq = witness.head_seq() + 1;
     let promo_op = format!("op-promote-{branch}-{promo_seq}");
@@ -4727,6 +4879,7 @@ pub fn workspace_promote(
                 ("method", JsonValue::str_val("workspace.promote")),
                 ("branch", JsonValue::str_val(branch)),
                 ("files_changed", JsonValue::Int(changes.len() as i64)),
+                ("overridden_leases", overridden.clone()),
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
@@ -4902,6 +5055,7 @@ pub fn workspace_promote(
         JsonValue::obj(vec![
             ("branch", JsonValue::str_val(branch)),
             ("status", JsonValue::str_val(BranchStatus::Promoted.as_str())),
+            ("overridden_leases", overridden),
             ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
             ("applied_paths", JsonValue::Array(applied_paths)),
             ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),

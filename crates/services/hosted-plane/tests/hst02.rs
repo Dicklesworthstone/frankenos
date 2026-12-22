@@ -1417,7 +1417,14 @@ fn verify_durable_edit_retries() {
     assert_eq!(exact.get("data"), Some(recovered));
     assert_eq!(fs::read(&journal).unwrap(), post_commit);
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"C");
-    workspace_undo(&profile, &ws, "operator", None, None, false).unwrap();
+    // alice keeps both leases for the retry below, so this takes force (`fos-zckc7.12`).
+    let leased = workspace_undo(&profile, &ws, "operator", None, None, false).unwrap_err();
+    assert_eq!(leased.code, "LEASE_CONFLICT");
+    assert_eq!(fs::read(&journal).unwrap(), post_commit);
+    assert_eq!(fs::read(ws.join("second")).unwrap(), b"C");
+    let undone = workspace_undo(&profile, &ws, "operator", None, None, true).unwrap();
+    let overridden = undone.get("data").unwrap().get("overridden_leases");
+    assert_eq!(overridden.unwrap().as_array().unwrap().len(), 2);
     let (rc, after_undo) = edit("first", "2", "B", "one");
     assert_eq!(rc, 0);
     assert_eq!(
@@ -1746,8 +1753,8 @@ fn verify_bus_hardening_n34() {
             JsonValue::obj(vec![
                 ("operation_id", JsonValue::str_val("ap-1")),
                 ("proposer_id", JsonValue::str_val("alice")),
-                ("effect_identity", JsonValue::str_val("eff-1")),
-                ("target_summary", JsonValue::str_val("tgt")),
+                ("effect_method", JsonValue::str_val("config.rollback")),
+                ("effect_args", JsonValue::str_val("{\"target_revision\":0}")),
                 ("compensation_summary", JsonValue::str_val("comp")),
                 ("presence_nonce", JsonValue::str_val("nonce")),
             ]),
@@ -1765,8 +1772,8 @@ fn verify_bus_hardening_n34() {
             "approval.challenge",
             JsonValue::obj(vec![
                 ("operation_id", JsonValue::str_val("ap-2")),
-                ("effect_identity", JsonValue::str_val("eff-2")),
-                ("target_summary", JsonValue::str_val("tgt")),
+                ("effect_method", JsonValue::str_val("config.rollback")),
+                ("effect_args", JsonValue::str_val("{\"target_revision\":0}")),
                 ("compensation_summary", JsonValue::str_val("comp")),
                 ("presence_nonce", JsonValue::str_val("nonce")),
                 ("issued_at_ms", JsonValue::Int(12345)),
@@ -3392,7 +3399,23 @@ fn verify_operational_workspace_cli_workflow(bin: &str) {
             >= 4
     );
 
-    // 11. Full-session undo restores exact byte-for-byte original workspace tree!
+    // 11. Full-session undo restores exact byte-for-byte original workspace tree, once
+    // agent-beta has released its files (`fos-zckc7.12`).
+    let (ok, leased) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
+    assert!(!ok, "undo under a lease: {}", leased.to_canonical_string());
+    for path in ["src/app.rs", "docs/agent-note.md"] {
+        let release = [
+            "workspace-lease",
+            "release",
+            "--profile",
+            p,
+            "--workspace",
+            w,
+        ];
+        let of = ["--agent", "agent-beta", "--path", path];
+        let (ok, _) = run_cli_json(bin, &[&release[..], &of].concat());
+        assert!(ok, "release {path}");
+    }
     let (ok, undone) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
     assert!(ok, "undo failed: {}", undone.to_canonical_string());
     assert_eq!(
@@ -3770,26 +3793,30 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
     assert_eq!(bad_carve_out.status.code(), Some(2));
     let victim_file = root.0.join("not-a-socket.txt");
     fs::write(&victim_file, b"keep-me").expect("write victim file");
-    let bad_sock_out = Command::new(bin)
-        .env("FOS_SERVICE_TOKEN", "tok-1")
-        .args([
-            "service-worker",
-            "--name",
-            "test-svc",
-            "--sock",
-            victim_file.to_str().expect("victim"),
-            "--region",
-            "1",
-            "--gen",
-            "1",
-        ])
-        .output()
-        .expect("run service-worker against regular file");
-    assert!(!bad_sock_out.status.success());
-    assert_eq!(
-        fs::read(&victim_file).expect("victim file preserved"),
-        b"keep-me"
-    );
+    // Its input has ended, so the worker has no server either. When it noticed that
+    // first, it removed the file: in 24 of 40 runs (`fos-zckc7.14`).
+    for _ in 0..25 {
+        let bad_sock_out = Command::new(bin)
+            .env("FOS_SERVICE_TOKEN", "tok-1")
+            .args([
+                "service-worker",
+                "--name",
+                "test-svc",
+                "--sock",
+                victim_file.to_str().expect("victim"),
+                "--region",
+                "1",
+                "--gen",
+                "1",
+            ])
+            .output()
+            .expect("run service-worker against regular file");
+        assert_eq!(bad_sock_out.status.code(), Some(1), "{bad_sock_out:?}");
+        assert_eq!(
+            fs::read(&victim_file).expect("victim file preserved"),
+            b"keep-me"
+        );
+    }
     let (ok, bad_cost) = run_cli_json(
         bin,
         &[
@@ -4856,16 +4883,36 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
         Some(true)
     );
 
-    let promo_rpc = fos
-        .call(
+    // agent-alpha holds the file and has to give it back first (`fos-zckc7.12`).
+    let (branch, held) = ([("branch", "mcp-cand")], [("path", "config.txt")]);
+    for (who, op, method, args, expected) in [
+        (
             "operator",
-            true,
+            "early",
+            "workspace.promote",
+            &branch,
+            "LEASE_CONFLICT",
+        ),
+        (
+            "agent-alpha",
+            "give",
+            "workspace.lease.release",
+            &held,
+            "ok",
+        ),
+        (
+            "operator",
             "op-sock-promo-1",
             "workspace.promote",
-            JsonValue::obj(vec![("branch", JsonValue::str_val("mcp-cand"))]),
-        )
-        .expect("promote via fos");
-    assert_eq!(promo_rpc.get("ok").and_then(JsonValue::as_bool), Some(true));
+            &branch,
+            "ok",
+        ),
+    ] {
+        let now = fs::read_to_string(workspace.join("config.txt")).unwrap();
+        assert_eq!(now, "version=1\n", "{op}");
+        let reply = fos.call(who, true, op, method, text_args(args)).unwrap();
+        assert_eq!(verdict(&reply), expected, "{op}");
+    }
     assert_eq!(
         fs::read_to_string(workspace.join("config.txt")).expect("read v2"),
         "version=2-mcp\n"
@@ -5138,8 +5185,9 @@ fn fos_zckc7_10_requests_see_what_other_processes_wrote() {
     let settled = settled.get("data").unwrap();
     assert_eq!(settled.get("op_id").and_then(JsonValue::as_str), Some(op));
     assert_eq!(settled.get("execution_count"), Some(&JsonValue::Int(1)));
+    // No caller can take a name that a command gave its operation.
     let reused = ask("bob", op, "session.register", &[]);
-    assert_eq!(verdict(&reused), "OP_ID_CONFLICT");
+    assert_eq!(verdict(&reused), "INVALID_ARGUMENT");
     let same = [
         ("path", "a"),
         ("content", "changed"),

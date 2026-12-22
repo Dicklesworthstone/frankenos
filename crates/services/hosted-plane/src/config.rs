@@ -702,6 +702,17 @@ impl ConfigTransactor {
         expected_head: &str,
         changes: BTreeMap<String, ConfigValue>,
     ) -> Result<ConfigRevision, ConfigError> {
+        self.check_commit(principal, expected_head, &changes)?;
+        self.record_batch(witness, op_id, principal, BatchKind::Commit, &changes, None)
+    }
+
+    /// Whether `commit_batch` would do this now.
+    pub fn check_commit(
+        &self,
+        principal: &str,
+        expected_head: &str,
+        changes: &BTreeMap<String, ConfigValue>,
+    ) -> Result<(), ConfigError> {
         if let Some(active) = self.pending_trial() {
             return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
         }
@@ -712,8 +723,7 @@ impl ConfigTransactor {
                 intervening: self.intervening_since(expected_head),
             });
         }
-        self.validate_changes(principal, &changes, true, false)?;
-        self.record_batch(witness, op_id, principal, BatchKind::Commit, &changes, None)
+        self.validate_changes(principal, changes, true, false)
     }
 
     /// Append a NEW rollback batch restoring the exact effective values at `target_revision`
@@ -725,6 +735,17 @@ impl ConfigTransactor {
         principal: &str,
         target_revision: u64,
     ) -> Result<ConfigRevision, ConfigError> {
+        let target_state = self.check_rollback(principal, target_revision)?;
+        let kind = BatchKind::Rollback;
+        self.record_batch(witness, op_id, principal, kind, &target_state, None)
+    }
+
+    /// The settings that `rollback_to_revision` would restore, if it may now.
+    pub fn check_rollback(
+        &self,
+        principal: &str,
+        target_revision: u64,
+    ) -> Result<BTreeMap<String, ConfigValue>, ConfigError> {
         if let Some(active) = self.pending_trial() {
             return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
         }
@@ -768,8 +789,7 @@ impl ConfigTransactor {
         }
         // Validate every key being restored (freezing early-boot keys only if actually altered).
         self.validate_changes(principal, &target_state, false, true)?;
-        let kind = BatchKind::Rollback;
-        self.record_batch(witness, op_id, principal, kind, &target_state, None)
+        Ok(target_state)
     }
 
     /// Start a guarded configuration-only trial (`fos-ckj7`, `§21.4`).

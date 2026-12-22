@@ -4890,7 +4890,13 @@ impl ShellState {
                                 .get("undone_count")
                                 .and_then(JsonVal::as_i64)
                                 .unwrap_or(0);
-                            stdout.push_str(&format!("undo complete reverted={reverted}\n"));
+                            let overridden = match rep.data.get("overridden_leases") {
+                                Some(JsonVal::Arr(leases)) => leases.len(),
+                                _ => 0,
+                            };
+                            stdout.push_str(&format!(
+                                "undo complete reverted={reverted} overridden_leases={overridden}\n"
+                            ));
                         }
                         0
                     }
@@ -5184,13 +5190,13 @@ impl ShellState {
                     "challenge" => {
                         if aargs.len() < 5 {
                             stderr.push_str(
-                                "usage: fos approval challenge <op_id> <effect_id> <target> <compensation> <nonce> [--actor <proposer>] [--ttl <ms>] [--json]\n",
+                                "usage: fos approval challenge <op_id> <method> <args> <compensation> <nonce> [--actor <proposer>] [--ttl <ms>] [--json]\n<args> are the arguments of the request to approve, as a JSON object: workspace.promote '{\"branch\":\"b1\"}'\n",
                             );
                             return 2;
                         }
                         let op_id = &aargs[0];
-                        let effect_id = &aargs[1];
-                        let target = &aargs[2];
+                        let effect_method = &aargs[1];
+                        let effect_args = &aargs[2];
                         let compensation = &aargs[3];
                         let nonce = &aargs[4];
                         let mut actor = String::from("operator");
@@ -5234,8 +5240,8 @@ impl ShellState {
                             JsonVal::obj(vec![
                                 ("operation_id", JsonVal::s(op_id)),
                                 ("proposer_id", JsonVal::s(&actor)),
-                                ("effect_identity", JsonVal::s(effect_id)),
-                                ("target_summary", JsonVal::s(target)),
+                                ("effect_method", JsonVal::s(effect_method)),
+                                ("effect_args", JsonVal::s(effect_args)),
                                 ("compensation_summary", JsonVal::s(compensation)),
                                 ("presence_nonce", JsonVal::s(nonce)),
                                 ("ttl_ms", JsonVal::Int(ttl_ms)),
@@ -5386,8 +5392,14 @@ impl ShellState {
                                         .get("ready_for_execution")
                                         .and_then(JsonVal::as_bool)
                                         .unwrap_or(false);
+                                    let effect = |key| {
+                                        let effect = rep.data.get("effect")?;
+                                        effect.get(key).and_then(JsonVal::as_str)
+                                    };
+                                    let method = effect("method").unwrap_or("-");
+                                    let target = effect("target").unwrap_or("-");
                                     stdout.push_str(&format!(
-                                        "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready}\n"
+                                        "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
                                     ));
                                 }
                                 0

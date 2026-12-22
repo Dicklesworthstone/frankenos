@@ -1127,6 +1127,7 @@ fn main() -> ExitCode {
                 &b,
                 &actor,
                 force,
+                None,
             ))
         }
         "workspace-discard" => {
@@ -1329,15 +1330,6 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let token_digest = blake3_hex(token.as_bytes());
-            // The server holds the other end of this pipe and never writes to it.
-            // When the server is gone, however it ended, the read ends, and so
-            // does this worker (`fos-zckc7.14`).
-            let own_socket = sock_path.clone();
-            thread::spawn(move || {
-                let _ = io::copy(&mut io::stdin(), &mut io::sink());
-                let _ = fs::remove_file(&own_socket);
-                std::process::exit(0);
-            });
             match fs::symlink_metadata(&sock_path) {
                 Ok(meta) if meta.file_type().is_socket() => {
                     if let Err(e) = fs::remove_file(&sock_path) {
@@ -1369,6 +1361,17 @@ fn main() -> ExitCode {
                 }
             };
             let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            // The server holds the other end of this pipe and never writes to it.
+            // When the server is gone, however it ended, the read ends, and so
+            // does this worker (`fos-zckc7.14`).
+            // It starts here because the socket at this path is its own only now. It
+            // took any file there with it before, although the worker refused the path.
+            let own_socket = sock_path.clone();
+            thread::spawn(move || {
+                let _ = io::copy(&mut io::stdin(), &mut io::sink());
+                let _ = fs::remove_file(&own_socket);
+                std::process::exit(0);
+            });
             let pid = std::process::id();
             let ready = JsonValue::obj(vec![
                 ("ready", JsonValue::Bool(true)),

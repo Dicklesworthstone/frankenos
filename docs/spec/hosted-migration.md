@@ -60,7 +60,7 @@ Agreement also needs 14 days. A day with a gap or without an operation does not 
 
 * **FOS-INV-15:** Imported records enter Witness deterministically and rebuild identically into Atlas without modifying external sources (`fos-u8ad`).
 * **FOS-INV-21:** Compatibility aliases emit typed `Hosted` envelopes carrying honest mediation posture (`COOPERATIVE_GATE` or `OBSERVE_ONLY`, `kernel_fencing=false`) (`fos-u8ad`, `fos-koil`).
-* **FOS-INV-32:** Replaying a read-only archive twice leaves the Atlas visible cut digest and record counts invariant (`imported_new == 0` on second pass, `fos-u8ad`).
+* **FOS-INV-14:** Replaying a read-only archive twice leaves the Atlas visible cut digest and record counts invariant (`imported_new == 0` on second pass, `fos-u8ad`).
 * **FOS-INV-57:** Source fixture provenance, deterministic stable import IDs, and shadow-window completeness remain independently verified so missing intervals cannot masquerade as agreement (`fos-koil`).
 
 ## Failures

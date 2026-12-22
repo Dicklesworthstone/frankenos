@@ -362,7 +362,8 @@ service Workspace {
     tier core;
   }
 
-  /// Roll back committed workspace edits in reverse order from content-addressed snapshots.
+  /// Roll back committed workspace edits in reverse order from content-addressed snapshots. Another
+  /// agent's live lease on one of the files refuses the call. `force` overrides it and records that.
   method undo(
     workspace: DirHandle,
     agent: Option<PrincipalRef>,
@@ -373,7 +374,7 @@ service Workspace {
     requires workspace: dir(write);
     idempotency key;
     dry_run;
-    errors WorkspaceConflict, NotFound, IdempotencyConflict;
+    errors WorkspaceConflict, NotFound, LeaseConflict, IdempotencyConflict;
     tier core;
   }
 
@@ -433,12 +434,13 @@ service Workspace {
   }
 
   /// Atomically promote a winning candidate fork into the primary workspace with undo safety.
+  /// Leases of other agents count as for `undo`.
   method promote(workspace: DirHandle, branch: Text, force: bool = false) -> ForkReceipt {
     effect R2;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
-    errors NotFound, WorkspaceConflict, SecretRefused, IdempotencyConflict;
+    errors NotFound, WorkspaceConflict, LeaseConflict, SecretRefused, IdempotencyConflict;
     tier core;
   }
 
@@ -518,12 +520,13 @@ service Workspace {
     tier core;
   }
 
-  /// Issue a canonical Warden R2/R3 approval challenge bound to target and compensation summaries.
+  /// Issue a canonical Warden R2/R3 approval challenge for one request. `effect_args` is the text of
+  /// a JSON object with its arguments. The server works out and states what the request would do now.
   method approval_challenge(
     workspace: DirHandle,
     operation_id: Text,
-    effect_identity: Text,
-    target_summary: Text,
+    effect_method: Text,
+    effect_args: Text,
     compensation_summary: Text,
     presence_nonce: Text
   ) -> ApprovalChallengeReceipt {

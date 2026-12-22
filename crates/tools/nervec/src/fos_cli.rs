@@ -954,7 +954,7 @@ fn map_plane_error_exit(code: &str) -> (u8, &'static str) {
         "WORKSPACE_NOT_BOUND" | "WORKSPACE_NOT_INITIALIZED" | "UNAVAILABLE" => (7, "unavailable"),
         "OUTCOME_UNKNOWN" => (11, "unknown_outcome"),
         "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR" => (14, "integrity"),
-        "APPROVAL_REQUIRED" => (91, "challenge"),
+        "APPROVAL_REQUIRED" | "APPROVAL_EFFECT_MISMATCH" => (91, "challenge"),
         _ => (16, "internal"),
     }
 }

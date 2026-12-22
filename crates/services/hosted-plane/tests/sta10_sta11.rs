@@ -199,25 +199,34 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
     let mismatch_root = temp_profile("sta10-opcommit-mismatch");
     let mismatch_jail = ProfileJail::open(&mismatch_root).unwrap();
     let mut mismatch_w = HostedWitness::open(&mismatch_jail, "witness.log").unwrap();
-    mismatch_w
-        .append(
-            "op-mismatch-1",
-            "alice",
-            WitnessKind::OpIntent,
-            JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
-        )
-        .unwrap();
-    mismatch_w
-        .append(
-            "op-mismatch-1",
-            "mallory",
-            WitnessKind::OpCommit,
-            JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]),
-        )
-        .unwrap();
+    let mut commit_as = |principal: &str, kind| {
+        let method = JsonValue::obj(vec![("method", JsonValue::str_val("workspace.edit"))]);
+        mismatch_w.append("op-mismatch-1", principal, kind, method)
+    };
+    commit_as("alice", WitnessKind::OpIntent).unwrap();
+    // The log refuses such a record since `fos-zckc7.16`. The view refuses it too, because
+    // an older writer may have left one.
     assert!(matches!(
-        HostedAtlas::rebuild_from_records(mismatch_w.records()),
-        Err(PlaneError::ChainTampered(ref m)) if m.contains("mismatch")
+        commit_as("mallory", WitnessKind::OpCommit),
+        Err(PlaneError::OperationTaken(_))
+    ));
+    commit_as("alice", WitnessKind::OpCommit).unwrap();
+    let mut forged = mismatch_w.records().to_vec();
+    HostedAtlas::rebuild_from_records(&forged).unwrap();
+    let commit = &mut forged[1];
+    commit.principal = "mallory".into();
+    let preimage = format!(
+        "FOS-WITNESS-V1\0{}\0{}\0{}\0{}\0OpCommit\0{}",
+        commit.seq,
+        commit.prev_hash,
+        commit.op_id,
+        commit.principal,
+        commit.payload.to_canonical_string()
+    );
+    commit.record_hash = blake3_hex(preimage.as_bytes());
+    assert!(matches!(
+        HostedAtlas::rebuild_from_records(&forged),
+        Err(PlaneError::ChainTampered(ref m)) if m.contains("principal/method mismatch")
     ));
     let _ = fs::remove_dir_all(&mismatch_root);
 

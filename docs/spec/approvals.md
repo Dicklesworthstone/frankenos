@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `SEC.06` (`fos-w7zqs`: `fos-2hpa`, `fos-x5o8`, `fos-qxau`)
-- Decision: `DEC-18` (cryptographically bound R2/R3 approval challenges with independent reviewers)
+- Decisions: `DEC-62`, `DEC-63` (cryptographically bound R2/R3 approval challenges with independent reviewers)
 - First gate: `G2` (`plan §22`)
 
 This specification defines the Warden R2/R3 approval broker
@@ -13,8 +13,11 @@ checks.
 
 ## Objects and transitions
 
+- `Effect`: what a request would do now. It has the method, the target and the details that decide
+  the outcome. Its identity is the BLAKE3 digest of its canonical JSON.
 - `ApprovalChallenge`: binds `(operation_id, proposer_id, effect_identity, target_summary,
-  compensation_summary, presence_nonce, expires_at_ms)` into a BLAKE3 `canonical_digest`.
+  compensation_summary, presence_nonce, expires_at_ms)` into a BLAKE3 `canonical_digest`. The
+  record in the log holds the effect as well.
 - `ReviewerIdentity` / `ApprovalVote`: carries reviewer `principal_id`, `controller_chain`,
   `spawner_id`, presented compensation summary, and signed challenge digest.
 - `ApprovalBroker`: tracks active challenges, spent presence nonces, admitted votes, used
@@ -44,8 +47,23 @@ ready again. It is written only if the effect was refused and the log shows that
   service that does not stop when asked leaves the approval used as well.
 - The log holds the whole challenge, with its nonce. `session.replay` answers with digests only, but
   anyone who can read the profile's files can read a pending challenge.
-- An approval names its effect only in text that the reviewer reads. The broker does not yet compare
-  it with the request that uses the approval.
+- One request, one state (`fos-9is0m.2`): the proposer names a method and its arguments, and the
+  server works out the effect by a dry run. The server works it out again when the approval is used.
+  Another effect is refused before anything is recorded, and the approval stays unused. The details
+  are:
+  - `workspace.promote`: `force`, and each file with its digest before and after. The effect names
+    at most 50 files and says how many it left out. Its digest covers all of them. The effect also
+    names each lease of another agent that `force` overrides. All of this is compared once more when
+    the promotion has read the files.
+  - `config.commit`: the head of the settings, and each changed key with its value before and after.
+  - `config.rollback`: the revision, the head of the settings, and each key that would change.
+  - `service.stop` and `service.fault`: the region and the generation of the running instance.
+- A caller cannot state the identity or the summary of an effect. A challenge in a log from before
+  `fos-9is0m.2` has only such words. The log opens, and that approval cannot be used.
+- The one who uses an approval need not be the one who asked for it. The effect is the same, and the
+  log names both.
+- An approval is asked for by choice: a request that names no approval is not refused for that.
+  Which requests need one is a decision of the policy, which the hosted plane does not have yet.
 - Structural safety (`C1`): `#![forbid(unsafe_code)]` and zero canary leakage in receipts or
   diagnostics.
 
@@ -59,11 +77,16 @@ ready again. It is written only if the effect was refused and the log shows that
 - `ApprovalError::ChallengeExpired` / `UnknownChallenge`.
 - `APPROVAL_ALREADY_CONSUMED`: the reply and `approval.status` say which request used the approval
   and whether the log shows its effect (`COMMITTED`) or not (`UNKNOWN`).
+- `APPROVAL_EFFECT_MISMATCH`: the approval is for another request, or its target changed since the
+  vote. The reply has the method, the target and the identity of both effects, and no value that
+  either would write.
 
 ## Nerve interface
 
-`fos approve challenge` and `fos approve vote` map onto `ApprovalBroker`. Hosted verification is
-driven by `hosted-plane sec06 --profile <dir>` and `scripts/test_sec06_e2e.py`. The served calls
+`fos approval challenge` and `fos approval vote` map onto `ApprovalBroker`. A challenge takes
+`effect_method` and `effect_args`, the arguments of that method as the text of a JSON object.
+`approval.status` states the effect, so a reviewer need not trust the words of the proposer. It does
+not give the nonce. Hosted verification is driven by `hosted-plane sec06 --profile <dir>` and `scripts/test_sec06_e2e.py`. The served calls
 `approval.challenge`, `approval.vote` and `approval.status` are tested across kills of the server by
 `scripts/test_hst02_e2e.py`.
 

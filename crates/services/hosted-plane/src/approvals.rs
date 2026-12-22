@@ -30,10 +30,64 @@ pub struct ReviewerIdentity {
     pub spawner_id: String,
 }
 
+/// What an approval is for: a method, what it acts on, and all that decides its
+/// outcome. The server works it out from a request and from its own state, once
+/// for the reviewer and again when the approval is used (`fos-9is0m.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effect {
+    pub method: String,
+    pub target: String,
+    pub details: JsonValue,
+}
+
+/// How the identity of an effect begins. Until `fos-9is0m.2` the caller wrote one.
+const EFFECT: &str = "fos-effect-v1:";
+
+impl Effect {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val(&self.method)),
+            ("target", JsonValue::str_val(&self.target)),
+            ("details", self.details.clone()),
+        ])
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let text = |key| value.get(key)?.as_str().map(String::from);
+        Some(Self {
+            method: text("method")?,
+            target: text("target")?,
+            details: value.get("details")?.clone(),
+        })
+    }
+
+    /// Requests with the same identity do the same to the same state.
+    pub fn identity(&self) -> String {
+        let canonical = self.to_json().to_canonical_string();
+        format!("{EFFECT}{}", blake3_hex(canonical.as_bytes()))
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} {}", self.method, self.target)
+    }
+
+    /// What a refusal says about an effect. The values that it would write are
+    /// not in it.
+    pub fn name(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val(&self.method)),
+            ("target", JsonValue::str_val(&self.target)),
+            ("effect_identity", JsonValue::str_val(self.identity())),
+        ])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalChallenge {
     pub operation_id: String,
     pub proposer_id: String,
+    /// None in a log from before `fos-9is0m.2`. Such an approval cannot be used.
+    pub effect: Option<Effect>,
     pub effect_identity: String,
     pub target_summary: String,
     pub compensation_summary: String,
@@ -70,7 +124,7 @@ impl ApprovalChallenge {
     /// The record of this challenge in the Witness log. It holds everything that
     /// a restart needs to judge a vote as this server would.
     pub fn to_record(&self) -> JsonValue {
-        JsonValue::obj(vec![
+        let mut fields = vec![
             ("method", JsonValue::str_val(CHALLENGE)),
             ("operation_id", JsonValue::str_val(&self.operation_id)),
             ("proposer_id", JsonValue::str_val(&self.proposer_id)),
@@ -87,7 +141,9 @@ impl ApprovalChallenge {
                 "canonical_digest",
                 JsonValue::str_val(&self.canonical_digest),
             ),
-        ])
+        ];
+        fields.extend(self.effect.iter().map(|e| ("effect", e.to_json())));
+        JsonValue::obj(fields)
     }
 }
 
@@ -285,9 +341,13 @@ impl ApprovalBroker {
                 if summary_only(["effect_identity", "presence_nonce", "issued_at_ms"]) {
                     return Ok(());
                 }
+                let effect = field("effect").map(|value| {
+                    Effect::from_json(value).ok_or_else(|| damaged("no whole `effect`".into()))
+                });
                 let ch = ApprovalChallenge {
                     operation_id: text("operation_id")?,
                     proposer_id: text("proposer_id")?,
+                    effect: effect.transpose()?,
                     effect_identity: text("effect_identity")?,
                     target_summary: text("target_summary")?,
                     compensation_summary: text("compensation_summary")?,
@@ -307,6 +367,16 @@ impl ApprovalBroker {
                 );
                 if digest != ch.canonical_digest || ch.proposer_id != rec.principal {
                     return Err(damaged("the challenge does not match its digest".into()));
+                }
+                let stated = match &ch.effect {
+                    Some(effect) => {
+                        ch.effect_identity == effect.identity()
+                            && ch.target_summary == effect.summary()
+                    }
+                    None => !ch.effect_identity.starts_with(EFFECT),
+                };
+                if !stated {
+                    return Err(damaged("the challenge does not match its effect".into()));
                 }
                 self.install(ch);
             }
@@ -374,19 +444,19 @@ impl ApprovalBroker {
         &mut self,
         operation_id: &str,
         proposer_id: &str,
-        effect_identity: &str,
-        target_summary: &str,
+        effect: &Effect,
         compensation_summary: &str,
         presence_nonce: &str,
         issued_at_ms: u64,
         ttl_ms: u64,
     ) -> ApprovalChallenge {
         let expires_at_ms = issued_at_ms.saturating_add(ttl_ms);
+        let (effect_identity, target_summary) = (effect.identity(), effect.summary());
         let canonical_digest = ApprovalChallenge::compute_digest(
             operation_id,
             proposer_id,
-            effect_identity,
-            target_summary,
+            &effect_identity,
+            &target_summary,
             compensation_summary,
             presence_nonce,
             expires_at_ms,
@@ -394,8 +464,9 @@ impl ApprovalBroker {
         let ch = ApprovalChallenge {
             operation_id: operation_id.to_string(),
             proposer_id: proposer_id.to_string(),
-            effect_identity: effect_identity.to_string(),
-            target_summary: target_summary.to_string(),
+            effect: Some(effect.clone()),
+            effect_identity,
+            target_summary,
             compensation_summary: compensation_summary.to_string(),
             presence_nonce: presence_nonce.to_string(),
             issued_at_ms,
@@ -555,6 +626,11 @@ impl ApprovalBroker {
         Ok(list.len())
     }
 
+    /// The request for an approval, if it is known.
+    pub fn challenge(&self, operation_id: &str) -> Option<&ApprovalChallenge> {
+        self.challenges.get(operation_id)
+    }
+
     /// When this request stops waiting for votes, if it is known.
     pub fn expires_at_ms(&self, operation_id: &str) -> Option<u64> {
         self.challenges.get(operation_id).map(|ch| ch.expires_at_ms)
@@ -594,11 +670,16 @@ pub fn run_sec06_integrated(
     broker.register_neutral_spawner("init.supervisor");
 
     // Issue challenge for an R3 operation proposed by `agent-proposer`
+    let image = blake3_hex(format!("effect:deploy-prod:{canary}").as_bytes());
+    let deploy = Effect {
+        method: "deploy-prod".into(),
+        target: "slot-b:/boot".into(),
+        details: JsonValue::obj(vec![("image", JsonValue::str_val(image))]),
+    };
     let ch1 = broker.issue_challenge(
         "op-sec06-1",
         "agent-proposer",
-        &blake3_hex(format!("effect:deploy-prod:{canary}").as_bytes()),
-        "slot-b:/boot",
+        &deploy,
         "rollback to slot-a via Cold Journal within 60s",
         "nonce-presence-1001",
         10_000,

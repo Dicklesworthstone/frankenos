@@ -11,7 +11,9 @@ use crate::anchors::{
     AsOfOutcome, EvidenceAnchor, UnknownReason, capture_anchor, export_checkpoint_closure,
     query_as_of, restore_into_fresh_profile, verify_anchor, verify_export_closure,
 };
-use crate::approvals::{ApprovalBroker, ApprovalError, ApprovalVote, ReviewerIdentity, Spend};
+use crate::approvals::{
+    ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, Effect, ReviewerIdentity, Spend,
+};
 use crate::atlas::{HostedAtlas, OpLifecycle, lease_end, workspace_path};
 use crate::audit::{
     AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
@@ -39,12 +41,12 @@ use crate::witness::{
 use crate::workflow::{
     EditKeyScope, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
     WorkspaceProjection, depot_not_writable, is_protected, is_server_operation, lease_conflict,
-    live_swarm, lock_server, lock_stores, open_depot, query_workspace_records, record_cut,
-    swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
-    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork,
-    workspace_fork_edit, workspace_idem_compact, workspace_lease_acquire, workspace_lease_list,
-    workspace_lease_release, workspace_lease_renew, workspace_promote, workspace_situation,
-    workspace_undo,
+    live_swarm, lock_server, lock_stores, open_depot, promotion_effect, query_workspace_records,
+    record_cut, swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare,
+    workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
+    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_lease_renew,
+    workspace_promote, workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -139,6 +141,13 @@ struct LiveService {
     svc_sock: Option<PathBuf>,
     active_token: Option<String>,
     child: Option<Child>,
+}
+
+/// An approval that a request used up, and where the log says so.
+struct SpentApproval {
+    id: String,
+    seq: u64,
+    effect: Effect,
 }
 
 struct RetiredService {
@@ -2024,7 +2033,7 @@ impl HostedState {
                             }
                         };
                         let spent = match self.spend_approval(
-                            request_id, posture, surface, op_id, principal, args, method, branch,
+                            request_id, posture, surface, op_id, principal, args, method,
                         ) {
                             Ok(spent) => spent,
                             Err(refusal) => return refusal,
@@ -2039,7 +2048,10 @@ impl HostedState {
                             live: Some(&live),
                             now_ms: self.faults.lease_clock_ms,
                         };
-                        let promo = workspace_promote(profile, &ws_root, branch, principal, force);
+                        let approved = spent.as_ref().map(|spent| &spent.effect);
+                        let promo = workspace_promote(
+                            profile, &ws_root, branch, principal, force, approved,
+                        );
                         promo.map_err(|mut e| {
                             e.message += &self.return_approval(op_id, principal, spent);
                             e
@@ -3717,7 +3729,7 @@ impl HostedState {
         // already changed the service.
         let method = format!("service.{action}");
         if let Err(refusal) = self.spend_approval(
-            request_id, posture, surface, op_id, principal, args, &method, name,
+            request_id, posture, surface, op_id, principal, args, &method,
         ) {
             return refusal;
         }
@@ -4150,9 +4162,107 @@ impl HostedState {
         }
     }
 
-    /// Use up the approval that this request names, if it names one. The log says
-    /// so before the effect begins, so no cut can lead to a second effect. The
-    /// answer is the approval and the number of its record.
+    /// What this request would do now, worked out without doing any of it. What
+    /// would be refused now is refused here (`fos-9is0m.2`).
+    fn effect_of(
+        &self,
+        method: &str,
+        principal: &str,
+        args: &JsonValue,
+    ) -> Result<Effect, WorkflowError> {
+        let refused = |code, why: String| WorkflowError::new(code, why, JsonValue::Null);
+        let invalid = |why: &str| refused("INVALID_ARGUMENT", why.into());
+        let config_refused = |e| {
+            let (code, message, details) = Self::map_config_err(e);
+            WorkflowError::new(code, message, details)
+        };
+        let text = |key| args.get(key).and_then(JsonValue::as_str);
+        let (target, details) = match method {
+            "workspace.promote" => {
+                let force = Self::parse_opt_bool(args, "force").map_err(|why| invalid(&why))?;
+                let Some(root) = &self.workspace_root else {
+                    let why = "hosted server has no bound workspace_root";
+                    return Err(refused("WORKSPACE_NOT_BOUND", why.into()));
+                };
+                let profile = WorkspaceProfile {
+                    vault: Some(&self.vault),
+                    now_ms: self.faults.lease_clock_ms,
+                    ..WorkspaceProfile::offline(self.jail.root())
+                };
+                let records = self.witness.records();
+                let branch = text("branch").unwrap_or("");
+                let force = force.unwrap_or(false);
+                return promotion_effect(
+                    profile, &self.jail, records, root, branch, principal, force,
+                );
+            }
+            "service.stop" | "service.fault" => {
+                let name = text("name").filter(|name| Self::validate_service_name(name));
+                let name = name.ok_or_else(|| invalid("missing or invalid service `name`"))?;
+                let Some(service) = self.services.get(name) else {
+                    let why = format!("unknown supervised service `{name}`");
+                    return Err(refused("SERVICE_NOT_FOUND", why));
+                };
+                // The process that runs now. A later one has another region.
+                let region = JsonValue::Int(service.region_id as i64);
+                let generation = JsonValue::Int(i64::from(service.generation));
+                let instance = vec![("region_id", region), ("generation", generation)];
+                (name.to_string(), JsonValue::obj(instance))
+            }
+            "config.commit" => {
+                let head = text("expected_head").filter(|head| !head.is_empty());
+                let head = head.ok_or_else(|| invalid("missing non-empty `expected_head`"))?;
+                let changes = self.parse_config_changes(args);
+                let changes = changes.map_err(|(code, why)| refused(code, why))?;
+                let allowed = self.config.check_commit(principal, head, &changes);
+                allowed.map_err(config_refused)?;
+                let changes = vec![("changes", self.config_changes_json(&changes))];
+                (head.to_string(), JsonValue::obj(changes))
+            }
+            "config.rollback" => {
+                let revision = args.get("target_revision").and_then(JsonValue::as_u64);
+                let revision = revision
+                    .ok_or_else(|| invalid("missing unsigned integer `target_revision`"))?;
+                let state = self.config.check_rollback(principal, revision);
+                let mut changes = state.map_err(config_refused)?;
+                changes.retain(|key, value| self.config.effective(key) != Some(value));
+                let head = JsonValue::str_val(self.config.authority_head());
+                let changes = self.config_changes_json(&changes);
+                let details = vec![("authority_head", head), ("changes", changes)];
+                (format!("revision {revision}"), JsonValue::obj(details))
+            }
+            _ => {
+                return Err(refused(
+                    "INVALID_ARGUMENT",
+                    format!(
+                        "`{method}` takes no approval. workspace.promote, service.stop, service.fault, config.commit and config.rollback do"
+                    ),
+                ));
+            }
+        };
+        Ok(Effect {
+            method: method.into(),
+            target,
+            details,
+        })
+    }
+
+    /// Settings with the value that each has now.
+    fn config_changes_json(&self, changes: &BTreeMap<String, ConfigValue>) -> JsonValue {
+        let row = |(key, to): (&String, &ConfigValue)| {
+            let from = self.config.effective(key).map(ConfigValue::to_json);
+            let from = ("from", from.unwrap_or(JsonValue::Null));
+            (
+                key.clone(),
+                JsonValue::obj(vec![from, ("to", to.to_json())]),
+            )
+        };
+        JsonValue::Object(changes.iter().map(row).collect())
+    }
+
+    /// Use up the approval that this request names, if it names one. It has to be
+    /// an approval of what the request would do now. The log says so before the
+    /// effect begins, so no cut can lead to a second effect.
     #[allow(clippy::too_many_arguments)]
     fn spend_approval(
         &mut self,
@@ -4163,25 +4273,48 @@ impl HostedState {
         principal: &str,
         args: &JsonValue,
         method: &str,
-        target: &str,
-    ) -> Result<Option<(String, u64)>, DispatchOutcome> {
+    ) -> Result<Option<SpentApproval>, DispatchOutcome> {
         let approval_op = args.get("approval_op_id").and_then(JsonValue::as_str);
         let Some(aid) = approval_op.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        if let Err((code, msg)) = self.check_approval_ready(aid) {
+        let refuse = |code, why: &str, details| {
+            let refusal = Self::err_envelope(request_id, posture, surface, code, why, details);
+            Err(DispatchOutcome::Reply(refusal))
+        };
+        let approved = match self.check_approval_ready(aid) {
+            Ok(approved) => approved,
+            Err((code, msg)) => {
+                let details = JsonValue::obj(vec![
+                    ("approval_op_id", JsonValue::str_val(aid)),
+                    ("spent", self.spend_json(aid)),
+                ]);
+                return refuse(code, &msg, details);
+            }
+        };
+        let effect = match self.effect_of(method, principal, args) {
+            Ok(effect) => effect,
+            Err(e) => return refuse(e.code, &e.message, e.details),
+        };
+        if effect != *approved {
             let details = JsonValue::obj(vec![
                 ("approval_op_id", JsonValue::str_val(aid)),
-                ("spent", self.spend_json(aid)),
+                ("approved", approved.name()),
+                ("requested", effect.name()),
             ]);
-            return Err(DispatchOutcome::Reply(Self::err_envelope(
-                request_id, posture, surface, code, &msg, details,
-            )));
+            let why = format!(
+                "approval `{aid}` is for another effect, or for another state of its target. It was not used. Ask for an approval of this request with approval.challenge"
+            );
+            return refuse("APPROVAL_EFFECT_MISMATCH", &why, details);
         }
-        let record = Spend::to_record(aid, method, target);
+        let record = Spend::to_record(aid, method, &effect.target);
         match self.record_and_apply(op_id, principal, WitnessKind::SessionEvent, record) {
             // The log has the record. Only the view of it is behind.
-            Ok(seq) | Err(PlaneError::RecordedOnly { seq, .. }) => Ok(Some((aid.to_string(), seq))),
+            Ok(seq) | Err(PlaneError::RecordedOnly { seq, .. }) => Ok(Some(SpentApproval {
+                id: aid.to_string(),
+                seq,
+                effect,
+            })),
             Err(e) => Err(DispatchOutcome::Reply(Self::record_error(
                 request_id, posture, surface, &e,
             ))),
@@ -4194,9 +4327,9 @@ impl HostedState {
         &mut self,
         op_id: &str,
         principal: &str,
-        spent: Option<(String, u64)>,
+        spent: Option<SpentApproval>,
     ) -> String {
-        let Some((aid, seq)) = spent else {
+        let Some(SpentApproval { id: aid, seq, .. }) = spent else {
             return String::new();
         };
         if self.refresh().is_ok() && self.witness.head_seq() == seq {
@@ -4238,7 +4371,11 @@ impl HostedState {
         ])
     }
 
-    fn check_approval_ready(&self, approval_op_id: &str) -> Result<(), (&'static str, String)> {
+    /// What this approval is for, if it can be used now.
+    fn check_approval_ready(
+        &self,
+        approval_op_id: &str,
+    ) -> Result<&Effect, (&'static str, String)> {
         if self.approvals.spend(approval_op_id).is_some() {
             return Err((
                 "APPROVAL_ALREADY_CONSUMED",
@@ -4253,7 +4390,15 @@ impl HostedState {
                 ),
             ));
         }
-        Ok(())
+        let challenge = self.approvals.challenge(approval_op_id);
+        challenge.and_then(|ch| ch.effect.as_ref()).ok_or_else(|| {
+            (
+                "APPROVAL_REQUIRED",
+                format!(
+                    "approval `{approval_op_id}` is from before approvals were bound to an effect. Ask for it again"
+                ),
+            )
+        })
     }
 
     fn map_approval_err(err: ApprovalError) -> (&'static str, String) {
@@ -4410,8 +4555,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(effect_identity) = args
-            .get("effect_identity")
+        for key in ["effect_identity", "target_summary"] {
+            if args.get(key).is_some_and(|value| *value != JsonValue::Null) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    &format!(
+                        "`{key}` is worked out by the server. Give the request to approve as `effect_method` and `effect_args`"
+                    ),
+                    JsonValue::Null,
+                ));
+            }
+        }
+        let Some(effect_method) = args
+            .get("effect_method")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
         else {
@@ -4420,21 +4579,18 @@ impl HostedState {
                 posture,
                 surface,
                 "INVALID_ARGUMENT",
-                "missing non-empty `effect_identity`",
+                "missing non-empty `effect_method`",
                 JsonValue::Null,
             ));
         };
-        let Some(target_summary) = args
-            .get("target_summary")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        else {
+        let effect_args = args.get("effect_args").and_then(JsonValue::as_str);
+        let Some(Ok(effect_args @ JsonValue::Object(_))) = effect_args.map(parse_json) else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "INVALID_ARGUMENT",
-                "missing non-empty `target_summary`",
+                "`effect_args` must be the text of a JSON object with the arguments of `effect_method`",
                 JsonValue::Null,
             ));
         };
@@ -4540,13 +4696,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
+        let effect = match self.effect_of(effect_method, proposer_id, &effect_args) {
+            Ok(effect) => effect,
+            Err(e) => return Self::refusal(request_id, posture, surface, &e),
+        };
+        let effect_json = effect.to_json();
+        let mut texts = vec![operation_id, compensation_summary, presence_nonce];
+        texts.extend(effect_json.texts());
+        if let Err(e) = self.refuse_protected(texts) {
+            return Self::refusal(request_id, posture, surface, &e);
+        }
         let issued_at_ms = now_ms();
         // Drafted on a copy. It counts once the log has it.
         let ch = self.approvals.clone().issue_challenge(
             operation_id,
             proposer_id,
-            effect_identity,
-            target_summary,
+            &effect,
             compensation_summary,
             presence_nonce,
             issued_at_ms,
@@ -4560,6 +4725,7 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("operation_id", JsonValue::str_val(&ch.operation_id)),
                     ("proposer_id", JsonValue::str_val(&ch.proposer_id)),
+                    ("effect", effect_json),
                     ("effect_identity", JsonValue::str_val(&ch.effect_identity)),
                     ("target_summary", JsonValue::str_val(&ch.target_summary)),
                     (
@@ -4744,7 +4910,6 @@ impl HostedState {
             }
         };
         let consumed = self.approvals.spend(operation_id).is_some();
-        let ready = admitted_count > 0 && !consumed;
         let record = vote.to_record(admitted_count);
         match self.record_and_apply(op_id, reviewer_id, WitnessKind::OpCommit, record) {
             Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
@@ -4757,7 +4922,10 @@ impl HostedState {
                     ("approved", JsonValue::Bool(approved)),
                     ("admitted_count", JsonValue::Int(admitted_count as i64)),
                     ("consumed", JsonValue::Bool(consumed)),
-                    ("ready_for_execution", JsonValue::Bool(ready)),
+                    (
+                        "ready_for_execution",
+                        JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
+                    ),
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
@@ -4788,8 +4956,13 @@ impl HostedState {
         };
         let admitted_count = self.approvals.admitted_count_at(operation_id, now_ms());
         let consumed = self.approvals.spend(operation_id).is_some();
-        // Null means that the log holds no such request.
+        // Null means that the log holds no such request. The nonce is not told.
         let expires_at_ms = self.approvals.expires_at_ms(operation_id);
+        let challenge = self.approvals.challenge(operation_id);
+        let term = |of: fn(&ApprovalChallenge) -> &String| {
+            challenge.map_or(JsonValue::Null, |ch| JsonValue::str_val(of(ch)))
+        };
+        let effect = challenge.and_then(|ch| ch.effect.as_ref());
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -4805,8 +4978,13 @@ impl HostedState {
                 ("spent", self.spend_json(operation_id)),
                 (
                     "ready_for_execution",
-                    JsonValue::Bool(admitted_count > 0 && !consumed),
+                    JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
                 ),
+                ("proposer_id", term(|ch| &ch.proposer_id)),
+                ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
+                ("effect_identity", term(|ch| &ch.effect_identity)),
+                ("compensation_summary", term(|ch| &ch.compensation_summary)),
+                ("canonical_digest", term(|ch| &ch.canonical_digest)),
             ]),
         ))
     }
@@ -5856,7 +6034,6 @@ impl HostedState {
                 ));
             }
         };
-        let method = "config.commit";
         let spent = match self.spend_approval(
             request_id,
             posture,
@@ -5864,8 +6041,7 @@ impl HostedState {
             op_id,
             principal,
             args,
-            method,
-            expected_head,
+            "config.commit",
         ) {
             Ok(spent) => spent,
             Err(refusal) => return refusal,
@@ -5928,10 +6104,9 @@ impl HostedState {
             ));
         };
         let method = "config.rollback";
-        let target = format!("revision {target_rev}");
-        let spent = match self.spend_approval(
-            request_id, posture, surface, op_id, principal, args, method, &target,
-        ) {
+        let spent = match self
+            .spend_approval(request_id, posture, surface, op_id, principal, args, method)
+        {
             Ok(spent) => spent,
             Err(refusal) => return refusal,
         };
@@ -10765,6 +10940,91 @@ mod lease_tests {
     }
 
     /// A lease on a directory covers the files in it, and only those.
+    /// Undo and promotion ask for the leases of other agents as well. A set of
+    /// files with one leased file changes whole and by force, or not at all.
+    #[test]
+    fn fos_zckc7_12_a_leased_file_changes_only_by_force() {
+        const START: u64 = 1_000_000;
+        // Somebody has a lease when ann changes `b` and `d/a`: its path, its
+        // holder, the time of the change, and whether the lease is in the way.
+        let cases = [
+            ("d/a", "bob", START, true),
+            ("d", "bob", START, true),
+            ("d", "bob", START + HALF_HOUR - 1, true),
+            ("d", "bob", START + HALF_HOUR, false),
+            ("d/a", "ann", START, false),
+            ("d/c", "bob", START, false),
+            ("e", "bob", START, false),
+        ];
+        let text = |s: &str| JsonValue::str_val(s);
+        let edit = |path: &str| vec![("path", text(path)), ("content", text("one"))];
+        for (n, (path, holder, at, in_the_way)) in cases.into_iter().enumerate() {
+            for (method, force) in [
+                ("workspace.undo", false),
+                ("workspace.undo", true),
+                ("workspace.promote", false),
+                ("workspace.promote", true),
+            ] {
+                let case = format!("{n} {method} force={force}");
+                CLOCK.set(Some(START));
+                let mut plane = Plane::new("force");
+                let files = [plane.ws.join("b"), plane.ws.join("d/a")];
+                let mut args = vec![("force", JsonValue::Bool(force))];
+                if method == "workspace.undo" {
+                    for file in ["b", "d/a"] {
+                        taken(&plane.ask("ann", CALLS[1], file));
+                        assert_eq!(code(&plane.call("ann", "workspace.edit", edit(file))), "ok");
+                        assert_eq!(code(&plane.ask("ann", RELEASE, file)), "ok");
+                    }
+                } else {
+                    let branch = ("branch", text("f"));
+                    args.push(branch.clone());
+                    let fork = plane.call("ann", "workspace.fork", vec![branch.clone()]);
+                    assert_eq!(code(&fork), "ok");
+                    for file in ["b", "d/a"] {
+                        let mut args = edit(file);
+                        args.push(branch.clone());
+                        assert_eq!(code(&plane.call("ann", "workspace.fork.edit", args)), "ok");
+                    }
+                }
+                let there = files.each_ref().map(|file| file.exists());
+                let lease = taken(&plane.ask(holder, CALLS[1], path));
+                let before = plane.state.witness.head_seq();
+                CLOCK.set(Some(at));
+                let reply = plane.call("ann", method, args);
+                let now = files.each_ref().map(|file| file.exists());
+                let part = |of: &JsonValue, key| of.get(key).unwrap().clone();
+                if in_the_way && !force {
+                    assert_eq!(code(&reply), "LEASE_CONFLICT", "{case}: {reply:?}");
+                    let details = part(&part(&reply, "error"), "details");
+                    assert_eq!(part(&details, "leased_path"), text(path), "{case}");
+                    assert_eq!(part(&details, "lease_id"), text(&lease.1), "{case}");
+                    assert_eq!(now, there, "{case}");
+                    assert_eq!(plane.state.witness.head_seq(), before, "{case}");
+                } else {
+                    assert_eq!(code(&reply), "ok", "{case}: {reply:?}");
+                    assert_eq!(now, there.map(|was| !was), "{case}");
+                    let written = &plane.state.witness.records()[before as usize..];
+                    let named = written
+                        .iter()
+                        .filter_map(|r| r.payload.get("overridden_leases"));
+                    let named: Vec<_> = named.flat_map(|n| n.as_array().unwrap()).collect();
+                    let told = part(&part(&reply, "data"), "overridden_leases");
+                    assert!(told.as_array().unwrap().iter().eq(named.iter().copied()));
+                    assert_eq!(named.len(), usize::from(in_the_way), "{case}: {named:?}");
+                    for name in named {
+                        assert_eq!(part(name, "holder"), text(holder), "{case}");
+                        assert_eq!(part(name, "lease_id"), text(&lease.1), "{case}");
+                        assert_eq!(part(name, "leased_path"), text(path), "{case}");
+                    }
+                }
+                plane.restart();
+                plane.remove();
+            }
+        }
+        CLOCK.set(None);
+    }
+
     #[test]
     fn fos_zckc7_11_a_lease_covers_what_is_below_its_path() {
         for method in &CALLS[..2] {
@@ -10918,7 +11178,9 @@ mod approval_tests {
     /// It may change `net.dns.nameserver`, and it asks for the approvals.
     const OWNER: &str = "admin:net";
     const SPENT: &str = "APPROVAL_ALREADY_CONSUMED";
+    const MISMATCH: &str = "APPROVAL_EFFECT_MISMATCH";
     const HOUR_MS: i64 = 3_600_000;
+    type Args = Vec<(&'static str, JsonValue)>;
 
     fn text(of: &JsonValue, key: &str) -> String {
         let value = of.get(key).and_then(JsonValue::as_str);
@@ -10930,16 +11192,49 @@ mod approval_tests {
         reply.get("data").unwrap().clone()
     }
 
+    /// Ask for an approval of `commit` as things are now.
     fn ask(plane: &mut Plane, id: &str, nonce: &str, ttl_ms: i64) -> JsonValue {
+        let effect = nameserver(&head(plane), "10.0.0.54");
+        ask_for(plane, id, nonce, ttl_ms, "config.commit", effect)
+    }
+
+    fn ask_for(
+        plane: &mut Plane,
+        id: &str,
+        nonce: &str,
+        ttl_ms: i64,
+        method: &str,
+        effect: Args,
+    ) -> JsonValue {
+        let effect = JsonValue::obj(effect).to_canonical_string();
         let args = vec![
             ("operation_id", JsonValue::str_val(id)),
-            ("effect_identity", JsonValue::str_val("effect")),
-            ("target_summary", JsonValue::str_val("target")),
+            ("effect_method", JsonValue::str_val(method)),
+            ("effect_args", JsonValue::str_val(effect)),
             ("compensation_summary", JsonValue::str_val("undo")),
             ("presence_nonce", JsonValue::str_val(nonce)),
             ("ttl_ms", JsonValue::Int(ttl_ms)),
         ];
         plane.call(OWNER, "approval.challenge", args)
+    }
+
+    fn nameserver(head: &str, address: &str) -> Args {
+        let change = ("net.dns.nameserver", JsonValue::str_val(address));
+        vec![
+            ("expected_head", JsonValue::str_val(head)),
+            ("changes", JsonValue::obj(vec![change])),
+        ]
+    }
+
+    /// Send a request that names this approval.
+    fn send(plane: &mut Plane, method: &str, mut args: Args, id: &str) -> JsonValue {
+        let who = if method.starts_with("workspace.") {
+            "ann"
+        } else {
+            OWNER
+        };
+        args.push(("approval_op_id", JsonValue::str_val(id)));
+        plane.call(who, method, args)
     }
 
     fn vote(plane: &mut Plane, who: &str, challenge: &JsonValue, approved: bool) -> String {
@@ -10966,13 +11261,7 @@ mod approval_tests {
 
     /// Change the configuration with this approval.
     fn commit(plane: &mut Plane, id: &str, head: &str) -> JsonValue {
-        let change = ("net.dns.nameserver", JsonValue::str_val("10.0.0.54"));
-        let args = vec![
-            ("expected_head", JsonValue::str_val(head)),
-            ("changes", JsonValue::obj(vec![change])),
-            ("approval_op_id", JsonValue::str_val(id)),
-        ];
-        plane.call(OWNER, "config.commit", args)
+        send(plane, "config.commit", nameserver(head, "10.0.0.54"), id)
     }
 
     fn head(plane: &Plane) -> String {
@@ -11090,11 +11379,7 @@ mod approval_tests {
             if more == 0 {
                 // The same change by the same caller, without the approval, comes
                 // right after the spend. It is not the effect of the cut request.
-                let change = ("net.dns.nameserver", JsonValue::str_val("10.0.0.54"));
-                let args = vec![
-                    ("expected_head", JsonValue::str_val(&now)),
-                    ("changes", JsonValue::obj(vec![change])),
-                ];
+                let args = nameserver(&now, "10.0.0.54");
                 data(&plane.call(OWNER, "config.commit", args));
             }
         }
@@ -11134,11 +11419,16 @@ mod approval_tests {
         assert_eq!(effects(&plane), 0);
 
         data(&plane.call("ann", "workspace.fork", branch("")));
-        data(&plane.call("ann", "workspace.promote", branch("ap")));
+        let promote = || vec![("branch", JsonValue::str_val("b"))];
+        let method = "workspace.promote";
+        let challenge = data(&ask_for(&mut plane, "pr", "pr", HOUR_MS, method, promote()));
+        assert_eq!(vote(&mut plane, "bob", &challenge, true), "ok");
+        data(&send(&mut plane, method, promote(), "pr"));
         plane.restart();
-        assert_eq!(status(&mut plane, "ap"), "spent");
-        let again = plane.call("ann", "workspace.promote", branch("ap"));
+        assert_eq!(status(&mut plane, "pr"), "spent");
+        let again = send(&mut plane, method, promote(), "pr");
         assert_eq!(spent_by(&again).1, "COMMITTED");
+        assert_eq!(status(&mut plane, "ap"), "ready");
         plane.remove();
     }
 
@@ -11194,8 +11484,13 @@ mod approval_tests {
                 missing += 1;
             }
         }
-        // Nine fields of the challenge, ten of the vote and two of the spend.
-        assert_eq!(missing, 21);
+        // Ten fields of the challenge, ten of the vote and two of the spend.
+        assert_eq!(missing, 22);
+        let JsonValue::Object(mut other) = records[0].payload.get("effect").unwrap().clone() else {
+            panic!("{records:?}");
+        };
+        other.insert("target".into(), JsonValue::str_val("elsewhere"));
+        damaged(0, "effect", Some(JsonValue::Object(other)));
         damaged(0, "target_summary", Some(JsonValue::str_val("elsewhere")));
         damaged(0, "expires_at_ms", Some(JsonValue::Int(i64::MAX)));
         damaged(0, "proposer_id", Some(JsonValue::str_val("bob")));
@@ -11247,8 +11542,307 @@ mod approval_tests {
         plane.remove();
     }
 
+    fn put(plane: &mut Plane, branch: &str, content: &str) {
+        let args = vec![
+            ("branch", JsonValue::str_val(branch)),
+            ("path", JsonValue::str_val(branch)),
+            ("content", JsonValue::str_val(content)),
+        ];
+        data(&plane.call("ann", "workspace.fork.edit", args));
+    }
+
+    fn fork(plane: &mut Plane, branch: &str) {
+        let args = vec![("branch", JsonValue::str_val(branch))];
+        data(&plane.call("ann", "workspace.fork", args));
+        put(plane, branch, "first");
+    }
+
+    /// A service that runs, as far as the server knows.
+    fn service(plane: &mut Plane, region_id: u64) {
+        let service = LiveService {
+            name: "svc".into(),
+            state: "ready".into(),
+            region_id,
+            generation: 1,
+            restarts: 0,
+            pid: None,
+            svc_sock: None,
+            active_token: None,
+            child: None,
+        };
+        plane.state.services.insert("svc".into(), service);
+    }
+
+    /// An approval works for the request that the reviewer saw, and only while
+    /// everything that decides its outcome is as it was then.
+    #[test]
+    fn fos_9is0m_2_an_approval_is_for_one_effect() {
+        let mut plane = Plane::new("effect");
+        fork(&mut plane, "safe");
+        fork(&mut plane, "other");
+        let host = ("zone.hostname", JsonValue::str_val("name"));
+        let first = vec![
+            ("expected_head", JsonValue::str_val(head(&plane))),
+            ("changes", JsonValue::obj(vec![host])),
+        ];
+        data(&plane.call(OWNER, "config.commit", first));
+        let voted_at = head(&plane);
+        let promote = |branch: &str, force| {
+            let branch = ("branch", JsonValue::str_val(branch));
+            vec![branch, ("force", JsonValue::Bool(force))]
+        };
+        let named = || vec![("name", JsonValue::str_val("svc"))];
+        let requests = [
+            ("workspace.promote", promote("safe", false)),
+            ("workspace.promote", promote("other", false)),
+            ("workspace.promote", promote("safe", true)),
+            ("config.commit", nameserver(&voted_at, "10.0.0.54")),
+            ("config.commit", nameserver(&voted_at, "10.0.0.55")),
+            (
+                "config.rollback",
+                vec![("target_revision", JsonValue::Int(0))],
+            ),
+            ("service.stop", named()),
+            ("service.fault", named()),
+        ];
+        service(&mut plane, 10);
+        let mut identities = Vec::new();
+        for (n, (method, args)) in requests.iter().enumerate() {
+            let id = format!("a{n}");
+            let asked = ask_for(&mut plane, &id, &id, HOUR_MS, method, args.clone());
+            let asked = data(&asked);
+            assert_eq!(vote(&mut plane, "bob", &asked, true), "ok", "{id}");
+            // The reviewer can ask the server what the approval is for.
+            let args = vec![("operation_id", JsonValue::str_val(&id))];
+            let told = data(&plane.call("bob", "approval.status", args));
+            for key in ["effect", "effect_identity", "canonical_digest"] {
+                assert_eq!(told.get(key), asked.get(key), "{id} {key}");
+            }
+            assert!(told.get("presence_nonce").is_none(), "{told:?}");
+            identities.push(text(&asked, "effect_identity"));
+        }
+        plane.restart();
+        service(&mut plane, 10);
+
+        // Each approval, with each of the other requests.
+        let before = plane.state.witness.head_seq();
+        let mut refused = 0;
+        for (given, approved) in identities.iter().enumerate() {
+            for (used, (method, args)) in requests.iter().enumerate() {
+                if given == used {
+                    continue;
+                }
+                let at = format!("the approval of {given}, used for {used}");
+                let reply = send(&mut plane, method, args.clone(), &format!("a{given}"));
+                assert_eq!(code(&reply), MISMATCH, "{at}: {reply:?}");
+                let details = reply.get("error").and_then(|e| e.get("details")).unwrap();
+                let identity = |key| text(details.get(key).unwrap(), "effect_identity");
+                assert_eq!(identity("approved"), *approved, "{at}");
+                assert_eq!(identity("requested"), identities[used], "{at}");
+                assert!(
+                    !format!("{reply:?}").contains("10.0.0.5"),
+                    "{at}: {reply:?}"
+                );
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 8 * 7);
+        assert_eq!(plane.state.witness.head_seq(), before);
+
+        // The state changes after the vote.
+        let try_now = |plane: &mut Plane, n: usize| {
+            let (method, args) = requests[n].clone();
+            code(&send(plane, method, args, &format!("a{n}"))).to_owned()
+        };
+        put(&mut plane, "safe", "second");
+        assert_eq!(try_now(&mut plane, 0), MISMATCH);
+        assert_eq!(try_now(&mut plane, 2), MISMATCH);
+        put(&mut plane, "safe", "first");
+        assert_eq!(try_now(&mut plane, 0), "ok");
+        assert_eq!(try_now(&mut plane, 1), "PROMOTE_BASE_CONFLICT");
+
+        assert_eq!(try_now(&mut plane, 4), "ok");
+        assert_eq!(try_now(&mut plane, 3), "AUTHORITY_HEAD_MISMATCH");
+        assert_eq!(try_now(&mut plane, 5), MISMATCH);
+        let again = nameserver(&head(&plane), "10.0.0.54");
+        let again = send(&mut plane, "config.commit", again, "a3");
+        assert_eq!(code(&again), MISMATCH, "{again:?}");
+
+        service(&mut plane, 11);
+        assert_eq!(try_now(&mut plane, 6), MISMATCH);
+        assert_eq!(try_now(&mut plane, 7), MISMATCH);
+
+        // By force, a promotion also removes what others put there since the vote.
+        let forced = promote("other", true);
+        let method = "workspace.promote";
+        let asked = data(&ask_for(
+            &mut plane,
+            "f",
+            "f",
+            HOUR_MS,
+            method,
+            forced.clone(),
+        ));
+        assert_eq!(vote(&mut plane, "bob", &asked, true), "ok");
+        let late = plane.ws.join("late");
+        fs::write(&late, "work").unwrap();
+        let reply = send(&mut plane, method, forced, "f");
+        assert_eq!(code(&reply), MISMATCH, "{reply:?}");
+        assert!(late.exists());
+
+        for (id, expected) in [("a0", "spent"), ("a4", "spent"), ("f", "ready")] {
+            assert_eq!(status(&mut plane, id), expected, "{id}");
+        }
+        for n in [1, 2, 3, 5, 6, 7] {
+            assert_eq!(status(&mut plane, &format!("a{n}")), "ready", "a{n}");
+        }
+        plane.remove();
+    }
+
+    /// What a forced promotion overrides is a part of what the reviewer approves.
+    #[test]
+    fn fos_zckc7_12_an_approval_names_the_leases_that_force_overrides() {
+        let mut plane = Plane::new("overridden");
+        fork(&mut plane, "safe");
+        let method = "workspace.promote";
+        let promote = |force| {
+            let branch = ("branch", JsonValue::str_val("safe"));
+            vec![branch, ("force", JsonValue::Bool(force))]
+        };
+        for (id, force) in [("plain", false), ("early", true)] {
+            let asked = ask_for(&mut plane, id, id, HOUR_MS, method, promote(force));
+            assert_eq!(vote(&mut plane, "bob", &data(&asked), true), "ok");
+        }
+        let path = vec![("path", JsonValue::str_val("safe"))];
+        let lease = data(&plane.call("cat", "workspace.lease.acquire", path));
+
+        let before = plane.state.witness.head_seq();
+        let plain = send(&mut plane, method, promote(false), "plain");
+        assert_eq!(code(&plain), "LEASE_CONFLICT", "{plain:?}");
+        let early = send(&mut plane, method, promote(true), "early");
+        assert_eq!(code(&early), MISMATCH, "{early:?}");
+        assert_eq!(plane.state.witness.head_seq(), before);
+        for id in ["plain", "early"] {
+            assert_eq!(status(&mut plane, id), "ready", "{id}");
+        }
+
+        let asked = data(&ask_for(
+            &mut plane,
+            "told",
+            "told",
+            HOUR_MS,
+            method,
+            promote(true),
+        ));
+        let details = asked.get("effect").unwrap().get("details").unwrap();
+        let named = details.get("overridden_leases").unwrap();
+        let [named] = named.as_array().unwrap() else {
+            panic!("{asked:?}");
+        };
+        for key in ["holder", "lease_id"] {
+            assert_eq!(text(named, key), text(&lease, key));
+        }
+        assert_eq!(vote(&mut plane, "bob", &asked, true), "ok");
+        data(&send(&mut plane, method, promote(true), "told"));
+        assert_eq!(fs::read(plane.ws.join("safe")).unwrap(), b"first");
+        plane.remove();
+    }
+
+    /// The files are read again when a promotion begins.
+    #[test]
+    fn fos_9is0m_2_files_that_change_in_between_stop_a_promotion() {
+        let mut plane = Plane::new("between");
+        fork(&mut plane, "safe");
+        let root = plane.state.jail.root().to_path_buf();
+        let profile = WorkspaceProfile::offline(&root);
+        let (jail, records) = (&plane.state.jail, plane.state.witness.records());
+        let approved =
+            promotion_effect(profile, jail, records, &plane.ws, "safe", "ann", false).unwrap();
+        put(&mut plane, "safe", "second");
+        let late = workspace_promote(profile, &plane.ws, "safe", "ann", false, Some(&approved));
+        assert_eq!(late.unwrap_err().code, MISMATCH);
+        assert!(!plane.ws.join("safe").exists());
+        plane.remove();
+    }
+
+    /// Until `fos-9is0m.2` the caller wrote what an approval was for. Such a log
+    /// opens, and its approvals cannot be used. Nobody can write one now.
+    #[test]
+    fn fos_9is0m_2_an_effect_in_the_words_of_a_caller_counts_for_nothing() {
+        let mut plane = Plane::new("words");
+        let (issued_at_ms, words) = (now_ms(), "config.commit");
+        let expires_at_ms = issued_at_ms + HOUR_MS as u64;
+        let digest = ApprovalChallenge::compute_digest(
+            "ap",
+            OWNER,
+            words,
+            words,
+            "undo",
+            "n",
+            expires_at_ms,
+        );
+        let old = ApprovalChallenge {
+            operation_id: "ap".into(),
+            proposer_id: OWNER.into(),
+            effect: None,
+            effect_identity: words.into(),
+            target_summary: words.into(),
+            compensation_summary: "undo".into(),
+            presence_nonce: "n".into(),
+            issued_at_ms,
+            expires_at_ms,
+            canonical_digest: digest,
+        };
+        let old = old.to_record();
+        let log = &mut plane.state.witness;
+        let written = log.append("old", OWNER, WitnessKind::OpIntent, old.clone());
+        written.unwrap();
+        plane.restart();
+        assert_eq!(vote(&mut plane, "bob", &old, true), "ok");
+        plane.restart();
+        assert_eq!(status(&mut plane, "ap"), "pending");
+        let now = head(&plane);
+        let refused = commit(&mut plane, "ap", &now);
+        assert_eq!(code(&refused), "APPROVAL_REQUIRED", "{refused:?}");
+
+        let before = plane.state.witness.head_seq();
+        let secret = "AWS_SECRET_ACCESS_KEY=x";
+        let effect = JsonValue::obj(nameserver(&now, "10.0.0.54")).to_canonical_string();
+        for (key, value, expected) in [
+            ("effect_identity", words, "INVALID_ARGUMENT"),
+            ("target_summary", words, "INVALID_ARGUMENT"),
+            ("effect_method", "mail.send", "INVALID_ARGUMENT"),
+            ("effect_method", "", "INVALID_ARGUMENT"),
+            ("effect_args", "[]", "INVALID_ARGUMENT"),
+            ("effect_args", "{", "INVALID_ARGUMENT"),
+            ("effect_args", "{}", "INVALID_ARGUMENT"),
+            ("presence_nonce", secret, "EXFIL_REFUSED"),
+            ("compensation_summary", secret, "EXFIL_REFUSED"),
+        ] {
+            let mut args = BTreeMap::from([
+                ("operation_id", "new"),
+                ("effect_method", "config.commit"),
+                ("effect_args", effect.as_str()),
+                ("compensation_summary", "undo"),
+                ("presence_nonce", "new"),
+            ]);
+            args.insert(key, value);
+            let args = args.into_iter().map(|(k, v)| (k, JsonValue::str_val(v)));
+            let reply = plane.call(OWNER, "approval.challenge", args.collect());
+            assert_eq!(code(&reply), expected, "{key} {value}: {reply:?}");
+        }
+        assert_eq!(plane.state.witness.head_seq(), before);
+
+        // Asked for again, it is an approval of what the server says.
+        grant(&mut plane, "ap");
+        data(&commit(&mut plane, "ap", &now));
+        plane.remove();
+    }
+
     #[derive(Default)]
     struct Row {
+        /// The settings that the request was asked for.
+        asked_at: String,
         challenge: Option<JsonValue>,
         nonce_used: bool,
         voters: BTreeSet<&'static str>,
@@ -11261,7 +11855,8 @@ mod approval_tests {
     fn fos_zckc7_3_approvals_agree_with_a_small_model() {
         const STEPS: u64 = 40;
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-        for seed in 0..6_u64 {
+        // In the last three, a commit makes the other approval out of date.
+        for seed in [0, 1, 5, 8, 15, 16_u64] {
             let mut plane = Plane::new(&format!("approvals{seed}"));
             let mut table: BTreeMap<&str, Row> = BTreeMap::new();
             let mut changes = 0;
@@ -11299,6 +11894,8 @@ mod approval_tests {
                             SPENT
                         } else if row.voters.is_empty() {
                             "APPROVAL_REQUIRED"
+                        } else if right && row.asked_at != now {
+                            MISMATCH
                         } else if right {
                             row.spent = true;
                             changes += 1;
@@ -11309,10 +11906,16 @@ mod approval_tests {
                         ("commit", got, expected)
                     }
                     _ => {
+                        let now = head(&plane);
                         let reply = ask(&mut plane, id, &at, HOUR_MS);
                         if !row.spent {
                             row.challenge = Some(data(&reply));
                             row.nonce_used = false;
+                            // It is another effect now, so nobody has voted for it.
+                            if row.asked_at != now {
+                                row.voters.clear();
+                                row.asked_at = now;
+                            }
                         }
                         let expected = if row.spent { SPENT } else { "ok" };
                         ("ask", code(&reply).to_owned(), expected)
@@ -11335,7 +11938,7 @@ mod approval_tests {
             plane.remove();
         }
         println!("6 seeds, {STEPS} steps each: {counts:?}");
-        assert_eq!(counts.len(), 10, "every outcome has to occur: {counts:?}");
+        assert_eq!(counts.len(), 11, "every outcome has to occur: {counts:?}");
     }
 }
 
@@ -11853,6 +12456,10 @@ mod recorded_tests {
             };
             args.push(("idempotency_key", one_of(8)));
             if !method.starts_with("workspace.edit") {
+                let effect = vec![change.clone(), head(&plane)];
+                let effect = JsonValue::obj(effect).to_canonical_string();
+                args.push(("effect_method", text("config.commit")));
+                args.push(("effect_args", text(&effect)));
                 args.extend([change, head(&plane)]);
                 for key in ["path", "branch", "root_name", "run_id", "res_id"] {
                     args.push((key, one_of(6)));
@@ -11860,10 +12467,10 @@ mod recorded_tests {
                 for key in ["trial_id", "anchor_id", "operation_id"] {
                     args.push((key, text(&id)));
                 }
-                for key in ["content", "subject", "body", "effect_identity", "alias"] {
+                for key in ["content", "subject", "body", "alias"] {
                     args.push((key, text("text")));
                 }
-                for key in ["target_summary", "compensation_summary", "presence_nonce"] {
+                for key in ["compensation_summary", "presence_nonce"] {
                     args.push((key, text("text")));
                 }
                 for key in ["amount", "epoch", "max_exposure", "now_tick"] {

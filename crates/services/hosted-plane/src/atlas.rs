@@ -138,6 +138,16 @@ impl LeaseTable {
             .is_some_and(|lease| lease.holder == agent)
     }
 
+    /// The live leases that keep `agent` from changing the file at `path`, from
+    /// the top. None if the nearest is its own.
+    pub fn against(&self, agent: &str, path: &str, now_ms: u64) -> Vec<&Lease> {
+        if self.is_holder(agent, path, now_ms) {
+            return Vec::new();
+        }
+        let others = self.over(path).filter(|lease| lease.holder != agent);
+        others.filter(|lease| lease.is_live(now_ms)).collect()
+    }
+
     /// A live lease that keeps `agent` from taking one on `path`.
     pub fn in_the_way(&self, agent: &str, path: &str, now_ms: u64) -> Option<&Lease> {
         self.touching(path)

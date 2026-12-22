@@ -939,6 +939,10 @@ ISOLATED = {
         },
         cases={
             "hosted-plane": [
+                "bus::approval_tests::fos_9is0m_2_an_approval_is_for_one_effect",
+                "bus::approval_tests::fos_9is0m_2_an_effect_in_the_words_of_a_caller_counts_for_nothing",
+                "bus::approval_tests::fos_9is0m_2_files_that_change_in_between_stop_a_promotion",
+                "bus::approval_tests::fos_zckc7_12_an_approval_names_the_leases_that_force_overrides",
                 "bus::approval_tests::fos_zckc7_3_a_cut_before_the_effect_is_an_unknown_outcome",
                 "bus::approval_tests::fos_zckc7_3_a_damaged_record_never_becomes_an_approval",
                 "bus::approval_tests::fos_zckc7_3_a_refused_effect_or_record_costs_nothing",
@@ -951,6 +955,7 @@ ISOLATED = {
                 "bus::lease_tests::fos_zckc7_11_a_record_about_another_lease_is_refused",
                 "bus::lease_tests::fos_zckc7_11_a_renewal_moves_the_end_and_keeps_the_token",
                 "bus::lease_tests::fos_zckc7_11_a_swarm_run_stops_at_live_leases_and_passes_ended_ones",
+                "bus::lease_tests::fos_zckc7_12_a_leased_file_changes_only_by_force",
                 "bus::lease_tests::fos_zckc7_13_no_workspace_call_reads_the_whole_log",
                 "bus::lease_tests::fos_zckc7_9_a_released_lease_is_gone_and_no_number_comes_back",
                 "bus::lease_tests::fos_zckc7_9_an_old_log_opens_and_the_numbers_go_on_above_it",

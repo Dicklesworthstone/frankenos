@@ -715,11 +715,12 @@ def settings_across_kills(binary, root, seed, steps):
         pages, back, held = [now["values"]], None, []
 
         # A guarded setting that needed somebody's approval.
-        terms = ask("admin:net", "approval.challenge", operation_id="dns", effect_identity="set dns", target_summary=dns,
-                    compensation_summary="undo it", presence_nonce="dns")["data"]
+        wanted = {"expected_head": head(), "changes": {dns: "10.9.9.9"}}
+        terms = ask("admin:net", "approval.challenge", operation_id="dns", effect_method="config.commit",
+                    effect_args=json.dumps(wanted), compensation_summary="undo it", presence_nonce="dns")["data"]
         vote = ask("bob", "approval.vote", operation_id="dns", presence_nonce="dns", approved=True,
                    signed_challenge_digest=terms["canonical_digest"], presented_compensation_summary="undo it")
-        reply = ask("admin:net", "config.commit", expected_head=head(), changes={dns: "10.9.9.9"}, approval_op_id="dns")
+        reply = ask("admin:net", "config.commit", **wanted, approval_op_id="dns")
         check("a guarded setting with an approval", vote.get("ok") and reply.get("ok"), (vote, reply))
         restart("guarded")
         now = shown()
@@ -843,10 +844,11 @@ def few_operation_ids(binary, root, seed, steps):
             if method == "workspace.edit":
                 fields = {"path": small["path"], "content": f"{n}"}
             else:
-                fields = {**small, "content": f"{n}", "alias": who, "recipient": "op", "subject": "s", "body": "b",
-                          "effect_identity": "e", "target_summary": "t", "compensation_summary": "c",
-                          "presence_nonce": f"{n}", "amount": 9, "max_exposure": 1, "now_tick": 1, "target_revision": 0,
-                          "health_credited": True, "expected_head": head(), "changes": owners.get(who, {}),
+                setting = {"expected_head": head(), "changes": owners.get(who, {})}
+                fields = {**small, **setting, "content": f"{n}", "alias": who, "recipient": "op", "subject": "s",
+                          "body": "b", "effect_method": "config.commit", "effect_args": json.dumps(setting),
+                          "compensation_summary": "c", "presence_nonce": f"{n}", "amount": 9, "max_exposure": 1,
+                          "now_tick": 1, "target_revision": 0, "health_credited": True,
                           "idempotency_key": f"{n}", "handle_id": "h", "subtree": "/", "kind": "read_subtree",
                           "id": "node", "scope": "public"}
             reply = plane.request(who, op, method, **fields)
@@ -871,12 +873,13 @@ def few_operation_ids(binary, root, seed, steps):
 
 
 def approvals_across_kills(binary, root, seed, steps):
-    """Kill the server at each step from the request for an approval to its effect (fos-zckc7.3)."""
+    """Kill the server at each step from the request for an approval to its effect (fos-zckc7.3). An approval is
+    for one effect on one state (fos-9is0m.2)."""
     rng = random.Random(f"{seed}-approvals")
     (root / "aw").mkdir()
     plane = Plane(binary, root / "ap", root / "aw")
     log = plane.profile / "witness.log"
-    asked, seen = 0, {}
+    asked, seen, refused = 0, {}, 0
 
     def check(step, passed, detail=None):
         steps.append((step, bool(passed), detail))
@@ -892,6 +895,24 @@ def approvals_across_kills(binary, root, seed, steps):
         reply = plane.serve()
         check(f"{step}: starts again", reply.get("ok"), reply)
 
+    def fork(name):
+        made = [ask("ann", "workspace.fork", branch=name)]
+        made += [ask("ann", "workspace.fork.edit", branch=name, path=f"{name}/{i}", content=f"{name} {i}")
+                 for i in range(6)]
+        check(f"{name}: prepared", all(m.get("ok") for m in made), made[-1])
+
+    def not_for(name, terms, why, who, method, **fields):
+        """The approval of this branch is no approval of that request. The refusal says what both are."""
+        nonlocal refused
+        reply = ask(who, method, **fields, approval_op_id=name)
+        details = reply.get("error", {}).get("details") or {}
+        approved, wanted = (details.get(key) or {} for key in ("approved", "requested"))
+        check(f"{name}: {why}", code(reply) == "APPROVAL_EFFECT_MISMATCH" and wanted.get("method") == method
+              and approved.get("effect_identity") == terms["effect_identity"] != wanted.get("effect_identity")
+              and "10.7.7.7" not in json.dumps(reply), reply)
+        check(f"{name}: {why}, and is not used up", status(name) == "ready")
+        refused += 1
+
     def status(name):
         data = ask("op", "approval.status", operation_id=name)["data"]
         if data["consumed"]:
@@ -899,8 +920,9 @@ def approvals_across_kills(binary, root, seed, steps):
         return "ready" if data["ready_for_execution"] else "pending" if data.get("expires_at_ms") else "unknown"
 
     def challenge(name, **more):
-        return ask("ann", "approval.challenge", operation_id=name, effect_identity=f"promote {name}",
-                   target_summary=name, compensation_summary="undo it", presence_nonce=name, **more)["data"]
+        return ask("ann", "approval.challenge", operation_id=name, effect_method="workspace.promote",
+                   effect_args=json.dumps({"branch": name}), compensation_summary="undo it", presence_nonce=name,
+                   **more)["data"]
 
     def vote(who, of):
         return code(ask(who, "approval.vote", operation_id=of["operation_id"], presence_nonce=of["presence_nonce"],
@@ -924,17 +946,36 @@ def approvals_across_kills(binary, root, seed, steps):
         if not check("serve", plane.serve().get("ok")):
             return
         whole = 0
+        fork("spare")
         for n in range(APPROVALS):
             name = f"b{n}"
-            made = [ask("ann", "workspace.fork", branch=name)]
-            made += [ask("ann", "workspace.fork.edit", branch=name, path=f"{name}/{i}", content=f"{name} {i}")
-                     for i in range(6)]
-            check(f"{name}: prepared", all(m.get("ok") for m in made), made[-1])
+            fork(name)
             terms = challenge(name)
+            files = terms["effect"]["details"]["files"]
+            check(f"{name}: the reviewer sees each file", [f["path"] for f in files] == [f"{name}/{i}" for i in range(6)]
+                  and ask("bob", "approval.status", operation_id=name)["data"]["effect"] == terms["effect"], terms)
             restart(f"{name} requested")
             check(f"{name}: still pending", status(name) == "pending")
             check(f"{name}: not by its proposer", vote("ann", terms) == "DEPENDENT_REVIEWER_REFUSED")
             check(f"{name}: approved", vote("bob", terms) == "ok")
+            not_for(name, terms, "not for another branch", "ann", "workspace.promote", branch="spare", force=True)
+            not_for(name, terms, "not for the same by force", "ann", "workspace.promote", branch=name, force=True)
+            head = ask("op", "config.get")["data"]["authority_head"]
+            taken = ask("cat", "workspace.lease.acquire", path=name)
+            reply = promote(name)
+            check(f"{name}: not over a lease", code(reply) == "LEASE_CONFLICT" and status(name) == "ready"
+                  and reply["error"]["details"]["holder"] == "cat" and taken.get("ok"), reply)
+            forced = ask("ann", "approval.challenge", operation_id=f"{name}-f", effect_method="workspace.promote",
+                         effect_args=json.dumps({"branch": name, "force": True}), compensation_summary="undo it",
+                         presence_nonce=f"{name}-f")["data"]["effect"]["details"]["overridden_leases"]
+            check(f"{name}: force names the lease", [f["lease_id"] for f in forced] == [taken["data"]["lease_id"]], forced)
+            ask("cat", "workspace.lease.release", path=name)
+            not_for(name, terms, "not for a setting", "admin:net", "config.commit", expected_head=head,
+                    changes={"net.dns.nameserver": "10.7.7.7"})
+            for content in ("changed after the vote", f"{name} 0"):
+                ask("ann", "workspace.fork.edit", branch=name, path=f"{name}/0", content=content)
+                if content != f"{name} 0":
+                    not_for(name, terms, "not for a changed branch", "ann", "workspace.promote", branch=name)
             restart(f"{name} approved")
             check(f"{name}: still approved", status(name) == "ready")
 
@@ -981,6 +1022,7 @@ def approvals_across_kills(binary, root, seed, steps):
             check(f"{name}: files", files == 6 or found == "UNKNOWN", files)
         check("a kill between spend and effect", seen.get("UNKNOWN"), seen)
 
+        fork("late")
         late = challenge("late", ttl_ms=1)
         time.sleep(0.01)
         restart("late")
@@ -994,7 +1036,8 @@ def approvals_across_kills(binary, root, seed, steps):
         log.write_bytes(granted)
         restart("whole log")
         check("counts for nothing later", status("b0") == "COMMITTED")
-        steps.append(("counts", True, {"approvals": APPROVALS, "after_the_kill": seen, "requests": asked}))
+        steps.append(("counts", True, {"approvals": APPROVALS, "after_the_kill": seen, "requests": asked,
+                                       "other_effects_refused": refused}))
     finally:
         plane.close()
 

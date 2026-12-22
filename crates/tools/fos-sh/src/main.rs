@@ -1162,7 +1162,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // reviewer, mutated compensation summary, presence replay) + independent approval!
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos approval challenge op-gate-1 eff-fault-example svc:example rollback-via-restart nonce-gate-1 --actor alice --json",
+            "fos approval challenge op-gate-1 service.fault '{\"name\":\"example\"}' rollback-via-restart nonce-gate-1 --actor alice --json",
         )?;
         let ch1 = parse_json(&out).map_err(|e| format!("T22 parse challenge: {e}"))?;
         let dig_1 = ch1
@@ -1229,6 +1229,25 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         if code != 1 || !err.contains("STALE_PRESENCE_REPLAY") {
             return Err(format!(
                 "T22 replayed presence nonce must fail: code={code} err={err}"
+            ));
+        }
+
+        // The approval is for a fault, so it does not stop the service (`fos-9is0m.2`).
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos service stop example --require-approval op-gate-1",
+        )?;
+        if code != 1 || !err.contains("APPROVAL_EFFECT_MISMATCH") {
+            return Err(format!(
+                "T22 an approval of a fault must not stop the service: code={code} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos approval status op-gate-1")?;
+        if code != 0
+            || !out.contains("consumed=false ready=true method=service.fault target=example")
+        {
+            return Err(format!(
+                "T22 the refused approval must stay unused: code={code} out={out} err={err}"
             ));
         }
 

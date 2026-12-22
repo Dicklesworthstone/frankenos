@@ -78,6 +78,23 @@ impl JsonValue {
         }
     }
 
+    /// Every text in this value, the names of its fields too.
+    pub fn texts(&self) -> Vec<&str> {
+        match self {
+            Self::Str(s) => vec![s],
+            Self::Array(items) => items.iter().flat_map(Self::texts).collect(),
+            Self::Object(map) => {
+                let mut out = Vec::new();
+                for (key, value) in map {
+                    out.push(key.as_str());
+                    out.extend(value.texts());
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn to_canonical_string(&self) -> String {
         let mut out = String::new();
         self.write_canonical(&mut out);

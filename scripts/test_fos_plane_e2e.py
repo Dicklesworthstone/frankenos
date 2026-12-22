@@ -2183,7 +2183,7 @@ def main() -> int:
             r_ch = run_fos(
                 fos_bin,
                 nerve_sock,
-                "fos approval challenge op-e2e-1 eff-fault svc:example rollback-restart nonce-e2e-1 --actor alice --json",
+                "fos approval challenge op-e2e-1 service.fault '{\"name\":\"example\"}' rollback-restart nonce-e2e-1 --actor alice --json",
             )
             if r_ch.returncode != 0:
                 errors.append(f"approval challenge failed: {r_ch.stderr!r}")
@@ -2199,7 +2199,10 @@ def main() -> int:
                     nerve_sock,
                     f"fos approval vote op-e2e-1 {dig} rollback-restart nonce-e2e-1 --reviewer op-bob --spawner init.supervisor",
                 )
+                r_other = run_fos(fos_bin, nerve_sock, "fos service stop example --require-approval op-e2e-1")
                 r_app = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
+                if r_other.returncode != 1 or "APPROVAL_EFFECT_MISMATCH" not in r_other.stderr:
+                    errors.append(f"approval of a fault stopped the service: {r_other.stdout!r} {r_other.stderr!r}")
                 if r_self.returncode != 1 or "DEPENDENT_REVIEWER_REFUSED" not in r_self.stderr:
                     errors.append(f"self-approval negative failed: {r_self.stderr!r}")
                 if r_okv.returncode != 0 or "admitted=1 ready=true" not in r_okv.stdout:
