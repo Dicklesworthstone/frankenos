@@ -92,6 +92,8 @@ Keep Nucleus allocations on real conventional RAM. Both guests must report `heap
 
 **Next, connect production trust and the boot slot journal to kernel entry and sealed init.** In parallel, advance virtio storage, filesystem access, networking and a shell as their inputs become available. Preserve the distinction between a fixed program on the boot CPU and arbitrary userspace or multicore execution.
 
+**Take G1 work first (owner decision, 2026-12-21).** Pick from `br ready --label G1` or `bv --robot-next --label G1`. The label marks the open work that the G1 gate waits on. Take a later gate's bead only when you can do none of the ready G1 beads, and say why on the bead you take.
+
 Choose the next change by what the guest can do afterwards. Keep the simulator ahead of each mechanism and build the fault control that can disprove it. Start independent implementation once its real inputs are available. Work on broader qualification in parallel. Preserve every Beads dependency, safety check and gate criterion for closure and promotion. An unfinished benchmark, tracker conversion or unrelated checker need not stall independent implementation. Keep the detailed TODO and evidence on the relevant bead. Avoid another review or reporting cycle unless it resolves a concrete blocker.
 
 Read [the specifications](docs/spec/README.md) and the local Beads queue. Keep Simulated, Hosted and Native observations separate. This decision authorizes implementation and grants no gate, release or hardware approval.
