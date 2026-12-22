@@ -955,6 +955,47 @@ fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation(
         assert_eq!(new.behind_journals(), Ok(false));
         assert_eq!(Depot::new_simulated().behind_journals(), Ok(false));
     }
+    // Without its opening record an instance reads everything, checks the
+    // journals as strictly, writes no byte and changes nothing.
+    {
+        let state = |dir: &PathBuf| {
+            let journals = ["pin_wal.log", "roots.log"].map(|name| fs::read(dir.join(name)).ok());
+            (journals, fs::read_dir(dir).expect("store").count())
+        };
+        let before = state(&dir);
+        let mut reader = Depot::read_hosted(&dir).expect("read only");
+        assert_eq!(reader.list_roots("dom-a").len(), 1);
+        reader.seal("dom-a", &p1_digest).expect("read an object");
+        assert!(reader.is_sweep_fenced());
+        for refused in [
+            reader
+                .put("dom-a", ObjectKind::Blob, b"new", &[], "tx-4", "alice")
+                .map(|_| ()),
+            reader.remove_root("dom-a", "own").map(|_| ()),
+            reader.cancel_publish(&p1_id),
+            reader.sweep().map(|_| ()),
+        ] {
+            assert!(refused.is_err());
+        }
+        assert_eq!(reader.behind_journals(), Ok(false));
+        assert_eq!(state(&dir), before, "reading wrote something");
+        for (name, at) in [("pin_wal.log", 3), ("roots.log", 3), ("roots.log", 0)] {
+            let journal = dir.join(name);
+            let whole = fs::read(&journal).expect("journal");
+            let mut damaged = whole.clone();
+            if at == 0 {
+                damaged.pop();
+            } else {
+                damaged[at] ^= 1;
+            }
+            fs::write(&journal, &damaged).expect("damage");
+            assert!(Depot::read_hosted(&dir).is_err(), "{name} damaged");
+            fs::write(&journal, &whole).expect("restore");
+        }
+        let none = dir.join("absent");
+        assert!(Depot::read_hosted(&none).is_ok_and(|d| d.list_roots("dom-a").is_empty()));
+        assert!(!none.exists());
+    }
 
     // 2. WAL injection / path traversal / dangling child / cross-domain child / cancel-after-transfer rejected!
     let mut sim = Depot::new_simulated();

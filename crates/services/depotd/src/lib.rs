@@ -642,6 +642,8 @@ enum Collector {
     // has subsequently been registered again.
     AwaitingCensus { released: BTreeSet<String> },
     ReplayRequired,
+    // Opened without an opening record, see `read_hosted`.
+    ReadOnly,
 }
 
 #[derive(Clone, Debug)]
@@ -702,6 +704,20 @@ impl Depot {
         if has_wal || has_roots {
             depot.recover_collector()?;
         }
+        Ok(depot)
+    }
+
+    /// Open a store whose journals cannot be written now, for example because
+    /// the disk is full (`fos-zckc7.8`). They are checked as strictly as by
+    /// `open_hosted`, but get no opening record. Without that record this
+    /// instance refuses every change and every sweep.
+    pub fn read_hosted(root_dir: &Path) -> Result<Self, DepotError> {
+        let mut depot = Self::empty(Backing::Hosted {
+            root_dir: root_dir.to_path_buf(),
+            known_bytes: [0; 2],
+        });
+        depot.replay_durable_state()?;
+        depot.collector = Collector::ReadOnly;
         Ok(depot)
     }
 
@@ -771,8 +787,15 @@ impl Depot {
         Ok(())
     }
 
+    fn require_writable(&self) -> Result<(), DepotError> {
+        if matches!(self.collector, Collector::ReadOnly) {
+            return Err(DepotError::IoError("Depot is open for reading only".into()));
+        }
+        self.require_consistent_logs()
+    }
+
     fn append(&mut self, log: Log, line: &str) -> Result<(), DepotError> {
-        self.require_consistent_logs()?;
+        self.require_writable()?;
         // A failed sync may still have committed. Do not let a conflicting
         // decision or an old sweep proceed before replay resolves the cut.
         self.backing.append(log, line).inspect_err(|_| {
@@ -1061,7 +1084,7 @@ impl Depot {
         tx_id: &str,
         owner: &str,
     ) -> Result<PutReceipt, DepotError> {
-        self.require_consistent_logs()?;
+        self.require_writable()?;
         validate_domain(domain)?;
         validate_token("tx_id", tx_id)?;
         validate_token("owner", owner)?;
@@ -1475,7 +1498,7 @@ impl Depot {
         expected_gen: u64,
         simulate_crash_before_wal_drop: bool,
     ) -> Result<RootRecord, DepotError> {
-        self.require_consistent_logs()?;
+        self.require_writable()?;
         validate_token("root_name", root_name)?;
         validate_digest(expected_digest)?;
         let pin = self
@@ -1546,7 +1569,7 @@ impl Depot {
     /// Cancel an unresolved publication (`fos-ls4`, `fos-s6s`): makes subsequent commit impossible
     /// and releases its provisional hold so collection can reclaim the orphan.
     pub fn cancel_publish(&mut self, pub_id: &str) -> Result<(), DepotError> {
-        self.require_consistent_logs()?;
+        self.require_writable()?;
         validate_token("pub_id", pub_id)?;
         match self.provisional_pin_state(pub_id) {
             None => return Err(DepotError::PublicationNotFound(pub_id.to_string())),
