@@ -996,6 +996,18 @@ pub enum LoadedStep<'a> {
     Replace {
         slot: usize,
     },
+    /// Keep a copy of the staged image, in place of one kept before, so that
+    /// the same program can start again without its file (`fos-atbv8`).
+    /// Nothing in it has run. [`Self::Retire`] and [`Self::Kill`] give it up,
+    /// and so does a program that needs memory when the pool has no other
+    /// run. The answer is [`LoadedStop::MemoryDenied`], and nothing is kept,
+    /// if the pool has too few runs for the copy.
+    Keep,
+    /// Stage the kept image in the empty window, as if [`Self::Stage`] had
+    /// brought every byte of it. It stays kept if the pool has the runs for a
+    /// copy. [`LoadedStop::MemoryDenied`], with nothing staged, if none is
+    /// kept.
+    Kept,
     /// Scrub the child in `slot`, which never runs again.
     Discard {
         slot: usize,

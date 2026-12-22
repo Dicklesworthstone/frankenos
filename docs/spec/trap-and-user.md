@@ -335,7 +335,9 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   owner's execute bit is `EACCES`. The caller waits in a spare until the whole
   new program is staged and its digest is right, so a refusal leaves it
   unchanged. Arguments and environment together are at most 12 KiB in 256
-  strings, else `E2BIG`.
+  strings, else `E2BIG`. While nothing has written to the file since it was
+  last checked, the start takes the [image that Frame
+  kept](boot.md) and does not read the file again (`fos-atbv8`).
 * `/dev` has Linux's memory devices (`fos-oq6gh`): `null`, `zero`, `full`,
   `random` and `urandom`, with Linux's device numbers and, for each call, the
   answer [observed](graft.md) there. The random ones draw from the instance's

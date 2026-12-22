@@ -2362,7 +2362,7 @@ struct LoadedRun {
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
     /// Whether the pool set the fixed window's frames aside (`fos-1njuo`).
-    hole: bool, boot_file: bool, bootstrap_retired: bool,
+    hole: bool, boot_file: bool, bootstrap_retired: bool, kept: Option<KeptImage>,
 }
 
 impl LoadedRun {
@@ -3525,7 +3525,7 @@ impl LoadedRun {
             LoadedStep::Release(blocks) => self.release_blocks(blocks),
             LoadedStep::ResumeAt(at) => self.resume_at(at),
             LoadedStep::AfterTick => self.after_tick(),
-            _ => Err(Self::ORDER),
+            _ => self.step_kept(step),
         }
     }
 
@@ -3534,7 +3534,7 @@ impl LoadedRun {
         if self.parked.iter().any(Option::is_some) {
             return Err(Self::ORDER);
         }
-        let stop = self.retire()?;
+        let stop = self.retire_last()?;
         self.finish(step, stop)
     }
 
@@ -3639,7 +3639,7 @@ impl LoadedRun {
     fn can_back(&self, blocks: u16, runs: &[Option<u64>; LOADED_BLOCKS]) -> bool {
         let need = (0..LOADED_BLOCKS).filter(|&block| blocks & 1 << block != 0);
         let short = need.filter(|&block| runs[block].is_none()).count();
-        short <= self.free.iter().flatten().count()
+        short <= self.in_reach()
     }
 
     /// Run `op` while no program is mapped, not even the live one, which
@@ -3664,7 +3664,7 @@ impl LoadedRun {
     /// A run from the pool, checked all zero; `None` if the pool is empty.
     /// Nothing may be mapped.
     fn take(&mut self) -> Result<Option<u64>, &'static str> {
-        let Some(run) = self.free.iter_mut().find_map(Option::take) else {
+        let Some(run) = self.next_run()? else {
             return Ok(None);
         };
         let zero = with_run(run, |block| all_zero(block))?;
@@ -4378,4 +4378,77 @@ pub fn ap_join_and_frame_work(slot: u32, generation: u32) -> Option<usize> {
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
     Some(my_cpu)
+}
+
+/// The image of the last program file that was staged and found right, as it
+/// was before it ran (`fos-atbv8`): its window, and its runs, which no program
+/// has. The pool takes them back when it has no other.
+type KeptImage = (LoadedWindow, [Option<u64>; LOADED_BLOCKS]);
+
+impl LoadedRun {
+    fn step_kept(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+        match step {
+            LoadedStep::Keep => self.keep(),
+            LoadedStep::Kept => self.stage_kept(),
+            _ => Err(Self::ORDER),
+        }
+    }
+
+    fn keep(&mut self) -> Result<LoadedStop, &'static str> {
+        let Some(window) = self.staged.filter(|_| self.image.is_none()) else {
+            return Err(Self::ORDER);
+        };
+        self.forget()?;
+        let copy = self.copy_out([None; LOADED_BLOCKS])?;
+        self.kept = copy.map(|runs| (window, runs));
+        Ok(match self.kept {
+            Some(_) => LoadedStop::MemoryOk(0),
+            None => LoadedStop::MemoryDenied,
+        })
+    }
+
+    /// The window gets the kept runs themselves, and a copy of them is kept.
+    /// Without room for the copy nothing is kept any more.
+    fn stage_kept(&mut self) -> Result<LoadedStop, &'static str> {
+        let staged = self.staged.is_some() || self.runs.iter().any(Option::is_some);
+        if staged || self.image.is_some() || !self.record.startable() {
+            return Err(Self::ORDER);
+        }
+        let Some((window, runs)) = self.kept.take() else {
+            return Ok(LoadedStop::MemoryDenied);
+        };
+        self.runs = runs;
+        self.staged = Some(window);
+        let copy = self.copy_out([None; LOADED_BLOCKS])?;
+        self.kept = copy.map(|runs| (window, runs));
+        Ok(LoadedStop::MemoryOk(0))
+    }
+
+    /// Give the kept image's runs back to the pool. Nothing may be mapped.
+    fn forget(&mut self) -> Result<(), &'static str> {
+        let kept = self.kept.take();
+        kept.map_or(Ok(()), |(_, runs)| self.give_all(runs))
+    }
+
+    /// The next free run, one of the kept image's if there is no other.
+    /// Nothing may be mapped.
+    fn next_run(&mut self) -> Result<Option<u64>, &'static str> {
+        if self.free.iter().all(Option::is_none) {
+            self.forget()?;
+        }
+        Ok(self.free.iter_mut().find_map(Option::take))
+    }
+
+    /// How many runs [`Self::next_run`] can still give.
+    fn in_reach(&self) -> usize {
+        let kept = self.kept.iter().flat_map(|(_, runs)| runs.iter().flatten());
+        self.free.iter().flatten().count() + kept.count()
+    }
+
+    /// End the first program, and what was kept for the next start with it.
+    fn retire_last(&mut self) -> Result<LoadedStop, &'static str> {
+        let stop = self.retire()?;
+        self.forget()?;
+        Ok(stop)
+    }
 }

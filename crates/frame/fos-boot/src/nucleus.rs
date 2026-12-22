@@ -248,12 +248,73 @@ pub struct BlockCache {
     /// The disk has failed. From then on it may return bytes that it never
     /// stores, so what it returns says nothing about what it holds.
     doubt: bool,
+    kept: Option<KeptProgram>,
+}
+
+/// The program file whose image Frame keeps (`fos-atbv8`). Its blocks hold
+/// what was hashed until something writes to one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeptProgram {
+    /// The volume's first sector.
+    first: u64,
+    file: Ext4File,
+    /// The file's first block, which the program's layout comes from.
+    head: Vec<u8>,
+    sha256: [u8; 32],
+}
+
+impl KeptProgram {
+    /// Whether any of the `count` sectors from `lba` on is the file's.
+    fn holds(&self, lba: u64, count: usize) -> bool {
+        let end = lba.saturating_add(count as u64);
+        self.file.mapped().iter().any(|e| {
+            let from = self.first + u64::from(e.start) * EXT4_SECTORS_PER_BLOCK;
+            from < end && lba < from + u64::from(e.len) * EXT4_SECTORS_PER_BLOCK
+        })
+    }
 }
 
 impl BlockCache {
     fn distrust(&mut self) {
         self.blocks.clear();
+        self.kept = None;
         self.doubt = true;
+    }
+
+    /// Remember that the image Frame keeps is that of `file`, on the data
+    /// partition `area`, in place of any other. Without memory for it the
+    /// next start reads the file again.
+    fn keep_program(&mut self, area: (u64, u64), file: &Ext4File, head: &[u8], sha256: &[u8; 32]) {
+        self.kept = None;
+        let Ok((first, ..)) = ext4_slice_extent(area.0, area.1) else {
+            return;
+        };
+        let room = alloc_zeroed_buf(head.len(), &mut AllocBudget::unlimited());
+        if let Some(mut copy) = room.filter(|_| !self.doubt) {
+            copy.copy_from_slice(head);
+            self.kept = Some(KeptProgram {
+                first,
+                file: *file,
+                head: copy,
+                sha256: *sha256,
+            });
+        }
+    }
+
+    /// Whether Frame may keep the image of just this file, unchanged since.
+    fn keeps_program(
+        &self,
+        area: (u64, u64),
+        file: &Ext4File,
+        head: &[u8],
+        sha256: &[u8; 32],
+    ) -> bool {
+        self.kept.as_ref().is_some_and(|kept| {
+            ext4_slice_extent(area.0, area.1).is_ok_and(|(first, ..)| first == kept.first)
+                && kept.file == *file
+                && kept.head == head
+                && kept.sha256 == *sha256
+        })
     }
 
     /// Copy the block at sector `lba` to `dst`, if it is here.
@@ -325,6 +386,10 @@ impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Cached<'_, B> {
     }
 
     fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        let kept = self.cache.kept.as_ref();
+        if kept.is_some_and(|kept| kept.holds(lba, src.len())) {
+            self.cache.kept = None;
+        }
         let wrote = self.disk.write_blocks(lba, src);
         if wrote.is_err() {
             self.cache.distrust();
@@ -6647,6 +6712,15 @@ pub trait LoadedIo {
         index: u32,
         out: &mut [u8],
     ) -> Result<(), &'static str>;
+    /// Remember that Frame now keeps the image of `file`, which starts with
+    /// `head` and hashes to `sha256` (`fos-atbv8`). A write to one of the
+    /// file's blocks ends that, and so does a failure of the disk.
+    fn keep_program(&mut self, _file: &Ext4File, _head: &[u8], _sha256: &[u8; 32]) {}
+    /// Whether what Frame keeps is the image of just this file, which has not
+    /// changed since it was hashed. Frame may have given it up.
+    fn keeps_program(&self, _file: &Ext4File, _head: &[u8], _sha256: &[u8; 32]) -> bool {
+        false
+    }
     /// Write all of a file durably. A new one gets the permissions `mode`.
     fn ext4_write_file(&mut self, name: &str, mode: u16, data: &[u8]) -> Result<(), &'static str>;
     fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str> {
@@ -7301,6 +7375,21 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         })
     }
 
+    fn keep_program(&mut self, file: &Ext4File, head: &[u8], sha256: &[u8; 32]) {
+        if let Some(area) = self.data_partition.as_mut() {
+            let at = (area.first_lba, area.blocks);
+            area.cache.keep_program(at, file, head, sha256);
+        }
+    }
+
+    fn keeps_program(&self, file: &Ext4File, head: &[u8], sha256: &[u8; 32]) -> bool {
+        let area = self.data_partition.as_ref();
+        area.is_some_and(|area| {
+            let at = (area.first_lba, area.blocks);
+            area.cache.keeps_program(at, file, head, sha256)
+        })
+    }
+
     #[inline(never)]
     fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
         self.on_data(|data_first_lba, data_blocks| Ext4SetModeOp {
@@ -7854,9 +7943,20 @@ pub struct ComposedProgram<'a> {
     window: LoadedWindow,
 }
 
+/// Hand Frame one piece of the next program.
+fn stage_piece(enter: &mut LoadedEntry<'_>, va: u64, src: &[u8]) -> Result<(), &'static str> {
+    match enter(LoadedStep::Stage { va, src })? {
+        LoadedStop::MemoryOk(len) if len == src.len() => Ok(()),
+        _ => Err("reason=loaded_stage"),
+    }
+}
+
 impl ComposedProgram<'_> {
     /// Hand every byte to Frame. Nothing runs until the start, and an error
-    /// here means it never does.
+    /// here means it never does. A Linux program can start its own file
+    /// again, so Frame keeps the image of one that was read and found right,
+    /// and the next start of the same unchanged file takes that (`fos-atbv8`).
+    /// The stack is never part of it.
     #[inline(never)]
     fn stage<I: LoadedIo>(
         &self,
@@ -7865,67 +7965,85 @@ impl ComposedProgram<'_> {
         budget: &mut AllocBudget,
     ) -> Result<(), &'static str> {
         const STAGE: &str = "reason=loaded_stage";
-        const FILE: &str = "reason=loaded_file";
-        let mut put = |va: u64, src: &[u8]| match enter(LoadedStep::Stage { va, src })? {
-            LoadedStop::MemoryOk(len) if len == src.len() => Ok(()),
-            _ => Err(STAGE),
-        };
-        let pieces = || self.pieces.iter().flatten().copied();
         match &self.file {
             LoadedFile::Memory(elf) => {
-                for (va, from, to) in pieces() {
-                    put(va, elf.get(from..to).ok_or(STAGE)?)?;
+                for (va, from, to) in self.pieces.iter().flatten().copied() {
+                    stage_piece(enter, va, elf.get(from..to).ok_or(STAGE)?)?;
                 }
             }
-            // Every byte of the file in order, each read once: what is
-            // staged is what was hashed.
             LoadedFile::Volume {
                 head, file, sha256, ..
             } => {
-                use fos_kernel_crypto::sha256::Sha256;
-
-                let io = services.ok_or(FILE)?;
-                let mut run = alloc_zeroed_buf(LOADED_RUN, budget)
-                    .or_else(|| alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget))
-                    .ok_or("reason=loaded_memory")?;
-                let mut hash = Sha256::new();
-                let len = file.size as usize;
-                let mut at = 0;
-                while at < len {
-                    let bytes = if at == 0 {
-                        head.as_slice()
-                    } else {
-                        let left = len - at;
-                        let room = run.len().min(left.next_multiple_of(EXT4_BLOCK_BYTES));
-                        let index = (at / EXT4_BLOCK_BYTES) as u32;
-                        io.ext4_read_blocks(file, index, &mut run[..room])
-                            .map_err(|_| FILE)?;
-                        &run[..room.min(left)]
-                    };
-                    let end = at + bytes.len();
-                    if end == at || end > len {
-                        return Err(FILE);
+                let io = services.ok_or("reason=loaded_file")?;
+                let again = self.image.is_linux();
+                let kept = again
+                    && io.keeps_program(file, head, sha256)
+                    && enter(LoadedStep::Kept)? != LoadedStop::MemoryDenied;
+                if !kept {
+                    self.stage_file(enter, io, (head, file, sha256), budget)?;
+                    if again && enter(LoadedStep::Keep)? != LoadedStop::MemoryDenied {
+                        io.keep_program(file, head, sha256);
                     }
-                    hash.update(bytes);
-                    for (va, from, to) in pieces() {
-                        let (low, high) = (from.max(at), to.min(end));
-                        if low < high {
-                            let src = bytes.get(low - at..high - at).ok_or(STAGE)?;
-                            put(va + (low - from) as u64, src)?;
-                        }
-                    }
-                    at = end;
-                }
-                if hash.finalize() != *sha256 {
-                    return Err("reason=loaded_digest");
                 }
             }
         }
         if let Some(at) = self.restorer {
             let trampoline = signal::arm_sigreturn_trampoline().ok_or(STAGE)?;
-            put(at, &trampoline)?;
+            stage_piece(enter, at, &trampoline)?;
         }
-        put(self.image.sp, &self.stack)
+        stage_piece(enter, self.image.sp, &self.stack)
+    }
+
+    /// Every byte of the file in order, each read once: what is staged is
+    /// what was hashed.
+    #[inline(never)]
+    fn stage_file<I: LoadedIo>(
+        &self,
+        enter: &mut LoadedEntry<'_>,
+        io: &mut I,
+        (head, file, sha256): (&[u8], &Ext4File, &[u8; 32]),
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        use fos_kernel_crypto::sha256::Sha256;
+
+        const FILE: &str = "reason=loaded_file";
+        let mut run = alloc_zeroed_buf(LOADED_RUN, budget)
+            .or_else(|| alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget))
+            .ok_or("reason=loaded_memory")?;
+        let mut hash = Sha256::new();
+        let len = file.size as usize;
+        let mut at = 0;
+        while at < len {
+            let bytes = if at == 0 {
+                head
+            } else {
+                let left = len - at;
+                let room = run.len().min(left.next_multiple_of(EXT4_BLOCK_BYTES));
+                let index = (at / EXT4_BLOCK_BYTES) as u32;
+                io.ext4_read_blocks(file, index, &mut run[..room])
+                    .map_err(|_| FILE)?;
+                &run[..room.min(left)]
+            };
+            let end = at + bytes.len();
+            if end == at || end > len {
+                return Err(FILE);
+            }
+            hash.update(bytes);
+            for (va, from, to) in self.pieces.iter().flatten().copied() {
+                let (low, high) = (from.max(at), to.min(end));
+                if low < high {
+                    let src = bytes
+                        .get(low - at..high - at)
+                        .ok_or("reason=loaded_stage")?;
+                    stage_piece(enter, va + (low - from) as u64, src)?;
+                }
+            }
+            at = end;
+        }
+        if hash.finalize() != *sha256 {
+            return Err("reason=loaded_digest");
+        }
+        Ok(())
     }
 }
 
@@ -23186,6 +23304,7 @@ mod tests {
         program.stage(
             &mut |step| match step {
                 LoadedStep::Stage { va, src } => stage_into(&mut bytes, &mut staged, va, src),
+                LoadedStep::Keep => Ok(LoadedStop::MemoryDenied),
                 _ => Err("reason=loaded_order"),
             },
             services,
@@ -24629,6 +24748,161 @@ mod tests {
         assert_eq!(costs, [[22, 1], [23, 5]]);
     }
 
+    /// Frame's part in the start of a program file: the window, and the image
+    /// it keeps, unless its pool is `full`.
+    #[derive(Default)]
+    struct Stager {
+        window: Vec<u8>,
+        staged: bool,
+        kept: Option<Vec<u8>>,
+        full: bool,
+        /// Whether the last start took the kept image.
+        taken: bool,
+    }
+
+    impl Stager {
+        fn step(&mut self, step: LoadedStep<'_>) -> Result<LoadedStop, &'static str> {
+            match step {
+                LoadedStep::Stage { va, src } => {
+                    return stage_into(&mut self.window, &mut self.staged, va, src);
+                }
+                LoadedStep::Keep => {
+                    assert!(self.staged);
+                    self.kept = (!self.full).then(|| self.window.clone());
+                    if self.full {
+                        return Ok(LoadedStop::MemoryDenied);
+                    }
+                }
+                LoadedStep::Kept => {
+                    assert!(!self.staged);
+                    let Some(image) = &self.kept else {
+                        return Ok(LoadedStop::MemoryDenied);
+                    };
+                    self.window.clone_from(image);
+                    (self.staged, self.taken) = (true, true);
+                }
+                _ => return Err("reason=loaded_order"),
+            }
+            Ok(LoadedStop::MemoryOk(0))
+        }
+
+        /// Start `pin`'s file: whether from the kept image, and how many reads
+        /// reached the disk.
+        fn start(
+            &mut self,
+            io: &mut SimLoadedIo,
+            pin: &ProgramPin,
+            linux: bool,
+            random: u8,
+        ) -> Result<(bool, usize), &'static str> {
+            let budget = &mut AllocBudget::unlimited();
+            let before = io.ext4_disk.raw.requests[0];
+            self.window.clear();
+            (self.staged, self.taken) = (false, false);
+            let isa = TargetIsa::X86_64;
+            let file = ProgramSource::Volume(pin).open(Some(&mut *io), budget)?;
+            let program = compose_loaded(file, isa, WINDOW, linux, budget, [random; 16])?;
+            program.stage(&mut |step| self.step(step), Some(&mut *io), budget)?;
+            assert_eq!(WINDOW.accepts(&program.image, &self.window), Ok(()));
+            Ok((self.taken, io.ext4_disk.raw.requests[0] - before))
+        }
+    }
+
+    #[test]
+    fn fos_atbv8_a_checked_program_starts_again_until_its_file_changes() {
+        use fos_kernel_crypto::sha256::sha256;
+
+        const DIGEST: Result<(bool, usize), &str> = Err("reason=loaded_digest");
+        const NAME: &str = "bin/hello";
+        let mut elf = three_segment_elf(62, 6);
+        elf.extend((elf.len()..0x2000 + 6000).map(|i| (i % 251) as u8));
+        elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&6000u64.to_le_bytes());
+        let pin = |bytes: &[u8]| {
+            let hex = sha256(bytes).map(|b| std::format!("{b:02x}")).concat();
+            let text = std::format!("path={NAME}\nsha256={hex}\n");
+            ProgramPin::parse(text.into_bytes()).unwrap()
+        };
+        let good = pin(&elf);
+        let fresh = || {
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_mkdir("bin").unwrap();
+            io.ext4_write_sync_file(NAME, &elf).unwrap();
+            (io, Stager::default())
+        };
+        let poke = |io: &mut SimLoadedIo, offset: u32, data: &[u8]| {
+            let ino = io.ext4_open_file(NAME).unwrap().ino;
+            io.ext4_change_file(NAME, ino, Ext4Change::Write { offset, data })
+                .unwrap();
+        };
+
+        // The second start stages the same bytes and asks the disk for nothing.
+        // Only the stack is new, and nothing of the first one was kept.
+        let (mut io, mut frame) = fresh();
+        let (taken, reads) = frame.start(&mut io, &good, true, 0x5A).unwrap();
+        assert!(!taken && reads > 0);
+        let first = frame.window.clone();
+        assert_eq!(frame.start(&mut io, &good, true, 0x5A), Ok((true, 0)));
+        assert!(frame.window == first);
+        let random = |bytes: &[u8], of: u8| bytes.windows(16).any(|w| w == [of; 16]);
+        assert!(random(&first, 0x5A) && !random(frame.kept.as_ref().unwrap(), 0x5A));
+        assert_eq!(frame.start(&mut io, &good, true, 0xA5), Ok((true, 0)));
+        assert!(random(&frame.window, 0xA5) && !random(&frame.window, 0x5A));
+
+        // Another digest for the same file finds nothing, and is refused.
+        assert_eq!(frame.start(&mut io, &pin(b"other"), true, 0), DIGEST);
+
+        // One changed byte in any of its blocks is noticed, and so is its return.
+        for offset in [0x300, 0x1000, 0x2FFF, elf.len() as u32 - 1] {
+            let old = elf[offset as usize];
+            assert!(frame.start(&mut io, &good, true, 0).unwrap().0);
+            poke(&mut io, offset, &[old ^ 1]);
+            assert_eq!(frame.start(&mut io, &good, true, 0), DIGEST, "{offset}");
+            poke(&mut io, offset, &[old]);
+            assert!(!frame.start(&mut io, &good, true, 0).unwrap().0, "{offset}");
+        }
+
+        // A change to another file is none to this one.
+        io.ext4_write_sync_file("bin/other", &elf).unwrap();
+        assert!(frame.start(&mut io, &good, true, 0).unwrap().0);
+        // Another file under the name is read, and kept from then on.
+        io.ext4_rename("bin/other", NAME).unwrap();
+        assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        assert!(frame.start(&mut io, &good, true, 0).unwrap().0);
+        // One that takes the blocks of the first is not it.
+        io.ext4_unlink(NAME, false).unwrap();
+        let mut bad = elf.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        io.ext4_write_sync_file(NAME, &bad).unwrap();
+        assert_eq!(frame.start(&mut io, &good, true, 0), DIGEST);
+
+        // Frame may give the image up, or have no room for one.
+        let (mut io, mut frame) = fresh();
+        assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        frame.kept = None;
+        assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        assert!(frame.start(&mut io, &good, true, 0).unwrap().0);
+        (frame.kept, frame.full) = (None, true);
+        for _ in 0..2 {
+            assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        }
+
+        // After a failure of the disk every start reads the file.
+        let (mut io, mut frame) = fresh();
+        assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        io.ext4_disk.raw.bad = (0..u64::MAX, 1);
+        assert!(io.ext4_write_sync_file("bin/other", b"x").is_err());
+        for _ in 0..2 {
+            assert!(!frame.start(&mut io, &good, true, 0).unwrap().0);
+        }
+
+        // A native program cannot start its file again, so nothing is kept.
+        let (mut io, mut frame) = fresh();
+        for _ in 0..2 {
+            assert!(!frame.start(&mut io, &good, false, 0).unwrap().0);
+        }
+        assert_eq!(frame.kept, None);
+    }
+
     #[test]
     fn fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest() {
         use fos_kernel_crypto::sha256::sha256;
@@ -25050,6 +25324,8 @@ mod tests {
         Share(usize),
         Swap(usize),
         Replace(usize),
+        /// The image Frame kept is staged again (`fos-atbv8`).
+        Kept,
         Discard(usize),
         Reap,
         /// A handler starts, for this signal.
@@ -25779,6 +26055,18 @@ mod tests {
             )
         }
 
+        fn keep_program(&mut self, file: &Ext4File, head: &[u8], sha256: &[u8; 32]) {
+            let area = (self.ext4_first_lba, self.ext4_data_blocks);
+            if !self.ext4_disk.plain {
+                self.ext4_disk.cache.keep_program(area, file, head, sha256);
+            }
+        }
+
+        fn keeps_program(&self, file: &Ext4File, head: &[u8], sha256: &[u8; 32]) -> bool {
+            let area = (self.ext4_first_lba, self.ext4_data_blocks);
+            self.ext4_disk.cache.keeps_program(area, file, head, sha256)
+        }
+
         fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
             ext4_set_mode_backend(
                 &mut self.ext4_disk,
@@ -25962,6 +26250,8 @@ mod tests {
                 | LoadedStep::Swap { .. }
                 | LoadedStep::Replace { .. }
                 | LoadedStep::Discard { .. }
+                | LoadedStep::Keep
+                | LoadedStep::Kept
                 | LoadedStep::Clock { .. }
                 | LoadedStep::Remap(_)
                 | LoadedStep::Release(_)
@@ -26469,6 +26759,7 @@ mod tests {
             let mut fallback_ram = Vec::new();
             let ram = user_ram.unwrap_or(&mut fallback_ram);
             let mut staged = false;
+            let mut kept: Option<Vec<u8>> = None;
             // The programs outside the window, and whether each is a child.
             type Spare = (LoadedImage, Vec<u8>, bool, LoadedContext);
             let mut spares: [Option<Spare>; LOADED_SPARES] = [const { None }; LOADED_SPARES];
@@ -26627,6 +26918,21 @@ mod tests {
                         seen.push(Seen::Replace(slot));
                         return Ok(LoadedStop::MemoryOk(0));
                     }
+                    LoadedStep::Keep => {
+                        assert!(live_image.is_none() && staged);
+                        kept = Some(ram.clone());
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
+                    LoadedStep::Kept => {
+                        assert!(live_image.is_none() && !staged);
+                        let Some(image) = &kept else {
+                            return Ok(LoadedStop::MemoryDenied);
+                        };
+                        ram.clone_from(image);
+                        staged = true;
+                        seen.push(Seen::Kept);
+                        return Ok(LoadedStop::MemoryOk(0));
+                    }
                     LoadedStep::Discard { slot } => {
                         let old = spares[slot].take().ok_or("reason=loaded_order")?;
                         assert!(old.2);
@@ -26641,13 +26947,13 @@ mod tests {
                     }
                     LoadedStep::Retire => {
                         assert!(!child && spares.iter().all(Option::is_none));
-                        live_image = None;
+                        (live_image, kept) = (None, None);
                         seen.push(Seen::Retire);
                         return Ok(LoadedStop::Retired);
                     }
                     LoadedStep::Kill => {
                         assert!(!child && spares.iter().all(Option::is_none));
-                        live_image = None;
+                        (live_image, kept) = (None, None);
                         seen.push(Seen::Kill);
                         return Ok(LoadedStop::Retired);
                     }
@@ -30792,6 +31098,8 @@ mod tests {
                     sys(293, [b_fds, LINUX_O_CLOEXEC, 0, 0, 0, 0]),
                     sys(72, [4, LINUX_F_SETFD, 0, 0, 0, 0]),
                     exec(p_prog),
+                    // The same file again: Frame has its image.
+                    exec(p_prog),
                     sys(95, [0o077, 0, 0, 0, 0, 0]),
                     // The strings lie below the 16 random bytes, the last one lowest.
                     sys(1, [1, top - 34, 3, 0, 0, 0]),
@@ -30833,6 +31141,10 @@ mod tests {
                     Seen::Linux(0),
                     Seen::Share(0),
                     Seen::Swap(1),
+                    Seen::Replace(1),
+                    Seen::Start,
+                    Seen::Swap(1),
+                    Seen::Kept,
                     Seen::Replace(1),
                     Seen::Start,
                     Seen::Linux(0o027),

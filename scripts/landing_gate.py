@@ -808,6 +808,7 @@ ISOLATED = {
                 "nucleus::tests::fos_tm82l_large_files_change_in_place_and_keep_every_byte",
                 "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
                 "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",
+                "nucleus::tests::fos_atbv8_a_checked_program_starts_again_until_its_file_changes",
                 "nucleus::tests::fos_7tr81_1_a_volume_with_other_features_is_refused_or_only_read",
                 "nucleus::tests::fos_9xdjs_3_every_block_of_a_directory_counts",
                 "nucleus::tests::fos_9xdjs_3_a_directory_that_cannot_be_read_in_full_is_refused",
