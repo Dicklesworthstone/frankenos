@@ -8,19 +8,21 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fos_frame_sync::{
     AllocBudget, EpochDomain, MpscInbox, PubCell, ReclaimQueue, SyncError, YieldHook,
 };
-use fos_lab::cpu::{self, Cpu, Stop};
+use fos_lab::cpu::{
+    self, Cpu, ExploreRun, PctCampaignReport, ScheduleMode, Stop, estimate_k_from_trials,
+    required_pct_runs, run_planted_depth2_probe,
+};
 
-const SEEDS: u64 = 256;
+const UNIFORM_SEEDS: u64 = 256;
+const TARGET_DEPTH: usize = 2;
 const MAX_TURNS: usize = 512;
-/// A campaign that explores fewer distinct schedules than this is too narrow to count.
-const MIN_SCHEDULES: usize = 32;
 
 /// The lab CPU behind every yield point of the structure under test.
 struct LabYield<'a> {
@@ -132,24 +134,136 @@ fn linearizes<S: Clone, C: Copy, R: Copy>(
     linearizable(init, ops, (1u64 << ops.len()) - 1, &step)
 }
 
-/// Runs the campaign and returns the number of distinct schedules it explored.
+/// Runs the dual-mode campaign: `UNIFORM_SEEDS` uniform runs plus `3 * n * K`
+/// PCT (`d = 2`) runs (estimating `K` from trial runs and restarting with a
+/// higher `K` if any run turns out longer than `K`), plus one planted depth-2
+/// ordering defect under the same `(n, K, d = 2)` parameters.
+///
+/// Replaces `MIN_SCHEDULES`: the campaign gets credit ONLY when `claimed_depth() == Some(2)`
+/// (enough PCT runs by the formula, no run longer than `K`, no inconclusive
+/// turn-limit runs, and the planted depth-2 defect is actually caught).
 fn campaign(
     name: &str,
     cpus: usize,
-    mut run_seed: impl FnMut(u64) -> Result<Vec<cpu::Turn>, Stop>,
-) -> usize {
-    let mut schedules = BTreeSet::new();
-    for seed in 0..SEEDS {
-        let turns = run_seed(seed).unwrap_or_else(|stop| panic!("{name} seed {seed}: {stop:?}"));
-        assert!(turns.iter().all(|t| t.cpu < cpus));
-        schedules.insert(turns.iter().map(|t| t.cpu).collect::<Vec<_>>());
+    mut run_seed: impl FnMut(ScheduleMode, u64) -> Result<ExploreRun, Stop>,
+) -> PctCampaignReport {
+    let mut trial_lengths = Vec::with_capacity(UNIFORM_SEEDS as usize);
+
+    for seed in 0..UNIFORM_SEEDS {
+        match run_seed(ScheduleMode::Uniform, seed) {
+            Ok(run) => {
+                assert!(run.turns.iter().all(|t| t.cpu < cpus));
+                assert_eq!(run.participants, cpus);
+                trial_lengths.push(run.turns.len());
+            }
+            Err(Stop::TurnLimit) => {
+                panic!("{name} uniform seed {seed}: inconclusive (Stop::TurnLimit)");
+            }
+            Err(stop) => panic!("{name} uniform seed {seed}: {stop:?}"),
+        }
     }
-    assert!(
-        schedules.len() >= MIN_SCHEDULES,
-        "{name}: only {} distinct schedules over {SEEDS} seeds",
-        schedules.len()
+
+    let mut k = estimate_k_from_trials(&trial_lengths)
+        .expect("non-empty trial lengths required to estimate K");
+    let (pct_runs, max_observed_steps, long_runs) = loop {
+        let req = required_pct_runs(cpus, k, TARGET_DEPTH)
+            .expect("d=2 formula must succeed for valid n and K");
+        let mode = ScheduleMode::pct(TARGET_DEPTH, k).expect("valid PCT mode");
+        let mut observed_max = 0usize;
+        let mut exceeded = 0usize;
+        for seed in 0..req as u64 {
+            match run_seed(mode, seed) {
+                Ok(run) => {
+                    assert!(run.turns.iter().all(|t| t.cpu < cpus));
+                    assert_eq!(run.participants, cpus);
+                    observed_max = observed_max.max(run.turns.len());
+                    if run.exceeded_max_steps {
+                        exceeded += 1;
+                    }
+                }
+                Err(Stop::TurnLimit) => {
+                    panic!(
+                        "{name} pct seed {seed} ({}): inconclusive (Stop::TurnLimit)",
+                        mode.replay_args(seed)
+                    );
+                }
+                Err(stop) => panic!(
+                    "{name} pct seed {seed} ({}): {stop:?}",
+                    mode.replay_args(seed)
+                ),
+            }
+        }
+        if exceeded == 0 {
+            break (req, observed_max, exceeded);
+        }
+        assert!(
+            observed_max > k,
+            "{name}: exceeded K={k} without observing > K steps"
+        );
+        // Never silently drop long runs: raise K and rerun the whole PCT campaign.
+        k = observed_max;
+    };
+
+    // Exercise one planted depth-2 ordering defect of the claimed depth under the
+    // exact same (n, K, d=2, pct_runs) budget. If the campaign misses it,
+    // `claimed_depth()` returns `None` and the campaign gets no credit.
+    let probe_steps_per_cpu = (k / cpus).clamp(2, 8);
+    let pct_mode = ScheduleMode::pct(TARGET_DEPTH, k).expect("valid PCT mode");
+    let mut planted_uniform_hits = 0usize;
+    for seed in 0..UNIFORM_SEEDS {
+        let (_, hit) = run_planted_depth2_probe(
+            cpus,
+            probe_steps_per_cpu,
+            ScheduleMode::Uniform,
+            seed,
+            MAX_TURNS,
+        )
+        .expect("planted depth-2 uniform probe");
+        planted_uniform_hits += usize::from(hit);
+    }
+    let mut planted_pct_hits = 0usize;
+    for seed in 0..pct_runs as u64 {
+        let (run, hit) =
+            run_planted_depth2_probe(cpus, probe_steps_per_cpu, pct_mode, seed, MAX_TURNS)
+                .expect("planted depth-2 PCT probe");
+        assert!(
+            !run.exceeded_max_steps,
+            "{name}: planted probe exceeded K={k}"
+        );
+        planted_pct_hits += usize::from(hit);
+    }
+
+    let report = PctCampaignReport {
+        name: name.to_owned(),
+        participants: cpus,
+        configured_k: k,
+        target_depth: TARGET_DEPTH,
+        uniform_runs: UNIFORM_SEEDS as usize,
+        pct_runs,
+        required_pct_runs: required_pct_runs(cpus, k, TARGET_DEPTH),
+        max_observed_steps,
+        long_runs,
+        inconclusive_runs: 0,
+        defects_found_in_long_runs: 0,
+        planted_defect_uniform_hits: planted_uniform_hits,
+        planted_defect_pct_hits: planted_pct_hits,
+    };
+    assert_eq!(
+        report.claimed_depth(),
+        Some(TARGET_DEPTH),
+        "{name}: campaign failed depth-2 qualification: {}",
+        report.summary_line()
     );
-    schedules.len()
+    // Negative control: an unfound planted defect must yield zero credit.
+    assert_eq!(
+        PctCampaignReport {
+            planted_defect_pct_hits: 0,
+            ..report.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    report
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,10 +285,10 @@ enum CellRet {
 #[test]
 fn fos_xvq_pubcell_histories_linearize_under_lab_schedules() {
     let in_progress = AtomicUsize::new(0);
-    let explored = campaign("PubCell", 4, |seed| {
+    let report = campaign("PubCell", 4, |mode, seed| {
         let cell = PubCell::new();
         let history = History::new();
-        let turns = cpu::explore(4, seed, MAX_TURNS, |cpu| {
+        let run = cpu::explore_with_mode(4, mode, seed, MAX_TURNS, |cpu| {
             let hook = LabYield::new(cpu);
             match hook.id() {
                 id @ (0 | 1) => {
@@ -211,7 +325,8 @@ fn fos_xvq_pubcell_histories_linearize_under_lab_schedules() {
         });
         assert!(
             ok,
-            "PubCell seed {seed}: history does not linearize: {ops:?}"
+            "PubCell {} : history does not linearize: {ops:?}",
+            run.replay_cmd()
         );
         let winner = ops
             .iter()
@@ -221,12 +336,13 @@ fn fos_xvq_pubcell_histories_linearize_under_lab_schedules() {
             if op.ret == CellRet::Published(Err(SyncError::PublishInProgress)) {
                 assert!(
                     op.start < winner.end && winner.start < op.end,
-                    "PubCell seed {seed}: in-progress refusal outside the winner: {ops:?}"
+                    "PubCell {}: in-progress refusal outside the winner: {ops:?}",
+                    run.replay_cmd()
                 );
                 in_progress.fetch_add(1, Ordering::SeqCst);
             }
         }
-        Ok(turns)
+        Ok(run)
     });
     let in_progress = in_progress.load(Ordering::SeqCst);
     // Some schedule must catch the winner between its claim and its release.
@@ -235,8 +351,8 @@ fn fos_xvq_pubcell_histories_linearize_under_lab_schedules() {
         "no schedule reached a claimed, unreleased cell"
     );
     eprintln!(
-        "fos-xvq PubCell: {SEEDS} seeds, {explored} distinct schedules, \
-         all linearizable, {in_progress} in-progress refusals"
+        "fos-xvq {}: all linearizable, {in_progress} in-progress refusals",
+        report.summary_line()
     );
 }
 
@@ -337,10 +453,10 @@ fn empty_pop_met_pending_head(ops: &[Op<InboxCall, InboxRet>]) -> bool {
 #[test]
 fn fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules() {
     let mut strict_misses = 0;
-    let explored = campaign("MpscInbox", 3, |seed| {
+    let report = campaign("MpscInbox", 3, |mode, seed| {
         let inbox = MpscInbox::try_new(INBOX_CAPACITY).expect("inbox");
         let history = History::new();
-        let turns = cpu::explore(3, seed, MAX_TURNS, |cpu| {
+        let run = cpu::explore_with_mode(3, mode, seed, MAX_TURNS, |cpu| {
             let hook = LabYield::new(cpu);
             match hook.id() {
                 id @ (0 | 1) => {
@@ -385,7 +501,8 @@ fn fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules() {
         });
         assert!(
             weak,
-            "seed {seed}: not linearizable to a FIFO with a may-be-empty pop: {ops:?}"
+            "{}: not linearizable to a FIFO with a may-be-empty pop: {ops:?}",
+            run.replay_cmd()
         );
         let strict = linearizes(&VecDeque::new(), &ops, |queue, call, ret| {
             match (call, ret) {
@@ -404,19 +521,20 @@ fn fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules() {
         });
         assert!(
             strict || empty_pop_met_pending_head(&ops),
-            "seed {seed}: strict FIFO missed without a pending head: {ops:?}"
+            "{}: strict FIFO missed without a pending head: {ops:?}",
+            run.replay_cmd()
         );
         strict_misses += usize::from(!strict);
-        Ok(turns)
+        Ok(run)
     });
     assert!(
         strict_misses > 0,
         "no schedule preempted a producer between its claim and its commit"
     );
     eprintln!(
-        "fos-xvq MpscInbox: {SEEDS} seeds, {explored} distinct schedules, \
-         claim-order FIFO and may-be-empty FIFO linearizable in all, \
-         strict FIFO missed in {strict_misses}"
+        "fos-xvq {}: claim-order FIFO and may-be-empty FIFO linearizable in all, \
+         strict FIFO missed in {strict_misses}",
+        report.summary_line()
     );
 }
 
@@ -430,7 +548,9 @@ fn fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules() {
     const ORIGINAL: u64 = 0xCAFE_0001;
     const REUSED: u64 = 0xCAFE_0002;
     let reuses = AtomicUsize::new(0);
-    let explored = campaign("EpochDomain", 3, |seed| {
+    let total_runs = AtomicUsize::new(0);
+    let report = campaign("EpochDomain", 3, |mode, seed| {
+        total_runs.fetch_add(1, Ordering::SeqCst);
         let domain = EpochDomain::try_new(2, 1).expect("domain");
         let token = domain
             .publish_slot(0, ORIGINAL, &fos_frame_sync::NoopYield)
@@ -438,7 +558,7 @@ fn fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules() {
         let clock = AtomicUsize::new(0);
         let retire_start = AtomicUsize::new(usize::MAX);
         let reads = Mutex::new(Vec::new());
-        let turns = cpu::explore(3, seed, MAX_TURNS, |cpu| {
+        let run = cpu::explore_with_mode(3, mode, seed, MAX_TURNS, |cpu| {
             let hook = LabYield::new(cpu);
             match hook.id() {
                 reader @ (0 | 1) => {
@@ -481,7 +601,8 @@ fn fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules() {
                 assert_eq!(
                     read,
                     Ok(ORIGINAL),
-                    "seed {seed}: pre-retire reader saw {read:?}"
+                    "{}: pre-retire reader saw {read:?}",
+                    run.replay_cmd()
                 );
             } else {
                 assert!(
@@ -491,19 +612,22 @@ fn fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules() {
                             | Err(SyncError::UseAfterReclaim { .. })
                             | Err(SyncError::StaleGeneration { .. })
                     ),
-                    "seed {seed}: post-retire reader saw {read:?}"
+                    "{}: post-retire reader saw {read:?}",
+                    run.replay_cmd()
                 );
             }
         }
-        Ok(turns)
+        Ok(run)
     });
     let reuses = reuses.load(Ordering::SeqCst);
+    let total_runs = total_runs.load(Ordering::SeqCst);
     // The campaign must reach reuse in some schedules, or the oracle checked nothing.
     assert!(
-        reuses > 0 && reuses < SEEDS as usize,
-        "reuse in {reuses} of {SEEDS} schedules"
+        reuses > 0 && reuses < total_runs,
+        "reuse in {reuses} of {total_runs} schedules"
     );
     eprintln!(
-        "fos-xvq EpochDomain: {SEEDS} seeds, {explored} distinct schedules, reuse in {reuses}"
+        "fos-xvq {}: reuse in {reuses}/{total_runs}",
+        report.summary_line()
     );
 }

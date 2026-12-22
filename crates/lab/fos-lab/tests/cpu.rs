@@ -1596,3 +1596,396 @@ fn bounded_preemptions_find_the_race_and_false_independence_loses_an_outcome() {
         bounded.missing()
     );
 }
+
+#[test]
+fn pct_priorities_demotions_single_participant_and_early_exit() {
+    use fos_lab::cpu::{
+        Chooser, ChooserError, Priority, ScheduleMode, explore_with_mode, required_pct_runs,
+    };
+
+    // 1. Validate depth & K bounds: only d=1 and d=2 admitted; K >= 1 required.
+    assert_eq!(ScheduleMode::pct(0, 10), Err(ChooserError::UnsupportedDepth(0)));
+    assert_eq!(ScheduleMode::pct(3, 10), Err(ChooserError::UnsupportedDepth(3)));
+    assert_eq!(ScheduleMode::pct(2, 0), Err(ChooserError::ZeroMaxSteps));
+    assert_eq!(required_pct_runs(2, 32, 2), Some(192));
+    assert_eq!(required_pct_runs(4, 32, 2), Some(384));
+    assert_eq!(required_pct_runs(4, 32, 3), None);
+    assert_eq!(required_pct_runs(0, 32, 2), None);
+    assert_eq!(
+        explore_with_mode(2, ScheduleMode::Pct { depth: 3, max_steps: 8 }, 0, 16, |_| Ok(())),
+        Err(Stop::InvalidScheduleMode)
+    );
+
+    // 2. Initial priorities & demotion step invariants.
+    let mode = ScheduleMode::pct(2, 12).unwrap();
+    let mut first_winners = BTreeSet::new();
+    let mut demotion_steps_seen = BTreeSet::new();
+    for seed in 0..64u64 {
+        let mut chooser = Chooser::<usize>::new(mode, seed).unwrap();
+        assert_eq!(chooser.demotion_steps().len(), 1);
+        let d_step = chooser.demotion_steps()[0];
+        assert!((1..=12).contains(&d_step));
+        demotion_steps_seen.insert(d_step);
+        chooser.register_all(0..4);
+        assert_eq!(chooser.participants_seen(), 4);
+
+        let keys: BTreeSet<u64> = (0..4)
+            .map(|id| {
+                let p = chooser.priority_of(id).unwrap();
+                assert_eq!(p.tier, Priority::TIER_INITIAL);
+                p.key
+            })
+            .collect();
+        assert_eq!(keys.len(), 4, "all initial priorities must be distinct");
+
+        let top = (0..4)
+            .max_by_key(|&id| chooser.priority_of(id).unwrap())
+            .unwrap();
+        first_winners.insert(top);
+        assert_eq!(chooser.choose(&[0, 1, 2, 3]), Some(top));
+
+        // Run `top` until `d_step`, verifying it stays ahead before demotion and
+        // drops strictly below every remaining tier-2 peer at `d_step`.
+        for step in 1..=d_step {
+            let picked = chooser.choose(&[0, 1, 2, 3]).unwrap();
+            assert_eq!(picked, top);
+            chooser.finish_step(picked, false);
+            if step < d_step {
+                assert_eq!(chooser.priority_of(top).unwrap().tier, Priority::TIER_INITIAL);
+            } else {
+                assert_eq!(chooser.priority_of(top).unwrap().tier, Priority::TIER_DEMOTED);
+            }
+        }
+        let after = chooser.choose(&[0, 1, 2, 3]).unwrap();
+        assert_ne!(after, top, "demoted participant must yield to tier-2 peers");
+    }
+    assert_eq!(first_winners.len(), 4, "every participant must lead under some seed");
+    assert_eq!(demotion_steps_seen.len(), 12, "demotion steps must span 1..=K");
+
+    // 3. Single participant (n = 1): runs to completion in both modes even when demoted.
+    for mode in [ScheduleMode::Uniform, ScheduleMode::pct(2, 4).unwrap()] {
+        for seed in 0..16u64 {
+            let res = explore_with_mode(1, mode, seed, 16, |cpu| {
+                cpu.yield_now()?;
+                cpu.yield_now()?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(res.participants, 1);
+            assert_eq!(res.turns.len(), 3);
+            assert!(res.turns.iter().all(|t| t.cpu == 0));
+            assert!(!res.exceeded_max_steps);
+        }
+    }
+
+    // 4. Early exit: highest-priority participant finishes in 1 turn, next highest
+    //    immediately takes over, and demotion still triggers cleanly on later turns.
+    for seed in 0..32u64 {
+        let mut chooser = Chooser::<usize>::new(ScheduleMode::pct(2, 6).unwrap(), seed).unwrap();
+        chooser.register_all(0..3);
+        let mut order: Vec<usize> = (0..3).collect();
+        order.sort_by_key(|&id| std::cmp::Reverse(chooser.priority_of(id).unwrap()));
+        let fast = order[0];
+        let res = explore_with_mode(3, ScheduleMode::pct(2, 6).unwrap(), seed, 16, |cpu| {
+            if cpu.id() == fast {
+                return Ok(());
+            }
+            cpu.yield_now()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(res.turns.len(), 5);
+        assert_eq!(res.turns[0].cpu, fast);
+        assert_eq!(res.turns[0].boundary, Boundary::Exit);
+        assert_eq!(res.turns[1].cpu, order[1]);
+        assert!(!res.exceeded_max_steps);
+    }
+}
+
+#[test]
+fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
+    use fos_lab::cpu::{
+        Chooser, PctCampaignReport, Priority, ScheduleMode, explore_with_mode,
+        scheduler::{explore_unified_with_mode, replay_unified_with_mode},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Spin-wait program: CPU 0 spins until CPU 1 sets `ready = true`.
+    //    Even when CPU 0 starts with HIGHER priority than CPU 1, spin_yield lowers
+    //    CPU 0 to tier 0 so CPU 1 runs and completes the program cleanly.
+    let mode = ScheduleMode::pct(2, 16).unwrap();
+    let mut cpu0_started_first = 0usize;
+    for seed in 0..64u64 {
+        let ready = AtomicBool::new(false);
+        let run = explore_with_mode(2, mode, seed, 32, |cpu| {
+            if cpu.id() == 0 {
+                while !ready.load(Ordering::SeqCst) {
+                    cpu.spin_yield()?;
+                }
+            } else {
+                cpu.yield_now()?;
+                ready.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("spin-wait seed={seed} failed to finish: {e:?}"));
+        assert!(ready.load(Ordering::SeqCst));
+        if run.turns[0].cpu == 0 {
+            cpu0_started_first += 1;
+            assert_eq!(run.turns[0].boundary, Boundary::SpinYield);
+            assert_eq!(run.turns[1].cpu, 1, "spin_yield must immediately yield to CPU 1");
+        }
+    }
+    assert!(cpu0_started_first > 0, "must exercise seeds where spinner leads");
+
+    // 2. Same spin-wait program through the unified scheduler (`UnifiedCpu::spin_yield`).
+    for seed in 0..16u64 {
+        let ready = AtomicBool::new(false);
+        let run = explore_unified_with_mode(
+            2,
+            mode,
+            seed,
+            32,
+            |_| Ok(()),
+            |cpu| {
+                if cpu.id() == 0 {
+                    while !ready.load(Ordering::SeqCst) {
+                        cpu.spin_yield()?;
+                    }
+                } else {
+                    cpu.yield_now()?;
+                    ready.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("unified spin-wait seed={seed} failed: {e:?}"));
+        assert!(ready.load(Ordering::SeqCst));
+        let ready_replay = AtomicBool::new(false);
+        let replayed = replay_unified_with_mode(
+            2,
+            mode,
+            seed,
+            &run,
+            |_| Ok(()),
+            |cpu| {
+                if cpu.id() == 0 {
+                    while !ready_replay.load(Ordering::SeqCst) {
+                        cpu.spin_yield()?;
+                    }
+                } else {
+                    cpu.yield_now()?;
+                    ready_replay.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_or_else(|e| panic!("unified spin-wait replay seed={seed} failed: {e:?}"));
+        assert_eq!(replayed, run);
+    }
+
+    // 3. Demotion never raises a spin-lowered participant back above tier 0.
+    let mut ch = Chooser::<usize>::new(ScheduleMode::pct(2, 1).unwrap(), 7).unwrap();
+    assert_eq!(ch.demotion_steps(), &[1]);
+    ch.register_all(0..2);
+    ch.finish_step(0, true);
+    assert_eq!(ch.priority_of(0).unwrap().tier, Priority::TIER_SPIN);
+
+    // 4. True livelock hits Stop::TurnLimit => inconclusive, NEVER a pass, and
+    //    invalidates any depth claim.
+    let livelock = explore_with_mode(2, mode, 0, 12, |cpu| loop {
+        cpu.spin_yield()?;
+    });
+    assert_eq!(livelock, Err(Stop::TurnLimit));
+
+    // 5. Campaign depth-claim gate checks:
+    //    - Inconclusive run => no depth claimed
+    //    - Long run (steps > K) => no depth claimed (though defect in long run still counts)
+    //    - Insufficient runs (< 3*n*K) => no depth claimed
+    //    - Planted defect missed => no depth claimed
+    let base = PctCampaignReport {
+        name: "gate-check".to_owned(),
+        participants: 2,
+        configured_k: 10,
+        target_depth: 2,
+        uniform_runs: 256,
+        pct_runs: 60,
+        required_pct_runs: Some(60),
+        max_observed_steps: 10,
+        long_runs: 0,
+        inconclusive_runs: 0,
+        defects_found_in_long_runs: 0,
+        planted_defect_uniform_hits: 0,
+        planted_defect_pct_hits: 4,
+    };
+    assert_eq!(base.claimed_depth(), Some(2));
+    assert_eq!(
+        PctCampaignReport { inconclusive_runs: 1, ..base.clone() }.claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport {
+            long_runs: 1,
+            max_observed_steps: 11,
+            defects_found_in_long_runs: 1,
+            ..base.clone()
+        }
+        .claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport { pct_runs: 59, ..base.clone() }.claimed_depth(),
+        None
+    );
+    assert_eq!(
+        PctCampaignReport { planted_defect_pct_hits: 0, ..base }.claimed_depth(),
+        None
+    );
+}
+
+#[test]
+fn pct_small_two_cpu_exhaustive_schedules_and_bound_holds() {
+    use fos_lab::cpu::{ScheduleMode, depth_probability_bound, explore_with_mode};
+
+    // Part A: Enumerate ALL C(3, 1) = 3 schedules of a 2-CPU, K=3 program
+    // (CPU 0 has 2 turns, CPU 1 has 1 turn) and verify exact PCT d=2 distribution
+    // over all (2! * 3) = 6 (priority_order, demote_step) states meets 1/(n*K) = 1/6.
+    let mut exact_counts = std::collections::BTreeMap::<Vec<usize>, usize>::new();
+    for p0_higher in [true, false] {
+        for demote_step in 1..=3usize {
+            let mut rem = [2usize, 1usize];
+            let mut prio = if p0_higher { [3u8, 2u8] } else { [2u8, 3u8] };
+            let mut sched = Vec::new();
+            for step in 1..=3usize {
+                let chosen = match (rem[0] > 0, rem[1] > 0) {
+                    (true, true) => usize::from(prio[1] > prio[0]),
+                    (true, false) => 0,
+                    (false, true) => 1,
+                    (false, false) => unreachable!(),
+                };
+                sched.push(chosen);
+                rem[chosen] -= 1;
+                if step == demote_step {
+                    prio[chosen] = 1;
+                }
+            }
+            *exact_counts.entry(sched).or_default() += 1;
+        }
+    }
+    assert_eq!(exact_counts.len(), 3, "must enumerate all 3 schedules");
+    assert_eq!(exact_counts[&vec![0, 1, 0]], 1, "exact probability 1/6 = 1/(n*K)");
+    assert_eq!(exact_counts[&vec![0, 0, 1]], 2);
+    assert_eq!(exact_counts[&vec![1, 0, 0]], 3);
+
+    // Part B: 2-CPU program small enough to list EVERY schedule (CPU 0: 3 turns,
+    // CPU 1: 2 turns => K = 5, C(5,2) = 10 total schedules).
+    let mut all_schedules = Vec::new();
+    fn list_schedules(r0: usize, r1: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if r0 == 0 && r1 == 0 {
+            out.push(cur.clone());
+            return;
+        }
+        if r0 > 0 {
+            cur.push(0);
+            list_schedules(r0 - 1, r1, cur, out);
+            cur.pop();
+        }
+        if r1 > 0 {
+            cur.push(1);
+            list_schedules(r0, r1 - 1, cur, out);
+            cur.pop();
+        }
+    }
+    list_schedules(3, 2, &mut Vec::new(), &mut all_schedules);
+    assert_eq!(all_schedules.len(), 10);
+
+    // Depth-2 defect: CPU 0 begins before CPU 1 runs, then CPU 1 runs both of its
+    // turns to completion before CPU 0 finishes ([0, 1, 1, 0, 0] or [0, 0, 1, 1, 0]).
+    let is_defect = |order: &[usize]| {
+        let first_0 = order.iter().position(|&c| c == 0).unwrap();
+        let last_0 = order.iter().rposition(|&c| c == 0).unwrap();
+        let first_1 = order.iter().position(|&c| c == 1).unwrap();
+        let last_1 = order.iter().rposition(|&c| c == 1).unwrap();
+        first_0 < first_1 && last_1 < last_0 && (last_1 - first_1 == 1)
+    };
+    let defect_schedules: Vec<&Vec<usize>> =
+        all_schedules.iter().filter(|s| is_defect(s)).collect();
+    assert_eq!(
+        defect_schedules,
+        vec![&vec![0, 0, 1, 1, 0], &vec![0, 1, 1, 0, 0]]
+    );
+
+    let bound = depth_probability_bound(2, 5, 2).unwrap();
+    assert!((bound - 0.1).abs() < 1e-12);
+    let mode = ScheduleMode::pct(2, 5).unwrap();
+    let trials = 1000u64;
+    let mut hits = 0usize;
+    for seed in 0..trials {
+        let run = explore_with_mode(2, mode, seed, 16, |cpu| {
+            let yields = if cpu.id() == 0 { 2 } else { 1 };
+            for _ in 0..yields {
+                cpu.yield_now()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!run.exceeded_max_steps);
+        let order: Vec<usize> = run.turns.iter().map(|t| t.cpu).collect();
+        assert!(all_schedules.contains(&order));
+        hits += usize::from(is_defect(&order));
+    }
+    let measured = hits as f64 / trials as f64;
+    assert!(
+        measured >= bound,
+        "measured PCT rate {measured:.4} ({hits}/{trials}) fell below bound {bound:.4}"
+    );
+}
+
+#[test]
+fn pct_unified_scheduler_counts_all_participants_and_replays_mode() {
+    use fos_lab::cpu::ScheduleMode;
+    use fos_lab::cpu::scheduler::{
+        SchedulerStop, explore_unified, explore_unified_with_mode, replay_unified,
+        replay_unified_with_mode,
+    };
+
+    let setup = |sched: &fos_lab::cpu::scheduler::SchedulerHandle| {
+        sched.schedule_timer(1, 50, |_, h| h.note("t1"))?;
+        sched.schedule_io(1, 50, |t, h| {
+            h.note("io1")?;
+            h.schedule_task_wake(1, t, |_, h2| h2.note("w1"))?;
+            h.wake_cpu(0, t)?;
+            Ok(())
+        })
+    };
+    let work = |cpu: &mut fos_lab::cpu::scheduler::UnifiedCpu| {
+        cpu.park()?;
+        cpu.scheduler().note("done")
+    };
+
+    let pct = ScheduleMode::pct(2, 8).unwrap();
+    let pct_run = explore_unified_with_mode(1, pct, 11, 16, setup, work).unwrap();
+    assert_eq!(pct_run.mode, pct);
+    // 1 CPU + 1 timer + 1 io + 1 dynamic task wake = 4 participants in `n`.
+    assert_eq!(pct_run.participants, 4);
+    assert!(!pct_run.exceeded_max_steps);
+    assert!(pct_run.replay_cmd().contains("--mode pct --depth 2 --max-steps 8 --seed 11"));
+
+    // Exact replay with matching mode & seed succeeds.
+    assert_eq!(
+        replay_unified_with_mode(1, pct, 11, &pct_run, setup, work),
+        Ok(pct_run.clone())
+    );
+    // Replaying a PCT recording under Uniform mode MUST fail closed at step 0.
+    assert!(matches!(
+        replay_unified(1, 11, &pct_run, setup, work),
+        Err(SchedulerStop::ReplayMismatch { step: 0, .. })
+    ));
+
+    // Legacy Uniform run replay command explicitly records `--mode uniform`.
+    let uni_run = explore_unified(1, 11, 16, setup, work).unwrap();
+    assert_eq!(uni_run.mode, ScheduleMode::Uniform);
+    assert_eq!(uni_run.participants, 4);
+    assert!(uni_run.replay_cmd().contains("--mode uniform --seed 11"));
+    assert_eq!(replay_unified(1, 11, &uni_run, setup, work), Ok(uni_run));
+}

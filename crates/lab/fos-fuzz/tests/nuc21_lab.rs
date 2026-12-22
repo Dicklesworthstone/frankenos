@@ -8,17 +8,20 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fos_frame_sync::{AllocBudget, YieldHook};
-use fos_lab::cpu::{self, Cpu, Stop, Turn};
+use fos_lab::cpu::{
+    self, Cpu, PctCampaignReport, ScheduleMode, Stop, Turn, estimate_k_from_trials,
+    required_pct_runs, run_planted_depth2_probe,
+};
 use fos_nucleus_collections::{CollectionError, RadixDirectory, RadixWriter};
 
-const SEEDS: u64 = 256;
+const UNIFORM_SEEDS: u64 = 256;
+const TARGET_DEPTH: usize = 2;
 const MAX_TURNS: usize = 1024;
-const MIN_SCHEDULES: usize = 32;
 const KEYS: [usize; 3] = [1, 2, 65];
 /// One spare slot for three keys: after the first replacement, each new value
 /// must wait for a retired slot to be reclaimed.
@@ -44,6 +47,16 @@ impl<'a> LabYield<'a> {
 
     fn finish(&self) -> Result<(), Stop> {
         self.stop.get().map_or(Ok(()), Err)
+    }
+}
+
+impl LabYield<'_> {
+    fn spin_at(&self, _point: &'static str) {
+        if self.stop.get().is_none()
+            && let Err(stop) = self.cpu.borrow_mut().spin_yield()
+        {
+            self.stop.set(Some(stop));
+        }
     }
 }
 
@@ -119,7 +132,11 @@ const SCRIPT: [Call; 7] = [
     Call::Insert(2, 0x22),
 ];
 
-fn run_case(schedule: Option<&[usize]>, seed: u64) -> Result<(Vec<Turn>, Outcome), Stop> {
+fn run_case(
+    schedule: Option<&[usize]>,
+    mode: ScheduleMode,
+    seed: u64,
+) -> Result<(Vec<Turn>, bool, Outcome), Stop> {
     let mut budget = AllocBudget::unlimited();
     let dir = RadixDirectory::try_new(128, READERS, SLOTS, &mut budget).expect("directory");
     let writer = Mutex::new(RadixWriter::try_for_directory(&dir, &mut budget).expect("writer"));
@@ -168,7 +185,9 @@ fn run_case(schedule: Option<&[usize]>, seed: u64) -> Result<(Vec<Turn>, Outcome
                     if writer.reclaim(&dir, &hook) == 0 && pending > 0 {
                         held.lock().expect("held").push(at);
                     }
-                    hook.yield_at("writer_waits_for_a_slot");
+                    // Declared spin point: lower the writer's priority under PCT
+                    // so a pinned reader can finish and release the slot.
+                    hook.spin_at("writer_waits_for_a_slot");
                 };
                 record(call, start, ret);
                 writer.reclaim(&dir, &hook);
@@ -192,9 +211,12 @@ fn run_case(schedule: Option<&[usize]>, seed: u64) -> Result<(Vec<Turn>, Outcome
         }
         hook.finish()
     };
-    let turns = match schedule {
-        Some(order) => cpu::run(1 + READERS, order, work)?,
-        None => cpu::explore(1 + READERS, seed, MAX_TURNS, work)?,
+    let (turns, exceeded_max_steps) = match schedule {
+        Some(order) => (cpu::run(1 + READERS, order, work)?, false),
+        None => {
+            let run = cpu::explore_with_mode(1 + READERS, mode, seed, MAX_TURNS, work)?;
+            (run.turns, run.exceeded_max_steps)
+        }
     };
     let pins = pins.into_inner().expect("pins");
     let held_back = held
@@ -204,16 +226,16 @@ fn run_case(schedule: Option<&[usize]>, seed: u64) -> Result<(Vec<Turn>, Outcome
         .any(|&at| pins.iter().any(|&(from, to)| from < at && at < to));
     let mut ops = ops.into_inner().expect("ops");
     ops.sort_by_key(|op| op.start);
-    Ok((turns, Outcome { ops, held_back }))
+    Ok((turns, exceeded_max_steps, Outcome { ops, held_back }))
 }
 
 #[test]
 fn fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules() {
-    let mut schedules = BTreeSet::new();
-    let mut held_back = 0;
-    for seed in 0..SEEDS {
-        let (turns, outcome) =
-            run_case(None, seed).unwrap_or_else(|stop| panic!("seed {seed}: {stop:?}"));
+    let cpus = 1 + READERS;
+    let mut held_back = 0usize;
+    let mut trial_lengths = Vec::with_capacity(UNIFORM_SEEDS as usize);
+
+    let check_run = |mode: ScheduleMode, seed: u64, turns: &[Turn], outcome: &Outcome| {
         let order: Vec<usize> = turns.iter().map(|t| t.cpu).collect();
         let ops = &outcome.ops;
         assert!(ops.len() < 64);
@@ -224,27 +246,119 @@ fn fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedule
         assert_eq!(
             writes,
             SCRIPT.len(),
-            "seed {seed}: writer did not finish its script"
+            "{}: writer did not finish its script",
+            mode.replay_args(seed)
         );
         if !linearizable(&BTreeMap::new(), ops, (1u64 << ops.len()) - 1) {
-            let (_, replay) = run_case(Some(&order), seed)
-                .unwrap_or_else(|stop| panic!("seed {seed}: replay stopped: {stop:?}"));
-            assert_eq!(replay, outcome, "seed {seed}: the schedule did not replay");
-            panic!("seed {seed}: no legal linearization; replay schedule {order:?}: {ops:?}");
+            let (_, _, replay) = run_case(Some(&order), mode, seed)
+                .unwrap_or_else(|stop| panic!("{}: replay stopped: {stop:?}", mode.replay_args(seed)));
+            assert_eq!(
+                &replay,
+                outcome,
+                "{}: the schedule did not replay",
+                mode.replay_args(seed)
+            );
+            panic!(
+                "{}: no legal linearization; replay schedule {order:?}: {ops:?}",
+                mode.replay_args(seed)
+            );
         }
+    };
+
+    for seed in 0..UNIFORM_SEEDS {
+        let (turns, _, outcome) = run_case(None, ScheduleMode::Uniform, seed).unwrap_or_else(|stop| {
+            panic!("uniform seed {seed}: {stop:?} (inconclusive runs never pass)")
+        });
+        check_run(ScheduleMode::Uniform, seed, &turns, &outcome);
         held_back += usize::from(outcome.held_back);
-        schedules.insert(order);
+        trial_lengths.push(turns.len());
     }
-    assert!(
-        schedules.len() >= MIN_SCHEDULES,
-        "only {} distinct schedules",
-        schedules.len()
+
+    let mut k = estimate_k_from_trials(&trial_lengths).expect("trial lengths for K");
+    let (pct_runs, max_observed_steps, long_runs) = loop {
+        let req = required_pct_runs(cpus, k, TARGET_DEPTH).expect("valid PCT d=2 formula");
+        let mode = ScheduleMode::pct(TARGET_DEPTH, k).expect("valid PCT mode");
+        let mut observed_max = 0usize;
+        let mut exceeded = 0usize;
+        for seed in 0..req as u64 {
+            let (turns, over_k, outcome) = run_case(None, mode, seed).unwrap_or_else(|stop| {
+                panic!(
+                    "pct {} failed: {stop:?} (turn limit is inconclusive and never passes)",
+                    mode.replay_args(seed)
+                )
+            });
+            check_run(mode, seed, &turns, &outcome);
+            held_back += usize::from(outcome.held_back);
+            observed_max = observed_max.max(turns.len());
+            if over_k {
+                exceeded += 1;
+            }
+        }
+        if exceeded == 0 {
+            break (req, observed_max, exceeded);
+        }
+        assert!(observed_max > k);
+        k = observed_max;
+    };
+
+    // Planted depth-2 ordering defect of the claimed depth under the exact same
+    // (n, K, d=2, pct_runs) parameters; missing it gives zero credit.
+    let probe_steps_per_cpu = (k / cpus).clamp(2, 8);
+    let pct_mode = ScheduleMode::pct(TARGET_DEPTH, k).expect("valid PCT mode");
+    let mut planted_uniform_hits = 0usize;
+    for seed in 0..UNIFORM_SEEDS {
+        let (_, hit) = run_planted_depth2_probe(
+            cpus,
+            probe_steps_per_cpu,
+            ScheduleMode::Uniform,
+            seed,
+            MAX_TURNS,
+        )
+        .expect("planted depth-2 uniform probe");
+        planted_uniform_hits += usize::from(hit);
+    }
+    let mut planted_pct_hits = 0usize;
+    for seed in 0..pct_runs as u64 {
+        let (run, hit) =
+            run_planted_depth2_probe(cpus, probe_steps_per_cpu, pct_mode, seed, MAX_TURNS)
+                .expect("planted depth-2 PCT probe");
+        assert!(!run.exceeded_max_steps);
+        planted_pct_hits += usize::from(hit);
+    }
+
+    let report = PctCampaignReport {
+        name: "RadixDirectory".to_owned(),
+        participants: cpus,
+        configured_k: k,
+        target_depth: TARGET_DEPTH,
+        uniform_runs: UNIFORM_SEEDS as usize,
+        pct_runs,
+        required_pct_runs: required_pct_runs(cpus, k, TARGET_DEPTH),
+        max_observed_steps,
+        long_runs,
+        inconclusive_runs: 0,
+        defects_found_in_long_runs: 0,
+        planted_defect_uniform_hits: planted_uniform_hits,
+        planted_defect_pct_hits: planted_pct_hits,
+    };
+    assert_eq!(
+        report.claimed_depth(),
+        Some(TARGET_DEPTH),
+        "RadixDirectory failed depth-2 qualification: {}",
+        report.summary_line()
+    );
+    assert_eq!(
+        PctCampaignReport {
+            planted_defect_pct_hits: 0,
+            ..report.clone()
+        }
+        .claimed_depth(),
+        None
     );
     // Some schedule must pause a reader across a retirement and refuse the reuse.
     assert!(held_back > 0, "no reader held back a retired slot");
     eprintln!(
-        "fos-e6n radix: {SEEDS} seeds, {} distinct schedules, all linearizable, \
-         a pinned reader held back reuse in {held_back}",
-        schedules.len()
+        "fos-e6n {}: all linearizable, a pinned reader held back reuse in {held_back}",
+        report.summary_line()
     );
 }

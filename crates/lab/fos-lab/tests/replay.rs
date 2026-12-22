@@ -2116,3 +2116,122 @@ fn qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_ga
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pct_replay_and_python_e2e_mirror_match_rust_choices_byte_for_byte() {
+    let tree = "0123456789abcdef0123456789abcdef01234567";
+    let capture = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_fos-lab"))
+            .env("FOS_SOURCE_TREE", tree)
+            .arg("pct")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fos-lab pct failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trace = capture();
+    assert_eq!(trace, capture(), "fos-lab pct must be deterministic");
+    assert!(trace.starts_with(&format!("pct-v1 Simulated tree={tree}\n")));
+    assert!(trace.contains("campaign=holdback-2cpu-16 n=2 K=32 target_d=2 claimed_d=2"));
+    assert!(trace.contains("campaign=depth2-4cpu-8 n=4 K=32 target_d=2 claimed_d=2"));
+    assert!(trace.contains("holdback_uniform=0/256"));
+    assert!(trace.contains("depth2_uniform=0/256"));
+
+    // Clean replay through spark-replay pct.
+    let ok = replay_at(tree, &["pct"], trace.as_bytes());
+    assert!(ok.status.success(), "{:?}", ok.stderr);
+    assert_eq!(ok.stdout, b"Simulated campaign replayed byte for byte\n");
+
+    // Mutating the depth claim or appending a trailing line must fail closed at the exact line.
+    let mutated = trace.replacen("claimed_d=2", "claimed_d=none", 1);
+    let mut_line = trace
+        .lines()
+        .zip(mutated.lines())
+        .position(|(a, b)| a != b)
+        .unwrap()
+        + 1;
+    let bad = replay_at(tree, &["pct"], mutated.as_bytes());
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    let bad_err = String::from_utf8(bad.stderr).unwrap();
+    assert!(
+        bad_err.contains(&format!("diverged at line {mut_line}\"")),
+        "unexpected diagnostic: {bad_err}"
+    );
+    let trailing = format!("{trace}extra\n");
+    let extra_line = trace.lines().count() + 1;
+    let bad_extra = replay_at(tree, &["pct"], trailing.as_bytes());
+    assert!(!bad_extra.status.success() && bad_extra.stdout.is_empty());
+    let extra_err = String::from_utf8(bad_extra.stderr).unwrap();
+    assert!(
+        extra_err.contains(&format!("diverged at line {extra_line}\"")),
+        "unexpected trailing diagnostic: {extra_err}"
+    );
+
+    // Independent Python copy in scripts/test_lab02_e2e.py must reproduce every
+    // single Rust Uniform and PCT choice and detection rate byte for byte.
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let py_script = repo_root.join("scripts/test_lab02_e2e.py");
+    assert!(py_script.is_file(), "missing {}", py_script.display());
+    let py_out = Command::new("python3")
+        .args([
+            "-IB",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import test_lab02_e2e as m; sys.stdout.write('\\n'.join(m.pct_trace(sys.argv[2])) + '\\n')",
+            repo_root.join("scripts").to_str().unwrap(),
+            tree,
+        ])
+        .output()
+        .expect("run Python pct_trace mirror");
+    assert!(
+        py_out.status.success(),
+        "python3 pct_trace failed: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let py_trace = String::from_utf8(py_out.stdout).unwrap();
+    assert_eq!(
+        trace, py_trace,
+        "Rust fos-lab pct diverged from Python PyChooser mirror in scripts/test_lab02_e2e.py"
+    );
+
+    // Missing executables in scripts/test_lab02_e2e.py must exit 2 (did-not-run, never pass).
+    let target = if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-apple-darwin"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let missing = Command::new("python3")
+        .args([
+            "-IB",
+            py_script.to_str().unwrap(),
+            "--tree",
+            tree,
+            "--target",
+            target,
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run test_lab02_e2e.py with missing binaries");
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "missing binaries must exit 2 (did-not-run), got {:?}\nstdout:\n{}",
+        missing.status.code(),
+        String::from_utf8_lossy(&missing.stdout)
+    );
+    let missing_stdout = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        missing_stdout.contains("\"fos-gmu0o.18\"") && missing_stdout.contains("\"unrun\": 8"),
+        "expected all 8 cases unrun when binaries are absent:\n{missing_stdout}"
+    );
+}

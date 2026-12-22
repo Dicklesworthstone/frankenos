@@ -4,14 +4,22 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 pub mod abandon;
+pub mod chooser;
 pub mod dpor;
 pub mod locking;
 pub mod mmu;
 pub mod scheduler;
 
+pub use chooser::{
+    Chooser, ChooserError, MAX_CLAIMED_DEPTH, PctCampaignReport, Priority, ScheduleMode,
+    depth_probability_bound, estimate_k_from_trials, required_pct_runs,
+    run_planted_depth2_probe, run_planted_holdback_probe,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     Yield,
+    SpinYield,
     SleepUntil(u64),
     Exit,
 }
@@ -34,6 +42,7 @@ pub enum Stop {
     NestingLimit,
     TurnLimit,
     ClockExhausted,
+    InvalidScheduleMode,
     Lock(locking::Violation),
 }
 
@@ -81,6 +90,13 @@ impl Cpu {
 
     pub fn yield_now(&mut self) -> Result<(), Stop> {
         self.suspend(Boundary::Yield)
+    }
+
+    /// Declared spin-wait suspension point (`fos-gmu0o.18`).
+    /// Under PCT mode, lowers this CPU's priority below non-spinning peers so
+    /// a held-back participant can make progress.
+    pub fn spin_yield(&mut self) -> Result<(), Stop> {
+        self.suspend(Boundary::SpinYield)
     }
 
     pub fn sleep_until(&mut self, tick: u64) -> Result<(), Stop> {
@@ -221,36 +237,98 @@ pub fn run(
     Ok(turns)
 }
 
-/// Explore a bounded execution. The result is a replay script, including each
-/// observed suspension reason. No time passes while picking the next CPU.
-pub fn explore(
+/// Deterministic result of [`explore_with_mode`], carrying mode, seed,
+/// participant count `n`, turns, and whether step count exceeded `K`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExploreRun {
+    pub mode: ScheduleMode,
+    pub seed: u64,
+    pub participants: usize,
+    pub turns: Vec<Turn>,
+    pub exceeded_max_steps: bool,
+}
+
+impl ExploreRun {
+    /// Redacted replay command naming both mode and seed.
+    pub fn replay_cmd(&self) -> String {
+        format!("fos-lab cpu {}", self.mode.replay_args(self.seed))
+    }
+}
+
+/// Explore a bounded execution using the shared [`Chooser`] in `mode`.
+pub fn explore_with_mode(
     count: usize,
-    mut seed: u64,
+    mode: ScheduleMode,
+    seed: u64,
     max_turns: usize,
     work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
-) -> Result<Vec<Turn>, Stop> {
-    drive(
+) -> Result<ExploreRun, Stop> {
+    if !(1..=256).contains(&count) {
+        return Err(Stop::InvalidCpu);
+    }
+    let mut chooser = Chooser::<usize>::new(mode, seed).map_err(|_| Stop::InvalidScheduleMode)?;
+    chooser.register_all(0..count);
+    let mut eligible = Vec::with_capacity(count);
+    let turns = drive_with_state(
         count,
-        |i, tick, ready| {
+        &mut chooser,
+        |ch, i, tick, ready| {
             if i >= max_turns {
                 return Err(Stop::TurnLimit);
             }
-            let mut eligible = ready
-                .iter()
-                .enumerate()
-                .filter_map(|(id, due)| due.is_some_and(|when| when <= tick).then_some(id));
-            let n = eligible.clone().count();
-            // drive advanced to at least the earliest pending deadline.
-            let choice = (draw(&mut seed) % n as u64) as usize;
-            eligible.nth(choice).ok_or(Stop::Sleeping)
+            eligible.clear();
+            for (id, due) in ready.iter().enumerate() {
+                if due.is_some_and(|when| when <= tick) {
+                    eligible.push(id);
+                }
+            }
+            ch.choose(&eligible).ok_or(Stop::Sleeping)
+        },
+        |ch, id, boundary| {
+            ch.finish_step(id, boundary == Boundary::SpinYield);
         },
         work,
-    )
+    )?;
+    Ok(ExploreRun {
+        mode,
+        seed,
+        participants: chooser.participants_seen(),
+        turns,
+        exceeded_max_steps: chooser.exceeded_bound(),
+    })
+}
+
+/// Explore a bounded execution in legacy [`ScheduleMode::Uniform`].
+/// Every seed replays byte for byte through the shared [`Chooser`].
+pub fn explore(
+    count: usize,
+    seed: u64,
+    max_turns: usize,
+    work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
+) -> Result<Vec<Turn>, Stop> {
+    explore_with_mode(count, ScheduleMode::Uniform, seed, max_turns, work).map(|run| run.turns)
 }
 
 fn drive(
     count: usize,
     mut choose: impl FnMut(usize, u64, &[Option<u64>]) -> Result<usize, Stop>,
+    work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
+) -> Result<Vec<Turn>, Stop> {
+    let mut unit = ();
+    drive_with_state(
+        count,
+        &mut unit,
+        |(), step, tick, ready| choose(step, tick, ready),
+        |(), _, _| {},
+        work,
+    )
+}
+
+fn drive_with_state<S>(
+    count: usize,
+    state: &mut S,
+    mut choose: impl FnMut(&mut S, usize, u64, &[Option<u64>]) -> Result<usize, Stop>,
+    mut on_turn: impl FnMut(&mut S, usize, Boundary),
     work: impl Fn(&mut Cpu) -> Result<(), Stop> + Sync,
 ) -> Result<Vec<Turn>, Stop> {
     if !(1..=256).contains(&count) {
@@ -291,7 +369,7 @@ fn drive(
         let mut next_tick = Some(0);
         while let Some(&earliest) = ready.iter().flatten().min() {
             let tick = u64::max(next_tick.ok_or(Stop::ClockExhausted)?, earliest);
-            let id = choose(trace.len(), tick, &ready)?;
+            let id = choose(state, trace.len(), tick, &ready)?;
             let due = ready[id].ok_or(Stop::AlreadyExited)?;
             if due > tick {
                 return Err(Stop::Sleeping);
@@ -304,8 +382,9 @@ fn drive(
                 tick,
                 boundary,
             });
+            on_turn(state, id, boundary);
             ready[id] = match boundary {
-                Boundary::Yield => Some(tick),
+                Boundary::Yield | Boundary::SpinYield => Some(tick),
                 Boundary::SleepUntil(deadline) => Some(deadline),
                 Boundary::Exit => None,
             };

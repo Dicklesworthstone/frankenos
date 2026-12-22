@@ -514,6 +514,7 @@ fn main() -> ExitCode {
     let trace = match raw_args.as_slice() {
         [] => fos_lab::campaign(tree),
         [cmd] if cmd == "cpu" => fos_lab::cpu::campaign(tree),
+        [cmd] if cmd == "pct" => fos_lab::cpu::chooser::campaign(tree),
         [cmd] if cmd == "nmi" => fos_lab::cpu::abandon::campaign(tree),
         [cmd] if cmd == "mmu" => fos_lab::cpu::mmu::campaign(tree),
         [cmd] if cmd == "copy" => fos_lab::cpu::dpor::campaign(tree),
@@ -530,7 +531,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: fos-lab [cpu | nmi | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS | discover-race | crashpack-emit DIR | replay-crashpack DIR | shrink-crashpack IN OUT | reduce-exec-replay ARCH]"
+                "usage: fos-lab [cpu | pct | nmi | mmu | copy | unified | budgets [--leak] | objects [SEED] | nmi-abandon MODE HOLDS | discover-race | crashpack-emit DIR | replay-crashpack DIR | shrink-crashpack IN OUT | reduce-exec-replay ARCH]"
             );
             return ExitCode::from(1);
         }

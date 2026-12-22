@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, ThreadId};
 
-use super::{Stop, draw};
+use super::{Chooser, ScheduleMode, Stop};
 
 /// Every schedulable participant competing on the unified virtual clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -36,6 +36,7 @@ impl fmt::Display for EventKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarrierBoundary {
     Yield,
+    SpinYield,
     SleepUntil(u64),
     Park,
     Exit,
@@ -321,6 +322,12 @@ impl UnifiedCpu {
         self.suspend(CarrierBoundary::Yield)
     }
 
+    /// Declared spin-wait suspension point (`fos-gmu0o.18`).
+    /// Under PCT mode, lowers this vCPU's priority below non-spinning peers.
+    pub fn spin_yield(&mut self) -> Result<(), SchedulerStop> {
+        self.suspend(CarrierBoundary::SpinYield)
+    }
+
     pub fn sleep_until(&mut self, due_tick: u64) -> Result<(), SchedulerStop> {
         self.suspend(CarrierBoundary::SleepUntil(due_tick))
     }
@@ -334,7 +341,10 @@ impl UnifiedCpu {
 /// Complete deterministic output of a unified scheduler run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UnifiedRun {
+    pub mode: ScheduleMode,
     pub seed: u64,
+    pub participants: usize,
+    pub exceeded_max_steps: bool,
     pub setup_notes: Vec<String>,
     pub decisions: Vec<Decision>,
 }
@@ -360,12 +370,25 @@ impl UnifiedRun {
         self.decisions.last().map(|d| d.tick)
     }
 
+    /// Redacted replay command naming both scheduling mode and seed.
+    pub fn replay_cmd(&self) -> String {
+        format!("fos-lab unified {}", self.mode.replay_args(self.seed))
+    }
+
     pub fn format_trace(&self) -> String {
-        let mut out = format!(
-            "unified-v3 Simulated seed={} decisions={}\n",
-            self.seed,
-            self.decisions.len()
-        );
+        let mut out = match self.mode {
+            ScheduleMode::Uniform => format!(
+                "unified-v3 Simulated seed={} decisions={}\n",
+                self.seed,
+                self.decisions.len()
+            ),
+            ScheduleMode::Pct { depth, max_steps } => format!(
+                "unified-v3 Simulated mode=pct(d={depth},K={max_steps}) seed={} participants={} decisions={}\n",
+                self.seed,
+                self.participants,
+                self.decisions.len()
+            ),
+        };
         for note in &self.setup_notes {
             out.push_str(&format!("setup event={note:?}\n"));
         }
@@ -385,9 +408,8 @@ impl UnifiedRun {
     }
 }
 
-/// Explore one deterministic schedule under `seed`, unifying `cpu_count` vCPUs
-/// with any timers, virtual I/O completions, and task wakeups scheduled by `setup`
-/// or by participants during execution.
+/// Explore one deterministic schedule under `seed` in legacy [`ScheduleMode::Uniform`],
+/// unifying `cpu_count` vCPUs with any timers, virtual I/O completions, and task wakeups.
 pub fn explore_unified(
     cpu_count: usize,
     seed: u64,
@@ -395,11 +417,40 @@ pub fn explore_unified(
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
-    drive_unified(cpu_count, seed, [], setup, Mode::Explore(max_steps), work)
+    explore_unified_with_mode(
+        cpu_count,
+        ScheduleMode::Uniform,
+        seed,
+        max_steps,
+        setup,
+        work,
+    )
 }
 
-/// Recompute the schedule from the requested seed. A recording is an
-/// expectation, never permission to dispatch another eligible participant.
+/// Explore one deterministic schedule under `mode` and `seed`, routing every
+/// decision through the shared [`Chooser`]. Every timer, I/O completion, and
+/// task wake is a participant and counts in `UnifiedRun::participants`.
+pub fn explore_unified_with_mode(
+    cpu_count: usize,
+    mode: ScheduleMode,
+    seed: u64,
+    max_steps: usize,
+    setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
+    work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
+) -> Result<UnifiedRun, SchedulerStop> {
+    drive_unified(
+        cpu_count,
+        mode,
+        seed,
+        [],
+        setup,
+        Mode::Explore(max_steps),
+        work,
+    )
+}
+
+/// Recompute the schedule from the requested seed in legacy [`ScheduleMode::Uniform`].
+/// A recording is an expectation, never permission to dispatch another eligible participant.
 pub fn replay_unified(
     cpu_count: usize,
     seed: u64,
@@ -407,13 +458,46 @@ pub fn replay_unified(
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
     work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
 ) -> Result<UnifiedRun, SchedulerStop> {
+    replay_unified_with_mode(
+        cpu_count,
+        ScheduleMode::Uniform,
+        seed,
+        expected,
+        setup,
+        work,
+    )
+}
+
+/// Recompute and verify a recorded schedule under explicit `mode` and `seed`.
+pub fn replay_unified_with_mode(
+    cpu_count: usize,
+    mode: ScheduleMode,
+    seed: u64,
+    expected: &UnifiedRun,
+    setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
+    work: impl Fn(&mut UnifiedCpu) -> Result<(), SchedulerStop> + Sync,
+) -> Result<UnifiedRun, SchedulerStop> {
+    if mode != expected.mode {
+        return Err(SchedulerStop::ReplayMismatch {
+            step: 0,
+            detail: format!("requested mode={mode}, recorded={}", expected.mode),
+        });
+    }
     if seed != expected.seed {
         return Err(SchedulerStop::ReplayMismatch {
             step: 0,
             detail: format!("requested seed={seed}, recorded={}", expected.seed),
         });
     }
-    drive_unified(cpu_count, seed, [], setup, Mode::Replay(expected), work)
+    drive_unified(
+        cpu_count,
+        mode,
+        seed,
+        [],
+        setup,
+        Mode::Replay(expected),
+        work,
+    )
 }
 
 enum Mode<'a, 'input> {
@@ -537,6 +621,7 @@ impl Mode<'_, '_> {
 
 fn drive_unified<'a>(
     cpu_count: usize,
+    schedule_mode: ScheduleMode,
     seed: u64,
     io: impl IntoIterator<Item = IoTurn<'a>>,
     setup: impl FnOnce(&SchedulerHandle) -> Result<(), SchedulerStop>,
@@ -546,6 +631,8 @@ fn drive_unified<'a>(
     if !(1..=256).contains(&cpu_count) {
         return Err(Stop::InvalidCpu.into());
     }
+    let mut chooser =
+        Chooser::<EventKind>::new(schedule_mode, seed).map_err(|_| Stop::InvalidScheduleMode)?;
 
     let state = Arc::new(Mutex::new(QueueState::default()));
     let probe = RunnerProbe::default();
@@ -588,7 +675,13 @@ fn drive_unified<'a>(
         Mode::Explore(_) => {}
     }
 
-    let mut rng = seed;
+    // Register every initial participant (CPUs, timers, I/O completions, wakes)
+    // in canonical BTreeMap order so every participant counts in `n` and receives
+    // its deterministic random priority from the seed under PCT mode.
+    {
+        let q = state.lock().map_err(|_| Stop::Disconnected)?;
+        chooser.register_all(q.pending.keys().copied());
+    }
     let decisions = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(cpu_count);
         for id in 0..cpu_count {
@@ -638,8 +731,8 @@ fn drive_unified<'a>(
             let tick = earliest;
             let step = decisions.len();
             // The minimum pending deadline is <= tick, so at least one
-            // participant is eligible. Consume one draw even for a singleton.
-            let chosen = eligible[(draw(&mut rng) % eligible.len() as u64) as usize];
+            // participant is eligible. Route through the single shared Chooser.
+            let chosen = chooser.choose(&eligible).ok_or(Stop::Sleeping)?;
             mode.before(step, tick, &eligible, chosen)?;
 
             let outcome = match chosen {
@@ -661,7 +754,7 @@ fn drive_unified<'a>(
                     };
                     let mut q = state.lock().map_err(|_| Stop::Disconnected)?;
                     match boundary {
-                        CarrierBoundary::Yield => {
+                        CarrierBoundary::Yield | CarrierBoundary::SpinYield => {
                             q.pending.insert(EventKind::Cpu(id), tick);
                         }
                         CarrierBoundary::SleepUntil(deadline) => {
@@ -700,6 +793,10 @@ fn drive_unified<'a>(
                 }
             };
 
+            chooser.finish_step(
+                chosen,
+                matches!(outcome, EventOutcome::Cpu(CarrierBoundary::SpinYield)),
+            );
             let decision = Decision {
                 step,
                 tick,
@@ -733,7 +830,10 @@ fn drive_unified<'a>(
     }
 
     Ok(UnifiedRun {
+        mode: schedule_mode,
         seed,
+        participants: chooser.participants_seen(),
+        exceeded_max_steps: chooser.exceeded_bound(),
         setup_notes,
         decisions,
     })
@@ -852,6 +952,7 @@ fn io_case(seed: u64, trace: &mut super::CpuTrace<'_>) -> Result<IoCase, String>
     let cancel = Arc::clone(&request);
     let run = drive_unified(
         1,
+        ScheduleMode::Uniform,
         seed,
         [io],
         |h| {

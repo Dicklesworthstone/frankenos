@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 enum Profile {
     Spark,
     Cpu,
+    Pct,
     Nmi,
     Mmu,
     Copy,
@@ -18,6 +19,7 @@ fn main() -> Result<(), String> {
     let profile = match args.as_slice() {
         [] => Profile::Spark,
         [cmd] if cmd == "cpu" => Profile::Cpu,
+        [cmd] if cmd == "pct" => Profile::Pct,
         [cmd] if cmd == "nmi" => Profile::Nmi,
         [cmd, flag, holds] if cmd == "nmi-abandon" => {
             return fos_lab::cpu::abandon::child(flag, holds);
@@ -35,7 +37,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: spark-replay [cpu | nmi | mmu | copy | unified | budgets | objects SEED]"
+                "usage: spark-replay [cpu | pct | nmi | mmu | copy | unified | budgets | objects SEED]"
                     .into(),
             );
         }
@@ -54,6 +56,7 @@ fn main() -> Result<(), String> {
     match profile {
         Profile::Spark => fos_lab::replay(&record, tree)?,
         Profile::Cpu => fos_lab::cpu::replay(&record, tree)?,
+        Profile::Pct => fos_lab::cpu::chooser::replay(&record, tree)?,
         Profile::Nmi => fos_lab::cpu::abandon::replay(&record, tree)?,
         Profile::Mmu => fos_lab::cpu::mmu::replay(&record, tree)?,
         Profile::Copy => fos_lab::cpu::dpor::replay(&record, tree)?,
