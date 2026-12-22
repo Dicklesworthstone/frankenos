@@ -2771,7 +2771,36 @@ const EXT4_SECTORS_PER_BLOCK: u64 = (EXT4_BLOCK_BYTES / SECTOR) as u64;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
-const EXT4_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+/// The directory has an index tree, which a change here would leave wrong.
+const EXT4_INDEX_FL: u32 = 0x0000_1000;
+/// The error for a directory that is laid out as this code does not support.
+const EXT4_DIR_LAYOUT: &str = "ext4_dir_layout";
+/// The incompatible features this code implements, and needs: `filetype` and
+/// `extents`. `ffsd` accepts the same. With any other, the blocks mean
+/// something that this code would misread.
+const EXT4_INCOMPAT_KNOWN: u32 = 0x0042;
+/// `large_file`, the only read-only compatible feature that this code keeps
+/// right when it writes.
+const EXT4_RO_COMPAT_KNOWN: u32 = 0x0002;
+/// The newest blocks may be in the journal, which this code never reads.
+const EXT4_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+/// What a volume is refused for (`fos-7tr81.1`): the first of these it has.
+const EXT4_REFUSALS: [(u32, &str); 14] = [
+    (0x0004, "reason=ext4_needs_recovery"),
+    (0x0001, "reason=ext4_compression"),
+    (0x0008, "reason=ext4_journal_dev"),
+    (0x0010, "reason=ext4_meta_bg"),
+    (0x0080, "reason=ext4_64bit"),
+    (0x0100, "reason=ext4_mmp"),
+    (0x0200, "reason=ext4_flex_bg"),
+    (0x0400, "reason=ext4_ea_inode"),
+    (0x1000, "reason=ext4_dirdata"),
+    (0x2000, "reason=ext4_csum_seed"),
+    (0x4000, "reason=ext4_largedir"),
+    (0x8000, "reason=ext4_inline_data"),
+    (0x1_0000, "reason=ext4_encrypt"),
+    (0x2_0000, "reason=ext4_casefold"),
+];
 const EXT4_ROOT_INO: u32 = 2;
 const EXT4_FT_REG_FILE: u8 = 1;
 const EXT4_FT_DIR: u8 = 2;
@@ -2808,6 +2837,8 @@ pub const WITNESS_KIND_NET_DNS: u16 = 12;
 pub const WITNESS_KIND_MCP_CALL: u16 = 13;
 pub const WITNESS_KIND_ATLAS_QUERY: u16 = 14;
 pub const WITNESS_KIND_EXT4_CHMOD: u16 = 15;
+/// A program ran into something of Linux that this kernel lacks.
+pub const WITNESS_KIND_LINUX_GAP: u16 = 16;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -2819,15 +2850,6 @@ pub struct Ext4Stat {
     pub nlink: u16,
     pub size: u32,
     pub blocks_512: u32,
-}
-
-/// One directory entry returned by `ext4_list_dir_backend` or virtual directories.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ext4DirEntry {
-    pub ino: u32,
-    pub file_type: u8,
-    pub name: [u8; 64],
-    pub name_len: u8,
 }
 
 /// The newest record of the audit log: its number, from 1, and the hash that
@@ -2966,7 +2988,46 @@ struct Ext4Super {
     gd_used_dirs: u16,
 }
 
+/// What the guest may do with the data volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ext4Access {
+    /// There is no ext4 volume.
+    None,
+    /// It has a feature that a write here would leave out of date.
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Why a volume with these features must not be used at all.
+fn ext4_refusal(compat: u32, incompat: u32) -> Option<&'static str> {
+    let unknown = incompat & !EXT4_INCOMPAT_KNOWN;
+    if unknown != 0 {
+        let named = EXT4_REFUSALS.iter().find(|(bit, _)| unknown & bit != 0);
+        return Some(named.map_or("reason=ext4_unknown_feature", |&(_, reason)| reason));
+    }
+    if compat & EXT4_COMPAT_HAS_JOURNAL != 0 {
+        return Some("reason=ext4_journal");
+    }
+    (incompat != EXT4_INCOMPAT_KNOWN).then_some("reason=ext4_missing_feature")
+}
+
 impl Ext4Super {
+    fn access(self) -> Ext4Access {
+        if self.ro_compat & !EXT4_RO_COMPAT_KNOWN == 0 {
+            Ext4Access::ReadWrite
+        } else {
+            Ext4Access::ReadOnly
+        }
+    }
+
+    /// Every change of the volume asks this before its first write.
+    fn writable(self) -> Result<(), &'static str> {
+        match self.access() {
+            Ext4Access::ReadWrite => Ok(()),
+            _ => Err("erofs"),
+        }
+    }
+
     fn inode_table_blocks(self) -> u32 {
         let total_bytes = u64::from(self.inodes_count) * u64::from(self.inode_size);
         total_bytes.div_ceil(EXT4_BLOCK_BYTES as u64) as u32
@@ -2980,7 +3041,13 @@ impl Ext4Super {
         let magic = ext4_u16(sb, 56);
         let log_bs = ext4_u32(sb, 24);
         let first_data = ext4_u32(sb, 20);
-        if magic != EXT4_SUPER_MAGIC || log_bs != 2 || first_data != 0 {
+        if magic != EXT4_SUPER_MAGIC {
+            return Err("ext4_none");
+        }
+        if let Some(reason) = ext4_refusal(ext4_u32(sb, 92), ext4_u32(sb, 96)) {
+            return Err(reason);
+        }
+        if log_bs != 2 || first_data != 0 {
             return Err("ext4_super");
         }
         let inodes_count = ext4_u32(sb, 0);
@@ -3290,10 +3357,96 @@ fn ext4_inode_extents(
     }
 }
 
-/// A directory's first block, which must be written.
-fn ext4_inode_first_block(inode: &[u8], blocks_count: u32) -> Option<u32> {
-    let (exts, n) = ext4_inode_extents(inode, blocks_count).ok()?;
-    (n > 0 && exts[0].logical == 0 && exts[0].written).then_some(exts[0].start)
+/// A directory as its inode maps it. Whoever looks in one goes through all of
+/// its blocks (`fos-9xdjs.3`), so one with an index tree, or whose blocks are
+/// not all in its inode's own extents, is refused.
+#[derive(Clone, Copy)]
+struct Ext4Dir {
+    ino: u32,
+    blocks: u32,
+    extents: [Ext4Extent; 4],
+}
+
+impl Ext4Dir {
+    fn new(ino: u32, inode: &[u8], blocks_count: u32) -> Result<Self, &'static str> {
+        if ext4_u16(inode, 0) & 0xF000 != 0x4000 {
+            return Err("enotdir");
+        }
+        let size = ext4_u32(inode, 4) as usize;
+        let blocks = (size / EXT4_BLOCK_BYTES) as u32;
+        let (extents, count) =
+            ext4_inode_extents(inode, blocks_count).map_err(|_| EXT4_DIR_LAYOUT)?;
+        let mut mapped = 0;
+        for extent in &extents[..count] {
+            if extent.logical != mapped || !extent.written {
+                return Err(EXT4_DIR_LAYOUT);
+            }
+            mapped += extent.len;
+        }
+        if ext4_u32(inode, 32) & EXT4_INDEX_FL != 0
+            || !size.is_multiple_of(EXT4_BLOCK_BYTES)
+            || !(1..=mapped).contains(&blocks)
+        {
+            return Err(EXT4_DIR_LAYOUT);
+        }
+        Ok(Self {
+            ino,
+            blocks,
+            extents,
+        })
+    }
+
+    /// Where its blocks are on the volume, in order.
+    fn places(&self) -> impl Iterator<Item = u32> {
+        self.extents
+            .into_iter()
+            .flat_map(|extent| extent.start..extent.start + extent.len)
+            .take(self.blocks as usize)
+    }
+}
+
+/// One record of a directory block. One with inode 0 is free space.
+struct Ext4Record<'a> {
+    ino: u32,
+    file_type: u8,
+    name: &'a [u8],
+    /// Where the next one starts.
+    next: usize,
+}
+
+/// The record at `pos`, which must fit in its block.
+fn ext4_record(block: &[u8], pos: usize) -> Result<Ext4Record<'_>, &'static str> {
+    let head = block.get(pos..pos + 8).ok_or("ext4_dir")?;
+    let (ino, len, name_len) = (
+        ext4_u32(head, 0),
+        usize::from(ext4_u16(head, 4)),
+        usize::from(head[6]),
+    );
+    if len < 8 || !len.is_multiple_of(4) || pos + len > block.len() {
+        return Err("ext4_dir");
+    }
+    let mut name: &[u8] = &[];
+    if ino != 0 {
+        name = block[pos + 8..pos + len].get(..name_len).unwrap_or(&[]);
+        if name.is_empty() || name.iter().any(|byte| matches!(byte, 0 | b'/')) {
+            return Err("ext4_dir");
+        }
+    }
+    Ok(Ext4Record {
+        ino,
+        file_type: head[7],
+        name,
+        next: pos + len,
+    })
+}
+
+/// Where a name was found: its record is at `pos` of block `block`.
+#[derive(Clone, Copy)]
+struct Ext4Found {
+    ino: u32,
+    file_type: u8,
+    pos: usize,
+    block: u32,
 }
 
 /// A regular file as its inode maps it, so a reader can take one block at a
@@ -3422,39 +3575,74 @@ impl Ext4File {
     }
 }
 
-fn ext4_find_in_dir(dir_block: &[u8], name: &[u8]) -> Option<u32> {
-    let mut pos = 0usize;
-    while pos + 8 <= dir_block.len() {
-        let ino = ext4_u32(dir_block, pos);
-        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
-        let name_len = usize::from(dir_block[pos + 6]);
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
-            return None;
+/// Look `name` up in all of `dir`. If it is there, `buf` is the block with it.
+fn ext4_find_in_dir<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    dir: &Ext4Dir,
+    name: &[u8],
+    buf: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<Option<Ext4Found>, &'static str> {
+    for block in dir.places() {
+        ext4_read_block(backend, first, sectors, block, buf, budget)?;
+        let mut pos = 0;
+        while pos < buf.len() {
+            let record = ext4_record(buf, pos)?;
+            if record.ino != 0 && record.name == name {
+                return Ok(Some(Ext4Found {
+                    ino: record.ino,
+                    file_type: record.file_type,
+                    pos,
+                    block,
+                }));
+            }
+            pos = record.next;
         }
-        if ino != 0 && 8 + name_len <= rec_len && &dir_block[pos + 8..pos + 8 + name_len] == name {
-            return Some(ino);
-        }
-        pos += rec_len;
     }
-    None
+    Ok(None)
 }
 
-fn ext4_find_in_dir_with_type(dir_block: &[u8], name: &[u8]) -> Option<(u32, u8, usize)> {
-    let mut pos = 0usize;
-    while pos + 8 <= dir_block.len() {
-        let ino = ext4_u32(dir_block, pos);
-        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
-        let name_len = usize::from(dir_block[pos + 6]);
-        let ftype = dir_block[pos + 7];
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
-            return None;
+/// Add a record to the first block of `dir` with room for it, in memory only:
+/// `buf` is then that block, whose place is returned. No directory grows.
+fn ext4_add_to_dir<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    dir: &Ext4Dir,
+    (ino, file_type, name): (u32, u8, &[u8]),
+    buf: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<u32, &'static str> {
+    for block in dir.places() {
+        ext4_read_block(backend, first, sectors, block, buf, budget)?;
+        match ext4_append_dir_entry_typed(buf, ino, file_type, name) {
+            Err("ext4_nospc") => {}
+            done => return done.map(|()| block),
         }
-        if ino != 0 && 8 + name_len <= rec_len && &dir_block[pos + 8..pos + 8 + name_len] == name {
-            return Some((ino, ftype, pos));
-        }
-        pos += rec_len;
     }
-    None
+    Err("ext4_nospc")
+}
+
+/// Whether `dir` has nothing but itself and its parent.
+fn ext4_dir_is_empty<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    dir: &Ext4Dir,
+    buf: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<bool, &'static str> {
+    for block in dir.places() {
+        ext4_read_block(backend, first, sectors, block, buf, budget)?;
+        let mut pos = 0;
+        while pos < buf.len() {
+            let record = ext4_record(buf, pos)?;
+            if record.ino != 0 && !matches!(record.name, b"." | b"..") {
+                return Ok(false);
+            }
+            pos = record.next;
+        }
+    }
+    Ok(true)
 }
 
 fn ext4_append_dir_entry_typed(
@@ -3465,17 +3653,13 @@ fn ext4_append_dir_entry_typed(
 ) -> Result<(), &'static str> {
     let need = (8 + name.len() + 3) & !3;
     let mut pos = 0usize;
-    while pos + 8 <= dir_block.len() {
-        let cur_ino = ext4_u32(dir_block, pos);
-        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
-        let cur_name_len = usize::from(dir_block[pos + 6]);
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
-            return Err("ext4_dir");
-        }
-        let used = if cur_ino == 0 {
+    while pos < dir_block.len() {
+        let record = ext4_record(dir_block, pos)?;
+        let rec_len = record.next - pos;
+        let used = if record.ino == 0 {
             0
         } else {
-            (8 + cur_name_len + 3) & !3
+            (8 + record.name.len() + 3) & !3
         };
         if rec_len >= used + need {
             let new_pos = pos + used;
@@ -3498,14 +3682,10 @@ fn ext4_append_dir_entry_typed(
 fn ext4_remove_dir_entry(dir_block: &mut [u8], name: &[u8]) -> Result<u32, &'static str> {
     let mut pos = 0usize;
     let mut prev_pos: Option<usize> = None;
-    while pos + 8 <= dir_block.len() {
-        let ino = ext4_u32(dir_block, pos);
-        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
-        let name_len = usize::from(dir_block[pos + 6]);
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
-            return Err("ext4_dir");
-        }
-        if ino != 0 && 8 + name_len <= rec_len && &dir_block[pos + 8..pos + 8 + name_len] == name {
+    while pos < dir_block.len() {
+        let record = ext4_record(dir_block, pos)?;
+        let (ino, rec_len) = (record.ino, record.next - pos);
+        if ino != 0 && record.name == name {
             if let Some(p) = prev_pos {
                 let prev_len = usize::from(ext4_u16(dir_block, p + 4));
                 ext4_put_u16(dir_block, p + 4, (prev_len + rec_len) as u16);
@@ -3518,26 +3698,6 @@ fn ext4_remove_dir_entry(dir_block: &mut [u8], name: &[u8]) -> Result<u32, &'sta
         pos += rec_len;
     }
     Err("enoent")
-}
-
-fn ext4_dir_is_empty(dir_block: &[u8]) -> Result<bool, &'static str> {
-    let mut pos = 0usize;
-    while pos + 8 <= dir_block.len() {
-        let ino = ext4_u32(dir_block, pos);
-        let rec_len = usize::from(ext4_u16(dir_block, pos + 4));
-        let name_len = usize::from(dir_block[pos + 6]);
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > dir_block.len() {
-            return Err("ext4_dir");
-        }
-        if ino != 0 && 8 + name_len <= rec_len {
-            let nm = &dir_block[pos + 8..pos + 8 + name_len];
-            if nm != b"." && nm != b".." {
-                return Ok(false);
-            }
-        }
-        pos += rec_len;
-    }
-    Ok(true)
 }
 
 fn ext4_alloc_bit(bitmap: &mut [u8], start: u32, end_excl: u32) -> Option<u32> {
@@ -3590,46 +3750,44 @@ fn ext4_free_bit(bitmap: &mut [u8], bit: u32) -> bool {
     }
 }
 
-/// Resolve a directory path (`""` = root dir inode 2, or `"sub/dir"`) to `(dir_ino, dir_data_blk)`.
+/// The directory with inode `ino`.
+fn ext4_load_dir<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    sb: Ext4Super,
+    ino: u32,
+    scratch: &mut [u8],
+    budget: &mut AllocBudget,
+) -> Result<Ext4Dir, &'static str> {
+    let (block, at) = ext4_inode_loc(sb, ino)?;
+    ext4_read_block(backend, first, sectors, block, scratch, budget)?;
+    let inode = &scratch[at..at + usize::from(sb.inode_size)];
+    Ext4Dir::new(ino, inode, sb.blocks_count)
+}
+
+/// The directory at `dir_rel`: `""` is the root, or `"sub/dir"`.
 #[inline(never)]
 fn ext4_resolve_dir<B: BlockBackend<SECTOR>>(
     backend: &mut B,
-    first: u64,
-    sectors: u64,
+    vol: (u64, u64),
     sb: Ext4Super,
     dir_rel: &str,
     scratch: &mut [u8],
     budget: &mut AllocBudget,
-) -> Result<(u32, u32), &'static str> {
-    let mut cur_ino = EXT4_ROOT_INO;
-    let inode_sz = usize::from(sb.inode_size);
-    let read_dir_blk = |backend: &mut B,
-                        ino: u32,
-                        buf: &mut [u8],
-                        budget: &mut AllocBudget|
-     -> Result<u32, &'static str> {
-        let (ino_blk, ino_off) = ext4_inode_loc(sb, ino)?;
-        ext4_read_block(backend, first, sectors, ino_blk, buf, budget)?;
-        let inode = &buf[ino_off..ino_off + inode_sz];
-        if (ext4_u16(inode, 0) & 0xF000) != 0x4000 {
-            return Err("enotdir");
-        }
-        ext4_inode_first_block(inode, sb.blocks_count).ok_or("ext4_dir")
-    };
-    let mut cur_blk = read_dir_blk(backend, cur_ino, scratch, budget)?;
+) -> Result<Ext4Dir, &'static str> {
+    let mut dir = ext4_load_dir(backend, vol, sb, EXT4_ROOT_INO, scratch, budget)?;
     if dir_rel.is_empty() {
-        return Ok((cur_ino, cur_blk));
+        return Ok(dir);
     }
     for comp in dir_rel.split('/') {
         if !valid_ext4_name(comp) {
             return Err("bad_arg");
         }
-        ext4_read_block(backend, first, sectors, cur_blk, scratch, budget)?;
-        let next_ino = ext4_find_in_dir(scratch, comp.as_bytes()).ok_or("enoent")?;
-        cur_blk = read_dir_blk(backend, next_ino, scratch, budget)?;
-        cur_ino = next_ino;
+        let found = ext4_find_in_dir(backend, vol, &dir, comp.as_bytes(), scratch, budget)?;
+        let ino = found.ok_or("enoent")?.ino;
+        dir = ext4_load_dir(backend, vol, sb, ino, scratch, budget)?;
     }
-    Ok((cur_ino, cur_blk))
+    Ok(dir)
 }
 
 #[inline(never)]
@@ -3720,9 +3878,9 @@ fn ext4_probe_backend<B: BlockBackend<SECTOR>>(
     data_first_lba: u64,
     data_blocks: u64,
     budget: &mut AllocBudget,
-) -> Result<bool, &'static str> {
+) -> Result<Ext4Access, &'static str> {
     let Ok((first, sectors, vol_blocks)) = ext4_slice_extent(data_first_lba, data_blocks) else {
-        return Ok(false);
+        return Ok(Ext4Access::None);
     };
     let Some(mut sb_blk) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
         return Err("ext4_mem");
@@ -3730,12 +3888,13 @@ fn ext4_probe_backend<B: BlockBackend<SECTOR>>(
     let Some(mut gd_blk) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
         return Err("ext4_mem");
     };
-    if ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget).is_err()
-        || ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget).is_err()
-    {
-        return Ok(false);
+    ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
+    ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
+    match Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks) {
+        Ok(sb) => Ok(sb.access()),
+        Err("ext4_none") => Ok(Ext4Access::None),
+        Err(reason) => Err(reason),
     }
-    Ok(Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks).is_ok())
 }
 
 #[inline(never)]
@@ -3760,17 +3919,11 @@ fn ext4_stat_backend<B: BlockBackend<SECTOR>>(
         EXT4_ROOT_INO
     } else {
         let (parent_rel, leaf) = ext4_split_parent(rel_path).ok_or("bad_arg")?;
-        let (_, dir_blk_nr) = ext4_resolve_dir(
-            backend,
-            first,
-            sectors,
-            sb,
-            parent_rel,
-            &mut blk_buf,
-            budget,
-        )?;
-        ext4_read_block(backend, first, sectors, dir_blk_nr, &mut blk_buf, budget)?;
-        ext4_find_in_dir(&blk_buf, leaf.as_bytes()).ok_or("enoent")?
+        let vol = (first, sectors);
+        let dir = ext4_resolve_dir(backend, vol, sb, parent_rel, &mut blk_buf, budget)?;
+        let name = leaf.as_bytes();
+        let found = ext4_find_in_dir(backend, vol, &dir, name, &mut blk_buf, budget)?;
+        found.ok_or("enoent")?.ino
     };
     let (ino_blk, ino_off) = ext4_inode_loc(sb, target_ino)?;
     ext4_read_block(backend, first, sectors, ino_blk, &mut blk_buf, budget)?;
@@ -3801,9 +3954,7 @@ fn ext4_set_mode_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
     ext4_read_block(backend, first, sectors, 1, &mut blk, budget)?;
     let sb = Ext4Super::parse(&sb_blk, &blk, vol_blocks)?;
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
     let (at, offset) = ext4_inode_loc(sb, ino)?;
     ext4_read_block(backend, first, sectors, at, &mut blk, budget)?;
     let inode = &mut blk[offset..offset + usize::from(sb.inode_size)];
@@ -3812,17 +3963,17 @@ fn ext4_set_mode_backend<B: BlockBackend<SECTOR>>(
     ext4_write_block_fua(backend, first, sectors, at, &blk, budget)
 }
 
+/// Read block `index` of the directory with inode `ino` into `out`, or return
+/// false if the directory ends before it.
 #[inline(never)]
-fn ext4_list_dir_backend<B: BlockBackend<SECTOR>>(
+fn ext4_dir_block_backend<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     data_first_lba: u64,
     data_blocks: u64,
-    dir_rel: &str,
+    (ino, index): (u32, usize),
+    out: &mut [u8],
     budget: &mut AllocBudget,
-) -> Result<Vec<Ext4DirEntry>, &'static str> {
-    if !dir_rel.is_empty() && !valid_ext4_relpath(dir_rel) {
-        return Err("bad_arg");
-    }
+) -> Result<bool, &'static str> {
     let (first, sectors, vol_blocks) = ext4_slice_extent(data_first_lba, data_blocks)?;
     let mut sb_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     let mut gd_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
@@ -3832,36 +3983,12 @@ fn ext4_list_dir_backend<B: BlockBackend<SECTOR>>(
     drop(sb_blk);
     drop(gd_blk);
 
-    let mut blk_buf = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (_, dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, dir_rel, &mut blk_buf, budget)?;
-    ext4_read_block(backend, first, sectors, dir_blk_nr, &mut blk_buf, budget)?;
-
-    budget.charge().map_err(|_| "ext4_mem")?;
-    let mut entries = Vec::new();
-    entries.try_reserve_exact(32).map_err(|_| "ext4_mem")?;
-    let mut pos = 0usize;
-    while pos + 8 <= blk_buf.len() && entries.len() < 32 {
-        let ino = ext4_u32(&blk_buf, pos);
-        let rec_len = usize::from(ext4_u16(&blk_buf, pos + 4));
-        let name_len = usize::from(blk_buf[pos + 6]);
-        let ftype = blk_buf[pos + 7];
-        if rec_len < 8 || !rec_len.is_multiple_of(4) || pos + rec_len > blk_buf.len() {
-            return Err("ext4_dir");
-        }
-        if ino != 0 && name_len > 0 && name_len <= 64 && 8 + name_len <= rec_len {
-            let mut nm = [0u8; 64];
-            nm[..name_len].copy_from_slice(&blk_buf[pos + 8..pos + 8 + name_len]);
-            entries.push(Ext4DirEntry {
-                ino,
-                file_type: ftype,
-                name: nm,
-                name_len: name_len as u8,
-            });
-        }
-        pos += rec_len;
-    }
-    Ok(entries)
+    let dir = ext4_load_dir(backend, (first, sectors), sb, ino, out, budget)?;
+    let Some(block) = dir.places().nth(index) else {
+        return Ok(false);
+    };
+    ext4_read_block(backend, first, sectors, block, out, budget)?;
+    Ok(true)
 }
 
 #[inline(never)]
@@ -3905,10 +4032,10 @@ fn ext4_load_file<B: BlockBackend<SECTOR>>(
     drop(sb_blk);
     drop(gd_blk);
 
-    let (_, dir_blk_nr) =
-        ext4_resolve_dir(backend, first, sectors, sb, parent_rel, blk_buf, budget)?;
-    ext4_read_block(backend, first, sectors, dir_blk_nr, blk_buf, budget)?;
-    let ino = ext4_find_in_dir(blk_buf, leaf.as_bytes()).ok_or("enoent")?;
+    let vol = (first, sectors);
+    let dir = ext4_resolve_dir(backend, vol, sb, parent_rel, blk_buf, budget)?;
+    let found = ext4_find_in_dir(backend, vol, &dir, leaf.as_bytes(), blk_buf, budget)?;
+    let ino = found.ok_or("enoent")?.ino;
 
     let (ino_blk, ino_off) = ext4_inode_loc(sb, ino)?;
     ext4_read_block(backend, first, sectors, ino_blk, blk_buf, budget)?;
@@ -4024,9 +4151,7 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
     if old.ino != ino {
         return Err("ext4_ino");
     }
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
     let mut block = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     let mut new = old;
     let (mut got, mut used) = (0u32, 0u32);
@@ -4256,22 +4381,13 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
     ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
     let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
 
     let mut dir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (_, dir_blk_nr) = ext4_resolve_dir(
-        backend,
-        first,
-        sectors,
-        sb,
-        parent_rel,
-        &mut dir_blk,
-        budget,
-    )?;
-    ext4_read_block(backend, first, sectors, dir_blk_nr, &mut dir_blk, budget)?;
-    let existing = ext4_find_in_dir(&dir_blk, leaf.as_bytes());
+    let (vol, name) = ((first, sectors), leaf.as_bytes());
+    let dir = ext4_resolve_dir(backend, vol, sb, parent_rel, &mut dir_blk, budget)?;
+    let existing =
+        ext4_find_in_dir(backend, vol, &dir, name, &mut dir_blk, budget)?.map(|found| found.ino);
     let need_blocks = data.len().div_ceil(EXT4_BLOCK_BYTES).max(1) as u32;
 
     let write_data_run = |backend: &mut B,
@@ -4419,8 +4535,9 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
     let data_blk_nr = ext4_alloc_contiguous(&mut bbmp, start_search, sb.blocks_count, need_blocks)
         .ok_or("ext4_nospc")?;
     // Prepare the parent directory entry in RAM before persisting any bitmap, data, inode, or SB
-    // update, so a full parent directory block (`ext4_nospc`) never leaks on-disk allocations.
-    ext4_append_dir_entry_typed(&mut dir_blk, new_ino, EXT4_FT_REG_FILE, leaf.as_bytes())?;
+    // update, so a full parent directory (`ext4_nospc`) never leaks on-disk allocations.
+    let entry = (new_ino, EXT4_FT_REG_FILE, name);
+    let dir_blk_nr = ext4_add_to_dir(backend, vol, &dir, entry, &mut dir_blk, budget)?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
     drop(bbmp);
     sb.free_blocks = sb.free_blocks.saturating_sub(need_blocks);
@@ -4478,29 +4595,13 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
     ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
     let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
 
     let mut pdir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (parent_ino, parent_dir_blk_nr) = ext4_resolve_dir(
-        backend,
-        first,
-        sectors,
-        sb,
-        parent_rel,
-        &mut pdir_blk,
-        budget,
-    )?;
-    ext4_read_block(
-        backend,
-        first,
-        sectors,
-        parent_dir_blk_nr,
-        &mut pdir_blk,
-        budget,
-    )?;
-    if ext4_find_in_dir(&pdir_blk, leaf.as_bytes()).is_some() {
+    let (vol, name) = ((first, sectors), leaf.as_bytes());
+    let parent = ext4_resolve_dir(backend, vol, sb, parent_rel, &mut pdir_blk, budget)?;
+    let parent_ino = parent.ino;
+    if ext4_find_in_dir(backend, vol, &parent, name, &mut pdir_blk, budget)?.is_some() {
         return Err("eexist");
     }
 
@@ -4528,8 +4629,9 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     let start_search = sb.gd_inode_table + sb.inode_table_blocks();
     let new_blk = ext4_alloc_bit(&mut bbmp, start_search, sb.blocks_count).ok_or("ext4_nospc")?;
     // Prepare the parent directory entry in RAM before persisting any bitmap, dir, inode, or SB
-    // update, so a full parent directory block (`ext4_nospc`) never leaks on-disk allocations.
-    ext4_append_dir_entry_typed(&mut pdir_blk, new_ino, EXT4_FT_DIR, leaf.as_bytes())?;
+    // update, so a full parent directory (`ext4_nospc`) never leaks on-disk allocations.
+    let entry = (new_ino, EXT4_FT_DIR, name);
+    let parent_dir_blk_nr = ext4_add_to_dir(backend, vol, &parent, entry, &mut pdir_blk, budget)?;
     ext4_write_block_fua(backend, first, sectors, sb.gd_block_bitmap, &bbmp, budget)?;
     drop(bbmp);
 
@@ -4627,29 +4729,15 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
     ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
     let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
 
     let mut pdir_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (parent_ino, parent_dir_blk_nr) = ext4_resolve_dir(
-        backend,
-        first,
-        sectors,
-        sb,
-        parent_rel,
-        &mut pdir_blk,
-        budget,
-    )?;
-    ext4_read_block(
-        backend,
-        first,
-        sectors,
-        parent_dir_blk_nr,
-        &mut pdir_blk,
-        budget,
-    )?;
-    let target_ino = ext4_find_in_dir(&pdir_blk, leaf.as_bytes()).ok_or("enoent")?;
+    let (vol, name) = ((first, sectors), leaf.as_bytes());
+    let parent = ext4_resolve_dir(backend, vol, sb, parent_rel, &mut pdir_blk, budget)?;
+    let parent_ino = parent.ino;
+    let target =
+        ext4_find_in_dir(backend, vol, &parent, name, &mut pdir_blk, budget)?.ok_or("enoent")?;
+    let target_ino = target.ino;
     if target_ino < sb.first_ino {
         return Err("bad_arg");
     }
@@ -4668,25 +4756,16 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
         return Err("enotdir");
     }
     if is_dir {
-        let child_blk =
-            ext4_inode_first_block(&work[tino_off..tino_off + inode_sz], sb.blocks_count)
-                .ok_or("ext4_dir")?;
-        ext4_read_block(backend, first, sectors, child_blk, &mut work, budget)?;
-        if !ext4_dir_is_empty(&work)? {
+        let inode = &work[tino_off..tino_off + inode_sz];
+        let dir = Ext4Dir::new(target_ino, inode, sb.blocks_count)?;
+        if !ext4_dir_is_empty(backend, vol, &dir, &mut work, budget)? {
             return Err("enotempty");
         }
     }
 
     // 1. Remove directory entry from parent durably first (unreachable after crash).
-    ext4_remove_dir_entry(&mut pdir_blk, leaf.as_bytes())?;
-    ext4_write_block_fua(
-        backend,
-        first,
-        sectors,
-        parent_dir_blk_nr,
-        &pdir_blk,
-        budget,
-    )?;
+    ext4_remove_dir_entry(&mut pdir_blk, name)?;
+    ext4_write_block_fua(backend, first, sectors, target.block, &pdir_blk, budget)?;
     drop(pdir_blk);
 
     if !is_dir && links > 1 {
@@ -4739,45 +4818,23 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
     ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
     let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
-    if (sb.ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0 {
-        return Err("ext4_csum");
-    }
+    sb.writable()?;
 
+    let (vol, old_name, new_name) = ((first, sectors), old_leaf.as_bytes(), new_leaf.as_bytes());
     let mut old_dir = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (old_parent_ino, old_dir_blk_nr) = ext4_resolve_dir(
-        backend,
-        first,
-        sectors,
-        sb,
-        old_parent_rel,
-        &mut old_dir,
-        budget,
-    )?;
-    ext4_read_block(
-        backend,
-        first,
-        sectors,
-        old_dir_blk_nr,
-        &mut old_dir,
-        budget,
-    )?;
-    let (src_ino, src_ftype, _) =
-        ext4_find_in_dir_with_type(&old_dir, old_leaf.as_bytes()).ok_or("enoent")?;
+    let old_parent = ext4_resolve_dir(backend, vol, sb, old_parent_rel, &mut old_dir, budget)?;
+    let old_parent_ino = old_parent.ino;
+    let src = ext4_find_in_dir(backend, vol, &old_parent, old_name, &mut old_dir, budget)?
+        .ok_or("enoent")?;
+    let (src_ino, src_ftype) = (src.ino, src.file_type);
     if old_rel == new_rel {
         return Ok(());
     }
     let src_is_dir = src_ftype == EXT4_FT_DIR;
 
     let mut new_dir = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-    let (new_parent_ino, new_dir_blk_nr) = ext4_resolve_dir(
-        backend,
-        first,
-        sectors,
-        sb,
-        new_parent_rel,
-        &mut new_dir,
-        budget,
-    )?;
+    let new_parent = ext4_resolve_dir(backend, vol, sb, new_parent_rel, &mut new_dir, budget)?;
+    let new_parent_ino = new_parent.ino;
     // Refuse moving a directory into itself or any of its descendants (POSIX EINVAL):
     // otherwise the directory becomes an unreachable on-disk cycle.
     if src_is_dir
@@ -4790,25 +4847,11 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
         return Err("bad_arg");
     }
     let same_parent = old_parent_ino == new_parent_ino;
-    if !same_parent {
-        ext4_read_block(
-            backend,
-            first,
-            sectors,
-            new_dir_blk_nr,
-            &mut new_dir,
-            budget,
-        )?;
-    }
-
-    let existing_dst = if same_parent {
-        ext4_find_in_dir_with_type(&old_dir, new_leaf.as_bytes())
-    } else {
-        ext4_find_in_dir_with_type(&new_dir, new_leaf.as_bytes())
-    };
+    let dst = ext4_find_in_dir(backend, vol, &new_parent, new_name, &mut new_dir, budget)?;
 
     let mut replaced: Option<(u32, bool)> = None;
-    if let Some((dst_ino, dst_ftype, _)) = existing_dst {
+    if let Some(dst) = dst {
+        let (dst_ino, dst_ftype) = (dst.ino, dst.file_type);
         if dst_ino == src_ino {
             return Ok(());
         }
@@ -4824,80 +4867,79 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
         }
         if dst_is_dir {
             let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-            let (dino_blk, dino_off) = ext4_inode_loc(sb, dst_ino)?;
-            ext4_read_block(backend, first, sectors, dino_blk, &mut work, budget)?;
-            let cblk = ext4_inode_first_block(
-                &work[dino_off..dino_off + usize::from(sb.inode_size)],
-                sb.blocks_count,
-            )
-            .ok_or("ext4_dir")?;
-            ext4_read_block(backend, first, sectors, cblk, &mut work, budget)?;
-            if !ext4_dir_is_empty(&work)? {
+            let dir = ext4_load_dir(backend, vol, sb, dst_ino, &mut work, budget)?;
+            if !ext4_dir_is_empty(backend, vol, &dir, &mut work, budget)? {
                 return Err("enotempty");
             }
         }
         replaced = Some((dst_ino, dst_is_dir));
     }
 
-    if same_parent {
-        drop(new_dir);
-        if let Some((_, _, dst_pos)) = existing_dst {
-            ext4_put_u32(&mut old_dir, dst_pos, src_ino);
-            old_dir[dst_pos + 7] = src_ftype;
-            ext4_remove_dir_entry(&mut old_dir, old_leaf.as_bytes())?;
-        } else {
-            ext4_remove_dir_entry(&mut old_dir, old_leaf.as_bytes())?;
-            ext4_append_dir_entry_typed(&mut old_dir, src_ino, src_ftype, new_leaf.as_bytes())?;
-        }
-        ext4_write_block_fua(backend, first, sectors, old_dir_blk_nr, &old_dir, budget)?;
-        drop(old_dir);
-    } else {
-        if let Some((_, _, dst_pos)) = existing_dst {
-            ext4_put_u32(&mut new_dir, dst_pos, src_ino);
-            new_dir[dst_pos + 7] = src_ftype;
-        } else {
-            ext4_append_dir_entry_typed(&mut new_dir, src_ino, src_ftype, new_leaf.as_bytes())?;
-        }
-        ext4_write_block_fua(backend, first, sectors, new_dir_blk_nr, &new_dir, budget)?;
-        drop(new_dir);
+    // A directory that gets another parent names that one too. Find where
+    // before anything changes.
+    let mut parent_name = None;
+    if src_is_dir && !same_parent {
+        let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+        let dir = ext4_load_dir(backend, vol, sb, src_ino, &mut work, budget)?;
+        let found = ext4_find_in_dir(backend, vol, &dir, b"..", &mut work, budget)?;
+        parent_name = Some(found.ok_or("ext4_dir")?);
+    }
 
-        ext4_remove_dir_entry(&mut old_dir, old_leaf.as_bytes())?;
-        ext4_write_block_fua(backend, first, sectors, old_dir_blk_nr, &old_dir, budget)?;
-        drop(old_dir);
-
-        if src_is_dir {
-            let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-            let inode_sz = usize::from(sb.inode_size);
-            let (sino_blk, sino_off) = ext4_inode_loc(sb, src_ino)?;
-            ext4_read_block(backend, first, sectors, sino_blk, &mut work, budget)?;
-            let sblk =
-                ext4_inode_first_block(&work[sino_off..sino_off + inode_sz], sb.blocks_count)
-                    .ok_or("ext4_dir")?;
-            ext4_read_block(backend, first, sectors, sblk, &mut work, budget)?;
-            if let Some((_, _, dotdot_pos)) = ext4_find_in_dir_with_type(&work, b"..") {
-                ext4_put_u32(&mut work, dotdot_pos, new_parent_ino);
-                ext4_write_block_fua(backend, first, sectors, sblk, &work, budget)?;
-            }
-            let (op_blk, op_off) = ext4_inode_loc(sb, old_parent_ino)?;
-            ext4_read_block(backend, first, sectors, op_blk, &mut work, budget)?;
-            let ol = ext4_u16(&work[op_off..op_off + inode_sz], 26);
-            ext4_put_u16(
-                &mut work[op_off..op_off + inode_sz],
-                26,
-                ol.saturating_sub(1),
-            );
-            ext4_write_block_fua(backend, first, sectors, op_blk, &work, budget)?;
-
-            let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
-            ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
-            let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
-            ext4_put_u16(
-                &mut work[np_off..np_off + inode_sz],
-                26,
-                nl.saturating_add(1),
-            );
-            ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
+    // The new name goes into the block with the old one if it can, and both
+    // change in one write. If not, its block is written first: a crash between
+    // the two then leaves both names, and never neither.
+    ext4_remove_dir_entry(&mut old_dir, old_name)?;
+    let new_block = match dst {
+        Some(dst) => {
+            let other = dst.block != src.block;
+            let block = if other { &mut new_dir } else { &mut old_dir };
+            ext4_put_u32(block, dst.pos, src_ino);
+            block[dst.pos + 7] = src_ftype;
+            other.then_some(dst.block)
         }
+        None if same_parent
+            && ext4_append_dir_entry_typed(&mut old_dir, src_ino, src_ftype, new_name).is_ok() =>
+        {
+            None
+        }
+        None => {
+            let entry = (src_ino, src_ftype, new_name);
+            let place = ext4_add_to_dir(backend, vol, &new_parent, entry, &mut new_dir, budget)?;
+            Some(place)
+        }
+    };
+    if let Some(block) = new_block {
+        ext4_write_block_fua(backend, first, sectors, block, &new_dir, budget)?;
+    }
+    drop(new_dir);
+    ext4_write_block_fua(backend, first, sectors, src.block, &old_dir, budget)?;
+    drop(old_dir);
+
+    if let Some(found) = parent_name {
+        let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+        let inode_sz = usize::from(sb.inode_size);
+        ext4_read_block(backend, first, sectors, found.block, &mut work, budget)?;
+        ext4_put_u32(&mut work, found.pos, new_parent_ino);
+        ext4_write_block_fua(backend, first, sectors, found.block, &work, budget)?;
+        let (op_blk, op_off) = ext4_inode_loc(sb, old_parent_ino)?;
+        ext4_read_block(backend, first, sectors, op_blk, &mut work, budget)?;
+        let ol = ext4_u16(&work[op_off..op_off + inode_sz], 26);
+        ext4_put_u16(
+            &mut work[op_off..op_off + inode_sz],
+            26,
+            ol.saturating_sub(1),
+        );
+        ext4_write_block_fua(backend, first, sectors, op_blk, &work, budget)?;
+
+        let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
+        ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
+        let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
+        ext4_put_u16(
+            &mut work[np_off..np_off + inode_sz],
+            26,
+            nl.saturating_add(1),
+        );
+        ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
     }
 
     if let Some((dst_ino, dst_is_dir)) = replaced {
@@ -4970,6 +5012,7 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_MCP_CALL => b"mcp_call",
         WITNESS_KIND_ATLAS_QUERY => b"atlas_query",
         WITNESS_KIND_EXT4_CHMOD => b"ext4_chmod",
+        WITNESS_KIND_LINUX_GAP => b"linux_gap",
         _ => b"unknown",
     }
 }
@@ -5289,13 +5332,13 @@ struct Ext4ProbeOp {
 }
 
 impl DiskBackendOp for Ext4ProbeOp {
-    type Output = bool;
+    type Output = Ext4Access;
     #[inline(never)]
     fn run<B: BlockBackend<SECTOR>>(
         self,
         backend: &mut B,
         budget: &mut AllocBudget,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<Ext4Access, &'static str> {
         ext4_probe_backend(backend, self.data_first_lba, self.data_blocks, budget)
     }
 }
@@ -5324,25 +5367,27 @@ impl DiskBackendOp for Ext4StatOp<'_> {
     }
 }
 
-struct Ext4ListDirOp<'a> {
+struct Ext4DirBlockOp<'a> {
     data_first_lba: u64,
     data_blocks: u64,
-    dir_rel: &'a str,
+    place: (u32, usize),
+    out: &'a mut [u8],
 }
 
-impl DiskBackendOp for Ext4ListDirOp<'_> {
-    type Output = Vec<Ext4DirEntry>;
+impl DiskBackendOp for Ext4DirBlockOp<'_> {
+    type Output = bool;
     #[inline(never)]
     fn run<B: BlockBackend<SECTOR>>(
         self,
         backend: &mut B,
         budget: &mut AllocBudget,
-    ) -> Result<Vec<Ext4DirEntry>, &'static str> {
-        ext4_list_dir_backend(
+    ) -> Result<bool, &'static str> {
+        ext4_dir_block_backend(
             backend,
             self.data_first_lba,
             self.data_blocks,
-            self.dir_rel,
+            self.place,
+            self.out,
             budget,
         )
     }
@@ -6390,9 +6435,17 @@ pub trait LoadedIo {
     fn blk_info(&self) -> Option<(u64, u64)>;
     fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str>;
     fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str>;
-    fn ext4_available(&mut self) -> bool;
+    /// What may be done with the volume, or why it is refused.
+    fn ext4_available(&mut self) -> Result<Ext4Access, &'static str>;
     fn ext4_stat(&mut self, rel_path: &str) -> Result<Ext4Stat, &'static str>;
-    fn ext4_list_dir(&mut self, dir_rel: &str) -> Result<Vec<Ext4DirEntry>, &'static str>;
+    /// Read block `index` of the directory with inode `ino` into `out`, or
+    /// return false if the directory ends before it.
+    fn ext4_dir_block(
+        &mut self,
+        ino: u32,
+        index: usize,
+        out: &mut [u8],
+    ) -> Result<bool, &'static str>;
     fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str>;
     /// A regular file's size and map, for [`Self::ext4_read_blocks`].
     fn ext4_open_file(&mut self, name: &str) -> Result<Ext4File, &'static str>;
@@ -6551,15 +6604,20 @@ impl LoadedIo for NoLoadedIo {
         Err("no_dev")
     }
 
-    fn ext4_available(&mut self) -> bool {
-        false
+    fn ext4_available(&mut self) -> Result<Ext4Access, &'static str> {
+        Ok(Ext4Access::None)
     }
 
     fn ext4_stat(&mut self, _rel_path: &str) -> Result<Ext4Stat, &'static str> {
         Err("no_dev")
     }
 
-    fn ext4_list_dir(&mut self, _dir_rel: &str) -> Result<Vec<Ext4DirEntry>, &'static str> {
+    fn ext4_dir_block(
+        &mut self,
+        _ino: u32,
+        _index: usize,
+        _out: &mut [u8],
+    ) -> Result<bool, &'static str> {
         Err("no_dev")
     }
 
@@ -6982,15 +7040,15 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn ext4_available(&mut self) -> bool {
+    fn ext4_available(&mut self) -> Result<Ext4Access, &'static str> {
         let Some(disk) = self.disk.as_deref_mut() else {
-            return false;
+            return Ok(Ext4Access::None);
         };
         let Some(DataArea {
             first_lba, blocks, ..
         }) = self.data_partition
         else {
-            return false;
+            return Ok(Ext4Access::None);
         };
         with_disk_backend(
             disk,
@@ -7000,7 +7058,6 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
                 data_blocks: blocks,
             },
         )
-        .unwrap_or(false)
     }
 
     #[inline(never)]
@@ -7026,7 +7083,12 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn ext4_list_dir(&mut self, dir_rel: &str) -> Result<Vec<Ext4DirEntry>, &'static str> {
+    fn ext4_dir_block(
+        &mut self,
+        ino: u32,
+        index: usize,
+        out: &mut [u8],
+    ) -> Result<bool, &'static str> {
         let Some(disk) = self.disk.as_deref_mut() else {
             return Err("no_dev");
         };
@@ -7039,10 +7101,11 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         with_disk_backend(
             disk,
             DISK_POLLS,
-            Ext4ListDirOp {
+            Ext4DirBlockOp {
                 data_first_lba: first_lba,
                 data_blocks: blocks,
-                dir_rel,
+                place: (ino, index),
+                out,
             },
         )
     }
@@ -7396,7 +7459,14 @@ impl<'a> ProgramSource<'a> {
             Self::Volume(pin) => pin,
         };
         let io = services.ok_or(FILE)?;
-        let file = io.ext4_open_file(pin.path()).map_err(|_| FILE)?;
+        // A volume that is refused says which feature it is for.
+        let file = io.ext4_open_file(pin.path()).map_err(|error| {
+            if error.starts_with("reason=") {
+                error
+            } else {
+                FILE
+            }
+        })?;
         if file.size == 0 || file.size as usize > LOADED_FILE_MAX {
             return Err(FILE);
         }
@@ -12044,7 +12114,10 @@ enum LinuxFd {
         path: [u8; BOOT_MAX_NORM_PATH],
         path_len: u8,
         gone: bool,
-        entries: Vec<Ext4DirEntry>,
+        /// The records of a directory that is not on the disk, or empty: one
+        /// on the disk is read there, as the program asks for it.
+        records: Vec<u8>,
+        /// Where the next record starts, in bytes from the first.
         pos: usize,
         stat: Ext4Stat,
     },
@@ -12270,7 +12343,9 @@ struct LinuxProcState {
     /// The window each program is composed for.
     window: LoadedWindow,
     csprng: Option<fos_kernel_crypto::csprng::ProcessCsprng>,
-    ext4_ready: Option<bool>,
+    ext4_ready: Option<Ext4Access>,
+    /// Which kinds of [`LinuxGap`] are on record, one bit each.
+    gaps: u8,
     audit_degraded: bool,
     warden: KernelWarden,
     sandbox: KernelSandbox,
@@ -12687,6 +12762,7 @@ fn alloc_linux_proc_state(
         window,
         csprng,
         ext4_ready: None,
+        gaps: 0,
         audit_degraded: false,
         warden,
         sandbox: KernelSandbox::new(),
@@ -12794,6 +12870,7 @@ fn linux_map_ext4_err(err: &'static str) -> i64 {
         "eisdir" => -LINUX_EISDIR,
         "enotempty" => -LINUX_ENOTEMPTY,
         "ext4_nospc" => -LINUX_ENOSPC,
+        "erofs" => -LINUX_EROFS,
         "bad_arg" => -LINUX_EINVAL,
         "ext4_mem" => -LINUX_ENOMEM,
         _ => -LINUX_EIO,
@@ -12869,14 +12946,26 @@ fn linux_resolve_path(
     Ok(pos)
 }
 
-fn linux_ext4_ready<I: LoadedIo>(proc: &mut LinuxProcState, svc: &mut I) -> bool {
-    match proc.ext4_ready {
-        Some(v) => v,
+/// Whether the program may use the data volume, and with `write` change it. A
+/// refused volume is an I/O error, so that the program does not take its files
+/// for missing.
+fn linux_ext4_ready<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    svc: &mut I,
+    write: bool,
+) -> Result<(), i64> {
+    let access = match proc.ext4_ready {
+        Some(access) => access,
         None => {
-            let v = svc.ext4_available();
-            proc.ext4_ready = Some(v);
-            v
+            let access = svc.ext4_available().map_err(linux_map_ext4_err)?;
+            proc.ext4_ready = Some(access);
+            access
         }
+    };
+    match access {
+        Ext4Access::None => Err(-LINUX_ENOENT),
+        Ext4Access::ReadOnly if write => Err(-LINUX_EROFS),
+        _ => Ok(()),
     }
 }
 
@@ -12980,25 +13069,103 @@ fn linux_landlock_check_port<I: LoadedIo>(
     Err(-LINUX_EACCES)
 }
 
-fn make_dirent(ino: u32, file_type: u8, name: &[u8]) -> Ext4DirEntry {
-    let mut nm = [0u8; 64];
-    let n = name.len().min(64);
-    nm[..n].copy_from_slice(&name[..n]);
-    Ext4DirEntry {
-        ino,
-        file_type,
-        name: nm,
-        name_len: n as u8,
+/// Something of Linux that this kernel lacks and a program ran into.
+#[derive(Clone, Copy)]
+enum LinuxGap {
+    /// A path below `/data` that may well be on the disk, and is not usable
+    /// here ([`valid_ext4_relpath`]).
+    Path = 1,
+    /// A directory laid out in a way that [`Ext4Dir`] refuses.
+    DirLayout = 2,
+}
+
+/// The error `errno` for a call that ran into `gap` at `path`. The audit log
+/// gets a gap record the first time (plan §14.5), so a program that keeps
+/// trying cannot push everything else out of it.
+fn linux_gap<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    gap: LinuxGap,
+    errno: i64,
+    path: &str,
+) -> i64 {
+    if proc.gaps & gap as u8 != 0 {
+        return errno;
+    }
+    let (kind, refused) = (WITNESS_KIND_LINUX_GAP, WITNESS_DECISION_DENY);
+    match linux_witness_record(services, kind, refused, errno.unsigned_abs() as u8, path) {
+        Ok(()) => {
+            proc.gaps |= gap as u8;
+            errno
+        }
+        Err(unrecorded) => unrecorded,
     }
 }
 
-type VirtualDirItem<'a> = (&'a [u8], u32, u8);
+/// Read the path that a call passes. One that is not UTF-8, or longer than
+/// this kernel takes, is a gap: a directory may well list its name.
+#[inline(never)]
+fn linux_read_path<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    va: u64,
+    out: &mut [u8],
+) -> Result<Result<usize, i64>, &'static str> {
+    match linux_read_cstr(enter, va, out)? {
+        Ok(len) if core::str::from_utf8(&out[..len]).is_ok() => return Ok(Ok(len)),
+        Err(errno) if errno != -LINUX_EINVAL => return Ok(Err(errno)),
+        _ => {}
+    }
+    let start = out.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+    let errno = linux_gap(proc, services, LinuxGap::Path, -LINUX_EINVAL, start);
+    Ok(Err(errno))
+}
 
+/// Whether the path `rel` below `/data` can be used here. The error is never
+/// ENOENT: a directory may list the name.
+fn linux_data_path<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    rel: &str,
+) -> Result<(), i64> {
+    if valid_ext4_relpath(rel) && rel.len() <= BOOT_MAX_NORM_PATH - "data/".len() {
+        return Ok(());
+    }
+    Err(linux_gap(
+        proc,
+        services,
+        LinuxGap::Path,
+        -LINUX_EINVAL,
+        rel,
+    ))
+}
+
+/// The error for a call on the path `rel` below `/data` that the volume's
+/// code ended with `err`.
+fn linux_path_error<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    err: &'static str,
+    rel: &str,
+) -> i64 {
+    let errno = linux_map_ext4_err(err);
+    if err == EXT4_DIR_LAYOUT {
+        return linux_gap(proc, services, LinuxGap::DirLayout, errno, rel);
+    }
+    errno
+}
+
+type VirtualDirItem<'a> = (&'a [u8], u32, u8);
+const VIRTUAL_DIR_BYTES: usize = 512;
+
+/// A directory that is not on the disk: its status, and its records as they
+/// would be in a block there.
 #[inline(never)]
 fn linux_virtual_dir(
     norm: &str,
     budget: &mut AllocBudget,
-) -> Result<Option<(Ext4Stat, Vec<Ext4DirEntry>)>, i64> {
+) -> Result<Option<(Ext4Stat, Vec<u8>)>, i64> {
     let (ino, items): (u32, &[VirtualDirItem<'_>]) = match norm {
         "" => (
             1,
@@ -13060,13 +13227,11 @@ fn linux_virtual_dir(
         ),
         _ => return Ok(None),
     };
-    budget.charge().map_err(|_| -LINUX_ENOMEM)?;
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(items.len())
-        .map_err(|_| -LINUX_ENOMEM)?;
-    for &(nm, entry_ino, ftype) in items {
-        entries.push(make_dirent(entry_ino, ftype, nm));
+    let mut records = alloc_zeroed_buf(VIRTUAL_DIR_BYTES, budget).ok_or(-LINUX_ENOMEM)?;
+    ext4_put_u16(&mut records, 4, VIRTUAL_DIR_BYTES as u16);
+    for &(name, entry_ino, ftype) in items {
+        ext4_append_dir_entry_typed(&mut records, entry_ino, ftype, name)
+            .map_err(linux_map_ext4_err)?;
     }
     let stat = Ext4Stat {
         ino,
@@ -13075,7 +13240,7 @@ fn linux_virtual_dir(
         size: 4096,
         blocks_512: 8,
     };
-    Ok(Some((stat, entries)))
+    Ok(Some((stat, records)))
 }
 
 #[inline(never)]
@@ -13506,9 +13671,6 @@ fn linux_resolve_stat<I: LoadedIo>(
     }
     if norm == "data" || norm.starts_with("data/") {
         let rel = norm.strip_prefix("data/").unwrap_or("");
-        if !rel.is_empty() && !valid_ext4_relpath(rel) {
-            return Err(-LINUX_ENOENT);
-        }
         if !rel.is_empty()
             && let Some(at) = proc.file_named(rel)
             && let Some(file) = proc.files[at].as_ref()
@@ -13521,12 +13683,44 @@ fn linux_resolve_stat<I: LoadedIo>(
         let Some(svc) = services else {
             return Err(-LINUX_ENOENT);
         };
-        if !linux_ext4_ready(proc, svc) {
-            return Err(-LINUX_ENOENT);
+        linux_ext4_ready(proc, svc, false)?;
+        if !rel.is_empty() && !valid_ext4_relpath(rel) {
+            let (gap, errno) = (LinuxGap::Path, -LINUX_EINVAL);
+            return Err(linux_gap(proc, Some(svc), gap, errno, rel));
         }
-        return svc.ext4_stat(rel).map_err(linux_map_ext4_err);
+        let stat = svc.ext4_stat(rel);
+        return stat.map_err(|e| linux_path_error(proc, Some(svc), e, rel));
     }
     Err(-LINUX_ENOENT)
+}
+
+/// Open the directory of the volume at `norm`, whose status is `stat`.
+#[inline(never)]
+fn linux_open_dir<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    svc: &mut I,
+    norm: &str,
+    stat: Ext4Stat,
+    budget: &mut AllocBudget,
+) -> i64 {
+    let Some(mut block) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget) else {
+        return -LINUX_ENOMEM;
+    };
+    // One that cannot be listed in full does not open.
+    if let Err(e) = svc.ext4_dir_block(stat.ino, 0, &mut block) {
+        let rel = norm.strip_prefix("data/").unwrap_or(norm);
+        return linux_path_error(proc, Some(svc), e, rel);
+    }
+    let (path, path_len) = pack_dir_path(norm);
+    proc.alloc_fd(LinuxFd::Dir {
+        path,
+        path_len,
+        gone: false,
+        records: Vec::new(),
+        pos: 0,
+        stat,
+    })
+    .map_or_else(|e| e, |f| f as i64)
 }
 
 #[inline(never)]
@@ -13544,7 +13738,7 @@ fn linux_openat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(errno) => return Ok(errno),
     };
@@ -13628,7 +13822,7 @@ fn linux_openat<I: LoadedIo>(
         return Ok(-LINUX_EEXIST);
     }
 
-    if let Some((stat, entries)) = match linux_virtual_dir(norm, budget) {
+    if let Some((stat, records)) = match linux_virtual_dir(norm, budget) {
         Ok(v) => v,
         Err(e) => return Ok(e),
     } {
@@ -13641,7 +13835,7 @@ fn linux_openat<I: LoadedIo>(
                 path,
                 path_len,
                 gone: false,
-                entries,
+                records,
                 pos: 0,
                 stat,
             })
@@ -13813,38 +14007,24 @@ fn linux_openat<I: LoadedIo>(
         let Some(svc) = services else {
             return Ok(-LINUX_ENOENT);
         };
-        if !linux_ext4_ready(proc, svc) {
-            return Ok(-LINUX_ENOENT);
+        if let Err(e) = linux_ext4_ready(proc, svc, false) {
+            return Ok(e);
         }
         let stat = match svc.ext4_stat("") {
             Ok(s) => s,
             Err(e) => return Ok(linux_map_ext4_err(e)),
         };
-        let entries = match svc.ext4_list_dir("") {
-            Ok(v) => v,
-            Err(e) => return Ok(linux_map_ext4_err(e)),
-        };
-        let (path, path_len) = pack_dir_path("data");
-        return Ok(proc
-            .alloc_fd(LinuxFd::Dir {
-                path,
-                path_len,
-                gone: false,
-                entries,
-                pos: 0,
-                stat,
-            })
-            .map_or_else(|e| e, |f| f as i64));
+        return Ok(linux_open_dir(proc, svc, norm, stat, budget));
     }
     if let Some(rel) = norm.strip_prefix("data/") {
-        if !valid_ext4_relpath(rel) || rel.len() > 64 {
-            return Ok(-LINUX_ENOENT);
-        }
         let Some(svc) = services else {
             return Ok(-LINUX_ENOENT);
         };
-        if !linux_ext4_ready(proc, svc) {
-            return Ok(-LINUX_ENOENT);
+        if let Err(e) = linux_ext4_ready(proc, svc, writable || trunc) {
+            return Ok(e);
+        }
+        if let Err(e) = linux_data_path(proc, Some(&mut *svc), rel) {
+            return Ok(e);
         }
         // What its owner, who runs every program, may do with what is there.
         let needs = if readable { 0o400 } else { 0 } | if writable || trunc { 0o200 } else { 0 };
@@ -13881,21 +14061,7 @@ fn linux_openat<I: LoadedIo>(
                 if writable || creat || trunc {
                     return Ok(-LINUX_EISDIR);
                 }
-                let entries = match svc.ext4_list_dir(rel) {
-                    Ok(v) => v,
-                    Err(e) => return Ok(linux_map_ext4_err(e)),
-                };
-                let (path, path_len) = pack_dir_path(norm);
-                return Ok(proc
-                    .alloc_fd(LinuxFd::Dir {
-                        path,
-                        path_len,
-                        gone: false,
-                        entries,
-                        pos: 0,
-                        stat: st,
-                    })
-                    .map_or_else(|e| e, |f| f as i64));
+                return Ok(linux_open_dir(proc, svc, norm, st, budget));
             }
             Ok(st) if (st.mode & 0xF000) == 0x8000 => {
                 if want_dir {
@@ -13954,6 +14120,9 @@ fn linux_openat<I: LoadedIo>(
                         Err(e) => return Ok(linux_map_ext4_err(e)),
                     }
                 }
+                if let Err(e) = linux_ext4_ready(proc, svc, true) {
+                    return Ok(e);
+                }
                 let stat = Ext4Stat {
                     ino: 0,
                     mode: 0x8000 | mode as u16 & 0o7777 & !proc.task.umask,
@@ -13968,7 +14137,7 @@ fn linux_openat<I: LoadedIo>(
                 let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
                 return Ok(proc.open_new_file(file, flags));
             }
-            Err(e) => return Ok(linux_map_ext4_err(e)),
+            Err(e) => return Ok(linux_path_error(proc, Some(svc), e, rel)),
         }
     }
     // Confinement (`FOS-INV-10`, Bet B4/B5): record Witness denial, fail closed if Witness corrupt.
@@ -16392,7 +16561,7 @@ fn linux_newfstatat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(errno) => return Ok(errno),
     };
@@ -16426,59 +16595,90 @@ fn linux_newfstatat<I: LoadedIo>(
     linux_encode_stat(enter, isa, stat_va, st)
 }
 
+/// Write what a directory holds, from the descriptor's place on, to the buffer
+/// at `dirp_va`. The place is a byte offset in the directory, as `d_off` is. A
+/// file that comes or goes leaves all others where they are, so none of them
+/// is listed twice or left out. If the place is by now inside a longer record,
+/// the listing goes on with the next one.
 #[inline(never)]
-fn linux_getdents64(
+fn linux_getdents64<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    fd: u64,
-    dirp_va: u64,
-    count: u64,
+    mut services: Option<&mut I>,
+    (fd, dirp_va, count): (u64, u64, u64),
+    budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    let max_count = usize::try_from(count).unwrap_or(EXT4_BLOCK_BYTES);
-    let entry = match proc.fd_mut(fd) {
-        Ok(f) => f,
+    let room = usize::try_from(count).unwrap_or(usize::MAX);
+    let (records, pos, ino) = match proc.fd_mut(fd) {
+        Ok(LinuxFd::Dir { gone: true, .. }) => return Ok(-LINUX_ENOENT),
+        Ok(LinuxFd::Dir {
+            records, pos, stat, ..
+        }) => (&records[..], pos, stat.ino),
+        Ok(_) => return Ok(-LINUX_ENOTDIR),
         Err(e) => return Ok(e),
     };
-    let LinuxFd::Dir { entries, pos, .. } = entry else {
-        return Ok(-LINUX_ENOTDIR);
+    let on_disk = records.is_empty();
+    let size = if on_disk {
+        EXT4_BLOCK_BYTES
+    } else {
+        records.len()
+    };
+    let Some(mut read) = alloc_zeroed_buf(size, budget) else {
+        return Ok(-LINUX_ENOMEM);
     };
     let mut written = 0usize;
-    while *pos < entries.len() {
-        let de = entries[*pos];
-        let nlen = usize::from(de.name_len).min(64);
-        let rec_len = (19 + nlen + 1 + 7) & !7;
-        if written + rec_len > max_count {
-            if written == 0 {
-                return Ok(-LINUX_EINVAL);
+    let ended = 'blocks: loop {
+        let (index, from) = (*pos / size, *pos % size);
+        let more = match services.as_deref_mut() {
+            _ if !on_disk => Ok(index == 0),
+            Some(svc) => svc.ext4_dir_block(ino, index, &mut read),
+            None => Err("no_dev"),
+        };
+        match more {
+            Ok(true) => {}
+            Ok(false) => break 0,
+            Err(e) => break linux_map_ext4_err(e),
+        }
+        let block = if on_disk { &read[..] } else { records };
+        let mut at = 0;
+        while at < size {
+            let start = at;
+            let record = match ext4_record(block, at) {
+                Ok(record) => record,
+                Err(e) => break 'blocks linux_map_ext4_err(e),
+            };
+            at = record.next;
+            if record.ino == 0 || start < from {
+                continue;
             }
-            break;
+            let len = (19 + record.name.len() + 1 + 7) & !7;
+            if written + len > room {
+                break 'blocks -LINUX_EINVAL;
+            }
+            let next = index * size + record.next;
+            let mut wire = [0u8; 280];
+            wire[0..8].copy_from_slice(&u64::from(record.ino).to_le_bytes());
+            wire[8..16].copy_from_slice(&(next as i64).to_le_bytes());
+            wire[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+            wire[18] = match record.file_type {
+                EXT4_FT_DIR => LINUX_DT_DIR,
+                EXT4_FT_REG_FILE => LINUX_DT_REG,
+                EXT4_FT_CHRDEV => LINUX_DT_CHR,
+                _ => 0,
+            };
+            wire[19..19 + record.name.len()].copy_from_slice(record.name);
+            let Some(to) = dirp_va.checked_add(written as u64) else {
+                break 'blocks -LINUX_EFAULT;
+            };
+            if let Err(errno) = linux_write_user(enter, to, &wire[..len])? {
+                break 'blocks errno;
+            }
+            written += len;
+            *pos = next;
         }
-        let mut wire = [0u8; 96];
-        wire[0..8].copy_from_slice(&u64::from(de.ino).to_le_bytes());
-        wire[8..16].copy_from_slice(&((*pos + 1) as i64).to_le_bytes());
-        wire[16..18].copy_from_slice(&(rec_len as u16).to_le_bytes());
-        wire[18] = match de.file_type {
-            EXT4_FT_DIR => LINUX_DT_DIR,
-            EXT4_FT_REG_FILE => LINUX_DT_REG,
-            EXT4_FT_CHRDEV => LINUX_DT_CHR,
-            _ => 0,
-        };
-        wire[19..19 + nlen].copy_from_slice(&de.name[..nlen]);
-        wire[19 + nlen] = 0;
-        let Some(dst) = dirp_va.checked_add(written as u64) else {
-            return Ok(if written > 0 {
-                written as i64
-            } else {
-                -LINUX_EFAULT
-            });
-        };
-        if let Err(errno) = linux_write_user(enter, dst, &wire[..rec_len])? {
-            return Ok(if written > 0 { written as i64 } else { errno });
-        }
-        written += rec_len;
-        *pos += 1;
-    }
-    Ok(written as i64)
+        *pos = (index + 1) * size;
+    };
+    Ok(if written > 0 { written as i64 } else { ended })
 }
 
 #[inline(never)]
@@ -16494,7 +16694,7 @@ fn linux_mkdirat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
@@ -16521,14 +16721,14 @@ fn linux_mkdirat<I: LoadedIo>(
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
     };
-    if !valid_ext4_relpath(rel) || rel.len() > 64 {
-        return Ok(-LINUX_EINVAL);
+    if let Err(e) = linux_data_path(proc, services.as_deref_mut(), rel) {
+        return Ok(e);
     }
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
-    if !linux_ext4_ready(proc, svc) {
-        return Ok(-LINUX_ENOENT);
+    if let Err(e) = linux_ext4_ready(proc, svc, true) {
+        return Ok(e);
     }
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
@@ -16557,7 +16757,7 @@ fn linux_mkdirat<I: LoadedIo>(
     if let Err(e) = svc.ext4_make_dir(rel, mode) {
         proc.warden
             .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_map_ext4_err(e));
+        return Ok(linux_path_error(proc, Some(svc), e, rel));
     }
     if let Err(e) = linux_witness_record(
         Some(svc),
@@ -16589,7 +16789,7 @@ fn linux_chmodat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
@@ -16747,7 +16947,7 @@ fn linux_unlinkat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
@@ -16778,14 +16978,14 @@ fn linux_unlinkat<I: LoadedIo>(
     let Some(rel) = norm.strip_prefix("data/") else {
         return Ok(-LINUX_EROFS);
     };
-    if !valid_ext4_relpath(rel) || rel.len() > 64 {
-        return Ok(-LINUX_EINVAL);
+    if let Err(e) = linux_data_path(proc, services.as_deref_mut(), rel) {
+        return Ok(e);
     }
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
-    if !linux_ext4_ready(proc, svc) {
-        return Ok(-LINUX_ENOENT);
+    if let Err(e) = linux_ext4_ready(proc, svc, true) {
+        return Ok(e);
     }
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
@@ -16812,7 +17012,7 @@ fn linux_unlinkat<I: LoadedIo>(
     if let Err(e) = svc.ext4_unlink(rel, remove_dir) {
         proc.warden
             .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_map_ext4_err(e));
+        return Ok(linux_path_error(proc, Some(svc), e, rel));
     }
     linux_follow_name(&mut proc.files, &mut proc.fds, &proc.warden, rel, None);
     if let Err(e) = linux_witness_record(
@@ -16935,11 +17135,13 @@ fn linux_renameat<I: LoadedIo>(
     let Some(mut new_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let old_len = match linux_read_cstr(enter, oldpath_va, &mut old_buf)? {
+    let io = services.as_deref_mut();
+    let old_len = match linux_read_path(enter, proc, io, oldpath_va, &mut old_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
-    let new_len = match linux_read_cstr(enter, newpath_va, &mut new_buf)? {
+    let io = services.as_deref_mut();
+    let new_len = match linux_read_path(enter, proc, io, newpath_va, &mut new_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
@@ -16987,18 +17189,16 @@ fn linux_renameat<I: LoadedIo>(
     ) else {
         return Ok(-LINUX_EROFS);
     };
-    if !valid_ext4_relpath(old_rel)
-        || !valid_ext4_relpath(new_rel)
-        || old_rel.len() > 64
-        || new_rel.len() > 64
-    {
-        return Ok(-LINUX_EINVAL);
+    for rel in [old_rel, new_rel] {
+        if let Err(e) = linux_data_path(proc, services.as_deref_mut(), rel) {
+            return Ok(e);
+        }
     }
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
-    if !linux_ext4_ready(proc, svc) {
-        return Ok(-LINUX_ENOENT);
+    if let Err(e) = linux_ext4_ready(proc, svc, true) {
+        return Ok(e);
     }
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
@@ -17055,7 +17255,7 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = svc.ext4_rename(old_rel, new_rel) {
         proc.warden
             .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_map_ext4_err(e));
+        return Ok(linux_path_error(proc, Some(svc), e, old_rel));
     }
     linux_follow_name(
         &mut proc.files,
@@ -17097,7 +17297,7 @@ fn linux_faccessat<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(e) => return Ok(e),
     };
@@ -17880,7 +18080,7 @@ fn linux_chdir<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(-LINUX_ENOMEM);
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let len = match linux_read_path(enter, proc, services.as_deref_mut(), path_va, &mut path_buf)? {
         Ok(n) => n,
         Err(errno) => return Ok(errno),
     };
@@ -19128,7 +19328,9 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             };
             linux_encode_stat(enter, isa, args[1], st)
         }
-        LinuxSyscall::Getdents64 => linux_getdents64(enter, proc, args[0], args[1], args[2]),
+        LinuxSyscall::Getdents64 => {
+            linux_getdents64(enter, proc, services, (args[0], args[1], args[2]), budget)
+        }
         LinuxSyscall::Mkdir => {
             let cwd = LINUX_AT_FDCWD as u64;
             linux_mkdirat(enter, proc, services, cwd, args[0], args[1], budget)
@@ -19413,6 +19615,8 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                     });
                 }
                 LinuxFd::StaticFile { data, pos } => (pos, data.len()),
+                // `rewinddir` and `seekdir` come here with 0 or a `d_off`.
+                LinuxFd::Dir { pos, stat, .. } => (pos, stat.size as usize),
                 LinuxFd::Ext4 { file, pos, .. } => {
                     let file = proc.files.get(*file).and_then(Option::as_ref);
                     (pos, file.map_or(0, OpenFile::size))
@@ -20305,12 +20509,13 @@ fn linux_exec_file<I: LoadedIo>(
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
         return Ok(Err(-LINUX_ENOMEM));
     };
-    let len = match linux_read_cstr(enter, path_va, &mut path_buf)? {
+    let io = Some(&mut *services);
+    let len = match linux_read_path(enter, proc, io, path_va, &mut path_buf)? {
         Ok(len) => len,
         Err(errno) => return Ok(Err(errno)),
     };
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
-        return Ok(Err(-LINUX_ENOENT));
+        return Ok(Err(-LINUX_EINVAL));
     };
     let cwd = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
     let at = LINUX_AT_FDCWD as u64;
@@ -22569,6 +22774,419 @@ mod tests {
         }
     }
 
+    /// Set the volume's compatible, incompatible and read-only compatible
+    /// features.
+    fn set_ext4_features(io: &mut SimLoadedIo, features: [u32; 3]) {
+        let budget = &mut AllocBudget::unlimited();
+        let (first, sectors, _) =
+            ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+        let mut block = std::vec![0u8; EXT4_BLOCK_BYTES];
+        ext4_read_block(&mut io.ext4_disk, first, sectors, 0, &mut block, budget).unwrap();
+        for (i, bits) in features.into_iter().enumerate() {
+            ext4_put_u32(&mut block[1024..], 92 + 4 * i, bits);
+        }
+        ext4_write_block_fua(&mut io.ext4_disk, first, sectors, 0, &block, budget).unwrap();
+    }
+
+    fn disk_bytes(io: &mut SimLoadedIo) -> Vec<[u8; SECTOR]> {
+        let mut bytes = std::vec![[0u8; SECTOR]; io.ext4_data_blocks as usize];
+        for (i, sector) in bytes.iter_mut().enumerate() {
+            let lba = io.ext4_first_lba + i as u64;
+            io.ext4_disk
+                .read_blocks(lba, core::slice::from_mut(sector))
+                .unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn fos_7tr81_1_a_volume_with_other_features_is_refused_or_only_read() {
+        // `ffsd` is held to the same table.
+        const TABLE: &str = include_str!("../../../services/ffsd/tests/ext4_features.txt");
+
+        let text = std::format!("path=bin/hello\nsha256={}\n", "0".repeat(64));
+        let pin = ProgramPin::parse(text.into_bytes()).unwrap();
+        let mut rows = [0; 3];
+        for row in TABLE
+            .lines()
+            .filter(|row| !row.is_empty() && !row.starts_with('#'))
+        {
+            let mut fields = row.split(' ');
+            let features = [(); 3].map(|()| {
+                let field = fields.next().unwrap();
+                u32::from_str_radix(field.strip_prefix("0x").unwrap(), 16).unwrap()
+            });
+            let verdict = fields.next().unwrap();
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_mkdir("bin").unwrap();
+            io.ext4_write_sync_file("bin/hello", b"hello").unwrap();
+            let ino = io.ext4_open_file("bin/hello").unwrap().ino;
+            set_ext4_features(&mut io, features);
+            let before = disk_bytes(&mut io);
+
+            let access = io.ext4_available();
+            let read = io.ext4_read_file("bin/hello", &mut [0; 8]);
+            let write = Ext4Change::Write {
+                offset: 1,
+                data: b"a",
+            };
+            let changes = [
+                io.ext4_write_file("bin/hello", 0o644, b"changed"),
+                io.ext4_write_file("new", 0o644, b"new"),
+                io.ext4_set_mode("bin/hello", 0o600),
+                io.ext4_change_file("bin/hello", ino, write).map(|_| ()),
+                io.ext4_change_file("bin/hello", ino, Ext4Change::Resize(2))
+                    .map(|_| ()),
+                io.ext4_make_dir("made", 0o755),
+                io.ext4_rename("bin/hello", "bin/other"),
+                io.ext4_unlink("new", false),
+            ];
+            let same = disk_bytes(&mut io) == before;
+            match verdict {
+                "read-write" => {
+                    rows[0] += 1;
+                    assert_eq!((access, read), (Ok(Ext4Access::ReadWrite), Ok(5)), "{row}");
+                    assert_eq!((changes, same), ([Ok(()); 8], false), "{row}");
+                }
+                "read-only" => {
+                    rows[1] += 1;
+                    assert_eq!((access, read), (Ok(Ext4Access::ReadOnly), Ok(5)), "{row}");
+                    assert_eq!((changes, same), ([Err("erofs"); 8], true), "{row}");
+                }
+                reason => {
+                    rows[2] += 1;
+                    assert_eq!((access, read), (Err(reason), Err(reason)), "{row}");
+                    assert_eq!((changes, same), ([Err(reason); 8], true), "{row}");
+                    let source = ProgramSource::Volume(&pin);
+                    let load =
+                        staged_window(source, Some(&mut io), TargetIsa::X86_64, true, [0; 16]);
+                    assert_eq!(load, Err(reason), "{row}");
+                }
+            }
+        }
+        assert_eq!(rows, [3, 15, 36]);
+
+        // No bit is left out, whether or not it has a meaning yet.
+        let mut io = SimLoadedIo::new(b"");
+        for bit in (0..32).map(|bit| 1u32 << bit) {
+            for incompat in [bit, 0x42 | bit] {
+                set_ext4_features(&mut io, [0, incompat, 0]);
+                let used = io.ext4_available().is_ok();
+                assert_eq!(used, incompat == 0x42, "incompat {incompat:#x}");
+            }
+            set_ext4_features(&mut io, [0, 0x42, bit]);
+            let writable = io.ext4_available() == Ok(Ext4Access::ReadWrite);
+            assert_eq!(writable, bit == 0x2, "ro_compat {bit:#x}");
+        }
+    }
+
+    /// Rewrite block `index` of the directory `rel`.
+    fn patch_dir(io: &mut SimLoadedIo, rel: &str, index: usize, patch: impl FnOnce(&mut [u8])) {
+        let budget = &mut AllocBudget::unlimited();
+        let (first, sectors, blocks) =
+            ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+        let disk = &mut io.ext4_disk;
+        let mut buf = std::vec![0; EXT4_BLOCK_BYTES];
+        let mut groups = std::vec![0; EXT4_BLOCK_BYTES];
+        ext4_read_block(disk, first, sectors, 0, &mut buf, budget).unwrap();
+        ext4_read_block(disk, first, sectors, 1, &mut groups, budget).unwrap();
+        let sb = Ext4Super::parse(&buf, &groups, blocks).unwrap();
+        let dir = ext4_resolve_dir(disk, (first, sectors), sb, rel, &mut buf, budget).unwrap();
+        let place = dir.places().nth(index).unwrap();
+        ext4_read_block(disk, first, sectors, place, &mut buf, budget).unwrap();
+        patch(&mut buf);
+        ext4_write_block_fua(disk, first, sectors, place, &buf, budget).unwrap();
+    }
+
+    /// Add `more` blocks without entries to the directory `rel`, which has
+    /// one: Linux grows a directory, and this kernel does not.
+    fn grow_dir(io: &mut SimLoadedIo, rel: &str, more: u16) {
+        let bytes = usize::from(more) * EXT4_BLOCK_BYTES;
+        io.ext4_write_sync_file("pad", &std::vec![0; bytes])
+            .unwrap();
+        let file = io.ext4_open_file("pad").unwrap();
+        assert_eq!((file.count, file.extents[0].len), (1, u32::from(more)));
+        // The blocks change hands and stay in use.
+        patch_inode(io, "pad", |inode| ext4_put_u16(inode, 42, 0));
+        io.ext4_unlink("pad", false).unwrap();
+        patch_inode(io, rel, |inode| {
+            ext4_put_u32(inode, 4, (bytes + EXT4_BLOCK_BYTES) as u32);
+            ext4_put_u16(inode, 42, 2);
+            ext4_put_u32(inode, 64, 1);
+            ext4_put_u16(inode, 68, more);
+            ext4_put_u16(inode, 70, 0);
+            ext4_put_u32(inode, 72, file.extents[0].start);
+        });
+        for index in 1..=usize::from(more) {
+            patch_dir(io, rel, index, |block| {
+                ext4_put_u16(block, 4, EXT4_BLOCK_BYTES as u16);
+            });
+        }
+    }
+
+    /// Give the file `ino` more names in block `index` of the directory `rel`.
+    fn name_file<S: AsRef<[u8]>>(
+        io: &mut SimLoadedIo,
+        rel: &str,
+        index: usize,
+        ino: u32,
+        names: &[S],
+    ) {
+        patch_dir(io, rel, index, |block| {
+            for name in names {
+                ext4_append_dir_entry_typed(block, ino, EXT4_FT_REG_FILE, name.as_ref()).unwrap();
+            }
+        });
+    }
+
+    /// A name in a directory, its inode, and where in the directory it is.
+    type DirEntry = (std::string::String, u32, core::ops::Range<usize>);
+
+    /// The entries in one block, which starts at `base` in its directory.
+    fn block_records(block: &[u8], base: usize) -> Vec<DirEntry> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < block.len() {
+            let record = ext4_record(block, at).unwrap();
+            if record.ino != 0 {
+                let name = std::string::String::from_utf8(record.name.to_vec()).unwrap();
+                found.push((name, record.ino, base + at..base + record.next));
+            }
+            at = record.next;
+        }
+        found
+    }
+
+    /// What the directory `rel` holds, in order.
+    fn records(io: &mut SimLoadedIo, rel: &str) -> Vec<DirEntry> {
+        let ino = io.ext4_stat(rel).unwrap().ino;
+        let mut block = std::vec![0; EXT4_BLOCK_BYTES];
+        let mut found = Vec::new();
+        let mut index = 0;
+        while io.ext4_dir_block(ino, index, &mut block).unwrap() {
+            found.extend(block_records(&block, index * EXT4_BLOCK_BYTES));
+            index += 1;
+        }
+        found
+    }
+
+    fn listed(io: &mut SimLoadedIo, rel: &str) -> Vec<std::string::String> {
+        let found = records(io, rel);
+        found.into_iter().map(|(name, ..)| name).collect()
+    }
+
+    #[test]
+    fn fos_9xdjs_3_every_block_of_a_directory_counts() {
+        let name = |start: &str, len: usize| std::format!("{start:x<len$}");
+        // Names of 255 bytes, each in a record of 264.
+        let long = |start: &str, count: usize| {
+            let names = (0..count).map(|i| name(&std::format!("{start}{i}-"), 255));
+            names.collect::<Vec<_>>()
+        };
+
+        // Around the 32 entries at which a listing once ended.
+        let mut io = SimLoadedIo::new(b"");
+        io.ext4_mkdir("few").unwrap();
+        let mut want = std::vec![name(".", 1), name("..", 2)];
+        for i in 0..33 {
+            want.push(std::format!("f{i}"));
+            let path = std::format!("few/f{i}");
+            io.ext4_write_sync_file(&path, b"x").unwrap();
+            assert_eq!(listed(&mut io, "few"), want);
+        }
+
+        // Three blocks. The second is full, with names of 64, 65, 255 and 244
+        // bytes in records of 72, 76, 14 times 264 and 252.
+        let mut io = SimLoadedIo::new(b"");
+        io.ext4_write_sync_file("file", b"text").unwrap();
+        patch_inode(&mut io, "file", |inode| ext4_put_u16(inode, 26, 100));
+        let ino = io.ext4_stat("file").unwrap().ino;
+        io.ext4_mkdir("d").unwrap();
+        io.ext4_mkdir("empty").unwrap();
+        grow_dir(&mut io, "d", 2);
+        let first = [name("first", 5), name("a", 1)];
+        let mut second = std::vec![name("s", 64), name("s", 65)];
+        second.extend(long("s", 14));
+        second.push(name("t", 244));
+        let third = [name("third", 5), name("last", 4)];
+        name_file(&mut io, "d", 0, ino, &first);
+        name_file(&mut io, "d", 1, ino, &second);
+        name_file(&mut io, "d", 2, ino, &third);
+        let mut want = std::vec![name(".", 1), name("..", 2)];
+        want.extend(first.iter().chain(&second).chain(&third).cloned());
+        assert_eq!(listed(&mut io, "d"), want);
+        assert_eq!(records(&mut io, "d").last().unwrap().2.end, 3 * 4096);
+        for name in want[2..].iter().filter(|name| name.len() <= 64) {
+            let path = std::format!("d/{name}");
+            let mut text = [0; 8];
+            assert_eq!(io.ext4_read_file(&path, &mut text), Ok(4), "{name}");
+            assert_eq!(io.ext4_mkdir(&path), Err("eexist"), "{name}");
+            // It is written in place, and does not get its name twice.
+            assert_eq!(io.ext4_write_sync_file(&path, b"text"), Ok(()));
+        }
+        assert_eq!(listed(&mut io, "d"), want);
+        assert_eq!(io.ext4_stat("d/fourth"), Err("enoent"));
+
+        // A new name goes to the first block with room. A rename stays in its
+        // block if that has room once the old name is gone, even if it is full.
+        io.ext4_mkdir("d/new").unwrap();
+        want.insert(4, name("new", 3));
+        assert_eq!(listed(&mut io, "d"), want);
+        for (index, to) in [(5, name("u", 64)), (22, name("3", 1))] {
+            let from = std::mem::replace(&mut want[index], to.clone());
+            let paths = [from, to].map(|name| std::format!("d/{name}"));
+            io.ext4_rename(&paths[0], &paths[1]).unwrap();
+            assert_eq!(listed(&mut io, "d"), want);
+        }
+
+        // Two blocks, the second full: 2 times 12 bytes, 15 times 264 and 112.
+        // `old` has to leave it for a longer name, and comes back in the place
+        // of another file.
+        io.ext4_write_sync_file("other", b"another").unwrap();
+        patch_inode(&mut io, "other", |inode| ext4_put_u16(inode, 26, 2));
+        let other = io.ext4_stat("other").unwrap().ino;
+        io.ext4_mkdir("r").unwrap();
+        grow_dir(&mut io, "r", 1);
+        name_file(&mut io, "r", 1, ino, &["old"]);
+        name_file(&mut io, "r", 1, other, &["dst"]);
+        let rest = [long("r", 15), std::vec![name("r", 104)]].concat();
+        name_file(&mut io, "r", 1, ino, &rest);
+        let longer = name("longer", 60);
+        let path = std::format!("r/{longer}");
+        for (from, to, start) in [
+            ("r/old", path.as_str(), &[".", "..", &longer, "dst"][..]),
+            (path.as_str(), "r/dst", &[".", "..", "dst"]),
+        ] {
+            io.ext4_rename(from, to).unwrap();
+            let now = listed(&mut io, "r");
+            assert_eq!(now[..start.len()], *start);
+            assert_eq!(now[start.len()..], rest);
+            assert_eq!(io.ext4_stat(to).unwrap().ino, ino);
+        }
+        assert_eq!(io.ext4_stat("other").unwrap().nlink, 1);
+
+        // All three blocks are full: 24, 15 times 264 and 112 bytes, 15 times
+        // 264 and 136, and 15 times 264 and twice 68. That is an error, and
+        // changes nothing, until there is room.
+        io.ext4_mkdir("full").unwrap();
+        grow_dir(&mut io, "full", 2);
+        for (index, ends) in [(0, &[104][..]), (1, &[128]), (2, &[60, 59])] {
+            let mut names = long("f", 15);
+            names.extend(ends.iter().map(|&len| name("f", len)));
+            name_file(&mut io, "full", index, ino, &names);
+        }
+        let had = listed(&mut io, "full");
+        let before = disk_bytes(&mut io);
+        for refused in [
+            io.ext4_mkdir("full/z"),
+            io.ext4_write_sync_file("full/z", b"x"),
+            io.ext4_rename("file", "full/z"),
+            io.ext4_rename("empty", "full/z"),
+        ] {
+            assert_eq!(refused, Err("ext4_nospc"));
+        }
+        assert!(disk_bytes(&mut io) == before);
+        io.ext4_unlink(&name("full/f", 65), false).unwrap();
+        io.ext4_mkdir("full/z").unwrap();
+        let now = listed(&mut io, "full");
+        assert_eq!(
+            (now.len(), &now[..had.len() - 2]),
+            (had.len(), &had[..had.len() - 2])
+        );
+        assert_eq!(now[had.len() - 2..], ["z".into(), name("f", 59)]);
+
+        // A directory whose only file is in its second block is not empty.
+        io.ext4_mkdir("far").unwrap();
+        grow_dir(&mut io, "far", 1);
+        name_file(&mut io, "far", 1, ino, &["kept"]);
+        let before = disk_bytes(&mut io);
+        assert_eq!(io.ext4_unlink("far", true), Err("enotempty"));
+        assert_eq!(io.ext4_rename("empty", "far"), Err("enotempty"));
+        assert!(disk_bytes(&mut io) == before);
+        assert_eq!(io.ext4_read_file("far/kept", &mut [0; 8]), Ok(4));
+        // It moves with all of its blocks, and knows its new parent.
+        let root = io.ext4_stat("").unwrap();
+        io.ext4_rename("far", "empty/far").unwrap();
+        let parent = io.ext4_stat("empty").unwrap();
+        assert_eq!(records(&mut io, "empty/far")[1].1, parent.ino);
+        let links = (parent.nlink, io.ext4_stat("").unwrap().nlink);
+        assert_eq!(links, (3, root.nlink - 1));
+        io.ext4_unlink("empty/far/kept", false).unwrap();
+        io.ext4_unlink("empty/far", true).unwrap();
+        assert_eq!(listed(&mut io, "empty"), [".", ".."]);
+    }
+
+    #[test]
+    fn fos_9xdjs_3_a_directory_that_cannot_be_read_in_full_is_refused() {
+        type Change = fn(&mut [u8]);
+        let refusals = |change: &dyn Fn(&mut SimLoadedIo)| {
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_mkdir("d").unwrap();
+            io.ext4_mkdir("empty").unwrap();
+            io.ext4_mkdir("d/sub").unwrap();
+            io.ext4_write_sync_file("d/file", b"text").unwrap();
+            grow_dir(&mut io, "d", 2);
+            let ino = io.ext4_stat("d").unwrap().ino;
+            change(&mut io);
+            let before = disk_bytes(&mut io);
+            let mut block = std::vec![0; EXT4_BLOCK_BYTES];
+            let list = io.ext4_dir_block(ino, 0, &mut block);
+            let calls = [
+                io.ext4_stat("d/none").map(|_| ()),
+                io.ext4_mkdir("d/new"),
+                io.ext4_write_sync_file("d/new", b"x"),
+                io.ext4_unlink("d/none", false),
+                io.ext4_unlink("d", true),
+                io.ext4_rename("empty", "d"),
+                io.ext4_rename("empty", "d/none"),
+                io.ext4_rename("d/none", "empty/none"),
+            ];
+            assert!(disk_bytes(&mut io) == before);
+            (list, calls)
+        };
+
+        // The layout: an index tree, extents that are elsewhere, a hole, a
+        // block that is not written, and more bytes than blocks.
+        let layouts: [Change; 7] = [
+            |inode| ext4_put_u32(inode, 32, EXT4_EXTENTS_FL | EXT4_INDEX_FL),
+            |inode| ext4_put_u16(inode, 46, 1),
+            |inode| ext4_put_u16(inode, 42, 5),
+            |inode| ext4_put_u32(inode, 64, 2),
+            |inode| ext4_put_u16(inode, 68, 0x8002),
+            |inode| ext4_put_u32(inode, 4, 4 * EXT4_BLOCK_BYTES as u32),
+            |inode| ext4_put_u32(inode, 4, 3 * EXT4_BLOCK_BYTES as u32 - 1),
+        ];
+        for (i, layout) in layouts.into_iter().enumerate() {
+            let (list, calls) = refusals(&|io| patch_inode(io, "d", layout));
+            assert_eq!(list, Err(EXT4_DIR_LAYOUT), "{i}");
+            assert_eq!(calls, [Err(EXT4_DIR_LAYOUT); 8], "{i}");
+        }
+
+        // A damaged record in the last block, which nothing gets past.
+        let records: [Change; 7] = [
+            |block| ext4_put_u16(block, 4, 0),
+            |block| ext4_put_u16(block, 4, 4),
+            |block| ext4_put_u16(block, 4, 4095),
+            |block| ext4_put_u16(block, 4, 4100),
+            |block| ext4_put_u32(block, 0, 12),
+            |block| {
+                ext4_append_dir_entry_typed(block, 12, EXT4_FT_REG_FILE, b"a").unwrap();
+                ext4_put_u16(block, 4, 8);
+            },
+            |block| ext4_append_dir_entry_typed(block, 12, EXT4_FT_REG_FILE, b"a/b").unwrap(),
+        ];
+        for (i, damage) in records.into_iter().enumerate() {
+            let (list, calls) = refusals(&|io| patch_dir(io, "d", 2, damage));
+            assert_eq!(list, Ok(true), "{i}");
+            // The first directory entry says that there is a file.
+            let not_empty = [4, 5].map(|call| calls[call]);
+            assert_eq!(not_empty, [Err("enotempty"); 2], "{i}");
+            for call in [0, 1, 2, 3, 6, 7] {
+                assert_eq!(calls[call], Err("ext4_dir"), "{i} {call}");
+            }
+        }
+    }
+
     #[test]
     fn fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest() {
         use fos_kernel_crypto::sha256::sha256;
@@ -23557,7 +24175,7 @@ mod tests {
             Ok(len)
         }
 
-        fn ext4_available(&mut self) -> bool {
+        fn ext4_available(&mut self) -> Result<Ext4Access, &'static str> {
             let mut alloc = AllocBudget::unlimited();
             ext4_probe_backend(
                 &mut self.ext4_disk,
@@ -23565,7 +24183,6 @@ mod tests {
                 self.ext4_data_blocks,
                 &mut alloc,
             )
-            .unwrap_or(false)
         }
 
         fn ext4_stat(&mut self, rel_path: &str) -> Result<Ext4Stat, &'static str> {
@@ -23579,13 +24196,19 @@ mod tests {
             )
         }
 
-        fn ext4_list_dir(&mut self, dir_rel: &str) -> Result<Vec<Ext4DirEntry>, &'static str> {
+        fn ext4_dir_block(
+            &mut self,
+            ino: u32,
+            index: usize,
+            out: &mut [u8],
+        ) -> Result<bool, &'static str> {
             let mut alloc = AllocBudget::unlimited();
-            ext4_list_dir_backend(
+            ext4_dir_block_backend(
                 &mut self.ext4_disk,
                 self.ext4_first_lba,
                 self.ext4_data_blocks,
-                dir_rel,
+                (ino, index),
+                out,
                 &mut alloc,
             )
         }
@@ -24269,7 +24892,7 @@ mod tests {
         // 1. Direct on-disk ext4 engine test on `SimDisk` via `BlockDeviceRuntime`:
         //    create, readback, overwrite, invalid-name refusal, and untouched Data sector 0.
         let mut ext4_io = SimLoadedIo::new(os_rel);
-        assert!(ext4_io.ext4_available());
+        assert_eq!(ext4_io.ext4_available(), Ok(Ext4Access::ReadWrite));
         let mut ebuf = [0u8; 64];
         assert_eq!(
             ext4_io.ext4_read_file("missing.txt", &mut ebuf),
@@ -24924,12 +25547,7 @@ mod tests {
             f_io.ext4_rename("sub/final.txt", "sub/deep/moved.txt"),
             Ok(())
         );
-        let deep_entries = f_io.ext4_list_dir("sub/deep").unwrap();
-        assert!(
-            deep_entries
-                .iter()
-                .any(|e| &e.name[..usize::from(e.name_len)] == b"moved.txt")
-        );
+        assert_eq!(listed(&mut f_io, "sub/deep"), [".", "..", "moved.txt"]);
         assert_eq!(f_io.ext4_unlink("sub/deep", true), Err("enotempty"));
         assert_eq!(f_io.ext4_unlink("sub/deep", false), Err("eisdir"));
         // Moving a directory into itself or its own descendant must fail closed (`bad_arg` -> EINVAL).
@@ -24950,50 +25568,16 @@ mod tests {
         // completely untouched for both `ext4_mkdir` and `ext4_write_sync_file`.
         assert_eq!(f_io.ext4_mkdir("full"), Ok(()));
         {
-            let mut alloc = AllocBudget::unlimited();
-            let (first, secs, vblks) =
-                ext4_slice_extent(f_io.ext4_first_lba, f_io.ext4_data_blocks).unwrap();
-            let mut sb_b = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
-            let mut gd_b = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
-            ext4_read_block(&mut f_io.ext4_disk, first, secs, 0, &mut sb_b, &mut alloc).unwrap();
-            ext4_read_block(&mut f_io.ext4_disk, first, secs, 1, &mut gd_b, &mut alloc).unwrap();
-            let sb = Ext4Super::parse(&sb_b, &gd_b, vblks).unwrap();
-            let mut dblk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut alloc).unwrap();
-            let (_, full_blk_nr) = ext4_resolve_dir(
-                &mut f_io.ext4_disk,
-                first,
-                secs,
-                sb,
-                "full",
-                &mut dblk,
-                &mut alloc,
-            )
-            .unwrap();
-            ext4_read_block(
-                &mut f_io.ext4_disk,
-                first,
-                secs,
-                full_blk_nr,
-                &mut dblk,
-                &mut alloc,
-            )
-            .unwrap();
-            let orig_dblk = dblk.clone();
-            let mut pad_name = [b'p'; 64];
-            for idx in 0u8..56 {
-                pad_name[0] = b'a' + (idx / 26);
-                pad_name[1] = b'a' + (idx % 26);
-                ext4_append_dir_entry_typed(&mut dblk, 12, EXT4_FT_REG_FILE, &pad_name).unwrap();
-            }
-            ext4_write_block_fua(
-                &mut f_io.ext4_disk,
-                first,
-                secs,
-                full_blk_nr,
-                &dblk,
-                &mut alloc,
-            )
-            .unwrap();
+            let mut orig_dblk = Vec::new();
+            patch_dir(&mut f_io, "full", 0, |block| {
+                orig_dblk = block.to_vec();
+                let mut pad_name = [b'p'; 64];
+                for idx in 0u8..56 {
+                    pad_name[0] = b'a' + (idx / 26);
+                    pad_name[1] = b'a' + (idx % 26);
+                    ext4_append_dir_entry_typed(block, 12, EXT4_FT_REG_FILE, &pad_name).unwrap();
+                }
+            });
             let pre_nospc = read_sb_counts(&mut f_io);
             let long_dir = "full/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
             let long_file = "full/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -25004,15 +25588,9 @@ mod tests {
                 Err("ext4_nospc")
             );
             assert_eq!(read_sb_counts(&mut f_io), pre_nospc);
-            ext4_write_block_fua(
-                &mut f_io.ext4_disk,
-                first,
-                secs,
-                full_blk_nr,
-                &orig_dblk,
-                &mut alloc,
-            )
-            .unwrap();
+            patch_dir(&mut f_io, "full", 0, |block| {
+                block.copy_from_slice(&orig_dblk);
+            });
         }
         assert_eq!(f_io.ext4_unlink("full", true), Ok(()));
         assert_eq!(
@@ -25829,6 +26407,17 @@ mod tests {
         let gp_b5 = gp(&mut g_lin_elf, 0x4F0, b"/data/b5\0");
         let digits: [u8; 64] = core::array::from_fn(|at| b'0' + at as u8);
         let gp_digits = gp(&mut g_lin_elf, 0x510, &digits);
+        let gp_many = gp(&mut g_lin_elf, 0x560, b"/data/many\0");
+        let gp_proc = gp(&mut g_lin_elf, 0x570, b"/proc/self\0");
+        let gp_space = gp(&mut g_lin_elf, 0x580, b"/data/many/a b\0");
+        let gp_none = gp(&mut g_lin_elf, 0x590, b"/data/many/none\0");
+        let gp_f6 = gp(&mut g_lin_elf, 0x5A0, b"/data/many/f6-xxxxxxxxx\0");
+        let gp_f7 = gp(&mut g_lin_elf, 0x5C0, b"/data/many/f7-xxxxxxxxx\0");
+        let gp_made = gp(&mut g_lin_elf, 0x5E0, b"/data/many/new\0");
+        let mut long = b"/data/many/".to_vec();
+        long.extend([b'n'; 255]);
+        long.push(0);
+        let gp_long = gp(&mut g_lin_elf, 0x600, &long);
         let run_large = |io: &mut SimLoadedIo, script: &[(LoadedStop, u64)]| {
             let mut calls: std::vec::Vec<_> = script.iter().map(|&(call, _)| call).collect();
             calls.push(lsys(231, [0; 6], Some(0), false));
@@ -26127,6 +26716,222 @@ mod tests {
             .lines()
             .filter(|line| line.contains(" kind=ext4_chmod "));
         assert_eq!(changes.count(), 6, "{log}");
+
+        // A volume that must not be changed can still be read, and one that is
+        // refused does not look like one without the file (`fos-7tr81.1`).
+        for (features, reads, error) in [
+            ([0, 0x42, 0x400], true, LINUX_EROFS),
+            ([0, 0x46, 0], false, LINUX_EIO),
+        ] {
+            let mut io = SimLoadedIo::new(os_rel);
+            io.ext4_write_sync_file("five", b"ab").unwrap();
+            set_ext4_features(&mut io, features);
+            let volume = EXT4_DATA_OFFSET_SECTORS as usize;
+            let before = disk_bytes(&mut io).split_off(volume);
+            let failed = refused(error);
+            let or = |fd: u64| if reads { fd } else { failed };
+            run_large(
+                &mut io,
+                &[
+                    (open(gp_old5, 0), or(3)),
+                    (open(gp_old5, LINUX_O_CREAT), or(4)),
+                    (access(gp_old5, 4), or(0)),
+                    (open(gp_old5, rw), failed),
+                    (open(gp_old5, LINUX_O_TRUNC), failed),
+                    (open(gp_b5, create), failed),
+                    (chmod(gp_old5, 0o600), failed),
+                    (one(83, [gp_dir, 0o755, 0]), failed),
+                    (rename(gp_old5, gp_b5), failed),
+                    (one(87, [gp_old5, 0, 0]), failed),
+                ],
+            );
+            assert!(disk_bytes(&mut io).split_off(volume) == before);
+        }
+
+        // A listing has every entry once, however small the buffer, and goes
+        // on where the program says: getdents(2), rewinddir(3), seekdir(3)
+        // (`fos-9xdjs.3`). Here are 200 files in three blocks.
+        let many = || {
+            let mut io = SimLoadedIo::new(os_rel);
+            io.ext4_write_sync_file("five", b"text").unwrap();
+            patch_inode(&mut io, "five", |inode| ext4_put_u16(inode, 26, 1000));
+            let ino = io.ext4_stat("five").unwrap().ino;
+            io.ext4_mkdir("many").unwrap();
+            grow_dir(&mut io, "many", 2);
+            let name = |i| std::format!("{:x<12}", std::format!("f{i}-"));
+            let mut names: Vec<_> = (0..196).map(name).collect();
+            for (at, len) in [(40, 1), (80, 64), (120, 65), (160, 255)] {
+                names.insert(at, "n".repeat(len));
+            }
+            for (index, names) in names.chunks(70).enumerate() {
+                name_file(&mut io, "many", index, ino, names);
+            }
+            io
+        };
+        // `struct linux_dirent64` of getdents(2).
+        let wire_len = |name: &str| (19 + name.len() + 1).next_multiple_of(8);
+        let wire = |entries: &[DirEntry]| {
+            let mut bytes = std::vec::Vec::new();
+            for (name, ino, place) in entries {
+                let end = bytes.len() + wire_len(name);
+                let kind = if name.starts_with('.') { 4 } else { 8 };
+                bytes.extend(u64::from(*ino).to_le_bytes());
+                bytes.extend((place.end as u64).to_le_bytes());
+                bytes.extend((wire_len(name) as u16).to_le_bytes());
+                bytes.push(kind);
+                bytes.extend(name.as_bytes());
+                bytes.resize(end, 0);
+            }
+            bytes
+        };
+        // The calls that list `entries` into memory from `to` on, `room` bytes
+        // at a time, and what each returns.
+        let list = |entries: &[DirEntry], room: usize, mut to: u64| {
+            let mut calls = std::vec::Vec::new();
+            let mut filled = 0;
+            for (name, ..) in entries {
+                if filled + wire_len(name) > room {
+                    calls.push((one(217, [3, to, room as u64]), filled as u64));
+                    to += filled as u64;
+                    filled = 0;
+                }
+                filled += wire_len(name);
+            }
+            calls.push((one(217, [3, to, room as u64]), filled as u64));
+            to += filled as u64;
+            calls.push((one(217, [3, to, room as u64]), 0));
+            calls
+        };
+        let seek = |to: usize| (one(8, [3, to as u64, LINUX_SEEK_SET]), to as u64);
+        let map = [0, 8 * PAGE as u64, anon_rw, anon_flags, u64::MAX, 0];
+        let map = (lsys(9, map, None, false), mmap_va);
+        let parts = [mmap_va, mmap_va + 0x2000, mmap_va + 0x4000];
+
+        let mut io = many();
+        let files = records(&mut io, "many");
+        assert_eq!(files.len(), 202);
+        let mut script = std::vec![map, (open(gp_many, 0), 3)];
+        script.extend(list(&files, 300, parts[0]));
+        script.push(seek(0));
+        script.extend(list(&files, 0x2000, parts[1]));
+        script.push(seek(files[100].2.end));
+        script.extend(list(&files[101..], 280, parts[2]));
+        script.extend([
+            seek(0),
+            (one(217, [3, parts[0], 23]), refused(LINUX_EINVAL)),
+            (end(3), 3 * 4096),
+            (one(217, [3, parts[0], 300]), 0),
+        ]);
+        let ram = run_large(&mut io, &script);
+        let got = |va: u64, len: usize| &ram[(va - WINDOW.base) as usize..][..len];
+        for (part, entries) in parts.into_iter().zip([&files[..], &files, &files[101..]]) {
+            let want = wire(entries);
+            assert!(got(part, want.len()) == want);
+        }
+
+        // The last file listed goes, so does the next one, and another comes
+        // in their place, which the descriptor's place is then in the middle
+        // of. All others are listed once.
+        let (mut io, mut after) = (many(), many());
+        after.ext4_unlink("many/f6-xxxxxxxxx", false).unwrap();
+        after.ext4_unlink("many/f7-xxxxxxxxx", false).unwrap();
+        after.ext4_mkdir("many/new").unwrap();
+        let mut left = records(&mut after, "many");
+        let place = files[8].2.end;
+        let new = left.iter().find(|(name, ..)| name == "new").unwrap();
+        assert!(new.2.start < place && place < new.2.end);
+        left.retain(|(.., at)| at.start >= place);
+        assert_eq!(left, files[10..]);
+        let mut script = std::vec![
+            map,
+            (open(gp_many, 0), 3),
+            (one(217, [3, parts[0], 300]), 272),
+            (one(87, [gp_f6, 0, 0]), 0),
+            (one(87, [gp_f7, 0, 0]), 0),
+            (one(83, [gp_made, 0o755, 0]), 0),
+        ];
+        script.extend(list(&left, 300, parts[0] + 272));
+        let ram = run_large(&mut io, &script);
+        let want = [wire(&files[..9]), wire(&left)].concat();
+        assert!(ram[(parts[0] - WINDOW.base) as usize..][..want.len()] == want);
+
+        // A directory that is not on the disk lists the same way.
+        let budget = &mut AllocBudget::unlimited();
+        let (_, block) = linux_virtual_dir("proc/self", budget).unwrap().unwrap();
+        let fixed = block_records(&block, 0);
+        let names: Vec<_> = fixed.iter().map(|(name, ..)| name.as_str()).collect();
+        let want = [
+            ".", "..", "status", "witness", "warden", "labels", "atlas", "mcp", "session",
+        ];
+        assert_eq!(names, want);
+        let mut script = std::vec![map, (open(gp_proc, 0), 3)];
+        script.extend(list(&fixed, 60, parts[0]));
+        script.push(seek(fixed[3].2.end));
+        script.extend(list(&fixed[4..], 300, parts[1]));
+        let ram = run_large(&mut SimLoadedIo::new(os_rel), &script);
+        for (part, entries) in parts.into_iter().zip([&fixed[..], &fixed[4..]]) {
+            let want = wire(entries);
+            assert!(ram[(part - WINDOW.base) as usize..][..want.len()] == want);
+        }
+
+        // One that is gone has no entries: ENOENT, says getdents(2). A name
+        // that a listing shows and this kernel does not take is not missing,
+        // and neither is a file in a directory that it cannot read in full.
+        // The log gets the first gap of each kind.
+        let [invalid, broken, missing] = [LINUX_EINVAL, LINUX_EIO, LINUX_ENOENT].map(refused);
+        let mut io = many();
+        run_large(
+            &mut io,
+            &[
+                (one(83, [gp_dir, 0o755, 0]), 0),
+                (open(gp_dir, 0), 3),
+                (one(84, [gp_dir, 0, 0]), 0),
+                (one(217, [3, gb_in, 300]), missing),
+                (open(gp_none, 0), missing),
+                (open(gp_space, 0), invalid),
+                (open(gp_space, create), invalid),
+                (access(gp_space, 0), invalid),
+                (one(83, [gp_space, 0o755, 0]), invalid),
+                (one(87, [gp_space, 0, 0]), invalid),
+                (rename(gp_none, gp_space), invalid),
+                (chmod(gp_space, 0o600), invalid),
+                (open(gp_long, 0), invalid),
+                (access(gp_long, 0), invalid),
+            ],
+        );
+        patch_inode(&mut io, "many", |inode| {
+            ext4_put_u32(inode, 32, EXT4_EXTENTS_FL | EXT4_INDEX_FL);
+        });
+        run_large(
+            &mut io,
+            &[
+                (access(gp_many, 0), 0),
+                (open(gp_many, 0), broken),
+                (open(gp_none, 0), broken),
+                (open(gp_none, create), broken),
+                (access(gp_none, 0), broken),
+                (one(83, [gp_none, 0o755, 0]), broken),
+                (one(84, [gp_many, 0, 0]), broken),
+                (rename(gp_old5, gp_none), broken),
+                (rename(gp_none, gp_old5), broken),
+            ],
+        );
+        let mut log = [0u8; 3072];
+        let (_, used) = io.witness_read(&mut log).unwrap();
+        let log = core::str::from_utf8(&log[..used]).unwrap();
+        let gaps: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.split_once(" kind=linux_gap ")?.1.split_once(" hash="))
+            .map(|(gap, _)| gap)
+            .collect();
+        assert_eq!(
+            gaps,
+            [
+                "dec=DENY out=22 target=many/a_b",
+                "dec=DENY out=5 target=many"
+            ],
+            "{log}"
+        );
 
         // Nothing is left of a file once the last descriptor for it closes, or
         // if there was no number for one.

@@ -29,6 +29,46 @@ fn own_file() -> std::io::Result<String> {
     ))
 }
 
+/// A directory of 200 names, each for a file that holds the number the name
+/// begins with, or that number less 100, and of longer names. Three files are
+/// read and removed while the rest is still to be listed. The others stay, and
+/// with them the directory (`fos-9xdjs.3`).
+fn many_files() -> std::io::Result<String> {
+    let dir = std::path::Path::new("/data/many");
+    let (mut names, mut long, mut right) = (Vec::new(), Vec::new(), 0);
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.len() > 64 {
+            long.push(name.len());
+            continue;
+        }
+        let number = name[..3].parse::<usize>().unwrap_or(usize::MAX);
+        if matches!(number, 50 | 60 | 150) {
+            let path = dir.join(&name);
+            let held = std::fs::read_to_string(&path)?;
+            right += usize::from(held.parse() == Ok(number % 100));
+            std::fs::remove_file(&path)?;
+        }
+        names.push(name);
+    }
+    names.sort();
+    let all = (0..200)
+        .map(|i| format!("{i:03}{}", "-".repeat(40)))
+        .eq(names);
+    let mut still = 0;
+    for entry in std::fs::read_dir(dir)? {
+        entry?;
+        still += 1;
+    }
+    let rmdir = match std::fs::remove_dir(dir) {
+        Ok(()) => "none".to_string(),
+        Err(error) => error.kind().to_string(),
+    };
+    Ok(format!(
+        "all={all} right={right} long={long:?} still={still} rmdir={rmdir:?}"
+    ))
+}
+
 /// What the one service in reach answers, in two parts, to an upload that it
 /// is slow to read. It says when it has it all, and times how long this side
 /// then sleeps before it ends its half of the stream. Nobody listens on the
@@ -200,6 +240,15 @@ fn child() -> std::io::Result<()> {
     out.flush()
 }
 
+/// Print what a part of the program found, and say whether it worked.
+fn part(name: &str, found: std::io::Result<String>) -> bool {
+    match &found {
+        Ok(text) => println!("{name}: {text}"),
+        Err(error) => println!("{name}: {error}"),
+    }
+    found.is_ok()
+}
+
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("child") => return ExitCode::from(if child().is_ok() { 7 } else { 8 }),
@@ -213,6 +262,13 @@ fn main() -> ExitCode {
         Some("work") => {
             print!("{}", work());
             return ExitCode::SUCCESS;
+        }
+        // The other half, for another guest: one alone takes too long on a
+        // busy host.
+        Some("files") => {
+            let files = part("many files", many_files());
+            let time = part("naps", naps()) & part("busy", busy());
+            return ExitCode::from(u8::from(!(files && time)));
         }
         _ => {}
     }
@@ -232,33 +288,10 @@ fn main() -> ExitCode {
     println!("heap sum={sum} monotonic={}", Instant::now() >= begun);
     let (large, fresh) = large();
     println!("big: {large}");
-    let own = own_file();
-    match &own {
-        Ok(text) => println!("own file: {text}"),
-        Err(error) => println!("own file: {error}"),
-    }
-    let tcp = tcp();
-    match &tcp {
-        Ok(text) => println!("tcp: {text}"),
-        Err(error) => println!("tcp: {error}"),
-    }
-    let children = children();
-    match &children {
-        Ok(text) => println!("children: {text}"),
-        Err(error) => println!("children: {error}"),
-    }
-    let naps = naps();
-    match &naps {
-        Ok(text) => println!("naps: {text}"),
-        Err(error) => println!("naps: {error}"),
-    }
-    let busy = busy();
-    match &busy {
-        Ok(text) => println!("busy: {text}"),
-        Err(error) => println!("busy: {error}"),
-    }
-    let done = own.is_ok() && tcp.is_ok() && children.is_ok() && naps.is_ok() && busy.is_ok();
-    if sum == 134_209_536 && counts.len() == 5 && fresh && done {
+    let own = part("own file", own_file());
+    let tcp = part("tcp", tcp());
+    let children = part("children", children());
+    if sum == 134_209_536 && counts.len() == 5 && fresh && own && tcp && children {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

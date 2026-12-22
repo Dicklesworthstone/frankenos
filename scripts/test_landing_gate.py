@@ -1888,9 +1888,9 @@ class Landing(unittest.TestCase):
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
         key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
                f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger 116 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger 118 {key} UnledgeredUnsafeSite"))
         self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", "row=116", f"key={key}",
+            "status=failed", "group=UnsafeLedger", "row=118", f"key={key}",
             "reason=UnledgeredUnsafeSite",
         )))
 
@@ -2939,8 +2939,10 @@ class Landing(unittest.TestCase):
                  ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")),
                  ("fixture-root", ("loader", "reason=raw_authority")),
                  ("impostor-root", ("loader", "reason=raw_authority")))
-        linux = (("dev-linux", None), ("dev-linux-code", ("ready", "reason=loaded_digest")),
-                 ("dev-linux-short", ("ready", "reason=loaded_elf")), ("linux-withheld", None))
+        linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-code", ("ready", "reason=loaded_digest")),
+                 ("dev-linux-short", ("ready", "reason=loaded_elf")),
+                 ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
+                 ("dev-linux-64bit", ("ready", "reason=ext4_64bit")), ("linux-withheld", None))
         self.assertEqual(gate.frame.REL_CASES, cases)
         self.assertEqual(test_rel01_e2e.PROGRAM_CASES, tuple(case for case, _ in linux))
         self.assertEqual({case: ("ready", "reason=" + reason)
@@ -2990,8 +2992,8 @@ class Landing(unittest.TestCase):
             impostors = [test_rel01_e2e.authority_signer("impostor-root", scratch / name) for name in "ab"]
             self.assertEqual(fixture[1], pinned)
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
-            for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-code",
-                         "dev-linux-short"):
+            for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-files",
+                         "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
             for case in ("clean-1", "journal-mac", "raw-selector", "linux-withheld"):
@@ -3035,8 +3037,9 @@ class Landing(unittest.TestCase):
                 struct.pack_into("<Q", image, 64 + 56 * index + 40, size)
             self.assertEqual(test_rel01_e2e.program_facts(bytes(image)),
                              f"pages={pages} yields=0 status=0 personality=linux ok")
-            self.assertTrue(re.fullmatch(gate.frame.REL_PROC["dev-linux"],
-                                         test_rel01_e2e.program_facts(bytes(image))))
+            for case in test_rel01_e2e.PROGRAM_RUNS:
+                self.assertTrue(re.fullmatch(gate.frame.REL_PROC[case],
+                                             test_rel01_e2e.program_facts(bytes(image))))
         # The data volume is read back by walking it, not by where the writer put things.
         content = os.urandom(9000)
         volume = test_rel01_e2e.ext4_volume(40, "bin/hello", content)
@@ -3066,6 +3069,50 @@ class Landing(unittest.TestCase):
         for blocks, data in ((16, content), (40, b"")):
             with self.assertRaises(ValueError):
                 test_rel01_e2e.ext4_volume(blocks, "bin/hello", data)
+        # fos-9xdjs.3: the same with a directory of three blocks, and what is left once the program has
+        # removed three names: the others, and one file less, with its inode and block.
+        many = test_rel01_e2e.MANY
+        kept = {name: file for name, file in many.items() if name[:3] not in ("050", "060", "150")}
+        self.assertEqual((len(many), len(kept), set(many.values()) - set(kept.values())), (202, 199, {50}))
+        disk = bytearray(64 * 512)
+        disk[512:520] = b"EFI PART"
+        struct.pack_into("<QII", disk, 512 + 72, 2, 2, 128)
+        for at, kind, lba in ((1024, test_frm02_e2e.ESP_TYPE, 32), (1024 + 128, test_frm02_e2e.DATA_TYPE, 56)):
+            struct.pack_into("<16s16xQQ", disk, at, kind, lba, lba + 1)
+        disk[64 * 512:] = test_rel01_e2e.ext4_volume(140, "bin/hello", content, many)
+        for data, names, spare in ((bytes(disk), many, (19, 14)),
+                                   (test_rel01_e2e.emptied(bytes(disk)), kept, (20, 15))):
+            volume = data[64 * 512:]
+
+            def inode(number):
+                raw = volume[inode_table * 4096 + (number - 1) * 256:][:256]
+                size, links, block = (struct.unpack_from(form, raw, at)[0] for form, at in (("<I", 4), ("<H", 26), ("<I", 60)))
+                return links, volume[block * 4096:][:size]
+
+            def entries(number):
+                links, raw = inode(number)
+                found, at = [], 0
+                while at < len(raw):
+                    target, length, size, kind = struct.unpack_from("<IHBB", raw, at)
+                    self.assertTrue(8 + size <= length <= 4096 - at % 4096)
+                    if target:
+                        found.append((raw[at + 8:at + 8 + size].decode(), kind, target))
+                    at += length
+                self.assertEqual(links, sum(kind == 2 for _, kind, _ in found))
+                return found
+
+            top = entries(2)
+            self.assertEqual([entry[:2] for entry in top], [(".", 2), ("..", 2), ("bin", 2), ("many", 2)])
+            found = entries(top[3][2])
+            self.assertEqual([(name, kind) for name, kind, _ in found[2:]], [(name, 1) for name in names])
+            self.assertEqual(len(inode(top[3][2])[1]), 3 * 4096)
+            for name, _, number in found[2:]:
+                links = [*names.values()].count(names[name])
+                self.assertEqual(inode(number), (links, b"%03d" % names[name]))
+            free = [8 * 4096 - sum(byte.bit_count() for byte in volume[at * 4096:][:4096]) for at in (2, 3)]
+            self.assertEqual(free, list(struct.unpack_from("<II", volume, 1024 + 12)))
+            self.assertEqual(free, list(struct.unpack_from("<HH", volume, 4096 + 12)))
+            self.assertEqual(free, list(spare))
         self.assertEqual(set(gate.frame.REL_LANES.values()), {"x86_64", "aarch64"})
 
         # The loader is read back from the generated disk's FAT16 ESP, not taken from the input.
@@ -3150,9 +3197,9 @@ class Landing(unittest.TestCase):
                                 f"sha256={program_sha} ok")
                 exits = {"dev-root-init": "pages=335 yields=0 status=6 ok",
                          "dev-served": "pages=35 yields=4 status=0 ok",
-                         "dev-served-bad": "pages=35 yields=2 status=6 ok",
-                         "dev-linux": "pages=465 yields=0 status=0 personality=linux ok"}.get(
-                    case, "pages=335 yields=2 status=0 ok")
+                         "dev-served-bad": "pages=35 yields=2 status=6 ok"}.get(
+                    case, "pages=465 yields=0 status=0 personality=linux ok" if case in test_rel01_e2e.PROGRAM_RUNS
+                    else "pages=335 yields=2 status=0 ok")
                 proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {exits}"] if case in gate.frame.REL_PROC else []
                 rows.append(dict(
                     run=run, tree="a", arch=arch, case=case, step=step, attempt=attempt, embedding="Native",
@@ -3260,7 +3307,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 17)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 20)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -3287,7 +3334,7 @@ class Landing(unittest.TestCase):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
                                                       built), verdict)
                 # Without the dev cases, or with either one validated instead of executed, it fails.
-                for kept in (9, 11, 13, 16):
+                for kept in (9, 11, 13, 14, 17, 19):
                     self.assertEqual(gate.rel_verdict(log_of(rows[:kept]), 0, manifest, arch, efi_sha, builder,
                                                       gate.PASS, program_sha), gate.FAIL)
                 for step, damaged in (
@@ -3315,11 +3362,19 @@ class Landing(unittest.TestCase):
                     (14, rows[13] | dict(proc_lines=[rows[13]["proc_lines"][0].replace("status=0", "status=1")])),
                     (14, rows[13] | dict(proc_lines=[rows[13]["proc_lines"][0].replace(" personality=linux", "")])),
                     (14, rows[13] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
-                    (15, rows[14] | dict(marker_lines=rows[15]["marker_lines"])),
-                    (16, rows[15] | dict(slot_lines=[])),
-                    (17, rows[16] | dict(proc_lines=[])),
-                    (17, rows[16] | dict(slot_lines=[rows[16]["slot_lines"][0].replace(
+                    # The program's other half: a nonzero exit, no exit, and a refusal.
+                    (15, rows[14] | dict(proc_lines=[rows[14]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (15, rows[14] | dict(proc_lines=[])),
+                    (15, rows[14] | dict(marker_lines=rows[15]["marker_lines"], proc_lines=[])),
+                    (16, rows[15] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
+                    (16, rows[15] | dict(marker_lines=rows[16]["marker_lines"])),
+                    (17, rows[16] | dict(slot_lines=[])),
+                    # A volume refused for another feature than it has, and one whose program ran.
+                    (18, rows[17] | dict(marker_lines=rows[18]["marker_lines"])),
+                    (19, rows[18] | dict(marker_lines=rows[17]["marker_lines"])),
+                    (19, rows[18] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
+                    (20, rows[19] | dict(proc_lines=[])),
+                    (20, rows[19] | dict(slot_lines=[rows[19]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)

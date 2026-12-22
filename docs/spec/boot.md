@@ -219,13 +219,37 @@ of the file. Each refusal ends at ready:
   segment past the end of the file;
 - `reason=loaded_span`: linked at an address outside the [fixed
   window](trap-and-user.md#a-program-linked-at-a-fixed-address);
-- `reason=loaded_digest`: any byte differs from the pinned file.
+- `reason=loaded_digest`: any byte differs from the pinned file;
+- `reason=ext4_<feature>`: the volume needs a feature that the kernel does
+  not implement.
+
+The kernel uses an ext4 volume only if its incompatible features are exactly
+`filetype` and `extents` and it has no journal (`fos-7tr81.1`). Any other is
+refused before the first write, and a Linux program gets `EIO` for its files.
+A volume with a read-only compatible feature other than `large_file` can be
+read, and every change to it fails with `EROFS`. `ffsd` opens exactly the
+volumes that the kernel would write; both are tested against
+`crates/services/ffsd/tests/ext4_features.txt`.
+
+A directory is read in full or not at all (`fos-9xdjs.3`). Lookup, create,
+rename and remove look at every block, and `getdents64` reads the disk as the
+program asks. The position of an open directory is a byte offset in it: `d_off`
+is the offset after a record, and `lseek` takes it back. Each call begins with
+the first record that starts at or after the position, so changes between calls
+neither repeat nor hide another name. A directory does not grow: a new name
+that fits in none of its blocks fails with `ENOSPC`. One with a hash index, more
+than four extents, a hole or a damaged record fails with `EIO` in every call
+that needs its names, and does not open. A path the kernel does not take
+fails with `EINVAL`, not `ENOENT`; below `/data` that is one of more than 64
+bytes or four levels, or with other characters than letters, digits, `.`, `_`
+and `-`. The first refusal of either kind in a program's life leaves a
+`linux_gap` record (kind 16) with the errno and the path in the audit log.
 
 The program always runs under the Linux personality. A second line,
 `FOS_SLOT:program arch=<isa> attempt=<attempt> path=<path> sha256=<digest>
 ok`, names the file that the verified slot pins; the `FOS_PROC:exit` line is
 what shows that it ran. REL.01 builds `examples/linux_hello.rs`, which uses
-only the standard library, for `<isa>-unknown-linux-musl` and plans four
+only the standard library, for `<isa>-unknown-linux-musl` and plans five
 disks:
 - a granted one that runs it to exit 0 with exactly the expected output. It
   also talks TCP to the one service that QEMU's closed network holds for this
@@ -235,6 +259,12 @@ disks:
   more than 2 MiB of numbers, and it makes a heap of more than 2 MiB from
   them, which must come all zero, then a second after it gives the first
   back (`fos-1njuo`);
+- a granted one that runs its other half, because a guest that says nothing on
+  the serial line for 20 seconds has failed. It
+  lists a directory of three blocks with 202 names, and reads and removes three
+  files on the way; the other names stay, and so does the directory
+  (`fos-9xdjs.3`). The disk must then hold exactly that. It also sleeps while
+  its children sleep or compute;
 - one with a byte of its code inverted;
 - one with half of the file;
 - an ungranted one, where the linked program runs instead.

@@ -189,6 +189,7 @@ ISOLATED = {
             "tests/lab09.rs": ("test", "lab09", "lab09"),
             "tests/lab09_e2e.rs": ("test", "lab09_e2e", "lab09_e2e"),
             "tests/frm18_lab.rs": ("test", "frm18_lab", "frm18_lab"),
+            "tests/frm04_lab.rs": ("test", "frm04_lab", "frm04_lab"),
             "tests/nuc21_lab.rs": ("test", "nuc21_lab", "nuc21_lab"),
         },
         cases={
@@ -210,6 +211,11 @@ ISOLATED = {
                 "fos_xvq_pubcell_histories_linearize_under_lab_schedules",
                 "fos_xvq_mpsc_inbox_histories_meet_claim_order_fifo_under_lab_schedules",
                 "fos_xvq_epoch_readers_never_observe_a_reclaimed_node_under_lab_schedules",
+            ],
+            "frm04_lab": [
+                "fos_gmu0o_8_exhaustive_small_case_4_frames_2_cpus_symmetry_reduced",
+                "fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m",
+                "fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught",
             ],
             "nuc21_lab": [
                 "fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules",
@@ -281,12 +287,17 @@ ISOLATED = {
     "fos-frame-sync": dict(
         root="frame/fos-frame-sync",
         targets={
-            "src/lib.rs": ("lib", "fos_frame_sync", None),
+            "src/lib.rs": ("lib", "fos_frame_sync", "fos-frame-sync"),
             "src/main.rs": ("bin", "fos-frame-sync", None),
             "tests/frm18.rs": ("test", "frm18", "frm18"),
             "tests/frm18_e2e.rs": ("test", "frm18_e2e", "frm18_e2e"),
         },
         cases={
+            "fos-frame-sync": [
+                "irq_spinlock_tests::irq_spinlock_enforces_locking_spec_hierarchy_and_catches_unmasked_irq",
+                "irq_spinlock_tests::irq_spinlock_masks_and_restores_nested_irq_state",
+                "irq_spinlock_tests::irq_spinlock_valid_inside_irq_handler_and_preserves_outer_mask",
+            ],
             "frm18": [
                 "fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation",
                 "fos_e4g_irq_safe_locks_nested_delivery_and_nmi_controls",
@@ -433,6 +444,7 @@ ISOLATED = {
                 "fos_5f7m_leaks_are_reported_and_a_closed_region_stays_closed",
                 "fos_we21_closing_refuses_new_guests_and_keeps_each_way_out",
                 "fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
+                "fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
@@ -602,6 +614,7 @@ ISOLATED = {
                 "fos_93u_minimizer_returns_a_one_minimal_failing_input",
                 "fos_8s40_close_with_held_guest_agrees_with_reference_at_both_granules",
                 "fos_we21_guest_transitions_agree_with_reference_and_forged_zeros_are_caught",
+                "fos_gmu0o_9_cancel_severity_eleven_kinds_and_shutdown_during_user_cancel",
             ],
             "refine_e2e": ["refine_e2e_harness_passes_controls"],
         },
@@ -613,8 +626,10 @@ ISOLATED = {
             "tests::carves_one_aligned_user_run_for_good",
             "tests::carves_the_fixed_hole_from_every_free_frame_of_its_runs",
             "tests::carves_spare_runs_and_keeps_half_of_the_pool",
+            "tests::covers_ram_above_512m_and_overflow_extents_with_quarantine_and_locking",
             "tests::holes_exhaustion_and_reuse",
             "tests::refuses_bad_ranges_and_detects_lost_page",
+            "tests::seeded_fault_modes_trigger_detectable_violations",
         ]},
     ),
     "fos-frame-pci": dict(
@@ -772,6 +787,9 @@ ISOLATED = {
                 "nucleus::tests::fos_tm82l_large_files_change_in_place_and_keep_every_byte",
                 "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
                 "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",
+                "nucleus::tests::fos_7tr81_1_a_volume_with_other_features_is_refused_or_only_read",
+                "nucleus::tests::fos_9xdjs_3_every_block_of_a_directory_counts",
+                "nucleus::tests::fos_9xdjs_3_a_directory_that_cannot_be_read_in_full_is_refused",
                 "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
                 "nucleus::pair::tests::a_client_is_served_through_the_route_by_the_ready_run",
                 "nucleus::pair::tests::a_run_stopped_before_the_console_is_told_as_not_performed_and_the_next_serves",
@@ -901,9 +919,28 @@ ISOLATED = {
         },
         cases={
             "hosted-plane": [
+                "bus::approval_tests::fos_zckc7_3_a_cut_before_the_effect_is_an_unknown_outcome",
+                "bus::approval_tests::fos_zckc7_3_a_damaged_record_never_becomes_an_approval",
+                "bus::approval_tests::fos_zckc7_3_a_refused_effect_or_record_costs_nothing",
+                "bus::approval_tests::fos_zckc7_3_an_approval_survives_restarts_and_works_once",
+                "bus::approval_tests::fos_zckc7_3_an_expired_approval_stays_expired",
+                "bus::approval_tests::fos_zckc7_3_an_old_log_opens_without_its_approvals",
+                "bus::approval_tests::fos_zckc7_3_approvals_agree_with_a_small_model",
+                "bus::lease_tests::fos_zckc7_11_a_lease_covers_what_is_below_its_path",
+                "bus::lease_tests::fos_zckc7_11_a_lease_ends_by_itself_and_its_holder_is_too_late",
+                "bus::lease_tests::fos_zckc7_11_a_record_about_another_lease_is_refused",
+                "bus::lease_tests::fos_zckc7_11_a_renewal_moves_the_end_and_keeps_the_token",
+                "bus::lease_tests::fos_zckc7_11_a_swarm_run_stops_at_live_leases_and_passes_ended_ones",
+                "bus::lease_tests::fos_zckc7_9_a_released_lease_is_gone_and_no_number_comes_back",
+                "bus::lease_tests::fos_zckc7_9_an_old_log_opens_and_the_numbers_go_on_above_it",
+                "bus::lease_tests::fos_zckc7_9_both_calls_agree_with_a_small_model",
                 "bus::one_writer_tests::refresh_reloads_only_what_others_changed",
+                "bus::settle_tests::fos_zckc7_13_no_request_and_no_record_costs_a_whole_view",
+                "bus::settle_tests::fos_zckc7_8_each_reply_says_whether_the_change_is_recorded",
+                "bus::settle_tests::fos_zckc7_8_the_plane_starts_after_a_crash_inside_any_last_line",
                 "bus::supervised_exit_tests::observe_real_worker_terminations",
                 "json::tests::decodes_utf16_surrogate_pairs_and_rejects_unpaired_and_leading_zeros",
+                "witness::settle_tests::fos_zckc7_8_a_log_goes_on_after_each_step_fails",
             ],
             "agt08_agt09": [
                 "fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile",
@@ -1028,6 +1065,7 @@ ISOLATED = {
                 "fos_awys_fos_ispp_funded_seal_handoff_compaction_crash_and_e2e_harness",
             ],
             "sto10": [
+                "fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control",
                 "fos_zhab_corpus_alteration_or_removal_detected_before_credit",
                 "fos_iyxc_exhaustive_write_and_flush_cuts_pass_and_omitted_cut_fails",
                 "fos_8het_dishonest_flush_same_device_replica_rejected_vs_independent_replica",
@@ -1385,6 +1423,7 @@ CASES = {
         "release_must_preserve_the_retired_generation",
         "invented_refusals_and_foreign_replies_are_observable",
         "catch_restored_rights_and_a_mutating_refusal",
+        "fos_gmu0o_9_oracle_catches_first_wins_grace_lengthening_and_reserve_cut",
     ],
     "cpu": [
         "seeded_four_cpu_execution_replays_each_boundary_and_deadline",
@@ -1405,6 +1444,10 @@ CASES = {
         "terminal_nmi_abandons_paired_carrier_without_running_drop",
         "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
         "bounded_preemptions_find_the_race_and_false_independence_loses_an_outcome",
+        "pct_priorities_demotions_single_participant_and_early_exit",
+        "pct_spin_wait_finishes_and_turn_limit_is_inconclusive",
+        "pct_small_two_cpu_exhaustive_schedules_and_bound_holds",
+        "pct_unified_scheduler_counts_all_participants_and_replays_mode",
     ],
     "locking": [
         "cursor_reentry_and_reverse_edges_preserve_the_outer_guard",
@@ -1437,6 +1480,7 @@ CASES = {
         "crashpack_never_grants_native_provenance_from_flags_or_generated_bytes",
         "qemu_capture_verifies_identity_restore_position_gaps_and_access_refusal",
         "qemu_minimization_rejects_same_exit_decoy_changed_oracle_and_preserves_smp_gap",
+        "pct_replay_and_python_e2e_mirror_match_rust_choices_byte_for_byte",
     ],
     "fos-reference": ["tests::retire_the_last_generation_instead_of_wrapping_the_slot"],
     "lifetime": [
@@ -1466,6 +1510,7 @@ CASES = {
         "committed_cost_rolls_up_once_and_cancel_stays_in_its_subtree",
         "even_a_zero_cost_reservation_blocks_retirement",
         "upstream_kernel_profile_fixture_replays_on_the_reference_model",
+        "fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace",
     ],
     "divergences": [
         "div_asy_01_forced_finalization_at_trap_boundaries",

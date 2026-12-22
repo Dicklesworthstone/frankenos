@@ -147,11 +147,23 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # otherwise unchanged, that the guest reads from its own ext4 volume. Under the grant it runs and
 # exits 0; with one code byte inverted, or cut in half, it is refused before it starts; without the
 # grant the same slot runs nothing from the volume.
+# fos-7tr81.1: with the intact program, a volume whose features say that its journal has to be replayed,
+# or that it is laid out as today's mkfs.ext4 does by default, is refused and left as it was.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
-PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf"}
-PROGRAM_CASES = ("dev-linux", *PROGRAM_REFUSALS, "linux-withheld")
+VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
+PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
+                    "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
+PROGRAM_CASES = ("dev-linux", "dev-linux-files", *PROGRAM_REFUSALS, "linux-withheld")
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
+# fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
+# These are its names and which file each belongs to: 200 names for 100 files, and in the second block
+# two names of one more file, too long for a path in the guest. Of the names it removes, the last is the
+# first of the third block. One file loses both of its names, and one keeps the other.
+MANY = {name: 100 if name[0] == "n" else int(name[:3]) % 100
+        for name in (*(f"{i:03}".ljust(43, "-") for i in range(100)), "n" * 65, "n" * 255,
+                     *(f"{i:03}".ljust(43, "-") for i in range(100, 200)))}
+MANY_REMOVED = tuple(number.ljust(43, "-") for number in ("050", "060", "150"))
 MAGIC = b"\x7fELF"
 # fos-p3cu: QEMU's network stays closed to the host and the internet, but for one service at the
 # gateway's address. QEMU moves its own to the spare one and starts `tcp_peer` for a connection.
@@ -186,11 +198,12 @@ PROGRAM_OUTPUT = (
     + f'tcp: "{len(TCP_UPLOAD)} bytes slept=1 {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
     + b'slept=1 closed="connection refused" denied="permission denied"\n'
     # fos-tak1: the same file twice as a child, from `posix_spawn` and from `fork`.
-    + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n'
+    + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n')
+FILES_OUTPUT = (b'many files: all=true right=3 long=[65, 255] still=199 rmdir="directory not empty"\n'
     # fos-mgrdz: a nap while a child sleeps. fos-m9w0: the next child is killed in its sleep.
-    + b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n"
+    b"naps: woke first=true child=Some(7) later=true killed=Some(9)\n"
     # fos-3k4gv: a nap while a child computes for ever, then two at work at the same time.
-    + b"busy: woke first=true killed=Some(9) same=[true, true]\n")
+    b"busy: woke first=true killed=Some(9) same=[true, true]\n")
 
 
 def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> list[str]:
@@ -208,15 +221,29 @@ def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> l
 # program's label, raised by what it read from the network. The last is a denial, with its errno.
 TCP_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (10, 1, 0, b"taint=net_raw"),
              (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"))
+# Each file that goes leaves one too, with as much of its name as fits.
+FILES_AUDIT = tuple((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED)
 
 
-def audited(before: bytes) -> bytes:
+class ProgramRun(NamedTuple):
+    args: tuple[str, ...]
+    output: bytes
+    audit: tuple[tuple[int, int, int, bytes], ...]
+
+
+# A guest has one silence of 20 seconds for all that its program does. On a busy host that is too little
+# for everything in the program, so two guests share it.
+PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT),
+                "dev-linux-files": ProgramRun(("files",), FILES_OUTPUT, FILES_AUDIT)}
+
+
+def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
     """The image with exactly those records in the first block of its audit log, which follows the
     genesis block of the WITNESS partition: the block's head, whose hash of what came before is zero,
     and each record chained to the one before by SHA-256."""
     link = bytes(32)
     block = struct.pack("<8sI20x", b"FOSWITS1", 1) + link
-    for number, (kind, decision, outcome, target) in enumerate(TCP_AUDIT, 1):
+    for number, (kind, decision, outcome, target) in enumerate(records, 1):
         body = struct.pack("<8sIHBB16s", b"FOSWIT01", number, kind, decision, outcome, target)
         link = hashlib.sha256(link + body).digest()
         block += body + link
@@ -328,22 +355,53 @@ def program_facts(elf: bytes) -> str:
     return f"pages={pages} yields=0 status=0 personality=linux ok"
 
 
-def ext4_volume(blocks: int, path: str, data: bytes) -> bytes:
-    """A one-group ext4 volume of `blocks` 4 KiB blocks whose only file is `path`: the superblock,
-    its group, both bitmaps and a 128-inode table, then one block for each directory and the file in
-    one extent."""
-    size, inodes, table = 4096, 128, 8
-    names = [b"", *(name.encode("ascii") for name in path.split("/"))]
-    dirs = len(names) - 1
-    first = 4 + table
-    need = -(-len(data) // size)
-    used = first + dirs + need
-    if not need or used > blocks or blocks > 32768:
-        raise ValueError(f"{used} blocks do not fit an ext4 volume of {blocks}")
+def dir_blocks(entries: list[tuple[int, int, str]]) -> bytes:
+    """The blocks of an ext4 directory with these entries: inode, type and name. The last record of
+    each block reaches to its end."""
+    blocks, last = [bytearray()], 0
+    for number, kind, name in entries:
+        length = (8 + len(name) + 3) // 4 * 4
+        if len(blocks[-1]) + length > 4096:
+            struct.pack_into("<H", blocks[-1], last + 4, 4096 - last)
+            blocks.append(bytearray())
+        last = len(blocks[-1])
+        blocks[-1] += struct.pack("<IHBB", number, length, len(name), kind) + name.encode("ascii")
+        blocks[-1] += bytes(last + length - len(blocks[-1]))
+    struct.pack_into("<H", blocks[-1], last + 4, 4096 - last)
+    return b"".join(block.ljust(4096, b"\0") for block in blocks)
+
+
+def ext4_volume(blocks: int, path: str, data: bytes, many: dict[str, int] | None = None) -> bytes:
+    """A one-group ext4 volume of `blocks` 4 KiB blocks with the file `path`: the superblock, its
+    group, both bitmaps and a 128-inode table, then each directory and file in one extent. If given,
+    `many` is one more directory of the root: each name is a link to the file with that number, whose
+    text is the number."""
+    size, inodes, first = 4096, 128, 12
     # The root is inode 2; the rest follow the ten reserved ones.
-    inode = [2, *range(11, 11 + dirs)]
+    nodes, own, parent = [], 2, 2
+    names = path.split("/")
+    for depth, name in enumerate(names):
+        kind, more = 1 if depth == len(names) - 1 else 2, bool(many) and depth == 0
+        entries = [(own, 2, "."), (parent, 2, ".."), (11 + depth, kind, name)]
+        if more:
+            entries.append((11 + len(names), 2, "many"))
+        nodes.append((own, 0o40755, 1 + kind + more, dir_blocks(entries)))
+        own, parent = 11 + depth, own
+    nodes.append((own, 0o100755, 1, data))
+    if many:
+        own += 1
+        links = list(many.values())
+        entries = [(own + 1 + number, 1, name) for name, number in many.items()]
+        nodes.append((own, 0o40755, 2, dir_blocks([(own, 2, "."), (2, 2, ".."), *entries])))
+        for number in range(max(links) + 1):
+            own += 1
+            nodes.append((own, 0o100644, links.count(number), b"%03d" % number))
+    needs = [-(-len(content) // size) for *_, content in nodes]
+    used = first + sum(needs)
+    if not all(needs) or used > blocks or blocks > 32768 or own > inodes:
+        raise ValueError(f"{used} blocks and {own} inodes do not fit an ext4 volume of {blocks} blocks")
     image = bytearray(blocks * size)
-    free_inodes = inodes - 10 - dirs
+    free_inodes, dirs = inodes - own, sum(mode >> 12 == 4 for _, mode, *_ in nodes)
     sb = 1024
     for at, value in ((0, inodes), (4, blocks), (12, blocks - used), (16, free_inodes), (24, 2), (28, 2),
                       (32, 32768), (36, 32768), (40, inodes), (76, 1), (84, 11), (96, 0x42)):
@@ -351,32 +409,62 @@ def ext4_volume(blocks: int, path: str, data: bytes) -> bytes:
     for at, value in ((54, 0xFFFF), (56, 0xEF53), (58, 1), (60, 1), (88, 256)):
         struct.pack_into("<H", image, sb + at, value)
     struct.pack_into("<IIIHHH", image, size, 2, 3, 4, blocks - used, free_inodes, dirs)
-    for block, taken, real in ((2, used, blocks), (3, 10 + dirs, inodes)):
+    for block, taken, real in ((2, used, blocks), (3, own, inodes)):
         for bit in (*range(taken), *range(real, size * 8)):
             image[block * size + bit // 8] |= 1 << bit % 8
-
-    def put_inode(number: int, mode: int, links: int, length: int, block: int, count: int) -> None:
+    for (number, mode, links, content), need in zip(nodes, needs):
         at = 4 * size + (number - 1) * 256
         struct.pack_into("<H", image, at, mode)
-        struct.pack_into("<I", image, at + 4, length)
-        struct.pack_into("<HII", image, at + 26, links, count * 8, 0x80000)
-        struct.pack_into("<HHHHIIHHI", image, at + 40, 0xF30A, 1, 4, 0, 0, 0, count, 0, block)
+        struct.pack_into("<I", image, at + 4, len(content))
+        struct.pack_into("<HII", image, at + 26, links, need * 8, 0x80000)
+        struct.pack_into("<HHHHIIHHI", image, at + 40, 0xF30A, 1, 4, 0, 0, 0, need, 0, first)
         struct.pack_into("<H", image, at + 128, 32)
+        image[first * size:first * size + len(content)] = content
+        first += need
+    return bytes(image)
 
-    for depth in range(dirs):
-        leaf = depth == dirs - 1
-        entries = ((inode[depth], 2, b"."), (inode[max(depth - 1, 0)], 2, b".."),
-                   (inode[depth + 1], 1 if leaf else 2, names[depth + 1]))
-        at = (first + depth) * size
-        end = at + size
-        for index, (number, kind, name) in enumerate(entries):
-            length = end - at if index == 2 else 12
-            struct.pack_into("<IHBB", image, at, number, length, len(name), kind)
-            image[at + 8:at + 8 + len(name)] = name
+
+def emptied(before: bytes) -> bytes:
+    """The image once the program has removed MANY_REMOVED, in their order. A record joins the one
+    before it in its block, and the first of a block loses its inode number. A file with no name left
+    is all zero in the inode table; it and its block are free. Another one has one link less. Nothing
+    else changes."""
+    import test_frm02_e2e as frame
+    size, own = 4096, 12 + PROGRAM_PATH.count("/")
+    volume = (frame.data_volume(before)[0] + 8) * 512
+    image = bytearray(before)
+
+    def block_of(number: int) -> tuple[int, int]:
+        inode = volume + 4 * size + (number - 1) * 256
+        return inode, *struct.unpack_from("<I", before, inode + 60)
+
+    _, first = block_of(own)
+    for start in range(volume + first * size, volume + (first + 3) * size, size):
+        at = last = start
+        while at < start + size:
+            _, length, count = struct.unpack_from("<IHB", before, at)
+            if before[at + 8:at + 8 + count].decode("ascii") not in MANY_REMOVED:
+                last = at
+            elif at == start:
+                struct.pack_into("<I", image, at, 0)
+            else:
+                joined, = struct.unpack_from("<H", image, last + 4)
+                struct.pack_into("<H", image, last + 4, joined + length)
             at += length
-        put_inode(inode[depth], 0o40755, 2 if leaf else 3, size, first + depth, 1)
-    put_inode(inode[-1], 0o100755, 1, len(data), first + dirs, need)
-    image[(first + dirs) * size:(first + dirs) * size + len(data)] = data
+    files = [MANY[name] for name in MANY_REMOVED]
+    gone = {file for file in files if files.count(file) == 2}
+    for file in set(files):
+        number = own + 1 + file
+        inode, block = block_of(number)
+        if file not in gone:
+            struct.pack_into("<H", image, inode + 26, 1)
+            continue
+        image[inode:inode + 256] = bytes(256)
+        for bitmap, bit in ((2, block), (3, number - 1)):
+            image[volume + bitmap * size + bit // 8] &= ~(1 << bit % 8)
+    for form, at in (("<II", 1024 + 12), ("<HH", size + 12)):
+        free = struct.unpack_from(form, before, volume + at)
+        struct.pack_into(form, image, volume + at, *(count + len(gone) for count in free))
     return bytes(image)
 
 
@@ -526,7 +614,7 @@ def linux_observer(event: dict[str, Any], guest: Path) -> milestones.LiveObserve
 
 
 def record_milestones(observer: milestones.LiveObserver, event: dict[str, Any], result: dict[str, Any],
-                      linux: bytes, before: bytes, after: bytes, slots: list[str]) -> None:
+                      linux: bytes, expected: bytes, after: bytes, slots: list[str]) -> None:
     """Consume observations after shutdown, separately from the REL.01 verdict and gate rows."""
     import test_frm02_e2e as frame
     try:
@@ -556,7 +644,7 @@ def record_milestones(observer: milestones.LiveObserver, event: dict[str, Any], 
             "terminal_stop": stop, "terminal_returncode": result["returncode"],
             "proc_marker_ok": matches_isa and (proc is None if result["proc_lines"] or stop == "exit" else None),
             "serial_audit_ok": result["judged"]["verdict"] == "passed" and result["slot_lines"] == slots,
-            "disk_audit_ok": frame.image_divergence(audited(before), after, "program") is None,
+            "disk_audit_ok": frame.image_divergence(expected, after, "program") is None,
             "disk_before_sha256": event["before_sha256"], "disk_after_sha256": event["after_sha256"],
             "tcp_peer_ok": peer_observation(observer.path.parent, binding.binding_digest),
         }
@@ -609,7 +697,8 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
     case = event["case"]
     if console and case != "dev-linux":
         raise ValueError("the console requires a granted Linux disk")
-    path, arguments = ("bin/desk", ("console",)) if console else (PROGRAM_PATH, PROGRAM_ARGS)
+    path, arguments = (("bin/desk", ("console",)) if console else
+                       (PROGRAM_PATH, PROGRAM_RUNS[case].args if case in PROGRAM_RUNS else PROGRAM_ARGS))
     qemu = shutil.which(f"qemu-system-{arch}")
     firmware = frame.lab06.find_edk2_firmware(arch)
     if not qemu or not firmware:
@@ -785,8 +874,11 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         content = {"dev-linux-code": code_defect(linux), "dev-linux-short": linux[:len(linux) // 2]}.get(case, linux)
         start, length, _ = frame.data_volume(before)
         volume_at, volume_blocks = (start + 8) * 512, (length - 8) // 8
-        before = (before[:volume_at] + ext4_volume(volume_blocks, path, content)
-                  + before[volume_at + volume_blocks * 4096:])
+        many = MANY if case == "dev-linux-files" else None
+        volume = bytearray(ext4_volume(volume_blocks, path, content, many))
+        if case in VOLUME_FEATURES:
+            struct.pack_into("<III", volume, 1024 + 92, *VOLUME_FEATURES[case])
+        before = before[:volume_at] + bytes(volume) + before[volume_at + volume_blocks * 4096:]
         guest = root / "program.img"
         with guest.open("xb") as out:
             out.write(before)
@@ -833,8 +925,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     if case in PROGRAM_CASES and case in GRANTED_CASES:
         expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
                              f"sha256={event['program_sha256']} ok")
+    expected = audited(before, PROGRAM_RUNS[case].audit) if case in PROGRAM_RUNS else before
+    if case == "dev-linux-files":
+        expected = emptied(expected)
     if observer is not None:
-        record_milestones(observer, event, result, linux, before, after, expected_slot)
+        record_milestones(observer, event, result, linux, expected, after, expected_slot)
     # A signal this harness did not send means the host stopped QEMU early: the guest was never
     # judged. Running past the deadline is the guest's own failure, kept as observed (fos-h47gg.1),
     # unless the firmware never handed over and the disk is untouched: then no guest ran (fos-zzfwd).
@@ -847,11 +942,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
             return
         why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
-    if case == "dev-linux":
-        printed = result.get("console") or b""
-        if not printed.endswith(PROGRAM_OUTPUT):
+    if case in PROGRAM_RUNS:
+        printed, output = result.get("console") or b"", PROGRAM_RUNS[case].output
+        if not printed.endswith(output):
             raise ValueError(f"program transcript differs: console_bytes={len(printed)}, stages={len(lines)}")
-        result.update(console=printed.removesuffix(PROGRAM_OUTPUT), program_facts=program_facts(linux))
+        result.update(console=printed.removesuffix(output), program_facts=program_facts(linux))
     if case == "dev-root-init":
         # Only the sealed copy fails its own check 6: the loader's embedded program exits 0.
         problem = frame.case_divergence(result, arch, attempt, "loaded",
@@ -876,7 +971,6 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                                         frame.case_inventory(inventory, []), disk)
     if not problem and result["slot_lines"] != expected_slot:
         problem = "wrong or missing raw slot verification marker"
-    expected = audited(before) if case == "dev-linux" else before
     problem = problem or frame.image_divergence(expected, after, event["mode"])
     if problem:
         raise ValueError(problem)
@@ -916,7 +1010,7 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
                      "mode": "refuse" if case in (*RAW_REFUSALS, *AUTHORITY_REFUSALS, "journal-mac")
                      else "loaded" if case in ("dev-root-init", "dev-served-bad") or case in PROGRAM_REFUSALS
                      else "service" if case == "dev-served"
-                     else "program" if case == "dev-linux" else "pass"}
+                     else "program" if case in PROGRAM_RUNS else "pass"}
             events.append(event)
             try:
                 boot_generated(bin_path, images[arch].read_bytes(), event, canary, timeout_s,

@@ -3077,7 +3077,26 @@ fn ext4_corrupt_inode_extent_and_append_fail_closed() {
         "corrupt inode must remain untouched after refused append_file"
     );
 
-    // 5. Superblock UUID derives from real hex bytes after stripping `blake3:` prefix
+    // 5. Of the volumes in the table that the boot kernel tests itself against, only those
+    //    that it would write are opened (`fos-7tr81.1`).
+    let mut rows = [0; 2];
+    for row in include_str!("ext4_features.txt")
+        .lines()
+        .filter(|row| !row.is_empty() && !row.starts_with('#'))
+    {
+        let fields: Vec<&str> = row.split(' ').collect();
+        let mut volume = base_bytes.clone();
+        for (i, field) in fields[..3].iter().enumerate() {
+            let bits = u32::from_str_radix(field.trim_start_matches("0x"), 16).expect("bits");
+            volume[1024 + 92 + 4 * i..][..4].copy_from_slice(&bits.to_le_bytes());
+        }
+        let opened = Ext4Volume::open_bytes(&volume).is_ok();
+        assert_eq!(opened, fields[3] == "read-write", "{row}");
+        rows[usize::from(opened)] += 1;
+    }
+    assert_eq!(rows, [51, 3]);
+
+    // 6. Superblock UUID derives from real hex bytes after stripping `blake3:` prefix
     //    (not the 0xA5 fallback prefix caused by slicing "bl"/"ak"/"e3"/":x").
     let sb_uuid = &base_bytes[1024 + 0x68..1024 + 0x78];
     assert_ne!(

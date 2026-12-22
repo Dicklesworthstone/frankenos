@@ -2275,7 +2275,7 @@ class Lab06UnitTests(unittest.TestCase):
                     result.update(returncode=-9)
                 native = dict(events=[event], builder_sha256="0" * 64)
                 prior = rel.gate_rows(native, b.tree)
-                rel.record_milestones(observer, event, result, linux, before, after, ["verified"])
+                rel.record_milestones(observer, event, result, linux, rel.audited(before), after, ["verified"])
                 self.assertEqual(rel.gate_rows(native, b.tree), prior)
                 diag = event["milestones"]
                 self.assertEqual(json.loads((root / "milestones.json").read_text()), diag)
