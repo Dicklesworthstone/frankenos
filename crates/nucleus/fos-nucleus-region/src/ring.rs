@@ -207,12 +207,29 @@ pub enum CqeStatus {
     InvalidOperand,
 }
 
+/// Typed per-entry rejection or cascade reason (`RING_FULL` is intentionally NOT representable as a CQE!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CqeError {
+    RevokedDelegationSlot,
+    RightsExceedBinding,
+    LabelFlowDenied,
+    InvalidBufferSlot,
+    StaleBufferGeneration,
+    BufferInUseByReader,
+    InvalidCredits,
+    StaleOperation,
+    InvalidCancelTarget,
+    IncompleteLinkChain,
+    LinkedExit,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cqe {
     pub user_data: u64,
     pub op_id: Option<OpId>,
     pub sq_seq: u32,
     pub status: CqeStatus,
+    pub error: Option<CqeError>,
     pub flags: u32,
     pub value: u64,
     pub progress_seq: u32,
@@ -276,10 +293,9 @@ pub struct RegBufSlot {
 enum OpLifecycle {
     WaitingLink,
     Active,
-    Terminal(CqeStatus),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct OpRecord {
     id: OpId,
     generation: u64,
@@ -291,18 +307,40 @@ struct OpRecord {
     credits_granted: u32,
     credits_remaining: u32,
     progress_emitted: u32,
-    terminal_emitted: bool,
-    terminal_count: u32,
     pre_cancelled: bool,
     dispatched: bool,
-    linked_next: Option<OpId>,
+    admission_error: Option<(CqeStatus, CqeError)>,
+    linked_next: Option<(usize, OpId)>,
     lifecycle: OpLifecycle,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PreCancelEntry {
-    sq_seq: u32,
-    consumed: bool,
+struct RetiredOpMeta {
+    id: OpId,
+    generation: u64,
+    effective_region: RegionId,
+    credits_remaining: u32,
+    dispatched: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpSlot {
+    /// Monotonically increasing slot generation (starts at 1, increments on every retirement,
+    /// and never resets on slot reuse).
+    generation: u64,
+    live: Option<OpRecord>,
+    last_retired: Option<RetiredOpMeta>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChainSlotPlan {
+    slot_idx: usize,
+    op_id: OpId,
+    seq: u32,
+    sqe: Sqe,
+    effective_region: RegionId,
+    was_pre_cancelled: bool,
+    admission_error: Option<(CqeStatus, CqeError)>,
 }
 
 /// Pure modular distance on `u32` ring indices (Kani/wraparound verified: handles `u32::MAX` wrap!).
@@ -316,6 +354,9 @@ pub const fn ring_slot(seq: u32, capacity: u32) -> usize {
 }
 
 /// `NUC.08 G1` Kernel Completion Ring runtime (`§10.3`, `§A.5`, `FOS-INV-28`).
+///
+/// Uses fixed-capacity preallocated storage (`sq_capacity` / `cq_capacity`) so submission and
+/// completion run in constant memory with zero heap allocations after `try_new`.
 pub struct CompletionRing {
     layout: RingPageLayout,
     header: KernelHeaderPage,
@@ -329,10 +370,20 @@ pub struct CompletionRing {
     kernel_cq_head: u32,
     /// Reserved terminal CQE slots (1 per admitted non-terminal op).
     reserved_terminal_cqes: usize,
-    /// Kernel-owned admitted operations ledger.
-    ops: FallibleVec<OpRecord>,
-    /// Pre-consumption cancellation requests for published-but-unconsumed SQ positions (`fos-hfgw`).
-    pre_cancels: FallibleVec<PreCancelEntry>,
+    /// Fixed-capacity (`cq_capacity`) active-operation slot table with monotonic per-slot generations.
+    op_slots: FallibleVec<OpSlot>,
+    /// Rotating cursor for `O(1)` amortized free-slot allocation in `op_slots`.
+    alloc_cursor: usize,
+    /// Monotonically increasing operation identifier assigned per consumed SQE.
+    next_op_id: usize,
+    /// Preallocated per-SQ-position pre-consumption cancellation cells (`sq_capacity`, `§10.3`).
+    pre_cancel_cells: FallibleVec<Option<u32>>,
+    /// Preallocated private SQE snapshot buffer (`sq_capacity`) for zero-alloc single-copy TOCTOU capture.
+    sq_snapshot: FallibleVec<(u32, Sqe)>,
+    /// Preallocated per-chain admission planning buffer (`sq_capacity`).
+    chain_scratch: FallibleVec<ChainSlotPlan>,
+    /// Preallocated per-chain duplicate-buffer tracker (`sq_capacity`).
+    chain_buf_scratch: FallibleVec<usize>,
     /// Registered buffer slots (`fos-71r7`).
     reg_bufs: FallibleVec<RegBufSlot>,
     /// Pre-delegated `Cx` slots referenced by `SQE_FLAG_EXPLICIT_CX` (`fos-r83j`).
@@ -342,8 +393,12 @@ pub struct CompletionRing {
     /// DEC-53 shared-ring upgrade handshake state (`fos-r83j`).
     shared_upgrade_a: Option<SharedRingUpgradeRequest>,
     shared_upgrade_installed: bool,
-    /// Full append-only completion history for independent `FOS-INV-28` oracle verification.
-    cqe_history: FallibleVec<Cqe>,
+    /// Constant-memory completion and admission counters for `FOS-INV-28` conservation.
+    total_sq_consumed: u64,
+    total_ops_admitted: u64,
+    total_cqes_emitted: u64,
+    total_terminal_cqes: u64,
+    total_progress_cqes: u64,
     now_ns: u64,
     closed: bool,
 }
@@ -368,28 +423,83 @@ impl CompletionRing {
         {
             return Err(RingError::InvalidCapacity);
         }
-        let mut sq_slots = FallibleVec::try_with_capacity(sq_capacity as usize, budget)
-            .map_err(|_| RingError::OutOfMemory)?;
-        for _ in 0..sq_capacity {
+        let sq_cap = sq_capacity as usize;
+        let cq_cap = cq_capacity as usize;
+
+        let mut sq_slots =
+            FallibleVec::try_with_capacity(sq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..sq_cap {
             sq_slots
                 .try_push(Sqe::nop(0, 0), budget)
                 .map_err(|_| RingError::OutOfMemory)?;
         }
-        let mut cq_slots = FallibleVec::try_with_capacity(cq_capacity as usize, budget)
-            .map_err(|_| RingError::OutOfMemory)?;
+        let mut cq_slots =
+            FallibleVec::try_with_capacity(cq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
         let zero_cqe = Cqe {
             user_data: 0,
             op_id: None,
             sq_seq: 0,
             status: CqeStatus::Ok,
+            error: None,
             flags: 0,
             value: 0,
             progress_seq: 0,
             completed_on_cpu: 0,
         };
-        for _ in 0..cq_capacity {
+        for _ in 0..cq_cap {
             cq_slots
                 .try_push(zero_cqe, budget)
+                .map_err(|_| RingError::OutOfMemory)?;
+        }
+        let mut op_slots =
+            FallibleVec::try_with_capacity(cq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..cq_cap {
+            op_slots
+                .try_push(
+                    OpSlot {
+                        generation: 1,
+                        live: None,
+                        last_retired: None,
+                    },
+                    budget,
+                )
+                .map_err(|_| RingError::OutOfMemory)?;
+        }
+        let mut pre_cancel_cells =
+            FallibleVec::try_with_capacity(sq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..sq_cap {
+            pre_cancel_cells
+                .try_push(None, budget)
+                .map_err(|_| RingError::OutOfMemory)?;
+        }
+        let mut sq_snapshot =
+            FallibleVec::try_with_capacity(sq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..sq_cap {
+            sq_snapshot
+                .try_push((0, Sqe::nop(0, 0)), budget)
+                .map_err(|_| RingError::OutOfMemory)?;
+        }
+        let default_plan = ChainSlotPlan {
+            slot_idx: 0,
+            op_id: OpId(0),
+            seq: 0,
+            sqe: Sqe::nop(0, 0),
+            effective_region: 0,
+            was_pre_cancelled: false,
+            admission_error: None,
+        };
+        let mut chain_scratch =
+            FallibleVec::try_with_capacity(sq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..sq_cap {
+            chain_scratch
+                .try_push(default_plan, budget)
+                .map_err(|_| RingError::OutOfMemory)?;
+        }
+        let mut chain_buf_scratch =
+            FallibleVec::try_with_capacity(sq_cap, budget).map_err(|_| RingError::OutOfMemory)?;
+        for _ in 0..sq_cap {
+            chain_buf_scratch
+                .try_push(0, budget)
                 .map_err(|_| RingError::OutOfMemory)?;
         }
 
@@ -415,14 +525,23 @@ impl CompletionRing {
             cq_slots,
             kernel_cq_head: initial_index_base,
             reserved_terminal_cqes: 0,
-            ops: FallibleVec::new(),
-            pre_cancels: FallibleVec::new(),
+            op_slots,
+            alloc_cursor: 0,
+            next_op_id: 0,
+            pre_cancel_cells,
+            sq_snapshot,
+            chain_scratch,
+            chain_buf_scratch,
             reg_bufs: FallibleVec::new(),
             delegated_slots: FallibleVec::new(),
             polling_binding: None,
             shared_upgrade_a: None,
             shared_upgrade_installed: false,
-            cqe_history: FallibleVec::new(),
+            total_sq_consumed: 0,
+            total_ops_admitted: 0,
+            total_cqes_emitted: 0,
+            total_terminal_cqes: 0,
+            total_progress_cqes: 0,
             now_ns: 0,
             closed: false,
         })
@@ -454,44 +573,116 @@ impl CompletionRing {
             .saturating_sub(self.reserved_terminal_cqes)
     }
 
-    pub fn cqe_history(&self) -> &[Cqe] {
-        self.cqe_history.as_slice()
+    pub fn total_ops_admitted(&self) -> u64 {
+        self.total_ops_admitted
+    }
+
+    pub fn total_cqes_emitted(&self) -> u64 {
+        self.total_cqes_emitted
+    }
+
+    pub fn total_terminal_cqes(&self) -> u64 {
+        self.total_terminal_cqes
+    }
+
+    pub fn total_progress_cqes(&self) -> u64 {
+        self.total_progress_cqes
+    }
+
+    pub fn op_table_capacity(&self) -> usize {
+        self.op_slots.capacity()
+    }
+
+    /// Total heap bytes reserved by this ring's internal storage (constant across submissions and
+    /// completions once buffers/delegations are registered).
+    pub fn allocated_bytes(&self) -> usize {
+        use core::mem::size_of;
+        self.sq_slots.capacity() * size_of::<Sqe>()
+            + self.cq_slots.capacity() * size_of::<Cqe>()
+            + self.op_slots.capacity() * size_of::<OpSlot>()
+            + self.pre_cancel_cells.capacity() * size_of::<Option<u32>>()
+            + self.sq_snapshot.capacity() * size_of::<(u32, Sqe)>()
+            + self.chain_scratch.capacity() * size_of::<ChainSlotPlan>()
+            + self.chain_buf_scratch.capacity() * size_of::<usize>()
+            + self.reg_bufs.capacity() * size_of::<RegBufSlot>()
+            + self.delegated_slots.capacity() * size_of::<DelegatedCxSlot>()
+    }
+
+    fn find_live_op_slot(&self, op_id: OpId) -> Option<usize> {
+        let mask = (self.header.cq_capacity - 1) as usize;
+        let fast = op_id.0 & mask;
+        if let Some(slot) = self.op_slots.as_slice().get(fast)
+            && slot.live.as_ref().is_some_and(|op| op.id == op_id)
+        {
+            return Some(fast);
+        }
+        self.op_slots
+            .as_slice()
+            .iter()
+            .position(|slot| slot.live.as_ref().is_some_and(|op| op.id == op_id))
+    }
+
+    fn find_retired_op_meta(&self, op_id: OpId) -> Option<RetiredOpMeta> {
+        let mask = (self.header.cq_capacity - 1) as usize;
+        let fast = op_id.0 & mask;
+        if let Some(slot) = self.op_slots.as_slice().get(fast)
+            && let Some(meta) = slot.last_retired
+            && meta.id == op_id
+        {
+            return Some(meta);
+        }
+        self.op_slots
+            .as_slice()
+            .iter()
+            .find_map(|slot| slot.last_retired.filter(|m| m.id == op_id))
     }
 
     pub fn op_dispatched(&self, op_id: OpId) -> Result<bool, RingError> {
-        let rec = self
-            .ops
-            .as_slice()
-            .get(op_id.0)
-            .ok_or(RingError::StaleOperation)?;
-        Ok(rec.dispatched)
+        if let Some(idx) = self.find_live_op_slot(op_id)
+            && let Some(rec) = self.op_slots.as_slice()[idx].live.as_ref()
+        {
+            return Ok(rec.dispatched);
+        }
+        if let Some(meta) = self.find_retired_op_meta(op_id) {
+            return Ok(meta.dispatched);
+        }
+        Err(RingError::StaleOperation)
     }
 
     pub fn op_generation(&self, op_id: OpId) -> Result<u64, RingError> {
-        let rec = self
-            .ops
-            .as_slice()
-            .get(op_id.0)
-            .ok_or(RingError::StaleOperation)?;
-        Ok(rec.generation)
+        if let Some(idx) = self.find_live_op_slot(op_id)
+            && let Some(rec) = self.op_slots.as_slice()[idx].live.as_ref()
+        {
+            return Ok(rec.generation);
+        }
+        if let Some(meta) = self.find_retired_op_meta(op_id) {
+            return Ok(meta.generation);
+        }
+        Err(RingError::StaleOperation)
     }
 
     pub fn op_credits_remaining(&self, op_id: OpId) -> Result<u32, RingError> {
-        let rec = self
-            .ops
-            .as_slice()
-            .get(op_id.0)
-            .ok_or(RingError::StaleOperation)?;
-        Ok(rec.credits_remaining)
+        if let Some(idx) = self.find_live_op_slot(op_id)
+            && let Some(rec) = self.op_slots.as_slice()[idx].live.as_ref()
+        {
+            return Ok(rec.credits_remaining);
+        }
+        if let Some(meta) = self.find_retired_op_meta(op_id) {
+            return Ok(meta.credits_remaining);
+        }
+        Err(RingError::StaleOperation)
     }
 
     pub fn op_effective_region(&self, op_id: OpId) -> Result<RegionId, RingError> {
-        let rec = self
-            .ops
-            .as_slice()
-            .get(op_id.0)
-            .ok_or(RingError::StaleOperation)?;
-        Ok(rec.effective_region)
+        if let Some(idx) = self.find_live_op_slot(op_id)
+            && let Some(rec) = self.op_slots.as_slice()[idx].live.as_ref()
+        {
+            return Ok(rec.effective_region);
+        }
+        if let Some(meta) = self.find_retired_op_meta(op_id) {
+            return Ok(meta.effective_region);
+        }
+        Err(RingError::StaleOperation)
     }
 
     /// §10.3: Rings cannot be transferred or inherited across fork/exec/checkpoint!
@@ -679,12 +870,22 @@ impl CompletionRing {
 
     /// `fos-hfgw`: Request cancellation of a published-but-unconsumed SQ position (or active op).
     /// Rejects future (unpublished) sequences and stale `ring_generation` after wrap/recreation!
+    /// Never allocates.
     pub fn cancel_position(
         &mut self,
         target_ring_gen: u64,
         target_seq: u32,
         cpu_id: u32,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
+    ) -> Result<bool, RingError> {
+        self.cancel_position_no_alloc(target_ring_gen, target_seq, cpu_id)
+    }
+
+    fn cancel_position_no_alloc(
+        &mut self,
+        target_ring_gen: u64,
+        target_seq: u32,
+        cpu_id: u32,
     ) -> Result<bool, RingError> {
         if target_ring_gen != self.header.ring_generation {
             return Err(RingError::StaleRingGeneration);
@@ -695,56 +896,49 @@ impl CompletionRing {
         }
         let offset_from_head = ring_distance(target_seq, self.header.sq_head);
         if offset_from_head < published_count {
-            // Target is published in SQ and NOT YET consumed! Register pre-consumption cancel!
-            if !self
-                .pre_cancels
-                .as_slice()
-                .iter()
-                .any(|p| !p.consumed && p.sq_seq == target_seq)
-            {
-                self.pre_cancels
-                    .try_push(
-                        PreCancelEntry {
-                            sq_seq: target_seq,
-                            consumed: false,
-                        },
-                        budget,
-                    )
-                    .map_err(|_| RingError::OutOfMemory)?;
+            // Target is published in SQ and NOT YET consumed: latch in preallocated per-position cell!
+            let sq_slot = ring_slot(target_seq, self.header.sq_capacity);
+            if let Some(cell) = self.pre_cancel_cells.get_mut(sq_slot) {
+                *cell = Some(target_seq);
             }
             return Ok(true);
         }
 
-        // Not in unconsumed SQ window: check if it matches an ALREADY-ADMITTED active op!
-        if let Some(idx) = self
-            .ops
+        // Not in unconsumed SQ window: check if it matches an ALREADY-ADMITTED live op!
+        if let Some(slot_idx) = self
+            .op_slots
             .as_slice()
             .iter()
-            .position(|o| o.sq_seq == target_seq && !o.terminal_emitted)
+            .position(|slot| slot.live.as_ref().is_some_and(|o| o.sq_seq == target_seq))
         {
-            self.complete_op(OpId(idx), cpu_id, CqeStatus::Cancelled, 0, budget)?;
+            self.complete_op_slot(slot_idx, cpu_id, CqeStatus::Cancelled, None, 0)?;
             return Ok(true);
         }
 
-        // Distinguish already-retired past sequence vs future unpublished sequence!
-        if self
-            .ops
-            .as_slice()
-            .iter()
-            .any(|o| o.sq_seq == target_seq && o.terminal_emitted)
-        {
+        // Distinguish already-retired past sequence vs future unpublished sequence in O(1)!
+        let distance_behind_head = ring_distance(self.header.sq_head, target_seq);
+        let consumed_window = self.total_sq_consumed.min(u64::from(u32::MAX / 2)) as u32;
+        if distance_behind_head >= 1 && distance_behind_head <= consumed_window {
             return Err(RingError::StaleOperation);
         }
         Err(RingError::FutureSequenceRejected)
     }
 
-    /// `fos-71r7`: Add credits to a live multishot op; rejects retired/stale ops without reviving!
+    /// `fos-71r7`: Add credits to a live multishot op; rejects retired or stale-generation ops
+    /// without reviving or mutating credits!
     pub fn add_credits(&mut self, op_id: OpId, op_gen: u64, delta: u32) -> Result<u32, RingError> {
         if delta == 0 {
             return Err(RingError::InvalidCredits);
         }
-        let op = self.ops.get_mut(op_id.0).ok_or(RingError::StaleOperation)?;
-        if !op.is_multishot || op.terminal_emitted || op.generation != op_gen {
+        let slot_idx = self
+            .find_live_op_slot(op_id)
+            .ok_or(RingError::StaleOperation)?;
+        let op = self
+            .op_slots
+            .get_mut(slot_idx)
+            .and_then(|s| s.live.as_mut())
+            .ok_or(RingError::StaleOperation)?;
+        if !op.is_multishot || op.generation != op_gen {
             return Err(RingError::StaleOperation);
         }
         op.credits_granted = op
@@ -765,35 +959,36 @@ impl CompletionRing {
         default_region: RegionId,
         default_rights: Rights,
         default_label: LabelSet,
-    ) -> Result<(RegionId, Rights, LabelSet), RingError> {
+    ) -> Result<(RegionId, Rights, LabelSet), CqeError> {
         if (sqe.flags & SQE_FLAG_EXPLICIT_CX) != 0 {
-            let slot_ref = sqe.explicit_cx.ok_or(RingError::RevokedDelegationSlot)?;
+            let slot_ref = sqe.explicit_cx.ok_or(CqeError::RevokedDelegationSlot)?;
             let slot = self
                 .delegated_slots
                 .as_slice()
                 .get(slot_ref.slot_index)
-                .ok_or(RingError::RevokedDelegationSlot)?;
+                .ok_or(CqeError::RevokedDelegationSlot)?;
             if slot.revoked
                 || slot.channel_gen != slot_ref.channel_gen
                 || slot.slot_gen != slot_ref.slot_gen
             {
-                return Err(RingError::RevokedDelegationSlot);
+                return Err(CqeError::RevokedDelegationSlot);
             }
             if !slot.rights.is_subset_of(default_rights) {
-                return Err(RingError::RightsExceedBinding);
+                return Err(CqeError::RightsExceedBinding);
             }
             if !slot.label.dominates(default_label) {
-                return Err(RingError::LabelFlowDenied);
+                return Err(CqeError::LabelFlowDenied);
             }
             return Ok((slot.region, slot.rights, slot.label));
         }
         Ok((default_region, default_rights, default_label))
     }
 
-    /// Trapped `ring_enter` (`fos-3f4p`, `fos-ks0q`, `fos-hfgw`, `fos-r83j`):
-    /// validates AS incarnation, reconciles user `cq_head`, copies submitted SQEs once,
-    /// atomically reserves complete `LINK` chains before consuming a single entry,
-    /// and returns synchronous `RingFull` (NEVER emitting `RING_FULL` as a CQE!).
+    /// Trapped `ring_enter` (`fos-3f4p`, `fos-ks0q`, `fos-hfgw`, `fos-r83j`, `fos-9qmnm.1`):
+    /// validates AS incarnation, reconciles user `cq_head`, copies submitted SQEs once into
+    /// preallocated storage, atomically reserves complete `LINK` chains before consuming a single
+    /// entry, emits per-entry error completions for malformed entries without wedging `sq_head`,
+    /// and returns synchronous `RingFull` (NEVER emitting `RING_FULL` as a CQE!). Never allocates.
     #[allow(clippy::too_many_arguments)]
     pub fn ring_enter(
         &mut self,
@@ -803,7 +998,7 @@ impl CompletionRing {
         caller_rights: Rights,
         caller_label: LabelSet,
         cpu_id: u32,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) -> Result<EnterOutcome, RingError> {
         if self.closed {
             return Err(RingError::RingClosed);
@@ -813,15 +1008,15 @@ impl CompletionRing {
         }
         self.reconcile_user_cq_head()?;
         self.header.need_enter = false;
-        self.consume_sq_entries(caller_region, caller_rights, caller_label, cpu_id, budget)
+        self.consume_sq_entries(caller_region, caller_rights, caller_label, cpu_id)
     }
 
     /// Kernel-side polling consumer (`fos-r83j`): MUST use the explicit bound `PollingBinding`
-    /// and NEVER borrows ambient poller credentials!
+    /// and NEVER borrows ambient poller credentials! Never allocates.
     pub fn poller_consume(
         &mut self,
         cpu_id: u32,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) -> Result<EnterOutcome, RingError> {
         if self.closed {
             return Err(RingError::RingClosed);
@@ -839,7 +1034,6 @@ impl CompletionRing {
             binding.max_rights,
             binding.label_floor,
             cpu_id,
-            budget,
         )
     }
 
@@ -849,7 +1043,6 @@ impl CompletionRing {
         base_rights: Rights,
         base_label: LabelSet,
         cpu_id: u32,
-        budget: &mut AllocBudget,
     ) -> Result<EnterOutcome, RingError> {
         let proposed_tail = self.user_index.sq_tail.value;
         let pending = ring_distance(proposed_tail, self.header.sq_head);
@@ -864,36 +1057,36 @@ impl CompletionRing {
             });
         }
 
-        // Single-copy TOCTOU snapshot of proposed SQEs!
-        let mut snapshot: FallibleVec<(u32, Sqe)> =
-            FallibleVec::try_with_capacity(pending as usize, budget)
-                .map_err(|_| RingError::OutOfMemory)?;
-        for i in 0..pending {
-            let seq = self.header.sq_head.wrapping_add(i);
+        // Single-copy TOCTOU snapshot of proposed SQEs into preallocated scratch (zero alloc!).
+        let pending_usize = pending as usize;
+        for i in 0..pending_usize {
+            let seq = self.header.sq_head.wrapping_add(i as u32);
             let slot = ring_slot(seq, self.header.sq_capacity);
             let sqe = self.sq_slots.as_slice()[slot];
-            snapshot
-                .try_push((seq, sqe), budget)
-                .map_err(|_| RingError::OutOfMemory)?;
+            if let Some(cell) = self.sq_snapshot.get_mut(i) {
+                *cell = (seq, sqe);
+            }
         }
 
+        let cq_mask = (self.header.cq_capacity - 1) as usize;
         let mut cursor = 0usize;
         let mut admitted = 0usize;
         let mut pre_cancelled = 0usize;
         let mut stopped_by_ring_full = false;
 
-        while cursor < snapshot.len() {
+        while cursor < pending_usize {
             // Compute complete LINK chain length starting at `cursor` (`fos-ks0q`)!
             let mut chain_end = cursor;
-            while chain_end + 1 < snapshot.len()
-                && (snapshot.as_slice()[chain_end].1.flags & SQE_FLAG_LINK) != 0
+            while chain_end + 1 < pending_usize
+                && (self.sq_snapshot.as_slice()[chain_end].1.flags & SQE_FLAG_LINK) != 0
             {
                 chain_end += 1;
             }
             let chain_len = chain_end - cursor + 1;
+            let incomplete_link_tail =
+                (self.sq_snapshot.as_slice()[chain_end].1.flags & SQE_FLAG_LINK) != 0;
 
-            // Validate EVERY entry in the chain BEFORE consuming the first entry!
-            // 1. Atomic CQE terminal reservation check (`fos-ks0q`)!
+            // 1. Atomic CQE terminal reservation check (`fos-ks0q`): never consume a prefix!
             if chain_len > self.free_cqe_slots() {
                 if admitted == 0 {
                     return Err(RingError::RingFull);
@@ -902,124 +1095,200 @@ impl CompletionRing {
                 break;
             }
 
-            // 2. Validate authority & operand checks per entry (without leaking explicit_cx across entries!).
-            let mut entry_regions: FallibleVec<RegionId> =
-                FallibleVec::try_with_capacity(chain_len, budget)
-                    .map_err(|_| RingError::OutOfMemory)?;
-            let mut chain_buf_slots: FallibleVec<usize> = FallibleVec::new();
-            for item in &snapshot.as_slice()[cursor..=chain_end] {
-                let (eff_reg, eff_rights, _eff_label) =
-                    self.resolve_entry_authority(&item.1, base_region, base_rights, base_label)?;
-                if let SqeOp::ChannelSend { required_rights } = item.1.op
-                    && !eff_rights.contains(required_rights)
-                {
-                    return Err(RingError::RightsExceedBinding);
+            // 2. Plan distinct free op slots for this chain (`chain_len <= free_cqe_slots <= free_op_slots`).
+            let mut probe = self.alloc_cursor;
+            let mut chain_buf_count = 0usize;
+            for offset in 0..chain_len {
+                let mut found = None;
+                for _ in 0..self.op_slots.len() {
+                    let cand = probe;
+                    probe = (probe + 1) & cq_mask;
+                    if self.op_slots.as_slice()[cand].live.is_none() {
+                        found = Some(cand);
+                        break;
+                    }
                 }
-                if let SqeOp::ReadRegisteredBuf { buf_slot, buf_gen } = item.1.op {
-                    if chain_buf_slots.as_slice().contains(&buf_slot) {
-                        return Err(RingError::BufferInUseByReader);
+                let slot_idx = found.ok_or(RingError::InvariantViolation(
+                    "free_cqe_slots exceeded available op_slots",
+                ))?;
+                let (seq, sqe) = self.sq_snapshot.as_slice()[cursor + offset];
+                let sq_slot = ring_slot(seq, self.header.sq_capacity);
+                let was_pre_cancelled = self.pre_cancel_cells.as_slice()[sq_slot] == Some(seq);
+                let op_id = OpId(self.next_op_id);
+                self.next_op_id = self.next_op_id.wrapping_add(1);
+
+                // Validate authority & operands per entry (never aborting ring_enter for entry errors!).
+                let (effective_region, admission_error) = if incomplete_link_tail {
+                    (
+                        base_region,
+                        Some((CqeStatus::InvalidOperand, CqeError::IncompleteLinkChain)),
+                    )
+                } else {
+                    match self.resolve_entry_authority(&sqe, base_region, base_rights, base_label) {
+                        Err(err) => (base_region, Some((CqeStatus::FaultDenied, err))),
+                        Ok((eff_reg, eff_rights, _eff_label)) => {
+                            let mut err_out = None;
+                            if let SqeOp::ChannelSend { required_rights } = sqe.op
+                                && !eff_rights.contains(required_rights)
+                            {
+                                err_out =
+                                    Some((CqeStatus::FaultDenied, CqeError::RightsExceedBinding));
+                            } else if let SqeOp::ReadRegisteredBuf { buf_slot, buf_gen } = sqe.op {
+                                let dup_in_chain = self.chain_buf_scratch.as_slice()
+                                    [..chain_buf_count]
+                                    .contains(&buf_slot);
+                                if dup_in_chain {
+                                    err_out = Some((
+                                        CqeStatus::FaultDenied,
+                                        CqeError::BufferInUseByReader,
+                                    ));
+                                } else {
+                                    match self.buffer_slot(buf_slot) {
+                                        Err(_) => {
+                                            err_out = Some((
+                                                CqeStatus::InvalidOperand,
+                                                CqeError::InvalidBufferSlot,
+                                            ));
+                                        }
+                                        Ok(b) if b.generation != buf_gen => {
+                                            err_out = Some((
+                                                CqeStatus::InvalidOperand,
+                                                CqeError::StaleBufferGeneration,
+                                            ));
+                                        }
+                                        Ok(b) if b.state != RegBufState::Free => {
+                                            err_out = Some((
+                                                CqeStatus::FaultDenied,
+                                                CqeError::BufferInUseByReader,
+                                            ));
+                                        }
+                                        Ok(_) => {
+                                            if let Some(bcell) =
+                                                self.chain_buf_scratch.get_mut(chain_buf_count)
+                                            {
+                                                *bcell = buf_slot;
+                                                chain_buf_count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (eff_reg, err_out)
+                        }
                     }
-                    let b = self.buffer_slot(buf_slot)?;
-                    if b.generation != buf_gen {
-                        return Err(RingError::StaleBufferGeneration);
-                    }
-                    if b.state != RegBufState::Free {
-                        return Err(RingError::BufferInUseByReader);
-                    }
-                    chain_buf_slots
-                        .try_push(buf_slot, budget)
-                        .map_err(|_| RingError::OutOfMemory)?;
+                };
+
+                if let Some(plan_cell) = self.chain_scratch.get_mut(offset) {
+                    *plan_cell = ChainSlotPlan {
+                        slot_idx,
+                        op_id,
+                        seq,
+                        sqe,
+                        effective_region,
+                        was_pre_cancelled,
+                        admission_error,
+                    };
                 }
-                entry_regions
-                    .try_push(eff_reg, budget)
-                    .map_err(|_| RingError::OutOfMemory)?;
+            }
+            self.alloc_cursor = probe;
+
+            // 3. Commit consumption (`sq_head`, pre-cancel cells, terminal reservations) atomically.
+            self.header.sq_head = self.header.sq_head.wrapping_add(chain_len as u32);
+            self.total_sq_consumed += chain_len as u64;
+            self.total_ops_admitted += chain_len as u64;
+            admitted += chain_len;
+
+            if incomplete_link_tail {
+                // §10.3: An incomplete published LINK head starts nothing; reject every consumed entry.
+                for offset in 0..chain_len {
+                    let plan = self.chain_scratch.as_slice()[offset];
+                    let sq_slot = ring_slot(plan.seq, self.header.sq_capacity);
+                    if let Some(cell) = self.pre_cancel_cells.get_mut(sq_slot)
+                        && *cell == Some(plan.seq)
+                    {
+                        *cell = None;
+                    }
+                    let slot_gen = self.op_slots.as_slice()[plan.slot_idx].generation;
+                    if let Some(slot) = self.op_slots.get_mut(plan.slot_idx) {
+                        slot.last_retired = Some(RetiredOpMeta {
+                            id: plan.op_id,
+                            generation: slot_gen,
+                            effective_region: plan.effective_region,
+                            credits_remaining: 0,
+                            dispatched: false,
+                        });
+                        slot.generation = slot.generation.saturating_add(1);
+                    }
+                    self.push_cqe_no_alloc(Cqe {
+                        user_data: plan.sqe.user_data,
+                        op_id: Some(plan.op_id),
+                        sq_seq: plan.seq,
+                        status: CqeStatus::InvalidOperand,
+                        error: Some(CqeError::IncompleteLinkChain),
+                        flags: 0,
+                        value: 0,
+                        progress_seq: 0,
+                        completed_on_cpu: cpu_id,
+                    })?;
+                }
+                cursor = chain_end + 1;
+                continue;
             }
 
-            // 3. Commit the whole chain atomically BEFORE dispatching or cascading any op!
-            // Roll back partial `self.ops` pushes on OOM so a LINK chain NEVER commits partially!
-            let first_op_idx = self.ops.len();
-            let mut chain_pre_cancel_indices: FallibleVec<Option<usize>> =
-                FallibleVec::try_with_capacity(chain_len, budget)
-                    .map_err(|_| RingError::OutOfMemory)?;
+            // Install all `chain_len` op records in pre-planned fixed slots before running head.
             for offset in 0..chain_len {
-                let (seq, sqe) = snapshot.as_slice()[cursor + offset];
-                let op_id = OpId(first_op_idx + offset);
-                let eff_reg = entry_regions.as_slice()[offset];
-                let (is_ms, init_credits) = match sqe.op {
+                let plan = self.chain_scratch.as_slice()[offset];
+                let sq_slot = ring_slot(plan.seq, self.header.sq_capacity);
+                if plan.was_pre_cancelled {
+                    if let Some(cell) = self.pre_cancel_cells.get_mut(sq_slot)
+                        && *cell == Some(plan.seq)
+                    {
+                        *cell = None;
+                    }
+                    pre_cancelled += 1;
+                }
+                let (is_ms, init_credits) = match plan.sqe.op {
                     SqeOp::TimerMultishot {
                         initial_credits, ..
                     } => (true, initial_credits),
                     _ => (false, 0),
                 };
                 let linked_next = if offset + 1 < chain_len {
-                    Some(OpId(first_op_idx + offset + 1))
+                    let next_plan = self.chain_scratch.as_slice()[offset + 1];
+                    Some((next_plan.slot_idx, next_plan.op_id))
                 } else {
                     None
                 };
-
-                // Look up pre-cancel without marking consumed until ALL `chain_len` ops push cleanly!
-                let pc_match = self
-                    .pre_cancels
-                    .as_slice()
-                    .iter()
-                    .position(|pc| !pc.consumed && pc.sq_seq == seq);
-                let was_pre_cancelled = pc_match.is_some();
-                chain_pre_cancel_indices
-                    .try_push(pc_match, budget)
-                    .map_err(|_| RingError::OutOfMemory)?;
-
-                if self
-                    .ops
-                    .try_push(
-                        OpRecord {
-                            id: op_id,
-                            generation: 1,
-                            sq_seq: seq,
-                            user_data: sqe.user_data,
-                            op: sqe.op,
-                            effective_region: eff_reg,
-                            is_multishot: is_ms,
-                            credits_granted: init_credits,
-                            credits_remaining: init_credits,
-                            progress_emitted: 0,
-                            terminal_emitted: false,
-                            terminal_count: 0,
-                            pre_cancelled: was_pre_cancelled,
-                            dispatched: false,
-                            linked_next,
-                            lifecycle: if offset == 0 {
-                                OpLifecycle::Active
-                            } else {
-                                OpLifecycle::WaitingLink
-                            },
+                if let Some(slot) = self.op_slots.get_mut(plan.slot_idx) {
+                    let op_gen = slot.generation;
+                    slot.live = Some(OpRecord {
+                        id: plan.op_id,
+                        generation: op_gen,
+                        sq_seq: plan.seq,
+                        user_data: plan.sqe.user_data,
+                        op: plan.sqe.op,
+                        effective_region: plan.effective_region,
+                        is_multishot: is_ms,
+                        credits_granted: init_credits,
+                        credits_remaining: init_credits,
+                        progress_emitted: 0,
+                        pre_cancelled: plan.was_pre_cancelled,
+                        dispatched: false,
+                        admission_error: plan.admission_error,
+                        linked_next,
+                        lifecycle: if offset == 0 {
+                            OpLifecycle::Active
+                        } else {
+                            OpLifecycle::WaitingLink
                         },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    // Atomic rollback of partial chain on OOM!
-                    for _ in 0..offset {
-                        let _ = self.ops.pop();
-                    }
-                    return Err(RingError::OutOfMemory);
-                }
-            }
-
-            // All `chain_len` records pushed cleanly: commit reservations, pre-cancel flags, & sq_head!
-            for pc_opt in chain_pre_cancel_indices.as_slice() {
-                if let Some(pc_i) = *pc_opt
-                    && let Some(pc) = self.pre_cancels.get_mut(pc_i)
-                {
-                    pc.consumed = true;
-                    pre_cancelled += 1;
+                    });
                 }
             }
             self.reserved_terminal_cqes += chain_len;
-            self.header.sq_head = self.header.sq_head.wrapping_add(chain_len as u32);
-            admitted += chain_len;
 
-            // Now kick off the chain head (handles both normal dispatch and pre-cancel cascade cleanly!).
-            self.dispatch_op_if_ready(OpId(first_op_idx), cpu_id, budget)?;
+            // Execute chain head iteratively (handles sync completions, entry errors, and cascades).
+            let head_slot = self.chain_scratch.as_slice()[0].slot_idx;
+            self.activate_chain_from(head_slot, cpu_id)?;
             cursor = chain_end + 1;
         }
 
@@ -1030,45 +1299,84 @@ impl CompletionRing {
         })
     }
 
-    fn dispatch_op_if_ready(
+    /// Dispatch a single live op slot without recursion; returns `Some((status, error, value))`
+    /// if the op completes synchronously without waiting for an external event.
+    fn dispatch_single_op_slot(
         &mut self,
-        op_id: OpId,
+        slot_idx: usize,
         cpu_id: u32,
-        budget: &mut AllocBudget,
-    ) -> Result<(), RingError> {
-        let (is_pre_cancelled, own_sq_seq, op_kind) = {
-            let rec = self.ops.get_mut(op_id.0).ok_or(RingError::StaleOperation)?;
-            if rec.terminal_emitted || rec.dispatched {
-                return Ok(());
+    ) -> Result<Option<(CqeStatus, Option<CqeError>, u64)>, RingError> {
+        let (op_id, is_pre_cancelled, admission_error, own_sq_seq, op_kind) = {
+            let rec = self
+                .op_slots
+                .get_mut(slot_idx)
+                .and_then(|s| s.live.as_mut())
+                .ok_or(RingError::StaleOperation)?;
+            if rec.dispatched {
+                return Ok(None);
             }
             if rec.pre_cancelled {
-                (true, rec.sq_seq, rec.op)
+                (rec.id, true, None, rec.sq_seq, rec.op)
+            } else if let Some(err) = rec.admission_error {
+                (rec.id, false, Some(err), rec.sq_seq, rec.op)
             } else {
                 rec.lifecycle = OpLifecycle::Active;
                 rec.dispatched = true;
-                (false, rec.sq_seq, rec.op)
+                (rec.id, false, None, rec.sq_seq, rec.op)
             }
         };
+
         if is_pre_cancelled {
-            // Dispatch NOTHING; emit exactly one terminal Cancelled CQE (cascades any linked tail)!
-            return self.complete_op(op_id, cpu_id, CqeStatus::Cancelled, 0, budget);
+            return Ok(Some((CqeStatus::Cancelled, None, 0)));
         }
+        if let Some((status, err)) = admission_error {
+            return Ok(Some((status, Some(err), 0)));
+        }
+
         match op_kind {
-            SqeOp::Nop => {
-                self.complete_op(op_id, cpu_id, CqeStatus::Ok, 0, budget)?;
-            }
+            SqeOp::Nop => Ok(Some((CqeStatus::Ok, None, 0))),
             SqeOp::ReadRegisteredBuf { buf_slot, buf_gen } => {
-                let claimable = self
-                    .reg_bufs
-                    .as_slice()
-                    .get(buf_slot)
-                    .is_some_and(|s| s.generation == buf_gen && s.state == RegBufState::Free);
-                if claimable {
-                    if let Some(slot) = self.reg_bufs.get_mut(buf_slot) {
-                        slot.state = RegBufState::InFlight(op_id);
+                match self.reg_bufs.get_mut(buf_slot) {
+                    None => {
+                        if let Some(rec) =
+                            self.op_slots.get_mut(slot_idx).and_then(|s| s.live.as_mut())
+                        {
+                            rec.dispatched = false;
+                        }
+                        Ok(Some((
+                            CqeStatus::InvalidOperand,
+                            Some(CqeError::InvalidBufferSlot),
+                            0,
+                        )))
                     }
-                } else {
-                    self.complete_op(op_id, cpu_id, CqeStatus::FaultDenied, 0, budget)?;
+                    Some(slot) if slot.generation != buf_gen => {
+                        if let Some(rec) =
+                            self.op_slots.get_mut(slot_idx).and_then(|s| s.live.as_mut())
+                        {
+                            rec.dispatched = false;
+                        }
+                        Ok(Some((
+                            CqeStatus::InvalidOperand,
+                            Some(CqeError::StaleBufferGeneration),
+                            0,
+                        )))
+                    }
+                    Some(slot) if slot.state != RegBufState::Free => {
+                        if let Some(rec) =
+                            self.op_slots.get_mut(slot_idx).and_then(|s| s.live.as_mut())
+                        {
+                            rec.dispatched = false;
+                        }
+                        Ok(Some((
+                            CqeStatus::FaultDenied,
+                            Some(CqeError::BufferInUseByReader),
+                            0,
+                        )))
+                    }
+                    Some(slot) => {
+                        slot.state = RegBufState::InFlight(op_id);
+                        Ok(None)
+                    }
                 }
             }
             SqeOp::AddCredits {
@@ -1076,72 +1384,96 @@ impl CompletionRing {
                 target_op_gen,
                 delta,
             } => {
-                let st = match self.add_credits(target_op_id, target_op_gen, delta) {
-                    Ok(_) => CqeStatus::Ok,
-                    Err(_) => CqeStatus::InvalidOperand,
+                let (st, err) = match self.add_credits(target_op_id, target_op_gen, delta) {
+                    Ok(_) => (CqeStatus::Ok, None),
+                    Err(RingError::InvalidCredits) => {
+                        (CqeStatus::InvalidOperand, Some(CqeError::InvalidCredits))
+                    }
+                    Err(_) => (CqeStatus::InvalidOperand, Some(CqeError::StaleOperation)),
                 };
-                self.complete_op(op_id, cpu_id, st, 0, budget)?;
+                Ok(Some((st, err, 0)))
             }
             SqeOp::CancelBySeq {
                 target_ring_gen,
                 target_seq,
             } => {
-                let st = if target_ring_gen == self.header.ring_generation
+                let (st, err) = if target_ring_gen == self.header.ring_generation
                     && target_seq == own_sq_seq
                 {
-                    CqeStatus::InvalidOperand
+                    (
+                        CqeStatus::InvalidOperand,
+                        Some(CqeError::InvalidCancelTarget),
+                    )
                 } else {
-                    match self.cancel_position(target_ring_gen, target_seq, cpu_id, budget) {
-                        Ok(_) => CqeStatus::Ok,
-                        Err(_) => CqeStatus::InvalidOperand,
+                    match self.cancel_position_no_alloc(target_ring_gen, target_seq, cpu_id) {
+                        Ok(_) => (CqeStatus::Ok, None),
+                        Err(_) => (
+                            CqeStatus::InvalidOperand,
+                            Some(CqeError::InvalidCancelTarget),
+                        ),
                     }
                 };
-                self.complete_op(op_id, cpu_id, st, 0, budget)?;
+                Ok(Some((st, err, 0)))
             }
             SqeOp::TimerOneShot { deadline_ns } if deadline_ns <= self.now_ns => {
-                self.complete_op(op_id, cpu_id, CqeStatus::TimedOut, deadline_ns, budget)?;
+                Ok(Some((CqeStatus::TimedOut, None, deadline_ns)))
             }
             SqeOp::WaitTimed { deadline_ns, .. } if deadline_ns <= self.now_ns => {
-                self.complete_op(op_id, cpu_id, CqeStatus::TimedOut, deadline_ns, budget)?;
+                Ok(Some((CqeStatus::TimedOut, None, deadline_ns)))
             }
-            _ => {}
+            _ => Ok(None),
+        }
+    }
+
+    fn activate_chain_from(&mut self, start_slot: usize, cpu_id: u32) -> Result<(), RingError> {
+        if let Some((status, error, value)) = self.dispatch_single_op_slot(start_slot, cpu_id)? {
+            let _ = self.complete_op_slot(start_slot, cpu_id, status, error, value)?;
         }
         Ok(())
     }
 
-    fn push_cqe(&mut self, cqe: Cqe, budget: &mut AllocBudget) -> Result<(), RingError> {
-        // Append history FIRST so OOM never mutates `cq_slots` or `header.cq_tail`!
-        self.cqe_history
-            .try_push(cqe, budget)
-            .map_err(|_| RingError::OutOfMemory)?;
+    fn push_cqe_no_alloc(&mut self, cqe: Cqe) -> Result<(), RingError> {
+        if self.unread_cqes() >= self.header.cq_capacity as usize {
+            return Err(RingError::InvariantViolation(
+                "attempted CQE push into full CQ ring",
+            ));
+        }
         let slot = ring_slot(self.header.cq_tail, self.header.cq_capacity);
         if let Some(cell) = self.cq_slots.get_mut(slot) {
             *cell = cqe;
         }
         self.header.cq_tail = self.header.cq_tail.wrapping_add(1);
+        self.total_cqes_emitted += 1;
+        if cqe.is_progress() {
+            self.total_progress_cqes += 1;
+        } else {
+            self.total_terminal_cqes += 1;
+        }
         Ok(())
     }
 
     /// Emit one ordered multishot progress CQE (`fos-mw0o`, `FOS-INV-28`).
-    /// Never steals from `reserved_terminal_cqes` and rolls back cleanly on OOM!
+    /// Never steals from `reserved_terminal_cqes` and never allocates!
     pub fn emit_multishot_progress(
         &mut self,
         op_id: OpId,
         cpu_id: u32,
         value: u64,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) -> Result<u32, RingError> {
         // Check free non-reserved CQE space first so progress NEVER steals terminal reservations!
         if self.free_cqe_slots() == 0 {
             return Err(RingError::CqeProgressBackpressure);
         }
+        let slot_idx = self
+            .find_live_op_slot(op_id)
+            .ok_or(RingError::StaleOperation)?;
         let (user_data, sq_seq, next_seq) = {
-            let op = self
-                .ops
-                .as_slice()
-                .get(op_id.0)
+            let op = self.op_slots.as_slice()[slot_idx]
+                .live
+                .as_ref()
                 .ok_or(RingError::StaleOperation)?;
-            if !op.is_multishot || op.terminal_emitted {
+            if !op.is_multishot {
                 return Err(RingError::StaleOperation);
             }
             if op.credits_remaining == 0 {
@@ -1149,123 +1481,173 @@ impl CompletionRing {
             }
             (op.user_data, op.sq_seq, op.progress_emitted + 1)
         };
-        // Push CQE BEFORE mutating op credits/progress so OOM leaves ledger 100% consistent!
-        self.push_cqe(
-            Cqe {
-                user_data,
-                op_id: Some(op_id),
-                sq_seq,
-                status: CqeStatus::Ok,
-                flags: CQE_FLAG_MORE,
-                value,
-                progress_seq: next_seq,
-                completed_on_cpu: cpu_id,
-            },
-            budget,
-        )?;
-        if let Some(op) = self.ops.get_mut(op_id.0) {
+        self.push_cqe_no_alloc(Cqe {
+            user_data,
+            op_id: Some(op_id),
+            sq_seq,
+            status: CqeStatus::Ok,
+            error: None,
+            flags: CQE_FLAG_MORE,
+            value,
+            progress_seq: next_seq,
+            completed_on_cpu: cpu_id,
+        })?;
+        if let Some(op) = self
+            .op_slots
+            .get_mut(slot_idx)
+            .and_then(|s| s.live.as_mut())
+        {
             op.credits_remaining -= 1;
             op.progress_emitted = next_seq;
         }
         Ok(next_seq)
     }
 
-    /// Emit the single terminal CQE for `op_id` (`FOS-INV-28`), consuming its pre-reserved terminal
-    /// slot (succeeds even under 100% ordinary CQE saturation!) and advancing/cascading `LINK` chains!
-    pub fn complete_op(
+    /// Retire a single live op slot, emit its terminal CQE without allocation, release any
+    /// cancelled `InFlight` registered buffer, and return its `(linked_next)`.
+    fn retire_single_op_slot(
         &mut self,
-        op_id: OpId,
+        slot_idx: usize,
         cpu_id: u32,
         status: CqeStatus,
+        error: Option<CqeError>,
         value: u64,
-        budget: &mut AllocBudget,
-    ) -> Result<(), RingError> {
-        let (user_data, sq_seq, linked_next, op_kind) = {
-            let op = self
-                .ops
-                .as_slice()
-                .get(op_id.0)
-                .ok_or(RingError::StaleOperation)?;
-            if op.terminal_emitted {
-                return Err(RingError::AlreadyCompleted);
-            }
-            (op.user_data, op.sq_seq, op.linked_next, op.op)
-        };
-        // Push CQE FIRST so OOM never mutates op terminal state or `reserved_terminal_cqes`!
-        self.push_cqe(
-            Cqe {
-                user_data,
-                op_id: Some(op_id),
-                sq_seq,
-                status,
-                flags: 0,
-                value,
-                progress_seq: 0,
-                completed_on_cpu: cpu_id,
-            },
-            budget,
-        )?;
-        if let Some(op) = self.ops.get_mut(op_id.0) {
-            op.terminal_emitted = true;
-            op.terminal_count += 1;
-            op.generation += 1;
-            op.lifecycle = OpLifecycle::Terminal(status);
+    ) -> Result<Option<(usize, OpId)>, RingError> {
+        let rec = self.op_slots.as_slice()[slot_idx]
+            .live
+            .ok_or(RingError::StaleOperation)?;
+
+        self.push_cqe_no_alloc(Cqe {
+            user_data: rec.user_data,
+            op_id: Some(rec.id),
+            sq_seq: rec.sq_seq,
+            status,
+            error,
+            flags: 0,
+            value,
+            progress_seq: 0,
+            completed_on_cpu: cpu_id,
+        })?;
+
+        if let Some(slot) = self.op_slots.get_mut(slot_idx) {
+            slot.live = None;
+            slot.last_retired = Some(RetiredOpMeta {
+                id: rec.id,
+                generation: rec.generation,
+                effective_region: rec.effective_region,
+                credits_remaining: rec.credits_remaining,
+                dispatched: rec.dispatched,
+            });
+            slot.generation = slot.generation.saturating_add(1);
         }
         self.reserved_terminal_cqes = self.reserved_terminal_cqes.saturating_sub(1);
 
         // If a ReadRegisteredBuf op was cancelled/errored while still InFlight, release its buffer slot
         // (bumping generation) so cancelled I/O never leaks a registered buffer!
         if status != CqeStatus::Ok
-            && let SqeOp::ReadRegisteredBuf { buf_slot, .. } = op_kind
+            && let SqeOp::ReadRegisteredBuf { buf_slot, .. } = rec.op
             && let Some(slot) = self.reg_bufs.get_mut(buf_slot)
-            && slot.state == RegBufState::InFlight(op_id)
+            && slot.state == RegBufState::InFlight(rec.id)
         {
             slot.generation += 1;
             slot.state = RegBufState::Free;
         }
 
-        if let Some(next_id) = linked_next {
-            if status == CqeStatus::Ok {
-                self.dispatch_op_if_ready(next_id, cpu_id, budget)?;
-            } else if self
-                .ops
+        Ok(rec.linked_next)
+    }
+
+    /// Iteratively complete `start_slot` and advance or cascade its `LINK` chain with O(1) stack
+    /// depth and zero heap allocations. Returns the total number of ops retired.
+    fn complete_op_slot(
+        &mut self,
+        start_slot: usize,
+        cpu_id: u32,
+        status: CqeStatus,
+        error: Option<CqeError>,
+        value: u64,
+    ) -> Result<usize, RingError> {
+        let mut next = self.retire_single_op_slot(start_slot, cpu_id, status, error, value)?;
+        let mut prev_ok = status == CqeStatus::Ok;
+        let mut retired = 1usize;
+
+        while let Some((next_slot, next_id)) = next {
+            let next_still_live = self
+                .op_slots
                 .as_slice()
-                .get(next_id.0)
-                .is_some_and(|op| !op.terminal_emitted)
-            {
-                // Linked chain broken: cascade Cancelled terminal without dispatching!
-                self.complete_op(next_id, cpu_id, CqeStatus::Cancelled, 0, budget)?;
+                .get(next_slot)
+                .and_then(|s| s.live.as_ref())
+                .is_some_and(|op| op.id == next_id);
+            if !next_still_live {
+                break;
+            }
+            if prev_ok {
+                if let Some((st, err, val)) = self.dispatch_single_op_slot(next_slot, cpu_id)? {
+                    next = self.retire_single_op_slot(next_slot, cpu_id, st, err, val)?;
+                    prev_ok = st == CqeStatus::Ok;
+                    retired += 1;
+                } else {
+                    break;
+                }
+            } else {
+                // Linked chain broken: cascade Cancelled(LinkedExit) without dispatching!
+                next = self.retire_single_op_slot(
+                    next_slot,
+                    cpu_id,
+                    CqeStatus::Cancelled,
+                    Some(CqeError::LinkedExit),
+                    0,
+                )?;
+                retired += 1;
             }
         }
-        Ok(())
+        Ok(retired)
+    }
+
+    /// Emit the single terminal CQE for `op_id` (`FOS-INV-28`), consuming its pre-reserved terminal
+    /// slot (succeeds even under 100% ordinary CQE saturation and zero allocation budget!) and
+    /// advancing/cascading `LINK` chains!
+    pub fn complete_op(
+        &mut self,
+        op_id: OpId,
+        cpu_id: u32,
+        status: CqeStatus,
+        value: u64,
+        _budget: &mut AllocBudget,
+    ) -> Result<(), RingError> {
+        if let Some(slot_idx) = self.find_live_op_slot(op_id) {
+            let _ = self.complete_op_slot(slot_idx, cpu_id, status, None, value)?;
+            return Ok(());
+        }
+        if op_id.0 < self.next_op_id {
+            return Err(RingError::AlreadyCompleted);
+        }
+        Err(RingError::StaleOperation)
     }
 
     /// Advance monotonic clock: expires pending `TimerOneShot` and `WaitTimed` ops (`fos-mw0o`).
+    /// Never allocates.
     pub fn advance_clock(
         &mut self,
         new_now_ns: u64,
         cpu_id: u32,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) -> Result<usize, RingError> {
         if new_now_ns > self.now_ns {
             self.now_ns = new_now_ns;
         }
         let mut fired = 0usize;
-        for i in 0..self.ops.len() {
-            let due = {
-                let op = &self.ops.as_slice()[i];
-                if op.terminal_emitted || !matches!(op.lifecycle, OpLifecycle::Active) {
-                    false
-                } else {
-                    match op.op {
-                        SqeOp::TimerOneShot { deadline_ns }
-                        | SqeOp::WaitTimed { deadline_ns, .. } => deadline_ns <= self.now_ns,
-                        _ => false,
+        for i in 0..self.op_slots.len() {
+            let due = match self.op_slots.as_slice()[i].live.as_ref() {
+                Some(op) if matches!(op.lifecycle, OpLifecycle::Active) => match op.op {
+                    SqeOp::TimerOneShot { deadline_ns } | SqeOp::WaitTimed { deadline_ns, .. } => {
+                        deadline_ns <= self.now_ns
                     }
-                }
+                    _ => false,
+                },
+                _ => false,
             };
             if due {
-                self.complete_op(OpId(i), cpu_id, CqeStatus::TimedOut, self.now_ns, budget)?;
+                let _ = self.complete_op_slot(i, cpu_id, CqeStatus::TimedOut, None, self.now_ns)?;
                 fired += 1;
             }
         }
@@ -1273,20 +1655,18 @@ impl CompletionRing {
     }
 
     /// Close ring before region reaches `Closed`: cancels every remaining active op into its
-    /// reserved terminal CQE slot (`FOS-INV-28` completion census at region close!).
+    /// reserved terminal CQE slot (`FOS-INV-28` completion census at region close!). Never allocates.
     pub fn close_and_drain(
         &mut self,
         cpu_id: u32,
-        budget: &mut AllocBudget,
+        _budget: &mut AllocBudget,
     ) -> Result<usize, RingError> {
         self.closed = true;
         self.header.close_generation += 1;
         let mut cancelled = 0usize;
-        for i in 0..self.ops.len() {
-            let still_live = !self.ops.as_slice()[i].terminal_emitted;
-            if still_live {
-                self.complete_op(OpId(i), cpu_id, CqeStatus::Cancelled, 0, budget)?;
-                cancelled += 1;
+        for i in 0..self.op_slots.len() {
+            if self.op_slots.as_slice()[i].live.is_some() {
+                cancelled += self.complete_op_slot(i, cpu_id, CqeStatus::Cancelled, None, 0)?;
             }
         }
         Ok(cancelled)
@@ -1332,7 +1712,7 @@ impl CompletionRing {
         self.shared_upgrade_installed
     }
 
-    /// Independent `FOS-INV-28` exactly-once completion, ordering, credit-bound, and CQE-reservation
+    /// Independent constant-memory `FOS-INV-28` completion, credit-bound, and CQE-reservation
     /// conservation oracle!
     pub fn verify_invariants(&self, require_all_terminal: bool) -> Result<(), RingError> {
         // 1. CQE reservation conservation: unread + reserved <= capacity!
@@ -1342,60 +1722,70 @@ impl CompletionRing {
                 "unread + reserved_terminal_cqes exceeded cq_capacity",
             ));
         }
-        let expected_reserved = self
-            .ops
-            .as_slice()
-            .iter()
-            .filter(|o| !o.terminal_emitted)
-            .count();
-        if expected_reserved != self.reserved_terminal_cqes {
+
+        // 2. Bounded fixed-capacity table check (zero unbounded history growth!).
+        if self.op_slots.len() != cap
+            || self.cq_slots.len() != cap
+            || self.sq_slots.len() != self.header.sq_capacity as usize
+            || self.pre_cancel_cells.len() != self.header.sq_capacity as usize
+        {
+            return Err(RingError::InvariantViolation(
+                "ring backing tables diverged from fixed capacity",
+            ));
+        }
+
+        // 3. Live op count & per-op credit bounds!
+        let mut live_count = 0usize;
+        for slot in self.op_slots.as_slice() {
+            if let Some(op) = slot.live.as_ref() {
+                live_count += 1;
+                if !op.is_multishot && op.progress_emitted != 0 {
+                    return Err(RingError::InvariantViolation(
+                        "non-multishot op emitted progress CQE",
+                    ));
+                }
+                if op.is_multishot
+                    && (op.progress_emitted > op.credits_granted
+                        || op.progress_emitted.saturating_add(op.credits_remaining)
+                            != op.credits_granted)
+                {
+                    return Err(RingError::InvariantViolation(
+                        "multishot progress exceeded credits or diverged from op ledger",
+                    ));
+                }
+            }
+        }
+        if live_count != self.reserved_terminal_cqes {
             return Err(RingError::InvariantViolation(
                 "reserved_terminal_cqes diverged from active ops count",
             ));
         }
 
-        // 2. Per-op `FOS-INV-28` checks against independent CQE history!
-        for op in self.ops.as_slice() {
-            let mut seen_progress = 0u32;
-            let mut seen_terminal = 0u32;
-            for cqe in self.cqe_history.as_slice() {
-                if cqe.op_id != Some(op.id) {
-                    continue;
-                }
-                if cqe.is_progress() {
-                    if !op.is_multishot {
-                        return Err(RingError::InvariantViolation(
-                            "non-multishot op emitted progress CQE",
-                        ));
-                    }
-                    if seen_terminal > 0 {
-                        return Err(RingError::InvariantViolation(
-                            "progress CQE emitted AFTER terminal CQE",
-                        ));
-                    }
-                    seen_progress += 1;
-                    if cqe.progress_seq != seen_progress {
-                        return Err(RingError::InvariantViolation(
-                            "out-of-order multishot progress CQE",
-                        ));
-                    }
-                } else {
-                    seen_terminal += 1;
-                }
-            }
-            if seen_progress != op.progress_emitted || seen_progress > op.credits_granted {
+        // 4. Global `FOS-INV-28` conservation across arbitrary operation counts!
+        if self.total_terminal_cqes + (live_count as u64) != self.total_ops_admitted {
+            return Err(RingError::InvariantViolation(
+                "terminal CQEs + live ops diverged from total admitted ops (FOS-INV-28)",
+            ));
+        }
+        if self.total_terminal_cqes + self.total_progress_cqes != self.total_cqes_emitted {
+            return Err(RingError::InvariantViolation(
+                "CQE counters diverged between total, terminal, and progress",
+            ));
+        }
+        if require_all_terminal && live_count != 0 {
+            return Err(RingError::InvariantViolation(
+                "region closed with unterminated ring op (FOS-INV-28)",
+            ));
+        }
+
+        // 5. Inspect unread CQEs currently buffered in `cq_slots`.
+        for off in 0..self.unread_cqes() {
+            let cqe = self
+                .peek_unread_cqe(off)
+                .ok_or(RingError::InvariantViolation("missing unread CQE in slot"))?;
+            if cqe.is_progress() && cqe.progress_seq == 0 {
                 return Err(RingError::InvariantViolation(
-                    "multishot progress exceeded credits or diverged from op ledger",
-                ));
-            }
-            if seen_terminal != op.terminal_count || seen_terminal > 1 {
-                return Err(RingError::InvariantViolation(
-                    "op violated exactly-once terminal CQE (FOS-INV-28)",
-                ));
-            }
-            if require_all_terminal && seen_terminal != 1 {
-                return Err(RingError::InvariantViolation(
-                    "region closed with unterminated ring op (FOS-INV-28)",
+                    "multishot progress CQE had zero progress_seq",
                 ));
             }
         }

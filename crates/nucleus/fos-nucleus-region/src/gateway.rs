@@ -896,7 +896,7 @@ impl GatewayDispatcher {
         budget: &mut AllocBudget,
     ) -> Result<SyncVsRingComparison, RingError> {
         let gw = space.gateway.ok_or(RingError::RingClosed)?;
-        let cqe_before = ring.cqe_history().len();
+        let cqe_before = ring.total_cqes_emitted();
         // A. Synchronous refusal: `handle_close` with handle=0 -> immediate `BadHandle`, 0 CQEs!
         let sync_req = TrapRequest {
             trap_pc: gw.base_va + 16, // handle_close
@@ -917,7 +917,8 @@ impl GatewayDispatcher {
             TrapDisposition::NativeDispatched { outcome, .. } => outcome,
             _ => AbiOutcome::Err(AbiErr::AccessDenied),
         };
-        let sync_cqes_emitted = ring.cqe_history().len() - cqe_before;
+        let sync_cqes_emitted = (ring.total_cqes_emitted() - cqe_before) as usize;
+        let cqe_before_ring = ring.total_cqes_emitted();
 
         // B. Consumed invalid ring entry: `ring_enter` consumes the SQE and emits exact 1 identified CQE!
         let seq = ring.user_publish_sqe(invalid_sqe)?;
@@ -930,10 +931,15 @@ impl GatewayDispatcher {
             0,
             budget,
         )?;
-        let cqe = ring
-            .cqe_history()
-            .last()
-            .copied()
+        if ring.total_cqes_emitted() != cqe_before_ring + 1 {
+            return Err(RingError::InvariantViolation(
+                "invalid ring entry did not emit exactly 1 CQE",
+            ));
+        }
+        let unread = ring.unread_cqes();
+        let cqe = unread
+            .checked_sub(1)
+            .and_then(|idx| ring.peek_unread_cqe(idx))
             .ok_or(RingError::InvariantViolation(
                 "missing CQE for consumed invalid SQE",
             ))?;

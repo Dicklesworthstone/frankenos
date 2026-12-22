@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 import time
@@ -36,6 +37,10 @@ FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-71r7-stale-buf-gen-and-retired-credits-fenced", "fos-71r7"),
     ("fos-r83j-revoked-delegation-and-mismatched-upgrade-nonce", "fos-r83j"),
     ("fos-mw0o-multishot-credit-exhaustion-saturation-cancel", "fos-mw0o"),
+    ("fos-9qmnm-1-bad-entry-mid-batch-completes-neighbors", "fos-9qmnm.1"),
+    ("fos-9qmnm-1-bad-entry-in-link-chain-and-incomplete-link", "fos-9qmnm.1"),
+    ("fos-9qmnm-1-ten-million-ops-constant-memory-oom-complete", "fos-9qmnm.1"),
+    ("fos-9qmnm-1-pilot-defects-stale-op-gen-and-buf-gen-advance", "fos-9qmnm.1"),
 )
 
 
@@ -49,7 +54,7 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
         capture_output=True,
         env=env,
         check=False,
-        timeout=30,
+        timeout=120,
     )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
@@ -58,13 +63,47 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
+def git_source_tree() -> str:
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if head.returncode == 0 and head.stdout.strip():
+            return head.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NUC.08 G1 Completion Rings E2E harness")
     parser.add_argument("--bin", required=True, help="Path to compiled fos-nucleus-region binary")
     args = parser.parse_args()
     bin_path = Path(args.bin).resolve()
     if not bin_path.is_file():
-        print(json.dumps({"status": "did-not-run", "reason": f"missing binary {bin_path}"}))
+        print(json.dumps({
+            "status": "did-not-run",
+            "source_tree": git_source_tree(),
+            "target": f"{platform.system().lower()}-{platform.machine().lower()}",
+            "embedding": "Simulated",
+            "reason": f"missing binary {bin_path}",
+            "replay_cmd": "python3 -IB scripts/test_nuc08_e2e.py --bin <fos-nucleus-region>",
+        }))
+        return 2
+    if not FROZEN_CASES:
+        print(json.dumps({
+            "status": "did-not-run",
+            "source_tree": git_source_tree(),
+            "target": f"{platform.system().lower()}-{platform.machine().lower()}",
+            "embedding": "Simulated",
+            "reason": "zero frozen cases configured",
+            "replay_cmd": "python3 -IB scripts/test_nuc08_e2e.py --bin <fos-nucleus-region>",
+        }))
         return 2
 
     run_id = f"nuc08-{uuid.uuid4().hex[:10]}"
@@ -121,15 +160,31 @@ def main() -> int:
         and passed == len(FROZEN_CASES)
     )
 
+    first_div = next(
+        (
+            f"{e['case']}: {e['first_divergence']}"
+            for e in events
+            if e["first_divergence"] is not None
+        ),
+        None,
+    )
     summary = {
         "run": run_id,
+        "source_tree": git_source_tree(),
+        "target": f"{platform.system().lower()}-{platform.machine().lower()}",
+        "embedding": "Simulated",
         "evidence_class": "Simulated",
+        "inputs_or_seed": f"frozen_cases={len(FROZEN_CASES)}",
+        "expected": f"{len(FROZEN_CASES)}/{len(FROZEN_CASES)} deterministic passes, zero canary leaks",
+        "observed": f"{passed}/{len(FROZEN_CASES)} passed, {failed} failed",
         "cases_total": len(FROZEN_CASES),
         "cases_passed": passed,
         "cases_failed": failed,
         "missing": missing,
         "unexpected": unexpected,
         "duplicates": duplicates,
+        "first_divergence": first_div,
+        "replay_cmd": "python3 -IB scripts/test_nuc08_e2e.py --bin <fos-nucleus-region>",
         "status": "passed" if ok_all else "failed",
         "events": events,
     }

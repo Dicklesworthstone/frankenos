@@ -1495,7 +1495,8 @@ fn verify_fresh_eyes_hardening_regressions() {
         NATIVE_ABI_VERSION, Personality, ProcessSpace, TrapDisposition, TrapRequest,
     };
     use fos_nucleus_region::ring::{
-        CompletionRing, CqeStatus, OpId, RegBufState, RingError, RingPageLayout, Sqe, SqeOp,
+        CompletionRing, CqeError, CqeStatus, OpId, RegBufState, RingError, RingPageLayout, Sqe,
+        SqeOp,
     };
 
     let mut alloc = AllocBudget::unlimited();
@@ -1537,7 +1538,9 @@ fn verify_fresh_eyes_hardening_regressions() {
         ring.buffer_slot(bslot).unwrap().state,
         RegBufState::InFlight(OpId(0))
     );
-    // Second concurrent read into the same InFlight buffer MUST be refused!
+    // Second concurrent read into the same InFlight buffer MUST be consumed with a FaultDenied
+    // (`BufferInUseByReader`) CQE without wedging the ring or disturbing OpId(0), and a trailing
+    // valid NOP MUST complete Ok!
     let _ = ring
         .user_publish_sqe(Sqe {
             user_data: 78,
@@ -1549,9 +1552,21 @@ fn verify_fresh_eyes_hardening_regressions() {
             explicit_cx: None,
         })
         .unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(79, 0)).unwrap();
+    let busy_out = ring
+        .ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    assert_eq!(busy_out.admitted, 2);
+    let c0 = ring.peek_unread_cqe(0).unwrap();
+    let c1 = ring.peek_unread_cqe(1).unwrap();
+    assert_eq!(c0.user_data, 78);
+    assert_eq!(c0.status, CqeStatus::FaultDenied);
+    assert_eq!(c0.error, Some(CqeError::BufferInUseByReader));
+    assert_eq!(c1.user_data, 79);
+    assert_eq!(c1.status, CqeStatus::Ok);
     assert_eq!(
-        ring.ring_enter(1, 1, 1, Rights::READ, lbl, 0, &mut alloc),
-        Err(RingError::BufferInUseByReader)
+        ring.buffer_slot(bslot).unwrap().state,
+        RegBufState::InFlight(OpId(0))
     );
     ring.complete_op(OpId(0), 0, CqeStatus::Cancelled, 0, &mut alloc)
         .unwrap();
@@ -7995,4 +8010,789 @@ fn fos_75pq_tcp_stream_survives_loss_windows_and_calls() {
         run(&mut stream, &mut far, StreamCall::Receive),
         Err(StreamError::Reset)
     );
+}
+
+#[test]
+fn nuc08_fos_9qmnm_1_bad_entry_mid_batch_and_link_chains_never_wedge() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{
+        CompletionRing, CqeError, CqeStatus, DelegatedCxSlot, OpId, PollingBinding, RegBufState,
+        RingError, RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let lbl = LabelSet::new(1, 8, 0, 1);
+    let mut ring = CompletionRing::try_new(layout, 16, 16, 1, 10, 1, 0, &mut alloc).unwrap();
+    let (bslot, bgen) = ring.register_buffer(0x300, 4096, true, &mut alloc).unwrap();
+
+    // 1. Mid-batch bad entries (missing right, stale buf gen, invalid slot) complete with exact
+    // error CQEs while every valid neighbor before and after completes Ok.
+    let _ = ring.user_publish_sqe(Sqe::nop(1, 0)).unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 2,
+            flags: 0,
+            op: SqeOp::ChannelSend {
+                required_rights: Rights::WRITE,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(3, 0)).unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 4,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: bgen + 3,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(5, 0)).unwrap();
+
+    let mut no_alloc = AllocBudget::fail_on(1);
+    let out = ring
+        .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut no_alloc)
+        .unwrap();
+    assert_eq!(out.admitted, 5);
+    assert_eq!(no_alloc.allocations, 0);
+    assert_eq!(ring.unread_cqes(), 5);
+    assert_eq!(ring.peek_unread_cqe(0).unwrap().status, CqeStatus::Ok);
+    assert_eq!(
+        (
+            ring.peek_unread_cqe(1).unwrap().status,
+            ring.peek_unread_cqe(1).unwrap().error
+        ),
+        (CqeStatus::FaultDenied, Some(CqeError::RightsExceedBinding))
+    );
+    assert_eq!(ring.peek_unread_cqe(2).unwrap().status, CqeStatus::Ok);
+    assert_eq!(
+        (
+            ring.peek_unread_cqe(3).unwrap().status,
+            ring.peek_unread_cqe(3).unwrap().error
+        ),
+        (
+            CqeStatus::InvalidOperand,
+            Some(CqeError::StaleBufferGeneration)
+        )
+    );
+    assert_eq!(ring.peek_unread_cqe(4).unwrap().status, CqeStatus::Ok);
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // 2. Async head linked to a bad middle entry linked to a valid tail, plus an independent valid chain.
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 10,
+            flags: SQE_FLAG_LINK,
+            op: SqeOp::WaitTimed {
+                key: 1,
+                deadline_ns: 1000,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 11,
+            flags: SQE_FLAG_LINK,
+            op: SqeOp::ChannelSend {
+                required_rights: Rights::WRITE,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(12, 0)).unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(20, SQE_FLAG_LINK)).unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(21, 0)).unwrap();
+
+    let out2 = ring
+        .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut no_alloc)
+        .unwrap();
+    assert_eq!(out2.admitted, 5);
+    // Independent chain (20, 21) already completed Ok while async head (10) is still live!
+    assert_eq!(ring.unread_cqes(), 2);
+    assert_eq!(ring.peek_unread_cqe(0).unwrap().user_data, 20);
+    assert_eq!(ring.peek_unread_cqe(1).unwrap().user_data, 21);
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // Completing async head (OpId(5)) Ok triggers bad middle (OpId(6)) -> FaultDenied and tail (OpId(7)) -> LinkedExit!
+    ring.complete_op(OpId(5), 0, CqeStatus::Ok, 1, &mut no_alloc)
+        .unwrap();
+    assert_eq!(ring.unread_cqes(), 3);
+    assert_eq!(ring.peek_unread_cqe(0).unwrap().status, CqeStatus::Ok);
+    assert_eq!(
+        (
+            ring.peek_unread_cqe(1).unwrap().status,
+            ring.peek_unread_cqe(1).unwrap().error
+        ),
+        (CqeStatus::FaultDenied, Some(CqeError::RightsExceedBinding))
+    );
+    assert_eq!(
+        (
+            ring.peek_unread_cqe(2).unwrap().status,
+            ring.peek_unread_cqe(2).unwrap().error
+        ),
+        (CqeStatus::Cancelled, Some(CqeError::LinkedExit))
+    );
+    assert!(!ring.op_dispatched(OpId(6)).unwrap());
+    assert!(!ring.op_dispatched(OpId(7)).unwrap());
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // 3. Incomplete published LINK chain starts nothing and rejects every consumed entry.
+    let _ = ring.user_publish_sqe(Sqe::nop(30, SQE_FLAG_LINK)).unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(31, SQE_FLAG_LINK)).unwrap();
+    let out3 = ring
+        .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut no_alloc)
+        .unwrap();
+    assert_eq!(out3.admitted, 2);
+    for i in 0..2 {
+        let c = ring.peek_unread_cqe(i).unwrap();
+        assert_eq!(c.status, CqeStatus::InvalidOperand);
+        assert_eq!(c.error, Some(CqeError::IncompleteLinkChain));
+        assert!(!ring.op_dispatched(c.op_id.unwrap()).unwrap());
+    }
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // 4. Ring-level damage/backpressure STILL returns Err from ring_enter / poller_consume.
+    assert_eq!(
+        ring.ring_enter(999, 1, 1, Rights::READ, lbl, 0, &mut no_alloc),
+        Err(RingError::AddressSpaceIncarnationMismatch)
+    );
+    // Polling binding revoked -> whole-call error; revoked delegation slot -> per-entry CQE.
+    let slot_ref = ring
+        .register_delegated_slot(
+            DelegatedCxSlot {
+                channel_gen: 1,
+                slot_gen: 1,
+                region: 9,
+                rights: Rights::READ,
+                label: lbl,
+                revoked: false,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    ring.revoke_delegated_slot(slot_ref.slot_index).unwrap();
+    ring.enable_kernel_polling(PollingBinding {
+        binding_gen: 1,
+        activation_gen: 1,
+        region: 2,
+        max_rights: Rights::READ,
+        label_floor: lbl,
+        private_pages_only: true,
+        revoked: false,
+    })
+    .unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 40,
+            flags: SQE_FLAG_EXPLICIT_CX,
+            op: SqeOp::Nop,
+            explicit_cx: Some(slot_ref),
+        })
+        .unwrap();
+    let _ = ring.user_publish_sqe(Sqe::nop(41, 0)).unwrap();
+    let pout = ring.poller_consume(0, &mut no_alloc).unwrap();
+    assert_eq!(pout.admitted, 2);
+    assert_eq!(
+        ring.peek_unread_cqe(0).unwrap().error,
+        Some(CqeError::RevokedDelegationSlot)
+    );
+    assert_eq!(ring.peek_unread_cqe(1).unwrap().status, CqeStatus::Ok);
+    ring.revoke_polling_binding();
+    assert_eq!(
+        ring.poller_consume(0, &mut no_alloc),
+        Err(RingError::PollingBindingRevoked)
+    );
+    assert_eq!(ring.buffer_slot(bslot).unwrap().state, RegBufState::Free);
+    assert_eq!(no_alloc.allocations, 0);
+    ring.verify_invariants(true).unwrap();
+}
+
+#[test]
+fn nuc08_fos_9qmnm_1_ten_million_ops_constant_memory_and_oom_completion() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{
+        CompletionRing, OpId, RingError, RingPageLayout, Sqe, SqeOp,
+    };
+
+    const TOTAL_OPS: u64 = 10_000_000;
+    const BATCH: u64 = 32;
+
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let lbl = LabelSet::new(1, 8, 0, 1);
+    let mut ring = CompletionRing::try_new(layout, 64, 64, 1, 10, 1, 0, &mut alloc).unwrap();
+    let bytes_initial = ring.allocated_bytes();
+    let op_cap_initial = ring.op_table_capacity();
+
+    // Allocator fails on the VERY FIRST allocation request!
+    let mut fail_alloc = AllocBudget::fail_on(1);
+
+    // Pin one long-lived multishot op while 10,000,000 NOPs cycle around it.
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 0xDEAD_BEEF,
+            flags: 0,
+            op: SqeOp::TimerMultishot {
+                interval_ns: 100,
+                initial_credits: 1,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut fail_alloc)
+        .unwrap();
+
+    let mut done = 0u64;
+    while done < TOTAL_OPS {
+        let n = (TOTAL_OPS - done).min(BATCH);
+        for k in 0..n {
+            let _ = ring.user_publish_sqe(Sqe::nop(done + k, 0)).unwrap();
+        }
+        let out = ring
+            .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut fail_alloc)
+            .unwrap();
+        assert_eq!(out.admitted, n as usize);
+        ring.user_index.cq_head.value = ring.header().cq_tail;
+        assert_eq!(ring.reconcile_user_cq_head().unwrap(), n as u32);
+        done += n;
+    }
+
+    // Saturate the remaining 63 CQ slots so the next NOP returns synchronous RING_FULL (never a CQE!),
+    // then complete the pinned multishot into its reserved slot under failing allocator!
+    assert_eq!(
+        ring.emit_multishot_progress(OpId(0), 1, 42, &mut fail_alloc),
+        Ok(1)
+    );
+    for i in 0..62u64 {
+        let _ = ring.user_publish_sqe(Sqe::nop(i, 0)).unwrap();
+    }
+    assert_eq!(
+        ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut fail_alloc)
+            .unwrap()
+            .admitted,
+        62
+    );
+    assert_eq!(ring.free_cqe_slots(), 0);
+    let _ = ring.user_publish_sqe(Sqe::nop(999_999, 0)).unwrap();
+    assert_eq!(
+        ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut fail_alloc),
+        Err(RingError::RingFull)
+    );
+    // Terminal completion succeeds with 0 free ordinary slots AND failing allocator!
+    assert_eq!(
+        ring.close_and_drain(2, &mut fail_alloc),
+        Ok(1)
+    );
+    assert_eq!(ring.allocated_bytes(), bytes_initial);
+    assert_eq!(ring.op_table_capacity(), op_cap_initial);
+    assert_eq!(fail_alloc.allocations, 0);
+    assert_eq!(ring.total_ops_admitted(), TOTAL_OPS + 1 + 62);
+    assert_eq!(ring.total_terminal_cqes(), TOTAL_OPS + 1 + 62);
+    assert_eq!(ring.total_progress_cqes(), 1);
+    ring.verify_invariants(true).unwrap();
+}
+
+#[test]
+fn nuc08_fos_9qmnm_1_pilot_defects_stale_op_gen_and_buf_gen_advance() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{
+        CompletionRing, CqeError, CqeStatus, OpId, RegBufState, RingError, RingPageLayout, Sqe,
+        SqeOp,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let lbl = LabelSet::new(1, 8, 0, 1);
+    let mut ring = CompletionRing::try_new(layout, 4, 4, 1, 10, 1, 0, &mut alloc).unwrap();
+
+    // 1. Live multishot op rejects wrong/stale op_gen directly and via SqeOp::AddCredits!
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 1,
+            flags: 0,
+            op: SqeOp::TimerMultishot {
+                interval_ns: 10,
+                initial_credits: 2,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    let g0 = ring.op_generation(OpId(0)).unwrap();
+    assert_eq!(ring.add_credits(OpId(0), g0 + 1, 5), Err(RingError::StaleOperation));
+    assert_eq!(ring.add_credits(OpId(0), 0, 5), Err(RingError::StaleOperation));
+    assert_eq!(ring.op_credits_remaining(OpId(0)), Ok(2));
+
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 2,
+            flags: 0,
+            op: SqeOp::AddCredits {
+                target_op_id: OpId(0),
+                target_op_gen: g0 + 99,
+                delta: 5,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    let cqe = ring.peek_unread_cqe(0).unwrap();
+    assert_eq!(cqe.status, CqeStatus::InvalidOperand);
+    assert_eq!(cqe.error, Some(CqeError::StaleOperation));
+    assert_eq!(ring.op_credits_remaining(OpId(0)), Ok(2));
+
+    // Retire OpId(0) and wrap slots so slot 0 is reused by a NEW live multishot op:
+    // its generation MUST strictly increase, and g0 MUST be refused!
+    ring.complete_op(OpId(0), 0, CqeStatus::Cancelled, 0, &mut alloc)
+        .unwrap();
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+    for u in [3u64, 4] {
+        let _ = ring.user_publish_sqe(Sqe::nop(u, 0)).unwrap();
+    }
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 5,
+            flags: 0,
+            op: SqeOp::TimerMultishot {
+                interval_ns: 10,
+                initial_credits: 1,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    let g_reused = ring.op_generation(OpId(4)).unwrap();
+    assert!(g_reused > g0);
+    assert_eq!(ring.add_credits(OpId(4), g0, 3), Err(RingError::StaleOperation));
+    assert_eq!(ring.add_credits(OpId(4), g_reused, 3), Ok(4));
+    ring.complete_op(OpId(4), 0, CqeStatus::Cancelled, 0, &mut alloc)
+        .unwrap();
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // 2. Buffer generation MUST strictly advance across deliver, return, and cancel release!
+    let (bslot, g1) = ring.register_buffer(0x400, 4096, true, &mut alloc).unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 10,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: g1,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    let g2 = ring.deliver_buffer_to_reader(bslot).unwrap();
+    assert!(g2 > g1);
+    assert_eq!(
+        ring.return_buffer_from_reader(bslot, g1),
+        Err(RingError::StaleBufferGeneration)
+    );
+    ring.return_buffer_from_reader(bslot, g2).unwrap();
+    let g3 = ring.buffer_slot(bslot).unwrap().generation;
+    assert!(g3 > g2);
+    assert_eq!(ring.buffer_slot(bslot).unwrap().state, RegBufState::Free);
+    ring.complete_op(OpId(5), 0, CqeStatus::Ok, 4096, &mut alloc)
+        .unwrap();
+    ring.user_index.cq_head.value = ring.header().cq_tail;
+    ring.reconcile_user_cq_head().unwrap();
+
+    // Stale g1 and g2 MUST fail; current g3 succeeds; cancelling g3 advances to g4!
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 11,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: g2,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    let _ = ring
+        .user_publish_sqe(Sqe {
+            user_data: 12,
+            flags: 0,
+            op: SqeOp::ReadRegisteredBuf {
+                buf_slot: bslot,
+                buf_gen: g3,
+            },
+            explicit_cx: None,
+        })
+        .unwrap();
+    ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        ring.peek_unread_cqe(0).unwrap().error,
+        Some(CqeError::StaleBufferGeneration)
+    );
+    assert_eq!(
+        ring.buffer_slot(bslot).unwrap().state,
+        RegBufState::InFlight(OpId(7))
+    );
+    ring.complete_op(OpId(7), 0, CqeStatus::Cancelled, 0, &mut alloc)
+        .unwrap();
+    let g4 = ring.buffer_slot(bslot).unwrap().generation;
+    assert!(g4 > g3);
+    ring.verify_invariants(true).unwrap();
+}
+
+#[test]
+fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{
+        CompletionRing, Cqe, CqeError, CqeStatus, DelegatedCxSlot, OpId, RegBufState, RingError,
+        RingPageLayout, SQE_FLAG_EXPLICIT_CX, SQE_FLAG_LINK, Sqe, SqeOp,
+    };
+    use std::collections::BTreeMap;
+
+    // External recorder outside CompletionRing (proving zero in-ring history is needed!).
+    struct ExternalRecorder {
+        progress_seen: BTreeMap<usize, u32>,
+        terminal_seen: BTreeMap<usize, Cqe>,
+        total_recorded: u64,
+    }
+    impl ExternalRecorder {
+        fn new() -> Self {
+            Self {
+                progress_seen: BTreeMap::new(),
+                terminal_seen: BTreeMap::new(),
+                total_recorded: 0,
+            }
+        }
+        fn drain(&mut self, ring: &mut CompletionRing) {
+            let unread = ring.unread_cqes();
+            for i in 0..unread {
+                let cqe = ring.peek_unread_cqe(i).expect("unread CQE");
+                self.total_recorded += 1;
+                let op_id = cqe.op_id.expect("every CQE has op_id").0;
+                if cqe.is_progress() {
+                    assert!(
+                        !self.terminal_seen.contains_key(&op_id),
+                        "progress CQE after terminal for op {op_id}"
+                    );
+                    let next = self.progress_seen.entry(op_id).or_insert(0);
+                    *next += 1;
+                    assert_eq!(cqe.progress_seq, *next, "out-of-order progress for op {op_id}");
+                } else {
+                    assert!(
+                        self.terminal_seen.insert(op_id, cqe).is_none(),
+                        "duplicate terminal CQE for op {op_id}"
+                    );
+                }
+            }
+            ring.user_index.cq_head.value = ring.header().cq_tail;
+            assert_eq!(ring.reconcile_user_cq_head().unwrap(), unread as u32);
+        }
+    }
+
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let lbl = LabelSet::new(1, 8, 0, 1);
+    let mut ring =
+        CompletionRing::try_new(layout, 16, 16, 42, 10, 1, u32::MAX - 5, &mut alloc).unwrap();
+    let (b0, _) = ring.register_buffer(0x500, 4096, true, &mut alloc).unwrap();
+    let (b1, _) = ring.register_buffer(0x501, 4096, true, &mut alloc).unwrap();
+    let live_slot = ring
+        .register_delegated_slot(
+            DelegatedCxSlot {
+                channel_gen: 7,
+                slot_gen: 1,
+                region: 11,
+                rights: Rights::READ,
+                label: lbl,
+                revoked: false,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let revoked_slot = ring
+        .register_delegated_slot(
+            DelegatedCxSlot {
+                channel_gen: 7,
+                slot_gen: 1,
+                region: 12,
+                rights: Rights::READ,
+                label: lbl,
+                revoked: false,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    ring.revoke_delegated_slot(revoked_slot.slot_index).unwrap();
+
+    let fixed_bytes = ring.allocated_bytes();
+    let mut no_alloc = AllocBudget::fail_on(1);
+    let mut rec = ExternalRecorder::new();
+    let mut active_ops: Vec<OpId> = Vec::new();
+    let mut active_multishots: Vec<(OpId, u64)> = Vec::new();
+    let mut now_ns = 0u64;
+    let mut next_ud = 1u64;
+    let mut saw_ring_full = 0usize;
+    let mut saw_entry_errors = 0usize;
+    let mut saw_linked_exits = 0usize;
+
+    for round in 0..400usize {
+        // Publish 1..=5 SQEs forming random chains (occasionally leaving trailing LINK incomplete).
+        let batch_len = ((next_u64() % 5) + 1) as usize;
+        let mut published_seqs = Vec::new();
+        for idx in 0..batch_len {
+            if fos_nucleus_region::ring::ring_distance(
+                ring.user_index.sq_tail.value,
+                ring.header().sq_head,
+            ) >= ring.header().sq_capacity
+            {
+                break;
+            }
+            let is_last = idx + 1 == batch_len;
+            let link = if is_last {
+                // 10% chance of intentionally incomplete trailing LINK chain.
+                (next_u64() % 10) == 0
+            } else {
+                (next_u64() % 3) == 0
+            };
+            let mut flags = if link { SQE_FLAG_LINK } else { 0 };
+            let mut explicit_cx = None;
+            let kind = next_u64() % 10;
+            let op = match kind {
+                0 | 1 => SqeOp::Nop,
+                2 => SqeOp::ChannelSend {
+                    // Half valid (READ), half invalid (WRITE -> missing right).
+                    required_rights: if (next_u64() & 1) == 0 {
+                        Rights::READ
+                    } else {
+                        Rights::WRITE
+                    },
+                },
+                3 => {
+                    let b = if (next_u64() & 1) == 0 { b0 } else { b1 };
+                    let cur_gen = ring.buffer_slot(b).unwrap().generation;
+                    // Mix valid, stale gen, or out-of-range slot.
+                    match next_u64() % 3 {
+                        0 => SqeOp::ReadRegisteredBuf {
+                            buf_slot: b,
+                            buf_gen: cur_gen,
+                        },
+                        1 => SqeOp::ReadRegisteredBuf {
+                            buf_slot: b,
+                            buf_gen: cur_gen.wrapping_add(1),
+                        },
+                        _ => SqeOp::ReadRegisteredBuf {
+                            buf_slot: 99,
+                            buf_gen: 1,
+                        },
+                    }
+                }
+                4 => SqeOp::WaitTimed {
+                    key: next_ud,
+                    deadline_ns: now_ns + 5 + (next_u64() % 30),
+                },
+                5 => SqeOp::TimerMultishot {
+                    interval_ns: 10,
+                    initial_credits: ((next_u64() % 3) + 1) as u32,
+                },
+                6 => {
+                    flags |= SQE_FLAG_EXPLICIT_CX;
+                    explicit_cx = Some(if (next_u64() & 1) == 0 {
+                        live_slot
+                    } else {
+                        revoked_slot
+                    });
+                    SqeOp::Nop
+                }
+                7 => {
+                    if let Some(&(ms_id, ms_gen)) = active_multishots.last() {
+                        SqeOp::AddCredits {
+                            target_op_id: ms_id,
+                            target_op_gen: if (next_u64() & 1) == 0 {
+                                ms_gen
+                            } else {
+                                ms_gen + 1
+                            },
+                            delta: (next_u64() % 3) as u32,
+                        }
+                    } else {
+                        SqeOp::Nop
+                    }
+                }
+                8 => SqeOp::TimerOneShot {
+                    deadline_ns: now_ns + (next_u64() % 20),
+                },
+                _ => SqeOp::CancelBySeq {
+                    target_ring_gen: 42,
+                    target_seq: ring.header().sq_head,
+                },
+            };
+            let seq = ring
+                .user_publish_sqe(Sqe {
+                    user_data: next_ud,
+                    flags,
+                    op,
+                    explicit_cx,
+                })
+                .unwrap();
+            published_seqs.push(seq);
+            next_ud += 1;
+        }
+
+        // Occasionally pre-cancel a published unconsumed SQE.
+        if !published_seqs.is_empty() && (next_u64() % 5) == 0 {
+            let pick = published_seqs[(next_u64() as usize) % published_seqs.len()];
+            let _ = ring.cancel_position(42, pick, 0, &mut no_alloc);
+        }
+
+        let before_admitted = ring.total_ops_admitted() as usize;
+        match ring.ring_enter(10, 1, 1, Rights::READ, lbl, (round % 4) as u32, &mut no_alloc) {
+            Ok(out) => {
+                let after_admitted = ring.total_ops_admitted() as usize;
+                assert_eq!(after_admitted - before_admitted, out.admitted);
+                for id_num in before_admitted..after_admitted {
+                    let op_id = OpId(id_num);
+                    if ring.op_generation(op_id).is_ok() {
+                        active_ops.push(op_id);
+                        if ring.op_credits_remaining(op_id).unwrap_or(0) > 0
+                            && let Ok(g) = ring.op_generation(op_id)
+                        {
+                            active_multishots.push((op_id, g));
+                        }
+                    }
+                }
+            }
+            Err(RingError::RingFull) => {
+                saw_ring_full += 1;
+            }
+            Err(other) => panic!("unexpected whole-call ring_enter error at round {round}: {other:?}"),
+        }
+
+        // Occasionally emit multishot progress or complete/deliver buffers or advance clock.
+        if let Some(&(ms_id, _)) = active_multishots.first() {
+            let _ = ring.emit_multishot_progress(ms_id, 1, round as u64, &mut no_alloc);
+        }
+        for b in [b0, b1] {
+            match ring.buffer_slot(b).unwrap().state {
+                RegBufState::InFlight(owner) if (next_u64() % 3) == 0 => {
+                    let rg = ring.deliver_buffer_to_reader(b).unwrap();
+                    ring.return_buffer_from_reader(b, rg).unwrap();
+                    let _ = ring.complete_op(owner, 0, CqeStatus::Ok, 4096, &mut no_alloc);
+                }
+                _ => {}
+            }
+        }
+        now_ns += 5;
+        let _ = ring.advance_clock(now_ns, 0, &mut no_alloc).unwrap();
+        while ring.reserved_terminal_cqes() >= 10 && !active_ops.is_empty() {
+            let victim = active_ops.remove(0);
+            let st = if (next_u64() & 1) == 0 {
+                CqeStatus::Ok
+            } else {
+                CqeStatus::Cancelled
+            };
+            let _ = ring.complete_op(victim, 2, st, 0, &mut no_alloc);
+        }
+        if (round % 2) == 0 && !active_ops.is_empty() {
+            let victim = active_ops.remove(0);
+            let st = if (next_u64() & 1) == 0 {
+                CqeStatus::Ok
+            } else {
+                CqeStatus::Cancelled
+            };
+            let _ = ring.complete_op(victim, 2, st, 0, &mut no_alloc);
+        }
+
+        // Drain CQEs periodically (sometimes leave unread CQEs to trigger RING_FULL!).
+        if (next_u64() % 4) != 0 || ring.unread_cqes() >= 12 {
+            let unread = ring.unread_cqes();
+            for i in 0..unread {
+                let c = ring.peek_unread_cqe(i).unwrap();
+                if let Some(err) = c.error {
+                    if err == CqeError::LinkedExit {
+                        saw_linked_exits += 1;
+                    } else {
+                        saw_entry_errors += 1;
+                    }
+                }
+            }
+            rec.drain(&mut ring);
+        }
+
+        assert_eq!(ring.allocated_bytes(), fixed_bytes);
+        assert_eq!(no_alloc.allocations, 0);
+        ring.verify_invariants(false).unwrap();
+        active_multishots.retain(|&(id, _)| !rec.terminal_seen.contains_key(&id.0));
+    }
+
+    // Drain any remaining unread CQEs, close ring, drain final terminal CQEs!
+    rec.drain(&mut ring);
+    let _ = ring.close_and_drain(0, &mut no_alloc).unwrap();
+    rec.drain(&mut ring);
+    ring.verify_invariants(true).unwrap();
+
+    // Every single admitted op MUST have appeared in ExternalRecorder with EXACTLY ONE terminal CQE!
+    let total_ops = ring.total_ops_admitted() as usize;
+    assert!(total_ops > 500, "expected rich batch coverage, got {total_ops}");
+    assert_eq!(rec.terminal_seen.len(), total_ops);
+    for id in 0..total_ops {
+        assert!(
+            rec.terminal_seen.contains_key(&id),
+            "missing terminal CQE for admitted op {id}"
+        );
+    }
+    assert!(saw_entry_errors > 20, "expected diverse per-entry errors, got {saw_entry_errors}");
+    assert!(saw_linked_exits > 5, "expected linked exit cascades, got {saw_linked_exits}");
+    assert!(saw_ring_full > 0, "expected RING_FULL pressure during property run");
+    assert_eq!(ring.allocated_bytes(), fixed_bytes);
+    assert_eq!(no_alloc.allocations, 0);
 }
