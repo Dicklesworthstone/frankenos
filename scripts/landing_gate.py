@@ -58,7 +58,8 @@ G2_WORKERS = "ts1,vmi1152480"
 # would take the job. On a shared fleet that says nothing about the lane, so it is asked again.
 OFFLOAD_REFUSED = (103, 120)
 OFFLOAD_TRIES = 12
-OFFLOAD_PAUSE = 30
+# A try that is refused at once waits as long as RCH itself waits for a free worker, so the tries last an hour.
+OFFLOAD_PAUSE = 300
 # Lanes that this machine sends out at the same time.
 OFFLOAD_AT_ONCE = 8
 G2_TARGET_DIR = "target-g2"
@@ -4219,8 +4220,10 @@ def offload(name, command, manifest, paths, timeout):
         p = subprocess.run(command, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         took = time.monotonic() - began
         log, rc = p.stdout.decode(errors="replace"), p.returncode
-        print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s", flush=True)
-        if rc not in OFFLOAD_REFUSED or RCH_UNCONFIRMED.search(log) or attempt == OFFLOAD_TRIES:
+        refused = rc in OFFLOAD_REFUSED and not RCH_UNCONFIRMED.search(log)
+        said = [line for line in log.splitlines() if refused and line.startswith("[RCH] ")]
+        print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s", *said[-1:], flush=True)
+        if not refused or attempt == OFFLOAD_TRIES:
             break
         if "requires a probe after budget release" in log:
             try:
