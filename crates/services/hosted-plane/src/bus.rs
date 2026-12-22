@@ -275,6 +275,9 @@ pub struct HostedState {
     view_unsaved: Option<String>,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
+    // Canonical (method, args) digest for the in-flight operation (`fos-zckc7.18`),
+    // omitted for `secret.*` and `session.*` so no secret material enters the log.
+    pending_request_digest: Option<(String, String)>,
 }
 
 impl Drop for HostedState {
@@ -382,6 +385,7 @@ impl HostedState {
             depot_refused,
             view_unsaved: None,
             cuts,
+            pending_request_digest: None,
         };
         state.advance_counters();
         // A full disk can refuse the save. The view in memory is complete.
@@ -702,14 +706,40 @@ impl HostedState {
         })
     }
 
+    fn request_digest_for(method: &str, args: &JsonValue) -> Option<String> {
+        // Never stamp a request digest for secret/session calls (may contain secrets)
+        // or approval records (which enforce an exact frozen field schema and carry
+        // single-use presence nonces).
+        if method.starts_with("secret.")
+            || method.starts_with("session.")
+            || method.starts_with("approval.")
+        {
+            return None;
+        }
+        let canonical = JsonValue::obj(vec![
+            ("method", JsonValue::str_val(method)),
+            ("args", args.clone()),
+        ])
+        .to_canonical_string();
+        Some(blake3_hex(canonical.as_bytes()))
+    }
+
     fn record_and_apply(
         &mut self,
         op_id: &str,
         principal: &str,
         kind: WitnessKind,
-        payload: JsonValue,
+        mut payload: JsonValue,
     ) -> Result<u64, PlaneError> {
         self.record_cuts()?;
+        if matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
+            && let Some((cur_op, digest)) = &self.pending_request_digest
+            && cur_op == op_id
+            && let JsonValue::Object(map) = &mut payload
+            && !map.contains_key("request_digest")
+        {
+            map.insert("request_digest".into(), JsonValue::str_val(digest));
+        }
         self.witness.append(op_id, principal, kind, payload)?;
         self.show_recorded()
     }
@@ -853,11 +883,48 @@ impl HostedState {
             ));
         }
 
+        // Refuse `dry_run: true` before acquiring locks, refreshing stores, or touching
+        // any log/workspace state unless the method genuinely previews (`fos-1hy83`).
+        match args.get("dry_run") {
+            None | Some(JsonValue::Bool(false)) => {}
+            Some(JsonValue::Bool(true)) => {
+                if Self::is_served_method(method) && !Self::supports_dry_run(method) {
+                    let mut reply = Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "DRY_RUN_UNSUPPORTED",
+                        &format!("method `{method}` does not support dry_run preview"),
+                        JsonValue::obj(vec![
+                            ("method", JsonValue::str_val(method)),
+                            ("dry_run_supported", JsonValue::Bool(false)),
+                        ]),
+                    );
+                    self.sign_off(&mut reply, principal, op_id, method);
+                    return DispatchOutcome::Reply(reply);
+                }
+            }
+            Some(_) => {
+                let mut reply = Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "INVALID_ARGUMENT",
+                    "`dry_run` must be a boolean",
+                    JsonValue::Null,
+                );
+                self.sign_off(&mut reply, principal, op_id, method);
+                return DispatchOutcome::Reply(reply);
+            }
+        }
+
         let ready = lock_stores(&self.jail).and_then(|lock| self.refresh().map(|()| lock));
         match ready {
             Ok(lock) => {
                 let before = self.witness.head_seq();
                 let lost = self.lost_refusals();
+                self.pending_request_digest =
+                    Self::request_digest_for(method, args).map(|d| (op_id.to_string(), d));
                 let mut outcome = self.dispatch_locked(
                     &lock,
                     surface,
@@ -868,6 +935,7 @@ impl HostedState {
                     method,
                     args,
                 );
+                self.pending_request_digest = None;
                 if let DispatchOutcome::Reply(reply) = &mut outcome {
                     let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
                     let open = self.unfinished_since(before).filter(|_| refused);
@@ -923,7 +991,8 @@ impl HostedState {
         }
 
         // Guard against blindly repeating or conflicting an operation that already has
-        // an existing Witness intent/commit record (`FOS-INV-16`).
+        // an existing Witness intent/commit record (`FOS-INV-16`, `fos-zckc7.18`).
+        let incoming_digest = Self::request_digest_for(method, args);
         if matches!(
             method,
             "session.register"
@@ -953,6 +1022,23 @@ impl HostedState {
                     ]),
                 ));
             }
+            if let (Some(saved), Some(incoming)) = (
+                existing.request_digest.as_deref(),
+                incoming_digest.as_deref(),
+            ) && saved != incoming
+            {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    "IDEMPOTENCY_CONFLICT",
+                    "op_id already bound to different request arguments",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val(op_id)),
+                        ("effect_repeated", JsonValue::Bool(false)),
+                    ]),
+                ));
+            }
             match existing.state {
                 OpLifecycle::IntentOnly => {
                     return DispatchOutcome::Reply(Self::err_envelope(
@@ -969,6 +1055,7 @@ impl HostedState {
                     ));
                 }
                 OpLifecycle::Committed => {
+                    let compared = existing.request_digest.is_some() && incoming_digest.is_some();
                     let receipt = existing.receipt.unwrap_or(JsonValue::Null);
                     let mut out = match &receipt {
                         JsonValue::Object(m) => m.clone(),
@@ -977,17 +1064,23 @@ impl HostedState {
                     out.insert("op_id".into(), JsonValue::str_val(op_id));
                     out.insert("replayed".into(), JsonValue::Bool(true));
                     out.insert("effect_repeated".into(), JsonValue::Bool(false));
+                    out.insert("arguments_compared".into(), JsonValue::Bool(compared));
                     out.insert(
                         "execution_count".into(),
                         JsonValue::Int(existing.execution_count as i64),
                     );
                     out.insert("receipt".into(), receipt);
-                    return DispatchOutcome::Reply(Self::ok_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        JsonValue::Object(out),
-                    ));
+                    let mut reply =
+                        Self::ok_envelope(request_id, posture, surface, JsonValue::Object(out));
+                    if !compared
+                        && let JsonValue::Object(env) = &mut reply
+                        && let Some(JsonValue::Array(warns)) = env.get_mut("warnings")
+                    {
+                        warns.push(JsonValue::str_val(
+                            "earlier operation record has no request digest; arguments were not compared",
+                        ));
+                    }
+                    return DispatchOutcome::Reply(reply);
                 }
             }
         }
@@ -9358,102 +9451,114 @@ impl HostedState {
         )
     }
 
+    const BASE_METHODS: &'static [&'static str] = &[
+        "session.register",
+        "depot.publish",
+        "oci.import",
+        "oci.list",
+        "service.list",
+        "service.status",
+        "service.token",
+        "service.start",
+        "service.stop",
+        "service.fault",
+        "service.restart",
+        "service.ping",
+        "service.check-auth",
+        "approval.challenge",
+        "approval.vote",
+        "approval.status",
+        "secret.unlock",
+        "secret.add",
+        "secret.list",
+        "secret.issue-ref",
+        "secret.sign",
+        "secret.rotate",
+        "secret.revoke",
+        "secret.export-raw",
+        "plane.doctor",
+        "plane.confinement",
+        "config.get",
+        "config.commit",
+        "config.rollback",
+        "config.trial.start",
+        "config.trial.eval",
+        "config.views",
+        "config.import-view",
+        "audit.record",
+        "audit.checkpoint",
+        "audit.cert.use",
+        "audit.cert.non-use",
+        "crash.list",
+        "crash.view",
+        "crash.seal-core",
+        "crash.harvest",
+        "crash.unlock-vault",
+        "crash.open-harvest",
+        "graph.add-node",
+        "graph.add-edge",
+        "graph.query",
+        "identity.enroll",
+        "identity.password-login",
+        "identity.grant-approval",
+        "identity.delegate",
+        "identity.revoke",
+        "identity.auth",
+        "identity.bind-agent",
+        "anchor.as-of",
+        "anchor.capture",
+        "anchor.verify",
+        "anchor.export-verify",
+        "exposure.status",
+        "exposure.reserve",
+        "exposure.cancel",
+        "exposure.reconcile",
+        "capsule.assemble",
+        "lease.acquire",
+        "mail.send",
+        "atlas.query",
+        "atlas.rebuild",
+        "session.replay",
+        "op.reconcile",
+    ];
+
+    const WORKSPACE_METHODS: &'static [&'static str] = &[
+        "oci.materialize",
+        "workspace.situation",
+        "workspace.atlas",
+        "workspace.budget.carve",
+        "workspace.lease.acquire",
+        "workspace.lease.renew",
+        "workspace.lease.release",
+        "workspace.lease.list",
+        "workspace.edit",
+        "workspace.edit.status",
+        "workspace.epoch.advance",
+        "workspace.idem.compact",
+        "workspace.undo",
+        "workspace.swarm.run",
+        "workspace.swarm.status",
+        "workspace.fork",
+        "workspace.fork.edit",
+        "workspace.compare",
+        "workspace.promote",
+        "workspace.discard",
+    ];
+
+    fn is_served_method(method: &str) -> bool {
+        Self::BASE_METHODS.contains(&method) || Self::WORKSPACE_METHODS.contains(&method)
+    }
+
+    fn supports_dry_run(method: &str) -> bool {
+        method == "workspace.edit"
+    }
+
     // Existing HST.02 operator surface. Only the in-process server owner
     // can grant this view. Ordinary socket peers use the Nerve catalogue.
     fn operator_tools(&self) -> Vec<JsonValue> {
-        let mut tool_names: Vec<&str> = vec![
-            "session.register",
-            "depot.publish",
-            "oci.import",
-            "oci.list",
-            "service.list",
-            "service.status",
-            "service.token",
-            "service.start",
-            "service.stop",
-            "service.fault",
-            "service.restart",
-            "service.ping",
-            "service.check-auth",
-            "approval.challenge",
-            "approval.vote",
-            "approval.status",
-            "secret.unlock",
-            "secret.add",
-            "secret.list",
-            "secret.issue-ref",
-            "secret.sign",
-            "secret.rotate",
-            "secret.revoke",
-            "secret.export-raw",
-            "plane.doctor",
-            "plane.confinement",
-            "config.get",
-            "config.commit",
-            "config.rollback",
-            "config.trial.start",
-            "config.trial.eval",
-            "config.views",
-            "config.import-view",
-            "audit.record",
-            "audit.checkpoint",
-            "audit.cert.use",
-            "audit.cert.non-use",
-            "crash.list",
-            "crash.view",
-            "crash.seal-core",
-            "crash.harvest",
-            "crash.unlock-vault",
-            "crash.open-harvest",
-            "graph.add-node",
-            "graph.add-edge",
-            "graph.query",
-            "identity.enroll",
-            "identity.password-login",
-            "identity.grant-approval",
-            "identity.delegate",
-            "identity.revoke",
-            "identity.auth",
-            "identity.bind-agent",
-            "anchor.as-of",
-            "anchor.capture",
-            "anchor.verify",
-            "anchor.export-verify",
-            "exposure.status",
-            "exposure.reserve",
-            "exposure.cancel",
-            "exposure.reconcile",
-            "capsule.assemble",
-            "lease.acquire",
-            "mail.send",
-            "atlas.query",
-            "atlas.rebuild",
-            "session.replay",
-            "op.reconcile",
-        ];
+        let mut tool_names: Vec<&str> = Self::BASE_METHODS.to_vec();
         if self.workspace_root.is_some() {
-            tool_names.extend_from_slice(&[
-                "oci.materialize",
-                "workspace.situation",
-                "workspace.atlas",
-                "workspace.budget.carve",
-                "workspace.lease.acquire",
-                "workspace.lease.renew",
-                "workspace.lease.release",
-                "workspace.lease.list",
-                "workspace.edit",
-                "workspace.edit.status",
-                "workspace.epoch.advance",
-                "workspace.idem.compact",
-                "workspace.undo",
-                "workspace.swarm.run",
-                "workspace.swarm.status",
-                "workspace.fork",
-                "workspace.fork.edit",
-                "workspace.compare",
-                "workspace.promote",
-                "workspace.discard",
-            ]);
+            tool_names.extend_from_slice(Self::WORKSPACE_METHODS);
         }
         tool_names
             .iter()
@@ -12925,6 +13030,276 @@ mod recorded_tests {
         );
         let why = certificate(&mut plane, "ann", "/config").1;
         assert_eq!(why, format!("record_without_a_rule:witness_seq={new}"));
+        plane.remove();
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(cur).unwrap().map(Result::unwrap).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(base, &path, out);
+                } else if ft.is_file() {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// `fos-1hy83`: every served method is asked with `dry_run: true`; only
+    /// `workspace.edit` previews and answers ok, every other served method
+    /// refuses `DRY_RUN_UNSUPPORTED` (`unsupported`, exit 15, `wrote: none`),
+    /// and the profile logs and workspace stay byte-for-byte identical.
+    #[test]
+    fn fos_1hy83_dry_run_refuses_every_method_without_preview_and_touches_nothing() {
+        let mut plane = Plane::new("dry-run-gate");
+        // Seed live lease, edit, and file state so undo/fork/carve/etc. have real targets.
+        data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
+        data(&plane.call(
+            "ann",
+            "workspace.edit",
+            vec![
+                ("path", text("a")),
+                ("content", text("before-dry-run")),
+                ("idempotency_key", text("seed-edit")),
+            ],
+        ));
+        assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"before-dry-run");
+
+        let profile_before = snapshot_tree(plane.state.jail.root());
+        let ws_before = snapshot_tree(&plane.ws);
+        let head_before = plane.state.witness.head_seq();
+
+        let tools = plane.state.operator_tools();
+        let methods: Vec<String> = tools
+            .iter()
+            .filter_map(|t| t.get("name")?.as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            methods.len(),
+            HostedState::BASE_METHODS.len() + HostedState::WORKSPACE_METHODS.len()
+        );
+
+        let mut previewed = Vec::new();
+        let mut refused_count = 0usize;
+        for method in &methods {
+            let mut args = match method.as_str() {
+                "workspace.edit" => vec![
+                    ("path", text("a")),
+                    ("content", text("preview-only")),
+                    ("idempotency_key", text("dry-edit-k1")),
+                ],
+                "workspace.budget.carve" => {
+                    vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))]
+                }
+                "workspace.fork" => vec![("branch", text("dry-branch"))],
+                "workspace.undo" => vec![("agent", text("ann"))],
+                "service.start" => vec![("name", text("svc-dry"))],
+                "config.commit" => vec![head(&plane), change(HOST, text("dry-host"))],
+                "session.register" => vec![("alias", text("dry-sess"))],
+                _ => vec![],
+            };
+            args.push(("dry_run", JsonValue::Bool(true)));
+            let reply = plane.call("ann", method, args);
+            if method == "workspace.edit" {
+                assert_eq!(code(&reply), "ok", "{method}: {reply:?}");
+                assert_eq!(
+                    reply.get("data").and_then(|d| d.get("dry_run")),
+                    Some(&JsonValue::Bool(true)),
+                    "{method}: {reply:?}"
+                );
+                previewed.push(method.clone());
+            } else {
+                assert_eq!(code(&reply), "DRY_RUN_UNSUPPORTED", "{method}: {reply:?}");
+                assert_eq!(reply::exit_code(&reply), 15, "{method}: {reply:?}");
+                let err = reply.get("error").unwrap();
+                assert_eq!(
+                    err.get("class"),
+                    Some(&text("unsupported")),
+                    "{method}: {reply:?}"
+                );
+                assert_eq!(err.get("wrote"), Some(&text("none")), "{method}: {reply:?}");
+                refused_count += 1;
+            }
+        }
+        assert_eq!(previewed, vec!["workspace.edit".to_string()]);
+        assert_eq!(refused_count, methods.len() - 1);
+
+        // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
+        let bad_type = plane.call(
+            "ann",
+            "workspace.fork",
+            vec![("branch", text("b")), ("dry_run", text("true"))],
+        );
+        assert_eq!(code(&bad_type), "INVALID_ARGUMENT", "{bad_type:?}");
+        assert_eq!(reply::exit_code(&bad_type), 2);
+        assert_eq!(
+            bad_type.get("error").and_then(|e| e.get("wrote")),
+            Some(&text("none"))
+        );
+
+        // Unknown method with `dry_run: true` still reports UNKNOWN_METHOD (exit 2).
+        let unknown = plane.call(
+            "ann",
+            "no.such.method",
+            vec![("dry_run", JsonValue::Bool(true))],
+        );
+        assert_eq!(code(&unknown), "UNKNOWN_METHOD", "{unknown:?}");
+        assert_eq!(reply::exit_code(&unknown), 2);
+
+        // Every byte of both the profile store and workspace stayed completely untouched.
+        assert_eq!(plane.state.witness.head_seq(), head_before);
+        assert_eq!(snapshot_tree(plane.state.jail.root()), profile_before);
+        assert_eq!(snapshot_tree(&plane.ws), ws_before);
+
+        // Control: without `dry_run`, the exact same workspace calls perform their mutation.
+        data(&plane.call(
+            "ann",
+            "workspace.budget.carve",
+            vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))],
+        ));
+        data(&plane.call(
+            "ann",
+            "workspace.fork",
+            vec![("branch", text("live-branch"))],
+        ));
+        data(&plane.call("ann", "workspace.undo", vec![("agent", text("ann"))]));
+        assert!(plane.state.witness.head_seq() > head_before);
+        assert!(!plane.ws.join("a").exists());
+        plane.remove();
+    }
+
+    /// `fos-zckc7.18`: an operation stores the canonical digest of `(method, args)`
+    /// on its first record (except `secret.*` / `session.*`). Repeating the same
+    /// `op_id` with different arguments fails closed with `IDEMPOTENCY_CONFLICT` and
+    /// runs nothing; older records without a digest still replay while stating
+    /// `arguments_compared: false`.
+    #[test]
+    fn fos_zckc7_18_request_digest_stops_reused_op_id_with_other_args() {
+        let mut plane = Plane::new("op-digest");
+        let first = send(
+            &mut plane,
+            "ann",
+            "op-lease-1",
+            "lease.acquire",
+            vec![("path", text("src/one.rs"))],
+        );
+        assert_eq!(code(&first), "ok", "{first:?}");
+
+        // Same op_id + same arguments replays cleanly with arguments_compared = true.
+        let same = send(
+            &mut plane,
+            "ann",
+            "op-lease-1",
+            "lease.acquire",
+            vec![("path", text("src/one.rs"))],
+        );
+        assert_eq!(code(&same), "ok", "{same:?}");
+        assert_eq!(
+            same.get("data").and_then(|d| d.get("replayed")),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            same.get("data").and_then(|d| d.get("arguments_compared")),
+            Some(&JsonValue::Bool(true))
+        );
+
+        // Same op_id + DIFFERENT arguments fails closed with IDEMPOTENCY_CONFLICT; nothing runs!
+        let head_before = plane.state.witness.head_seq();
+        let diff = send(
+            &mut plane,
+            "ann",
+            "op-lease-1",
+            "lease.acquire",
+            vec![("path", text("src/two.rs"))],
+        );
+        assert_eq!(code(&diff), "IDEMPOTENCY_CONFLICT", "{diff:?}");
+        assert_eq!(reply::exit_code(&diff), 4);
+        assert_eq!(plane.state.witness.head_seq(), head_before);
+        assert!(plane.state.atlas.leases.covering("src/two.rs", 0).is_none());
+
+        // Survives restart: Atlas rebuilds request_digest from Witness records.
+        plane.restart();
+        let diff_after_restart = send(
+            &mut plane,
+            "ann",
+            "op-lease-1",
+            "lease.acquire",
+            vec![("path", text("src/three.rs"))],
+        );
+        assert_eq!(
+            code(&diff_after_restart),
+            "IDEMPOTENCY_CONFLICT",
+            "{diff_after_restart:?}"
+        );
+
+        // Legacy log record with NO request_digest still replays and reports arguments_compared = false.
+        let legacy = JsonValue::obj(vec![
+            ("method", text("lease.acquire")),
+            (
+                "receipt",
+                JsonValue::obj(vec![("path", text("src/legacy.rs"))]),
+            ),
+        ]);
+        let appended =
+            plane
+                .state
+                .witness
+                .append("legacy-op", "ann", WitnessKind::OpCommit, legacy);
+        assert!(appended.is_ok());
+        plane.restart();
+        let legacy_replay = send(
+            &mut plane,
+            "ann",
+            "legacy-op",
+            "lease.acquire",
+            vec![("path", text("src/other.rs"))],
+        );
+        assert_eq!(code(&legacy_replay), "ok", "{legacy_replay:?}");
+        assert_eq!(
+            legacy_replay.get("data").and_then(|d| d.get("replayed")),
+            Some(&JsonValue::Bool(true))
+        );
+        assert_eq!(
+            legacy_replay
+                .get("data")
+                .and_then(|d| d.get("arguments_compared")),
+            Some(&JsonValue::Bool(false))
+        );
+        let warns = legacy_replay
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("not compared"))),
+            "{legacy_replay:?}"
+        );
+
+        // Secret and session methods NEVER receive a request_digest in the log.
+        assert!(HostedState::request_digest_for("secret.add", &JsonValue::Null).is_none());
+        assert!(HostedState::request_digest_for("session.register", &JsonValue::Null).is_none());
+        let sess = send(
+            &mut plane,
+            "ann",
+            "sess-op-1",
+            "session.register",
+            vec![("alias", text("ann-1"))],
+        );
+        assert_eq!(code(&sess), "ok", "{sess:?}");
+        for rec in plane.state.witness.records() {
+            if rec.op_id == "sess-op-1" {
+                assert!(rec.payload.get("request_digest").is_none(), "{rec:?}");
+            }
+        }
         plane.remove();
     }
 }

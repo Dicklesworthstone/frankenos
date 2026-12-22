@@ -863,6 +863,50 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
     }
 }
 
+/// Derive the wire `op_id` for a dynamic Nerve command (`fos-zckc7.18`):
+/// - With `--idempotency-key`, bind deterministically to `(principal, method, key)` so a
+///   retry across processes is the same operation while distinct keys never collide.
+/// - Without a key, draw 128 bits of OS randomness so separate processes never share an id.
+fn derive_dynamic_op_id(
+    principal: &str,
+    wire_method: &str,
+    idempotency_key: Option<&str>,
+    seq: u64,
+) -> String {
+    if let Some(key) = idempotency_key {
+        let preimage = format!(
+            "fos-nervec-op-v1\0{}\0{principal}\0{}\0{wire_method}\0{}\0{key}",
+            principal.len(),
+            wire_method.len(),
+            key.len()
+        );
+        let digest = crate::sha256::sha256_hex(preimage.as_bytes());
+        return format!("nervec-op-{}", &digest[..32]);
+    }
+    let mut entropy = [0u8; 16];
+    let got_os_random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut entropy))
+        .is_ok();
+    if got_os_random {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = String::with_capacity(32);
+        for b in entropy {
+            hex.push(HEX[(b >> 4) as usize] as char);
+            hex.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        return format!("nervec-op-r-{hex}");
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let fallback = format!(
+        "fos-nervec-rand-v1\0{}\0{nanos}\0{seq}\0{principal}\0{wire_method}",
+        std::process::id()
+    );
+    let digest = crate::sha256::sha256_hex(fallback.as_bytes());
+    format!("nervec-op-r-{}", &digest[..32])
+}
+
 fn resolve_dynamic_wire_method(iface: &InterfaceDef, svc: &ServiceDef, m: &MethodDef) -> String {
     if iface.name == "fos.workspace" && iface.major == 2 && svc.name == "Workspace" {
         return match m.name.as_str() {
@@ -2077,12 +2121,17 @@ impl FosRuntime {
         }
 
         let req_id = format!("nervec-fos-req-{}", self.next_plane_req);
-        let op_id = format!("nervec-fos-op-{}", self.next_plane_req);
-        self.next_plane_req = self.next_plane_req.saturating_add(1);
         let eff_principal = principal_override
             .as_deref()
             .unwrap_or(self.principal.as_str());
         let wire_method = resolve_dynamic_wire_method(&iface, svc_def, method_def);
+        let op_id = derive_dynamic_op_id(
+            eff_principal,
+            &wire_method,
+            idempotency_key.as_deref(),
+            self.next_plane_req,
+        );
+        self.next_plane_req = self.next_plane_req.saturating_add(1);
 
         let mut req_fields = vec![
             ("request_id", jstr(&req_id)),
@@ -2291,6 +2340,20 @@ impl FosRuntime {
                     JsonValue::Object(_) | JsonValue::Null => raw_data,
                     other => jobj(vec![("value", other)]),
                 };
+                if dry_run && data.get("dry_run").and_then(JsonValue::as_bool) != Some(true) {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        "peer answered ok to a dry_run request without confirming dry_run: true; check workspace and log before retrying",
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        &ask,
+                        format,
+                        meta_full,
+                    );
+                }
                 let seq = data
                     .get("witness_head_seq")
                     .or_else(|| data.get("witness_seq"))

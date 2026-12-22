@@ -1883,7 +1883,10 @@ service S {
             let p = sec_dir.join(name);
             fs::write(
                 &p,
-                format!("{}\n", nervec::json::JsonValue::Object(wrapper).to_canonical_string()),
+                format!(
+                    "{}\n",
+                    nervec::json::JsonValue::Object(wrapper).to_canonical_string()
+                ),
             )
             .expect("write tampered store");
             p
@@ -1898,8 +1901,11 @@ service S {
             );
         }
         assert!(
-            nervec::hosted::LabTransport::load_from_store(&write_signed("bad-epoch.json", bad_epoch))
-                .is_err(),
+            nervec::hosted::LabTransport::load_from_store(&write_signed(
+                "bad-epoch.json",
+                bad_epoch
+            ))
+            .is_err(),
             "load_store must reject epoch == 0"
         );
 
@@ -4409,4 +4415,191 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
         assert!(checked.is_ok(), "{checked:?} {at}");
     }
     peer.join().expect("peer");
+}
+
+#[test]
+fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let cases = [
+        // Old server ignores dry_run and executes fork, answering ok without data.dry_run = true.
+        (
+            "workspace fork --branch b1 --dry-run",
+            r#"{"ok":true,"meta":{"anchor":"w1_7_ab"},"data":{"branch":"b1","witness_seq":8}}"#,
+            11_u8,
+            Some("OUTCOME_UNKNOWN"),
+            Some("unknown"),
+        ),
+        // Old server ignores dry_run and executes carve_budget.
+        (
+            "workspace carve-budget --agent child1 --amount 25 --dry-run",
+            r#"{"ok":true,"meta":{"anchor":"w1_8_ab"},"data":{"agent":"child1","amount":25}}"#,
+            11_u8,
+            Some("OUTCOME_UNKNOWN"),
+            Some("unknown"),
+        ),
+        // Peer explicitly returns data.dry_run = false on a dry-run undo request.
+        (
+            "workspace undo --dry-run",
+            r#"{"ok":true,"meta":{"anchor":"w1_9_ab"},"data":{"dry_run":false,"reverted":1}}"#,
+            11_u8,
+            Some("OUTCOME_UNKNOWN"),
+            Some("unknown"),
+        ),
+        // New server refuses non-previewing method with class unsupported (exit 15, wrote: none).
+        (
+            "workspace undo --dry-run",
+            r#"{"ok":false,"meta":{"anchor":"w1_9_ab"},"error":{"code":"DRY_RUN_UNSUPPORTED","class":"unsupported","message":"method `workspace.undo` does not support dry_run preview","wrote":"none","retryable":false}}"#,
+            15_u8,
+            Some("DRY_RUN_UNSUPPORTED"),
+            Some("none"),
+        ),
+        // Genuine dry-run preview confirms data.dry_run = true -> exit 0 ok.
+        (
+            "workspace edit --path a --content preview --dry-run",
+            r#"{"ok":true,"meta":{"anchor":"w1_9_ab"},"data":{"dry_run":true,"path":"a"}}"#,
+            0_u8,
+            None,
+            None,
+        ),
+    ];
+
+    let dir = socket_dir("dry-run-confirm");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let replies: Vec<String> = cases.iter().map(|(_, r, ..)| (*r).to_string()).collect();
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            assert!(
+                line.contains(r#""dry_run":true"#),
+                "client must transmit dry_run:true: {line}"
+            );
+            writeln!(&stream, "{reply}").expect("reply");
+        }
+    });
+
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("interface");
+    for (command, reply, expected_exit, expected_code, expected_wrote) in cases {
+        let words = command.split(' ').map(String::from);
+        let socket = ["--plane-socket", sock.to_str().unwrap(), "--format", "json"];
+        let args: Vec<String> = words.chain(socket.map(String::from)).collect();
+        let got = fos.execute(&args, None);
+        let at = format!("{command} -> {reply}: {}", got.rendered);
+        assert_eq!(got.exit_code, expected_exit, "{at}");
+        assert_eq!(
+            verify_cli_stream(OutputFormat::Json, expected_exit, &got.rendered),
+            Ok(()),
+            "{at}"
+        );
+        if let Some(code_name) = expected_code {
+            assert_eq!(
+                got.envelope.get("ok"),
+                Some(&JsonValue::Bool(false)),
+                "{at}"
+            );
+            let err = got.envelope.get("error").expect(&at);
+            assert_eq!(err.get("code"), Some(&jstr(code_name)), "{at}");
+            assert_eq!(err.get("wrote"), expected_wrote.map(jstr).as_ref(), "{at}");
+        } else {
+            assert_eq!(got.envelope.get("ok"), Some(&JsonValue::Bool(true)), "{at}");
+            assert_eq!(
+                got.envelope.get("data").and_then(|d| d.get("dry_run")),
+                Some(&JsonValue::Bool(true)),
+                "{at}"
+            );
+        }
+        let mut envelope = got.envelope.as_object().unwrap().clone();
+        envelope.insert("exit_code".into(), JsonValue::Int(i64::from(expected_exit)));
+        let checked = validate_agent_envelope(&JsonValue::Object(envelope), &[]);
+        assert!(checked.is_ok(), "{checked:?} {at}");
+    }
+    peer.join().expect("peer");
+}
+
+#[test]
+fn fos_zckc7_18_separate_nervec_processes_derive_distinct_op_ids() {
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let commands = [
+        // Two separate processes with distinct idempotency keys MUST send distinct op_ids.
+        "workspace service-start --name one --principal ann --idempotency-key k5",
+        "workspace service-start --name two --principal ann --idempotency-key k6",
+        // Retrying the first process with identical (principal, method, key) MUST send the same op_id.
+        "workspace service-start --name one --principal ann --idempotency-key k5",
+        // Different principal with same key MUST send a distinct op_id.
+        "workspace service-start --name one --principal bob --idempotency-key k5",
+        // Two separate processes with NO idempotency key MUST send distinct random op_ids.
+        "workspace service-start --name three --principal ann",
+        "workspace service-start --name four --principal ann",
+    ];
+
+    let dir = socket_dir("op-id-derive");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let count = commands.len();
+    let peer = std::thread::spawn(move || {
+        let mut seen_op_ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            let req = parse_json(line.trim()).expect("valid request json");
+            let op_id = req
+                .get("op_id")
+                .and_then(JsonValue::as_str)
+                .expect("op_id string")
+                .to_owned();
+            seen_op_ids.push(op_id);
+            writeln!(
+                &stream,
+                r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab"}},"data":{{"service":"ok"}}}}"#
+            )
+            .expect("reply");
+        }
+        seen_op_ids
+    });
+
+    for cmd in commands {
+        // Fresh FosRuntime per call models separate OS processes (`fos-zckc7.18`).
+        let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("interface");
+        let words = cmd.split(' ').map(String::from);
+        let socket = ["--plane-socket", sock.to_str().unwrap(), "--format", "json"];
+        let args: Vec<String> = words.chain(socket.map(String::from)).collect();
+        let got = fos.execute(&args, None);
+        assert_eq!(got.exit_code, 0, "{cmd}: {}", got.rendered);
+    }
+
+    let op_ids = peer.join().expect("peer");
+    assert_eq!(op_ids.len(), 6);
+    assert_ne!(
+        op_ids[0], op_ids[1],
+        "k5 vs k6 must not collide: {op_ids:?}"
+    );
+    assert_eq!(
+        op_ids[0], op_ids[2],
+        "retry of (ann, service.start, k5) must match"
+    );
+    assert_ne!(op_ids[0], op_ids[3], "ann vs bob with k5 must not collide");
+    assert_ne!(
+        op_ids[4], op_ids[5],
+        "unkeyed commands across processes must be random"
+    );
+    assert!(op_ids[0].starts_with("nervec-op-"), "{op_ids:?}");
+    assert!(op_ids[4].starts_with("nervec-op-r-"), "{op_ids:?}");
 }

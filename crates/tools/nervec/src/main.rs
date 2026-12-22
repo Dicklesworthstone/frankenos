@@ -2057,16 +2057,17 @@ service Telemetry {
                         drop(stream);
                         continue;
                     }
+                    let mut data_fields = vec![
+                        ("echo_method", jstr(method)),
+                        ("echo_args", args),
+                        ("witness_seq", JsonValue::Int(42)),
+                    ];
+                    if is_dry {
+                        data_fields.push(("dry_run", JsonValue::Bool(true)));
+                    }
                     let reply = jobj(vec![
                         ("ok", JsonValue::Bool(true)),
-                        (
-                            "data",
-                            jobj(vec![
-                                ("echo_method", jstr(method)),
-                                ("echo_args", args),
-                                ("witness_seq", JsonValue::Int(42)),
-                            ]),
-                        ),
+                        ("data", jobj(data_fields)),
                         ("meta", jobj(vec![("request_id", jstr(req_id))])),
                     ]);
                     let mut wire = reply.to_canonical_string();

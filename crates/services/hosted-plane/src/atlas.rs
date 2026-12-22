@@ -326,6 +326,7 @@ pub struct OpProjection {
     pub commit_seq: Option<u64>,
     pub execution_count: u64,
     pub receipt: Option<JsonValue>,
+    pub request_digest: Option<String>,
 }
 
 /// Strictly derived read catalogue rebuilt from `witness.log`.
@@ -486,6 +487,11 @@ impl HostedAtlas {
             }
             WitnessKind::OpIntent => {
                 let method = req_str(&rec.payload, "method")?;
+                let request_digest = rec
+                    .payload
+                    .get("request_digest")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
                 self.operations
                     .entry(rec.op_id.clone())
                     .or_insert_with(|| OpProjection {
@@ -497,12 +503,18 @@ impl HostedAtlas {
                         commit_seq: None,
                         execution_count: 0,
                         receipt: None,
+                        request_digest,
                     });
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::OpCommit => {
                 let method = req_str(&rec.payload, "method")?;
                 let receipt = rec.payload.get("receipt").cloned();
+                let request_digest = rec
+                    .payload
+                    .get("request_digest")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
                 if let Some(existing) = self.operations.get(&rec.op_id)
                     && (existing.principal != rec.principal || existing.method != method)
                 {
@@ -523,7 +535,11 @@ impl HostedAtlas {
                             commit_seq: None,
                             execution_count: 0,
                             receipt: None,
+                            request_digest: request_digest.clone(),
                         });
+                if entry.request_digest.is_none() {
+                    entry.request_digest = request_digest;
+                }
                 entry.state = OpLifecycle::Committed;
                 entry.commit_seq = Some(rec.seq);
                 entry.execution_count = entry.execution_count.saturating_add(1);
