@@ -29199,13 +29199,18 @@ mod tests {
         // `close` the next call that takes a path does.
         let (close, open) = (one(3, [3, 0, 0]), one(2, [gp_f6, 0, 0]));
         for (blocks, times, more) in [
-            (volume.clone(), 1, [(fsync(3), eio), (fsync(3), 0)]),
-            (log.clone(), 1, [(fsync(3), eio), (fsync(3), 0)]),
-            (log.clone(), 1, [(close, eio), (open, 3)]),
-            (0..u64::MAX, 2, [(close, eio), (open, 3)]),
+            (volume.clone(), 1, &[(fsync(3), eio), (fsync(3), 0)][..]),
+            (log.clone(), 1, &[(fsync(3), eio), (fsync(3), 0)]),
+            (
+                log.clone(),
+                2,
+                &[(fsync(3), eio), (fsync(3), eio), (fsync(3), 0)],
+            ),
+            (log.clone(), 1, &[(close, eio), (open, 3)]),
+            (0..u64::MAX, 2, &[(close, eio), (open, 3)]),
         ] {
             let mut io = faulty(blocks, times);
-            run_large(&mut io, &after_make(&more));
+            run_large(&mut io, &after_make(more));
             assert_eq!(io.ext4_disk.raw.bad.1, 0);
             assert_eq!(said(&mut io), synced("many/f6-xxxxxxxx"));
             assert_eq!(io.ext4_read_file("many/f6-xxxxxxxxx", &mut ebuf), Ok(3));
@@ -29532,6 +29537,13 @@ mod tests {
                 let attr = gp(&mut elf, 0x10, &attr);
                 script.push((call(444, [attr, 16, 0, 0]), 5));
                 for (at, rule) in rules.split(',').filter(|rule| !rule.is_empty()).enumerate() {
+                    if let Some((old, new)) = rule.split_once('>') {
+                        let mut name =
+                            |at, name: &str| gp(&mut elf, at, std::format!("{name}\0").as_bytes());
+                        let (old, new) = (name(0x80 + 0x20 * at, old), name(0x90 + 0x20 * at, new));
+                        script.push((call(264, [here, old, here, new]), 0));
+                        continue;
+                    }
                     let (name, granted) = rule.split_once(':').unwrap();
                     let name = std::format!("{name}\0");
                     let name = gp(&mut elf, 0x80 + 0x20 * at, name.as_bytes());
@@ -29595,7 +29607,7 @@ mod tests {
             confined((all & !others, 1), "", free);
             bare += 1;
         }
-        assert_eq!((bare, ruled), (56, 38));
+        assert_eq!((bare, ruled), (56, 40));
         // With `O_SYNC` and `O_DSYNC` each write is on the disk when it
         // returns, or fails.
         for sync in ["DSYNC", "SYNC"] {

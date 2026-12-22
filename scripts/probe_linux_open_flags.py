@@ -15,7 +15,8 @@ The rows that start with `landlock` are about a process that has bound itself to
     landlock <call> <target> = <answer without a policy> [<other answer>:<rights that a policy handles>]...
     landlock <rules> <call> <target> = <answer under a policy that handles all rights and has these rules>
 
-An answer is followed by what the call changed: `ok+none=empty` made the file `none`.
+An answer is followed by what the call changed: `ok+none=empty` made the file `none`. A rule `a>b` is none: at that
+point, before the process binds itself, `a` gets the name `b`.
 
 `crates/frame/fos-boot/tests/linux_open_flags.txt` holds the output, which has to be the same on both
 ISAs, and the kernel's tests make the same calls.
@@ -111,6 +112,8 @@ RULED = (
     (f".:{DIRS},far:READ_FILE", "rename;RDONLY", "far>none;none/in"),
     (f".:{DIRS},far:READ_FILE", "rename;rename;RDONLY", "far>none;box>far;far/old"),
     (f".:{DIRS},far:READ_FILE,dir:READ_FILE", "rename;RDONLY", "far>dir;dir/in box>dir;dir/old"),
+    ("far:READ_FILE,far>none", "RDONLY", "none/in"),
+    ("far:READ_FILE,far>none,box>far", "RDONLY", "far/old"),
     (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "WRONLY|CREAT;RDONLY", "dir/none;dir/none"),
     (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "rmdir;mkdir;WRONLY|CREAT;RDONLY", "dir;dir;dir/none;dir/none"),
 )
@@ -234,6 +237,9 @@ def main():
         attr = (ctypes.c_uint64 * 2)(*(0, 1) if handled == (PORTS,) else (mask(handled), 0))
         policy = call("landlock_create_ruleset", ctypes.addressof(attr), 16, 0)
         for rule in filter(None, rules.split(",")):
+            if ">" in rule:
+                os.rename(*rule.split(">"))
+                continue
             name, _, rights = rule.partition(":")
             beneath = ctypes.create_string_buffer(
                 struct.pack("<Qi", mask(rights.split("|")), open_at(name.encode(), bits["PATH"])))

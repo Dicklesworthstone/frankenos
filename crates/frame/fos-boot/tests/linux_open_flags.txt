@@ -174,5 +174,7 @@ landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE rename;RDONLY far>none;none/in = ok
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE rename;rename;RDONLY far>none;box>far;far/old = ok;ok;EACCES+far/in=gone+box=gone+box/old=gone+none=dir+none/in=in+far/old=old
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE,dir:READ_FILE rename;RDONLY far>dir;dir/in = ok;ok+far=gone+far/in=gone+dir/in=in
 landlock .:MAKE_DIR|REMOVE_DIR,far:READ_FILE,dir:READ_FILE rename;RDONLY box>dir;dir/old = ok;EACCES+box=gone+box/old=gone+dir/old=old
+landlock far:READ_FILE,far>none RDONLY none/in = ok+far=gone+far/in=gone+none=dir+none/in=in
+landlock far:READ_FILE,far>none,box>far RDONLY far/old = EACCES+far/in=gone+box=gone+box/old=gone+none=dir+none/in=in+far/old=old
 landlock .:MAKE_DIR|REMOVE_DIR|MAKE_REG|WRITE_FILE,dir:READ_FILE WRONLY|CREAT;RDONLY dir/none;dir/none = ok;ok+dir/none=empty
 landlock .:MAKE_DIR|REMOVE_DIR|MAKE_REG|WRITE_FILE,dir:READ_FILE rmdir;mkdir;WRONLY|CREAT;RDONLY dir;dir;dir/none;dir/none = ok;ok;ok;EACCES+dir/none=empty
