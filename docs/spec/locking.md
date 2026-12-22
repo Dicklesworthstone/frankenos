@@ -33,9 +33,19 @@ Use stable object keys for identity, never host pointer order.
   cut before publishing the generation. Keep the barrier closed on failure.
 * A run queue stands alone. The owner may lock it, a thief may only try,
   a remote wake posts to the inbox. Never hold two queues. Interrupts defer
-  queue work. A dedicated IRQ-shared spin lock is a leaf. Every holder
-  masks IRQs before acquisition, including handlers. No handler takes VM,
-  queue or sleeping locks. NMI takes no locks and never waits.
+  queue work. A dedicated IRQ-shared spin lock (`fos_frame_sync::IrqSpinLock`,
+  class `LockClass::IrqShared(lock_id)`) is a leaf. Every holder masks IRQs
+  (`LockClass::MaskIrq`) before acquisition and restores the saved IRQ mask
+  only after releasing the lock, including handlers. `IrqSpinLock` uses a
+  FIFO ticket queue and records acquisition, contention and spin counts so
+  locked cost can be audited directly. No handler takes VM, queue or sleeping
+  locks. NMI takes no locks and never waits. Never nest a second
+  `IrqSpinLock`, never take an `IrqSpinLock` beneath `RunQueue`, and never
+  deliver an unmasked interrupt while an `IrqSpinLock` is held.
+  The physical frame allocator (`fos-frame-mm::BootFrames`) places its shared
+  free-frame bitmap and frame-state tables behind one dedicated leaf
+  `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
+  and publishes the locked cost via `IrqSpinLock::stats()`.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

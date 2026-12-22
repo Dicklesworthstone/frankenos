@@ -1682,7 +1682,8 @@ fn boot_info_store_requires_a_permission_fault() {
 
 #[test]
 fn final_efi_map_owns_each_bootstrap_frame_once() {
-    use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames};
+    use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames_into};
+    use fos_frame_mm::BootFrames;
     use std::collections::BTreeSet;
 
     // One boot CPU. The first key goes stale when firmware reserves two pages.
@@ -1708,6 +1709,7 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
             (7, 66, 1, 8 | (1 << 63)),
             (7, 67, 1, 0),
             (7, 131071, 2, 8),
+            (7, 262143, 2, 8),
         ];
         let mut bytes = [0; 512];
         let mut calls = 0;
@@ -1730,14 +1732,16 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
         .unwrap();
         assert_eq!((calls, stride), (2, 48));
         let loader = base + 3 * page..base + 5 * page;
-        let mut pool = free_frames(
+        let pool = Box::new(BootFrames::empty());
+        free_frames_into(
+            &pool,
             map,
             stride,
             BootRam::ArmVirt,
             core::slice::from_ref(&loader),
         )
         .unwrap();
-        let expected: BTreeSet<_> = [0, 1, 2, 64, 65, 131071]
+        let expected: BTreeSet<_> = [0, 1, 2, 64, 65, 131071, 131072, 262143]
             .map(|index| base + index * page)
             .into();
         assert!(pool.excludes_boot_page(base + 3 * page));
@@ -1766,16 +1770,17 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
             assert_eq!(returned.address(), base + 2 * page);
             assert!(pool.allocate().is_none());
         }
-        assert_eq!(pool.census_twice(), Ok(6));
+        assert_eq!(pool.census_twice(), Ok(expected.len()));
+        let scratch = Box::new(BootFrames::empty());
         let mut overlap = rows;
         overlap[1].1 = 2;
         let len = encode(&mut bytes, 48, &overlap);
-        assert!(free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).is_err());
+        assert!(free_frames_into(&scratch, &bytes[..len], 48, BootRam::ArmVirt, &[]).is_err());
         let mut reclaimed = rows;
         reclaimed[1].0 = 7;
         let len = encode(&mut bytes, 48, &reclaimed);
         assert_eq!(
-            free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[loader]).err(),
+            free_frames_into(&scratch, &bytes[..len], 48, BootRam::ArmVirt, &[loader]).err(),
             Some("live_boot_memory")
         );
         // A reserved gap splits 64 free pages into two unusable halves.
@@ -1784,9 +1789,9 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
             48,
             &[(7, 0, 32, 8), (2, 32, 1, 8), (7, 33, 32, 8)],
         );
-        let split = free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
-        assert!(!split.prepare_heap(|_, _| true));
-        assert_eq!(split.available(), 64);
+        free_frames_into(&scratch, &bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
+        assert!(!scratch.prepare_heap(|_, _| true));
+        assert_eq!(scratch.available(), 64);
 
         // Reserve [5, 69) across two bitmap words and leave the final three
         // pages available. Neither an unmapped span nor an unaudited pool
@@ -1794,7 +1799,8 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
         let len = encode(&mut bytes, 48, &[(2, 0, 5, 8), (7, 5, 67, 8)]);
         let start = base + 5 * page;
         for leak in [false, true] {
-            let mut pool = free_frames(&bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
+            free_frames_into(&scratch, &bytes[..len], 48, BootRam::ArmVirt, &[]).unwrap();
+            let pool = &scratch;
             assert!(!pool.prepare_heap(|addr, _| addr != start));
             assert!(pool.prepare_heap(|addr, n| addr != start || n == 64 * page));
             assert_eq!(

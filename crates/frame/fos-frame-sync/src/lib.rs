@@ -21,7 +21,8 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// Injectable lab yield hook invoked at synchronization transitions so `fos-lab`
 /// can deterministically interleave concurrent schedules.
@@ -109,6 +110,8 @@ pub enum SyncError {
         actual: u64,
     },
     CannotCancelInsideCriticalSection,
+    IrqNotMaskedWhileHeld,
+    IrqTakenWhileLockHeld,
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,5 +1355,598 @@ impl SleepingLock {
         self.owner = Some((next.thread_id, next.base_prio));
         self.recompute_effective_prio();
         Ok(Some(next.thread_id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Leaf IRQ-Safe FIFO Ticket Spin Lock (`IrqSpinLock`, `docs/spec/locking.md`)
+// ---------------------------------------------------------------------------
+
+/// Hardware or simulated interrupt-masking backend for [`IrqSpinLock`].
+///
+/// `fos-frame-sync` stays `#![forbid(unsafe_code)]`; callers supply the
+/// architecture or virtual-CPU IRQ masking implementation.
+pub trait IrqMask {
+    /// Save the current CPU's IRQ-masked state and mask IRQs. Returns `true`
+    /// if IRQs were already masked before this call.
+    fn save_and_mask(&self) -> bool;
+    /// Restore the prior IRQ-masked state returned by [`Self::save_and_mask`].
+    fn restore(&self, prev_masked: bool);
+    /// Whether IRQs are currently masked on this CPU.
+    fn is_masked(&self) -> bool;
+}
+
+/// Mask backend for early boot paths where hardware interrupts are already
+/// masked on the executing processor (`cli` on x86_64, `DAIF.I=1` on aarch64).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AlreadyMaskedIrq;
+
+impl IrqMask for AlreadyMaskedIrq {
+    #[inline]
+    fn save_and_mask(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn restore(&self, _prev_masked: bool) {}
+
+    #[inline]
+    fn is_masked(&self) -> bool {
+        true
+    }
+}
+
+/// Safe atomic IRQ-mask tracker for host tests and `fos-lab` virtual CPUs.
+///
+/// Tracks nested save/restore semantics and rejects any interrupt delivery
+/// attempted while IRQs are masked, while catching unlawful interrupt delivery
+/// if a buggy caller holds a spin lock with IRQs unmasked.
+#[derive(Debug)]
+pub struct AtomicIrqMask {
+    masked: AtomicBool,
+    delivered_unmasked: AtomicUsize,
+    deferred_while_masked: AtomicUsize,
+    violations: AtomicUsize,
+}
+
+impl AtomicIrqMask {
+    pub const fn new(initially_masked: bool) -> Self {
+        Self {
+            masked: AtomicBool::new(initially_masked),
+            delivered_unmasked: AtomicUsize::new(0),
+            deferred_while_masked: AtomicUsize::new(0),
+            violations: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_masked(&self, masked: bool) {
+        self.masked.store(masked, Ordering::Release);
+    }
+
+    /// Probe interrupt delivery on this CPU.
+    ///
+    /// - When IRQs are masked: cleanly defers (`Err(SyncError::IrqMasked)`).
+    /// - When IRQs are unmasked and a lock is held: records a violation and
+    ///   fails closed (`Err(SyncError::IrqTakenWhileLockHeld)`).
+    /// - When IRQs are unmasked and no lock is held: delivers (`Ok(())`).
+    pub fn deliver_irq(&self, lock_held: bool) -> Result<(), SyncError> {
+        if self.masked.load(Ordering::Acquire) {
+            self.deferred_while_masked.fetch_add(1, Ordering::Relaxed);
+            return Err(SyncError::IrqMasked);
+        }
+        if lock_held {
+            self.violations.fetch_add(1, Ordering::Relaxed);
+            return Err(SyncError::IrqTakenWhileLockHeld);
+        }
+        self.delivered_unmasked.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn delivered_count(&self) -> usize {
+        self.delivered_unmasked.load(Ordering::Relaxed)
+    }
+
+    pub fn deferred_count(&self) -> usize {
+        self.deferred_while_masked.load(Ordering::Relaxed)
+    }
+
+    pub fn violation_count(&self) -> usize {
+        self.violations.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for AtomicIrqMask {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl IrqMask for AtomicIrqMask {
+    #[inline]
+    fn save_and_mask(&self) -> bool {
+        self.masked.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    fn restore(&self, prev_masked: bool) {
+        self.masked.store(prev_masked, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_masked(&self) -> bool {
+        self.masked.load(Ordering::Acquire)
+    }
+}
+
+/// Negative-control [`IrqMask`] that intentionally fails to mask IRQs so tests
+/// prove [`IrqSpinLock`] catches an unmasked interrupt taken while held.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnmaskedFaultIrq;
+
+impl IrqMask for UnmaskedFaultIrq {
+    #[inline]
+    fn save_and_mask(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn restore(&self, _prev_masked: bool) {}
+
+    #[inline]
+    fn is_masked(&self) -> bool {
+        false
+    }
+}
+
+/// Locked-cost and integrity telemetry recorded by [`IrqSpinLock`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IrqSpinStats {
+    pub acquires: u64,
+    pub contended: u64,
+    pub spins: u64,
+    pub irq_violations: u64,
+}
+
+const NO_HOLDER_CPU: usize = usize::MAX;
+
+/// Leaf IRQ-safe FIFO ticket spin lock (`LockClass::IrqShared`, `docs/spec/locking.md`).
+///
+/// Masks interrupts via the caller-supplied [`IrqMask`] BEFORE taking a ticket
+/// and restores the previous interrupt mask AFTER releasing the ticket. Pure
+/// `#![no_std]` and `#![forbid(unsafe_code)]`: protected state `S` holds
+/// interior-mutable atomic fields accessible exclusively through [`IrqSpinGuard`].
+pub struct IrqSpinLock<S = ()> {
+    lock_id: u64,
+    next_ticket: AtomicUsize,
+    serving: AtomicUsize,
+    holder_cpu: AtomicUsize,
+    acquires: AtomicU64,
+    contended: AtomicU64,
+    spins: AtomicU64,
+    irq_violations: AtomicU64,
+    state: S,
+}
+
+impl<S> IrqSpinLock<S> {
+    pub const fn new(lock_id: u64, state: S) -> Self {
+        Self {
+            lock_id,
+            next_ticket: AtomicUsize::new(0),
+            serving: AtomicUsize::new(0),
+            holder_cpu: AtomicUsize::new(NO_HOLDER_CPU),
+            acquires: AtomicU64::new(0),
+            contended: AtomicU64::new(0),
+            spins: AtomicU64::new(0),
+            irq_violations: AtomicU64::new(0),
+            state,
+        }
+    }
+
+    #[inline]
+    pub const fn lock_id(&self) -> u64 {
+        self.lock_id
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.next_ticket.load(Ordering::Acquire) != self.serving.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn holder_cpu(&self) -> Option<usize> {
+        let holder = self.holder_cpu.load(Ordering::Acquire);
+        (holder != NO_HOLDER_CPU).then_some(holder)
+    }
+
+    #[inline]
+    pub fn stats(&self) -> IrqSpinStats {
+        IrqSpinStats {
+            acquires: self.acquires.load(Ordering::Relaxed),
+            contended: self.contended.load(Ordering::Relaxed),
+            spins: self.spins.load(Ordering::Relaxed),
+            irq_violations: self.irq_violations.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset_stats(&self) {
+        self.acquires.store(0, Ordering::Relaxed);
+        self.contended.store(0, Ordering::Relaxed);
+        self.spins.store(0, Ordering::Relaxed);
+        self.irq_violations.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.state
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> S {
+        self.state
+    }
+
+    /// Mask IRQs on the caller CPU and acquire the FIFO ticket spin lock.
+    pub fn lock<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+        hook: &dyn YieldHook,
+    ) -> IrqSpinGuard<'a, S, M> {
+        let prev_masked = mask.save_and_mask();
+        let my_ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        let mut local_spins = 0u64;
+        while self.serving.load(Ordering::Acquire) != my_ticket {
+            local_spins = local_spins.saturating_add(1);
+            hook.yield_at("irq_spin_wait");
+            core::hint::spin_loop();
+        }
+        self.holder_cpu.store(cpu_id, Ordering::Release);
+        self.acquires.fetch_add(1, Ordering::Relaxed);
+        if local_spins > 0 {
+            self.contended.fetch_add(1, Ordering::Relaxed);
+            self.spins.fetch_add(local_spins, Ordering::Relaxed);
+        }
+        if !mask.is_masked() {
+            self.irq_violations.fetch_add(1, Ordering::Relaxed);
+        }
+        IrqSpinGuard {
+            lock: self,
+            mask,
+            prev_masked,
+            cpu_id,
+        }
+    }
+
+    /// Acquire the lock and fail closed if the caller's [`IrqMask`] did not
+    /// actually mask interrupts (catching unmasked critical sections).
+    pub fn lock_strict<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+        hook: &dyn YieldHook,
+    ) -> Result<IrqSpinGuard<'a, S, M>, SyncError> {
+        let guard = self.lock(cpu_id, mask, hook);
+        if !mask.is_masked() {
+            drop(guard);
+            return Err(SyncError::IrqNotMaskedWhileHeld);
+        }
+        Ok(guard)
+    }
+
+    /// Non-blocking acquisition. Restores the prior IRQ mask immediately when busy.
+    pub fn try_lock<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+    ) -> Option<IrqSpinGuard<'a, S, M>> {
+        let prev_masked = mask.save_and_mask();
+        let current = self.serving.load(Ordering::Acquire);
+        if self
+            .next_ticket
+            .compare_exchange(
+                current,
+                current.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            mask.restore(prev_masked);
+            return None;
+        }
+        self.holder_cpu.store(cpu_id, Ordering::Release);
+        self.acquires.fetch_add(1, Ordering::Relaxed);
+        if !mask.is_masked() {
+            self.irq_violations.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(IrqSpinGuard {
+            lock: self,
+            mask,
+            prev_masked,
+            cpu_id,
+        })
+    }
+
+    /// Acquire under full `docs/spec/locking.md` verification (`LockClass::MaskIrq`
+    /// followed by leaf `LockClass::IrqShared(lock_id)` on `cpu`).
+    ///
+    /// Refuses NMI context, nested `IrqShared`, `RunQueue -> IrqShared`,
+    /// hold-list exhaustion, allocation budget failure, and unmasked IRQ backends
+    /// without mutating `cpu` or holding the spin lock on failure.
+    pub fn lock_with_cpu_state<'a, M: IrqMask>(
+        &'a self,
+        cpu: &mut CpuLockState,
+        mask: &'a M,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+    ) -> Result<CheckedIrqSpinGuard<'a, S, M>, SyncError> {
+        cpu.acquire(LockClass::MaskIrq, budget, hook)?;
+        if let Err(err) = cpu.acquire(LockClass::IrqShared(self.lock_id), budget, hook) {
+            let _ = cpu.release(LockClass::MaskIrq, hook);
+            return Err(err);
+        }
+        let guard = self.lock(cpu.cpu_id(), mask, hook);
+        if !mask.is_masked() {
+            drop(guard);
+            let _ = cpu.release(LockClass::IrqShared(self.lock_id), hook);
+            let _ = cpu.release(LockClass::MaskIrq, hook);
+            return Err(SyncError::IrqNotMaskedWhileHeld);
+        }
+        Ok(CheckedIrqSpinGuard { guard: Some(guard) })
+    }
+
+    /// Explicit unlocked access solely for negative-control fault injection
+    /// (`fos-gmu0o.8` missing-lock mutant) so verifiers can prove races are caught.
+    #[inline]
+    pub fn state_bypass_lock_for_fault_control(&self) -> &S {
+        &self.state
+    }
+}
+
+/// Active guard for [`IrqSpinLock`]. Releases the ticket with `Ordering::Release`
+/// and restores the saved IRQ mask on drop.
+pub struct IrqSpinGuard<'a, S, M: IrqMask> {
+    lock: &'a IrqSpinLock<S>,
+    mask: &'a M,
+    prev_masked: bool,
+    cpu_id: usize,
+}
+
+impl<S, M: IrqMask> IrqSpinGuard<'_, S, M> {
+    #[inline]
+    pub fn cpu_id(&self) -> usize {
+        self.cpu_id
+    }
+
+    #[inline]
+    pub fn prev_irq_masked(&self) -> bool {
+        self.prev_masked
+    }
+
+    /// Verify IRQs remain masked throughout the critical section.
+    #[inline]
+    pub fn check_irq_masked(&self) -> Result<(), SyncError> {
+        if !self.mask.is_masked() {
+            self.lock.irq_violations.fetch_add(1, Ordering::Relaxed);
+            return Err(SyncError::IrqNotMaskedWhileHeld);
+        }
+        Ok(())
+    }
+
+    /// Probe an interrupt arrival while this lock is held. Succeeds (`Ok(())`)
+    /// only when IRQs are masked (so the interrupt is deferred); fails closed
+    /// with `Err(SyncError::IrqTakenWhileLockHeld)` if an interrupt can fire
+    /// inside the critical section.
+    pub fn probe_irq_while_held(&self) -> Result<(), SyncError> {
+        if !self.mask.is_masked() {
+            self.lock.irq_violations.fetch_add(1, Ordering::Relaxed);
+            return Err(SyncError::IrqTakenWhileLockHeld);
+        }
+        Ok(())
+    }
+}
+
+impl<S, M: IrqMask> Deref for IrqSpinGuard<'_, S, M> {
+    type Target = S;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.lock.state
+    }
+}
+
+impl<S, M: IrqMask> Drop for IrqSpinGuard<'_, S, M> {
+    fn drop(&mut self) {
+        if !self.mask.is_masked() {
+            self.lock.irq_violations.fetch_add(1, Ordering::Relaxed);
+        }
+        self.lock.holder_cpu.store(NO_HOLDER_CPU, Ordering::Release);
+        self.lock.serving.fetch_add(1, Ordering::Release);
+        self.mask.restore(self.prev_masked);
+    }
+}
+
+/// Guard returned by [`IrqSpinLock::lock_with_cpu_state`] that enforces matching
+/// LIFO release on `CpuLockState` (`IrqShared` then `MaskIrq`).
+pub struct CheckedIrqSpinGuard<'a, S, M: IrqMask> {
+    guard: Option<IrqSpinGuard<'a, S, M>>,
+}
+
+impl<S, M: IrqMask> CheckedIrqSpinGuard<'_, S, M> {
+    #[inline]
+    pub fn state(&self) -> &S {
+        self.guard.as_ref().expect("checked irq guard active")
+    }
+
+    pub fn unlock(mut self, cpu: &mut CpuLockState, hook: &dyn YieldHook) -> Result<(), SyncError> {
+        let Some(guard) = self.guard.take() else {
+            return Ok(());
+        };
+        let lock_id = guard.lock.lock_id;
+        let masked_ok = guard.check_irq_masked();
+        drop(guard);
+        cpu.release(LockClass::IrqShared(lock_id), hook)?;
+        cpu.release(LockClass::MaskIrq, hook)?;
+        masked_ok
+    }
+}
+
+#[cfg(test)]
+mod irq_spinlock_tests {
+    use super::*;
+
+    #[test]
+    fn irq_spinlock_masks_and_restores_nested_irq_state() {
+        let lock = IrqSpinLock::new(42, AtomicU64::new(0));
+        let mask = AtomicIrqMask::new(false);
+        assert!(!mask.is_masked());
+
+        {
+            let guard = lock.lock(0, &mask, &NoopYield);
+            assert!(mask.is_masked());
+            assert!(!guard.prev_irq_masked());
+            assert_eq!(lock.holder_cpu(), Some(0));
+            assert!(lock.is_locked());
+            assert_eq!(mask.deliver_irq(true), Err(SyncError::IrqMasked));
+            assert_eq!(guard.probe_irq_while_held(), Ok(()));
+            guard.fetch_add(7, Ordering::Relaxed);
+            // Non-blocking try_lock must see busy and keep IRQs masked on caller.
+            assert!(lock.try_lock(1, &mask).is_none());
+            assert!(mask.is_masked());
+        }
+
+        assert!(!mask.is_masked());
+        assert!(!lock.is_locked());
+        assert_eq!(lock.holder_cpu(), None);
+        assert_eq!(mask.deliver_irq(false), Ok(()));
+        assert_eq!(mask.deferred_count(), 1);
+        assert_eq!(mask.delivered_count(), 1);
+        assert_eq!(lock.stats().acquires, 1);
+        assert_eq!(lock.stats().irq_violations, 0);
+
+        // When IRQs were already masked before acquire, drop keeps them masked.
+        mask.set_masked(true);
+        {
+            let guard = lock.try_lock(1, &mask).expect("uncontended try_lock");
+            assert!(guard.prev_irq_masked());
+            assert!(mask.is_masked());
+            assert_eq!(guard.load(Ordering::Relaxed), 7);
+        }
+        assert!(mask.is_masked());
+        assert_eq!(lock.stats().acquires, 2);
+    }
+
+    #[test]
+    fn irq_spinlock_enforces_locking_spec_hierarchy_and_catches_unmasked_irq() {
+        let lock_a = IrqSpinLock::new(101, AtomicU64::new(0));
+        let lock_b = IrqSpinLock::new(102, AtomicU64::new(0));
+        let mask = AtomicIrqMask::new(false);
+        let mut cpu = CpuLockState::try_new(0, 8, 4).unwrap();
+        let mut budget = AllocBudget::unlimited();
+
+        // Legal: PageTable -> Mappings -> IrqSpinLock (leaf).
+        cpu.acquire(LockClass::PageTable(1), &mut budget, &NoopYield)
+            .unwrap();
+        cpu.acquire(LockClass::Mappings(9), &mut budget, &NoopYield)
+            .unwrap();
+        let g = lock_a
+            .lock_with_cpu_state(&mut cpu, &mask, &mut budget, &NoopYield)
+            .unwrap();
+        assert!(cpu.effective_irq_masked());
+        // Interrupt cannot enter while IrqSpinLock is held.
+        assert_eq!(cpu.enter_irq(), Err(SyncError::IrqMasked));
+        // Nested IrqSpinLock is forbidden (leaf class).
+        assert_eq!(
+            lock_b
+                .lock_with_cpu_state(&mut cpu, &mask, &mut budget, &NoopYield)
+                .err(),
+            Some(SyncError::LockOrderViolation {
+                held: LockClass::IrqShared(101),
+                requested: LockClass::IrqShared(102),
+            })
+        );
+        // Waiting / sleeping under IrqSpinLock is forbidden.
+        assert!(matches!(
+            cpu.check_wait(WaitKind::Sleep),
+            Err(SyncError::WouldBlock { .. })
+        ));
+        g.unlock(&mut cpu, &NoopYield).unwrap();
+        cpu.release(LockClass::Mappings(9), &NoopYield).unwrap();
+        cpu.release(LockClass::PageTable(1), &NoopYield).unwrap();
+        assert_eq!(cpu.hold_count(), 0);
+        assert!(!mask.is_masked());
+
+        // Forbidden: RunQueue -> IrqSpinLock.
+        cpu.acquire(LockClass::RunQueue(0), &mut budget, &NoopYield)
+            .unwrap();
+        assert_eq!(
+            lock_a
+                .lock_with_cpu_state(&mut cpu, &mask, &mut budget, &NoopYield)
+                .err(),
+            Some(SyncError::LockOrderViolation {
+                held: LockClass::RunQueue(0),
+                requested: LockClass::IrqShared(101),
+            })
+        );
+        cpu.release(LockClass::RunQueue(0), &NoopYield).unwrap();
+
+        // Forbidden: NMI -> IrqSpinLock.
+        cpu.enter_nmi().unwrap();
+        assert_eq!(
+            lock_a
+                .lock_with_cpu_state(&mut cpu, &mask, &mut budget, &NoopYield)
+                .err(),
+            Some(SyncError::LockContextRefused(LockClass::MaskIrq))
+        );
+        cpu.exit_nmi().unwrap();
+
+        // Seeded fault: unmasked IRQ backend is caught immediately.
+        let bad_mask = UnmaskedFaultIrq;
+        assert_eq!(
+            lock_a
+                .lock_strict(0, &bad_mask, &NoopYield)
+                .err(),
+            Some(SyncError::IrqNotMaskedWhileHeld)
+        );
+        assert_eq!(
+            lock_a
+                .lock_with_cpu_state(&mut cpu, &bad_mask, &mut budget, &NoopYield)
+                .err(),
+            Some(SyncError::IrqNotMaskedWhileHeld)
+        );
+        assert_eq!(cpu.hold_count(), 0);
+        assert!(lock_a.stats().irq_violations >= 2);
+
+        // Seeded fault: unmasking mid-hold and taking an interrupt is caught.
+        let guard = lock_a.lock(0, &mask, &NoopYield);
+        mask.set_masked(false);
+        assert_eq!(
+            mask.deliver_irq(true),
+            Err(SyncError::IrqTakenWhileLockHeld)
+        );
+        assert_eq!(
+            guard.probe_irq_while_held(),
+            Err(SyncError::IrqTakenWhileLockHeld)
+        );
+        drop(guard);
+        assert_eq!(mask.violation_count(), 1);
+    }
+
+    #[test]
+    fn irq_spinlock_valid_inside_irq_handler_and_preserves_outer_mask() {
+        let lock = IrqSpinLock::new(77, AtomicU64::new(0));
+        let mask = AtomicIrqMask::new(false);
+        let mut cpu = CpuLockState::try_new(0, 8, 4).unwrap();
+        let mut budget = AllocBudget::unlimited();
+
+        cpu.enter_irq().unwrap();
+        let g = lock
+            .lock_with_cpu_state(&mut cpu, &mask, &mut budget, &NoopYield)
+            .unwrap();
+        g.state().fetch_add(1, Ordering::Relaxed);
+        g.unlock(&mut cpu, &NoopYield).unwrap();
+        cpu.exit_irq().unwrap();
+        assert_eq!(cpu.hold_count(), 0);
+        assert_eq!(lock.into_inner().into_inner(), 1);
     }
 }

@@ -7,6 +7,9 @@ edition = "2024"
 license-file = "../../../LICENSE"
 publish = false
 
+[dependencies]
+fos-frame-sync = { path = "../fos-frame-sync" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

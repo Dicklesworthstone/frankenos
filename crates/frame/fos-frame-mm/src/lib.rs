@@ -1,9 +1,18 @@
-//! Single-CPU, order-zero frame ownership during bootstrap (§6.2).
-//! A frame identifies memory. It does not grant a pointer or a mapping.
+//! SMP-safe order-zero physical frame ownership allocator (§6.2, `FRM.04`).
+//!
+//! A frame identifies physical memory. It does not grant a pointer or a mapping.
+//! All mutable free-list, map, and quarantine state is serialized behind one
+//! leaf [`fos_frame_sync::IrqSpinLock`] (`LockClass::IrqShared`) with locked-cost
+//! telemetry (`IrqSpinStats`) and `#![forbid(unsafe_code)]`.
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use fos_frame_sync::{
+    AllocBudget, AlreadyMaskedIrq, CpuLockState, IrqMask, IrqSpinLock, IrqSpinStats, NoopYield,
+    SyncError, UnmaskedFaultIrq, YieldHook,
+};
 
 pub const PAGE: u64 = 4096;
 pub const HEAP_PAGES: usize = 64;
@@ -16,8 +25,32 @@ pub const USER_PAGES: usize = 512;
 /// (`fos-tak1`, `fos-1njuo`).
 pub const USER_SPARES: usize = 31;
 pub const USER_BYTES: u64 = USER_PAGES as u64 * PAGE;
-pub const WINDOW: u64 = 512 << 20;
+/// Dense bitmap window: 1 GiB from `base`, covering 1 GiB guests in O(1)
+/// while overflow conventional RAM extents above `base + WINDOW` are tracked in
+/// [`BootFrames`]'s extra-extent ledger.
+pub const WINDOW: u64 = 1 << 30;
+/// Offset from `base` separating low bootstrap RAM from RAM above 512 MiB.
+pub const HIGH_RAM_THRESHOLD: u64 = 512 << 20;
+/// Stable `LockClass::IrqShared` key for the physical frame allocator (`docs/spec/locking.md`).
+pub const FRAME_ALLOC_LOCK_ID: u64 = 0x4652_4D30_3400_0001;
+
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
+const MAX_EXTRA_EXTENTS: usize = 16;
+const MAX_EXTRA_TRACKED: usize = 64;
+const EXTRA_FRAME_INDEX: usize = usize::MAX;
+const NO_HEAP_START: usize = usize::MAX;
+const NO_LAST_ALLOC: usize = usize::MAX;
+
+const EXTRA_EMPTY: u8 = 0;
+const EXTRA_ALLOCATED: u8 = 1;
+const EXTRA_MAPPED: u8 = 2;
+const EXTRA_QUARANTINED: u8 = 3;
+const EXTRA_FREED: u8 = 4;
+
+/// Shared SMP-safe boot pool in static BSS so the boot CPU and secondary CPUs
+/// can allocate and free concurrently without raw pointer casts or large stack
+/// copies (`fos-gmu0o.8`, `#![forbid(unsafe_code)]`).
+pub static SMP_BOOT_FRAMES: BootFrames = BootFrames::empty();
 
 /// Short-lived EFI input storage. It carries no journal authority.
 #[repr(C, align(4096))]
@@ -176,48 +209,732 @@ impl BootStacks {
     }
 }
 
-/// A conventional RAM range must have been checked against the complete
-/// firmware map before admission. Pages outside the bootstrap window wait.
+/// Explicit physical frame handle returned by the SMP lifecycle API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FrameId {
+    pub index: usize,
+    pub address: u64,
+}
+
+/// Outcome of [`BootFrames::free_id`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FreeOutcome {
+    /// Unmapped frame returned directly to the free set.
+    Freed,
+    /// Mapped frame entered quarantine until TLB/DMA shootdown retirement (`FOS-INV-27`).
+    Quarantined,
+}
+
+/// Typed refusal returned by SMP frame lifecycle operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameError {
+    OutOfMemory,
+    InvalidFrame,
+    DoubleFree,
+    AlreadyMapped,
+    NotMapped,
+    AlreadyQuarantined,
+    NotQuarantined,
+    FrameStillMapped,
+    IrqNotMaskedWhileHeld,
+    LockSync(SyncError),
+}
+
+/// Seeded allocator defects used strictly by negative-control verification
+/// (`fos-gmu0o.8`) to prove the lab and census oracles catch real bugs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AllocFault {
+    None = 0,
+    /// Hand back an already-allocated frame a second time.
+    ReturnFrameTwice = 1,
+    /// Bypass `IrqSpinLock` on allocation and yield mid-read-modify-write.
+    SkipLock = 2,
+    /// Allocate a quarantined frame before shootdown retirement.
+    ReuseQuarantined = 3,
+    /// Hold the allocator lock with IRQs unmasked and trigger an IRQ probe.
+    UnmaskedIrqWhileHeld = 4,
+}
+
+impl AllocFault {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ReturnFrameTwice,
+            2 => Self::SkipLock,
+            3 => Self::ReuseQuarantined,
+            4 => Self::UnmaskedIrqWhileHeld,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Complete frame-conservation and locked-cost snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameCensus {
+    pub base: u64,
+    pub total: usize,
+    pub free: usize,
+    pub allocated_unmapped: usize,
+    pub allocated_mapped: usize,
+    pub quarantined: usize,
+    pub above_512m_total: usize,
+    pub above_512m_free: usize,
+    pub extra_extent_total: usize,
+    pub lock_stats: IrqSpinStats,
+}
+
+/// Report produced by live multi-CPU allocator exercise (`BootFrames::run_smp_check`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SmpCheckReport {
+    pub cpus: usize,
+    pub expected_cpus: usize,
+    pub ops: u64,
+    pub high_total: usize,
+    pub high_ops: u64,
+    pub before_free: usize,
+    pub after_free: usize,
+    pub lock_acquires: u64,
+    pub lock_contended: u64,
+    pub lock_spins: u64,
+    pub errors: usize,
+    pub invariants_ok: bool,
+}
+
+impl SmpCheckReport {
+    pub const fn passed(&self) -> bool {
+        self.cpus == self.expected_cpus
+            && self.ops > 0
+            && self.before_free == self.after_free
+            && self.errors == 0
+            && self.invariants_ok
+            && (self.high_total == 0 || self.high_ops > 0)
+    }
+}
+
+struct ExtraExtent {
+    start: AtomicU64,
+    end: AtomicU64,
+    next_alloc: AtomicU64,
+}
+
+impl ExtraExtent {
+    const fn empty() -> Self {
+        Self {
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            next_alloc: AtomicU64::new(0),
+        }
+    }
+}
+
+struct ExtraTrackedSlot {
+    addr: AtomicU64,
+    state: AtomicU8,
+}
+
+impl ExtraTrackedSlot {
+    const fn empty() -> Self {
+        Self {
+            addr: AtomicU64::new(0),
+            state: AtomicU8::new(EXTRA_EMPTY),
+        }
+    }
+}
+
+struct BootFramesState {
+    base: AtomicU64,
+    free: [AtomicU64; WORDS],
+    managed: [AtomicU64; WORDS],
+    mapped: [AtomicU64; WORDS],
+    quarantined: [AtomicU64; WORDS],
+    active_words: AtomicUsize,
+    first: AtomicUsize,
+    available: AtomicUsize,
+    total: AtomicUsize,
+    bitmap_total: AtomicUsize,
+    mapped_count: AtomicUsize,
+    quarantined_count: AtomicUsize,
+    above_512m_total: AtomicUsize,
+    above_512m_free: AtomicUsize,
+    heap_start: AtomicUsize,
+    has_user_run: AtomicBool,
+    user_run: AtomicU64,
+    spares: [AtomicU64; USER_SPARES],
+    spares_carved: AtomicBool,
+    has_hole: AtomicBool,
+    hole: AtomicU64,
+    audited: AtomicBool,
+    extra_extents: [ExtraExtent; MAX_EXTRA_EXTENTS],
+    extra_count: AtomicUsize,
+    extra_tracked: [ExtraTrackedSlot; MAX_EXTRA_TRACKED],
+    extra_total: AtomicUsize,
+    fault_mode: AtomicU8,
+    last_allocated_index: AtomicUsize,
+}
+
+impl BootFramesState {
+    const fn empty() -> Self {
+        Self {
+            base: AtomicU64::new(0),
+            free: [const { AtomicU64::new(0) }; WORDS],
+            managed: [const { AtomicU64::new(0) }; WORDS],
+            mapped: [const { AtomicU64::new(0) }; WORDS],
+            quarantined: [const { AtomicU64::new(0) }; WORDS],
+            active_words: AtomicUsize::new(0),
+            first: AtomicUsize::new(0),
+            available: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            bitmap_total: AtomicUsize::new(0),
+            mapped_count: AtomicUsize::new(0),
+            quarantined_count: AtomicUsize::new(0),
+            above_512m_total: AtomicUsize::new(0),
+            above_512m_free: AtomicUsize::new(0),
+            heap_start: AtomicUsize::new(NO_HEAP_START),
+            has_user_run: AtomicBool::new(false),
+            user_run: AtomicU64::new(0),
+            spares: [const { AtomicU64::new(0) }; USER_SPARES],
+            spares_carved: AtomicBool::new(false),
+            has_hole: AtomicBool::new(false),
+            hole: AtomicU64::new(0),
+            audited: AtomicBool::new(false),
+            extra_extents: [const { ExtraExtent::empty() }; MAX_EXTRA_EXTENTS],
+            extra_count: AtomicUsize::new(0),
+            extra_tracked: [const { ExtraTrackedSlot::empty() }; MAX_EXTRA_TRACKED],
+            extra_total: AtomicUsize::new(0),
+            fault_mode: AtomicU8::new(AllocFault::None as u8),
+            last_allocated_index: AtomicUsize::new(NO_LAST_ALLOC),
+        }
+    }
+
+    #[inline]
+    fn high_threshold(&self) -> u64 {
+        self.base.load(Ordering::Relaxed).saturating_add(HIGH_RAM_THRESHOLD)
+    }
+
+    #[inline]
+    fn is_above_512m(&self, addr: u64) -> bool {
+        addr >= self.high_threshold()
+    }
+
+    fn clear_all(&self) {
+        let prev = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        for i in 0..prev {
+            self.free[i].store(0, Ordering::Relaxed);
+            self.managed[i].store(0, Ordering::Relaxed);
+            self.mapped[i].store(0, Ordering::Relaxed);
+            self.quarantined[i].store(0, Ordering::Relaxed);
+        }
+        self.base.store(0, Ordering::Relaxed);
+        self.active_words.store(0, Ordering::Relaxed);
+        self.first.store(0, Ordering::Relaxed);
+        self.available.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.bitmap_total.store(0, Ordering::Relaxed);
+        self.mapped_count.store(0, Ordering::Relaxed);
+        self.quarantined_count.store(0, Ordering::Relaxed);
+        self.above_512m_total.store(0, Ordering::Relaxed);
+        self.above_512m_free.store(0, Ordering::Relaxed);
+        self.heap_start.store(NO_HEAP_START, Ordering::Relaxed);
+        self.has_user_run.store(false, Ordering::Relaxed);
+        self.user_run.store(0, Ordering::Relaxed);
+        for s in &self.spares {
+            s.store(0, Ordering::Relaxed);
+        }
+        self.spares_carved.store(false, Ordering::Relaxed);
+        self.has_hole.store(false, Ordering::Relaxed);
+        self.hole.store(0, Ordering::Relaxed);
+        self.audited.store(false, Ordering::Relaxed);
+        let prev_ext = self.extra_count.load(Ordering::Relaxed).min(MAX_EXTRA_EXTENTS);
+        for ext in self.extra_extents.iter().take(prev_ext) {
+            ext.start.store(0, Ordering::Relaxed);
+            ext.end.store(0, Ordering::Relaxed);
+            ext.next_alloc.store(0, Ordering::Relaxed);
+        }
+        self.extra_count.store(0, Ordering::Relaxed);
+        for slot in &self.extra_tracked {
+            slot.addr.store(0, Ordering::Relaxed);
+            slot.state.store(EXTRA_EMPTY, Ordering::Relaxed);
+        }
+        self.extra_total.store(0, Ordering::Relaxed);
+        self.fault_mode
+            .store(AllocFault::None as u8, Ordering::Relaxed);
+        self.last_allocated_index
+            .store(NO_LAST_ALLOC, Ordering::Relaxed);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.available.load(Ordering::Relaxed) == self.total.load(Ordering::Relaxed)
+            && self.mapped_count.load(Ordering::Relaxed) == 0
+            && self.quarantined_count.load(Ordering::Relaxed) == 0
+    }
+
+    fn bitmap_runs(&self) -> usize {
+        if self.base.load(Ordering::Relaxed).is_multiple_of(USER_BYTES) {
+            WORDS / (USER_PAGES / 64)
+        } else {
+            0
+        }
+    }
+
+    fn run_free(&self, run: usize) -> bool {
+        const RUN: usize = USER_PAGES / 64;
+        let start = run * RUN;
+        let end = start + RUN;
+        if end > WORDS {
+            return false;
+        }
+        (start..end).all(|w| self.free[w].load(Ordering::Relaxed) == u64::MAX)
+    }
+
+    fn take_run_locked(&self, run: usize) -> u64 {
+        const RUN: usize = USER_PAGES / 64;
+        let base = self.base.load(Ordering::Relaxed);
+        let run_addr = base + run as u64 * USER_BYTES;
+        let start = run * RUN;
+        for w in start..start + RUN {
+            self.free[w].store(0, Ordering::Relaxed);
+            self.managed[w].store(0, Ordering::Relaxed);
+            self.mapped[w].store(0, Ordering::Relaxed);
+            self.quarantined[w].store(0, Ordering::Relaxed);
+        }
+        self.total.fetch_sub(USER_PAGES, Ordering::Relaxed);
+        self.bitmap_total.fetch_sub(USER_PAGES, Ordering::Relaxed);
+        self.available.fetch_sub(USER_PAGES, Ordering::Relaxed);
+        if self.is_above_512m(run_addr) {
+            let cur_t = self.above_512m_total.load(Ordering::Relaxed);
+            self.above_512m_total
+                .store(cur_t.saturating_sub(USER_PAGES), Ordering::Relaxed);
+            let cur_f = self.above_512m_free.load(Ordering::Relaxed);
+            self.above_512m_free
+                .store(cur_f.saturating_sub(USER_PAGES), Ordering::Relaxed);
+        }
+        self.audited.store(false, Ordering::Relaxed);
+        run_addr
+    }
+
+    fn carve_hole_locked(&self, fixed: u64, runs: usize) -> Result<(), &'static str> {
+        if self.has_hole.load(Ordering::Relaxed)
+            || self.has_user_run.load(Ordering::Relaxed)
+            || !self.is_idle()
+        {
+            return Err("fixed_hole_order");
+        }
+        let base = self.base.load(Ordering::Relaxed);
+        let first = fixed
+            .checked_sub(base)
+            .filter(|offset| offset.is_multiple_of(USER_BYTES))
+            .and_then(|offset| usize::try_from(offset / USER_BYTES).ok())
+            .filter(|&first| {
+                runs != 0
+                    && first
+                        .checked_add(runs)
+                        .is_some_and(|end| end <= self.bitmap_runs())
+            })
+            .ok_or("no_fixed_hole")?;
+        const RUN: usize = USER_PAGES / 64;
+        let mut removed = 0usize;
+        let mut removed_high = 0usize;
+        for w in first * RUN..(first + runs) * RUN {
+            let bits = self.free[w].swap(0, Ordering::Relaxed);
+            self.managed[w].store(0, Ordering::Relaxed);
+            self.mapped[w].store(0, Ordering::Relaxed);
+            self.quarantined[w].store(0, Ordering::Relaxed);
+            let count = bits.count_ones() as usize;
+            removed += count;
+            if count > 0 {
+                let word_start = base + (w as u64 * 64) * PAGE;
+                if self.is_above_512m(word_start) {
+                    removed_high += count;
+                } else {
+                    let mut m = bits;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        let addr = base + ((w * 64 + bit) as u64) * PAGE;
+                        if self.is_above_512m(addr) {
+                            removed_high += 1;
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+        let new_total = self.total.load(Ordering::Relaxed) - removed;
+        let new_bm = self.bitmap_total.load(Ordering::Relaxed) - removed;
+        self.total.store(new_total, Ordering::Relaxed);
+        self.bitmap_total.store(new_bm, Ordering::Relaxed);
+        self.available.store(new_total, Ordering::Relaxed);
+        let cur_ht = self.above_512m_total.load(Ordering::Relaxed);
+        self.above_512m_total
+            .store(cur_ht.saturating_sub(removed_high), Ordering::Relaxed);
+        self.above_512m_free
+            .store(cur_ht.saturating_sub(removed_high), Ordering::Relaxed);
+        self.audited.store(false, Ordering::Relaxed);
+        self.hole.store(fixed, Ordering::Relaxed);
+        self.has_hole.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn take_bitmap_locked(&self) -> Option<usize> {
+        let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        let mut i = self.first.load(Ordering::Relaxed);
+        while i < limit {
+            let bits = self.free[i].load(Ordering::Relaxed);
+            if bits != 0 {
+                self.first.store(i, Ordering::Relaxed);
+                let bit = bits.trailing_zeros() as usize;
+                self.free[i].store(bits & (bits - 1), Ordering::Relaxed);
+                self.available.fetch_sub(1, Ordering::Relaxed);
+                let idx = i * 64 + bit;
+                let addr = self.base.load(Ordering::Relaxed) + idx as u64 * PAGE;
+                if self.is_above_512m(addr) {
+                    let hf = self.above_512m_free.load(Ordering::Relaxed);
+                    self.above_512m_free
+                        .store(hf.saturating_sub(1), Ordering::Relaxed);
+                }
+                self.last_allocated_index.store(idx, Ordering::Relaxed);
+                return Some(idx);
+            }
+            i += 1;
+        }
+        self.first.store(limit, Ordering::Relaxed);
+        None
+    }
+
+    fn take_bitmap_above_locked(&self, min_addr: u64) -> Option<usize> {
+        let base = self.base.load(Ordering::Relaxed);
+        let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        let min_index = if min_addr <= base {
+            0usize
+        } else {
+            let off = min_addr - base;
+            let pages = off.div_ceil(PAGE);
+            usize::try_from(pages).ok()?
+        };
+        let start_word = min_index / 64;
+        if start_word >= limit {
+            return None;
+        }
+        for i in start_word..limit {
+            let mut bits = self.free[i].load(Ordering::Relaxed);
+            if i == start_word {
+                let shift = min_index % 64;
+                if shift > 0 {
+                    bits &= !((1u64 << shift) - 1);
+                }
+            }
+            if bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let mask = 1u64 << bit;
+                let cur = self.free[i].load(Ordering::Relaxed);
+                self.free[i].store(cur & !mask, Ordering::Relaxed);
+                self.available.fetch_sub(1, Ordering::Relaxed);
+                let idx = i * 64 + bit;
+                let addr = base + idx as u64 * PAGE;
+                if self.is_above_512m(addr) {
+                    let hf = self.above_512m_free.load(Ordering::Relaxed);
+                    self.above_512m_free
+                        .store(hf.saturating_sub(1), Ordering::Relaxed);
+                }
+                self.last_allocated_index.store(idx, Ordering::Relaxed);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn take_extra_locked(&self, min_addr: u64) -> Option<FrameId> {
+        // 1. Reuse a previously freed extra-extent frame if any satisfies min_addr.
+        for slot in &self.extra_tracked {
+            if slot.state.load(Ordering::Relaxed) == EXTRA_FREED {
+                let addr = slot.addr.load(Ordering::Relaxed);
+                if addr >= min_addr {
+                    slot.state.store(EXTRA_ALLOCATED, Ordering::Relaxed);
+                    self.available.fetch_sub(1, Ordering::Relaxed);
+                    if self.is_above_512m(addr) {
+                        let hf = self.above_512m_free.load(Ordering::Relaxed);
+                        self.above_512m_free
+                            .store(hf.saturating_sub(1), Ordering::Relaxed);
+                    }
+                    return Some(FrameId {
+                        index: EXTRA_FRAME_INDEX,
+                        address: addr,
+                    });
+                }
+            }
+        }
+        // 2. Bump from an extra conventional RAM extent into an empty tracked slot.
+        let free_slot = self
+            .extra_tracked
+            .iter()
+            .find(|s| s.state.load(Ordering::Relaxed) == EXTRA_EMPTY)?;
+        let count = self.extra_count.load(Ordering::Relaxed);
+        for i in 0..count {
+            let ext = &self.extra_extents[i];
+            let next = ext.next_alloc.load(Ordering::Relaxed);
+            let end = ext.end.load(Ordering::Relaxed);
+            if next < end && next >= min_addr {
+                ext.next_alloc.store(next + PAGE, Ordering::Relaxed);
+                free_slot.addr.store(next, Ordering::Relaxed);
+                free_slot.state.store(EXTRA_ALLOCATED, Ordering::Relaxed);
+                self.available.fetch_sub(1, Ordering::Relaxed);
+                if self.is_above_512m(next) {
+                    let hf = self.above_512m_free.load(Ordering::Relaxed);
+                    self.above_512m_free
+                        .store(hf.saturating_sub(1), Ordering::Relaxed);
+                }
+                return Some(FrameId {
+                    index: EXTRA_FRAME_INDEX,
+                    address: next,
+                });
+            }
+        }
+        None
+    }
+
+    fn release_bitmap_locked(&self, index: usize) {
+        let i = index / 64;
+        let bit = 1u64 << (index % 64);
+        let cur = self.free[i].load(Ordering::Relaxed);
+        self.free[i].store(cur | bit, Ordering::Relaxed);
+        let first = self.first.load(Ordering::Relaxed);
+        if i < first {
+            self.first.store(i, Ordering::Relaxed);
+        }
+        self.available.fetch_add(1, Ordering::Relaxed);
+        let addr = self.base.load(Ordering::Relaxed) + index as u64 * PAGE;
+        if self.is_above_512m(addr) {
+            self.above_512m_free.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn bitmap_index_for(&self, id: FrameId) -> Option<usize> {
+        let base = self.base.load(Ordering::Relaxed);
+        if id.index == EXTRA_FRAME_INDEX {
+            return None;
+        }
+        let limit = self.active_words.load(Ordering::Relaxed).min(WORDS) * 64;
+        if id.index >= limit {
+            return None;
+        }
+        let expected_addr = base.checked_add((id.index as u64).checked_mul(PAGE)?)?;
+        if id.address != expected_addr {
+            return None;
+        }
+        let w = id.index / 64;
+        let bit = 1u64 << (id.index % 64);
+        if self.managed[w].load(Ordering::Relaxed) & bit == 0 {
+            return None;
+        }
+        Some(id.index)
+    }
+
+    fn find_extra_slot(&self, addr: u64) -> Option<usize> {
+        for (i, slot) in self.extra_tracked.iter().enumerate() {
+            if slot.state.load(Ordering::Relaxed) != EXTRA_EMPTY
+                && slot.addr.load(Ordering::Relaxed) == addr
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn addr_in_extra_extents(&self, addr: u64) -> bool {
+        let count = self.extra_count.load(Ordering::Relaxed);
+        (0..count).any(|i| {
+            let s = self.extra_extents[i].start.load(Ordering::Relaxed);
+            let e = self.extra_extents[i].end.load(Ordering::Relaxed);
+            addr >= s && addr < e && addr.is_multiple_of(PAGE)
+        })
+    }
+
+    fn verify_locked(&self, lock_stats: IrqSpinStats) -> Result<FrameCensus, &'static str> {
+        let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        let base = self.base.load(Ordering::Relaxed);
+        let mut bm_managed = 0usize;
+        let mut bm_free = 0usize;
+        let mut bm_mapped = 0usize;
+        let mut bm_quarantined = 0usize;
+        let mut high_total = 0usize;
+        let mut high_free = 0usize;
+
+        for w in 0..limit {
+            let m = self.managed[w].load(Ordering::Relaxed);
+            let f = self.free[w].load(Ordering::Relaxed);
+            let mp = self.mapped[w].load(Ordering::Relaxed);
+            let q = self.quarantined[w].load(Ordering::Relaxed);
+            // Every active bit must belong to managed.
+            if (f | mp | q) & !m != 0 {
+                return Err("unmanaged_frame_bit_set");
+            }
+            // Free, mapped, and quarantined sets must be pairwise disjoint.
+            if (f & mp) != 0 || (f & q) != 0 || (mp & q) != 0 {
+                return Err("overlapping_frame_state_bits");
+            }
+            bm_managed += m.count_ones() as usize;
+            bm_free += f.count_ones() as usize;
+            bm_mapped += mp.count_ones() as usize;
+            bm_quarantined += q.count_ones() as usize;
+
+            let word_start = base + (w as u64 * 64) * PAGE;
+            if self.is_above_512m(word_start) {
+                high_total += m.count_ones() as usize;
+                high_free += f.count_ones() as usize;
+            } else if m != 0 {
+                let mut bits = m;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let addr = base + ((w * 64 + b) as u64) * PAGE;
+                    if self.is_above_512m(addr) {
+                        high_total += 1;
+                        if f & (1u64 << b) != 0 {
+                            high_free += 1;
+                        }
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+
+        // Account for extra extents above base + WINDOW.
+        let mut ext_total = 0usize;
+        let mut ext_virgin = 0usize;
+        let ext_count = self.extra_count.load(Ordering::Relaxed);
+        for i in 0..ext_count {
+            let s = self.extra_extents[i].start.load(Ordering::Relaxed);
+            let e = self.extra_extents[i].end.load(Ordering::Relaxed);
+            let next = self.extra_extents[i].next_alloc.load(Ordering::Relaxed);
+            if next < s || next > e {
+                return Err("extra_extent_cursor_corrupt");
+            }
+            let pages = ((e - s) / PAGE) as usize;
+            let virgin = ((e - next) / PAGE) as usize;
+            ext_total += pages;
+            ext_virgin += virgin;
+            if self.is_above_512m(s) {
+                high_total += pages;
+                high_free += virgin;
+            }
+        }
+        let mut ext_freed = 0usize;
+        let mut ext_alloc_unmapped = 0usize;
+        let mut ext_mapped = 0usize;
+        let mut ext_quarantined = 0usize;
+        for slot in &self.extra_tracked {
+            let st = slot.state.load(Ordering::Relaxed);
+            if st == EXTRA_EMPTY {
+                continue;
+            }
+            let addr = slot.addr.load(Ordering::Relaxed);
+            if !self.addr_in_extra_extents(addr) {
+                return Err("extra_slot_out_of_extent");
+            }
+            match st {
+                EXTRA_FREED => {
+                    ext_freed += 1;
+                    if self.is_above_512m(addr) {
+                        high_free += 1;
+                    }
+                }
+                EXTRA_ALLOCATED => ext_alloc_unmapped += 1,
+                EXTRA_MAPPED => ext_mapped += 1,
+                EXTRA_QUARANTINED => ext_quarantined += 1,
+                _ => return Err("extra_slot_bad_state"),
+            }
+        }
+
+        let total = bm_managed + ext_total;
+        let free = bm_free + ext_virgin + ext_freed;
+        let mapped = bm_mapped + ext_mapped;
+        let quarantined = bm_quarantined + ext_quarantined;
+        let allocated_unmapped = bm_managed
+            .checked_sub(bm_free + bm_mapped + bm_quarantined)
+            .ok_or("bitmap_count_underflow")?
+            + ext_alloc_unmapped;
+
+        if total != self.total.load(Ordering::Relaxed)
+            || bm_managed != self.bitmap_total.load(Ordering::Relaxed)
+            || ext_total != self.extra_total.load(Ordering::Relaxed)
+            || free != self.available.load(Ordering::Relaxed)
+            || mapped != self.mapped_count.load(Ordering::Relaxed)
+            || quarantined != self.quarantined_count.load(Ordering::Relaxed)
+            || free + allocated_unmapped + mapped + quarantined != total
+        {
+            return Err("frame_census_mismatch");
+        }
+        if high_total != self.above_512m_total.load(Ordering::Relaxed)
+            || high_free != self.above_512m_free.load(Ordering::Relaxed)
+        {
+            return Err("high_ram_census_mismatch");
+        }
+        Ok(FrameCensus {
+            base,
+            total,
+            free,
+            allocated_unmapped,
+            allocated_mapped: mapped,
+            quarantined,
+            above_512m_total: high_total,
+            above_512m_free: high_free,
+            extra_extent_total: ext_total,
+            lock_stats,
+        })
+    }
+}
+
+/// SMP-safe conventional RAM physical frame allocator behind one leaf
+/// [`IrqSpinLock`] (`LockClass::IrqShared`, `docs/spec/locking.md`).
+///
+/// Covers all conventional RAM inside `[base, base + WINDOW)` (2 GiB dense
+/// bitmap) plus overflow conventional extents above `base + WINDOW`.
 pub struct BootFrames {
-    base: u64,
-    free: [Cell<u64>; WORDS],
-    first: Cell<usize>,
-    available: Cell<usize>,
-    total: usize,
-    heap_start: Cell<Option<usize>>,
-    // A `Cell`, so its tag is no niche: an `Option` or `Result` of the pool
-    // that kept its own tag there would cost two more copies of it on the
-    // loader's stack.
-    user_run: Cell<Option<u64>>,
-    /// The base of each spare run, or zero.
-    spares: [Cell<u64>; USER_SPARES],
-    /// Whether [`Self::carve_spares`] has already carved its spare-run quota.
-    spares_carved: Cell<bool>,
-    /// The run no program and no kernel allocation may use (`fos-1njuo`).
-    hole: Cell<Option<u64>>,
-    audited: bool,
+    lock: IrqSpinLock<BootFramesState>,
+    smp_phase: AtomicU32,
+    smp_ready_aps: AtomicUsize,
+    smp_done_aps: AtomicUsize,
+    smp_ops: AtomicU64,
+    smp_high_ops: AtomicU64,
+    smp_errors: AtomicUsize,
 }
 
 /// An untyped page. Only its issuing pool can receive it back.
 #[must_use]
 pub struct Frame<'a> {
     owner: &'a BootFrames,
-    index: usize,
+    id: FrameId,
 }
 
 impl Frame<'_> {
     pub fn address(&self) -> u64 {
-        self.owner.base + self.index as u64 * PAGE
+        self.id.address
+    }
+
+    pub fn id(&self) -> FrameId {
+        self.id
     }
 }
 
 impl Drop for Frame<'_> {
     fn drop(&mut self) {
-        self.owner.release(self.index);
+        let _ = self
+            .owner
+            .free_id(self.id, 0, &AlreadyMaskedIrq, &NoopYield);
     }
 }
 
 impl BootFrames {
+    pub const fn empty() -> Self {
+        Self {
+            lock: IrqSpinLock::new(FRAME_ALLOC_LOCK_ID, BootFramesState::empty()),
+            smp_phase: AtomicU32::new(0),
+            smp_ready_aps: AtomicUsize::new(0),
+            smp_done_aps: AtomicUsize::new(0),
+            smp_ops: AtomicU64::new(0),
+            smp_high_ops: AtomicU64::new(0),
+            smp_errors: AtomicUsize::new(0),
+        }
+    }
+
     pub fn from_ranges(
         base: u64,
         ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
@@ -226,186 +943,274 @@ impl BootFrames {
     }
 
     /// [`Self::from_ranges`], with the `hole` of so many runs at an address
-    /// set aside as [`Self::carve_hole`] does (`fos-1njuo`). The pool is made
-    /// where it is returned to: Frame's boot stack holds no second copy.
+    /// set aside as [`Self::carve_hole`] does (`fos-1njuo`).
     pub fn with_hole(
         base: u64,
         ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
         hole: Option<(u64, usize)>,
     ) -> Result<Self, &'static str> {
+        let pool = Self::empty();
+        pool.init_with_hole(base, ranges, hole)?;
+        Ok(pool)
+    }
+
+    /// Initialize this pool in place (zero large stack copies — safe on UEFI
+    /// stacks for [`SMP_BOOT_FRAMES`]). Admits every page-aligned conventional
+    /// RAM range inside `[base, base + WINDOW)` into the dense bitmap and any
+    /// conventional RAM above `base + WINDOW` into the extra-extent ledger.
+    pub fn init_with_hole(
+        &self,
+        base: u64,
+        ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
+        hole: Option<(u64, usize)>,
+    ) -> Result<(), &'static str> {
         let end = base.checked_add(WINDOW).ok_or("frame_window_overflow")?;
         if !base.is_multiple_of(PAGE) {
             return Err("unaligned_frame_window");
         }
-        let mut pool = Self {
-            base,
-            free: [const { Cell::new(0) }; WORDS],
-            first: Cell::new(0),
-            available: Cell::new(0),
-            total: 0,
-            heap_start: Cell::new(None),
-            user_run: Cell::new(None),
-            spares: [const { Cell::new(0) }; USER_SPARES],
-            spares_carved: Cell::new(false),
-            hole: Cell::new(None),
-            audited: false,
-        };
+        self.smp_phase.store(0, Ordering::Relaxed);
+        self.smp_ready_aps.store(0, Ordering::Relaxed);
+        self.smp_done_aps.store(0, Ordering::Relaxed);
+        self.smp_ops.store(0, Ordering::Relaxed);
+        self.smp_high_ops.store(0, Ordering::Relaxed);
+        self.smp_errors.store(0, Ordering::Relaxed);
+        self.lock.reset_stats();
+
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.clear_all();
+        state.base.store(base, Ordering::Relaxed);
+
+        let mut total = 0usize;
+        let mut bm_total = 0usize;
+        let mut ext_total = 0usize;
+        let mut high_total = 0usize;
+        let mut max_word = 0usize;
+        let mut ext_count = 0usize;
+        let high_thresh = base.saturating_add(HIGH_RAM_THRESHOLD);
+
         for range in ranges {
             if range.is_empty()
                 || !range.start.is_multiple_of(PAGE)
                 || !range.end.is_multiple_of(PAGE)
             {
+                state.clear_all();
                 return Err("invalid_frame_range");
             }
-            for address in (range.start.max(base)..range.end.min(end)).step_by(PAGE as usize) {
-                let index = ((address - base) / PAGE) as usize;
-                let word = &pool.free[index / 64];
-                let bit = 1 << (index % 64);
-                if word.get() & bit != 0 {
-                    return Err("duplicate_frame");
+            // 1. Dense bitmap portion in [base, base + WINDOW).
+            let bm_start = range.start.max(base);
+            let bm_end = range.end.min(end);
+            if bm_start < bm_end {
+                let mut address = bm_start;
+                while address < bm_end {
+                    let index = ((address - base) / PAGE) as usize;
+                    let w = index / 64;
+                    let bit = 1u64 << (index % 64);
+                    let cur = state.free[w].load(Ordering::Relaxed);
+                    if cur & bit != 0 {
+                        state.clear_all();
+                        return Err("duplicate_frame");
+                    }
+                    state.free[w].store(cur | bit, Ordering::Relaxed);
+                    state.managed[w].store(cur | bit, Ordering::Relaxed);
+                    if w + 1 > max_word {
+                        max_word = w + 1;
+                    }
+                    bm_total += 1;
+                    total += 1;
+                    if address >= high_thresh {
+                        high_total += 1;
+                    }
+                    address += PAGE;
                 }
-                word.set(word.get() | bit);
-                pool.total += 1;
+            }
+            // 2. Overflow conventional RAM above base + WINDOW.
+            if range.end > end {
+                let ex_start = range.start.max(end);
+                let ex_end = range.end;
+                for i in 0..ext_count {
+                    let prev_s = state.extra_extents[i].start.load(Ordering::Relaxed);
+                    let prev_e = state.extra_extents[i].end.load(Ordering::Relaxed);
+                    if ex_start < prev_e && prev_s < ex_end {
+                        state.clear_all();
+                        return Err("duplicate_frame");
+                    }
+                }
+                if ext_count < MAX_EXTRA_EXTENTS {
+                    state.extra_extents[ext_count]
+                        .start
+                        .store(ex_start, Ordering::Relaxed);
+                    state.extra_extents[ext_count]
+                        .end
+                        .store(ex_end, Ordering::Relaxed);
+                    state.extra_extents[ext_count]
+                        .next_alloc
+                        .store(ex_start, Ordering::Relaxed);
+                    ext_count += 1;
+                    let pages = ((ex_end - ex_start) / PAGE) as usize;
+                    ext_total += pages;
+                    total += pages;
+                    if ex_start >= high_thresh {
+                        high_total += pages;
+                    }
+                }
             }
         }
-        if pool.total == 0 {
+        if total == 0 {
+            state.clear_all();
             return Err("no_boot_frames");
         }
-        pool.available.set(pool.total);
+        state.active_words.store(max_word, Ordering::Relaxed);
+        state.extra_count.store(ext_count, Ordering::Relaxed);
+        state.extra_total.store(ext_total, Ordering::Relaxed);
+        state.bitmap_total.store(bm_total, Ordering::Relaxed);
+        state.total.store(total, Ordering::Relaxed);
+        state.available.store(total, Ordering::Relaxed);
+        state.above_512m_total.store(high_total, Ordering::Relaxed);
+        state.above_512m_free.store(high_total, Ordering::Relaxed);
+
         if let Some((fixed, runs)) = hole {
-            pool.carve_hole(fixed, runs)?;
-            if pool.available() == 0 {
+            if let Err(err) = state.carve_hole_locked(fixed, runs) {
+                state.clear_all();
+                return Err(err);
+            }
+            if state.available.load(Ordering::Relaxed) == 0 {
+                state.clear_all();
                 return Err("no_boot_frames");
             }
         }
-        Ok(pool)
+        Ok(())
+    }
+
+    pub fn base(&self) -> u64 {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.base.load(Ordering::Relaxed)
     }
 
     pub fn available(&self) -> usize {
-        self.available.get()
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.available.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> usize {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.total.load(Ordering::Relaxed)
+    }
+
+    pub fn above_512m_total(&self) -> usize {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.above_512m_total.load(Ordering::Relaxed)
+    }
+
+    pub fn lock_stats(&self) -> IrqSpinStats {
+        self.lock.stats()
+    }
+
+    /// Arm or clear a seeded allocator fault for negative-control testing (`fos-gmu0o.8`).
+    pub fn set_fault_mode(&self, fault: AllocFault) {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.fault_mode.store(fault as u8, Ordering::Relaxed);
+    }
+
+    /// Read full frame conservation census and verify all bitmap/extent invariants.
+    pub fn verify_invariants(&self) -> Result<FrameCensus, &'static str> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let stats = self.lock.stats();
+        state.verify_locked(stats)
     }
 
     /// Set one aligned run of [`USER_PAGES`] frames aside for user memory,
     /// for the rest of the boot: the highest whose frames are all free, so
     /// the low run the kernel heap takes does not move. The pool never lends
     /// these frames.
-    pub fn carve_user(&mut self) -> Result<(), &'static str> {
-        if self.user_run().is_some() || self.available() != self.total {
+    pub fn carve_user(&self) -> Result<(), &'static str> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if state.has_user_run.load(Ordering::Relaxed) || !state.is_idle() {
             return Err("user_run_order");
         }
-        if !self.base.is_multiple_of(USER_BYTES) {
+        let base = state.base.load(Ordering::Relaxed);
+        if !base.is_multiple_of(USER_BYTES) {
             return Err("unaligned_frame_window");
         }
-        let first = usize::from(self.base == 0);
-        let run = (first..self.runs()).rev().find(|&run| self.run_free(run));
-        let base = self.take_run(run.ok_or("no_user_run")?);
-        self.user_run.set(Some(base));
+        let first = usize::from(base == 0);
+        let max_runs = state
+            .active_words
+            .load(Ordering::Relaxed)
+            .div_ceil(USER_PAGES / 64)
+            .min(state.bitmap_runs());
+        let run = (first..max_runs).rev().find(|&run| state.run_free(run));
+        let run_base = state.take_run_locked(run.ok_or("no_user_run")?);
+        state.user_run.store(run_base, Ordering::Relaxed);
+        state.has_user_run.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     /// Set the `runs` aligned runs from `fixed` aside for good, and lend
-    /// them to nobody (`fos-1njuo`): every free frame in them leaves the pool.
-    /// On x86_64 a program linked there runs from frames of its own, and its
-    /// window takes the place of Frame's own map of these addresses while it
-    /// runs, so nothing may live in them. The pool holds only free frames:
-    /// the caller has checked that no other memory there is one Frame uses.
-    /// Only an idle pool, before [`Self::carve_user`].
-    pub fn carve_hole(&mut self, fixed: u64, runs: usize) -> Result<(), &'static str> {
-        if self.hole().is_some() || self.user_run().is_some() || self.available() != self.total {
-            return Err("fixed_hole_order");
-        }
-        let first = fixed
-            .checked_sub(self.base)
-            .filter(|offset| offset.is_multiple_of(USER_BYTES))
-            .and_then(|offset| usize::try_from(offset / USER_BYTES).ok())
-            .filter(|&first| {
-                runs != 0
-                    && first
-                        .checked_add(runs)
-                        .is_some_and(|end| end <= self.runs())
-            })
-            .ok_or("no_fixed_hole")?;
-        const RUN: usize = USER_PAGES / 64;
-        for word in &self.free[first * RUN..][..runs * RUN] {
-            self.total -= word.get().count_ones() as usize;
-            word.set(0);
-        }
-        self.available.set(self.total);
-        self.audited = false;
-        self.hole.set(Some(fixed));
-        Ok(())
+    /// them to nobody (`fos-1njuo`).
+    pub fn carve_hole(&self, fixed: u64, runs: usize) -> Result<(), &'static str> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.carve_hole_locked(fixed, runs)
     }
 
     /// The base of the runs [`Self::carve_hole`] set aside.
     pub fn hole(&self) -> Option<u64> {
-        self.hole.get()
-    }
-
-    /// How many aligned runs the window holds, whole or not.
-    fn runs(&self) -> usize {
-        if self.base.is_multiple_of(USER_BYTES) {
-            self.free.as_chunks::<{ USER_PAGES / 64 }>().0.len()
-        } else {
-            0
-        }
-    }
-
-    /// Whether every frame of run `run` is free.
-    fn run_free(&self, run: usize) -> bool {
-        const RUN: usize = USER_PAGES / 64;
-        let runs = self.free.as_chunks::<RUN>().0;
-        runs.get(run)
-            .is_some_and(|words| words.iter().all(|word| word.get() == u64::MAX))
-    }
-
-    /// Take run `run` out of the pool for good, and name its base.
-    fn take_run(&mut self, run: usize) -> u64 {
-        const RUN: usize = USER_PAGES / 64;
-        for word in &self.free[run * RUN..][..RUN] {
-            word.set(0);
-        }
-        self.total -= USER_PAGES;
-        self.available.set(self.total);
-        self.audited = false;
-        self.base + run as u64 * USER_BYTES
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state
+            .has_hole
+            .load(Ordering::Relaxed)
+            .then(|| state.hole.load(Ordering::Relaxed))
     }
 
     /// The run [`Self::carve_user`] set aside.
     pub fn user_run(&self) -> Option<u64> {
-        self.user_run.get()
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state
+            .has_user_run
+            .load(Ordering::Relaxed)
+            .then(|| state.user_run.load(Ordering::Relaxed))
     }
 
     /// After [`Self::carve_user`], set further aligned runs aside, highest
     /// first, for the blocks of programs that run or wait (`fos-tak1`,
-    /// `fos-d7lsh`). At least a quarter of the remaining pool (and at least
-    /// two 2 MiB runs, i.e. 4 MiB) stays in it, so small machines keep safe
-    /// boot-pool headroom while a 128 MiB x86_64 guest with a 16 MiB fixed
-    /// window hole keeps enough runs for concurrent `fork`+`execve` workloads.
-    pub fn carve_spares(&mut self) {
-        if self.spares_carved.get() || self.user_run().is_none() || self.available() != self.total {
+    /// `fos-d7lsh`).
+    pub fn carve_spares(&self) {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if state.spares_carved.load(Ordering::Relaxed)
+            || !state.has_user_run.load(Ordering::Relaxed)
+            || !state.is_idle()
+        {
             return;
         }
-        self.spares_carved.set(true);
-        let first = usize::from(self.base == 0);
-        let keep = (self.total / 4).max(2 * USER_PAGES);
+        state.spares_carved.store(true, Ordering::Relaxed);
+        let base = state.base.load(Ordering::Relaxed);
+        let first = usize::from(base == 0);
+        let max_runs = state
+            .active_words
+            .load(Ordering::Relaxed)
+            .div_ceil(USER_PAGES / 64)
+            .min(state.bitmap_runs());
+        let keep = (state.total.load(Ordering::Relaxed) / 4).max(2 * USER_PAGES);
         for slot in 0..USER_SPARES {
-            if self.spares[slot].get() != 0 {
+            if state.spares[slot].load(Ordering::Relaxed) != 0 {
                 continue;
             }
-            let Some(run) = (first..self.runs()).rev().find(|&run| self.run_free(run)) else {
+            let Some(run) = (first..max_runs).rev().find(|&run| state.run_free(run)) else {
                 return;
             };
-            if self.total < keep + USER_PAGES {
+            if state.total.load(Ordering::Relaxed) < keep + USER_PAGES {
                 return;
             }
-            let base = self.take_run(run);
-            self.spares[slot].set(base);
+            let run_base = state.take_run_locked(run);
+            state.spares[slot].store(run_base, Ordering::Relaxed);
         }
     }
 
     /// The runs [`Self::carve_spares`] set aside.
     pub fn spare_runs(&self) -> [Option<u64>; USER_SPARES] {
-        core::array::from_fn(|i| Some(self.spares[i].get()).filter(|&run| run != 0))
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        core::array::from_fn(|i| {
+            let run = state.spares[i].load(Ordering::Relaxed);
+            (run != 0).then_some(run)
+        })
     }
 
     /// Only an entirely idle pool can establish reservation from its bitmap.
@@ -418,20 +1223,32 @@ impl BootFrames {
         let Some(end) = addr.checked_add(bytes) else {
             return false;
         };
-        if self.available() != self.total
-            || addr == 0
-            || bytes == 0
-            || !addr.is_multiple_of(PAGE)
-            || !bytes.is_multiple_of(PAGE)
-        {
+        if addr == 0 || bytes == 0 || !addr.is_multiple_of(PAGE) || !bytes.is_multiple_of(PAGE) {
             return false;
         }
-        (addr.max(self.base)..end.min(self.base + WINDOW))
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if !state.is_idle() {
+            return false;
+        }
+        let base = state.base.load(Ordering::Relaxed);
+        let win_end = base + WINDOW;
+        let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let bm_ok = (addr.max(base)..end.min(win_end))
             .step_by(PAGE as usize)
             .all(|page| {
-                let index = ((page - self.base) / PAGE) as usize;
-                self.free[index / 64].get() & (1 << (index % 64)) == 0
-            })
+                let index = ((page - base) / PAGE) as usize;
+                let w = index / 64;
+                w >= limit || state.free[w].load(Ordering::Relaxed) & (1u64 << (index % 64)) == 0
+            });
+        if !bm_ok {
+            return false;
+        }
+        let ext_count = state.extra_count.load(Ordering::Relaxed);
+        !(0..ext_count).any(|i| {
+            let s = state.extra_extents[i].start.load(Ordering::Relaxed);
+            let e = state.extra_extents[i].end.load(Ordering::Relaxed);
+            addr < e && s < end
+        })
     }
 
     /// Verify the entire metadata span before the architecture changes roots.
@@ -446,23 +1263,31 @@ impl BootFrames {
     /// Only remember the location. The full free set still participates in
     /// both exhaustive passes under the new root.
     pub fn prepare_heap(&self, mapped: impl Fn(u64, u64) -> bool) -> bool {
-        self.heap_start.set(None);
-        if self.available() != self.total || self.audited || !self.storage_mapped(&mapped) {
+        if !self.storage_mapped(&mapped) {
             return false;
         }
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.heap_start.store(NO_HEAP_START, Ordering::Relaxed);
+        if !state.is_idle() || state.audited.load(Ordering::Relaxed) {
+            return false;
+        }
+        let base = state.base.load(Ordering::Relaxed);
+        let limit_frames = state.active_words.load(Ordering::Relaxed).min(WORDS) * 64;
         let mut run = 0;
-        for i in 0..WORDS * 64 {
-            if self.free[i / 64].get() & (1 << (i % 64)) == 0 || (i == 0 && self.base == 0) {
+        for i in 0..limit_frames {
+            if state.free[i / 64].load(Ordering::Relaxed) & (1u64 << (i % 64)) == 0
+                || (i == 0 && base == 0)
+            {
                 run = 0;
                 continue;
             }
             run += 1;
             if run == HEAP_PAGES {
                 let start = i + 1 - HEAP_PAGES;
-                if !mapped(self.base + start as u64 * PAGE, HEAP_BYTES as u64) {
+                if !mapped(base + start as u64 * PAGE, HEAP_BYTES as u64) {
                     return false;
                 }
-                self.heap_start.set(Some(start));
+                state.heap_start.store(start, Ordering::Relaxed);
                 return true;
             }
         }
@@ -475,31 +1300,62 @@ impl BootFrames {
         &self,
         use_heap: impl FnOnce(u64, usize) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        if !self.audited || self.available() != self.total {
-            return Err("reason=heap_busy");
-        }
-        let start = self.heap_start.take().ok_or("reason=heap_unplanned")?;
-        let end = start + HEAP_PAGES;
-        let first = start / 64;
-        let last = (end - 1) / 64;
-        let before = [self.free[first].get(), self.free[last].get()];
-        if (start..end).any(|i| self.free[i / 64].get() & (1 << (i % 64)) == 0) {
-            return Err("reason=heap_not_free");
-        }
-        for i in start..end {
-            let word = &self.free[i / 64];
-            word.set(word.get() & !(1 << (i % 64)));
-        }
-        self.available.set(self.total - HEAP_PAGES);
-        let result = use_heap(self.base + start as u64 * PAGE, self.available())?;
-        if self.available() != self.total - HEAP_PAGES {
+        let (heap_addr, remaining_after_loan, start, first, last, before, expected_total) = {
+            let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+            if !state.audited.load(Ordering::Relaxed) || !state.is_idle() {
+                return Err("reason=heap_busy");
+            }
+            let start = state.heap_start.swap(NO_HEAP_START, Ordering::Relaxed);
+            if start == NO_HEAP_START {
+                return Err("reason=heap_unplanned");
+            }
+            let end = start + HEAP_PAGES;
+            let first = start / 64;
+            let last = (end - 1) / 64;
+            let before = [
+                state.free[first].load(Ordering::Relaxed),
+                state.free[last].load(Ordering::Relaxed),
+            ];
+            if (start..end)
+                .any(|i| state.free[i / 64].load(Ordering::Relaxed) & (1u64 << (i % 64)) == 0)
+            {
+                return Err("reason=heap_not_free");
+            }
+            let base = state.base.load(Ordering::Relaxed);
+            for i in start..end {
+                let w = i / 64;
+                let cur = state.free[w].load(Ordering::Relaxed);
+                state.free[w].store(cur & !(1u64 << (i % 64)), Ordering::Relaxed);
+                if state.is_above_512m(base + i as u64 * PAGE) {
+                    let hf = state.above_512m_free.load(Ordering::Relaxed);
+                    state
+                        .above_512m_free
+                        .store(hf.saturating_sub(1), Ordering::Relaxed);
+                }
+            }
+            let total = state.total.load(Ordering::Relaxed);
+            let avail = total - HEAP_PAGES;
+            state.available.store(avail, Ordering::Relaxed);
+            (base + start as u64 * PAGE, avail, start, first, last, before, total)
+        };
+
+        let result = use_heap(heap_addr, remaining_after_loan)?;
+
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        if state.available.load(Ordering::Relaxed) != expected_total - HEAP_PAGES
+            || state.mapped_count.load(Ordering::Relaxed) != 0
+            || state.quarantined_count.load(Ordering::Relaxed) != 0
+        {
             return Err("reason=heap_frame_leak");
         }
-        for i in start..end {
-            self.release(i);
+        for i in start..start + HEAP_PAGES {
+            state.release_bitmap_locked(i);
         }
-        if self.available() != self.total
-            || [self.free[first].get(), self.free[last].get()] != before
+        if state.available.load(Ordering::Relaxed) != expected_total
+            || [
+                state.free[first].load(Ordering::Relaxed),
+                state.free[last].load(Ordering::Relaxed),
+            ] != before
         {
             return Err("reason=heap_frame_restore");
         }
@@ -508,7 +1364,7 @@ impl BootFrames {
 
     /// Exercise the live allocator after the root switch. No addresses leave
     /// Frame on the public console.
-    pub fn check_bootstrap(&mut self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
+    pub fn check_bootstrap(&self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
         let count = self
             .census_twice()
             .map_err(|_| "reason=boot_frame_census")?;
@@ -520,94 +1376,730 @@ impl BootFrames {
         .map_err(|_| "reason=boot_frame_marker")
     }
 
-    fn take(&self) -> Option<usize> {
-        let mut i = self.first.get();
-        while let Some(word) = self.free.get(i) {
-            let bits = word.get();
-            if bits != 0 {
-                self.first.set(i);
-                word.set(bits & (bits - 1));
-                self.available.set(self.available.get() - 1);
-                return Some(i * 64 + bits.trailing_zeros() as usize);
-            }
-            i += 1;
-        }
-        self.first.set(WORDS);
-        None
-    }
-
+    /// Allocate one untyped RAII frame using the default already-masked boot
+    /// backend (acquiring the leaf `IrqSpinLock`).
     pub fn allocate(&self) -> Option<Frame<'_>> {
-        self.take().map(|index| Frame { owner: self, index })
+        self.alloc_id(0, &AlreadyMaskedIrq, &NoopYield)
+            .ok()
+            .map(|id| Frame { owner: self, id })
     }
 
-    fn release(&self, index: usize) {
-        let i = index / 64;
-        let word = &self.free[i];
-        word.set(word.get() | (1 << (index % 64)));
-        self.first.set(i.min(self.first.get()));
-        self.available.set(self.available.get() + 1);
+    /// SMP-safe allocation with explicit CPU ID, [`IrqMask`] backend, and
+    /// [`YieldHook`] for `fos-lab` interleaving.
+    pub fn alloc_id<M: IrqMask>(
+        &self,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<FrameId, FrameError> {
+        self.alloc_id_min(None, cpu_id, mask, hook)
     }
 
-    /// Before publishing the pool, use a compact set of outstanding indices
-    /// instead of requiring one heap-allocated token per page. Taking &mut
-    /// prevents any caller from retaining live frames across this census.
-    pub fn census_twice(&mut self) -> Result<usize, &'static str> {
-        self.audited = false;
-        if self.available() != self.total {
+    /// SMP-safe allocation of a frame with physical address `>= min_addr`
+    /// (used to exercise conventional RAM above 512 MiB on >= 1 GiB guests).
+    pub fn alloc_above<M: IrqMask>(
+        &self,
+        min_addr: u64,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<FrameId, FrameError> {
+        self.alloc_id_min(Some(min_addr), cpu_id, mask, hook)
+    }
+
+    /// Allocate under full `docs/spec/locking.md` lock-order verification.
+    pub fn alloc_id_checked<M: IrqMask>(
+        &self,
+        cpu: &mut CpuLockState,
+        mask: &M,
+        budget: &mut AllocBudget,
+        hook: &dyn YieldHook,
+    ) -> Result<FrameId, FrameError> {
+        let guard = self
+            .lock
+            .lock_with_cpu_state(cpu, mask, budget, hook)
+            .map_err(|err| match err {
+                SyncError::IrqNotMaskedWhileHeld | SyncError::IrqTakenWhileLockHeld => {
+                    FrameError::IrqNotMaskedWhileHeld
+                }
+                other => FrameError::LockSync(other),
+            })?;
+        let state = guard.state();
+        let base = state.base.load(Ordering::Relaxed);
+        let res = if let Some(idx) = state.take_bitmap_locked() {
+            Ok(FrameId {
+                index: idx,
+                address: base + idx as u64 * PAGE,
+            })
+        } else if let Some(extra) = state.take_extra_locked(0) {
+            Ok(extra)
+        } else {
+            Err(FrameError::OutOfMemory)
+        };
+        guard.unlock(cpu, hook).map_err(|err| match err {
+            SyncError::IrqNotMaskedWhileHeld | SyncError::IrqTakenWhileLockHeld => {
+                FrameError::IrqNotMaskedWhileHeld
+            }
+            other => FrameError::LockSync(other),
+        })?;
+        res
+    }
+
+    fn alloc_id_min<M: IrqMask>(
+        &self,
+        min_addr: Option<u64>,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<FrameId, FrameError> {
+        // Check fault mode before locking so the `SkipLock` mutant truly skips IrqSpinLock!
+        let fault = AllocFault::from_u8(
+            self.lock
+                .state_bypass_lock_for_fault_control()
+                .fault_mode
+                .load(Ordering::Acquire),
+        );
+        if fault == AllocFault::SkipLock {
+            let state = self.lock.state_bypass_lock_for_fault_control();
+            let base = state.base.load(Ordering::Relaxed);
+            let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+            for w in 0..limit {
+                let bits = state.free[w].load(Ordering::Relaxed);
+                if bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let idx = w * 64 + bit;
+                    // Deliberate unlocked race window: another virtual CPU can
+                    // observe the exact same set bit before we clear it.
+                    hook.yield_at("mm_alloc_unlocked_before_clear");
+                    let prev = state.free[w].fetch_and(!(1u64 << bit), Ordering::Relaxed);
+                    if prev & (1u64 << bit) != 0 {
+                        let cur = state.available.load(Ordering::Relaxed);
+                        state
+                            .available
+                            .store(cur.saturating_sub(1), Ordering::Relaxed);
+                    }
+                    return Ok(FrameId {
+                        index: idx,
+                        address: base + idx as u64 * PAGE,
+                    });
+                }
+            }
+            return Err(FrameError::OutOfMemory);
+        }
+        if fault == AllocFault::UnmaskedIrqWhileHeld {
+            let bad = UnmaskedFaultIrq;
+            let guard = self.lock.lock(cpu_id, &bad, hook);
+            let check = guard.probe_irq_while_held();
+            drop(guard);
+            return match check {
+                Ok(()) => Err(FrameError::OutOfMemory),
+                Err(_) => Err(FrameError::IrqNotMaskedWhileHeld),
+            };
+        }
+
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        // Lab scheduling point while holding IrqSpinLock so multi-CPU lab runs
+        // genuinely contend on the ticket lock (`NoopYield` in production/QEMU).
+        hook.yield_at("mm_alloc_under_lock");
+        let base = state.base.load(Ordering::Relaxed);
+
+        if fault == AllocFault::ReturnFrameTwice {
+            let last = state.last_allocated_index.load(Ordering::Relaxed);
+            if last != NO_LAST_ALLOC {
+                let w = last / 64;
+                let bit = 1u64 << (last % 64);
+                if w < WORDS
+                    && state.managed[w].load(Ordering::Relaxed) & bit != 0
+                    && state.free[w].load(Ordering::Relaxed) & bit == 0
+                    && state.quarantined[w].load(Ordering::Relaxed) & bit == 0
+                {
+                    return Ok(FrameId {
+                        index: last,
+                        address: base + last as u64 * PAGE,
+                    });
+                }
+            }
+        }
+        if fault == AllocFault::ReuseQuarantined {
+            let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+            for w in 0..limit {
+                let q = state.quarantined[w].load(Ordering::Relaxed);
+                if q != 0 {
+                    let bit = q.trailing_zeros() as usize;
+                    let idx = w * 64 + bit;
+                    state.quarantined[w].store(q & !(1u64 << bit), Ordering::Relaxed);
+                    let qc = state.quarantined_count.load(Ordering::Relaxed);
+                    state
+                        .quarantined_count
+                        .store(qc.saturating_sub(1), Ordering::Relaxed);
+                    return Ok(FrameId {
+                        index: idx,
+                        address: base + idx as u64 * PAGE,
+                    });
+                }
+            }
+        }
+
+        match min_addr {
+            Some(min) => {
+                if let Some(idx) = state.take_bitmap_above_locked(min) {
+                    Ok(FrameId {
+                        index: idx,
+                        address: base + idx as u64 * PAGE,
+                    })
+                } else if let Some(extra) = state.take_extra_locked(min) {
+                    Ok(extra)
+                } else {
+                    Err(FrameError::OutOfMemory)
+                }
+            }
+            None => {
+                if let Some(idx) = state.take_bitmap_locked() {
+                    Ok(FrameId {
+                        index: idx,
+                        address: base + idx as u64 * PAGE,
+                    })
+                } else if let Some(extra) = state.take_extra_locked(0) {
+                    Ok(extra)
+                } else {
+                    Err(FrameError::OutOfMemory)
+                }
+            }
+        }
+    }
+
+    /// Mark an allocated unmapped frame as CPU-mapped or DMA-pinned (`FOS-INV-27`).
+    pub fn map_id<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<(), FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if let Some(idx) = state.bitmap_index_for(id) {
+            let w = idx / 64;
+            let bit = 1u64 << (idx % 64);
+            if state.free[w].load(Ordering::Relaxed) & bit != 0
+                || state.quarantined[w].load(Ordering::Relaxed) & bit != 0
+            {
+                return Err(FrameError::InvalidFrame);
+            }
+            let mp = state.mapped[w].load(Ordering::Relaxed);
+            if mp & bit != 0 {
+                return Err(FrameError::AlreadyMapped);
+            }
+            state.mapped[w].store(mp | bit, Ordering::Relaxed);
+            state.mapped_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if id.index == EXTRA_FRAME_INDEX
+            && let Some(slot_idx) = state.find_extra_slot(id.address)
+        {
+            let st = state.extra_tracked[slot_idx].state.load(Ordering::Relaxed);
+            return match st {
+                EXTRA_ALLOCATED => {
+                    state.extra_tracked[slot_idx]
+                        .state
+                        .store(EXTRA_MAPPED, Ordering::Relaxed);
+                    state.mapped_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                EXTRA_MAPPED => Err(FrameError::AlreadyMapped),
+                _ => Err(FrameError::InvalidFrame),
+            };
+        }
+        Err(FrameError::InvalidFrame)
+    }
+
+    /// Mark a mapped frame as unmapped (caller has completed TLB/DMA invalidation).
+    pub fn unmap_id<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<(), FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if let Some(idx) = state.bitmap_index_for(id) {
+            let w = idx / 64;
+            let bit = 1u64 << (idx % 64);
+            let mp = state.mapped[w].load(Ordering::Relaxed);
+            if mp & bit == 0 {
+                return Err(FrameError::NotMapped);
+            }
+            state.mapped[w].store(mp & !bit, Ordering::Relaxed);
+            state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if id.index == EXTRA_FRAME_INDEX
+            && let Some(slot_idx) = state.find_extra_slot(id.address)
+        {
+            let st = state.extra_tracked[slot_idx].state.load(Ordering::Relaxed);
+            return if st == EXTRA_MAPPED {
+                state.extra_tracked[slot_idx]
+                    .state
+                    .store(EXTRA_ALLOCATED, Ordering::Relaxed);
+                state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+                Ok(())
+            } else {
+                Err(FrameError::NotMapped)
+            };
+        }
+        Err(FrameError::InvalidFrame)
+    }
+
+    /// Move an allocated frame (mapped or unmapped) directly into quarantine
+    /// pending TLB/DMA shootdown retirement (`FOS-INV-27`).
+    pub fn quarantine_id<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<(), FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if let Some(idx) = state.bitmap_index_for(id) {
+            let w = idx / 64;
+            let bit = 1u64 << (idx % 64);
+            if state.quarantined[w].load(Ordering::Relaxed) & bit != 0 {
+                return Err(FrameError::AlreadyQuarantined);
+            }
+            if state.free[w].load(Ordering::Relaxed) & bit != 0 {
+                return Err(FrameError::InvalidFrame);
+            }
+            let mp = state.mapped[w].load(Ordering::Relaxed);
+            if mp & bit != 0 {
+                state.mapped[w].store(mp & !bit, Ordering::Relaxed);
+                state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            let q = state.quarantined[w].load(Ordering::Relaxed);
+            state.quarantined[w].store(q | bit, Ordering::Relaxed);
+            state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if id.index == EXTRA_FRAME_INDEX
+            && let Some(slot_idx) = state.find_extra_slot(id.address)
+        {
+            let st = state.extra_tracked[slot_idx].state.load(Ordering::Relaxed);
+            return match st {
+                EXTRA_ALLOCATED => {
+                    state.extra_tracked[slot_idx]
+                        .state
+                        .store(EXTRA_QUARANTINED, Ordering::Relaxed);
+                    state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                EXTRA_MAPPED => {
+                    state.extra_tracked[slot_idx]
+                        .state
+                        .store(EXTRA_QUARANTINED, Ordering::Relaxed);
+                    state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+                    state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                EXTRA_QUARANTINED => Err(FrameError::AlreadyQuarantined),
+                _ => Err(FrameError::InvalidFrame),
+            };
+        }
+        Err(FrameError::InvalidFrame)
+    }
+
+    /// Release an allocated frame. Unmapped frames return immediately to the
+    /// free set; mapped frames enter quarantine until [`Self::retire_quarantined_id`].
+    /// Double frees and frees of quarantined frames fail closed with [`FrameError::DoubleFree`].
+    pub fn free_id<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<FreeOutcome, FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if let Some(idx) = state.bitmap_index_for(id) {
+            let w = idx / 64;
+            let bit = 1u64 << (idx % 64);
+            if state.free[w].load(Ordering::Relaxed) & bit != 0
+                || state.quarantined[w].load(Ordering::Relaxed) & bit != 0
+            {
+                return Err(FrameError::DoubleFree);
+            }
+            let mp = state.mapped[w].load(Ordering::Relaxed);
+            if mp & bit != 0 {
+                state.mapped[w].store(mp & !bit, Ordering::Relaxed);
+                state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+                let q = state.quarantined[w].load(Ordering::Relaxed);
+                state.quarantined[w].store(q | bit, Ordering::Relaxed);
+                state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+                return Ok(FreeOutcome::Quarantined);
+            }
+            state.release_bitmap_locked(idx);
+            return Ok(FreeOutcome::Freed);
+        }
+        if id.index == EXTRA_FRAME_INDEX
+            && let Some(slot_idx) = state.find_extra_slot(id.address)
+        {
+            let st = state.extra_tracked[slot_idx].state.load(Ordering::Relaxed);
+            return match st {
+                EXTRA_ALLOCATED => {
+                    state.extra_tracked[slot_idx]
+                        .state
+                        .store(EXTRA_FREED, Ordering::Relaxed);
+                    state.available.fetch_add(1, Ordering::Relaxed);
+                    if state.is_above_512m(id.address) {
+                        state.above_512m_free.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(FreeOutcome::Freed)
+                }
+                EXTRA_MAPPED => {
+                    state.extra_tracked[slot_idx]
+                        .state
+                        .store(EXTRA_QUARANTINED, Ordering::Relaxed);
+                    state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+                    state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+                    Ok(FreeOutcome::Quarantined)
+                }
+                EXTRA_FREED | EXTRA_QUARANTINED => Err(FrameError::DoubleFree),
+                _ => Err(FrameError::InvalidFrame),
+            };
+        }
+        Err(FrameError::InvalidFrame)
+    }
+
+    /// Retire a quarantined frame after TLB/DMA shootdown completes, returning
+    /// it to the free set (`FOS-INV-27`).
+    pub fn retire_quarantined_id<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<(), FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if let Some(idx) = state.bitmap_index_for(id) {
+            let w = idx / 64;
+            let bit = 1u64 << (idx % 64);
+            let q = state.quarantined[w].load(Ordering::Relaxed);
+            if q & bit == 0 {
+                return Err(FrameError::NotQuarantined);
+            }
+            state.quarantined[w].store(q & !bit, Ordering::Relaxed);
+            state.quarantined_count.fetch_sub(1, Ordering::Relaxed);
+            state.release_bitmap_locked(idx);
+            return Ok(());
+        }
+        if id.index == EXTRA_FRAME_INDEX
+            && let Some(slot_idx) = state.find_extra_slot(id.address)
+        {
+            let st = state.extra_tracked[slot_idx].state.load(Ordering::Relaxed);
+            return if st == EXTRA_QUARANTINED {
+                state.extra_tracked[slot_idx]
+                    .state
+                    .store(EXTRA_FREED, Ordering::Relaxed);
+                state.quarantined_count.fetch_sub(1, Ordering::Relaxed);
+                state.available.fetch_add(1, Ordering::Relaxed);
+                if state.is_above_512m(id.address) {
+                    state.above_512m_free.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            } else {
+                Err(FrameError::NotQuarantined)
+            };
+        }
+        Err(FrameError::InvalidFrame)
+    }
+
+    /// Exhaust and restore every managed bitmap frame twice under the pool's
+    /// `IrqSpinLock` with zero stack buffers (safe on 16 KiB kernel stacks).
+    pub fn census_twice(&self) -> Result<usize, &'static str> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        state.audited.store(false, Ordering::Relaxed);
+        if !state.is_idle() {
             return Err("outstanding_boot_frame");
         }
-        let original: [u64; WORDS] = core::array::from_fn(|i| self.free[i].get());
-        if original
-            .iter()
-            .map(|bits| bits.count_ones() as usize)
-            .sum::<usize>()
-            != self.total
-        {
+        let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
+        let bm_total = state.bitmap_total.load(Ordering::Relaxed);
+        let ext_total = state.extra_total.load(Ordering::Relaxed);
+        let total = state.total.load(Ordering::Relaxed);
+        let mut counted = 0usize;
+        for w in 0..limit {
+            let f = state.free[w].load(Ordering::Relaxed);
+            let m = state.managed[w].load(Ordering::Relaxed);
+            if f != m {
+                return Err("boot_frame_census");
+            }
+            counted += f.count_ones() as usize;
+        }
+        if counted != bm_total || bm_total + ext_total != total {
             return Err("boot_frame_census");
         }
         for _ in 0..2 {
-            for (i, &bits) in original.iter().enumerate() {
-                let mut mask = bits;
+            for w in 0..limit {
+                let mut mask = state.managed[w].load(Ordering::Relaxed);
                 while mask != 0 {
-                    if self.take() != Some(i * 64 + mask.trailing_zeros() as usize) {
+                    let expected = w * 64 + mask.trailing_zeros() as usize;
+                    if state.take_bitmap_locked() != Some(expected) {
                         return Err("boot_frame_order");
                     }
                     mask &= mask - 1;
                 }
             }
-            if self.available() != 0 || self.take().is_some() {
+            if state.available.load(Ordering::Relaxed) != ext_total
+                || state.take_bitmap_locked().is_some()
+            {
                 return Err("boot_frame_exhaustion");
             }
-            for (i, &bits) in original.iter().enumerate().rev() {
+            for w in (0..limit).rev() {
+                let bits = state.managed[w].load(Ordering::Relaxed);
                 let mut mask = bits;
                 while mask != 0 {
-                    self.release(i * 64 + mask.trailing_zeros() as usize);
+                    state.release_bitmap_locked(w * 64 + mask.trailing_zeros() as usize);
                     mask &= mask - 1;
                 }
-                if self.free[i].get() != bits {
+                if state.free[w].load(Ordering::Relaxed) != bits {
                     return Err("boot_frame_restore");
                 }
             }
-            if self.available() != self.total {
+            if state.available.load(Ordering::Relaxed) != total {
                 return Err("boot_frame_leak");
             }
         }
-        self.audited = true;
-        Ok(self.total)
+        state.audited.store(true, Ordering::Relaxed);
+        Ok(total)
+    }
+
+    /// Secondary-CPU entry point during live QEMU SMP frame-allocator exercise.
+    /// Keeps stack usage tiny (< 512 bytes) to fit a 4 KiB secondary stack.
+    pub fn smp_ap_worker(&self, cpu_id: usize) {
+        self.smp_ready_aps.fetch_add(1, Ordering::Release);
+        let mut spins = 0u64;
+        loop {
+            let phase = self.smp_phase.load(Ordering::Acquire);
+            if phase != 0 {
+                if phase == 1 {
+                    self.run_smp_cpu_rounds(cpu_id, 32);
+                }
+                break;
+            }
+            spins += 1;
+            if spins > 200_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        self.smp_done_aps.fetch_add(1, Ordering::Release);
+    }
+
+    /// Boot-CPU coordinator for live SMP concurrent allocate/free exercise
+    /// across `1 + expected_aps` CPUs (and RAM above 512 MiB when present).
+    pub fn run_smp_check(&self, expected_aps: usize) -> SmpCheckReport {
+        let before_free = self.available();
+        let before_stats = self.lock.stats();
+        let high_total = self.above_512m_total();
+
+        let mut wait_ready = 0u64;
+        while self.smp_ready_aps.load(Ordering::Acquire) < expected_aps
+            && wait_ready < 50_000_000
+        {
+            wait_ready += 1;
+            core::hint::spin_loop();
+        }
+
+        self.smp_ops.store(0, Ordering::Relaxed);
+        self.smp_high_ops.store(0, Ordering::Relaxed);
+        self.smp_errors.store(0, Ordering::Relaxed);
+        self.smp_done_aps.store(0, Ordering::Relaxed);
+
+        // Release all ready APs simultaneously with the BSP!
+        self.smp_phase.store(1, Ordering::Release);
+        self.run_smp_cpu_rounds(0, 32);
+
+        let mut wait_done = 0u64;
+        while self.smp_done_aps.load(Ordering::Acquire) < expected_aps
+            && wait_done < 200_000_000
+        {
+            wait_done += 1;
+            core::hint::spin_loop();
+        }
+        self.smp_phase.store(2, Ordering::Release);
+
+        let done_aps = self.smp_done_aps.load(Ordering::Acquire);
+        let after_free = self.available();
+        let after_stats = self.lock.stats();
+        let invariants_ok = self.verify_invariants().is_ok();
+
+        SmpCheckReport {
+            cpus: 1 + done_aps,
+            expected_cpus: 1 + expected_aps,
+            ops: self.smp_ops.load(Ordering::Acquire),
+            high_total,
+            high_ops: self.smp_high_ops.load(Ordering::Acquire),
+            before_free,
+            after_free,
+            lock_acquires: after_stats.acquires.saturating_sub(before_stats.acquires),
+            lock_contended: after_stats.contended.saturating_sub(before_stats.contended),
+            lock_spins: after_stats.spins.saturating_sub(before_stats.spins),
+            errors: self.smp_errors.load(Ordering::Acquire),
+            invariants_ok,
+        }
+    }
+
+    fn run_smp_cpu_rounds(&self, cpu_id: usize, rounds: usize) {
+        let base = self.base();
+        let high_min = base.saturating_add(HIGH_RAM_THRESHOLD);
+        let has_high = self.above_512m_total() > 0;
+        let mask = AlreadyMaskedIrq;
+        let mut local_ops = 0u64;
+        let mut local_high_ops = 0u64;
+        let mut local_errors = 0usize;
+
+        for _ in 0..rounds {
+            let mut batch: [Option<FrameId>; 4] = [None; 4];
+            let mut count = 0usize;
+
+            if has_high {
+                match self.alloc_above(high_min, cpu_id, &mask, &NoopYield) {
+                    Ok(id) => {
+                        if id.address < high_min {
+                            local_errors += 1;
+                        }
+                        batch[count] = Some(id);
+                        count += 1;
+                        local_ops += 1;
+                        local_high_ops += 1;
+                    }
+                    Err(FrameError::OutOfMemory) => {}
+                    Err(_) => local_errors += 1,
+                }
+            }
+
+            while count < batch.len() {
+                match self.alloc_id(cpu_id, &mask, &NoopYield) {
+                    Ok(id) => {
+                        if id.address >= high_min {
+                            local_high_ops += 1;
+                        }
+                        batch[count] = Some(id);
+                        count += 1;
+                        local_ops += 1;
+                    }
+                    Err(FrameError::OutOfMemory) => break,
+                    Err(_) => {
+                        local_errors += 1;
+                        break;
+                    }
+                }
+            }
+
+            // Ensure no duplicate frame was ever returned inside this CPU's batch.
+            for i in 0..count {
+                for j in (i + 1)..count {
+                    if batch[i] == batch[j] {
+                        local_errors += 1;
+                    }
+                }
+            }
+
+            // Exercise map -> free (quarantined) -> double-free refused -> retire on slot 0.
+            if let Some(first) = batch[0] {
+                if self.map_id(first, cpu_id, &mask, &NoopYield).is_err() {
+                    local_errors += 1;
+                } else {
+                    local_ops += 1;
+                    match self.free_id(first, cpu_id, &mask, &NoopYield) {
+                        Ok(FreeOutcome::Quarantined) => {
+                            local_ops += 1;
+                            if self.free_id(first, cpu_id, &mask, &NoopYield)
+                                != Err(FrameError::DoubleFree)
+                            {
+                                local_errors += 1;
+                            }
+                            if self
+                                .retire_quarantined_id(first, cpu_id, &mask, &NoopYield)
+                                .is_err()
+                            {
+                                local_errors += 1;
+                            } else {
+                                local_ops += 1;
+                            }
+                        }
+                        _ => local_errors += 1,
+                    }
+                }
+            }
+
+            // Free remaining unmapped frames directly back to the pool.
+            for slot in &batch[1..count] {
+                if let Some(id) = *slot {
+                    match self.free_id(id, cpu_id, &mask, &NoopYield) {
+                        Ok(FreeOutcome::Freed) => local_ops += 1,
+                        _ => local_errors += 1,
+                    }
+                }
+            }
+        }
+
+        self.smp_ops.fetch_add(local_ops, Ordering::Release);
+        self.smp_high_ops
+            .fetch_add(local_high_ops, Ordering::Release);
+        if local_errors > 0 {
+            self.smp_errors.fetch_add(local_errors, Ordering::Release);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+    use alloc::boxed::Box;
+    use fos_frame_sync::{AtomicIrqMask, LockClass};
+
     use super::*;
+
+    fn boxed_pool(
+        base: u64,
+        ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
+    ) -> Result<Box<BootFrames>, &'static str> {
+        let pool = Box::new(BootFrames::empty());
+        pool.init_with_hole(base, ranges, None)?;
+        Ok(pool)
+    }
+
+    fn boxed_pool_with_hole(
+        base: u64,
+        ranges: impl IntoIterator<Item = core::ops::Range<u64>>,
+        hole: Option<(u64, usize)>,
+    ) -> Result<Box<BootFrames>, &'static str> {
+        let pool = Box::new(BootFrames::empty());
+        pool.init_with_hole(base, ranges, hole)?;
+        Ok(pool)
+    }
 
     #[test]
     fn holes_exhaustion_and_reuse() {
         let mut scratch = LoaderScratch([0; PAGE as usize]);
         let addr = scratch.0.as_ptr() as u64;
         let reserved =
-            BootFrames::from_ranges(addr, core::iter::once(addr + PAGE..addr + 2 * PAGE)).unwrap();
-        let free = BootFrames::from_ranges(addr, core::iter::once(addr..addr + PAGE)).unwrap();
+            boxed_pool(addr, core::iter::once(addr + PAGE..addr + 2 * PAGE)).unwrap();
+        let free = boxed_pool(addr, core::iter::once(addr..addr + PAGE)).unwrap();
         assert!(scratch.retired(&reserved));
         assert!(!scratch.retired(&free));
         for at in [0, 31, 32, 512, PAGE as usize - 1] {
@@ -615,14 +2107,18 @@ mod tests {
             assert!(!scratch.retired(&reserved));
             scratch.0[at] = 0;
         }
-        let mut pool =
-            BootFrames::from_ranges(PAGE, [PAGE..3 * PAGE, WINDOW..WINDOW + PAGE]).unwrap();
+        drop(reserved);
+        drop(free);
+
+        let pool = boxed_pool(PAGE, [PAGE..3 * PAGE, WINDOW..WINDOW + PAGE]).unwrap();
         assert!(pool.excludes_boot_span(3 * PAGE, BootPages::BYTES));
+        let scratch_pool = Box::new(BootFrames::empty());
         for offset in 0..4 {
-            let free = (8 + offset) * PAGE;
-            let overlap =
-                BootFrames::from_ranges(PAGE, [PAGE..2 * PAGE, free..free + PAGE]).unwrap();
-            assert!(!overlap.excludes_boot_span(8 * PAGE, BootPages::BYTES));
+            let free_pg = (8 + offset) * PAGE;
+            scratch_pool
+                .init_with_hole(PAGE, [PAGE..2 * PAGE, free_pg..free_pg + PAGE], None)
+                .unwrap();
+            assert!(!scratch_pool.excludes_boot_span(8 * PAGE, BootPages::BYTES));
         }
         assert_eq!(pool.census_twice(), Ok(3));
         assert!(pool.excludes_boot_page(3 * PAGE));
@@ -644,14 +2140,19 @@ mod tests {
             == heap
             || ([5 * PAGE, 10 * PAGE].contains(&addr) && len == 4 * PAGE)));
         for alias in [4, 8, 9, 13, 16, 42, 80] {
-            let overlap = BootFrames::from_ranges(
-                0,
-                [alias * PAGE..(alias + 1) * PAGE, WINDOW..WINDOW + PAGE],
-            )
-            .unwrap();
-            assert!(!BootStacks::check_backing(base, heap, &overlap, |_, _| {
-                true
-            }));
+            scratch_pool
+                .init_with_hole(
+                    0,
+                    [alias * PAGE..(alias + 1) * PAGE, WINDOW..WINDOW + PAGE],
+                    None,
+                )
+                .unwrap();
+            assert!(!BootStacks::check_backing(
+                base,
+                heap,
+                &scratch_pool,
+                |_, _| true
+            ));
         }
         let first = pool.allocate().unwrap();
         let second = pool.allocate().unwrap();
@@ -670,64 +2171,56 @@ mod tests {
     /// pool for good, and moves neither the heap nor any other frame.
     #[test]
     fn carves_one_aligned_user_run_for_good() {
-        // Free from 1 MiB to 9 MiB but for one frame in the last whole run:
-        // the runs at 2, 4 and 6 MiB are aligned, and 6 MiB has the hole.
         let hole = (6 << 20) + 5 * PAGE;
         let ranges = [1 << 20..hole, hole + PAGE..9 << 20];
-        let mut pool = BootFrames::from_ranges(0, ranges.clone()).unwrap();
+        let mut pool = boxed_pool(0, ranges.clone()).unwrap();
         let total = pool.available();
         assert_eq!(pool.user_run(), None);
         assert_eq!(pool.carve_user(), Ok(()));
         let run = 4 << 20;
         assert_eq!(pool.user_run(), Some(run));
         assert_eq!(pool.available(), total - USER_PAGES);
-        // Reserved as a whole and exactly: its neighbours are still free.
         assert!(pool.excludes_boot_span(run, USER_BYTES));
         assert!(!pool.excludes_boot_page(run - PAGE));
         assert!(!pool.excludes_boot_page(run + USER_BYTES));
         assert_eq!(pool.census_twice(), Ok(total - USER_PAGES));
-        // The heap is the same low run as without the carve.
-        let mut whole = BootFrames::from_ranges(0, ranges).unwrap();
+        let mut whole = boxed_pool(0, ranges).unwrap();
         whole.census_twice().unwrap();
-        whole.audited = false;
-        pool.audited = false;
+        whole.lock.get_mut().audited.store(false, Ordering::Relaxed);
+        pool.lock.get_mut().audited.store(false, Ordering::Relaxed);
         assert!(whole.prepare_heap(|_, _| true) && pool.prepare_heap(|_, _| true));
-        assert_eq!(pool.heap_start.get(), whole.heap_start.get());
-        // No frame of the run is ever lent.
+        assert_eq!(
+            pool.lock.get_mut().heap_start.load(Ordering::Relaxed),
+            whole.lock.get_mut().heap_start.load(Ordering::Relaxed)
+        );
         while let Some(frame) = pool.allocate() {
             assert!(!(run..run + USER_BYTES).contains(&frame.address()));
             core::mem::forget(frame);
         }
-        // One carve per pool, and only from an idle one.
         assert_eq!(pool.carve_user(), Err("user_run_order"));
-        let mut busy = BootFrames::from_ranges(0, core::iter::once(run..3 * run)).unwrap();
-        let lent = busy.take().unwrap();
+        let busy = boxed_pool(0, core::iter::once(run..3 * run)).unwrap();
+        let lent = busy.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
         assert_eq!(busy.carve_user(), Err("user_run_order"));
-        busy.release(lent);
+        busy.free_id(lent, 0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap();
         assert_eq!(busy.carve_user(), Ok(()));
         assert_eq!(busy.user_run(), Some(3 * run - USER_BYTES));
-        // Enough frames in no aligned run, and a window that cannot align.
         let off = run + PAGE;
-        let mut split =
-            BootFrames::from_ranges(0, core::iter::once(off..off + USER_BYTES)).unwrap();
+        let split = boxed_pool(0, core::iter::once(off..off + USER_BYTES)).unwrap();
         assert_eq!(split.carve_user(), Err("no_user_run"));
         assert_eq!((split.available(), split.user_run()), (USER_PAGES, None));
-        let mut odd = BootFrames::from_ranges(PAGE, core::iter::once(run..3 * run)).unwrap();
+        let odd = boxed_pool(PAGE, core::iter::once(run..3 * run)).unwrap();
         assert_eq!(odd.carve_user(), Err("unaligned_frame_window"));
     }
 
-    /// `fos-1njuo`: the fixed hole is exactly the runs asked for. Every free
-    /// frame in them leaves the pool for good, whole runs or not, and the
-    /// user run is another.
+    /// `fos-1njuo`: the fixed hole is exactly the runs asked for.
     #[test]
     fn carves_the_fixed_hole_from_every_free_frame_of_its_runs() {
         const MIB: u64 = 1 << 20;
-        // As above: aligned runs at 2, 4 and 6 MiB, and a taken frame in 6.
         let taken = 6 * MIB + 5 * PAGE;
         let ranges = [MIB..taken, taken + PAGE..9 * MIB];
         let pages = |mib: u64| (mib * MIB / PAGE) as usize;
-        // The free frames each hole holds: the run at 6 MiB lacks one, the one
-        // at 8 MiB ends past the free range and the one at 0 starts before it.
+        let pool = Box::new(BootFrames::empty());
         for (fixed, runs, hole, user) in [
             (2 * MIB, 1, Ok(pages(2)), Ok(4 * MIB)),
             (4 * MIB, 1, Ok(pages(2)), Ok(2 * MIB)),
@@ -747,7 +2240,7 @@ mod tests {
                 Ok(4 * MIB),
             ),
         ] {
-            let mut pool = BootFrames::from_ranges(0, ranges.clone()).unwrap();
+            pool.init_with_hole(0, ranges.clone(), None).unwrap();
             let total = pool.available();
             let carved = pool.carve_hole(fixed, runs);
             assert_eq!(
@@ -758,53 +2251,47 @@ mod tests {
             assert_eq!(pool.hole(), carved.ok().map(|()| fixed), "{fixed:#x}");
             let left = pool.available();
             assert_eq!(pool.carve_user().map(|()| pool.user_run().unwrap()), user);
-            // Neither is ever lent, and the user run lies outside the hole.
             let end = fixed.saturating_add(runs as u64 * USER_BYTES);
-            let hole = pool.hole().map_or(0..0, |base| base..end);
-            let user = pool.user_run().map_or(0..0, |run| run..run + USER_BYTES);
-            assert!(hole.start >= user.end || user.start >= hole.end);
-            assert!(user.is_empty() || pool.excludes_boot_span(user.start, USER_BYTES));
-            let held = left - usize::from(!user.is_empty()) * USER_PAGES;
+            let hole_r = pool.hole().map_or(0..0, |base| base..end);
+            let user_r = pool.user_run().map_or(0..0, |run| run..run + USER_BYTES);
+            assert!(hole_r.start >= user_r.end || user_r.start >= hole_r.end);
+            assert!(user_r.is_empty() || pool.excludes_boot_span(user_r.start, USER_BYTES));
+            let held = left - usize::from(!user_r.is_empty()) * USER_PAGES;
             assert_eq!(pool.census_twice(), Ok(held));
             while let Some(frame) = pool.allocate() {
-                assert!(!hole.contains(&frame.address()) && !user.contains(&frame.address()));
+                assert!(!hole_r.contains(&frame.address()) && !user_r.contains(&frame.address()));
                 core::mem::forget(frame);
             }
-            // One hole per pool, and only before the user run.
             assert_eq!(pool.carve_hole(4 * MIB, 1), Err("fixed_hole_order"));
         }
-        // The same hole, set aside as the pool is made.
-        let mut carved = BootFrames::from_ranges(0, ranges.clone()).unwrap();
+        let carved = boxed_pool(0, ranges.clone()).unwrap();
         carved.carve_hole(4 * MIB, 3).unwrap();
-        let made = BootFrames::with_hole(0, ranges.clone(), Some((4 * MIB, 3))).unwrap();
+        let made = boxed_pool_with_hole(0, ranges.clone(), Some((4 * MIB, 3))).unwrap();
         assert_eq!(
             (made.hole(), made.available()),
             (carved.hole(), carved.available())
         );
-        let odd = BootFrames::with_hole(0, ranges.clone(), Some((2 * MIB + PAGE, 1)));
+        let odd = boxed_pool_with_hole(0, ranges.clone(), Some((2 * MIB + PAGE, 1)));
         assert_eq!(odd.err(), Some("no_fixed_hole"));
-        assert!(
-            BootFrames::with_hole(0, ranges.clone(), None).is_ok_and(|pool| pool.hole().is_none())
-        );
-        let mut late = BootFrames::from_ranges(0, ranges.clone()).unwrap();
-        late.carve_user().unwrap();
-        assert_eq!(late.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
-        let mut busy = BootFrames::from_ranges(0, ranges).unwrap();
-        let lent = busy.take().unwrap();
-        assert_eq!(busy.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
-        busy.release(lent);
-        assert_eq!(busy.carve_hole(2 * MIB, 1), Ok(()));
+        assert!(boxed_pool_with_hole(0, ranges.clone(), None).is_ok_and(|p| p.hole().is_none()));
+        pool.init_with_hole(0, ranges.clone(), None).unwrap();
+        pool.carve_user().unwrap();
+        assert_eq!(pool.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
+        pool.init_with_hole(0, ranges, None).unwrap();
+        let lent = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
+        assert_eq!(pool.carve_hole(2 * MIB, 1), Err("fixed_hole_order"));
+        pool.free_id(lent, 0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap();
+        assert_eq!(pool.carve_hole(2 * MIB, 1), Ok(()));
     }
 
-    /// `fos-tak1`, `fos-d7lsh`: the spare runs are whole, aligned, apart from
-    /// each other and from the user run, and at least a quarter of the
-    /// remaining pool (and at least 4 MiB) stays.
     #[test]
     fn carves_spare_runs_and_keeps_half_of_the_pool() {
         const MIB: u64 = 1 << 20;
+        let pool = Box::new(BootFrames::empty());
         let spares = |end: u64| {
-            let mut pool = BootFrames::from_ranges(0, core::iter::once(MIB..end * MIB)).unwrap();
-            // Nothing before the user run is set aside.
+            pool.init_with_hole(0, core::iter::once(MIB..end * MIB), None)
+                .unwrap();
             pool.carve_spares();
             assert_eq!(pool.spare_runs(), [None; USER_SPARES]);
             pool.carve_user().unwrap();
@@ -826,25 +2313,17 @@ mod tests {
             }
             runs.map(|run| run.map(|run| run / MIB))
         };
-        // The highest whole runs below the user run's: 30 MiB, which ends at
-        // 32 where the range ends, is the user run. Of the 30 MiB left, 11
-        // runs leave 8 MiB >= 7.5 MiB (one quarter).
         let first =
             |runs: &[u64]| core::array::from_fn::<_, USER_SPARES, _>(|i| runs.get(i).copied());
         assert_eq!(
             spares(33),
             first(&[28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8])
         );
-        // Seven MiB are left after the user run at 8: one run leaves 5 MiB >= 4 MiB floor.
         assert_eq!(spares(10), first(&[6]));
         assert_eq!(spares(6), [None; USER_SPARES]);
-        // Only as many runs as there are spares.
         assert_eq!(spares(200).iter().flatten().count(), USER_SPARES);
-        // `fos-d7lsh`: QEMU x86_64 128 MiB profile (~83 MiB usable minus 16 MiB fixed-window
-        // hole at 4..20 MiB) must carve >= 24 total runs while keeping >= 16 MiB free frames
-        // so concurrent fork+execve never exhausts the run pool at low host load.
-        let mut x86_128 =
-            BootFrames::with_hole(0, core::iter::once(MIB..84 * MIB), Some((4 * MIB, 8))).unwrap();
+        let x86_128 =
+            boxed_pool_with_hole(0, core::iter::once(MIB..84 * MIB), Some((4 * MIB, 8))).unwrap();
         x86_128.carve_user().unwrap();
         x86_128.carve_spares();
         let total_runs = 1 + x86_128.spare_runs().iter().flatten().count();
@@ -872,15 +2351,140 @@ mod tests {
             assert!(pages.install(input).is_err());
             assert!(!pages.matches(input));
         }
-        assert!(BootFrames::from_ranges(0, [0..PAGE, 0..PAGE]).is_err());
-        assert!(BootFrames::from_ranges(0, [1..PAGE, PAGE..2 * PAGE]).is_err());
-        assert!(BootFrames::from_ranges(u64::MAX, []).is_err());
-        let mut pool = BootFrames::from_ranges(0, [0..PAGE, 2 * PAGE..3 * PAGE]).unwrap();
-        pool.free[0].set(1);
+        assert!(boxed_pool(0, [0..PAGE, 0..PAGE]).is_err());
+        assert!(boxed_pool(0, [1..PAGE, PAGE..2 * PAGE]).is_err());
+        assert!(boxed_pool(u64::MAX, []).is_err());
+        let mut pool = boxed_pool(0, [0..PAGE, 2 * PAGE..3 * PAGE]).unwrap();
+        pool.lock.get_mut().free[0].store(1, Ordering::Relaxed);
         assert_eq!(pool.census_twice(), Err("boot_frame_census"));
-        let pool = BootFrames::from_ranges(0, [PAGE..2 * PAGE, 3 * PAGE..4 * PAGE]).unwrap();
+        let pool = boxed_pool(0, [PAGE..2 * PAGE, 3 * PAGE..4 * PAGE]).unwrap();
         core::mem::forget(pool.allocate().unwrap());
         assert!(!pool.excludes_boot_page(PAGE));
         assert!(!pool.excludes_boot_page(2 * PAGE));
+    }
+
+    #[test]
+    fn covers_ram_above_512m_and_overflow_extents_with_quarantine_and_locking() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Low RAM, RAM strictly above 512 MiB (at 768 MiB), AND RAM above the 2 GiB
+        // dense bitmap window (at 4 GiB) all admitted and conserved.
+        let pool = boxed_pool(
+            0,
+            [
+                MIB..MIB + 4 * PAGE,
+                768 * MIB..768 * MIB + 4 * PAGE,
+                4 * GIB..4 * GIB + 4 * PAGE,
+            ],
+        )
+        .unwrap();
+        let census = pool.verify_invariants().unwrap();
+        assert_eq!(census.total, 12);
+        assert_eq!(census.free, 12);
+        assert_eq!(census.above_512m_total, 8);
+        assert_eq!(census.above_512m_free, 8);
+        assert_eq!(census.extra_extent_total, 4);
+
+        let mask = AtomicIrqMask::new(false);
+        // Allocate strictly above 512 MiB and verify map -> free (quarantined) -> double free refused -> retire.
+        let hi = pool
+            .alloc_above(HIGH_RAM_THRESHOLD, 0, &mask, &NoopYield)
+            .unwrap();
+        assert_eq!(hi.address, 768 * MIB);
+        assert!(!mask.is_masked());
+        pool.map_id(hi, 0, &mask, &NoopYield).unwrap();
+        assert_eq!(
+            pool.map_id(hi, 0, &mask, &NoopYield),
+            Err(FrameError::AlreadyMapped)
+        );
+        assert_eq!(
+            pool.free_id(hi, 0, &mask, &NoopYield),
+            Ok(FreeOutcome::Quarantined)
+        );
+        assert_eq!(
+            pool.free_id(hi, 0, &mask, &NoopYield),
+            Err(FrameError::DoubleFree)
+        );
+        let mid = pool.verify_invariants().unwrap();
+        assert_eq!(mid.quarantined, 1);
+        assert_eq!(mid.free, 11);
+        pool.retire_quarantined_id(hi, 0, &mask, &NoopYield)
+            .unwrap();
+        assert_eq!(
+            pool.retire_quarantined_id(hi, 0, &mask, &NoopYield),
+            Err(FrameError::NotQuarantined)
+        );
+
+        // Allocate strictly from the 4 GiB overflow extent, map/unmap/quarantine/retire, and restore.
+        let ex = pool.alloc_above(4 * GIB, 1, &mask, &NoopYield).unwrap();
+        assert_eq!(ex.address, 4 * GIB);
+        assert_eq!(ex.index, EXTRA_FRAME_INDEX);
+        pool.map_id(ex, 1, &mask, &NoopYield).unwrap();
+        pool.unmap_id(ex, 1, &mask, &NoopYield).unwrap();
+        pool.quarantine_id(ex, 1, &mask, &NoopYield).unwrap();
+        assert_eq!(
+            pool.free_id(ex, 1, &mask, &NoopYield),
+            Err(FrameError::DoubleFree)
+        );
+        pool.retire_quarantined_id(ex, 1, &mask, &NoopYield)
+            .unwrap();
+
+        // Full CpuLockState integration + refusal under RunQueue + unmasked IRQ fault.
+        let mut cpu = CpuLockState::try_new(0, 8, 4).unwrap();
+        let mut budget = AllocBudget::unlimited();
+        let f = pool
+            .alloc_id_checked(&mut cpu, &mask, &mut budget, &NoopYield)
+            .unwrap();
+        assert_eq!(cpu.hold_count(), 0);
+        cpu.acquire(LockClass::RunQueue(0), &mut budget, &NoopYield)
+            .unwrap();
+        assert!(matches!(
+            pool.alloc_id_checked(&mut cpu, &mask, &mut budget, &NoopYield),
+            Err(FrameError::LockSync(SyncError::LockOrderViolation { .. }))
+        ));
+        cpu.release(LockClass::RunQueue(0), &NoopYield).unwrap();
+        assert_eq!(
+            pool.alloc_id(0, &UnmaskedFaultIrq, &NoopYield),
+            Err(FrameError::IrqNotMaskedWhileHeld)
+        );
+        pool.free_id(f, 0, &mask, &NoopYield).unwrap();
+
+        let end = pool.verify_invariants().unwrap();
+        assert_eq!(end.free, 12);
+        assert_eq!(end.quarantined, 0);
+        assert_eq!(end.allocated_mapped, 0);
+        assert!(end.lock_stats.acquires > 0);
+    }
+
+    #[test]
+    fn seeded_fault_modes_trigger_detectable_violations() {
+        let pool = boxed_pool(0, core::iter::once(PAGE..5 * PAGE)).unwrap();
+        let mask = AtomicIrqMask::new(false);
+
+        // 1. ReturnFrameTwice hands out the same live frame twice.
+        let a = pool.alloc_id(0, &mask, &NoopYield).unwrap();
+        pool.set_fault_mode(AllocFault::ReturnFrameTwice);
+        let b = pool.alloc_id(1, &mask, &NoopYield).unwrap();
+        assert_eq!(a, b);
+        pool.set_fault_mode(AllocFault::None);
+        pool.free_id(a, 0, &mask, &NoopYield).unwrap();
+
+        // 2. ReuseQuarantined hands out a quarantined frame before retire.
+        let q = pool.alloc_id(0, &mask, &NoopYield).unwrap();
+        pool.quarantine_id(q, 0, &mask, &NoopYield).unwrap();
+        pool.set_fault_mode(AllocFault::ReuseQuarantined);
+        let reused = pool.alloc_id(1, &mask, &NoopYield).unwrap();
+        assert_eq!(reused, q);
+        pool.set_fault_mode(AllocFault::None);
+        pool.free_id(reused, 1, &mask, &NoopYield).unwrap();
+
+        // 3. UnmaskedIrqWhileHeld fails closed with IrqNotMaskedWhileHeld.
+        pool.set_fault_mode(AllocFault::UnmaskedIrqWhileHeld);
+        assert_eq!(
+            pool.alloc_id(0, &mask, &NoopYield),
+            Err(FrameError::IrqNotMaskedWhileHeld)
+        );
+        pool.set_fault_mode(AllocFault::None);
+        assert_eq!(pool.verify_invariants().unwrap().free, 4);
     }
 }

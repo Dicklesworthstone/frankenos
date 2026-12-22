@@ -133,7 +133,7 @@ fn only_successful_exit_can_supply_frames() {
     for live in [end - 1..end + 1, end - 1..end, end..end] {
         assert!(free_frames(&map, 48, BootRam::X86, &[live]).is_err());
     }
-    let mut pool = free_frames(&map, 48, BootRam::X86, &[end..end + 1, end + 2..end + 3]).unwrap();
+    let pool = free_frames(&map, 48, BootRam::X86, &[end..end + 1, end + 2..end + 3]).unwrap();
     assert_eq!(pool.census_twice(), Ok(1));
     assert_eq!(pool.allocate().unwrap().address(), 1 << 20);
     assert_eq!(pool.hole(), None);
@@ -170,7 +170,7 @@ fn only_successful_exit_can_supply_frames() {
         }
         map.extend_from_slice(&typed(7, 9 * mib, 15 * 256, 8));
         let live: Vec<_> = live.into_iter().collect();
-        let mut pool = free_frames(&map, 48, BootRam::X86, &live).unwrap();
+        let pool = free_frames(&map, 48, BootRam::X86, &live).unwrap();
         assert_eq!(pool.hole(), hole.then_some(4 * mib), "{middle:?} {live:?}");
         assert_eq!(pool.census_twice(), Ok(census), "{middle:?} {live:?}");
         let arm = free_frames(&map, 48, BootRam::ArmVirt, &live);

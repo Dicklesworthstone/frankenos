@@ -95,12 +95,15 @@ fn hole_unused(
 
 /// Validate *all* owners, including reserved and out-of-window spans. The
 /// firmware descriptor stride may be larger than the fields defined in v1.
-pub fn free_frames(
+/// Initializes `pool` in place with zero large stack copies so `SMP_BOOT_FRAMES`
+/// can be populated directly in static BSS.
+pub fn free_frames_into(
+    pool: &BootFrames,
     map: &[u8],
     stride: usize,
     ram: BootRam,
     live: &[core::ops::Range<u64>],
-) -> Result<BootFrames, &'static str> {
+) -> Result<(), &'static str> {
     if stride < 40
         || !stride.is_multiple_of(8)
         || map.is_empty()
@@ -131,24 +134,39 @@ pub fn free_frames(
             }
         }
     }
-    let (base, floor) = match ram {
-        BootRam::X86 => (0, 1 << 20),
-        BootRam::ArmVirt => (1 << 30, 1 << 30),
+    // Clamp admitted RAM to each architecture's early identity-mapped ceiling
+    // (0..3 GiB on x86_64 EarlyPageTables, 1..2 GiB on aarch64 EarlyArmTables),
+    // covering all RAM on >= 1 GiB guests including memory above 512 MiB.
+    let (base, floor, ceiling) = match ram {
+        BootRam::X86 => (0, 1 << 20, 3 << 30),
+        BootRam::ArmVirt => (1 << 30, 1 << 30, 2 << 30),
     };
     let usable = map.chunks_exact(stride).filter_map(|row| {
-        // Immutable and already validated above. Only RAM in the early
-        // identity window can back a bootstrap page.
         let span = descriptor(row)?;
-        (span.usable && span.end > floor).then(|| span.start.max(floor)..span.end)
+        let lo = span.start.max(floor);
+        let hi = span.end.min(ceiling);
+        (span.usable && hi > lo).then_some(lo..hi)
     });
     // On x86_64 a program linked at the fixed window runs in place of
     // Frame's own map of it, so only where nothing of Frame's is: the pool
-    // lends its frames to nobody then. Elsewhere no fixed program runs. The
-    // pool is made in the caller's place, never copied on Frame's stack.
+    // lends its frames to nobody then. Elsewhere no fixed program runs.
     let fixed = LoadedWindow::FIXED.base;
     let hole = fixed..fixed + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
     let carve = matches!(ram, BootRam::X86) && hole_unused(map, stride, hole, live, stack);
-    BootFrames::with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))
+    pool.init_with_hole(base, usable, carve.then_some((fixed, LOADED_BLOCKS)))
+}
+
+/// Validate *all* owners, including reserved and out-of-window spans, returning
+/// a newly initialized `BootFrames`.
+pub fn free_frames(
+    map: &[u8],
+    stride: usize,
+    ram: BootRam,
+    live: &[core::ops::Range<u64>],
+) -> Result<BootFrames, &'static str> {
+    let pool = BootFrames::empty();
+    free_frames_into(&pool, map, stride, ram, live)?;
+    Ok(pool)
 }
 
 /// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.
@@ -175,7 +193,7 @@ pub fn summarize_map(map: &[u8], stride: usize, rsdp: u64) -> Option<MemMapSumma
         return None;
     }
     const X86_FLOOR: u64 = 1 << 20;
-    const X86_WINDOW_END: u64 = 512 << 20;
+    const X86_WINDOW_END: u64 = fos_frame_mm::WINDOW;
     let mut out = MemMapSummary {
         descs: map.len() / stride,
         stride,

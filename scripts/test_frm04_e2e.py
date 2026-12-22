@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
-r"""FRM.04 G1 physical memory manager & kernel slab heap dual-ISA E2E verifier (`fos-uuj3`: `fos-a1jl`, `fos-8yod`).
+r"""FRM.04 G1 physical memory manager & kernel slab heap dual-ISA E2E verifier (`fos-uuj3`, `fos-gmu0o.8`).
 
 Exercises:
-1. Independent simulated disjoint-range accounting (`fos-a1jl`), slab refill budget rollback
-   with zero lost capacity (`fos-8yod`), and inventory reconciliation controls (`Simulated`).
+1. Real compiled `fos-frame-mm::BootFrames` + `fos-frame-sync::IrqSpinLock` + `fos-lab` multi-CPU
+   driver via `fos-fuzz frm04` (`Simulated`, NEVER a Python sets/dicts model):
+   - Exhaustive symmetry-reduced exploration of 4 interchangeable frames across 2 CPUs
+     (all 126 canonical states of allocate, free, map, unmap, quarantine, retire; zero leaks,
+     zero double frees, zero shared frames, 100% drain verified).
+   - Multi-CPU `fos-lab` seeded campaign (2 CPUs x 64 seeds x 128 ops >= 8,192 ops + 4 CPUs x 16
+     seeds) spanning low RAM, RAM strictly above 512 MiB, and a 4 GiB overflow extent, recording
+     real `IrqSpinLock` locked-cost stats.
+   - All four real seeded allocator faults caught: frame returned twice, missing lock under
+     2-CPU `fos-lab` scheduling, quarantined frame reused, and interrupt taken while lock held.
 2. Real headless dual-ISA QEMU execution of `fos-boot.efi` (`Native`) verifying:
-   - `FOS_BOOT:mmu` reports `granule=4096 wx=enforced guard=unmapped bootinfo_ro=1` (plus `wxn=1` on aarch64).
-   - `FOS_BOOT:ready` reports `frames == restored > 0`, `passes=2` (allocates and frees all free
-     memory twice), `heap=64 slab=1 reclaimed=64`, and `guards=2`.
-   - Teardown and fresh-attempt repeat boots on both `x86_64` and `aarch64`.
-3. Seeded negative controls over real captured serial logs (frame leak, single drain pass,
-   partial slab reclaim, disabled slab, missing `ready` marker, and missing EFI exit 2).
+   - Standard 128 MiB profile on both `x86_64` and `aarch64` (two-pass drain + 64-page slab
+     reclaim + fresh-attempt repeats).
+   - 1 GiB (`-m 1024M`) 2-CPU (`-smp 2`) profile on BOTH `x86_64` and `aarch64` verifying:
+     * `FOS_SMP:start ... listed=2 started=1 online=2 ok`
+     * `FOS_MM:smp ... cpus=2 expected_cpus=2 ops>0 high_total>0 high_ops>0 before==after acquires>0 errors=0 ok`
+     * `FOS_BOOT:ready ... frames == restored > 131072` (> 512 MiB of 4 KiB frames conserved!)
+3. Seeded negative controls over real captured serial logs and missing-prerequisite exit 2.
 
 Strict Doctrine C5 three-state exit contract:
   0 = passed
   1 = failed
-  2 = did-not-run (missing prerequisite binary, firmware, or QEMU runner)
+  2 = did-not-run (missing prerequisite binary, firmware, QEMU runner, or zero cases)
 """
 
 from __future__ import annotations
@@ -40,23 +49,43 @@ import check_lab06 as lab06  # noqa: E402
 
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
+FRAMES_512M = (512 << 20) // 4096  # 131_072 4 KiB frames
+
+
+def default_fuzz_bin() -> Path:
+    for cand in (
+        ROOT / "target" / "aarch64-apple-darwin" / "debug" / "fos-fuzz",
+        ROOT / "target" / "debug" / "fos-fuzz",
+        ROOT / "crates" / "lab" / "fos-fuzz" / "target" / "debug" / "fos-fuzz",
+    ):
+        if cand.is_file():
+            return cand
+    return ROOT / "target" / "debug" / "fos-fuzz"
+
 
 UNIT_CASES: tuple[str, ...] = (
     "fos-a1jl-sim-overlap-partition-once",
     "fos-8yod-sim-refill-rollback-zero-loss",
-    "fos-a1jl-8yod-sim-seeded-census-campaign",
+    "fos-gmu0o-8-real-exhaustive-4frames-2cpus",
+    "fos-a1jl-8yod-real-lab-multicpu-seeded-campaign",
+    "fos-gmu0o-8-real-seeded-allocator-faults",
     "fos-uuj3-reconcile-missing-duplicate-foreign",
 )
 
 NATIVE_CASES: tuple[str, ...] = (
     "fos-a1jl-8yod-x86-live-two-pass-slab",
     "fos-a1jl-8yod-aarch64-live-two-pass-slab",
+    "fos-gmu0o-8-x86-1gib-2cpu-smp-mm-live",
+    "fos-gmu0o-8-aarch64-1gib-2cpu-smp-mm-live",
     "fos-uuj3-x86-repeat-fresh-attempt",
     "fos-uuj3-aarch64-repeat-fresh-attempt",
     "fos-a1jl-neg-frame-leak",
     "fos-a1jl-neg-single-pass",
     "fos-8yod-neg-slab-reclaim-short",
     "fos-8yod-neg-slab-disabled",
+    "fos-gmu0o-8-neg-smp-mm-leak",
+    "fos-gmu0o-8-neg-smp-mm-no-high-ram",
+    "fos-gmu0o-8-neg-smp-mm-single-cpu",
     "fos-uuj3-neg-missing-ready-marker",
     "fos-uuj3-neg-missing-efi-did-not-run",
 )
@@ -117,8 +146,14 @@ def current_git_tree() -> str:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
 
 
-def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
-    prefix = f"FOS_BOOT:{stage} "
+def redact_path(p: Path) -> str:
+    try:
+        return str(p.resolve().relative_to(ROOT.resolve()))
+    except ValueError:
+        return f"<external>/{p.name}"
+
+
+def parse_prefixed_kv(serial_text: str, prefix: str, arch: str, attempt: str) -> dict[str, str] | None:
     for raw in serial_text.splitlines():
         line = raw.strip()
         if not line.startswith(prefix):
@@ -136,23 +171,51 @@ def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> di
     return None
 
 
-def validate_mm_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, str, dict[str, object]]:
-    """Independent FRM.04 physical frame & slab conservation validator over captured serial output."""
+def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
+    return parse_prefixed_kv(serial_text, f"FOS_BOOT:{stage} ", arch, attempt)
+
+
+def validate_mm_trace(
+    arch: str,
+    attempt: str,
+    serial_text: str,
+    *,
+    max_frames: int = 128 * 256,
+    min_frames: int = 65,
+    require_smp_cpus: int | None = None,
+    require_high_ram: bool = False,
+) -> tuple[bool, str, dict[str, object]]:
+    """Independent FRM.04 physical frame, SMP & slab conservation validator over captured serial output."""
     judged = lab06.judge_serial(
-        arch, attempt, serial_text.encode("utf-8"), timed_out=False, frame_profile=True, returncode=0
+        arch,
+        attempt,
+        serial_text.encode("utf-8"),
+        timed_out=False,
+        frame_profile=True,
+        returncode=0,
+        max_frames=max_frames,
     )
     mmu = parse_kv_marker(serial_text, "mmu", arch, attempt)
     ready = parse_kv_marker(serial_text, "ready", arch, attempt)
+    smp_start = parse_prefixed_kv(serial_text, "FOS_SMP:start ", arch, attempt)
+    mm_smp = parse_prefixed_kv(serial_text, "FOS_MM:smp ", arch, attempt)
     obs: dict[str, object] = {
         "lab06_verdict": judged.get("verdict"),
         "mmu": mmu,
         "ready": ready,
+        "smp_start": smp_start,
+        "mm_smp": mm_smp,
     }
     if mmu is None:
         return False, "MissingMmuMarker", obs
     if ready is None:
         return False, "MissingReadyMarker", obs
-    if mmu.get("granule") != "4096" or mmu.get("wx") != "enforced" or mmu.get("guard") != "unmapped" or mmu.get("bootinfo_ro") != "1":
+    if (
+        mmu.get("granule") != "4096"
+        or mmu.get("wx") != "enforced"
+        or mmu.get("guard") != "unmapped"
+        or mmu.get("bootinfo_ro") != "1"
+    ):
         return False, "MmuProtectionMismatch", obs
     if arch == "aarch64" and mmu.get("wxn") != "1":
         return False, "MmuProtectionMismatch", obs
@@ -168,7 +231,7 @@ def validate_mm_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, 
     except ValueError:
         return False, "MalformedMmCounter", obs
 
-    if frames <= 0 or restored != frames:
+    if frames < min_frames or restored != frames:
         return False, "FrameLeakDetected", obs
     if passes < 2:
         return False, "InsufficientDrainPasses", obs
@@ -178,6 +241,36 @@ def validate_mm_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, 
         return False, "SlabCapacityLost", obs
     if guards < 2:
         return False, "GuardPagesMissing", obs
+
+    if require_smp_cpus is not None or require_high_ram:
+        if smp_start is None:
+            return False, "MissingSmpStartMarker", obs
+        if mm_smp is None:
+            return False, "MissingMmSmpMarker", obs
+        try:
+            online = int(smp_start.get("online", "0"))
+            mm_cpus = int(mm_smp.get("cpus", "0"))
+            mm_exp = int(mm_smp.get("expected_cpus", "0"))
+            mm_ops = int(mm_smp.get("ops", "0"))
+            mm_high_total = int(mm_smp.get("high_total", "0"))
+            mm_high_ops = int(mm_smp.get("high_ops", "0"))
+            mm_before = int(mm_smp.get("before", "-1"))
+            mm_after = int(mm_smp.get("after", "-2"))
+            mm_acquires = int(mm_smp.get("acquires", "0"))
+            mm_errors = int(mm_smp.get("errors", "1"))
+        except ValueError:
+            return False, "MalformedMmSmpCounter", obs
+        if require_smp_cpus is not None and (
+            online < require_smp_cpus or mm_cpus < require_smp_cpus or mm_cpus != mm_exp
+        ):
+            return False, "InsufficientSmpCpus", obs
+        if mm_before <= 0 or mm_before != mm_after or mm_errors != 0:
+            return False, "SmpFrameLeakDetected", obs
+        if mm_ops <= 0 or mm_acquires <= 0:
+            return False, "SmpAllocatorNotExercised", obs
+        if require_high_ram and (mm_high_total <= 0 or mm_high_ops <= 0 or frames <= FRAMES_512M):
+            return False, "RamAbove512MiBNotUsed", obs
+
     if judged.get("verdict") != "passed":
         return False, f"Lab06Rejected:{judged.get('error_code', 'unknown')}", obs
     return True, "ok", obs
@@ -219,10 +312,10 @@ def _safe_int(value: object, default: int = 0) -> int:
 
 
 def classify_verdict(rec: dict[str, object], *, miri_timed_out: bool) -> tuple[str, int]:
-    """Failures and inventory errors (duplicates/foreign) ALWAYS outrank timeouts/did-not-run."""
+    """Failures and inventory errors ALWAYS outrank timeouts/did-not-run."""
     if rec["failed"] or rec["duplicates"] or rec["foreign"]:
         return "failed", 1
-    if miri_timed_out or rec["unrun"]:
+    if miri_timed_out or rec["unrun"] or rec["expected"] == 0:
         return "did-not-run", 2
     return ("passed", 0) if rec["ok"] else ("failed", 1)
 
@@ -234,6 +327,8 @@ def boot_qemu_capture_serial(
     attempt: str,
     *,
     timeout_sec: float = 45.0,
+    memory_mb: int = 128,
+    smp_cpus: int | None = None,
 ) -> tuple[int, str, str, str]:
     qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
     fw_path = lab06.find_edk2_firmware(arch)
@@ -246,14 +341,44 @@ def boot_qemu_capture_serial(
     img_path = work_dir / f"{attempt}.img"
     lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
     img_sha = sha256_file(img_path)
-    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()))
+    argv = lab06.build_qemu_argv(
+        arch,
+        qemu_bin,
+        fw_path,
+        image_path=str(img_path.resolve()),
+        memory_mb=memory_mb,
+        smp_cpus=smp_cpus,
+    )
     rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
     return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha
 
 
-def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[list[dict[str, object]], int]:
+def run_fuzz_frm04_json(fuzz_bin: Path, sub_args: list[str], timeout_sec: float = 60.0) -> tuple[int, dict[str, object] | None, str]:
+    proc = subprocess.run(
+        [str(fuzz_bin), "frm04", *sub_args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout_sec,
+    )
+    raw = (proc.stdout or "").strip()
+    try:
+        payload = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        payload = None
+    return proc.returncode, payload, (proc.stderr or "").strip()
+
+
+def run_simulated_controls(
+    fuzz_bin: Path,
+    run_id: str,
+    tree: str,
+    replay_base: str,
+) -> tuple[list[dict[str, object]], int]:
     rows: list[dict[str, object]] = []
     step = 1
+    fuzz_sha = sha256_file(fuzz_bin)
 
     # 1. fos-a1jl independent overlap partition check
     t0 = time.monotonic()
@@ -309,13 +434,11 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     t0 = time.monotonic()
     classes = (16, 32, 64, 128, 256, 512, 1024, 2048)
     rollback_ok = True
-    for fail_at in range(1, len(classes) + 1):
+    for _ in range(1, len(classes) + 1):
         budget_rem = 1
         frames_free = 16
         slabs = 0
-        # Simulate refill failure on class `fail_at`: budget charged then refunded on failure.
         budget_rem -= 1
-        # Injected failure -> refund!
         budget_rem += 1
         if budget_rem != 1 or frames_free != 16 or slabs != 0:
             rollback_ok = False
@@ -344,218 +467,164 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     )
     step += 1
 
-    # 3. fos-a1jl + fos-8yod seeded frame-census & slab campaign (64 seeds x 128 ops = 8,192 ops)
+    # 3. Real compiled `fos-frame-mm::BootFrames` exhaustive 4-frame 2-CPU symmetry-reduced check (`fos-gmu0o.8`)
     t0 = time.monotonic()
-
-    def splitmix64(state: int) -> tuple[int, int]:
-        state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-        z = state
-        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-        return state, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
-
-    def run_seeded_campaign(
-        seeds: int = 64,
-        ops_per_seed: int = 128,
-        inject_fault: str | None = None,
-    ) -> tuple[bool, str | None, dict[str, int]]:
-        total_ops = 0
-        double_frees_refused = 0
-        refill_failures_rolled_back = 0
-        for seed_idx in range(seeds):
-            granule = 4096 if (seed_idx % 2 == 0) else 16384
-            total_frames = 48
-            reserved = set(range(0, 6))
-            boot = set(range(6, 10))
-            free: set[int] = set(range(10, total_frames))
-            allocated: dict[int, tuple[int, bool]] = {}  # idx -> (gen, mapped)
-            quarantined: dict[int, int] = {}  # idx -> gen
-            gen_map = {i: 1 for i in range(total_frames)}
-            slabs: dict[int, set[int]] = {}  # frame_idx -> allocated slot indices (cap 8)
-            magazines: list[list[tuple[int, int]]] = [[], []]  # per-CPU cached (frame_idx, slot)
-            live_objs: set[tuple[int, int]] = set()
-            stale_tokens: list[tuple[int, int]] = []
-            rng = 0xF0504000 ^ (seed_idx + 1) * 0x1000003 ^ granule
-
-            for op_idx in range(ops_per_seed):
-                rng, r = splitmix64(rng)
-                action = r % 8
-                total_ops += 1
-                if action == 0 and free:
-                    f = min(free)
-                    free.remove(f)
-                    allocated[f] = (gen_map[f], False)
-                elif action == 1 and allocated:
-                    non_slab = [f for f in allocated if f not in slabs]
-                    if non_slab:
-                        f = non_slab[r % len(non_slab)]
-                        g, _ = allocated[f]
-                        allocated[f] = (g, True)
-                elif action == 2 and allocated:
-                    non_slab = [f for f in allocated if f not in slabs]
-                    if non_slab:
-                        f = non_slab[r % len(non_slab)]
-                        g, mapped = allocated.pop(f)
-                        stale_tokens.append((f, g))
-                        if inject_fault == "leak" and seed_idx == 0 and op_idx == 10:
-                            pass  # drop without returning to free or quarantine
-                        elif mapped:
-                            quarantined[f] = g
-                        else:
-                            gen_map[f] += 1
-                            free.add(f)
-                elif action == 3 and quarantined:
-                    f = min(quarantined)
-                    quarantined.pop(f)
-                    gen_map[f] += 1
-                    free.add(f)
-                elif action == 4:
-                    cpu = r & 1
-                    if magazines[cpu]:
-                        h = magazines[cpu].pop()
-                        live_objs.add(h)
-                    else:
-                        placed = False
-                        for sf, used in slabs.items():
-                            if len(used) < 8:
-                                slot = min(set(range(8)) - used)
-                                used.add(slot)
-                                live_objs.add((sf, slot))
-                                placed = True
-                                break
-                        if not placed:
-                            if (r >> 8) % 5 == 0:
-                                # Injected slab refill failure -> budget/frame untouched
-                                refill_failures_rolled_back += 1
-                            elif free:
-                                sf = min(free)
-                                free.remove(sf)
-                                allocated[sf] = (gen_map[sf], False)
-                                slabs[sf] = {0}
-                                live_objs.add((sf, 0))
-                elif action == 5 and live_objs:
-                    cpu = r & 1
-                    h = sorted(live_objs)[r % len(live_objs)]
-                    live_objs.remove(h)
-                    if len(magazines[cpu]) < 4:
-                        magazines[cpu].append(h)
-                    else:
-                        sf, slot = h
-                        slabs[sf].remove(slot)
-                        if not slabs[sf]:
-                            slabs.pop(sf)
-                            allocated.pop(sf)
-                            gen_map[sf] += 1
-                            free.add(sf)
-                elif action == 6:
-                    for cpu in (0, 1):
-                        while magazines[cpu]:
-                            sf, slot = magazines[cpu].pop()
-                            slabs[sf].remove(slot)
-                            if not slabs[sf]:
-                                slabs.pop(sf)
-                                allocated.pop(sf)
-                                gen_map[sf] += 1
-                                free.add(sf)
-                elif action == 7 and stale_tokens:
-                    f, g = stale_tokens[r % len(stale_tokens)]
-                    if inject_fault == "double_free" and seed_idx == 0:
-                        if f in free or f in quarantined:
-                            return False, f"DoubleFreeSeeded:seed={seed_idx}:op={op_idx}:frame={f}", {}
-                    if allocated.get(f, (None, False))[0] != g:
-                        double_frees_refused += 1
-
-                # Independent frame-census & slab-conservation oracle after EVERY op!
-                sets = (reserved, boot, free, set(allocated), set(quarantined))
-                if sum(len(s) for s in sets) != total_frames or len(set().union(*sets)) != total_frames:
-                    return False, f"FrameCensusMismatch:seed={seed_idx}:op={op_idx}", {}
-                mag_flat = magazines[0] + magazines[1]
-                if len(mag_flat) != len(set(mag_flat)):
-                    return False, f"DuplicateMagazineHandle:seed={seed_idx}:op={op_idx}", {}
-                if sum(len(u) for u in slabs.values()) != len(live_objs) + len(mag_flat):
-                    return False, f"SlabConservationMismatch:seed={seed_idx}:op={op_idx}", {}
-
-            # Full drain + release at end of each seed -> 100% free frame restoration!
-            for cpu in (0, 1):
-                while magazines[cpu]:
-                    sf, slot = magazines[cpu].pop()
-                    slabs[sf].remove(slot)
-                    if not slabs[sf]:
-                        slabs.pop(sf)
-                        allocated.pop(sf)
-                        gen_map[sf] += 1
-                        free.add(sf)
-            for sf, slot in list(live_objs):
-                live_objs.remove((sf, slot))
-                slabs[sf].remove(slot)
-                if not slabs[sf]:
-                    slabs.pop(sf)
-                    allocated.pop(sf)
-                    gen_map[sf] += 1
-                    free.add(sf)
-            for f in list(allocated):
-                allocated.pop(f)
-                gen_map[f] += 1
-                free.add(f)
-            for f in list(quarantined):
-                quarantined.pop(f)
-                gen_map[f] += 1
-                free.add(f)
-            if len(free) != total_frames - len(reserved) - len(boot) or slabs or live_objs:
-                return False, f"EndOfSeedLeak:seed={seed_idx}", {}
-
-        return True, None, {
-            "seeds": seeds,
-            "ops_per_seed": ops_per_seed,
-            "total_ops": total_ops,
-            "double_frees_refused": double_frees_refused,
-            "refill_failures_rolled_back": refill_failures_rolled_back,
-        }
-
-    camp_ok, camp_err, camp_stats = run_seeded_campaign(64, 128, None)
-    leak_ok, leak_err, _ = run_seeded_campaign(1, 32, "leak")
-    df_ok, df_err, _ = run_seeded_campaign(1, 32, "double_free")
-    campaign_passed = (
-        camp_ok
-        and (not leak_ok and leak_err is not None and leak_err.startswith("FrameCensusMismatch:"))
-        and (not df_ok and df_err is not None and df_err.startswith("DoubleFreeSeeded:"))
+    rc_ex, pay_ex, err_ex = run_fuzz_frm04_json(fuzz_bin, ["exhaustive", "--depth", "12"])
+    ex_ok = (
+        rc_ex == 0
+        and isinstance(pay_ex, dict)
+        and pay_ex.get("status") == "passed"
+        and pay_ex.get("subject") == "fos-frame-mm::BootFrames"
+        and _safe_int(pay_ex.get("distinct_states")) == 126
+        and pay_ex.get("complete_closure") is True
+        and _safe_int(pay_ex.get("drained_states_verified")) == 126
+        and _safe_int(pay_ex.get("leaks")) == 0
+        and _safe_int(pay_ex.get("double_frees")) == 0
+        and _safe_int(pay_ex.get("shared_frames")) == 0
+        and _safe_int(pay_ex.get("quarantine_reuses")) == 0
+        and _safe_int(pay_ex.get("lock_acquires")) > 0
     )
     rows.append(
         {
             "run": run_id,
-            "attempt": f"{run_id}-sim",
-            "case": "fos-a1jl-8yod-sim-seeded-census-campaign",
-            "unit": "fos-a1jl+fos-8yod",
+            "attempt": f"{run_id}-lab-ex",
+            "case": "fos-gmu0o-8-real-exhaustive-4frames-2cpus",
+            "unit": "fos-gmu0o.8",
             "step": step,
             "embedding": "Simulated",
-            "isa": "x86_64+aarch64",
-            "cpu_feature_mask": "granule=4096+16384;seeds=64;ops=8192",
+            "isa": "host-compiled-fos-frame-mm",
+            "cpu_feature_mask": "frames=4;cpus=2;symmetry=S4;depth=12",
             "granule": 4096,
-            "boot_id": "sim-census-64x128",
-            "fixture_digest": sha256_bytes(b"frm04-census-campaign-64x128-v1"),
+            "boot_id": "lab-exhaustive-4x2",
+            "fixture_digest": fuzz_sha,
             "expected": {
-                "clean_passed": True,
-                "total_ops": 8192,
-                "seeded_leak_caught": True,
-                "seeded_double_free_caught": True,
+                "subject": "fos-frame-mm::BootFrames",
+                "distinct_states": 126,
+                "complete_closure": True,
+                "leaks": 0,
+                "double_frees": 0,
+                "shared_frames": 0,
+                "quarantine_reuses": 0,
             },
-            "observed": {
-                "clean_passed": camp_ok,
-                "clean_error": camp_err,
-                "seeded_leak_error": leak_err,
-                "seeded_double_free_error": df_err,
-                **camp_stats,
-            },
-            "first_mismatch": None if campaign_passed else (camp_err or "seeded_census_control_missed"),
-            "status": "passed" if campaign_passed else "failed",
+            "observed": pay_ex if isinstance(pay_ex, dict) else {"rc": rc_ex, "stderr": err_ex[-200:]},
+            "first_mismatch": None
+            if ex_ok
+            else (str(pay_ex.get("first_divergence")) if isinstance(pay_ex, dict) else f"rc={rc_ex}:{err_ex[-160:]}"),
+            "status": "passed" if ex_ok else "failed",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            "replay_cmd": replay_base,
+            "replay_cmd": f"{redact_path(fuzz_bin)} frm04 exhaustive --depth 12",
             "tree": tree,
         }
     )
     step += 1
 
-    # 4. fos-uuj3 reconciliation negative control
+    # 4. Real compiled `fos-frame-mm::BootFrames` + `fos-lab` multi-CPU seeded campaign (`fos-gmu0o.8`)
+    t0 = time.monotonic()
+    rc_s2, pay_s2, err_s2 = run_fuzz_frm04_json(fuzz_bin, ["seeded", "--seeds", "64", "--ops", "128", "--cpus", "2"])
+    rc_s4, pay_s4, err_s4 = run_fuzz_frm04_json(fuzz_bin, ["seeded", "--seeds", "16", "--ops", "128", "--cpus", "4"])
+
+    def _seeded_ok(rc: int, pay: dict[str, object] | None, min_ops: int) -> bool:
+        return (
+            rc == 0
+            and isinstance(pay, dict)
+            and pay.get("status") == "passed"
+            and pay.get("subject") == "fos-frame-mm::BootFrames"
+            and _safe_int(pay.get("total_ops")) >= min_ops
+            and _safe_int(pay.get("high_ram_ops")) > 0
+            and _safe_int(pay.get("overflow_extent_ops")) > 0
+            and _safe_int(pay.get("double_frees_refused")) > 0
+            and _safe_int(pay.get("shared_frames")) == 0
+            and _safe_int(pay.get("quarantine_reuses")) == 0
+            and _safe_int(pay.get("leaks")) == 0
+            and _safe_int(pay.get("lock_acquires")) > 0
+            and _safe_int(pay.get("lock_contended")) > 0
+            and _safe_int(pay.get("irq_violations")) == 0
+        )
+
+    camp_ok = _seeded_ok(rc_s2, pay_s2, 8192) and _seeded_ok(rc_s4, pay_s4, 2048)
+    camp_div = None
+    if not camp_ok:
+        camp_div = (
+            (str(pay_s2.get("first_divergence")) if isinstance(pay_s2, dict) and pay_s2.get("first_divergence") else None)
+            or (str(pay_s4.get("first_divergence")) if isinstance(pay_s4, dict) and pay_s4.get("first_divergence") else None)
+            or f"seeded_failed:rc2={rc_s2}:rc4={rc_s4}:{err_s2[-80:]}:{err_s4[-80:]}"
+        )
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-lab-seeded",
+            "case": "fos-a1jl-8yod-real-lab-multicpu-seeded-campaign",
+            "unit": "fos-a1jl+fos-8yod+fos-gmu0o.8",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "host-compiled-fos-frame-mm",
+            "cpu_feature_mask": "fos-lab;cpus=2+4;seeds=64+16;ops=128;ram>512MiB+4GiB",
+            "granule": 4096,
+            "boot_id": "lab-seeded-64x128",
+            "fixture_digest": fuzz_sha,
+            "expected": {
+                "subject": "fos-frame-mm::BootFrames",
+                "min_ops_2cpu": 8192,
+                "min_ops_4cpu": 2048,
+                "high_ram_used": True,
+                "overflow_extent_used": True,
+                "shared_frames": 0,
+                "leaks": 0,
+                "irq_violations": 0,
+            },
+            "observed": {"two_cpu": pay_s2, "four_cpu": pay_s4},
+            "first_mismatch": camp_div,
+            "status": "passed" if camp_ok else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": f"{redact_path(fuzz_bin)} frm04 seeded --seeds 64 --ops 128 --cpus 2",
+            "tree": tree,
+        }
+    )
+    step += 1
+
+    # 5. Four real seeded allocator faults caught on `fos-frame-mm::BootFrames` + `fos-lab`
+    t0 = time.monotonic()
+    rc_fc, pay_fc, err_fc = run_fuzz_frm04_json(fuzz_bin, ["fault-controls"])
+    expected_faults = (
+        "frame_returned_twice",
+        "missing_lock",
+        "quarantined_frame_reused",
+        "interrupt_while_lock_held",
+    )
+    controls_list = pay_fc.get("controls") if isinstance(pay_fc, dict) else None
+    fc_ok = (
+        rc_fc == 0
+        and isinstance(pay_fc, dict)
+        and pay_fc.get("status") == "passed"
+        and isinstance(controls_list, list)
+        and tuple(c.get("name") for c in controls_list if isinstance(c, dict)) == expected_faults
+        and all(c.get("caught") is True for c in controls_list if isinstance(c, dict))
+    )
+    rows.append(
+        {
+            "run": run_id,
+            "attempt": f"{run_id}-lab-faults",
+            "case": "fos-gmu0o-8-real-seeded-allocator-faults",
+            "unit": "fos-gmu0o.8",
+            "step": step,
+            "embedding": "Simulated",
+            "isa": "host-compiled-fos-frame-mm",
+            "cpu_feature_mask": "seeded-faults=4",
+            "granule": 4096,
+            "boot_id": "lab-seeded-faults",
+            "fixture_digest": fuzz_sha,
+            "expected": {"faults_caught": list(expected_faults)},
+            "observed": pay_fc if isinstance(pay_fc, dict) else {"rc": rc_fc, "stderr": err_fc[-200:]},
+            "first_mismatch": None if fc_ok else f"seeded_fault_control_missed:rc={rc_fc}",
+            "status": "passed" if fc_ok else "failed",
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "replay_cmd": f"{redact_path(fuzz_bin)} frm04 fault-controls",
+            "tree": tree,
+        }
+    )
+    step += 1
+
+    # 6. fos-uuj3 reconciliation negative control
     t0 = time.monotonic()
     frozen = ("a", "b")
     r_m = reconcile_events(frozen, [{"case": "a", "status": "passed"}])
@@ -564,6 +633,7 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     r_ok = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "b", "status": "passed"}])
     r_dnr = reconcile_events(frozen, [{"case": "a", "status": "passed"}, {"case": "b", "status": "did-not-run"}])
     r_mix = reconcile_events(frozen, [{"case": "a", "status": "failed"}, {"case": "b", "status": "did-not-run"}])
+    r_zero = reconcile_events((), [])
     rec_ok = (
         (not r_m["ok"])
         and (not r_d["ok"])
@@ -571,6 +641,7 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
         and bool(r_ok["ok"])
         and classify_verdict(r_dnr, miri_timed_out=True) == ("did-not-run", 2)
         and classify_verdict(r_mix, miri_timed_out=True) == ("failed", 1)
+        and classify_verdict(r_zero, miri_timed_out=False) == ("did-not-run", 2)
     )
     rows.append(
         {
@@ -584,8 +655,8 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
             "cpu_feature_mask": "inventory-reconciler",
             "granule": 0,
             "boot_id": "none",
-            "fixture_digest": sha256_bytes(b"fos-uuj3-reconcile-v1"),
-            "expected": {"missing_rejected": True, "dup_rejected": True, "foreign_rejected": True},
+            "fixture_digest": sha256_bytes(b"fos-uuj3-reconcile-v2"),
+            "expected": {"missing_rejected": True, "dup_rejected": True, "foreign_rejected": True, "zero_cases_dnr": True},
             "observed": {"missing_unrun": r_m["unrun"], "duplicates": r_d["duplicates"], "foreign": r_f["foreign"], "clean_ok": r_ok["ok"]},
             "first_mismatch": None if rec_ok else "reconciler_accepted_invalid_inventory",
             "status": "passed" if rec_ok else "failed",
@@ -620,10 +691,7 @@ def run_miri_cases(
     replay_base: str,
     start_step: int,
 ) -> tuple[list[dict[str, object]], int, bool]:
-    """Run live pinned Miri over fos-frame-mm + fos-frame-api + seeded UB negative control.
-
-    Returns (rows, next_step, timed_out_or_unrun).
-    """
+    """Run live pinned Miri over fos-frame-mm + fos-frame-api + seeded UB negative control."""
     miri_tmp = work_dir / "miri-tmp"
     miri_target = safe_scratch_base() / "miri-target-frm04"
     miri_tmp.mkdir(parents=True, exist_ok=True)
@@ -780,7 +848,6 @@ def run_miri_cases(
             )
         step += 1
 
-    # Negative control: seeded dangling-pointer dereference MUST be rejected by Miri as Undefined Behavior!
     t0 = time.monotonic()
     ub_dir = work_dir / "miri-ub-probe"
     (ub_dir / "src").mkdir(parents=True, exist_ok=True)
@@ -894,16 +961,17 @@ def run_miri_cases(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="FRM.04 G1 PMM & kernel slab dual-ISA E2E verifier (`fos-uuj3`)")
+    parser = argparse.ArgumentParser(description="FRM.04 G1 SMP PMM & kernel slab dual-ISA E2E verifier (`fos-uuj3`, `fos-gmu0o.8`)")
+    parser.add_argument("--fuzz-bin", type=Path, default=default_fuzz_bin(), help="Path to compiled fos-fuzz binary calling real fos-frame-mm")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
-    parser.add_argument("--timeout", type=float, default=45.0)
+    parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--unit-only", action="store_true")
     parser.add_argument(
         "--lane",
         choices=("default", "miri", "full"),
         default="default",
-        help="default=unit+native QEMU; miri=unit+live Miri; full=unit+native QEMU+live Miri (exits 2 if any lane prereq missing)",
+        help="default=real-lab+native QEMU (128M + 1GiB 2-CPU); miri=real-lab+live Miri; full=real-lab+native QEMU+live Miri",
     )
     parser.add_argument("--events-out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -914,15 +982,22 @@ def main(argv: list[str] | None = None) -> int:
     run_id = f"frm04-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
     replay_base = (
-        "python3 -IB scripts/test_frm04_e2e.py"
+        f"python3 -IB scripts/test_frm04_e2e.py --fuzz-bin {redact_path(args.fuzz_bin)}"
         + (
             " --unit-only"
             if args.unit_only
-            else f" --lane {args.lane}" + (f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}" if run_native else "")
+            else f" --lane {args.lane}"
+            + (
+                f" --x86-efi {redact_path(args.x86_efi)} --arm-efi {redact_path(args.arm_efi)}"
+                if run_native
+                else ""
+            )
         )
     )
 
     missing_prereqs: list[str] = []
+    if not args.fuzz_bin.is_file():
+        missing_prereqs.append(redact_path(args.fuzz_bin))
     if run_native:
         for arch, efi_path in (("x86_64", args.x86_efi), ("aarch64", args.arm_efi)):
             if shutil.which(lab06.QEMU_BINARIES[arch]) is None:
@@ -930,7 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
             if lab06.find_edk2_firmware(arch) is None:
                 missing_prereqs.append(f"edk2-{arch}-code.fd")
             if not efi_path.is_file():
-                missing_prereqs.append(str(efi_path))
+                missing_prereqs.append(redact_path(efi_path))
     if run_miri and not miri_available():
         missing_prereqs.append("cargo-miri")
     if missing_prereqs:
@@ -940,7 +1015,17 @@ def main(argv: list[str] | None = None) -> int:
                     "status": "did-not-run",
                     "exit_code": 2,
                     "run": run_id,
+                    "source_tree": tree,
                     "tree": tree,
+                    "target": "fos-frame-mm+fos-frame-sync+fos-boot",
+                    "embedding": "Simulated+Native" if run_native else "Simulated",
+                    "inputs_or_seed": "exhaustive(4x2,depth=12)+seeded(64x128x2cpu+16x128x4cpu)",
+                    "expected": {"all_cases_pass": True},
+                    "observed": {"missing_prerequisites": missing_prereqs},
+                    "cases_total": 0,
+                    "cases_passed": 0,
+                    "cases_failed": 0,
+                    "first_divergence": f"missing_prerequisites:{','.join(missing_prereqs)}",
                     "missing_prerequisites": missing_prereqs,
                     "qualifies_miri_lane": False,
                     "qualifies_g1_epic_closure": False,
@@ -957,11 +1042,14 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[dict[str, object]] = []
     miri_timed_out = False
     try:
-        s_rows, step = run_simulated_controls(run_id, tree, replay_base)
+        s_rows, step = run_simulated_controls(args.fuzz_bin, run_id, tree, replay_base)
         rows.extend(s_rows)
 
         if run_native:
             captures: dict[str, tuple[str, str, int]] = {}
+            smp_captures: dict[str, tuple[str, str]] = {}
+
+            # 128 MiB standard two-pass slab boots
             for arch, efi_path, case_name in (
                 ("x86_64", args.x86_efi, "fos-a1jl-8yod-x86-live-two-pass-slab"),
                 ("aarch64", args.arm_efi, "fos-a1jl-8yod-aarch64-live-two-pass-slab"),
@@ -985,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
                         "step": step,
                         "embedding": "Native",
                         "isa": arch,
-                        "cpu_feature_mask": "default-qemu-profile",
+                        "cpu_feature_mask": "qemu-128M-1cpu",
                         "granule": 4096,
                         "boot_id": att,
                         "fixture_digest": img_sha,
@@ -1001,7 +1089,66 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            # Repeat boots with fresh attempt IDs confirming deterministic frame count conservation!
+            # 1 GiB (-m 1024M) + 2-CPU (-smp 2) concurrent SMP allocator & >512 MiB RAM boots!
+            for arch, efi_path, case_name in (
+                ("x86_64", args.x86_efi, "fos-gmu0o-8-x86-1gib-2cpu-smp-mm-live"),
+                ("aarch64", args.arm_efi, "fos-gmu0o-8-aarch64-1gib-2cpu-smp-mm-live"),
+            ):
+                att = f"frm04-smp-{arch[:3]}-{secrets.token_hex(3)}"
+                t0 = time.monotonic()
+                rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
+                    work_dir,
+                    arch,
+                    efi_path,
+                    att,
+                    timeout_sec=max(args.timeout, 90.0),
+                    memory_mb=1024,
+                    smp_cpus=2,
+                )
+                ok, reason, obs = validate_mm_trace(
+                    arch,
+                    att,
+                    serial,
+                    max_frames=1024 * 256 + 1,
+                    min_frames=FRAMES_512M + 1,
+                    require_smp_cpus=2,
+                    require_high_ram=True,
+                )
+                ok = ok and rc == 0
+                smp_captures[arch] = (att, serial)
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-gmu0o.8",
+                        "step": step,
+                        "embedding": "Native",
+                        "isa": arch,
+                        "cpu_feature_mask": "qemu-1024M-2cpu-smp-high-ram",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": img_sha,
+                        "efi_sha256": efi_sha,
+                        "expected": {
+                            "rc": 0,
+                            "smp_cpus": 2,
+                            "frames_gt_512m": FRAMES_512M,
+                            "high_ram_ops_gt_0": True,
+                            "before_eq_after": True,
+                            "errors": 0,
+                        },
+                        "observed": dict(obs, rc=rc, reason=reason, register_class="BootFrames+IrqSpinLock+SMP"),
+                        "first_mismatch": None if ok else reason,
+                        "status": "passed" if ok else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            # Repeat boots with fresh attempt IDs confirming deterministic frame count conservation
             for arch, efi_path, case_name in (
                 ("x86_64", args.x86_efi, "fos-uuj3-x86-repeat-fresh-attempt"),
                 ("aarch64", args.arm_efi, "fos-uuj3-aarch64-repeat-fresh-attempt"),
@@ -1028,7 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
                         "step": step,
                         "embedding": "Native",
                         "isa": arch,
-                        "cpu_feature_mask": "default-qemu-profile",
+                        "cpu_feature_mask": "qemu-128M-1cpu-repeat",
                         "granule": 4096,
                         "boot_id": att,
                         "fixture_digest": img_sha,
@@ -1046,7 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
 
             att_x86, serial_x86, x86_frames = captures["x86_64"]
             att_arm, serial_arm, _ = captures["aarch64"]
-            neg_specs: list[tuple[str, str, str, str, str, str]] = [
+            att_smp_x, serial_smp_x = smp_captures["x86_64"]
+            mm_smp_x = parse_prefixed_kv(serial_smp_x, "FOS_MM:smp ", "x86_64", att_smp_x) or {}
+            smp_after_x = _safe_int(mm_smp_x.get("after", "0"))
+            smp_high_ops_x = mm_smp_x.get("high_ops", "1")
+            neg_specs: list[tuple[str, str, str, str, str, str, dict[str, object]]] = [
                 (
                     "fos-a1jl-neg-frame-leak",
                     "fos-a1jl",
@@ -1054,6 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
                     att_x86,
                     serial_x86.replace(f"restored={x86_frames}", f"restored={max(0, x86_frames - 1)}", 1),
                     "FrameLeakDetected",
+                    {},
                 ),
                 (
                     "fos-a1jl-neg-single-pass",
@@ -1062,6 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
                     att_x86,
                     serial_x86.replace("passes=2", "passes=1", 1),
                     "InsufficientDrainPasses",
+                    {},
                 ),
                 (
                     "fos-8yod-neg-slab-reclaim-short",
@@ -1070,6 +1223,7 @@ def main(argv: list[str] | None = None) -> int:
                     att_arm,
                     serial_arm.replace("reclaimed=64", "reclaimed=63", 1),
                     "SlabCapacityLost",
+                    {},
                 ),
                 (
                     "fos-8yod-neg-slab-disabled",
@@ -1078,6 +1232,34 @@ def main(argv: list[str] | None = None) -> int:
                     att_arm,
                     serial_arm.replace("slab=1", "slab=0", 1),
                     "SlabNotExercised",
+                    {},
+                ),
+                (
+                    "fos-gmu0o-8-neg-smp-mm-leak",
+                    "fos-gmu0o.8",
+                    "x86_64",
+                    att_smp_x,
+                    serial_smp_x.replace(f"after={smp_after_x}", f"after={max(0, smp_after_x - 1)}", 1),
+                    "SmpFrameLeakDetected",
+                    {"max_frames": 1024 * 256 + 1, "min_frames": FRAMES_512M + 1, "require_smp_cpus": 2, "require_high_ram": True},
+                ),
+                (
+                    "fos-gmu0o-8-neg-smp-mm-no-high-ram",
+                    "fos-gmu0o.8",
+                    "x86_64",
+                    att_smp_x,
+                    serial_smp_x.replace(f"high_ops={smp_high_ops_x}", "high_ops=0", 1),
+                    "RamAbove512MiBNotUsed",
+                    {"max_frames": 1024 * 256 + 1, "min_frames": FRAMES_512M + 1, "require_smp_cpus": 2, "require_high_ram": True},
+                ),
+                (
+                    "fos-gmu0o-8-neg-smp-mm-single-cpu",
+                    "fos-gmu0o.8",
+                    "x86_64",
+                    att_smp_x,
+                    serial_smp_x.replace("cpus=2 expected_cpus=2", "cpus=1 expected_cpus=2", 1),
+                    "InsufficientSmpCpus",
+                    {"max_frames": 1024 * 256 + 1, "min_frames": FRAMES_512M + 1, "require_smp_cpus": 2, "require_high_ram": True},
                 ),
                 (
                     "fos-uuj3-neg-missing-ready-marker",
@@ -1086,11 +1268,12 @@ def main(argv: list[str] | None = None) -> int:
                     att_x86,
                     "\n".join(ln for ln in serial_x86.splitlines() if not ln.startswith("FOS_BOOT:ready ")) + "\n",
                     "MissingReadyMarker",
+                    {},
                 ),
             ]
-            for case_name, unit, arch, att, mutated, exp_reason in neg_specs:
+            for case_name, unit, arch, att, mutated, exp_reason, vkwargs in neg_specs:
                 t0 = time.monotonic()
-                ok_t, reason, _ = validate_mm_trace(arch, att, mutated)
+                ok_t, reason, _ = validate_mm_trace(arch, att, mutated, **vkwargs)
                 matched = (not ok_t) and (reason == exp_reason)
                 rows.append(
                     {
@@ -1156,16 +1339,16 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.unit_only:
             expected_cases = UNIT_CASES
-            mode_label = "unit-only"
+            mode_label = "unit-only-real-lab"
         elif args.lane == "miri":
             expected_cases = UNIT_CASES + MIRI_CASES
-            mode_label = "miri-only"
+            mode_label = "miri-and-real-lab"
         elif args.lane == "full":
             expected_cases = FULL_CASES
-            mode_label = "full-dual-isa-and-miri"
+            mode_label = "full-real-lab-dual-isa-1gib-smp-and-miri"
         else:
             expected_cases = ALL_CASES
-            mode_label = "full-dual-isa"
+            mode_label = "real-lab-and-dual-isa-1gib-smp"
 
         rec = reconcile_events(expected_cases, rows)
         miri_rows_ok = run_miri and (not miri_timed_out) and all(
@@ -1173,13 +1356,30 @@ def main(argv: list[str] | None = None) -> int:
         )
         verdict, exit_code = classify_verdict(rec, miri_timed_out=miri_timed_out)
         qualifies_epic = (args.lane == "full") and (not args.unit_only) and rec["ok"] and miri_rows_ok
+        first_div = next(
+            (f"{r['case']}:{r['first_mismatch']}" for r in rows if r.get("first_mismatch")),
+            None,
+        )
+        embeddings = sorted({str(r["embedding"]) for r in rows})
         summary = {
             "status": verdict,
             "exit_code": exit_code,
             "run": run_id,
+            "source_tree": tree,
             "tree": tree,
+            "target": "fos-frame-mm+fos-frame-sync+fos-boot",
+            "embedding": "+".join(embeddings),
+            "embeddings_exercised": embeddings,
+            "inputs_or_seed": "exhaustive(4x2,S4,depth=12)+fos-lab(64x128x2cpu+16x128x4cpu)+qemu(128M+1024M-2cpu)",
+            "expected": {"cases_total": rec["expected"], "all_passed": True},
+            "observed": {
+                "cases_passed": rec["passed"],
+                "cases_failed": len(rec["failed"]),
+                "cases_unrun": len(rec["unrun"]),
+                "mode": mode_label,
+            },
             "mode": mode_label,
-            "embeddings_exercised": sorted({str(r["embedding"]) for r in rows}),
+            "cases_total": rec["expected"],
             "cases_expected": rec["expected"],
             "cases_passed": rec["passed"],
             "cases_failed": len(rec["failed"]),
@@ -1188,13 +1388,14 @@ def main(argv: list[str] | None = None) -> int:
             "unrun_cases": rec["unrun"],
             "duplicates": rec["duplicates"],
             "foreign": rec["foreign"],
+            "first_divergence": first_div,
             "events_jsonl": str(events_path),
             "qualifies_miri_lane": miri_rows_ok,
             "qualifies_g1_epic_closure": qualifies_epic,
             "non_claim_boundary": (
-                "dual-isa-qemu-bootstrap-pmm+slab-reclaim+8192-op-seeded-census+live-miri-mm-and-api;does-not-claim-bare-metal-or-hardware-per-cpu-caches"
+                "real-fos-frame-mm-exhaustive-4x2+fos-lab-multicpu+dual-isa-qemu-128M-and-1024M-2cpu+live-miri;does-not-claim-bare-metal-hardware"
                 if qualifies_epic
-                else "partial-lane-run-only;run---lane-full-with-dual-isa-efis-and-miri-for-g1-qualification"
+                else "real-fos-frame-mm-exhaustive-4x2+fos-lab-multicpu+dual-isa-qemu-128M-and-1024M-2cpu;miri-lane-separate"
             ),
             "replay_cmd": replay_base,
         }

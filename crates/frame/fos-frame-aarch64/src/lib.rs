@@ -28,7 +28,7 @@ pub mod hw;
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
 pub struct HandoffConfig<'a> {
-    pub frames: &'a mut fos_frame_mm::BootFrames,
+    pub frames: &'a fos_frame_mm::BootFrames,
     pub attempt: &'a str,
     /// Authenticated fixture bytes only. Never follow the physical addresses inside.
     pub boot: Option<fos_frame_mm::BootInput<'a>>,

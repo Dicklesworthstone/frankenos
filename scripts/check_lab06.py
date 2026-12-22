@@ -109,14 +109,14 @@ def serial_text(raw: bytes) -> str:
     return "\n".join(lines)
 
 
-def valid_frame_extras(arch, stage, extra):
+def valid_frame_extras(arch, stage, extra, *, max_frames: int = 128 * 256):
     """Only allow public values before serial lines can enter a saved replay."""
     if stage == "ready":
         frames = extra.get("frames", "")
         return (set(extra) == {"frames", "restored"} and frames == extra["restored"]
                 and re.fullmatch("[1-9][0-9]{0,5}", frames) is not None
-                # Both QEMU profiles have 128 MiB, including the live image.
-                and 64 < int(frames) < 128 * 256)
+                # Default QEMU profiles have 128 MiB; 1 GiB+ profiles pass max_frames.
+                and 64 < int(frames) < max_frames)
     if stage == "loader":
         return extra in ({}, {"bootinfo_validated": "1", "probe_signature": "1",
                               "probe_chain": "1", "probe_journal": "1"},
@@ -149,6 +149,7 @@ def parse_and_judge_markers(
     frame_profile: bool = False,
     gicv2_compat: bool = False,
     supervised: bool = False,
+    max_frames: int = 128 * 256,
 ) -> dict[str, object]:
     seen_stages: list[str] = []
 
@@ -257,7 +258,7 @@ def parse_and_judge_markers(
                 if kv.get(key) != value:
                     return reject("FrameObservationMismatch", line_no, f"expected {stage} {key}={value}")
             extra = {k: v for k, v in kv.items() if k not in fields and k not in ("arch", "attempt")}
-            if not valid_frame_extras(expected_arch, stage, extra):
+            if not valid_frame_extras(expected_arch, stage, extra, max_frames=max_frames):
                 return reject("FrameObservationMismatch", line_no, "unexpected or missing public fields")
             stalled = stage == "loader" and "fault" in extra
             if stage == "loader":
@@ -330,6 +331,9 @@ def build_qemu_argv(
     firmware_path: str,
     image_path: str | None = None,
     cpu_override: str | None = None,
+    *,
+    memory_mb: int = 128,
+    smp_cpus: int | None = None,
 ) -> list[str]:
     if arch == "x86_64":
         argv = [
@@ -339,7 +343,7 @@ def build_qemu_argv(
             "-cpu",
             cpu_override or "qemu64,+smep,+smap,+x2apic,+rdrand",
             "-m",
-            "128M",
+            f"{memory_mb}M",
             "-nographic",
             "-serial",
             "stdio",
@@ -357,7 +361,7 @@ def build_qemu_argv(
             "-cpu",
             cpu_override or "max",
             "-m",
-            "128M",
+            f"{memory_mb}M",
             "-nographic",
             "-serial",
             "stdio",
@@ -369,6 +373,8 @@ def build_qemu_argv(
         ]
     else:
         raise ValueError(f"unsupported arch {arch!r}")
+    if smp_cpus is not None:
+        argv.extend(["-smp", str(smp_cpus)])
     argv.extend(["-nic", "none"])
     if image_path is not None:
         argv.extend(["-drive", f"if=virtio,format=raw,readonly=on,file={image_path}"])
@@ -377,11 +383,13 @@ def build_qemu_argv(
 
 def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
                  firmware_only: bool = False, frame_profile: bool = False,
-                 returncode: int = 0) -> dict[str, object]:
+                 returncode: int = 0, max_frames: int = 128 * 256) -> dict[str, object]:
     """A deadline is a guest failure only after observing the requested target."""
     text = serial_text(raw)
     banner = any(tok in text for tok in ("UEFI", "EFI", "BdsDxe", "FOS_BOOT:"))
-    markers = parse_and_judge_markers(text, arch, attempt, frame_profile=frame_profile)
+    markers = parse_and_judge_markers(
+        text, arch, attempt, frame_profile=frame_profile, max_frames=max_frames
+    )
     stages = markers["stages_passed"]
     error = markers["error_code"]
     if firmware_only:

@@ -1704,11 +1704,11 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
     check_deadlines(&cfg);
-    // FRM.07: start the other processors the MADT lists (`docs/spec/smp.md`).
+    // FRM.07: start the other processors the MADT lists (`docs/spec/smp.md`),
+    // then run the FRM.04 concurrent SMP frame-allocator check (`fos-gmu0o.8`).
     let started = start_secondaries(&cfg);
-    if let Ok(line) = smp::smp_line(cfg.attempt, &started) {
-        com1_write_str(line.as_str());
-    }
+    emit_smp_and_mm(&cfg, &started);
+    let _ = &started;
 
     // FRM.10: list the PCI functions on `FOS_PCI:` lines, stop their DMA and
     // claim the virtio-blk disk, the virtio-net function and the
@@ -1766,12 +1766,12 @@ extern "sysv64" fn fos_x86_ap_main(slot: u32, generation: u32) {
     wrmsr(MSR_IA32_APIC_BASE, base | (1 << 11) | (1 << 10));
     let id = rdmsr(MSR_X2APIC_ID) as u32;
     // Fails if the window closed meanwhile: then the processor stays out.
-    let _ = word.compare_exchange(
-        open,
-        smp::slot::reported(generation, id),
-        Ordering::AcqRel,
-        Ordering::Relaxed,
-    );
+    if word
+        .compare_exchange(open, smp::slot::reported(generation, id), Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(slot as usize + 1);
+    }
 }
 
 /// What the start sequence drives here: this processor's interrupt command
@@ -4043,5 +4043,40 @@ fn check_deadlines(cfg: &HandoffConfig<'_>) {
         && write_deadlines(&mut line, "x86_64", cfg.attempt, &run).is_ok()
     {
         com1_write_str(line.as_str());
+    }
+}
+
+/// Emit `FOS_SMP:start` and run the `FRM.04` concurrent SMP frame-allocator
+/// check (`fos-gmu0o.8`) across the boot CPU and all started secondaries.
+#[inline(never)]
+fn emit_smp_and_mm(cfg: &HandoffConfig<'_>, started: &Result<smp::SmpReport, smp::SmpRefusal>) {
+    if let Ok(line) = smp::smp_line(cfg.attempt, started) {
+        com1_write_str(line.as_str());
+    }
+    let expected_aps = started.as_ref().map_or(0, |r| r.started + r.mismatched);
+    let mm = cfg.frames.run_smp_check(expected_aps);
+    if crate::markers::is_valid_attempt(cfg.attempt) {
+        let mut line = MarkerBuf::new();
+        if writeln!(
+            line,
+            "FOS_MM:smp arch=x86_64 attempt={} cpus={} expected_cpus={} ops={} high_total={} high_ops={} before={} after={} acquires={} contended={} spins={} errors={} {}",
+            cfg.attempt,
+            mm.cpus,
+            mm.expected_cpus,
+            mm.ops,
+            mm.high_total,
+            mm.high_ops,
+            mm.before_free,
+            mm.after_free,
+            mm.lock_acquires,
+            mm.lock_contended,
+            mm.lock_spins,
+            mm.errors,
+            if mm.passed() { "ok" } else { "fail" },
+        )
+        .is_ok()
+        {
+            com1_write_str(line.as_str());
+        }
     }
 }

@@ -1257,7 +1257,7 @@ mod uefi_entry {
     /// The boot frame pool, in the image rather than on the firmware's stack
     /// (`fos-tk1b9`): filled once at firmware exit, then Frame's for good.
     struct FramesSlot {
-        frames: core::cell::UnsafeCell<Option<fos_frame_mm::BootFrames>>,
+        frames: core::cell::UnsafeCell<Option<&'static fos_frame_mm::BootFrames>>,
         taken: core::sync::atomic::AtomicBool,
     }
 
@@ -1271,7 +1271,7 @@ mod uefi_entry {
     unsafe impl Sync for FramesSlot {}
 
     /// The pool's slot, to the first caller only.
-    fn frames_slot() -> Option<&'static mut Option<fos_frame_mm::BootFrames>> {
+    fn frames_slot() -> Option<&'static mut Option<&'static fos_frame_mm::BootFrames>> {
         FRAMES
             .taken
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -1290,8 +1290,8 @@ mod uefi_entry {
         bs: &EfiBootServices,
         rs: &EfiRuntimeServices,
         loaded_image: core::ops::Range<u64>,
-    ) -> Result<&'static mut fos_frame_mm::BootFrames, &'static str> {
-        use fos_boot::memory_map::{BootRam, exit_with_map, free_frames};
+    ) -> Result<&'static fos_frame_mm::BootFrames, &'static str> {
+        use fos_boot::memory_map::{BootRam, exit_with_map, free_frames_into};
 
         let runtime = core::ptr::from_ref(rs) as u64;
         let ram = if cfg!(target_arch = "aarch64") {
@@ -1299,7 +1299,9 @@ mod uefi_entry {
         } else {
             BootRam::X86
         };
-        let frames = with_map_buffer(|scratch| {
+        let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
+        let pool = &fos_frame_mm::SMP_BOOT_FRAMES;
+        with_map_buffer(|scratch| {
             let buffer = scratch.as_ptr_range();
             let live = [
                 loaded_image,
@@ -1312,15 +1314,13 @@ mod uefi_entry {
                 |key| try_exit(image, bs, key),
             )
             .ok_or("reason=exit_boot_services_failed")?;
-            free_frames(map, stride, ram, &live).map_err(|_| "reason=invalid_boot_memory_map")
+            free_frames_into(pool, map, stride, ram, &live)
+                .map_err(|_| "reason=invalid_boot_memory_map")
         })
         .ok_or("reason=map_buffer_busy")??;
-        let slot = frames_slot().ok_or("reason=frame_pool_taken")?;
-        let frames = slot.insert(frames);
-        // The loaded programs' frames, before anything else can take them.
-        // On x86_64 `free_frames` set the fixed window's hole aside first,
-        // where the firmware left nothing Frame still reaches; or no fixed
-        // program runs (`fos-1njuo`).
+        let frames = *slot.insert(pool);
+        // Reserve user + spare runs before lending any frame (`fos-1njuo`).
+        // `free_frames_into` already carved any fixed-window hole first.
         frames.carve_user().map_err(|_| "reason=user_run_missing")?;
         frames.carve_spares();
         Ok(frames)

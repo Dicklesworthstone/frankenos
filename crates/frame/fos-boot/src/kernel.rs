@@ -3,7 +3,7 @@
 //! belong to the caller. No address in the file is treated as a pointer.
 
 const PAGE: usize = fos_frame_mm::PAGE as usize;
-pub const MAX_IMAGE_BYTES: usize = fos_frame_mm::WINDOW as usize;
+pub const MAX_IMAGE_BYTES: usize = 512 << 20;
 const MAX_HEADERS: usize = 64;
 const ELF_HEADER: usize = 64;
 const PROGRAM_HEADER: usize = 56;

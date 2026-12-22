@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boot_info;
+pub mod frm04;
 pub mod g1_abi;
 pub mod handle_ops;
 pub mod minimize;

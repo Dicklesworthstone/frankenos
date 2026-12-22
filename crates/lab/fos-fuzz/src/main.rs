@@ -5,6 +5,10 @@ use fos_fuzz::boot_info::{
     BOOT_INFO_BRANCH_TOTAL, BootInfoCoverage, parse_boot_info, seeded_overflowing_extent_bytes,
     valid_boot_info,
 };
+use fos_fuzz::frm04::{
+    DEFAULT_EXHAUSTIVE_DEPTH, DEFAULT_OPS_PER_SEED, DEFAULT_SEEDS, run_exhaustive_small_case,
+    run_lab_multicpu_campaign, run_seeded_fault_controls,
+};
 use fos_fuzz::g1_abi::{
     G1_BRANCH_TOTAL, G1TargetKind, TargetCoverage, frozen_g1_corpus, minimize_g1_failure,
     parse_and_dispatch_ipc, parse_and_publish_net, parse_and_publish_storage, route_g1_target,
@@ -1083,11 +1087,263 @@ fn cmd_g1(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_frm04(args: &[String]) -> ExitCode {
+    let bad_arg = |msg: &str| {
+        println!(
+            r#"{{"status":"did-not-run","code":"INVALID_ARG","message":{}}}"#,
+            json_escape(msg)
+        );
+        ExitCode::from(2)
+    };
+    let Some((sub, rest)) = args.split_first() else {
+        return bad_arg(
+            "usage: fos-fuzz frm04 <exhaustive|seeded|fault-controls|all> [--depth N] [--seeds N] [--ops N] [--cpus N]",
+        );
+    };
+    let mut depth = DEFAULT_EXHAUSTIVE_DEPTH;
+    let mut seeds = DEFAULT_SEEDS;
+    let mut ops = DEFAULT_OPS_PER_SEED;
+    let mut cpus = 2usize;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--depth" => {
+                let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    return bad_arg("--depth requires usize");
+                };
+                if v == 0 || v > 32 {
+                    return bad_arg("--depth must be in 1..=32");
+                }
+                depth = v;
+                i += 2;
+            }
+            "--seeds" => {
+                let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    return bad_arg("--seeds requires u64");
+                };
+                if v == 0 || v > 4096 {
+                    return bad_arg("--seeds must be in 1..=4096");
+                }
+                seeds = v;
+                i += 2;
+            }
+            "--ops" => {
+                let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    return bad_arg("--ops requires usize");
+                };
+                if v == 0 || v > 4096 {
+                    return bad_arg("--ops must be in 1..=4096");
+                }
+                ops = v;
+                i += 2;
+            }
+            "--cpus" => {
+                let Some(v) = rest.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    return bad_arg("--cpus requires usize");
+                };
+                if !(2..=8).contains(&v) {
+                    return bad_arg("--cpus must be in 2..=8");
+                }
+                cpus = v;
+                i += 2;
+            }
+            other => return bad_arg(&format!("unknown argument `{other}`")),
+        }
+    }
+
+    let fmt_opt = |o: &Option<String>| match o {
+        Some(s) => json_escape(s),
+        None => "null".to_owned(),
+    };
+
+    match sub.as_str() {
+        "exhaustive" => {
+            let ex = run_exhaustive_small_case(depth);
+            let ok = ex.passed();
+            println!(
+                concat!(
+                    r#"{{"status":{},"evidence_class":"Simulated","subject":"fos-frame-mm::BootFrames","#,
+                    r#""frames":{},"cpus":{},"max_depth":{},"distinct_states":{},"#,
+                    r#""transitions_checked":{},"max_depth_reached":{},"complete_closure":{},"#,
+                    r#""drained_states_verified":{},"leaks":{},"double_frees":{},"#,
+                    r#""shared_frames":{},"quarantine_reuses":{},"lock_acquires":{},"#,
+                    r#""first_divergence":{}}}"#
+                ),
+                json_escape(if ok { "passed" } else { "failed" }),
+                ex.frames,
+                ex.cpus,
+                ex.max_depth,
+                ex.distinct_states,
+                ex.transitions_checked,
+                ex.max_depth_reached,
+                ex.complete_closure,
+                ex.drained_states_verified,
+                ex.leaks,
+                ex.double_frees,
+                ex.shared_frames,
+                ex.quarantine_reuses,
+                ex.lock_acquires,
+                fmt_opt(&ex.first_divergence),
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "seeded" => {
+            let camp = run_lab_multicpu_campaign(seeds, ops, cpus);
+            let ok = camp.passed();
+            println!(
+                concat!(
+                    r#"{{"status":{},"evidence_class":"Simulated","subject":"fos-frame-mm::BootFrames","#,
+                    r#""seeds":{},"ops_per_seed":{},"cpus":{},"total_ops":{},"#,
+                    r#""high_ram_ops":{},"overflow_extent_ops":{},"double_frees_refused":{},"#,
+                    r#""shared_frames":{},"quarantine_reuses":{},"leaks":{},"#,
+                    r#""lock_acquires":{},"lock_contended":{},"lock_spins":{},"irq_violations":{},"#,
+                    r#""first_divergence":{}}}"#
+                ),
+                json_escape(if ok { "passed" } else { "failed" }),
+                camp.seeds,
+                camp.ops_per_seed,
+                camp.cpus,
+                camp.total_ops,
+                camp.high_ram_ops,
+                camp.overflow_extent_ops,
+                camp.double_frees_refused,
+                camp.shared_frames,
+                camp.quarantine_reuses,
+                camp.leaks,
+                camp.lock_stats.acquires,
+                camp.lock_stats.contended,
+                camp.lock_stats.spins,
+                camp.lock_stats.irq_violations,
+                fmt_opt(&camp.first_divergence),
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "fault-controls" => {
+            let fc = run_seeded_fault_controls();
+            let ok = fc.passed();
+            let items: Vec<String> = fc
+                .controls
+                .iter()
+                .map(|c| {
+                    format!(
+                        r#"{{"name":{},"caught":{},"diagnostic":{}}}"#,
+                        json_escape(c.name),
+                        c.caught,
+                        json_escape(&c.diagnostic)
+                    )
+                })
+                .collect();
+            println!(
+                r#"{{"status":{},"evidence_class":"Simulated","subject":"fos-frame-mm::BootFrames","controls":[{}]}}"#,
+                json_escape(if ok { "passed" } else { "failed" }),
+                items.join(","),
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        "all" => {
+            let ex = run_exhaustive_small_case(depth);
+            let camp2 = run_lab_multicpu_campaign(seeds, ops, 2);
+            let camp4 = run_lab_multicpu_campaign(seeds.min(16), ops, 4);
+            let fc = run_seeded_fault_controls();
+            let ok = ex.passed() && camp2.passed() && camp4.passed() && fc.passed();
+            let fc_items: Vec<String> = fc
+                .controls
+                .iter()
+                .map(|c| {
+                    format!(
+                        r#"{{"name":{},"caught":{},"diagnostic":{}}}"#,
+                        json_escape(c.name),
+                        c.caught,
+                        json_escape(&c.diagnostic)
+                    )
+                })
+                .collect();
+            println!(
+                concat!(
+                    r#"{{"status":{},"evidence_class":"Simulated","subject":"fos-frame-mm::BootFrames","#,
+                    r#""exhaustive":{{"passed":{},"frames":{},"cpus":{},"max_depth":{},"distinct_states":{},"transitions_checked":{},"max_depth_reached":{},"complete_closure":{},"drained_states_verified":{},"leaks":{},"double_frees":{},"shared_frames":{},"quarantine_reuses":{},"lock_acquires":{},"first_divergence":{}}},"#,
+                    r#""seeded_2cpu":{{"passed":{},"seeds":{},"ops_per_seed":{},"cpus":{},"total_ops":{},"high_ram_ops":{},"overflow_extent_ops":{},"double_frees_refused":{},"shared_frames":{},"quarantine_reuses":{},"leaks":{},"lock_acquires":{},"lock_contended":{},"lock_spins":{},"irq_violations":{},"first_divergence":{}}},"#,
+                    r#""seeded_4cpu":{{"passed":{},"seeds":{},"ops_per_seed":{},"cpus":{},"total_ops":{},"high_ram_ops":{},"overflow_extent_ops":{},"double_frees_refused":{},"shared_frames":{},"quarantine_reuses":{},"leaks":{},"lock_acquires":{},"lock_contended":{},"lock_spins":{},"irq_violations":{},"first_divergence":{}}},"#,
+                    r#""fault_controls":{{"passed":{},"controls":[{}]}}}}"#
+                ),
+                json_escape(if ok { "passed" } else { "failed" }),
+                ex.passed(),
+                ex.frames,
+                ex.cpus,
+                ex.max_depth,
+                ex.distinct_states,
+                ex.transitions_checked,
+                ex.max_depth_reached,
+                ex.complete_closure,
+                ex.drained_states_verified,
+                ex.leaks,
+                ex.double_frees,
+                ex.shared_frames,
+                ex.quarantine_reuses,
+                ex.lock_acquires,
+                fmt_opt(&ex.first_divergence),
+                camp2.passed(),
+                camp2.seeds,
+                camp2.ops_per_seed,
+                camp2.cpus,
+                camp2.total_ops,
+                camp2.high_ram_ops,
+                camp2.overflow_extent_ops,
+                camp2.double_frees_refused,
+                camp2.shared_frames,
+                camp2.quarantine_reuses,
+                camp2.leaks,
+                camp2.lock_stats.acquires,
+                camp2.lock_stats.contended,
+                camp2.lock_stats.spins,
+                camp2.lock_stats.irq_violations,
+                fmt_opt(&camp2.first_divergence),
+                camp4.passed(),
+                camp4.seeds,
+                camp4.ops_per_seed,
+                camp4.cpus,
+                camp4.total_ops,
+                camp4.high_ram_ops,
+                camp4.overflow_extent_ops,
+                camp4.double_frees_refused,
+                camp4.shared_frames,
+                camp4.quarantine_reuses,
+                camp4.leaks,
+                camp4.lock_stats.acquires,
+                camp4.lock_stats.contended,
+                camp4.lock_stats.spins,
+                camp4.lock_stats.irq_violations,
+                fmt_opt(&camp4.first_divergence),
+                fc.passed(),
+                fc_items.join(","),
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        other => bad_arg(&format!("unknown frm04 subcommand `{other}`")),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10|g1> ..."
+            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10|g1|frm04> ..."
         );
         return ExitCode::from(2);
     };
@@ -1100,6 +1356,7 @@ fn main() -> ExitCode {
         "fuzz-campaign" => cmd_fuzz_campaign(rest),
         "nuc10" => cmd_nuc10(rest),
         "g1" => cmd_g1(rest),
+        "frm04" => cmd_frm04(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)

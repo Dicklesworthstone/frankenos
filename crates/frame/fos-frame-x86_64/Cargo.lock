@@ -9,9 +9,16 @@ version = "0.1.0"
 [[package]]
 name = "fos-frame-mm"
 version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+]
 
 [[package]]
 name = "fos-frame-pci"
+version = "0.1.0"
+
+[[package]]
+name = "fos-frame-sync"
 version = "0.1.0"
 
 [[package]]
