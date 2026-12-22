@@ -943,6 +943,7 @@ ISOLATED = {
                 "bus::lease_tests::fos_zckc7_11_a_record_about_another_lease_is_refused",
                 "bus::lease_tests::fos_zckc7_11_a_renewal_moves_the_end_and_keeps_the_token",
                 "bus::lease_tests::fos_zckc7_11_a_swarm_run_stops_at_live_leases_and_passes_ended_ones",
+                "bus::lease_tests::fos_zckc7_13_no_workspace_call_reads_the_whole_log",
                 "bus::lease_tests::fos_zckc7_9_a_released_lease_is_gone_and_no_number_comes_back",
                 "bus::lease_tests::fos_zckc7_9_an_old_log_opens_and_the_numbers_go_on_above_it",
                 "bus::lease_tests::fos_zckc7_9_both_calls_agree_with_a_small_model",
