@@ -5,6 +5,7 @@
 use depotd::{
     Depot, DepotError, Embedding, KernelPin, ObjectKind, PinState, PublisherScope, blake3_hex,
 };
+use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -927,6 +928,32 @@ fn sta05_fresh_eyes_hardening_reopen_monotonic_gen_pub_seq_and_input_validation(
             d3.provisional_pin_state(&p2_id),
             Some(PinState::Provisional)
         );
+    }
+    // Two instances on one store: each is told when the other one wrote.
+    {
+        let mut old = Depot::open_hosted(&dir).expect("open 4");
+        assert_eq!(old.behind_journals(), Ok(false));
+        let mut new = Depot::open_hosted(&dir).expect("open 5");
+        assert_eq!(old.behind_journals(), Ok(true), "opening is a record");
+        old = Depot::open_hosted(&dir).expect("open 6");
+        assert_eq!(new.behind_journals(), Ok(true));
+        let put = old
+            .put("dom-a", ObjectKind::Blob, b"mine", &[], "tx-3", "alice")
+            .expect("put 3");
+        old.publish_root("own", &put.pub_id, &put.digest, put.generation, false)
+            .expect("publish 3");
+        assert_eq!(old.behind_journals(), Ok(false), "own writes are known");
+        new = Depot::open_hosted(&dir).expect("open 7");
+        assert_eq!(new.behind_journals(), Ok(false));
+        for name in ["pin_wal.log", "roots.log"] {
+            let journal = dir.join(name);
+            let whole = fs::read(&journal).expect("journal");
+            fs::write(&journal, &whole[..whole.len() - 1]).expect("shorten");
+            assert!(new.behind_journals().is_err(), "{name} lost a byte");
+            fs::write(&journal, &whole).expect("restore");
+        }
+        assert_eq!(new.behind_journals(), Ok(false));
+        assert_eq!(Depot::new_simulated().behind_journals(), Ok(false));
     }
 
     // 2. WAL injection / path traversal / dangling child / cross-domain child / cancel-after-transfer rejected!

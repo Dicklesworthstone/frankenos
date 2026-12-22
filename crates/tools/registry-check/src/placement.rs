@@ -214,8 +214,8 @@ impl PlacementBoundaryManifest {
         authorized_kernel_modules.insert(
             "fos-frame-x86_64".to_owned(),
             [
-                "acpi", "cpuid", "ecam", "entropy", "fb", "hw", "idt", "markers", "paging",
-                "seam", "smp", "topology", "user",
+                "acpi", "cpuid", "ecam", "entropy", "fb", "hw", "idt", "markers", "paging", "seam",
+                "smp", "topology", "user",
             ]
             .into_iter()
             .map(str::to_owned)

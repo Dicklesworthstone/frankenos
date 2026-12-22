@@ -1719,10 +1719,36 @@ target_name = "fos_frame_aarch64"
 path = "crates/frame/fos-frame-aarch64/src/hw.rs"
 line = 2959
 invariant = "FOS-INV-01"
-safety_invariant = "Writes CNTP_TVAL_EL0 and CNTP_CTL_EL0 at EL1 with IRQs masked, around the entry of a Linux program only: the timer is armed just before and off again before any other code runs, and the boot's own timer checks arm it themselves"
-evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;REL.01:dev-linux"
+safety_invariant = "Writes CNTP_TVAL_EL0 and CNTP_CTL_EL0 at EL1 with IRQs masked, around the entry of a Linux program and in the boot's deadline check only: the timer is armed just before and off again before any other code runs, and the boot's other timer checks arm it themselves"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;REL.01:dev-linux;FRM.06:deadlines"
 fallback = "With the timer off a Linux program runs until its next call"
 no_claim = "No claim about the length of a turn beyond the counter frequency the firmware reports"
+
+[[sites]]
+id = "SITE-ARM-050"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3280
+invariant = "FOS-INV-01"
+safety_invariant = "Reads CNTP_CTL_EL0 and then CNTPCT_EL0 at EL1, with an ISB before each read; neither read has a side effect"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_5530c_deadlines_wake_in_order_and_never_early;FRM.06:deadlines"
+fallback = "A timer that is never seen pending ends the deadline check (reason=not_pending) and is turned off"
+no_claim = "The counter is also what the timer compares with, so it is no independent clock"
+
+[[sites]]
+id = "SITE-ARM-051"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3292
+invariant = "FOS-INV-01"
+safety_invariant = "Unmasks IRQs for one ISB on the boot processor, before any other processor starts, with the IRQ vector live and the generic timer the only line the GIC passes on; IRQs are masked again before it returns"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_5530c_deadlines_wake_in_order_and_never_early;FRM.06:deadlines"
+fallback = "Anything but one delivery ends the deadline check (reason=irqs)"
+no_claim = "QEMU execution is separate from C1 proof"
 
 [[sites]]
 id = "SITE-BOOT-030"
@@ -1762,3 +1788,16 @@ safety_invariant = "MmioSink is constructed only from a ValidatedFb identity-map
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap;FRM.02:gop"
 fallback = "prepare_fb_for_cr3 clears FB_CONSOLE to None before CR3 switch if mapping or RAM-exclusion fails, leaving COM1 untouched"
 no_claim = "Write-only linear 32bpp GOP aperture; does not configure display modes, PAT/MTRR, or GPU drivers"
+
+[[sites]]
+id = "SITE-X86-056"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4026
+invariant = "FOS-INV-01"
+safety_invariant = "Sets IF for one instruction on the boot processor, before any other processor starts, with the timer and spurious gates live, both 8259s masked and only the x2APIC timer armed; IF is clear again before it returns"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_5530c_deadlines_wake_in_order_and_never_early;FRM.06:deadlines"
+fallback = "Anything but one delivery ends the deadline check (reason=irqs)"
+no_claim = "QEMU execution is separate from C1 proof"

@@ -323,6 +323,9 @@ enum Backing {
     },
     Hosted {
         root_dir: PathBuf,
+        // How much of each journal this instance has replayed or written,
+        // indexed by `Log`.
+        known_bytes: [u64; 2],
     },
 }
 
@@ -351,7 +354,7 @@ impl Backing {
                 blobs.insert((domain.to_string(), digest.to_string()), bytes.to_vec());
                 Ok(())
             }
-            Self::Hosted { root_dir } => {
+            Self::Hosted { root_dir, .. } => {
                 let final_path = Self::hosted_object_path(root_dir, domain, digest);
                 if fs::symlink_metadata(&final_path).is_ok_and(|m| m.file_type().is_symlink()) {
                     return Err(DepotError::IoError(
@@ -407,7 +410,7 @@ impl Backing {
                 .get(&(domain.to_string(), digest.to_string()))
                 .cloned()
                 .ok_or_else(|| DepotError::NotFound(digest.to_string())),
-            Self::Hosted { root_dir } => {
+            Self::Hosted { root_dir, .. } => {
                 let path = Self::hosted_object_path(root_dir, domain, digest);
                 fs::read(&path).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
@@ -432,7 +435,7 @@ impl Backing {
                 let take = data.len().min(usize::try_from(cap).unwrap_or(usize::MAX));
                 Ok(data[..take].to_vec())
             }
-            Self::Hosted { root_dir } => {
+            Self::Hosted { root_dir, .. } => {
                 let path = Self::hosted_object_path(root_dir, domain, digest);
                 let file = File::open(&path).map_err(|e| match e.kind() {
                     std::io::ErrorKind::NotFound => DepotError::NotFound(digest.to_string()),
@@ -466,7 +469,7 @@ impl Backing {
                 *byte ^= xor_mask;
                 Ok(())
             }
-            Self::Hosted { root_dir } => {
+            Self::Hosted { root_dir, .. } => {
                 let path = Self::hosted_object_path(root_dir, domain, digest);
                 let mut data =
                     fs::read(&path).map_err(|_| DepotError::NotFound(digest.to_string()))?;
@@ -486,7 +489,7 @@ impl Backing {
                 blobs.remove(&(domain.to_string(), digest.to_string()));
                 Ok(())
             }
-            Self::Hosted { root_dir } => {
+            Self::Hosted { root_dir, .. } => {
                 let path = Self::hosted_object_path(root_dir, domain, digest);
                 if path.exists() {
                     // Rename to `.reclaimed` tombstones or unlink? Wait: in a real Depot GC
@@ -532,8 +535,25 @@ impl Backing {
                 }
                 Ok(())
             }
-            Self::Hosted { root_dir } => Self::append_frame(root_dir, log.name(), &framed),
+            Self::Hosted {
+                root_dir,
+                known_bytes,
+            } => {
+                Self::append_frame(root_dir, log.name(), &framed)?;
+                known_bytes[log as usize] += framed.len() as u64 + 1;
+                Ok(())
+            }
         }
+    }
+
+    fn read_journal(
+        root_dir: &Path,
+        log: Log,
+        known_bytes: &mut [u64; 2],
+    ) -> Result<Vec<String>, DepotError> {
+        let frames = Self::read_frames(&root_dir.join(log.name()))?;
+        known_bytes[log as usize] = frames.iter().map(|f| f.len() as u64 + 1).sum();
+        Ok(frames)
     }
 
     fn read_frames(path: &Path) -> Result<Vec<String>, DepotError> {
@@ -579,21 +599,28 @@ impl Backing {
         Ok(verified)
     }
 
-    fn read_wal(&self) -> Result<Vec<String>, DepotError> {
+    fn read_wal(&mut self) -> Result<Vec<String>, DepotError> {
         Self::verify_frames(match self {
             Self::Simulated { wal_records, .. } => wal_records.clone(),
-            Self::Hosted { root_dir } => Self::read_frames(&root_dir.join(Log::Pins.name()))?,
+            Self::Hosted {
+                root_dir,
+                known_bytes,
+            } => Self::read_journal(root_dir, Log::Pins, known_bytes)?,
         })
     }
 
-    fn read_root_log(&self) -> Result<Vec<String>, DepotError> {
+    fn read_root_log(&mut self) -> Result<Vec<String>, DepotError> {
         Self::verify_frames(match self {
             Self::Simulated { root_records, .. } => root_records.clone(),
-            Self::Hosted { root_dir } => Self::read_frames(&root_dir.join(Log::Roots.name()))?,
+            Self::Hosted {
+                root_dir,
+                known_bytes,
+            } => Self::read_journal(root_dir, Log::Roots, known_bytes)?,
         })
     }
 }
 
+#[derive(Clone, Copy)]
 enum Log {
     Pins,
     Roots,
@@ -662,6 +689,7 @@ impl Depot {
         fs::create_dir_all(root_dir).map_err(|e| DepotError::IoError(e.to_string()))?;
         let mut depot = Self::empty(Backing::Hosted {
             root_dir: root_dir.to_path_buf(),
+            known_bytes: [0; 2],
         });
         let has_wal = root_dir
             .join(Log::Pins.name())
@@ -689,6 +717,37 @@ impl Depot {
         };
         fresh.recover_collector()?;
         Ok(fresh)
+    }
+
+    /// Whether the journals hold more than this instance knows, because another
+    /// writer appended or an append here had an uncertain end. Only a new
+    /// `open_hosted` catches up. Keep other writers out from this question
+    /// until after the action that depends on it. A shorter journal is damage.
+    pub fn behind_journals(&self) -> Result<bool, DepotError> {
+        let Backing::Hosted {
+            root_dir,
+            known_bytes,
+        } = &self.backing
+        else {
+            return Ok(false);
+        };
+        let mut behind = matches!(self.collector, Collector::ReplayRequired);
+        for log in [Log::Pins, Log::Roots] {
+            let len = match fs::metadata(root_dir.join(log.name())) {
+                Ok(meta) => meta.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(DepotError::IoError(e.to_string())),
+            };
+            let known = known_bytes[log as usize];
+            if len < known {
+                return Err(DepotError::IoError(format!(
+                    "{} lost records: {len} bytes, {known} known",
+                    log.name()
+                )));
+            }
+            behind |= len > known;
+        }
+        Ok(behind)
     }
 
     fn recover_collector(&mut self) -> Result<(), DepotError> {

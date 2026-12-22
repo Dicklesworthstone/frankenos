@@ -44,7 +44,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=134", "unsafe_sites=134")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=137", "unsafe_sites=137")),
     "clean-workspace": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=58", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (

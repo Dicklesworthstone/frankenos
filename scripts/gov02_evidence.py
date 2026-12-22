@@ -7,7 +7,7 @@ LANE = "GOV.02 registries and unsafe ledger"
 TEST = "gov02_e2e_harness_passes_all_cases"
 REPLAY = "python3 -IB scripts/test_gov02_e2e.py --bin target/debug/registry-check"
 CLEAN = "invariants=57 allowlist=16 ledger_sites=0 models=22 abi_paths=4 unsafe_sites=0 edges=4"
-CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=134 models=22 abi_paths=4 unsafe_sites=134 edges=4"
+CLEAN_LIVE = "invariants=57 allowlist=16 ledger_sites=137 models=22 abi_paths=4 unsafe_sites=137 edges=4"
 COMPILED_CASES = frozenset({
     "fn3-compiled-unsafe-control",
     "fn3-omitted-compiled-unsafe-site",

@@ -827,6 +827,7 @@ ISOLATED = {
                 "section_36_7_boot_to_userspace_contract_simulation_both_isas",
                 "fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock",
                 "fos_dan_masked_already_due_exact_one_wake_wheel_and_irq_cx",
+                "fos_5530c_deadlines_wake_in_order_and_never_early",
                 "fos_jotdz_loaded_image_layout_and_call_sites",
                 "fos_jotdz_loaded_record_order_and_line",
                 "fos_jotdz_loaded_window_accepts_only_exact_composed_pages",
@@ -900,6 +901,7 @@ ISOLATED = {
         },
         cases={
             "hosted-plane": [
+                "bus::one_writer_tests::refresh_reloads_only_what_others_changed",
                 "bus::supervised_exit_tests::observe_real_worker_terminations",
                 "json::tests::decodes_utf16_surrogate_pairs_and_rejects_unpaired_and_leading_zeros",
             ],
@@ -915,6 +917,11 @@ ISOLATED = {
                 "fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_repeat",
                 "fos_7gco_integrated_two_clean_attempts_and_negative_controls",
                 "fos_7gco_python_e2e_harness_passes",
+                "fos_zckc7_10_every_method_checks_the_lock_and_the_log",
+                "fos_zckc7_10_one_server_serves_a_profile",
+                "fos_zckc7_10_one_shot_beside_a_server_keeps_one_log",
+                "fos_zckc7_10_requests_see_what_other_processes_wrote",
+                "fos_zckc7_10_the_log_matches_every_reply",
                 "workspace_checks_live_broker_material_before_publication",
             ],
             "hst03": [

@@ -1,4 +1,4 @@
-"""Run the seven LAB.02 Simulated cases (fos-lwh). See fos-lab/CONTRACT.md."""
+"""Run the eight LAB.02 Simulated cases (fos-lwh, fos-gmu0o.18). See fos-lab/CONTRACT.md."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from pathlib import Path
 
 # Freeze the denominator separately from the executors. The NMI supervisor
 # launches and checks its own children, even in a relocated build directory.
-CASES = ("fos-tc2", "fos-ule", "fos-d1q", "fos-525", "fos-dji", "fos-vh0", "fos-z12")
+CASES = ("fos-tc2", "fos-ule", "fos-d1q", "fos-525", "fos-dji", "fos-vh0", "fos-z12", "fos-gmu0o.18")
 CONTROLS = {
     "fos-tc2": ("cpu", [
         "discover_and_replay_lost_wakeup_then_verify_the_recheck",
@@ -43,6 +43,12 @@ CONTROLS = {
         "replay_rejects_dropped_duplicated_reordered_and_foreign_seed_events",
         "unified_rejects_a_swapped_ready_wake_before_dispatch",
     ]),
+    "fos-gmu0o.18": ("pct", [
+        "pct_priorities_demotions_single_participant_and_early_exit",
+        "pct_spin_wait_finishes_and_turn_limit_is_inconclusive",
+        "pct_small_two_cpu_exhaustive_schedules_and_bound_holds",
+        "pct_unified_scheduler_counts_all_participants_and_replays_mode",
+    ]),
 }
 
 
@@ -54,6 +60,176 @@ def draws(seed):
         x = ((seed ^ (seed >> 30)) * 0xBF58476D1CE4E5B9) & mask
         x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask
         yield x ^ (x >> 31)
+
+
+class PyChooser:
+    """Python mirror of `fos_lab::cpu::Chooser` for Uniform and PCT modes (fos-gmu0o.18)."""
+
+    def __init__(self, mode, seed, *, depth=2, max_steps=1):
+        self.mode = mode
+        self.stream = draws(seed)
+        self.priorities = {}
+        self.seen = set()
+        self.steps = 0
+        self.next_demote_key = (1 << 64) - 1
+        self.next_spin_key = (1 << 64) - 1
+        self.demotion_steps = []
+        if mode == "pct":
+            if depth not in (1, 2) or max_steps < 1:
+                raise ValueError("invalid PCT parameters")
+            for _ in range(depth - 1):
+                self.demotion_steps.append(1 + (next(self.stream) % max_steps))
+
+    def register(self, participant):
+        self.seen.add(participant)
+        if self.mode == "pct" and participant not in self.priorities:
+            self.priorities[participant] = (2, next(self.stream))
+
+    def register_all(self, participants):
+        for p in participants:
+            self.register(p)
+
+    def choose(self, eligible, *, order_key=lambda p: p):
+        for p in eligible:
+            self.register(p)
+        if self.mode == "uniform":
+            return eligible[next(self.stream) % len(eligible)]
+        return max(eligible, key=lambda p: (self.priorities[p], order_key(p)))
+
+    def finish_step(self, chosen, *, spin=False):
+        self.steps += 1
+        if self.mode != "pct":
+            return
+        self.register(chosen)
+        if spin:
+            self.priorities[chosen] = (0, self.next_spin_key)
+            self.next_spin_key = max(0, self.next_spin_key - 1)
+        if self.steps in self.demotion_steps and self.priorities[chosen][0] > 1:
+            self.priorities[chosen] = (1, self.next_demote_key)
+            self.next_demote_key = max(0, self.next_demote_key - 1)
+
+
+def pct_trace(tree):
+    """Independent Python prediction of `fos-lab pct` comparing Uniform and PCT choices."""
+    yield f"pct-v1 Simulated tree={tree}"
+    total_cases = 0
+    total_turns = 0
+
+    def sim_probe(n, steps_per_cpu, mode, seed, max_steps, kind):
+        ch = PyChooser(mode, seed, depth=2, max_steps=max_steps)
+        ch.register_all(range(n))
+        rem = [steps_per_cpu] * n
+        order = []
+        cpu1_steps = 0
+        cpu0_before = None
+        defect = False
+        while any(rem):
+            eligible = [i for i in range(n) if rem[i] > 0]
+            chosen = ch.choose(eligible)
+            order.append(str(chosen))
+            if kind == "holdback":
+                if chosen == 0 and rem[0] == steps_per_cpu and cpu1_steps == steps_per_cpu:
+                    defect = True
+                elif chosen == 1:
+                    cpu1_steps += 1
+            else:
+                if chosen == 0:
+                    if rem[0] == steps_per_cpu:
+                        cpu0_before = cpu1_steps
+                    elif rem[0] == steps_per_cpu - 1:
+                        if cpu0_before == 0 and cpu1_steps == steps_per_cpu:
+                            defect = True
+                elif chosen == 1:
+                    cpu1_steps += 1
+            rem[chosen] -= 1
+            ch.finish_step(chosen)
+        return "".join(order), defect
+
+    # Case 1: holdback-2cpu-16 (n=2, K=32, d=2 => 192 PCT runs + 256 Uniform runs)
+    h_n, h_steps, h_k = 2, 16, 32
+    h_pct_runs = 3 * h_n * h_k
+    h_u_hits = 0
+    h_p_hits = 0
+    h_max = 0
+    for seed in range(256):
+        sched, hit = sim_probe(h_n, h_steps, "uniform", seed, h_k, "holdback")
+        h_u_hits += int(hit)
+        if seed < 16:
+            yield (f"sample case=holdback-2cpu-16 mode=uniform seed={seed} n={h_n} K={h_k} d=0 "
+                   f"steps={len(sched)} defect={str(hit).lower()} schedule={sched}")
+        total_cases += 1
+        total_turns += len(sched)
+    for seed in range(h_pct_runs):
+        sched, hit = sim_probe(h_n, h_steps, "pct", seed, h_k, "holdback")
+        h_p_hits += int(hit)
+        h_max = max(h_max, len(sched))
+        if seed < 16:
+            yield (f"sample case=holdback-2cpu-16 mode=pct(d=2,K={h_k}) seed={seed} n={h_n} K={h_k} d=2 "
+                   f"steps={len(sched)} defect={str(hit).lower()} schedule={sched}")
+        total_cases += 1
+        total_turns += len(sched)
+    yield (f"campaign=holdback-2cpu-16 n={h_n} K={h_k} target_d=2 claimed_d=2 uniform_runs=256 "
+           f"pct_runs={h_pct_runs} required_pct_runs={h_pct_runs} max_steps={h_max} long_runs=0 "
+           f"inconclusive=0 planted_uniform_hits={h_u_hits} planted_pct_hits={h_p_hits}")
+
+    # Case 2: depth2-4cpu-8 (n=4, K=32, d=2 => 384 PCT runs + 256 Uniform runs)
+    d2_n, d2_steps, d2_k = 4, 8, 32
+    d2_pct_runs = 3 * d2_n * d2_k
+    d2_u_hits = 0
+    d2_p_hits = 0
+    d2_max = 0
+    for seed in range(256):
+        sched, hit = sim_probe(d2_n, d2_steps, "uniform", seed, d2_k, "depth2")
+        d2_u_hits += int(hit)
+        if seed < 16:
+            yield (f"sample case=depth2-4cpu-8 mode=uniform seed={seed} n={d2_n} K={d2_k} d=0 "
+                   f"steps={len(sched)} defect={str(hit).lower()} schedule={sched}")
+        total_cases += 1
+        total_turns += len(sched)
+    for seed in range(d2_pct_runs):
+        sched, hit = sim_probe(d2_n, d2_steps, "pct", seed, d2_k, "depth2")
+        d2_p_hits += int(hit)
+        d2_max = max(d2_max, len(sched))
+        if seed < 16:
+            yield (f"sample case=depth2-4cpu-8 mode=pct(d=2,K={d2_k}) seed={seed} n={d2_n} K={d2_k} d=2 "
+                   f"steps={len(sched)} defect={str(hit).lower()} schedule={sched}")
+        total_cases += 1
+        total_turns += len(sched)
+    yield (f"campaign=depth2-4cpu-8 n={d2_n} K={d2_k} target_d=2 claimed_d=2 uniform_runs=256 "
+           f"pct_runs={d2_pct_runs} required_pct_runs={d2_pct_runs} max_steps={d2_max} long_runs=0 "
+           f"inconclusive=0 planted_uniform_hits={d2_u_hits} planted_pct_hits={d2_p_hits}")
+
+    # Case 3: Unified scheduler PCT sample (cpu:0 + timer:1 + io:0 + wake:1 => n=4).
+    ev_ord = {"cpu:0": (0, 0), "timer:1": (1, 1), "io:0": (2, 0), "wake:1": (3, 1)}
+    for seed in range(16):
+        ch = PyChooser("pct", seed, depth=2, max_steps=6)
+        pending = {"cpu:0": 0, "timer:1": 50, "io:0": 50, "wake:1": 50}
+        ch.register_all(sorted(pending.keys(), key=ev_ord.__getitem__))
+        parked = set()
+        next_tick = 0
+        chosen_seq = []
+        while pending:
+            earliest = min(pending.values())
+            tick = max(next_tick, earliest)
+            eligible = sorted([k for k, due in pending.items() if due <= tick], key=ev_ord.__getitem__)
+            chosen = ch.choose(eligible, order_key=ev_ord.__getitem__)
+            del pending[chosen]
+            chosen_seq.append(chosen)
+            if chosen == "cpu:0" and len(chosen_seq) == 1:
+                parked.add("cpu:0")
+            elif chosen in ("io:0", "wake:1") and "cpu:0" in parked:
+                parked.remove("cpu:0")
+                pending["cpu:0"] = tick
+            ch.finish_step(chosen)
+            next_tick = tick + 1
+        yield (f"unified-sample mode=pct(d=2,K=6) seed={seed} n={len(ch.seen)} K=6 d=2 "
+               f"steps={len(chosen_seq)} chosen={','.join(chosen_seq)}")
+        total_cases += 1
+        total_turns += len(chosen_seq)
+
+    yield (f"end cases={total_cases} turns={total_turns} "
+           f"holdback_uniform={h_u_hits}/256 holdback_pct={h_p_hits}/{h_pct_runs} "
+           f"depth2_uniform={d2_u_hits}/256 depth2_pct={d2_p_hits}/{d2_pct_runs}")
 
 
 def cooperative(case, order):
@@ -223,7 +399,7 @@ def copy_trace(tree):
     yield "end cases=8 turns=30 accesses=24"
 
 
-PROFILES = {"cpu": cpu, "unified": unified, "mmu": mmu, "nmi": nmi, "copy": copy_trace}
+PROFILES = {"cpu": cpu, "pct": pct_trace, "unified": unified, "mmu": mmu, "nmi": nmi, "copy": copy_trace}
 
 
 def mutations(case, trace):
@@ -253,6 +429,7 @@ def mutations(case, trace):
             "fos-dji": ("hide-stale-read", b"cached_gen: 1", b"cached_gen: 2"),
             "fos-vh0": ("deny-double-fetch", b"reproduced=true", b"reproduced=false"),
             "fos-ule": ("false-wake", b"task woke=true", b"task woke=false"),
+            "fos-gmu0o.18": ("drop-pct-depth-claim", b"claimed_d=2", b"claimed_d=none"),
         }[case]
         yield name, trace.replace(old, new, 1)
 
@@ -532,6 +709,16 @@ class Attempt:
                    {"exit": record.returncode, "quiet": not record.stderr, "sha256": digest(trace)},
                    line=first_difference(expected, trace), lines=len(trace.splitlines()),
                    missing=not trace and not record.returncode)
+        if profile == "pct":
+            summary_row = trace.decode("utf-8", errors="replace").splitlines()[-1]
+            rates = dict(re.findall(r"(holdback_uniform|holdback_pct|depth2_uniform|depth2_pct)=(\d+/\d+)", summary_row))
+            parsed_rates = {
+                k: round(int(v.split("/")[0]) / int(v.split("/")[1]), 4)
+                for k, v in rates.items()
+            }
+            self.event("pct_detection_rates", counts=rates, rates=parsed_rates,
+                       replay_uniform="fos-lab pct # uniform seeds 0..256",
+                       replay_pct="fos-lab pct # pct d=2 K=32 seeds 0..192 (n=2) and 0..384 (n=4)")
         replay = self.invoke("spark-replay", profile, data=trace)
         self.check("clean replay", {"exit": 0, "quiet": True, "confirmed": True},
                    {"exit": replay.returncode, "quiet": not replay.stderr,
