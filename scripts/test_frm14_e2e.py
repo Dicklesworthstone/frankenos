@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import secrets
 import shutil
 import subprocess
@@ -112,7 +113,15 @@ def parse_stage_kv(serial: str, stage: str, arch: str, attempt: str) -> dict[str
 
 
 def judge_shutdown_boot(
-    serial: str, returncode: int | None, elapsed_ms: int, arch: str, attempt: str, max_ms: int
+    serial: str,
+    returncode: int | None,
+    elapsed_ms: int,
+    arch: str,
+    attempt: str,
+    max_ms: int,
+    *,
+    host_cpu_ms: int = 0,
+    max_cpu_ms: int = 20000,
 ) -> tuple[bool, str]:
     if returncode is None:
         return False, "qemu_timeout_hung_without_shutdown"
@@ -120,6 +129,8 @@ def judge_shutdown_boot(
         return False, f"qemu_nonzero_exit:{returncode}"
     if elapsed_ms > max_ms:
         return False, f"idle_shutdown_exceeded_threshold:{elapsed_ms}ms>{max_ms}ms"
+    if host_cpu_ms > max_cpu_ms:
+        return False, f"idle_host_cpu_exceeded_threshold:{host_cpu_ms}ms>{max_cpu_ms}ms"
     ready = parse_stage_kv(serial, "ready", arch, attempt)
     if ready is None or ready.get("_ok") != "1":
         return False, f"missing_or_failed_ready_marker:{arch}"
@@ -141,12 +152,14 @@ def run_reboot_loop(
     work_dir: Path,
     timeout: int,
     max_ms: int,
-) -> tuple[bool, str, int, list[int], tuple[str, str, int] | None]:
+    max_cpu_ms: int,
+) -> tuple[bool, str, int, list[int], list[int], tuple[str, str, int, int] | None]:
     efi_name = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
     machine = "q35" if arch == "x86_64" else "virt"
     cpu_arg = X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS
     latencies: list[int] = []
-    first_capture: tuple[str, str, int] | None = None
+    cpu_times: list[int] = []
+    first_capture: tuple[str, str, int, int] | None = None
     completed = 0
 
     for i in range(1, iterations + 1):
@@ -154,6 +167,7 @@ def run_reboot_loop(
         cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
         case_tag = f"frm14-{arch[:3]}-r{i}"
         t0 = time.monotonic()
+        ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with tempfile.TemporaryDirectory(prefix=f"{case_tag}-", dir=str(work_dir)) as ephem_td:
             img = frm02.build_fat16_esp_image(
                 Path(ephem_td) / f"{case_tag}.img",
@@ -174,19 +188,47 @@ def run_reboot_loop(
                 attempt,
                 timeout_s=float(timeout),
             )
+        ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        host_cpu_ms = max(
+            0,
+            int(
+                (
+                    (ru_after.ru_utime - ru_before.ru_utime)
+                    + (ru_after.ru_stime - ru_before.ru_stime)
+                )
+                * 1000
+            ),
+        )
         latencies.append(elapsed_ms)
+        cpu_times.append(host_cpu_ms)
         serial = "\n".join(res["marker_lines"])
-        ok, reason = judge_shutdown_boot(serial, res["returncode"], elapsed_ms, arch, attempt, max_ms)
+        ok, reason = judge_shutdown_boot(
+            serial,
+            res["returncode"],
+            elapsed_ms,
+            arch,
+            attempt,
+            max_ms,
+            host_cpu_ms=host_cpu_ms,
+            max_cpu_ms=max_cpu_ms,
+        )
         if not ok:
-            return False, f"iter={i}/{iterations}: {reason}", completed, latencies, first_capture
+            return False, f"iter={i}/{iterations}: {reason}", completed, latencies, cpu_times, first_capture
         if first_capture is None:
-            first_capture = (attempt, serial, elapsed_ms)
+            first_capture = (attempt, serial, elapsed_ms, host_cpu_ms)
         completed += 1
 
     if completed != iterations:
-        return False, f"incomplete_reboot_loop:{completed}/{iterations}", completed, latencies, first_capture
-    return True, "ok", completed, latencies, first_capture
+        return (
+            False,
+            f"incomplete_reboot_loop:{completed}/{iterations}",
+            completed,
+            latencies,
+            cpu_times,
+            first_capture,
+        )
+    return True, "ok", completed, latencies, cpu_times, first_capture
 
 
 def emit_event(
@@ -233,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reboots", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--max-boot-ms", type=int, default=25000)
+    parser.add_argument("--max-cpu-ms", type=int, default=20000)
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
 
@@ -329,15 +372,25 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 2. Live dual-ISA QEMU clean shutdown & 3x reboot loop
-    captures: dict[str, tuple[str, str, int]] = {}
+    captures: dict[str, tuple[str, str, int, int]] = {}
     for case_id, arch, efi_b, wire, fw, qbin in (
         ("fos-uf3v8-x86-live-shutdown-and-3x-reboot-loop", "x86_64", x86_efi_bytes, x86_wire, ovmf, x86_qemu),
         ("fos-uf3v8-aarch64-live-shutdown-and-3x-reboot-loop", "aarch64", arm_efi_bytes, arm_wire, aavmf, arm_qemu),
     ):
         step += 1
         t0 = time.monotonic()
-        ok, reason, completed, latencies, cap = run_reboot_loop(
-            arch, efi_b, wire, fw, qbin, run_id, args.reboots, work_dir, args.timeout, args.max_boot_ms
+        ok, reason, completed, latencies, cpu_times, cap = run_reboot_loop(
+            arch,
+            efi_b,
+            wire,
+            fw,
+            qbin,
+            run_id,
+            args.reboots,
+            work_dir,
+            args.timeout,
+            args.max_boot_ms,
+            args.max_cpu_ms,
         )
         if cap is not None:
             captures[arch] = cap
@@ -358,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
             extra={
                 "reboot_iterations": completed,
                 "per_boot_ms": latencies,
+                "per_boot_host_cpu_ms": cpu_times,
+                "host_cpu_ms": sum(cpu_times),
                 "idle_method": "PlainHalt",
                 "reset_method": "AcpiFadtReset_or_LastResort" if arch == "x86_64" else "PsciSystemReset",
             },
@@ -366,8 +421,10 @@ def main(argv: list[str] | None = None) -> int:
     # 3. Live-captured negative controls
     step += 1
     if "x86_64" in captures:
-        att, serial, ms = captures["x86_64"]
-        ok_t, reason_t = judge_shutdown_boot(serial, None, ms, "x86_64", att, args.max_boot_ms)
+        att, serial, ms, cpu_ms = captures["x86_64"]
+        ok_t, reason_t = judge_shutdown_boot(
+            serial, None, ms, "x86_64", att, args.max_boot_ms, host_cpu_ms=cpu_ms, max_cpu_ms=args.max_cpu_ms
+        )
         caught = (not ok_t) and ("qemu_timeout_hung_without_shutdown" in reason_t)
     else:
         caught, reason_t = False, "missing_capture"
@@ -389,9 +446,11 @@ def main(argv: list[str] | None = None) -> int:
 
     step += 1
     if "aarch64" in captures:
-        att, serial, ms = captures["aarch64"]
+        att, serial, ms, cpu_ms = captures["aarch64"]
         mut = serial.replace("idle=1", "idle=0", 1)
-        ok_i, reason_i = judge_shutdown_boot(mut, 0, ms, "aarch64", att, args.max_boot_ms)
+        ok_i, reason_i = judge_shutdown_boot(
+            mut, 0, ms, "aarch64", att, args.max_boot_ms, host_cpu_ms=cpu_ms, max_cpu_ms=args.max_cpu_ms
+        )
         caught = (not ok_i) and ("idle!=1" in reason_i)
     else:
         caught, reason_i = False, "missing_capture"
@@ -413,11 +472,36 @@ def main(argv: list[str] | None = None) -> int:
 
     step += 1
     if "x86_64" in captures:
-        att, serial, _ms = captures["x86_64"]
-        ok_s, reason_s = judge_shutdown_boot(serial, 0, args.max_boot_ms + 500, "x86_64", att, args.max_boot_ms)
-        caught = (not ok_s) and ("idle_shutdown_exceeded_threshold" in reason_s)
+        att, serial, ms, _cpu_ms = captures["x86_64"]
+        ok_s, reason_s = judge_shutdown_boot(
+            serial,
+            0,
+            args.max_boot_ms + 500,
+            "x86_64",
+            att,
+            args.max_boot_ms,
+            host_cpu_ms=100,
+            max_cpu_ms=args.max_cpu_ms,
+        )
+        ok_c, reason_c = judge_shutdown_boot(
+            serial,
+            0,
+            ms,
+            "x86_64",
+            att,
+            args.max_boot_ms,
+            host_cpu_ms=args.max_cpu_ms + 500,
+            max_cpu_ms=args.max_cpu_ms,
+        )
+        caught = (
+            (not ok_s)
+            and ("idle_shutdown_exceeded_threshold" in reason_s)
+            and (not ok_c)
+            and ("idle_host_cpu_exceeded_threshold" in reason_c)
+        )
+        reason_both = f"{reason_s}; {reason_c}"
     else:
-        caught, reason_s = False, "missing_capture"
+        caught, reason_both = False, "missing_capture"
     emit_event(
         events,
         run_id=run_id,
@@ -426,10 +510,10 @@ def main(argv: list[str] | None = None) -> int:
         step=step,
         embedding="Native",
         isa="x86_64",
-        expected="refused:idle_shutdown_exceeded_threshold",
-        observed=reason_s,
+        expected="refused:idle_shutdown_exceeded_threshold+idle_host_cpu_exceeded_threshold",
+        observed=reason_both,
         status="pass" if caught else "fail",
-        reason="threshold exceedance caught" if caught else f"uncaught:{reason_s}",
+        reason="wall and host-CPU threshold exceedances caught" if caught else f"uncaught:{reason_both}",
         elapsed_ms=0,
         first_divergence=None if caught else "uncaught_threshold",
     )
