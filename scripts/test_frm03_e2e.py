@@ -343,6 +343,7 @@ def main() -> int:
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],
                 "route_lines": res["route_lines"] if div is None else [],
+                "timer_lines": res["timer_lines"] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],

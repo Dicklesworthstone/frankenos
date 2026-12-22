@@ -44,6 +44,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab06 as lab06  # noqa: E402
+from test_frm02_e2e import DEADLINE_LINE, MAX_EARLY_PPM, deadline_lines, judge_deadlines  # noqa: E402
 
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -202,39 +203,10 @@ def validate_timer_trace(
     return True, "ok", obs
 
 
-# What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt
-# may come (`OQ-TIME-01`). An early interrupt must not wake anybody.
-DEADLINES_NS = (6_000_000, 2_000_000, 4_000_000)
-MAX_EARLY_PPM = 5_000
-DEADLINE_LINE = re.compile(
-    r"FOS_TIMER:deadlines arch=(\S+) attempt=(\S+) source=(\w+) "
-    r"wakes=(\d+:\d+:\d+(?:,\d+:\d+:\d+)*) irqs=(\d+) early_ppm=(\d+) ok"
-)
-
-
-def judge_deadlines(arch: str, attempt: str, serial_text: str) -> tuple[str, dict[str, object]]:
-    """Judge the times at which a guest's real timer woke its three deadlines."""
-    lines = [ln.strip() for ln in serial_text.splitlines() if ln.lstrip().startswith("FOS_TIMER:")]
-    obs: dict[str, object] = {"line": lines}
-    if len(lines) != 1:
-        return "DeadlineLineCount", obs
-    match = DEADLINE_LINE.fullmatch(lines[0])
-    if match is None:
-        return "DeadlinesRefused", obs
-    source = {"x86_64": "X86CalibratedLapicAcpiPm", "aarch64": "Arm64GenericTimer"}.get(arch)
-    if match.group(1, 2, 3) != (arch, attempt, source):
-        return "ForeignDeadlines", obs
-    wakes = [tuple(int(n) for n in wake.split(":")) for wake in match[4].split(",")]
-    if sorted((ident, due) for ident, due, _ in wakes) != list(enumerate(DEADLINES_NS)):
-        return "WrongDeadlines", obs
-    if any(at < due for _, due, at in wakes):
-        return "EarlyWake", obs
-    if wakes != sorted(wakes, key=lambda wake: wake[1]) or wakes != sorted(wakes, key=lambda wake: wake[2]):
-        return "WakesOutOfOrder", obs
-    if int(match[5]) < 1 or int(match[6]) > MAX_EARLY_PPM:
-        return "EarlyInterrupt", obs
-    obs["late_ns"] = {ident: at - due for ident, due, at in wakes}
-    return "ok", obs
+def judge_interrupts(arch: str, attempt: str, serial_text: str) -> tuple[str, dict[str, object]]:
+    """The judge of every gated boot, and here the timer must also have interrupted."""
+    reason, obs = judge_deadlines(deadline_lines(serial_text), arch, attempt)
+    return ("NoInterrupt", obs) if reason == "ok" and obs["irqs"] == 0 else (reason, obs)
 
 
 def altered_deadlines(serial_text: str) -> dict[str, str]:
@@ -250,6 +222,7 @@ def altered_deadlines(serial_text: str) -> dict[str, str]:
         "WakesOutOfOrder": line.replace(match[4], ",".join((second, first, third))),
         "WrongDeadlines": line.replace(f",{third}", ""),
         "EarlyInterrupt": line.replace(f"early_ppm={match[6]} ", f"early_ppm={MAX_EARLY_PPM + 1} "),
+        "NoInterrupt": line.replace(f" irqs={match[5]} ", " irqs=0 "),
         "DeadlinesRefused": line.replace(" ok", " fail"),
         "ForeignDeadlines": line.replace(f"attempt={match[2]} ", "attempt=another "),
         "DeadlineLineCount": "",
@@ -1062,7 +1035,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("fos-5530c-x86-deadlines-live", "x86_64"),
                 ("fos-5530c-aarch64-deadlines-live", "aarch64"),
             ):
-                verdicts = {att: judge_deadlines(arch, att, text) for att, text in boots[arch]}
+                verdicts = {att: judge_interrupts(arch, att, text) for att, text in boots[arch]}
                 deadline_cases.append(
                     (
                         case_name, arch, "Native",
@@ -1073,14 +1046,14 @@ def main(argv: list[str] | None = None) -> int:
                 for att, (_, obs) in verdicts.items():
                     print(f"{case_name} {att}: {obs}", file=sys.stderr)
             wrong = {
-                f"{arch}:{expected}": (expected, judge_deadlines(arch, boots[arch][0][0], text)[0])
+                f"{arch}:{expected}": (expected, judge_interrupts(arch, boots[arch][0][0], text)[0])
                 for arch in boots
                 for expected, text in altered_deadlines(boots[arch][0][1]).items()
             }
             deadline_cases.append(
                 (
                     "fos-5530c-neg-altered-deadlines", "x86_64+aarch64", "Static",
-                    {"altered": 14, **{name: expected for name, (expected, _) in wrong.items()}},
+                    {"altered": 16, **{name: expected for name, (expected, _) in wrong.items()}},
                     {"altered": len(wrong), **{name: got for name, (_, got) in wrong.items()}},
                 )
             )

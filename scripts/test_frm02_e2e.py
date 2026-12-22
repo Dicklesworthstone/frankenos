@@ -898,6 +898,7 @@ def run_qemu_case(
                       if ln.lstrip(" \t").startswith("FOS_SVC:")],
         "route_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                         if ln.lstrip(" \t").startswith("FOS_ROUTE:")],
+        "timer_lines": deadline_lines(clean_out),
         "smp": smp_observations(raw_out),
         "console": printed,
         "judged": judged,
@@ -1571,6 +1572,47 @@ def smp_divergence(reports: list[tuple[str, str]], arch: str, attempt: str, argv
     return None
 
 
+# What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt may come
+# (`OQ-TIME-01`). An early interrupt must not wake anybody.
+DEADLINES_NS = (6_000_000, 2_000_000, 4_000_000)
+MAX_EARLY_PPM = 5_000
+DEADLINE_LINE = re.compile(
+    r"FOS_TIMER:deadlines arch=(\S+) attempt=(\S+) source=(\w+) "
+    r"wakes=(\d+:\d+:\d+(?:,\d+:\d+:\d+)*) irqs=(\d+) early_ppm=(\d+) tries=([1-8]) ok"
+)
+
+
+def deadline_lines(serial: str) -> list[str]:
+    return [ln.removesuffix("\r").strip(" \t") for ln in serial.split("\n")
+            if ln.lstrip(" \t").startswith("FOS_TIMER:")]
+
+
+def judge_deadlines(lines: list[str], arch: str, attempt: str) -> tuple[str, dict[str, object]]:
+    """Judge the times at which a guest's real timer woke its three deadlines. `irqs=0` is no
+    defect: a host that stops the guest for 6 ms lets every deadline pass before it is armed."""
+    obs: dict[str, object] = {"line": lines}
+    if len(lines) != 1:
+        return "DeadlineLineCount", obs
+    match = DEADLINE_LINE.fullmatch(lines[0])
+    if match is None:
+        return "DeadlinesRefused", obs
+    source = {"x86_64": "X86CalibratedLapicAcpiPm", "aarch64": "Arm64GenericTimer"}.get(arch)
+    if match.group(1, 2, 3) != (arch, attempt, source):
+        return "ForeignDeadlines", obs
+    wakes = [tuple(int(n) for n in wake.split(":")) for wake in match[4].split(",")]
+    if sorted((ident, due) for ident, due, _ in wakes) != list(enumerate(DEADLINES_NS)):
+        return "WrongDeadlines", obs
+    if any(at < due for _, due, at in wakes):
+        return "EarlyWake", obs
+    if wakes != sorted(wakes, key=lambda wake: wake[1]) or wakes != sorted(wakes, key=lambda wake: wake[2]):
+        return "WakesOutOfOrder", obs
+    if int(match[6]) > MAX_EARLY_PPM:
+        return "EarlyInterrupt", obs
+    obs["irqs"], obs["tries"] = int(match[5]), int(match[7])
+    obs["late_ns"] = {ident: at - due for ident, due, at in wakes}
+    return "ok", obs
+
+
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
                     inventory: tuple[str, ...] | None = None,
                     disk_read: tuple | None = None) -> str | None:
@@ -1624,6 +1666,9 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                            or pair_divergence([], res.get("route_lines", []), arch, attempt, mode)))
             if problem:
                 return problem
+        timed, seen = judge_deadlines(res.get("timer_lines", []), arch, attempt)
+        if timed != "ok":
+            return f"timer deadlines: {timed} in {seen['line']}"
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
     if res.get("svc_lines"):
         return "supervision record in an unsupervised boot"
@@ -1972,6 +2017,7 @@ def main() -> int:
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],
                 "route_lines": res["route_lines"] if div is None else [],
+                "timer_lines": res["timer_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),

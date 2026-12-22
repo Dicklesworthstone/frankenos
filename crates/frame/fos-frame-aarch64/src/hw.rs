@@ -3224,7 +3224,7 @@ fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
 
 use fos_frame_api::Provenance;
 use fos_frame_api::time::{
-    BOOT_DELAYS_NS, MonotonicClock, OneShot, TimeError, fire_deadlines, write_deadlines,
+    BOOT_DELAYS_NS, Interrupt, MonotonicClock, OneShot, TimeError, fire_deadlines, write_deadlines,
 };
 
 /// The EL1 physical timer, timed on the counter it compares with (`fos-5530c`).
@@ -3232,14 +3232,14 @@ struct BootOneShot(MonotonicClock);
 
 impl OneShot for BootOneShot {
     fn now(&mut self) -> Result<u64, TimeError> {
-        let (_, count) = timer_state();
+        let (_, _, count) = timer_state();
         self.0.sample(0, count).map(|time| time.ns)
     }
 
     /// The interrupt stays pending while IRQs are masked, so the counter is
     /// read before the handler runs. The boot's own count of interrupts does
     /// not include it.
-    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+    fn fire(&mut self, delay_ns: u64) -> Result<Interrupt, TimeError> {
         let ticks = self.0.ns_to_timer_ticks_ceil(delay_ns)?;
         if ticks > i32::MAX as u64 {
             return Err(TimeError::TimeOutOfRange);
@@ -3247,10 +3247,10 @@ impl OneShot for BootOneShot {
         let before = TIMER_IRQ_COUNT.load(Ordering::Acquire);
         set_tick(Some(ticks));
         let seen = (0..20_000_000).find_map(|_| {
-            let (control, count) = timer_state();
-            BootTimer::pending(control).then_some(count)
+            let (control, compare, count) = timer_state();
+            BootTimer::pending(control).then_some((compare, count))
         });
-        let Some(seen) = seen else {
+        let Some((compare, seen)) = seen else {
             set_tick(None);
             return Err(TimeError::OneShotFault("not_pending"));
         };
@@ -3267,21 +3267,26 @@ impl OneShot for BootOneShot {
         BootTimer::check_irq(before, TIMER_IRQ_COUNT.load(Ordering::Acquire))
             .map_err(|_| TimeError::OneShotFault("irqs"))?;
         TIMER_IRQ_COUNT.store(before, Ordering::Release);
-        self.0.sample(0, seen).map(|time| time.ns)
+        Ok(Interrupt {
+            set_ns: self.0.ticks_to_ns(compare)?,
+            seen_ns: self.0.sample(0, seen)?.ns,
+        })
     }
 }
 
-/// CNTP_CTL_EL0, and then the counter.
+/// CNTP_CTL_EL0 and CNTP_CVAL_EL0, and then the counter. The timer asks for its
+/// interrupt once the counter has reached the compare value.
 #[allow(unsafe_code)]
-fn timer_state() -> (u64, u64) {
-    let (control, count): (u64, u64);
-    // SAFETY: Both registers are readable at EL1 and reading them has no side
-    // effect. The ISB between them keeps the count from being the older one.
+fn timer_state() -> (u64, u64, u64) {
+    let (control, compare, count): (u64, u64, u64);
+    // SAFETY: The three registers are readable at EL1 and reading them has no side
+    // effect. The ISB before the last keeps the count from being the oldest one.
     unsafe {
-        asm!("isb", "mrs {}, cntp_ctl_el0", "isb", "mrs {}, cntpct_el0",
-            out(reg) control, out(reg) count, options(nomem, nostack, preserves_flags));
+        asm!("isb", "mrs {}, cntp_ctl_el0", "mrs {}, cntp_cval_el0", "isb", "mrs {}, cntpct_el0",
+            out(reg) control, out(reg) compare, out(reg) count,
+            options(nomem, nostack, preserves_flags));
     }
-    (control, count)
+    (control, compare, count)
 }
 
 /// Let a pending interrupt in, with IRQs masked before and after.
@@ -3300,8 +3305,8 @@ fn take_pending_irq() {
 }
 
 /// Arm deadlines out of order on the real timer and print when each one woke
-/// (`fos-5530c`). The boot goes on either way: `scripts/test_frm06_e2e.py`
-/// judges the line.
+/// (`fos-5530c`). The boot goes on either way: `judge_deadlines` in
+/// `scripts/test_frm02_e2e.py` judges the line.
 #[inline(never)]
 fn check_deadlines(attempt: &str, frequency_hz: u64) {
     let clock = BootTimer::clock(frequency_hz, Provenance::Native);

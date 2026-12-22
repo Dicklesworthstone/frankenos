@@ -88,6 +88,13 @@ pub struct CalibrationSample {
 }
 
 impl CalibrationSample {
+    /// Whether this sample gives the local timer a higher rate than `other`
+    /// does. Both count on the same reference.
+    pub fn is_faster_than(&self, other: &Self) -> bool {
+        u128::from(self.local_ticks) * u128::from(other.ref_ticks)
+            > u128::from(other.local_ticks) * u128::from(self.ref_ticks)
+    }
+
     /// Compute calibrated local frequency in Hz using exact 128-bit integer arithmetic.
     pub fn compute_local_hz(&self) -> Result<u64, TimeError> {
         if self.ref_ticks == 0 || self.ref_hz == 0 || self.local_ticks == 0 {
@@ -787,15 +794,32 @@ impl TimerWheel {
     }
 }
 
+/// One interrupt of a [`OneShot`], in nanoseconds of the reference clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupt {
+    /// When the timer was set to go off, by its own count and rate. A busy host
+    /// hands an interrupt over late and so hides that it was asked for too early.
+    /// It cannot move this.
+    pub set_ns: u64,
+    /// The clock as read at once when the interrupt was there.
+    pub seen_ns: u64,
+}
+
 /// A one-shot timer in hardware and the clock it is timed on (`fos-5530c`).
 pub trait OneShot {
     /// The reference clock.
     fn now(&mut self) -> Result<u64, TimeError>;
 
     /// Ask for one interrupt after `delay_ns`, which is not zero, and take it.
-    /// Return the clock as read at once when the interrupt was there. Refuse
-    /// anything but one delivery.
-    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError>;
+    /// Refuse anything but one delivery.
+    fn fire(&mut self, delay_ns: u64) -> Result<Interrupt, TimeError>;
+
+    /// Whether an interrupt since the last question showed that the rate of
+    /// the timer had been measured too low. The timer has the better rate now.
+    /// A rate that was not measured cannot be corrected.
+    fn corrected(&mut self) -> bool {
+        false
+    }
 }
 
 /// One wake of [`fire_deadlines`]. The times count from its start.
@@ -815,6 +839,8 @@ pub struct DeadlineRun<const N: usize> {
     pub irqs: usize,
     /// How early the worst interrupt came, in ppm of the delay to its deadline.
     pub early_ppm: u64,
+    /// The runs it took until the rate of the timer was right, at most eight.
+    pub tries: u32,
 }
 
 impl<const N: usize> core::fmt::Display for DeadlineRun<N> {
@@ -824,7 +850,11 @@ impl<const N: usize> core::fmt::Display for DeadlineRun<N> {
             write!(f, "{mark}{}:{}:{}", wake.id, wake.due_ns, wake.at_ns)?;
             mark = ",";
         }
-        write!(f, " irqs={} early_ppm={}", self.irqs, self.early_ppm)
+        write!(
+            f,
+            " irqs={} early_ppm={} tries={}",
+            self.irqs, self.early_ppm, self.tries
+        )
     }
 }
 
@@ -832,7 +862,26 @@ impl<const N: usize> core::fmt::Display for DeadlineRun<N> {
 /// wait for each. The wheel says which is next. An interrupt before its
 /// deadline wakes nobody: the timer is armed again for the rest, at most eight
 /// times per deadline.
+///
+/// If an interrupt came more than [`MAX_EARLY_PPM`] early and that corrected
+/// the rate of the timer, all of it runs once more. A timer that is early at
+/// the right rate too stays early in every run.
 pub fn fire_deadlines<const N: usize>(
+    hw: &mut impl OneShot,
+    source: ClockSource,
+    provenance: Provenance,
+    delays_ns: [u64; N],
+) -> Result<DeadlineRun<N>, TimeError> {
+    let mut run = fire_once(hw, source, provenance, delays_ns)?;
+    while run.early_ppm > MAX_EARLY_PPM && run.tries < 8 && hw.corrected() {
+        let tries = run.tries + 1;
+        run = fire_once(hw, source, provenance, delays_ns)?;
+        run.tries = tries;
+    }
+    Ok(run)
+}
+
+fn fire_once<const N: usize>(
     hw: &mut impl OneShot,
     source: ClockSource,
     provenance: Provenance,
@@ -849,6 +898,7 @@ pub fn fire_deadlines<const N: usize>(
         wakes: [Wake::default(); N],
         irqs: 0,
         early_ppm: 0,
+        tries: 1,
     };
     for wake in &mut run.wakes {
         let mut now = hw.now()?;
@@ -861,12 +911,13 @@ pub fn fire_deadlines<const N: usize>(
             if run.irqs == N * 8 {
                 return Err(TimeError::OneShotFault("early"));
             }
-            now = hw.fire(due - now)?;
+            let interrupt = hw.fire(due - now)?;
             run.irqs += 1;
+            now = interrupt.seen_ns;
+            let early = due.saturating_sub(now.min(interrupt.set_ns));
+            let ppm = (u128::from(early) * 1_000_000).div_ceil(u128::from(delay)) as u64;
+            run.early_ppm = run.early_ppm.max(ppm);
             if now < due {
-                let early = u128::from(due - now) * 1_000_000;
-                let ppm = early.div_ceil(u128::from(delay)) as u64;
-                run.early_ppm = run.early_ppm.max(ppm);
                 now = hw.now()?;
             }
             fire = timer.advance_clock(now);

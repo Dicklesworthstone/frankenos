@@ -1013,6 +1013,28 @@ class Lab06UnitTests(unittest.TestCase):
         twelve_cpus = "FOS_SMP:start arch=x86_64 attempt=one listed=12 started=11 online=12 ok"
         smp_good = [("FOS_BOOT:timer", one_cpu)]
         smp_numa = [("FOS_BOOT:timer", twelve_cpus)]
+        # fos-n9k1f: every passing boot reports once when its real timer woke three deadlines.
+        timer_good = ["FOS_TIMER:deadlines arch=x86_64 attempt=one source=X86CalibratedLapicAcpiPm "
+                      "wakes=1:2000000:2000400,2:4000000:4000300,0:6000000:6000200 irqs=3 early_ppm=12 tries=1 ok"]
+        arm_timer = [timer_good[0].replace("x86_64", "aarch64").replace("X86CalibratedLapicAcpiPm", "Arm64GenericTimer")]
+        self.assertEqual(x86.deadline_lines(f"noise {timer_good[0]}\n {timer_good[0]}\r\n"), timer_good)
+
+        def wrong_timers(good: str, other: str) -> tuple[tuple[list[str], str], ...]:
+            first, second, third = "1:2000000:2000400", "2:4000000:4000300", "0:6000000:6000200"
+            return tuple((lines, f"timer deadlines: {reason} in {lines}") for lines, reason in (
+                ([], "DeadlineLineCount"),
+                ([good, good], "DeadlineLineCount"),
+                ([good.replace(" ok", " fail")], "DeadlinesRefused"),
+                ([good.replace(" tries=1", " tries=9")], "DeadlinesRefused"),
+                ([good.partition("source=")[0] + "reason=not_pending fail"], "DeadlinesRefused"),
+                ([good.replace("attempt=one", "attempt=old")], "ForeignDeadlines"),
+                ([other], "ForeignDeadlines"),
+                ([good.replace("," + third, "")], "WrongDeadlines"),
+                ([good.replace(first, "1:2000000:1999999")], "EarlyWake"),
+                ([good.replace(f"{first},{second}", f"{second},{first}")], "WakesOutOfOrder"),
+                ([good.replace(second, "2:4000000:6000300")], "WakesOutOfOrder"),
+                ([good.replace("early_ppm=12", "early_ppm=5001")], "EarlyInterrupt"),
+            ))
         timer = "FOS_BOOT:timer arch=x86_64 attempt=one"
         ready = "FOS_BOOT:ready arch=x86_64 attempt=one"
         stream = f"noise {one_cpu}\n{timer}\r\n {one_cpu}\r\n{ready}\n"
@@ -1027,8 +1049,9 @@ class Lab06UnitTests(unittest.TestCase):
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
                   proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None,
-                  route: list[str] | None = None) -> str | None:
+                  route: list[str] | None = None, timer: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
+                          timer_lines=timer_good if timer is None else timer,
                           svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
                           route_lines=[] if route is None else route,
                           acpi_lines=acpi_good if acpi is None else acpi,
@@ -1205,6 +1228,12 @@ class Lab06UnitTests(unittest.TestCase):
                     [kill.replace(":kill", ":exit"), *proc_good], [kill + " extra", *proc_good]):
             self.assertEqual(judge(good, proc=bad, mode="restart"), "loaded program line missing, repeated or different")
         self.assertEqual(judge(good, proc=[kill, *proc_good]), "loaded program line missing, repeated or different")
+        for lines, problem in wrong_timers(timer_good[0], arm_timer[0]):
+            self.assertEqual(judge(good, timer=lines), problem)
+            self.assertEqual(judge(good, proc=[kill, *proc_good], mode="restart", timer=lines), problem)
+        # A host that stopped the guest for 6 ms leaves nothing to arm. That is no defect of the guest.
+        for fine in ("irqs=0 early_ppm=0 tries=1", "irqs=3 early_ppm=5000 tries=8"):
+            self.assertIsNone(judge(good, timer=[timer_good[0].replace("irqs=3 early_ppm=12 tries=1", fine)]))
         # fos-lsuqz: a Linux boot says so in both lines, and no other boot does.
         # fos-1njuo: its pages are the native program's, as none of its mmap pool is mapped yet; on aarch64
         # one more holds its signal trampoline.
@@ -1781,7 +1810,7 @@ class Lab06UnitTests(unittest.TestCase):
         ):
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           judged=dict(verdict="passed", stages_passed=[]), argv=arm_argv, smp=arm_smp,
-                          topology_lines=arm_topo,
+                          topology_lines=arm_topo, timer_lines=arm_timer if arch == "aarch64" else timer_good,
                           proc_lines=[f"FOS_PROC:exit arch={arch} attempt=one {x86.LOADED_FACTS}"],
                           console=b"BdsDxe: starting Boot0001\r\n" + x86.console_line(arch, "one"))
             self.assertEqual(arm.case_divergence(result, arch, "one", "pass", (), inventory, (sector, volume, part))
@@ -1796,9 +1825,12 @@ class Lab06UnitTests(unittest.TestCase):
                                              (sector, volume, part)), "ACPI platform line on aarch64")
         # FRM.07 on virt: one start of every processor the case configured, just after the timer
         # stage, under aarch64's own name.
-        stray = dict(stray, acpi_lines=[], smp=arm_smp)
+        stray = dict(stray, acpi_lines=[], smp=arm_smp, timer_lines=arm_timer)
         self.assertIsNone(arm.case_divergence(stray, "aarch64", "one", "pass", (), arm.VIRT_INVENTORY,
                                               (sector, volume, part)))
+        for lines, problem in wrong_timers(arm_timer[0], timer_good[0]):
+            self.assertEqual(arm.case_divergence(dict(stray, timer_lines=lines), "aarch64", "one", "pass", (),
+                                                 arm.VIRT_INVENTORY, (sector, volume, part)), problem)
         for proc in ([], [stray["proc_lines"][0].replace("arch=aarch64", "arch=x86_64")],
                      [stray["proc_lines"][0].replace("status=0", "status=1")]):
             self.assertEqual(arm.case_divergence(dict(stray, proc_lines=proc), "aarch64", "one", "pass", (),

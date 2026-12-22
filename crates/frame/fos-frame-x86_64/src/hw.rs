@@ -3940,22 +3940,26 @@ impl LoadedRun {
 }
 
 use fos_frame_api::time::{
-    BOOT_DELAYS_NS, CalibrationSample, MonotonicClock, OneShot, TimeError, fire_deadlines,
-    write_deadlines,
+    BOOT_DELAYS_NS, CalibrationSample, Interrupt, MonotonicClock, OneShot, TimeError,
+    fire_deadlines, write_deadlines,
 };
 
 /// The x2APIC one-shot timer at the rate the ACPI PM timer gives it, timed on
 /// the PM timer (`fos-5530c`).
 struct BootOneShot {
     clock: PmClock,
+    /// The interrupt that took the least time per tick so far.
+    best: CalibrationSample,
     timer: MonotonicClock,
+    corrected: bool,
 }
 
 impl BootOneShot {
     const PROBE: u32 = 200_000;
 
-    /// A look that comes late makes a probe longer, never shorter. The
-    /// shortest of a few is the nearest to the rate of the timer.
+    /// The host can make a probe longer, never shorter. The shortest of a few
+    /// is the nearest to the rate of the timer. A busy host delays them all,
+    /// and then [`Self::fire`] corrects the rate.
     fn start(cfg: &HandoffConfig<'_>) -> Result<Self, TimeError> {
         let mut clock = PmClock::start(cfg).ok_or(TimeError::NoTrustedClockSource)?;
         let first = Self::read(&mut clock)?;
@@ -3969,14 +3973,25 @@ impl BootOneShot {
                 break;
             }
         }
-        let passed = u128::from(shortest) * u128::from(smp::PM_HZ);
-        let sample = CalibrationSample {
-            ref_ticks: passed.div_ceil(1_000_000_000) as u64,
+        let best = Self::sample(Self::PROBE, shortest);
+        let timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(best))?;
+        Ok(Self {
+            clock,
+            best,
+            timer,
+            corrected: false,
+        })
+    }
+
+    /// The most PM timer ticks that `count` ticks can have taken, if the
+    /// interrupt was there after `passed_ns`. Two reads can miss one.
+    fn sample(count: u32, passed_ns: u64) -> CalibrationSample {
+        let passed = u128::from(passed_ns) * u128::from(smp::PM_HZ);
+        CalibrationSample {
+            ref_ticks: passed.div_ceil(1_000_000_000) as u64 + 1,
             ref_hz: smp::PM_HZ,
-            local_ticks: u64::from(Self::PROBE),
-        };
-        let timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(sample))?;
-        Ok(Self { clock, timer })
+            local_ticks: u64::from(count),
+        }
     }
 
     fn read(clock: &mut PmClock) -> Result<u64, TimeError> {
@@ -4010,10 +4025,25 @@ impl OneShot for BootOneShot {
         Self::read(&mut self.clock)
     }
 
-    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+    fn fire(&mut self, delay_ns: u64) -> Result<Interrupt, TimeError> {
         let count = self.timer.ns_to_timer_ticks_ceil(delay_ns)?;
         let count = u32::try_from(count).map_err(|_| TimeError::TimeOutOfRange)?;
-        Self::take(&mut self.clock, count)
+        let start = Self::read(&mut self.clock)?;
+        let set_ns = start + self.timer.timer_ticks_to_ns(u64::from(count))?;
+        let end = Self::take(&mut self.clock, count)?;
+        let sample = Self::sample(count, end - start);
+        if sample.is_faster_than(&self.best) {
+            self.timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(sample))?;
+            (self.best, self.corrected) = (sample, true);
+        }
+        Ok(Interrupt {
+            set_ns,
+            seen_ns: end,
+        })
+    }
+
+    fn corrected(&mut self) -> bool {
+        core::mem::take(&mut self.corrected)
     }
 }
 
@@ -4029,8 +4059,8 @@ fn take_pending_irq() {
 }
 
 /// Arm deadlines out of order on the real timer and print when each one woke
-/// (`fos-5530c`). The boot goes on either way: `scripts/test_frm06_e2e.py`
-/// judges the line.
+/// (`fos-5530c`). The boot goes on either way: `judge_deadlines` in
+/// `scripts/test_frm02_e2e.py` judges the line.
 #[inline(never)]
 fn check_deadlines(cfg: &HandoffConfig<'_>) {
     let run = BootOneShot::start(cfg).and_then(|mut hw| {

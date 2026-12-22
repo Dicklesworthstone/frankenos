@@ -10,8 +10,8 @@ use fos_frame_api::mm::{
 };
 use fos_frame_api::time::{
     BOOT_DELAYS_NS, BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineRun,
-    DeadlineTimer, IrqController, IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock, OneShot,
-    TimeError, TimeOracle, TimeOracleFault, TimerWheel, WrappingClock, fire_deadlines,
+    DeadlineTimer, Interrupt, IrqController, IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock,
+    OneShot, TimeError, TimeOracle, TimeOracleFault, TimerWheel, WrappingClock, fire_deadlines,
     write_deadlines,
 };
 use fos_frame_api::trap::{
@@ -1268,6 +1268,9 @@ struct SimOneShot {
     stall_ns: u64,
     asked: Vec<u64>,
     broken: bool,
+    /// What an early interrupt leaves of `fast_ppm`, if it corrects the rate.
+    learns: Option<u64>,
+    corrected: bool,
 }
 
 impl SimOneShot {
@@ -1280,6 +1283,8 @@ impl SimOneShot {
             stall_ns,
             asked: Vec::new(),
             broken: false,
+            learns: None,
+            corrected: false,
         }
     }
 }
@@ -1289,17 +1294,25 @@ impl OneShot for SimOneShot {
         Ok(self.now_ns)
     }
 
-    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+    fn fire(&mut self, delay_ns: u64) -> Result<Interrupt, TimeError> {
         assert_ne!(delay_ns, 0);
         if self.broken {
             return Err(TimeError::OneShotFault("not_pending"));
         }
         self.asked.push(delay_ns);
         self.now_ns += delay_ns - delay_ns * self.fast_ppm / 1_000_000;
+        let set_ns = self.now_ns;
         self.now_ns += std::mem::take(&mut self.stall_ns);
-        let seen = self.now_ns;
+        let seen_ns = self.now_ns;
         self.now_ns += Self::LATENCY_NS;
-        Ok(seen)
+        if let Some(left) = self.learns.filter(|_| self.fast_ppm > 0) {
+            (self.fast_ppm, self.corrected) = (left, true);
+        }
+        Ok(Interrupt { set_ns, seen_ns })
+    }
+
+    fn corrected(&mut self) -> bool {
+        std::mem::take(&mut self.corrected)
     }
 }
 
@@ -1334,7 +1347,7 @@ fn fos_5530c_deadlines_wake_in_order_and_never_early() {
     assert_eq!(
         line(seen),
         "FOS_TIMER:deadlines arch=x86_64 attempt=a source=Simulated \
-         wakes=1:2000000:2000000,2:4000000:4000000,0:6000000:6000000 irqs=3 early_ppm=0 ok\n"
+         wakes=1:2000000:2000000,2:4000000:4000000,0:6000000:6000000 irqs=3 early_ppm=0 tries=1 ok\n"
     );
 
     // One percent fast: the first interrupts are early, by more than the 5,000 ppm that
@@ -1346,11 +1359,36 @@ fn fos_5530c_deadlines_wake_in_order_and_never_early() {
     assert!(irqs > 3, "{:?}", fast.asked);
     assert_eq!(fast.asked[1], 20_000 - SimOneShot::LATENCY_NS);
     let judged = |fast_ppm| line(run(&mut SimOneShot::new(fast_ppm, 0)));
-    assert!(judged(10_000).ends_with(" early_ppm=10000 fail\n"));
-    assert!(judged(5_000).ends_with(" early_ppm=5000 ok\n"));
+    assert!(judged(10_000).ends_with(" early_ppm=10000 tries=1 fail\n"));
+    assert!(judged(5_000).ends_with(" early_ppm=5000 tries=1 ok\n"));
+
+    // The rate was measured on a busy host and is 15 percent off (`fos-n9k1f`). The first
+    // interrupt shows it, and the second run is right. A timer that is still one percent fast
+    // at its best rate is refused after eight.
+    let learning = |fast_ppm, left| {
+        let mut hw = SimOneShot::new(fast_ppm, 0);
+        hw.learns = Some(left);
+        line(run(&mut hw))
+    };
+    assert!(learning(150_000, 0).ends_with(" irqs=3 early_ppm=0 tries=2 ok\n"));
+    assert!(learning(150_000, 10_000).ends_with(" early_ppm=10000 tries=8 fail\n"));
+    assert!(learning(5_000, 0).ends_with(" early_ppm=5000 tries=1 ok\n"));
+
+    let sample = |local_ticks, ref_ticks| CalibrationSample {
+        ref_ticks,
+        ref_hz: 3_579_545,
+        local_ticks,
+    };
+    let shortest = sample(200_000, 13_000);
+    assert!(sample(125_000, 7_200).is_faster_than(&shortest));
+    assert!(!sample(125_000, 9_000).is_faster_than(&shortest));
+    assert!(!shortest.is_faster_than(&shortest));
 
     // The host stops the guest until all three are due. One interrupt, three wakes, in order.
     assert_eq!(ids(&mut SimOneShot::new(0, 9_000_000)), ([1, 2, 0], 1, 0));
+    // The same host does not hide that the timer was set one percent too early (`fos-n9k1f`).
+    let hidden = run(&mut SimOneShot::new(10_000, 9_000_000));
+    assert!(line(hidden).ends_with(" irqs=1 early_ppm=10000 tries=1 fail\n"));
 
     // A timer that always fires at once does not keep the processor for ever.
     let mut stuck = SimOneShot::new(1_000_000, 0);
