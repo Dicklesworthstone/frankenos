@@ -39,6 +39,19 @@ This specification covers work item `STA.01` (`fos-k1tm3` and `fos-gmu0o.5`, fir
 * `RegionBudgetExhausted` / `ReserveExhausted`: Ordinary callers cannot draw from the containment reserve; reserve exhaustion fails closed.
 * `BootJournalMismatch`: Warm boot-journal head mismatch or collision with cold head fails anchor verification.
 
+### The hosted plane's plain logs (`fos-zckc7.8`)
+
+`witness.log`, `secrets-witness.log` and `identity-witness.log` are plain hash-chained logs, one record on each line. A record is acknowledged after its line is written and synced. Opening a log to add records settles its end first, under the profile lock:
+
+* A last line without its newline was never acknowledged. The plane copies it to `<log>.cut` (offset, BLAKE3, hex), cuts it off, and records `log.cut` in `witness.log`. On a full disk the copy can fail. The cut happens anyway, and the plane shows it in the `logs` part of `plane.doctor` until it can be recorded. If the plane also stops before that, nothing is left of the line.
+* A complete last line stays, also when its writer died before it answered. It is written again in its place and synced, because after a failed sync the next one can succeed without the lost data.
+* If the end cannot be settled, reads work and changes return `CHANGES_REFUSED`. The next request tries again.
+* Everything else that does not fit the chain is damage and is refused with `ChainTampered`, before anything is written. **This includes a last line that has its newline but is damaged inside**, which a power cut can cause. It cannot be told apart from tampering.
+* An append that fails is cut off again, so an error means "not recorded". If that fails too, the reply is `OUTCOME_UNKNOWN`, and the next request settles which it was. `RECORDED_VIEW_NOT_UPDATED` means that the record is in the log and only `atlas.view` is behind.
+* Commands that only read take the profile lock, ignore an unfinished last line and leave the log as it is. `doctor` takes no lock and reports the unfinished line.
+
+**These logs do not use the MMR form of `fos-gmu0o.5`.** That form also notices whole records missing from the end, but only while its three side files exist. Whoever can delete records can delete those files as well, and what remains is a valid plain log. So it would cover accidental loss of synced records only, for a second sync on each append. A crash between two of its steps can also leave a log that does not open. A log cannot prove its own length: that needs a head stored elsewhere, which `witnessd` gets from the boot journal (`STA.12`). Decide again then.
+
 ## Nerve interface
 
 `STA.01` G1 readiness exercises the core no-std engine directly through the `fos-nucleus-region sta01 <case>` harness (`scripts/test_sta01_e2e.py`) and hosted on-disk Sync durability through `hosted-plane witness-bench` prior to `witnessd` service packaging at G2 (`STA.12`). Every operation maps deterministically to the Nerve append, query, checkpoint, and recovery contracts in Appendix D.

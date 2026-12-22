@@ -3,7 +3,8 @@
 
 use crate::json::JsonValue;
 use crate::witness::{
-    GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+    DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+    disk,
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
@@ -448,6 +449,7 @@ impl HostedAtlas {
         let mut encoded = self.to_query_json().to_canonical_string();
         encoded.push('\n');
         let write_res = (|| -> Result<(), PlaneError> {
+            disk(DiskStep::View).map_err(|e| PlaneError::Io(e.to_string()))?;
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)

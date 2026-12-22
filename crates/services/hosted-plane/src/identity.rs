@@ -774,6 +774,10 @@ impl IdentityAuthority {
         &self.witness
     }
 
+    pub(crate) fn witness_mut(&mut self) -> &mut HostedWitness {
+        &mut self.witness
+    }
+
     /// Observe independent session/key/Witness sink state (`fos-tlkc3`).
     pub fn observe_identity_sink(&self) -> IdentitySinkObservation {
         let revoked_keys = self.keys.values().filter(|k| k.revoked).count();

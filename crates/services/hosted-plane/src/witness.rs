@@ -5,7 +5,7 @@ use crate::json::{JsonValue, parse_json};
 use depotd::{blake3, blake3_hex};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -50,6 +50,15 @@ pub enum PlaneError {
     ProfileBusy(String),
     /// Another server serves this profile.
     ServerRunning(String),
+    /// A log cannot take a record now. Nothing was done.
+    ChangesRefused(String),
+    /// The record may or may not be in the log. The next request settles it.
+    OutcomeUnknown(String),
+    /// The change is in the log, but the saved view does not show it yet.
+    RecordedOnly {
+        seq: u64,
+        reason: String,
+    },
     Depot(String),
     Io(String),
 }
@@ -1136,6 +1145,189 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
+/// The steps at which a disk fails. Unit tests make one of them fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiskStep {
+    Write,
+    Sync,
+    Cut,
+    SyncDir,
+    View,
+}
+
+#[cfg(not(test))]
+pub(crate) fn disk(_: DiskStep) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) use settle_tests::disk;
+
+fn write_line(file: &mut File, line: &[u8]) -> io::Result<()> {
+    // A full disk takes the first part of a line.
+    disk(DiskStep::Write).or_else(|e| file.write_all(&line[..line.len() / 2]).and(Err(e)))?;
+    file.write_all(line)
+}
+
+fn sync_file(file: &File) -> io::Result<()> {
+    disk(DiskStep::Sync)?;
+    file.sync_all()
+}
+
+/// Remove what follows `end`, so that it was never recorded.
+fn cut_back(file: &File, end: u64) -> io::Result<()> {
+    disk(DiskStep::Cut)?;
+    file.set_len(end)?;
+    sync_file(file)
+}
+
+/// Make the end of a log certain (`fos-zckc7.8`): `last_line` ends at `end`, and
+/// nothing follows. That line is written again, because after a failed sync the
+/// next one can succeed without the lost data.
+fn settle_end(log_path: &Path, end: u64, last_line: &[u8]) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(end == 0)
+        .truncate(false)
+        .mode(0o600)
+        .open(log_path)?;
+    let len = file.metadata()?.len();
+    if len < end {
+        return Err(io::Error::other(format!("only {len} of {end} bytes left")));
+    }
+    if len > end {
+        cut_back(&file, end)?;
+    }
+    disk(DiskStep::Write)?;
+    file.write_all_at(last_line, end - last_line.len() as u64)?;
+    sync_file(&file)?;
+    if end == 0
+        && let Some(dir) = log_path.parent()
+    {
+        disk(DiskStep::SyncDir)?;
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
+    match fs::read(log_path) {
+        Ok(raw) => Ok(raw),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(PlaneError::Io(e.to_string())),
+    }
+}
+
+/// Everything up to the last newline. A writer that died in the middle of a
+/// line had not told anybody that the line is recorded.
+fn whole_lines(raw: &[u8]) -> &[u8] {
+    &raw[..raw.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1)]
+}
+
+fn last_line(whole: &[u8]) -> &[u8] {
+    let body = whole.strip_suffix(b"\n").unwrap_or(whole);
+    &whole[body
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1)..]
+}
+
+/// An unfinished last line that was cut from a log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutLine {
+    /// The log's name in the profile.
+    pub log: String,
+    pub offset: u64,
+    pub bytes: u64,
+    pub blake3: String,
+    /// The bytes are in the file `<log>.cut`.
+    pub copied: bool,
+    /// The cut is in the Witness log.
+    pub recorded: bool,
+}
+
+impl CutLine {
+    /// Copy the line, if the disk takes it. The cut does not depend on that.
+    fn copy(jail: &ProfileJail, log: &str, offset: usize, line: &[u8]) -> Self {
+        let blake3 = blake3_hex(line);
+        let hex: String = line.iter().map(|b| format!("{b:02x}")).collect();
+        let entry = JsonValue::obj(vec![
+            ("offset", JsonValue::Int(offset as i64)),
+            ("blake3", JsonValue::str_val(&blake3)),
+            ("hex", JsonValue::str_val(&hex)),
+        ]);
+        // The newline in front keeps a copy apart from an earlier, torn one.
+        let entry = format!("\n{}\n", entry.to_canonical_string());
+        let copy = |side: PathBuf| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&side)?;
+            write_line(&mut file, entry.as_bytes())?;
+            sync_file(&file)?;
+            sync_parent_dir(&side);
+            Ok(())
+        };
+        let side = jail.resolve_rel(&format!("{log}.cut"));
+        Self {
+            log: log.to_string(),
+            offset: offset as u64,
+            bytes: line.len() as u64,
+            blake3,
+            copied: side.is_ok_and(|side| copy(side).is_ok()),
+            recorded: false,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("log.cut")),
+            ("log", JsonValue::str_val(&self.log)),
+            ("offset", JsonValue::Int(self.offset as i64)),
+            ("bytes", JsonValue::Int(self.bytes as i64)),
+            ("blake3", JsonValue::str_val(&self.blake3)),
+            ("copied", JsonValue::Bool(self.copied)),
+        ])
+    }
+
+    /// The operation id of the record about this cut.
+    pub(crate) fn op_id(&self) -> String {
+        format!("log.cut:{}:{}:{}", self.log, self.offset, self.blake3)
+    }
+}
+
+/// A cut whose sync failed is found again, or it took effect all the same. So
+/// each one is kept, and kept once.
+pub(crate) fn keep_cut(cuts: &mut Vec<CutLine>, cut: CutLine) {
+    if cuts.iter().all(|known| known.op_id() != cut.op_id()) {
+        cuts.push(cut);
+    }
+}
+
+/// Settle a journal of another store, which checks the lines itself. The caller
+/// holds the profile lock.
+pub(crate) fn settle_journal(
+    jail: &ProfileJail,
+    log: &str,
+    cuts: &mut Vec<CutLine>,
+) -> Result<(), PlaneError> {
+    let path = jail.resolve_rel(log)?;
+    let raw = read_log(&path)?;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let whole = whole_lines(&raw);
+    if whole.len() < raw.len() {
+        keep_cut(
+            cuts,
+            CutLine::copy(jail, log, whole.len(), &raw[whole.len()..]),
+        );
+    }
+    settle_end(&path, whole.len() as u64, last_line(whole))
+        .map_err(|e| PlaneError::Io(format!("{log}: {e}")))
+}
+
 /// Recorded recovery event during hosted Witness reopen (`fos-gmu0o.5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedRecoveryEvent {
@@ -1164,6 +1356,9 @@ pub struct HostedWitness {
     records: Vec<WitnessRecord>,
     // Bytes that `records` occupy in the log.
     log_bytes: u64,
+    // Why the end of the log is not certain. Until it is, no record is added.
+    unsettled: Option<String>,
+    cut: Option<CutLine>,
     stream_id: u64,
     mmr_enabled: bool,
     mmr_frontier: Option<HostedMmrFrontier>,
@@ -1173,6 +1368,9 @@ pub struct HostedWitness {
 }
 
 impl HostedWitness {
+    /// Open a log to add records. The caller holds the profile lock. This cuts
+    /// off an unfinished last line. If the disk refuses that, or anything else
+    /// that makes the end certain, the log can be read and `append` refuses.
     pub fn open(jail: &ProfileJail, filename: &str) -> Result<Self, PlaneError> {
         Self::open_internal(jail, filename, None)
     }
@@ -1212,43 +1410,35 @@ impl HostedWitness {
         let any_sidecar = has_frontier || has_slot0 || has_slot1;
 
         if !any_sidecar {
-            let (records, log_bytes) = Self::verify_path(&log_path)?;
+            // Damage is refused before anything is written.
+            let raw = read_log(&log_path)?;
+            let whole = whole_lines(&raw);
+            let records = Self::verify_lines(whole)?;
             let (head_seq, head_hash) = match records.last() {
                 Some(last) => (last.seq, last.record_hash.clone()),
                 None => (0, GENESIS_HASH.to_string()),
             };
-            // Brand-new empty stream with MMR requested -> enable MMR cleanly.
-            if let Some(sid) = requested_stream
-                && records.is_empty()
-            {
-                return Ok(Self {
-                    log_path,
-                    head_seq,
-                    head_hash,
-                    records,
-                    log_bytes,
-                    stream_id: sid,
-                    mmr_enabled: true,
-                    mmr_frontier: Some(HostedMmrFrontier::empty(sid)),
-                    commit_slot_gen: 0,
-                    recovery_events: Vec::new(),
-                    recovered_torn_tail_bytes: 0,
-                });
-            }
-            // Legacy pre-MMR log (or ordinary `open` on empty log): zero fabricated root.
-            return Ok(Self {
+            // A new empty stream with MMR requested enables MMR cleanly. A legacy pre-MMR
+            // log (or an ordinary `open` on an empty log) gets no fabricated root.
+            let new_stream = requested_stream.filter(|_| records.is_empty());
+            let mut log = Self {
                 log_path,
                 head_seq,
                 head_hash,
                 records,
-                log_bytes,
+                log_bytes: whole.len() as u64,
+                unsettled: Some("not settled yet".into()),
+                cut: (whole.len() < raw.len())
+                    .then(|| CutLine::copy(jail, filename, whole.len(), &raw[whole.len()..])),
                 stream_id: requested_stream.unwrap_or(DEFAULT_HOSTED_STREAM_ID),
-                mmr_enabled: false,
-                mmr_frontier: None,
+                mmr_enabled: new_stream.is_some(),
+                mmr_frontier: new_stream.map(HostedMmrFrontier::empty),
                 commit_slot_gen: 0,
                 recovery_events: Vec::new(),
                 recovered_torn_tail_bytes: 0,
-            });
+            };
+            log.settle();
+            return Ok(log);
         }
 
         // MMR sidecars exist: BOTH alternating commitment slots AND the frontier sidecar MUST exist.
@@ -1419,6 +1609,8 @@ impl HostedWitness {
             head_hash,
             records,
             log_bytes,
+            unsettled: None,
+            cut: None,
             stream_id: disk_frontier.stream_id,
             mmr_enabled: true,
             mmr_frontier: Some(recomputed_full),
@@ -1567,18 +1759,56 @@ impl HostedWitness {
         Ok((records, valid_end as u64, 0))
     }
 
+    /// The records of a log that stays as it is. An unfinished last line is
+    /// ignored, since nobody was told that it is recorded.
     pub fn verify_and_read_all(
         jail: &ProfileJail,
         filename: &str,
     ) -> Result<Vec<WitnessRecord>, PlaneError> {
         let log_path = jail.resolve_rel(filename)?;
-        Ok(Self::verify_path(&log_path)?.0)
+        Self::verify_lines(whole_lines(&read_log(&log_path)?))
     }
 
-    /// Whether another writer appended since this instance last read or wrote.
+    /// Try again to make the end of the log certain. What this instance does
+    /// not know goes away, so nobody else may have relied on it.
+    pub(crate) fn settle(&mut self) {
+        if self.unsettled.is_none() {
+            return;
+        }
+        let mut last = String::new();
+        if let Some(rec) = self.records.last() {
+            last = rec.to_json().to_canonical_string();
+            last.push('\n');
+        }
+        self.unsettled = settle_end(&self.log_path, self.log_bytes, last.as_bytes())
+            .err()
+            .map(|e| e.to_string());
+    }
+
+    /// Why `append` refuses, if it does.
+    pub(crate) fn unsettled(&self) -> Option<&str> {
+        self.unsettled.as_deref()
+    }
+
+    pub(crate) fn require_settled(&self) -> Result<(), PlaneError> {
+        self.unsettled.as_ref().map_or(Ok(()), |reason| {
+            Err(PlaneError::ChangesRefused(format!(
+                "the end of {} is not certain: {reason}",
+                self.log_path.display()
+            )))
+        })
+    }
+
+    /// The unfinished line that `open` cut off. It is handed over once.
+    pub(crate) fn take_cut(&mut self) -> Option<CutLine> {
+        self.cut.take()
+    }
+
+    /// Whether the log has to be opened again, because another writer appended
+    /// since this instance last read or wrote, or because its end is uncertain.
     /// A shorter log or a different last record is damage. Damage further back
     /// is found by the next full read. The caller keeps other writers out.
-    pub(crate) fn has_new_records(&self) -> Result<bool, PlaneError> {
+    pub(crate) fn must_reload(&self) -> Result<bool, PlaneError> {
         let len = match fs::metadata(&self.log_path) {
             Ok(meta) => meta.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -1604,23 +1834,15 @@ impl HostedWitness {
                 )));
             }
         }
-        Ok(len > self.log_bytes)
+        Ok(self.unsettled.is_some() || len > self.log_bytes)
     }
 
-    /// The records of a whole and unbroken log, and the bytes they occupy.
-    fn verify_path(log_path: &Path) -> Result<(Vec<WitnessRecord>, u64), PlaneError> {
-        let raw = match fs::read_to_string(log_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
-            Err(e) => return Err(PlaneError::Io(e.to_string())),
-        };
-        if raw.is_empty() {
-            return Ok((Vec::new(), 0));
-        }
-        let Some(body) = raw.strip_suffix('\n') else {
-            return Err(PlaneError::ChainTampered(
-                "unterminated trailing witness record".into(),
-            ));
+    /// The records of an unbroken chain of whole lines.
+    fn verify_lines(whole: &[u8]) -> Result<Vec<WitnessRecord>, PlaneError> {
+        let text = std::str::from_utf8(whole)
+            .map_err(|e| PlaneError::ChainTampered(format!("non-utf8 witness log: {e}")))?;
+        let Some(body) = text.strip_suffix('\n') else {
+            return Ok(Vec::new());
         };
         let mut records = Vec::new();
         let mut expected_seq = 1u64;
@@ -1668,7 +1890,7 @@ impl HostedWitness {
                 .ok_or_else(|| PlaneError::ChainTampered("sequence overflow".into()))?;
             records.push(rec);
         }
-        Ok((records, raw.len() as u64))
+        Ok(records)
     }
 
     pub fn append(
@@ -1692,6 +1914,7 @@ impl HostedWitness {
                 "op_id and principal must be non-empty and NUL-free".into(),
             ));
         }
+        self.require_settled()?;
         let seq = self
             .head_seq
             .checked_add(1)
@@ -1710,23 +1933,28 @@ impl HostedWitness {
         };
         let mut line = rec.to_json().to_canonical_string();
         line.push('\n');
-        let created = !self.log_path.exists();
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&self.log_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            file.write_all(line.as_bytes())
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+        let not_recorded = |e: io::Error| PlaneError::Io(format!("not recorded: {e}"));
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&self.log_path)
+            .map_err(not_recorded)?;
+        let len = file.metadata().map_err(not_recorded)?.len();
+        if len != self.log_bytes {
+            return Err(PlaneError::ChainTampered(format!(
+                "not recorded: the log has {len} bytes, {} known. {TWO_WRITERS}",
+                self.log_bytes
+            )));
         }
-        if created
-            && let Some(parent) = self.log_path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
+        if let Err(e) = write_line(&mut file, line.as_bytes()).and_then(|()| sync_file(&file)) {
+            // Callers stop at an error, so it has to mean "not recorded".
+            return Err(match cut_back(&file, self.log_bytes) {
+                Ok(()) => not_recorded(e),
+                Err(cut) => {
+                    let reason = format!("{e}. Cutting the line off failed too: {cut}");
+                    self.unsettled = Some(reason.clone());
+                    PlaneError::OutcomeUnknown(reason)
+                }
+            });
         }
         self.head_seq = seq;
         self.head_hash = rec.record_hash.clone();
@@ -1767,6 +1995,7 @@ impl HostedWitness {
                 "MMR commitments are not enabled on this legacy witness log".into(),
             ));
         }
+        self.require_settled()?;
         if entries.is_empty() {
             return Err(PlaneError::InvalidInput(
                 "append_batch_sync_with_mmr requires at least one record".into(),
@@ -2084,4 +2313,126 @@ pub fn bench_hosted_witness_sync(
         embedding: "Hosted",
         linux_ratio_claimed: false,
     })
+}
+
+#[cfg(test)]
+pub(crate) mod settle_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Each planned step fails once, in this order.
+    pub(crate) fn fail(plan: &[DiskStep]) {
+        PLAN.set(plan.to_vec());
+    }
+
+    pub(crate) fn disk(step: DiskStep) -> io::Result<()> {
+        PLAN.with_borrow_mut(|plan| {
+            if plan.first() != Some(&step) {
+                return Ok(());
+            }
+            plan.remove(0);
+            Err(io::Error::other(format!("injected: {step:?}")))
+        })
+    }
+
+    pub(crate) fn profile(name: &str) -> (PathBuf, ProfileJail) {
+        let root = std::env::temp_dir().join(format!("settle-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let jail = ProfileJail::open(&root).unwrap();
+        (root, jail)
+    }
+
+    pub(crate) fn add(log: &mut HostedWitness, op_id: &str) -> Result<u64, PlaneError> {
+        let note = JsonValue::obj(vec![("note", JsonValue::str_val("žluťoučký kůň"))]);
+        log.append(op_id, "a", WitnessKind::SessionEvent, note)
+            .map(|rec| rec.seq)
+    }
+
+    /// Every step of creating a log, of an append, and of the repair after it
+    /// fails once. An error means "not recorded", or the next opening decides.
+    /// The numbers have no gap, and a restart accepts the log.
+    #[test]
+    fn fos_zckc7_8_a_log_goes_on_after_each_step_fails() {
+        use DiskStep::{Cut, Sync, SyncDir, Write};
+        let (root, jail) = profile("steps");
+        let open = || HostedWitness::open(&jail, "w.log").unwrap();
+        for step in [Write, Sync, SyncDir] {
+            fail(&[step]);
+            let mut log = open();
+            assert!(log.unsettled().unwrap().contains("injected"), "{step:?}");
+            assert!(matches!(
+                add(&mut log, "early"),
+                Err(PlaneError::ChangesRefused(_))
+            ));
+        }
+        let mut log = open();
+        let mut count = 0;
+        // The steps that fail, whether that leaves the outcome open, and
+        // whether the record is in the log in the end.
+        let cases: [(&[DiskStep], bool, bool); 6] = [
+            (&[Write], false, false),
+            (&[Sync], false, false),
+            (&[Write, Cut], true, false),
+            (&[Write, Sync], true, false),
+            (&[Sync, Sync], true, false),
+            (&[Sync, Cut], true, true),
+        ];
+        for (plan, open_outcome, recorded) in cases {
+            count += 1;
+            assert_eq!(add(&mut log, "good").unwrap(), count);
+            fail(plan);
+            let error = add(&mut log, "failing").unwrap_err();
+            if open_outcome {
+                assert!(matches!(error, PlaneError::OutcomeUnknown(_)), "{plan:?}");
+                assert!(matches!(
+                    add(&mut log, "too early"),
+                    Err(PlaneError::ChangesRefused(_))
+                ));
+                assert!(log.must_reload().unwrap());
+                log = open();
+            } else {
+                assert!(matches!(error, PlaneError::Io(_)), "{plan:?}: {error}");
+                assert!(!log.must_reload().unwrap());
+            }
+            count += u64::from(recorded);
+            assert_eq!(log.unsettled(), None);
+            assert_eq!(log.head_seq(), count, "{plan:?}");
+        }
+        // Cutting off an unfinished line fails, or only the copy of the line.
+        let cases: [(&[DiskStep], bool, bool); 5] = [
+            (&[Write], false, true),
+            (&[Sync], false, true),
+            (&[Cut], true, false),
+            (&[Write, Write], false, false),
+            (&[Sync, Sync], false, false),
+        ];
+        for (plan, copied, settled) in cases {
+            let torn = &"{\"torn\":\"ž".as_bytes()[..10];
+            assert!(std::str::from_utf8(torn).is_err());
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(log.log_path())
+                .unwrap();
+            file.write_all(torn).unwrap();
+            assert!(log.must_reload().unwrap());
+            fail(plan);
+            log = open();
+            let cut = log.take_cut().unwrap();
+            assert_eq!((cut.bytes, cut.blake3), (10, blake3_hex(torn)));
+            assert_eq!(cut.copied, copied, "{plan:?}");
+            assert_eq!(log.unsettled().is_none(), settled, "{plan:?}");
+            assert_eq!(log.head_seq(), count);
+            log.settle();
+            count += 1;
+            assert_eq!(add(&mut log, "after").unwrap(), count);
+        }
+        assert_eq!(open().records(), log.records());
+        let read = HostedWitness::verify_and_read_all(&jail, "w.log").unwrap();
+        assert_eq!(read, log.records());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -33,14 +33,15 @@ use crate::secrets::{
     BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
     SimulatedSealPolicy, VaultRole,
 };
-use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::witness::{CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, keep_cut};
 use crate::workflow::{
     EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
-    WorkspaceProjection, live_swarm, lock_server, lock_stores, query_workspace_records,
-    swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
-    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork,
-    workspace_fork_edit, workspace_idem_compact, workspace_lease_acquire, workspace_lease_list,
-    workspace_lease_release, workspace_promote, workspace_situation, workspace_undo,
+    WorkspaceProjection, depot_not_writable, live_swarm, lock_server, lock_stores, open_depot,
+    query_workspace_records, record_cut, swarm_receipt, wait_for_stores, workspace_budget_carve,
+    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
+    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
+    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
+    workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -176,6 +177,12 @@ pub struct HostedState {
     mcp_channels: mcp::Channels,
     // Held while a server uses this state, so that no second one starts.
     serving: Option<WorkspaceLock>,
+    // Why Depot is open for reading only, until a change can open it again.
+    depot_refused: Option<String>,
+    // Why the saved view is behind the one in memory.
+    view_unsaved: Option<String>,
+    // The unfinished lines that were cut from the logs.
+    cuts: Vec<CutLine>,
 }
 
 impl Drop for HostedState {
@@ -205,13 +212,23 @@ impl HostedState {
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
     ) -> Result<Self, PlaneError> {
-        let witness = HostedWitness::open(&jail, WITNESS_FILE)?;
-        let depot_dir = jail.resolve_rel("depot")?;
-        let depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
-        let atlas = HostedAtlas::rebuild_from_witness(&jail, WITNESS_FILE, ATLAS_FILE)?;
+        let mut cuts = Vec::new();
+        let mut open_log = |name: &str| -> Result<HostedWitness, PlaneError> {
+            let mut log = HostedWitness::open(&jail, name)?;
+            cuts.extend(log.take_cut());
+            Ok(log)
+        };
+        let mut witness = open_log(WITNESS_FILE)?;
+        let vault_witness = open_log("secrets-witness.log")?;
+        let id_witness = open_log("identity-witness.log")?;
+        let (depot, depot_refused) = open_depot(&jail, &mut cuts)?;
+        // Before the view and the counters are read from the log.
+        for cut in &mut cuts {
+            cut.recorded = record_cut(&mut witness, cut).is_ok();
+        }
+        let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
         let mut approvals = ApprovalBroker::new();
         approvals.register_neutral_spawner("init.supervisor");
-        let vault_witness = HostedWitness::open(&jail, "secrets-witness.log")?;
         let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
             .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
         let seal_policy = SimulatedSealPolicy {
@@ -229,7 +246,6 @@ impl HostedState {
         let config = ConfigTransactor::new(ConfigTransactor::default_system_schema());
         let mut graph = SystemGraph::new();
         graph.add_node("init.supervisor", "public", "hosted-plane-supervisor");
-        let id_witness = HostedWitness::open(&jail, "identity-witness.log")?;
         let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
         let exposure_ledger = BudgetLedger::new(1000, 100, 50)
             .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
@@ -265,9 +281,22 @@ impl HostedState {
             live_capture_seq: 1,
             mcp_channels: mcp::Channels::default(),
             serving: None,
+            depot_refused,
+            view_unsaved: None,
+            cuts,
         };
         state.advance_counters();
-        Ok(state)
+        // A full disk can refuse the save. The view in memory is complete.
+        match state.save_view() {
+            Ok(()) | Err(PlaneError::Io(_)) => Ok(state),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn save_view(&mut self) -> Result<(), PlaneError> {
+        let saved = self.atlas.persist(&self.jail, ATLAS_FILE);
+        self.view_unsaved = saved.as_ref().err().map(ToString::to_string);
+        saved
     }
 
     /// The next numbers follow everything in the log, also what others wrote.
@@ -285,29 +314,91 @@ impl HostedState {
     /// Catch up with other processes. The caller holds the profile lock, so the
     /// answer stays true until the request is finished.
     fn refresh(&mut self) -> Result<(), PlaneError> {
-        if self.witness.has_new_records()? {
+        // The view can also miss a record that was appended here.
+        if self.witness.must_reload()? || self.atlas.applied_seq != self.witness.head_seq() {
             self.reload_log()?;
+        } else if self.view_unsaved.is_some() {
+            let _ = self.save_view();
         }
+        // Only this server writes to these two, and it told nobody that a line
+        // is recorded whose end it could not settle. So that line can go.
+        self.vault.witness_mut().settle();
+        self.identity.witness_mut().settle();
         let behind = self.depot.behind_journals();
         if behind.map_err(|e| PlaneError::Depot(e.to_string()))? {
             self.reload_depot()?;
         }
+        // A cut that the disk refuses to record now is kept for the next request.
+        let _ = self.record_cuts();
         Ok(())
     }
 
     fn reload_log(&mut self) -> Result<(), PlaneError> {
-        let witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
-        self.atlas = HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE)?;
+        let mut witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
+        if let Some(cut) = witness.take_cut() {
+            keep_cut(&mut self.cuts, cut);
+        }
+        self.atlas = HostedAtlas::rebuild_from_records(witness.records())?;
         self.witness = witness;
         self.advance_counters();
+        let _ = self.save_view();
         Ok(())
     }
 
     fn reload_depot(&mut self) -> Result<(), PlaneError> {
-        let depot_dir = self.jail.resolve_rel("depot")?;
-        self.depot =
-            Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
+        (self.depot, self.depot_refused) = open_depot(&self.jail, &mut self.cuts)?;
         Ok(())
+    }
+
+    /// Depot has to be open for changes, and the log has to take the record
+    /// about them, before anything is stored.
+    fn prepare_depot_change(&mut self) -> Result<(), PlaneError> {
+        self.witness.require_settled()?;
+        if self.depot_refused.is_some() {
+            self.reload_depot()?;
+        }
+        self.depot_refused
+            .as_ref()
+            .map_or(Ok(()), |reason| Err(depot_not_writable(reason)))
+    }
+
+    /// Say in the log which lines were cut.
+    fn record_cuts(&mut self) -> Result<(), PlaneError> {
+        while let Some(at) = self.cuts.iter().position(|cut| !cut.recorded) {
+            // An earlier try whose outcome was unknown can be in the log.
+            let op_id = self.cuts[at].op_id();
+            if !self.witness.records().iter().any(|r| r.op_id == op_id) {
+                let rec = record_cut(&mut self.witness, &self.cuts[at])?;
+                self.atlas.apply(&rec)?;
+                let _ = self.save_view();
+            }
+            self.cuts[at].recorded = true;
+        }
+        Ok(())
+    }
+
+    /// What the logs of this profile refuse now, and what was cut from them.
+    pub fn logs_json(&self) -> JsonValue {
+        let refusals = [
+            (WITNESS_FILE, self.witness.unsettled()),
+            ("secrets-witness.log", self.vault.witness().unsettled()),
+            ("identity-witness.log", self.identity.witness().unsettled()),
+            ("depot", self.depot_refused.as_deref()),
+            (ATLAS_FILE, self.view_unsaved.as_deref()),
+        ];
+        let refusals = refusals.into_iter().filter_map(|(store, reason)| {
+            Some(JsonValue::obj(vec![
+                ("store", JsonValue::str_val(store)),
+                ("reason", JsonValue::str_val(reason?)),
+            ]))
+        });
+        JsonValue::obj(vec![
+            ("not_writable", JsonValue::Array(refusals.collect())),
+            (
+                "cut_lines",
+                JsonValue::Array(self.cuts.iter().map(CutLine::to_json).collect()),
+            ),
+        ])
     }
 
     fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
@@ -399,10 +490,39 @@ impl HostedState {
                 )));
             }
         }
+        self.record_cuts()?;
         let rec = self.witness.append(op_id, principal, kind, payload)?;
-        self.atlas.apply(&rec)?;
-        self.atlas.persist(&self.jail, ATLAS_FILE)?;
+        let shown = self.atlas.apply(&rec).and_then(|()| self.save_view());
+        shown.map_err(|e| PlaneError::RecordedOnly {
+            seq: rec.seq,
+            reason: e.to_string(),
+        })?;
         Ok(rec.seq)
+    }
+
+    /// The reply to a change whose record failed. It tells the caller whether
+    /// the record is in the log.
+    fn record_error(
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        e: &PlaneError,
+    ) -> JsonValue {
+        let failure = WorkflowError::from_plane(e.clone());
+        let code = match e {
+            PlaneError::ChangesRefused(_)
+            | PlaneError::OutcomeUnknown(_)
+            | PlaneError::RecordedOnly { .. } => failure.code,
+            _ => "WITNESS_ERROR",
+        };
+        Self::err_envelope(
+            request_id,
+            posture,
+            surface,
+            code,
+            &failure.message,
+            failure.details,
+        )
     }
 
     fn validate_posture_claim(args: &JsonValue) -> Result<(), PlaneError> {
@@ -599,14 +719,9 @@ impl HostedState {
                             ("witness_seq", JsonValue::Int(seq as i64)),
                         ]),
                     )),
-                    Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
-                    )),
+                    Err(e) => {
+                        DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e))
+                    }
                 }
             }
             "depot.publish" => {
@@ -622,6 +737,11 @@ impl HostedState {
                     .get("content")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("frankenos-hosted-artifact");
+                if let Err(e) = self.prepare_depot_change() {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
                 let put_res = self.depot.put(
                     domain,
                     ObjectKind::Blob,
@@ -682,14 +802,9 @@ impl HostedState {
                             ("witness_seq", JsonValue::Int(seq as i64)),
                         ]),
                     )),
-                    Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
-                    )),
+                    Err(e) => {
+                        DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e))
+                    }
                 }
             }
             "lease.acquire" => {
@@ -722,13 +837,8 @@ impl HostedState {
                         WitnessKind::LeaseConflict,
                         conflict_payload,
                     ) {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            "WITNESS_ERROR",
-                            &e.to_string(),
-                            JsonValue::Null,
+                        return DispatchOutcome::Reply(Self::record_error(
+                            request_id, posture, surface, &e,
                         ));
                     }
                     return DispatchOutcome::Reply(Self::err_envelope(
@@ -756,13 +866,8 @@ impl HostedState {
                         ("path", JsonValue::str_val(&path)),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 if self.faults.interrupt_after_intent_op.as_deref() == Some(op_id) {
@@ -789,13 +894,8 @@ impl HostedState {
                     WitnessKind::LeaseAcquire,
                     lease_payload,
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 let receipt = JsonValue::obj(vec![
@@ -814,13 +914,8 @@ impl HostedState {
                         ("receipt", receipt.clone()),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 if self.faults.interrupt_after_commit_op.as_deref() == Some(op_id) {
@@ -895,13 +990,8 @@ impl HostedState {
                         WitnessKind::MailAck,
                         JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg.message_id))]),
                     ) {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            "WITNESS_ERROR",
-                            &e.to_string(),
-                            JsonValue::Null,
+                        return DispatchOutcome::Reply(Self::record_error(
+                            request_id, posture, surface, &e,
                         ));
                     }
                     return DispatchOutcome::Reply(Self::ok_envelope(
@@ -935,13 +1025,8 @@ impl HostedState {
                         ("idempotency_key", JsonValue::str_val(&idem)),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 if self.faults.interrupt_after_intent_op.as_deref() == Some(op_id) {
@@ -961,13 +1046,8 @@ impl HostedState {
                         ("idempotency_key", JsonValue::str_val(&idem)),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 if let Err(e) = self.record_and_apply(
@@ -982,13 +1062,8 @@ impl HostedState {
                         ("body_digest", JsonValue::str_val(&body_digest)),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 self.protected_bodies.insert(message_id.clone(), body);
@@ -1011,13 +1086,8 @@ impl HostedState {
                         ("receipt", receipt.clone()),
                     ]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
 
@@ -1036,13 +1106,8 @@ impl HostedState {
                     WitnessKind::MailAck,
                     JsonValue::obj(vec![("message_id", JsonValue::str_val(&message_id))]),
                 ) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "WITNESS_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
                     ));
                 }
                 DispatchOutcome::Reply(Self::ok_envelope(
@@ -1078,11 +1143,14 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                match HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE) {
+                let records = HostedWitness::verify_and_read_all(&self.jail, WITNESS_FILE);
+                match records.and_then(|records| HostedAtlas::rebuild_from_records(&records)) {
                     Ok(rebuilt) => {
                         let matched = rebuilt.cut_digest == self.atlas.cut_digest
                             && rebuilt.applied_seq == self.atlas.applied_seq;
                         self.atlas = rebuilt;
+                        // A full disk is no damage. The next request saves it.
+                        let _ = self.save_view();
                         DispatchOutcome::Reply(Self::ok_envelope(
                             request_id,
                             posture,
@@ -1240,7 +1308,7 @@ impl HostedState {
                                 .and_then(|r| r.get("swarm_run_id"))
                                 .and_then(JsonValue::as_str)
                                 .and_then(|id| {
-                                    swarm_receipt(&self.witness, principal, id, None)
+                                    swarm_receipt(self.witness.records(), principal, id, None)
                                         .ok()
                                         .flatten()
                                 })
@@ -2115,6 +2183,9 @@ impl HostedState {
             })
             .collect();
 
+        if let Err(e) = self.prepare_depot_change() {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
+        }
         let offer = match self
             .depot
             .import_oci_layers(domain, &layer_refs, op_id, principal)
@@ -2220,14 +2291,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -2499,14 +2563,7 @@ impl HostedState {
                 ("zone_rel", JsonValue::str_val(&zone_rel)),
             ]),
         ) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
 
         // Stage into a fresh sibling directory first and atomically swap into `zone_dir`
@@ -2750,14 +2807,7 @@ impl HostedState {
                     JsonValue::Object(fields),
                 ))
             }
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -3305,14 +3355,7 @@ impl HostedState {
                 ("generation", JsonValue::Int(i64::from(generation))),
             ]),
         ) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
 
         let (child, pid, svc_sock, token_digest) =
@@ -3401,14 +3444,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -3550,14 +3586,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -3593,14 +3622,7 @@ impl HostedState {
                 ("service", JsonValue::str_val(name)),
             ]),
         ) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
 
         // Non-overlapping restart (`FOS-INV-04`): kill & reap old OS process AND revoke
@@ -3754,14 +3776,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -4269,14 +4284,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -4473,14 +4481,7 @@ impl HostedState {
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
-            Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            )),
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
 
@@ -5320,6 +5321,7 @@ impl HostedState {
                     "revoked_service_tokens",
                     JsonValue::Int(self.revoked_service_tokens.len() as i64),
                 ),
+                ("logs", self.logs_json()),
                 ("findings", JsonValue::Array(findings)),
             ]),
         ))
@@ -9054,6 +9056,10 @@ impl HostedServer {
         // into place to eliminate the bind-then-chmod permission window.
         let seq = NEXT_BUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = jail.resolve_rel(&format!(".s{seq}"))?;
+        // A server that was killed here left them behind. Only one server at a
+        // time gets this far, so they are not in use.
+        let _ = fs::remove_file(stage_dir.join("s"));
+        let _ = fs::remove_dir(&stage_dir);
         DirBuilder::new()
             .mode(0o700)
             .create(&stage_dir)
@@ -9657,6 +9663,260 @@ mod one_writer_tests {
         assert!(start.elapsed() >= limit);
         drop(stuck);
         wait_for_stores(&jail, limit).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+    use crate::witness::DiskStep::{Cut, Sync, View, Write};
+    use crate::witness::settle_tests::{add, fail, profile};
+    use crate::workflow::workspace_lease_list;
+
+    const PINS: &str = "depot/pin_wal.log";
+    const ROOTS: &str = "depot/roots.log";
+    const LOGS: [&str; 5] = [
+        WITNESS_FILE,
+        "secrets-witness.log",
+        "identity-witness.log",
+        PINS,
+        ROOTS,
+    ];
+
+    fn request(state: &mut HostedState, op_id: &str, method: &str) -> JsonValue {
+        let args = JsonValue::obj(vec![
+            ("root_name", JsonValue::str_val(op_id)),
+            ("content", JsonValue::str_val(op_id)),
+        ]);
+        match state.dispatch_method("fos", "r", "a", true, op_id, method, &args) {
+            DispatchOutcome::Reply(reply) => reply,
+            DispatchOutcome::DropConnection => panic!("no reply to {op_id}"),
+        }
+    }
+
+    fn code(reply: &JsonValue) -> &str {
+        let error = reply.get("error").and_then(|e| e.get("code"));
+        error.and_then(JsonValue::as_str).unwrap_or("ok")
+    }
+
+    fn refusals(state: &mut HostedState) -> Vec<String> {
+        let doctor = request(state, "doctor", "plane.doctor");
+        let logs = doctor.get("data").and_then(|d| d.get("logs"));
+        let Some(JsonValue::Array(refusals)) = logs.and_then(|l| l.get("not_writable")) else {
+            panic!("{doctor:?}");
+        };
+        let store = |r: &JsonValue| r.get("store").and_then(JsonValue::as_str).map(String::from);
+        refusals.iter().filter_map(store).collect()
+    }
+
+    fn cut_logs(state: &HostedState) -> Vec<&str> {
+        let events = state.witness.records().iter().map(|r| &r.payload);
+        events
+            .filter(|p| p.get("event").and_then(JsonValue::as_str) == Some("log.cut"))
+            .filter_map(|p| p.get("log").and_then(JsonValue::as_str))
+            .collect()
+    }
+
+    /// The five logs are cut at every byte of their last lines. The plane
+    /// starts each time with every earlier record. Damage is refused as before.
+    #[test]
+    fn fos_zckc7_8_the_plane_starts_after_a_crash_inside_any_last_line() {
+        let (root, jail) = profile("crash");
+        let mut state = HostedState::open(jail.clone()).unwrap();
+        assert_eq!(code(&request(&mut state, "one", "depot.publish")), "ok");
+        assert_eq!(code(&request(&mut state, "two", "depot.publish")), "ok");
+        for op_id in ["x1", "x2"] {
+            add(&mut state.witness, op_id).unwrap();
+            add(state.vault.witness_mut(), op_id).unwrap();
+            add(state.identity.witness_mut(), op_id).unwrap();
+        }
+        drop(state);
+        let whole = LOGS.map(|log| fs::read(root.join(log)).unwrap());
+        let last_start = |log: &[u8]| {
+            let body = &log[..log.len() - 1];
+            body.iter().rposition(|b| *b == b'\n').unwrap() + 1
+        };
+        // A crash inside the line about root two comes before its publication
+        // is marked as done in the other journal.
+        let mut inside_publication = whole.clone();
+        let done = last_start(&inside_publication[3]);
+        let line = String::from_utf8(inside_publication[3].split_off(done)).unwrap();
+        assert!(line.contains("TRANSFER"), "{line}");
+
+        let mut starts = 0;
+        for (logs, torn) in [
+            (&inside_publication, [0, 1, 2, 4].as_slice()),
+            (&whole, &[3]),
+        ] {
+            let longest = torn
+                .iter()
+                .map(|&at| logs[at].len() - last_start(&logs[at]));
+            for lost in 1..=longest.max().unwrap() {
+                let mut kept = logs.clone();
+                let mut unfinished = Vec::new();
+                for &at in torn {
+                    let start = last_start(&logs[at]);
+                    let end = (logs[at].len() - lost.min(logs[at].len())).max(start);
+                    if end > start {
+                        unfinished.push((LOGS[at], start, logs[at][start..end].to_vec()));
+                    }
+                    kept[at].truncate(end);
+                }
+                for (log, bytes) in LOGS.iter().zip(&kept) {
+                    fs::write(root.join(log), bytes).unwrap();
+                }
+                let mut state = HostedState::open(jail.clone()).unwrap();
+                starts += 1;
+                let mut reported = cut_logs(&state);
+                reported.sort_unstable();
+                let mut expected: Vec<&str> = unfinished.iter().map(|(log, ..)| *log).collect();
+                expected.sort_unstable();
+                assert_eq!(reported, expected, "{lost} bytes lost");
+                for (cut, (log, start, bytes)) in state.cuts.iter().zip(&unfinished) {
+                    assert_eq!((cut.log.as_str(), cut.offset), (*log, *start as u64));
+                    assert_eq!(cut.blake3, blake3_hex(bytes));
+                    assert!(cut.copied && cut.recorded);
+                    let side = fs::read_to_string(root.join(format!("{log}.cut"))).unwrap();
+                    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    assert!(side.contains(&format!("\"hex\":\"{hex}\"")), "{log} {lost}");
+                }
+                for (at, log) in LOGS.iter().enumerate() {
+                    let start = if torn.contains(&at) {
+                        last_start(&logs[at])
+                    } else {
+                        logs[at].len()
+                    };
+                    let now = fs::read(root.join(log)).unwrap();
+                    assert_eq!(now[..start], logs[at][..start], "{log} {lost}");
+                }
+                let roots = state.depot.list_roots("hosted_mvp");
+                assert!(roots.iter().any(|root| root.root_name == "one"));
+                assert_eq!(refusals(&mut state), Vec::<String>::new());
+            }
+        }
+        println!("{starts} starts on logs that were cut inside their last lines");
+        assert!(starts > 300);
+
+        // A root that is missing although its publication is marked as done, and
+        // a changed byte before an unfinished last line, are damage.
+        for damaged in 0..=LOGS.len() {
+            let mut logs = whole.clone();
+            if let Some(log) = logs.get_mut(damaged) {
+                let at = log.len() - 1;
+                log.truncate(at);
+                log[20] ^= 1;
+            } else {
+                let start = last_start(&logs[4]);
+                logs[4].truncate(start + 9);
+            }
+            for (log, bytes) in LOGS.iter().zip(&logs) {
+                fs::write(root.join(log), bytes).unwrap();
+            }
+            assert!(HostedState::open(jail.clone()).is_err(), "{damaged}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The server goes on without a restart after each kind of failure, and
+    /// each reply says whether the change is in the log.
+    #[test]
+    fn fos_zckc7_8_each_reply_says_whether_the_change_is_recorded() {
+        let (root, jail) = profile("replies");
+        let mut state = HostedState::open(jail.clone()).unwrap();
+        let recorded = |reply: &JsonValue| {
+            let details = reply.get("error").and_then(|e| e.get("details")).cloned();
+            details.and_then(|d| d.get("recorded").cloned())
+        };
+        let in_log = |state: &HostedState, op_id: &str| {
+            let read = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+            assert_eq!(read, state.witness.records());
+            read.iter().any(|rec| rec.op_id == op_id)
+        };
+
+        // Not recorded.
+        fail(&[Write]);
+        let reply = request(&mut state, "s1", "session.register");
+        assert_eq!(code(&reply), "WITNESS_ERROR");
+        assert!(!in_log(&state, "s1"));
+        assert_eq!(code(&request(&mut state, "s1", "session.register")), "ok");
+
+        // Unknown. Until the log is settled, only reads are answered.
+        fail(&[Sync, Cut]);
+        let reply = request(&mut state, "s2", "session.register");
+        assert_eq!(code(&reply), "OUTCOME_UNKNOWN");
+        assert_eq!(recorded(&reply), Some(JsonValue::Null));
+        fail(&[Write]);
+        let reply = request(&mut state, "s3", "session.register");
+        assert_eq!(code(&reply), "CHANGES_REFUSED");
+        assert_eq!(recorded(&reply), Some(JsonValue::Bool(false)));
+        fail(&[Write]);
+        assert_eq!(code(&request(&mut state, "q1", "atlas.query")), "ok");
+        fail(&[Write]);
+        assert_eq!(refusals(&mut state), [WITNESS_FILE]);
+        assert_eq!(code(&request(&mut state, "s3", "session.register")), "ok");
+        assert!(in_log(&state, "s2") && in_log(&state, "s3"));
+        assert_eq!(refusals(&mut state), Vec::<String>::new());
+
+        // Recorded, but the view cannot be saved.
+        let view = root.join(ATLAS_FILE);
+        let before = fs::read(&view).unwrap();
+        fail(&[View, View]);
+        let reply = request(&mut state, "s4", "session.register");
+        assert_eq!(code(&reply), "RECORDED_VIEW_NOT_UPDATED");
+        assert_eq!(recorded(&reply), Some(JsonValue::Bool(true)));
+        assert!(in_log(&state, "s4"));
+        assert_eq!(refusals(&mut state), [ATLAS_FILE]);
+        assert_eq!(fs::read(&view).unwrap(), before);
+        assert_eq!(refusals(&mut state), Vec::<String>::new());
+        assert_ne!(fs::read(&view).unwrap(), before);
+
+        // Depot takes no opening record. The first change that finds the disk
+        // working again opens it as usual.
+        fail(&[Write]);
+        state.reload_depot().unwrap();
+        fail(&[Write]);
+        let reply = request(&mut state, "d1", "depot.publish");
+        assert_eq!(code(&reply), "CHANGES_REFUSED");
+        assert!(!in_log(&state, "d1"));
+        assert_eq!(refusals(&mut state), ["depot"]);
+        assert_eq!(code(&request(&mut state, "d1", "depot.publish")), "ok");
+        assert_eq!(refusals(&mut state), Vec::<String>::new());
+
+        // The two logs that only the server writes to.
+        let private: [(&str, fn(&mut HostedState) -> &mut HostedWitness); 2] = [
+            ("secrets-witness.log", |state| state.vault.witness_mut()),
+            ("identity-witness.log", |state| state.identity.witness_mut()),
+        ];
+        for (name, log) in private {
+            assert_eq!(add(log(&mut state), "p1").unwrap(), 1);
+            fail(&[Sync, Cut]);
+            let error = add(log(&mut state), "p2").unwrap_err();
+            assert!(matches!(error, PlaneError::OutcomeUnknown(_)), "{error}");
+            fail(&[Write]);
+            assert_eq!(refusals(&mut state), [name]);
+            assert_eq!(refusals(&mut state), Vec::<String>::new());
+            assert_eq!(add(log(&mut state), "p3").unwrap(), 2);
+        }
+
+        // Another process died in the middle of a line. A command that only
+        // reads leaves the log alone, and the next request settles it.
+        let log = root.join(WITNESS_FILE);
+        let mut torn = fs::read(&log).unwrap();
+        torn.extend_from_slice(b"{\"half");
+        fs::write(&log, &torn).unwrap();
+        workspace_lease_list(&root).unwrap();
+        assert_eq!(fs::read(&log).unwrap(), torn);
+        assert_eq!(code(&request(&mut state, "s5", "session.register")), "ok");
+        assert_eq!(cut_logs(&state), [WITNESS_FILE]);
+        assert!(in_log(&state, "s5"));
+
+        // A restart accepts all of it.
+        let head = state.witness.head_seq();
+        drop(state);
+        let state = HostedState::open(jail.clone()).unwrap();
+        assert_eq!(state.witness.head_seq(), head);
+        assert_eq!(state.atlas.applied_seq, head);
         fs::remove_dir_all(&root).unwrap();
     }
 }
