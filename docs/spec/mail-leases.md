@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `AGT.06`, design decision `DEC-10`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.7, §18.10).
+This specification covers work item `AGT.06`, no design decision of its own (`DEC-69`), and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.7, §18.10).
 
 * **Principal:** `maild` mailbox and thread store backed by Witness plus enforced object-handle path leases and resource build slots.
 * **Supported increment:** Kernel-`Cx`-authenticated sender identity (forged sender claims refused), recipient-scoped durable inbox event cursors surviving drop, duplication, and pre-acknowledgement restart without loss or duplicate delivery, label propagation on tainted mail read, object-ID-backed path leases enforcing authority across path aliases/bind mounts, clearance-safe lease conflict errors omitting holder reason and redacting protected holder metadata, boot-generation lease invalidation across reboot, compensable R2 forced revoke returning a fence receipt without transferring ownership, and explicit hosted mediation-level reporting (`KernelEnforced`, `CooperativeGate`, `ObserveOnly`).
@@ -26,7 +26,7 @@ This specification covers work item `AGT.06`, design decision `DEC-10`, and firs
 ## Invariants
 
 * **`FOS-INV-18` (G1):** Every mutating operation on a leased object validates the active object lease's `(boot_gen, fence_token)` across all path aliases; reboot invalidates all prior tokens. Enforced by `MailLeaseRuntime` and checked by `verify_invariants`.
-* **`FOS-INV-02` / `FOS-INV-25` (G1):** Message senders are strictly authenticated from `Cx` (never self-asserted); duplicate delivery never creates duplicate inbox events; conflict errors never expose holder reasons or out-of-clearance metadata.
+* **`FOS-INV-02` / `FOS-INV-38` (G1):** Message senders are strictly authenticated from `Cx` (never self-asserted); duplicate delivery never creates duplicate inbox events; conflict errors never expose holder reasons or out-of-clearance metadata.
 
 ## Failures
 

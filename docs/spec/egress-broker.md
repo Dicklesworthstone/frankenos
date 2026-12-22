@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `NET.06` (`fos-v4gkm`: `fos-bhb2`, `fos-ldab`, `fos-t0n0`, `fos-9hul`, `fos-9vb1`, `fos-59bq`)
-- Decision: `DEC-14` (default-deny zone firewall and mediated HTTP egress broker)
+- Decision: `DEC-76` (default-deny zone firewall and mediated HTTP egress broker)
 - First gate: `G2` (`plan §13.7`, `§13.8`)
 
 This specification defines the kernel-bound egress broker and default-deny zone firewall

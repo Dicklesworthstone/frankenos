@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `SEC.05` (`fos-phl4l`: `fos-o8t7`, `fos-pio9`, `fos-86nr`, `fos-p148`, `fos-dq7u`; `fos-k378y`)
-* **Decision:** `DEC-19` (Credentials used on behalf of a zone never enter that zone's address space; operator unlock and broker credential custody are strictly separate roles; simulated composite sealing enforces release profile and rollback floor; all diagnostics and crash records scrub secret material)
+* **Decision:** `DEC-56` (Credentials used on behalf of a zone never enter that zone's address space; operator unlock and broker credential custody are strictly separate roles; simulated composite sealing enforces release profile and rollback floor; all diagnostics and crash records scrub secret material)
 * **First gate:** `G2`
 * **Plan references:** [§22.7 Secrets](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#227-secrets), [§31.5 Crashes](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#315-crashes)
 * **Principal:** `hosted-plane` secrets service (`crates/services/hosted-plane/src/secrets.rs`) anchored in `HostedWitness`.
@@ -25,7 +25,7 @@
 
 ## Invariants
 
-* **FOS-INV-13:** Brokered credentials remain strictly within their named custody scope; no broker client receives raw secret bytes through any custody operation (`fos-o8t7`, `fos-86nr`).
+* **FOS-INV-23:** Brokered credentials remain strictly within their named custody scope; no broker client receives raw secret bytes through any custody operation (`fos-o8t7`, `fos-86nr`).
 * **FOS-INV-23:** Crash records, Witness audit entries, error messages, and operator surfaces never contain raw secret bytes or synthetic credential canaries (`fos-p148`).
 
 ## Failures

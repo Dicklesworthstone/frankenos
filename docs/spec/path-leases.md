@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `STO.14` (`fos-50rjk`: `fos-isds`, `fos-ynad`, `fos-ae5k`)
-* **Decision:** `DEC-16` (fenced path leases bound to holder region/generation, draining prior accepted writes before admitting a successor, blocking alias/ancestor/hard-link bypasses)
+* **Decision:** none of its own; plan §18.10 governs (`DEC-69`; fenced path leases bound to holder region/generation, draining prior accepted writes before admitting a successor, blocking alias/ancestor/hard-link bypasses)
 * **First gate:** `G2`
 * **Plan references:** [§18.10 Path leases with fencing (STO.14)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1810-path-leases-with-fencing-sto14), [§23.7 Mail and leases](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#237-mail-and-leases), [§19.2 Stage 1: the format-independent overlay (STO.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#192-stage-1-the-format-independent-overlay-sto08)
 * **Principal:** `ffsd` mount server (`crates/services/ffsd/src/lease_fence.rs`) mediating lease admission, glob/bind-alias resolution, mapped-write drain, and fencing token advancement over `Ext4JournalVolume`.
@@ -23,8 +23,8 @@
 ## Invariants
 
 * **FOS-INV-18:** No write under a leased path succeeds without the current live binding—not through a different thread sharing an address space, inherited mapping, bind alias, ancestor rename, cross-boundary hard link, delayed queued store, or numeric token reused across reboot/remount (`fos-isds`, `fos-ynad`).
-* **FOS-INV-16:** Every write accepted from an authorized holder before release, revocation, or expiry is drained and synced before a successor lease is admitted; no accepted write is lost (`fos-ynad`).
-* **FOS-INV-50:** Holder-region close releases and advances lease tokens once; a revoked or expired token is never resurrected across restart or retry.
+* **FOS-INV-18:** Every write accepted from an authorized holder before release, revocation, or expiry is drained and synced before a successor lease is admitted; no accepted write is lost (`fos-ynad`).
+* **FOS-INV-18:** Holder-region close releases and advances lease tokens once; a revoked or expired token is never resurrected across restart or retry.
 
 ## Failures
 

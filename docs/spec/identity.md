@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `SEC.08` (`fos-tlkc3`: `fos-nffg`, `fos-6165`, `fos-84jd`)
-* **Decision:** `DEC-20` (Principals are kernel/system objects of four kinds—human, agent, service, host—authenticated strictly against the Witness-backed authoritative identity owner rather than Atlas projections; recovery keys are local-console-only; every declared model identity carries an explicit epistemic tag)
+* **Decision:** none of its own; plan §22.10 governs (`DEC-69`; principals are kernel/system objects of four kinds—human, agent, service, host—authenticated strictly against the Witness-backed authoritative identity owner rather than Atlas projections; recovery keys are local-console-only; every declared model identity carries an explicit epistemic tag)
 * **First gate:** `G2`
 * **Plan references:** [§22.10 Identity and authentication](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2210-identity-and-authentication)
 * **Principal:** `hosted-plane` authoritative identity service (`crates/services/hosted-plane/src/identity.rs`) anchored in `HostedWitness`.

@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `STA.09` (`fos-nw1th`: `fos-f2qz`, `fos-pe87`, `fos-07es`)
-- Decision: `DEC-16` (Witness-derived queryable Atlas graph views with scoped non-interference)
+- Decision: `DEC-71` (Witness-derived queryable Atlas graph views with scoped non-interference)
 - First gate: `G3` (`plan §20`, `§33`)
 
 This specification defines scoped `graph_*` views (`SystemGraph`), independent authorized-row

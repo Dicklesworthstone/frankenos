@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `NET.13` (`fos-hgu6q`: `fos-jgdi`, `fos-m5jx`, `fos-6647`)
-- Decision: `DEC-14` (reserve-then-settle token metering and strict wire profiles in the egress broker)
+- Decision: `DEC-56` (reserve-then-settle token metering and strict wire profiles in the egress broker)
 - First gate: `G2` (`plan §13.8`, `§23`)
 
 This specification defines the model-provider adapter in the egress broker

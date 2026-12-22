@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `NUC.24` (`fos-f8r2n`: `fos-oc23`, `fos-khqf`, `fos-po8f`, `fos-nykv`, `fos-swtr`, `fos-go8d`)
-- Decision: `DEC-09` (atomic capability/generation-checked PTY custody; no kernel VT parser)
+- Decision: `DEC-85` (atomic capability/generation-checked PTY custody; no kernel VT parser)
 - First gate: `G2` (`plan §NUC.24`)
 
 This specification defines region-owned PTY custody, atomic foreground controller and

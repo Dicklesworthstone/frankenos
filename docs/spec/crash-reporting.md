@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `REL.06` (`fos-se6vq`: `fos-644h7`, `fos-qzqix`, `fos-9ocx0`)
-- Decision: `DEC-27` (local-only diagnostics; zero external telemetry egress)
+- Decision: none of its own; plan §31.5 governs (`DEC-69`; local-only diagnostics; zero external telemetry egress)
 - First gate: `G2` (`plan §30`)
 
 This specification defines local-only service, component, and core-fault crash capture,

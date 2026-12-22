@@ -91,7 +91,7 @@ The simulation keeps this state in memory and makes no TPM durability claim.
 
 ## Invariants
 
-* **FOS-INV-17:** Every modeled crash cut across staging, arming, debiting, health crediting, rollback, floor advancement, and post-commit migration leaves a bootable committed slot or a deterministic `FloorPending` fence that rolls forward without corruption (`fos-uwmif`, `fos-hgl71`, `fos-sj7rg`).
+* **FOS-INV-26:** Every modeled crash cut across staging, arming, debiting, health crediting, rollback, floor advancement, and post-commit migration leaves a bootable committed slot or a deterministic `FloorPending` fence that rolls forward without corruption (`fos-uwmif`, `fos-hgl71`, `fos-sj7rg`).
 * **FOS-INV-26:** Healthy-boot threshold `k` is bounded to `1..=3` (default `1`), total trial attempts never exceed 3, duplicate health declarations never double-credit, and warm records never mutate cold slot selection directly (`fos-g6uik`, `fos-hgl71`).
 * **FOS-INV-29:** Spent single-use authority and monotonic rollback floors are never rewound by trial rollback or dual-journal recovery (`fos-0c1ty`, `fos-sj7rg`).
 

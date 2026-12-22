@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `SEC.11` (`fos-hvqp0`: `fos-apl0`, `fos-udx2`, `fos-9rk0`)
-- Decision: `DEC-17` (Witness-backed verifiable audit proofs)
+- Decision: `DEC-15` (Witness-backed verifiable audit proofs)
 - First gate: `G3` (`plan §21`, `§33`)
 
 This specification defines Witness-backed use certificates, non-use certificates, Merkle

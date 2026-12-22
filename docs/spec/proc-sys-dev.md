@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `GFT.06` (`fos-41s5b`: `fos-8on5`, `fos-0vjs`, `fos-3w5y`, `fos-u9oa`, `fos-3zpg`)
-- Decision: `DEC-12` (zone-isolated synthetic filesystems bound to process/exec generations)
+- Decision: `DEC-06` (zone-isolated synthetic filesystems bound to process/exec generations)
 - First gate: `G2` (`plan §15`)
 
 This specification defines zone-scoped synthetic `/proc`, `/sys`, and `/dev` views

@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification fixes the `FRM.16` component stack-pivot, safe context retirement, and separate user-only unwinding contract (`fos-odegf`: `fos-3ujm`, `fos-c288`, `fos-yo9a`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.5, 7.9, 17.5 and `DEC-02`, `DEC-06`. First gate: `G1`.
+This specification fixes the `FRM.16` component stack-pivot, safe context retirement, and separate user-only unwinding contract (`fos-odegf`: `fos-3ujm`, `fos-c288`, `fos-yo9a`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.5, 7.9, 17.5 and `DEC-02`, `DEC-32`. First gate: `G1`.
 
 * **Principal:** Kernel Frame (`fos-frame-api::unwind`) for allocation-free component context retirement and bounded stack-pivot state tracking, and separate user-mode runtimes (`RTM.02`, `RTM.08`, future standalone `fos-frame-unwind` extraction) for DWARF/compact user-table unwinding. The kernel never links a privileged unwinder.
 * **Supported increment:**

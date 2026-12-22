@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `REL.01` G3 (`fos-34vy6`: `fos-dv1w`, `fos-1ga3`, `fos-c3vp`)
-* **Decision:** `DEC-24` (Installer tests target strictly disposable image files and refuse all real host block devices; reproducible images exclude build-root/timestamp/host secrets and pass a byte-for-byte cross-host double-build check with exact divergence localization)
+* **Decision:** `DEC-26` (installer tests target strictly disposable image files and refuse all real host block devices; reproducible images exclude build-root/timestamp/host secrets and pass a byte-for-byte cross-host double-build check with exact divergence localization)
 * **First gate:** `G3`
 * **Plan references:** [§21.5 The lock file and the image builder](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#215-the-lock-file-and-the-image-builder), [§21.3 System image, slots and updates (STA.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08)
 * **Principal:** `fos-image` installer and double-build verifier (`crates/tools/fos-image/src/installer.rs`).
@@ -21,8 +21,8 @@
 
 ## Invariants
 
-* **FOS-INV-17:** Cutting disposable-image installation after any write stage leaves a valid verifiable prior layout or a complete valid new layout (`fos-dv1w`).
-* **FOS-INV-20:** Independent builds over identical pinned inputs with different build roots, timestamps, and hostnames produce byte-for-byte identical guest images (`fos-1ga3`).
+* **No plan invariant (§21.5):** Cutting disposable-image installation after any write stage leaves a valid verifiable prior layout or a complete valid new layout (`fos-dv1w`).
+* **No plan invariant (§32.9):** Independent builds over identical pinned inputs with different build roots, timestamps, and hostnames produce byte-for-byte identical guest images (`fos-1ga3`).
 
 ## Failures
 

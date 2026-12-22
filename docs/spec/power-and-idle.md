@@ -33,7 +33,7 @@ This specification fixes the `FRM.14` shutdown, reboot, and low-power idle contr
 | ID | Enforcement site | Independent check |
 |---|---|---|
 | `FOS-INV-01` | `fos-frame-api::power` is `#![forbid(unsafe_code)]`, pure `#![no_std]`, zero external dependencies. | `registry-check` (`GOV.02`) and MIR unsafe gate (`GOV.09`). |
-| `FOS-INV-09` | `IdleController` enforces inbox recheck before halting and generation-checked wake cancellation so no wake is silently lost and cancelled wakes do not spuriously terminate idle. | `fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions` unit control. |
+| No plan invariant (§8.10) | `IdleController` enforces inbox recheck before halting and generation-checked wake cancellation so no wake is silently lost and cancelled wakes do not spuriously terminate idle. | `fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions` unit control. |
 | `FOS-INV-27` | `IdleController::prepare_idle` refuses entry unless `KERNEL_ONLY_ROOT` (`RootId(0)`) is installed, preserving §9.6 idle TLB-shootdown safety. | `SafeRootNotInstalled` negative control in `tests/frm14_power.rs`. |
 
 ## Failures

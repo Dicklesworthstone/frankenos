@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, decision `DEC-41`), specifying sealed `init`, service manifest validation, dependency cycle refusal, root authority attenuation, crash-only non-overlapping supervision, the non-borrowable `init` audit reserve, and the bounded G1 volatile serial audit sink (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§17.3, 20.9, 7.10, 31.5).
+This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, no decision of its own; plan §17.3 governs under `DEC-69`), specifying sealed `init`, service manifest validation, dependency cycle refusal, root authority attenuation, crash-only non-overlapping supervision, the non-borrowable `init` audit reserve, and the bounded G1 volatile serial audit sink (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§17.3, 20.9, 7.10, 31.5).
 
 * Implementation module: `crates/nucleus/fos-nucleus-region/src/init_supervisor.rs`
 * Integrated E2E harness: `scripts/test_rtm07_e2e.py`
@@ -27,7 +27,7 @@ This specification covers work item `RTM.07` (`fos-i83f3`, first gate `G1`, deci
 * `FOS-INV-04`: No two instances of any supervised service ever overlap (`active_instances <= 1`, `max_concurrent_instances <= 1`); replacement spawn is refused while the predecessor region remains `Draining`.
 * `FOS-INV-09`: Restart exponential back-off with jitter is derived deterministically from `(lab_seed, service_id, attempt)` via BLAKE3-256.
 * `FOS-INV-14`: Every start, ready, fault, region closure, grant re-derivation, restart exec, and shutdown emits a strictly ordered scrubbed audit record; `init`'s non-borrowable reserve is unreachable by ordinary producers.
-* `FOS-INV-39`: `init` partitions root handles by manifest attenuation (`granted_rights_mask = capability_rights_mask & root_rights_mask`), refusing any ambient authority escalation outside `root_rights_mask`.
+* `FOS-INV-03`: `init` partitions root handles by manifest attenuation (`granted_rights_mask = capability_rights_mask & root_rights_mask`), refusing any ambient authority escalation outside `root_rights_mask`.
 
 * `FOS-INV-28` on the route: a stop ends every open request once. It is `NotPerformed` if the request never reached a device and `Uncertain` if it may have. The kernel never makes a request again: a client that was told `NotPerformed` may ask anew, with a new number.
 

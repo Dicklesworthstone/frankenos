@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `DRV.01`, design decision `DEC-12`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§11.1, §11.11).
+This specification covers work item `DRV.01`, design decision `DEC-13`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§11.1, §11.11).
 
 * **Principal:** Device manager `devd`, Nucleus device-grant and isolation-group arbiter, and safe-Rust driver hosts built on `fos-drv-kit` over `fos-sys-mem`.
 * **Supported increment:** Compile-time typestate driver sessions (`Discovered -> Bound -> Configured -> Running -> Quiescing -> Released`, with `Faulted` reachable from any state), transitive isolation and reset-group admission, host-granule (4 KiB / 16 KiB) subpage protection with typed width-checked mediated doorbell access, owner-held DMA slots with non-coherent bidirectional cache synchronization (`sync_for_device`, `sync_for_cpu`), sequenced interrupt arming with poll recheck (`interrupt_arm`), quarantine retirement gated on trusted kernel reset proofs, and `devd` restart-intensity limits.

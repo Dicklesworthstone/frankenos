@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `AGT.07` (`fos-2a224`: `fos-nyqv`, `fos-pth3`, `fos-q3mj`, `fos-fytb`, `fos-qse0`)
-* **Decision:** `DEC-14` and `DEC-19` (Agent workspaces are isolated overlay branches over frozen snapshot bases with automatic pre-mutation checkpoints, fenced shared-target leases, owner-owned required-check manifests, and funded custody seals)
+* **Decision:** `DEC-16` and `DEC-39` (Agent workspaces are isolated overlay branches over frozen snapshot bases with automatic pre-mutation checkpoints, fenced shared-target leases, owner-owned required-check manifests, and funded custody seals)
 * **First gate:** `G2`
 * **Plan references:** [§23.8 Workspaces](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#238-workspaces), [§19.2 Stage 1: the format-independent overlay (STO.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#192-stage-1-the-format-independent-overlay-sto08), [§18.10 Path leases with fencing (STO.14)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1810-path-leases-with-fencing-sto14)
 * **Principal:** `ffsd` workspace manager (`crates/services/ffsd/src/workspace.rs`) composing `BranchStack` (`STO.08`) and `PathLeaseFencer` (`STO.14`).
@@ -25,7 +25,7 @@
 
 * **FOS-INV-04:** Closing a workspace region while sealing stalls leaves zero surviving writer work (`writer_region_live_work == 0`) while preserving separately funded seal custody without premature durability claims (`fos-fytb`).
 * **FOS-INV-18:** A revoked shared-target path lease token fences both target promotion and undo-checkpoint discard (`fos-pth3`).
-* **FOS-INV-19:** No unchecked tree, stale check manifest, mutated check working copy, ref mismatch, or duplicate promotion becomes visible across power cuts on either side of the atomic root switch (`fos-q3mj`).
+* **FOS-INV-51:** No unchecked tree, stale check manifest, mutated check working copy, ref mismatch, or duplicate promotion becomes visible across power cuts on either side of the atomic root switch (`fos-q3mj`).
 
 ## Failures
 

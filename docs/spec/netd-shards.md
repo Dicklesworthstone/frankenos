@@ -18,8 +18,8 @@ This specification covers work item `NET.02` (`fos-s63p2`, first gate `G1`, deci
 
 ## Invariants
 
-* `FOS-INV-04` and `FOS-INV-09`: Identical flow tuples map to identical shard owners under one `rss_key` with steering disabled or enabled; stopping one shard resets only that shard's streams while preserving healthy peer shard transfers byte-exact.
-* `FOS-INV-14`: Every control-state mutation verifies exact `control_gen`, rejecting retired generations (`StaleControlGeneration`).
+* `FOS-INV-09`, with `DEC-37` for the reset: Identical flow tuples map to identical shard owners under one `rss_key` with steering disabled or enabled; stopping one shard resets only that shard's streams while preserving healthy peer shard transfers byte-exact.
+* No plan invariant (§13.3): Every control-state mutation verifies exact `control_gen`, rejecting retired generations (`StaleControlGeneration`).
 * No lost wakeups and no duplicate completion slot delivery when an arrival races between the final empty poll and interrupt arming.
 * Every spilled SNAT binding delivers both replies and quoted ICMP errors to the new spillover owner exactly once.
 * Durable `TIME-WAIT` tuples remain excluded across shard restarts until `now_ms >= expires_ms`.

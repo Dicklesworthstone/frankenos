@@ -30,7 +30,7 @@
 
 * **FOS-INV-04:** Closing the writer region after freezing a branch leaves zero live work in the writer region while funded seal completion proceeds under the surviving seal owner (`fos-awys`).
 * **FOS-INV-16:** Copy-up atomically invalidates lower mappings; quota failure stages zero upper bytes and keeps lower mappings intact (`fos-l0zx`).
-* **FOS-INV-17:** Crash recovery across lower-file rename with whiteout (`fos-8mri`) or interrupted compaction (`fos-ispp`) yields an exact atomic pre- or post-commit namespace matching the Witness-selected stack and every retained snapshot digest.
+* **FOS-INV-50:** Crash recovery across lower-file rename with whiteout (`fos-8mri`) or interrupted compaction (`fos-ispp`) yields an exact atomic pre- or post-commit namespace matching the Witness-selected stack and every retained snapshot digest.
 
 ## Failures
 

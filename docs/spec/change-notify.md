@@ -22,8 +22,8 @@
 
 ## Invariants
 
-* **FOS-INV-16:** Change notifications reflect only committed namespace publications; aborted mutations emit zero events and never perturb watcher views (`fos-926s`).
-* **FOS-INV-31:** Zero silent loss: any queue or ring overrun forces an explicit `RescanRequired` signal carrying the exact sequence cut; incremental delivery cannot silently skip dropped events (`fos-du26`).
+* **No plan invariant (§18.9):** Change notifications reflect only committed namespace publications; aborted mutations emit zero events and never perturb watcher views (`fos-926s`).
+* **No plan invariant (§18.9):** Zero silent loss: any queue or ring overrun forces an explicit `RescanRequired` signal carrying the exact sequence cut; incremental delivery cannot silently skip dropped events (`fos-du26`).
 
 ## Failures
 

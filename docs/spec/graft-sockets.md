@@ -21,7 +21,7 @@ This specification covers work item `GFT.07`, design decision `DEC-14`, and firs
 
 ## Invariants
 
-* **`FOS-INV-02` / `FOS-INV-24` (G1):** Graft socket descriptors confer only the zone's admitted network capability; clean-room ABI facts derive strictly from published POSIX/RFC specifications and black-box probes (`§32.7`). Enforced by `GraftSocketTable` and checked by `verify_invariants`.
+* **`FOS-INV-02` / `FOS-INV-10` (G1):** Graft socket descriptors confer only the zone's admitted network capability; clean-room ABI facts derive strictly from published POSIX/RFC specifications and black-box probes (`§32.7`). Enforced by `GraftSocketTable` and checked by `verify_invariants`.
 
 ## Failures
 

@@ -3,13 +3,13 @@
 ## Scope
 
 * **Work item:** `REL.05` (`fos-v8ia7`: `fos-bmkt`, `fos-3yqs`, `fos-znsu`)
-* **Decision:** `DEC-25` (`fos doctor` is strictly read-only by default, emits three-state registered checks mapped to Appendix C invariants, reports missing repair prerequisites alongside diagnosed faults, and never patches derived state or mutates source of truth during diagnosis)
+* **Decision:** `DEC-15` (`fos doctor` is strictly read-only by default, emits three-state registered checks mapped to Appendix C invariants, reports missing repair prerequisites alongside diagnosed faults, and never patches derived state or mutates source of truth during diagnosis)
 * **First gate:** `G2`
 * **Plan references:** [§31.4 `fos doctor`](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#314-fos-doctor)
 * **Principal:** `hosted-plane` diagnostic engine (`crates/services/hosted-plane/src/doctor.rs`).
 * **Supported increment:**
   1. Demonstrably read-only execution (`fos-3yqs`): wraps every filesystem inspection behind an instrumented `ReadOnlyObserver` counting attempted writes (`observed_writes == 0`, failing immediately on any write attempt even if final file digests would match) and independently verifies pre- and post-diagnosis directory trees (every path, byte length, and BLAKE3 digest) remain bit-identical across both healthy and damaged fixtures.
-  2. Registered three-state checks and repair-prerequisite diagnosis (`fos-bmkt`): evaluates `witness_chain_integrity` (`FOS-INV-14`), `atlas_witness_agreement` (`FOS-INV-15`), `depot_object_integrity` (`FOS-INV-17`), `config_head_consistency` (`FOS-INV-14`), and `repair_prerequisite_availability` (`REL.05`). On a damaged fixture missing one repair prerequisite (e.g., corrupted Depot object or Witness tail paired with absent verified replica/anchor), diagnoses both the primary fault and the missing repair prerequisite explicitly, emits a typed non-destructive `RepairPlan` marked blocked, and leaves the image completely unchanged.
+  2. Registered three-state checks and repair-prerequisite diagnosis (`fos-bmkt`): evaluates `witness_chain_integrity` (`FOS-INV-14`), `atlas_witness_agreement` (`FOS-INV-15`), `depot_object_integrity` (`FOS-INV-22`), `config_head_consistency` (`FOS-INV-14`), and `repair_prerequisite_availability` (`REL.05`). On a damaged fixture missing one repair prerequisite (e.g., corrupted Depot object or Witness tail paired with absent verified replica/anchor), diagnoses both the primary fault and the missing repair prerequisite explicitly, emits a typed non-destructive `RepairPlan` marked blocked, and leaves the image completely unchanged.
   3. Integrated two-attempt verification (`fos-znsu`): exercises healthy, damaged-with-prerequisites, damaged-missing-prerequisite, and seeded-write-trap negative control (proving the write observer catches any unauthorized write!).
 * **Exclusions:** Automated reversible/irreversible `--fix` execution (`G3`) and offline local-console control-plane outage recovery (`G3`).
 
@@ -24,7 +24,7 @@
 
 * **FOS-INV-14:** Witness chain and configuration head checks verify hash continuity end to end without modifying any log file (`fos-bmkt`, `fos-3yqs`).
 * **FOS-INV-15:** Atlas projection agreement is checked by rebuilding derived state in memory from Witness without touching on-disk state (`fos-bmkt`, `fos-3yqs`).
-* **FOS-INV-17:** Depot content-addressed object integrity is verified by recomputing BLAKE3 digests read-only (`fos-bmkt`, `fos-3yqs`).
+* **FOS-INV-22:** Depot content-addressed object integrity is verified by recomputing BLAKE3 digests read-only (`fos-bmkt`, `fos-3yqs`).
 
 ## Failures
 

@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `STO.10` (`fos-3uj6m`: `fos-zhab`, `fos-iyxc`, `fos-8het`, `fos-vt0q`)
-* **Decision:** `DEC-16` (exhaustive write/flush crash-cut campaign over a frozen root corpus; truthful durability vs protected dishonest-primary recovery with same-device replica rejection)
+* **Decision:** none of its own; plan §18.12 governs (`DEC-69`; exhaustive write/flush crash-cut campaign over a frozen root corpus; truthful durability vs protected dishonest-primary recovery with same-device replica rejection)
 * **First gate:** `G1`
 * **Plan references:** [§18.12 The crash and fault campaign](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1812-the-crash-and-fault-campaign-sto10), [§18.14 The v1.0 data-loss stance](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1814-the-v10-data-loss-stance)
 * **Principal:** Exhaustive crash-cut campaign harness inside `crates/services/ffsd` executing against disposable ext4 root images and independent recovery oracles.

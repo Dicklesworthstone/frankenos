@@ -25,7 +25,7 @@
 * **FOS-INV-02:** Never falsely claimed by the hosted embedding (`kernel_fencing=false`, `DEC-27`); unsupported claims fail closed.
 * **FOS-INV-18:** Never falsely claimed by the hosted embedding; hosted mediation caps at `BROKERED_EFFECTS` on confined Linux and degrades cleanly when confinement is absent (`fos-bx8n`).
 * **FOS-INV-21:** Every broker response and confinement report carries typed `Hosted` metadata naming OS, per-family confinement, and achieved mediation level (`fos-bx8n`, `fos-jin4`).
-* **FOS-INV-23:** Outbound network effects require an active zone grant and trust-anchor match; prompt-injection exfiltration and post-revocation requests are refused before reaching the peer (`fos-jin4`).
+* **No plan invariant (§13.7; `FOS-INV-49` needs the kernel):** Outbound network effects require an active zone grant and trust-anchor match; prompt-injection exfiltration and post-revocation requests are refused before reaching the peer (`fos-jin4`).
 * **FOS-INV-57:** Confinement posture, zone trust anchor, outbound grant, and independent effect observation remain distinct and independently verified (`fos-bx8n`, `fos-jin4`, `fos-wt91`).
 
 ## Failures

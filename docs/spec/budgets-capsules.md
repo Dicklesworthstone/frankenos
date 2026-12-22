@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `AGT.08` (`fos-isw9w`: `fos-ocvk`, `fos-dbon`, `fos-ilfr`) and `AGT.09` (`fos-86dfk`: `fos-iqra`, `fos-gy2p`, `fos-6ybf`)
-* **Decision:** `DEC-03`, `DEC-63` (hierarchical conserved budget carving protecting cleanup and final turn, conservative unknown-usage reconciliation on cancellation, and single-cut clearance-scoped situation capsules with four distinct epistemic states)
+* **Decision:** `DEC-03`, `DEC-51` (hierarchical conserved budget carving protecting cleanup and final turn, conservative unknown-usage reconciliation on cancellation, and single-cut clearance-scoped situation capsules with four distinct epistemic states)
 * **First gate:** `G2`
 * **Plan references:** [§23.9 Budgets](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#239-budgets), [§23.10 The situation capsule](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#2310-the-situation-capsule), [§23.11.3 How to build a useful, verifiable context](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#23113-how-to-build-a-useful-verifiable-context)
 * **Principal:** `hosted-plane` agent control plane (`crates/services/hosted-plane/src/agent_plane.rs`) coordinating hierarchical budget ledgers and clearance-checked situation capsule assembly against `HostedWitness` and `HostedAtlas`.

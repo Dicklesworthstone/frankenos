@@ -47,6 +47,6 @@ The plan lists 266 tasks and 892 direct task dependencies in §33.4. The suite i
 
 | ID | Target | Gate | Comparison Cell | Measured |
 | --- | --- | --- | --- | --- |
-| `TGT-01` | [TARGET] Cold x86_64 PVH Vessel boot p95 < 30 ms | `G3` | PL-boot / Vessel cold x86_64 PVH vs Linux KVM guest | `false` |
-| `TGT-02` | [TARGET] Safe warm Vessel clone p95 < 10 ms | `G3` | PL-boot / Vessel warm clone vs cold VM start | `false` |
+| `TGT-01` | [TARGET] Cold x86_64 PVH Vessel boot p95 < 30 ms | `G4` | PL-vmexit / Vessel cold x86_64 PVH vs Linux KVM guest | `false` |
+| `TGT-02` | [TARGET] Safe warm Vessel clone p95 < 10 ms | `G4` | PL-vmexit / Vessel warm clone vs cold VM start | `false` |
 | `TGT-03` | [TARGET] Speculative multi-branch work reduction >= 2x at 90% overlap | `G4` | PL-swarm / 1, 8, 32, 100 branches vs tuned Linux independent baseline | `false` |

@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `GFT.04` (`fos-3iai1`: `fos-tzap`, `fos-jsup`, `fos-h73n`, `fos-1onx`, `fos-93a3`)
-- Decision: `DEC-12` (clean-room POSIX/Linux signal and job-control semantics per zone)
+- Decision: `DEC-06` (clean-room POSIX/Linux signal and job-control semantics per zone)
 - First gate: `G2` (`plan §15`)
 
 This specification defines Linux-compatible signal masks, writable `ucontext` delivery and

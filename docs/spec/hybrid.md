@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `RTM.01` (`fos-y1h26`, first gate `G1`, decision `DEC-18`), specifying Hybrid process execution, native control-page cancellation dispatch without leaking access to pure Linux processes, and `clone`/`fork`/`vfork` control-page identity and pre-`exec` gateway fencing (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§14.6, 17.1–17.2).
+This specification covers work item `RTM.01` (`fos-y1h26`, first gate `G1`, decision `DEC-09`), specifying Hybrid process execution, native control-page cancellation dispatch without leaking access to pure Linux processes, and `clone`/`fork`/`vfork` control-page identity and pre-`exec` gateway fencing (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§14.6, 17.1–17.2).
 
 * Implementation module: `crates/nucleus/fos-nucleus-region/src/hybrid_rtm.rs`
 * Integrated E2E harness: `scripts/test_rtm01_e2e.py`
@@ -22,8 +22,8 @@ This specification covers work item `RTM.01` (`fos-y1h26`, first gate `G1`, deci
 ## Invariants
 
 * `FOS-INV-04`: Cancelling a parked Hybrid worker delivers wake strictly through its current `(control_page_id, control_gen)` and never leaves an unowned parked wait.
-* `FOS-INV-10` and `FOS-INV-12`: `PureLinux` processes never acquire native gateway entry or Hybrid control-page attachment (`PureLinuxGatewayDenied`).
-* `FOS-INV-11` and `FOS-INV-14`: Every `fork` child observes a strictly higher `control_gen` and distinct `control_page_id` on its first TLS read, and every `vfork` child is unconditionally fenced from native gateway entry until `exec` completes (`VforkGatewayFencedBeforeExec`).
+* `FOS-INV-10`, with `DEC-35` for the gateway: `PureLinux` processes never acquire native gateway entry or Hybrid control-page attachment (`PureLinuxGatewayDenied`).
+* No plan invariant (§17.1): Every `fork` child observes a strictly higher `control_gen` and distinct `control_page_id` on its first TLS read, and every `vfork` child is unconditionally fenced from native gateway entry until `exec` completes (`VforkGatewayFencedBeforeExec`).
 
 ## Failures
 

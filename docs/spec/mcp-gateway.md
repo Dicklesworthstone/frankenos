@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `AGT.04`, design decision `DEC-10`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.5, Appendix D).
+This specification covers work item `AGT.04`, design decision `DEC-11`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.5, Appendix D).
 
 * **Principal:** MCP gateway translating Nerve methods and agent resources into Model Context Protocol tools for harnesses over stdio or Nerve channels with no network listener.
 * **Supported increment:** Channel-derived principal identity (zero static tokens), capability-scoped core tool discovery, catalogue search, and invocation across `Core`, `Extended`, and `CompatAlias` tiers, exact envelope equivalence between compatibility aliases and native Nerve methods, flagged tool-result errors (`is_error = true, ok = false`) for method refusals, and protocol-level errors strictly reserved for malformed requests.

@@ -4,7 +4,7 @@
 
 This specification fixes the first `DRV.02`/`DRV.03`/`DRV.04` lab increments (`fos-9yzc9`, `fos-bgtz6`, `fos-64e31`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§11.3, 11.4, 11.6 and 11.11, `DEC-59`, `FOS-INV-24` and the virtio 1.2 block and network device sections (§§5.1, 5.2). First gate: `G1`. The plan retains precedence.
 
-* **Principal:** the virtio driver core (`fos-drv-virtio`), a `forbid(unsafe_code)` library linked into the `blockd` and `netd` driver hosts. Its callers are those hosts; its transport is whatever `DeviceEnv` grants. In guarded mode that is the Nucleus virtqueue guard (`NUC.19`), which owns the rings; in translated mode it is a driver-owned split ring. The core sees neither: it submits segment chains and reaps completions through a `Queue` trait.
+* **Principal:** the virtio driver core (`fos-drv-virtio`), a `forbid(unsafe_code)` library linked into two driver hosts: `blockd`, which holds the block device itself, and a separate process for the network card, whose consumer is `netd` (`DEC-36`, plan §11.1), so that a driver crash does not reset connections. Its callers are those hosts; its transport is whatever `DeviceEnv` grants. In guarded mode that is the Nucleus virtqueue guard (`NUC.19`), which owns the rings; in translated mode it is a driver-owned split ring. The core sees neither: it submits segment chains and reaps completions through a `Queue` trait.
 * **Supported increment:**
   * Feature selection for a block device.
   * Configuration parsing.

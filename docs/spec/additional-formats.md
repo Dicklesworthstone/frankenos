@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `STO.15` (`fos-0ch0f`: `fos-peeo`, `fos-k44g`, `fos-50o0`)
-* **Decision:** `DEC-13` (FAT is bound strictly to dual-ESP system-volume policy with zero writes during routine releases; secondary formats NTFS, btrfs, and ZFS mount strictly read-only in isolated instances and reject malformed media without mutating devices)
+* **Decision:** `DEC-12` (FAT is bound strictly to dual-ESP system-volume policy with zero writes during routine releases; secondary formats NTFS, btrfs, and ZFS mount strictly read-only in isolated instances and reject malformed media without mutating devices)
 * **First gate:** `G3`
 * **Plan references:** [§18.11 Additional formats (STO.15)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#1811-additional-formats-sto15), [§21.3 System image, slots and updates (STA.08)](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#213-system-image-slots-and-updates-sta08)
 * **Principal:** `ffsd` format-policy & read-only media validator (`crates/services/ffsd/src/formats.rs`).
@@ -20,8 +20,8 @@
 
 ## Invariants
 
-* **FOS-INV-17:** Cutting an authorized inactive-ESP firmware update at any write chunk preserves a valid bootable active ESP and never corrupts persistent boot order before confirmed health (`fos-peeo`).
-* **FOS-INV-20:** Secondary format mounts (`NTFS`, `Btrfs`, `Zfs`) enforce read-only capability bounds at the authority layer; neither malformed media parsing nor rejected writes mutate any device byte (`fos-k44g`).
+* **FOS-INV-26:** Cutting an authorized inactive-ESP firmware update at any write chunk preserves a valid bootable active ESP and never corrupts persistent boot order before confirmed health (`fos-peeo`).
+* **FOS-INV-02:** Secondary format mounts (`NTFS`, `Btrfs`, `Zfs`) enforce read-only capability bounds at the authority layer; neither malformed media parsing nor rejected writes mutate any device byte (`fos-k44g`).
 
 ## Failures
 

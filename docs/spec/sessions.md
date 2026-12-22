@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `AGT.05`, design decision `DEC-10`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.6, §22.10).
+This specification covers work item `AGT.05`, no design decision of its own (`DEC-69`), and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§23.6, §22.10).
 
 * **Principal:** Session service (`sessiond`) creating agent principals, independent execution zones, causal Witness session journals, and scoped `list`, `show`, `replay`, `explain`, and local `handoff` operations.
 * **Supported increment:** Unique per-session principals and isolated execution zones even when a human alias is reused across sessions, separate recording of `declared_model` vs `broker_requested_model`, per-session causal predecessor chains preserved across interleaved same-timestamp events, labelled Depot prompt storage with clearance-enforced redaction during `replay` and `explain`, and §23.6 local handoff fencing with unresolved-reservation budget caps.
@@ -24,7 +24,7 @@ This specification covers work item `AGT.05`, design decision `DEC-10`, and firs
 
 ## Invariants
 
-* **`FOS-INV-02` / `FOS-INV-25` (G1):** Reusing an alias never shares principals or execution-zone handles; replay and explain never expose prompt bytes above caller clearance; `declared_model` is never reported as broker-verified fact. Enforced by `SessionRuntime` and checked by `verify_invariants`.
+* **`FOS-INV-02` / `FOS-INV-12` (G1):** Reusing an alias never shares principals or execution-zone handles; replay and explain never expose prompt bytes above caller clearance; `declared_model` is never reported as broker-verified fact. Enforced by `SessionRuntime` and checked by `verify_invariants`.
 * **`FOS-INV-14` (G1):** Every session journal forms a strict per-session causal hash chain (`prev_session_seq == seq - 1`, matching `prev_causal_hash`) invariant under cross-session timestamp interleaving.
 
 ## Failures

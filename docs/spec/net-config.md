@@ -3,7 +3,7 @@
 ## Scope
 
 * **Work item:** `NET.05` (`fos-v9uxq`: `fos-halm`, `fos-rl4w`, `fos-m469`, `fos-8svc`, `fos-6ksg`)
-* **Decision:** `DEC-14` (Zone networking separates synthetic brokered DNS bindings from external upstream resolution, isolates exact-name reservations from wildcard exhaustion, fences pooled connections by binding generation on revocation even within TTL, requires §13.7 mediation on shared IPs, and keeps monotonic time immune to backward wall-clock slews)
+* **Decision:** `DEC-76` (Zone networking separates synthetic brokered DNS bindings from external upstream resolution, isolates exact-name reservations from wildcard exhaustion, fences pooled connections by binding generation on revocation even within TTL, requires §13.7 mediation on shared IPs, and keeps monotonic time immune to backward wall-clock slews)
 * **First gate:** `G2`
 * **Plan references:** [§13.6 Configuration, names and time](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#136-configuration-names-and-time), [§13.7 Network capabilities and the egress broker's data path](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#137-network-capabilities-and-the-egress-brokers-data-path)
 * **Principal:** `fos-nucleus-region` network configuration, DNS, and time engine (`crates/nucleus/fos-nucleus-region/src/net_config.rs`, `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
@@ -23,8 +23,8 @@
 
 ## Invariants
 
-* **FOS-INV-09:** Monotonic timers never move backward or invert order across backward wall-clock slews, and unauthenticated callers cannot widen time trust (`fos-halm`).
-* **FOS-INV-13:** Broker-only zones never disclose DNS queries to external upstream resolvers, never rebind to metadata/loopback targets, and never reuse revoked or cross-name recycled synthetic bindings (`fos-rl4w`, `fos-m469`, `fos-8svc`).
+* **No plan invariant (§13.6):** Monotonic timers never move backward or invert order across backward wall-clock slews, and unauthenticated callers cannot widen time trust (`fos-halm`).
+* **FOS-INV-49:** Broker-only zones never disclose DNS queries to external upstream resolvers, never rebind to metadata/loopback targets, and never reuse revoked or cross-name recycled synthetic bindings (`fos-rl4w`, `fos-m469`, `fos-8svc`).
 
 ## Failures
 

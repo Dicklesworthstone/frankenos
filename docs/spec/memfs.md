@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `STO.06`, design decision `DEC-58`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§18.8, §14.3, §7.3).
+This specification covers work item `STO.06`, design decision `DEC-12`, and first gate `G1` under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) (§18.8, §14.3, §7.3).
 
 * **Principal:** Nucleus VFS and memory-object runtime backing `/tmp`, `/run`, zone shared-memory directories, kernel ring-buffer pipes, and capability-backed pseudo-devices (`null`, `zero`, `full`, `random`, controlling terminal).
 * **Supported increment:** Region-budgeted memory files (anonymous and named under surviving mounts/zones), shared open-file-description pipes surviving producer exit until reader drain, strict refusal of device nodes on persistent mounts, and reference-counted capability-backed memory pseudo-device nodes surviving path unlink until final handle close.
@@ -49,4 +49,4 @@ Executed via `fos-nucleus-region sto06` and orchestrated by `scripts/test_sto06_
 
 ## Open questions
 
-* **Owner (`DEC-58`):** Default pipe ring size and per-zone `/tmp` quota splits use the safe G1 explicit `RegionBudget::limit_bytes` contract until G2 policy profiles land.
+* **Owner:** Default pipe ring size and per-zone `/tmp` quota splits use the safe G1 explicit `RegionBudget::limit_bytes` contract until G2 policy profiles land.

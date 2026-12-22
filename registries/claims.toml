@@ -99,15 +99,15 @@ note = "No kernel or bootable image exists yet; native boot lanes remain unrun."
 [[targets]]
 id = "TGT-01"
 label = "[TARGET] Cold x86_64 PVH Vessel boot p95 < 30 ms"
-gate = "G3"
-comparison_cell = "PL-boot / Vessel cold x86_64 PVH vs Linux KVM guest"
+gate = "G4"
+comparison_cell = "PL-vmexit / Vessel cold x86_64 PVH vs Linux KVM guest"
 measured = false
 
 [[targets]]
 id = "TGT-02"
 label = "[TARGET] Safe warm Vessel clone p95 < 10 ms"
-gate = "G3"
-comparison_cell = "PL-boot / Vessel warm clone vs cold VM start"
+gate = "G4"
+comparison_cell = "PL-vmexit / Vessel warm clone vs cold VM start"
 measured = false
 
 [[targets]]

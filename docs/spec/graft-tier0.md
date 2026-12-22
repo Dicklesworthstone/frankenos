@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers work item `GFT.03` (`fos-lu7j1`, first gate `G1`, decision `DEC-18`), specifying clean-room Tier 0 Linux trap dispatch, unsupported-call gap reporting, launch leader exit and descriptor lifetimes, FD-reuse readiness isolation, private anonymous discard, minimal `fork`/`exec`/`wait4`, signal frames and interrupted waits, console `TCGETS`/`TIOCGWINSZ`, Hybrid-only gateway entry, and producer exit with inherited locks and nested readiness (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§14.1–14.8, 32.7, Appendix B).
+This specification covers work item `GFT.03` (`fos-lu7j1`, first gate `G1`, decision `DEC-06`), specifying clean-room Tier 0 Linux trap dispatch, unsupported-call gap reporting, launch leader exit and descriptor lifetimes, FD-reuse readiness isolation, private anonymous discard, minimal `fork`/`exec`/`wait4`, signal frames and interrupted waits, console `TCGETS`/`TIOCGWINSZ`, Hybrid-only gateway entry, and producer exit with inherited locks and nested readiness (`COMPREHENSIVE_PLAN_FOR_FRANKENOS.md` §§14.1–14.8, 32.7, Appendix B).
 
 * Implementation module: `crates/nucleus/fos-nucleus-region/src/graft_tier0.rs`
 * Integrated E2E harness: `scripts/test_gft03_e2e.py`
@@ -19,9 +19,9 @@ This specification covers work item `GFT.03` (`fos-lu7j1`, first gate `G1`, deci
 
 ## Invariants
 
-* `FOS-INV-10` and `FOS-INV-12`: Graft runs inside a confined zone with zero ambient host authority; `PureLinux` processes are unconditionally denied native gateway entry at the sealed gateway address, whereas authorized `Hybrid` processes are admitted at the exact same address.
-* `FOS-INV-14`: Every unfiltered syscall outside all supported tiers returns `-ENOSYS` and appends an `UnsupportedCallGapRecord` naming its architecture and syscall number.
-* `FOS-INV-16`: Private anonymous discard (`MADV_DONTNEED`) zeroes only the targeted page on refault while leaving neighboring pages byte-for-byte untouched.
+* `FOS-INV-10`, with `DEC-35` for the gateway: Graft runs inside a confined zone with zero ambient host authority; `PureLinux` processes are unconditionally denied native gateway entry at the sealed gateway address, whereas authorized `Hybrid` processes are admitted at the exact same address.
+* No plan invariant (§14.12): Every unfiltered syscall outside all supported tiers returns `-ENOSYS` and appends an `UnsupportedCallGapRecord` naming its architecture and syscall number.
+* No plan invariant (§14.9): Private anonymous discard (`MADV_DONTNEED`) zeroes only the targeted page on refault while leaving neighboring pages byte-for-byte untouched.
 * Reusing a closed descriptor number never inherits readiness events from the retired endpoint.
 * Every child exit status is reaped via `wait4` at most once (zero double reap, zero zombie leak).
 

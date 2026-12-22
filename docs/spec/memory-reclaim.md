@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `NUC.15` (`fos-ep73i`: `fos-ijbq`, `fos-wvnr`, `fos-qur2`, `fos-dz8i`, `fos-s5kz`)
-- Decision: `DEC-08` (home-region accounting, S3-FIFO adaptive reclaim with Doctrine C7 fixed fallback)
+- Decision: `DEC-52` (home-region accounting, S3-FIFO adaptive reclaim with Doctrine C7 fixed fallback)
 - First gate: `G2` (`plan §8`)
 
 This specification defines region memory accounting, foreign-mapping home charging, sealed-cache
