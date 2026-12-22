@@ -28,6 +28,9 @@ pub mod user;
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 pub mod hw;
 
+/// Safe BSP multicore scheduler coordinator callback invoked after `FOS_CLOCK:cross_cpu`.
+pub type SmpSchedBspHook = fn(usize, usize, &str, fn() -> u64, fn(&str));
+
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
 pub struct HandoffConfig<'a> {
@@ -60,6 +63,6 @@ pub struct HandoffConfig<'a> {
     /// Optional safe secondary-CPU entry override (`NUC.03` `fos-gmu0o.3.2`).
     #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
     pub ap_entry: Option<extern "sysv64" fn(u32, u32)>,
-    /// Optional safe BSP multicore scheduler coordinator invoked after `FOS_TIMER:cross_cpu`.
-    pub smp_sched_bsp: Option<fn(usize, usize, &str, fn() -> u64, fn(&str))>,
+    /// Optional safe BSP multicore scheduler coordinator invoked after `FOS_CLOCK:cross_cpu`.
+    pub smp_sched_bsp: Option<SmpSchedBspHook>,
 }
