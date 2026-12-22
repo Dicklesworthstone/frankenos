@@ -5194,7 +5194,15 @@ class Landing(unittest.TestCase):
             res = gate.judge(expected, dict(manifest=expected, receipts=[row]))
             return {
                 k: res[k]
-                for k in ("frm04_frm08", "frm05_frm17", "frm14_power", "frm16_unwind", "IrqCx", target)
+                for k in (
+                    "frm04_frm08",
+                    "frm05_frm17",
+                    "frm09_iommu",
+                    "frm14_power",
+                    "frm16_unwind",
+                    "IrqCx",
+                    target,
+                )
             }
 
         self.assertEqual(
@@ -5202,6 +5210,7 @@ class Landing(unittest.TestCase):
             {
                 "frm04_frm08": gate.PASS,
                 "frm05_frm17": gate.PASS,
+                "frm09_iommu": gate.PASS,
                 "frm14_power": gate.PASS,
                 "frm16_unwind": gate.PASS,
                 "IrqCx": gate.PASS,

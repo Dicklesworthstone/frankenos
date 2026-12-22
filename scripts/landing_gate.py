@@ -898,6 +898,7 @@ ISOLATED = {
             "src/lib.rs": ("lib", "fos_frame_api", None),
             "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
             "tests/frm05_frm17.rs": ("test", "frm05_frm17", "frm05_frm17"),
+            "tests/frm09_iommu.rs": ("test", "frm09_iommu", "frm09_iommu"),
             "tests/frm14_power.rs": ("test", "frm14_power", "frm14_power"),
             "tests/frm16_unwind.rs": ("test", "frm16_unwind", "frm16_unwind"),
         },
@@ -949,6 +950,13 @@ ISOLATED = {
                 "fos_zpsb_a_register_that_is_not_moved_is_found",
                 "fos_zpsb_a_seeded_loss_reaches_one_turn",
                 "fos_n1sn_the_owner_is_interrupted_last_and_only_when_the_other_was_sound",
+            ],
+            "frm09_iommu": [
+                "fos_jkt9_topology_reserved_windows_and_partial_reset_group_refusal",
+                "fos_glhb_dma_rights_direction_cache_coherence_and_msix_granule_refusal",
+                "fos_k5lp_synchronous_host_and_device_atc_invalidation_before_reuse",
+                "fos_mkj2_interrupt_remapping_three_families_sparse_ids_and_stale_vector_block",
+                "fos_pwgh_wedged_hardware_drain_timeout_retains_charged_quarantine_across_retries",
             ],
             "frm14_power": [
                 "fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions",

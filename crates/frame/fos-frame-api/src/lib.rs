@@ -7,6 +7,9 @@
 //! Modules:
 //! - [`acpi`]: `FRM.10` tables both architectures read alike: the SRAT and SLIT that place
 //!   processors and memory in NUMA nodes (`FRM.07`), and the refusal every table parser reports.
+//! - [`iommu`]: `FRM.09` Intel VT-d EIM, AMD-Vi 128-bit GA/XT, and Arm SMMUv3 isolation/reset
+//!   groups, firmware reserved windows (`RMRR`/`IVMD`), rights- and cache-coherent `DmaRegion`,
+//!   synchronous host+ATC invalidation, interrupt remapping, and persistent charged quarantine.
 //! - [`mm`]: `FRM.04` typed physical frame accounting, range overlap resolution (`fos-a1jl`),
 //!   fallible size-class slab heap with per-CPU magazines & refill rollback (`fos-8yod`),
 //!   hot-path zero-allocation probe (§9.11), and independent `FrameCensusOracle`.
@@ -37,6 +40,7 @@
 #![deny(clippy::let_underscore_must_use)]
 
 pub mod acpi;
+pub mod iommu;
 pub mod mm;
 pub mod mmu;
 pub mod power;
