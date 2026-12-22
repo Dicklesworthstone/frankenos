@@ -8,10 +8,14 @@ builds (`--features lab-clock-skew` and `--features lab-clock-unlocked`), live-c
 trace negative controls, and missing-EFI exit 2 (`did-not-run`).
 
 `--kvm` runs only the x86_64 image, on real processors through KVM: 2, 4 and 8 CPUs, with the
-invariant-TSC bit shown and hidden, `KVM_BOOTS` boots each. Emulation executes a guest's
-instructions in order, so it cannot show a clock that is read before the lock is held; a real
-processor does (`fos-i1e28`: 25 of 60 boots stepped back before the read was ordered). A host
-without a usable KVM device is did-not-run and never falls back to emulation:
+TSC-deadline and the invariant-TSC bit each shown and hidden, `KVM_BOOTS` boots each. Emulation
+executes a guest's instructions in order, so it cannot show a clock that is read before the lock
+is held; a real processor does (`fos-i1e28`: 25 of 60 boots stepped back before the read was
+ordered). It has neither bit and no KVM clock, so only here does a guest take the other two timer
+routes of plan §6.5 (`fos-qoppz.1`). Every boot must take the route of the bits it shows, wake its
+deadlines in order and never early by the ACPI PM timer, and agree with that timer if it keeps its
+time by KVM's clock. A host without a usable KVM device or with other firmware is did-not-run and
+never falls back to emulation:
 
   python3 -IB scripts/test_frm06_cross_cpu_e2e.py --kvm --x86-efi fos-boot.efi
 
@@ -36,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -49,6 +54,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 import test_frm02_e2e as frm02  # noqa: E402
+import test_frm06_e2e as frm06  # noqa: E402
 
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
 DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -100,14 +106,28 @@ BASE_CASES: tuple[str, ...] = (
 )
 
 # Fixed before the run. Four guests at a time keep the lane under a minute.
-KVM_BOOTS = 10
+KVM_BOOTS = 5
 KVM_AT_ONCE = 4
 KVM_CPUS = (2, 4, 8)
+# The processor of each cell, the two bits its guest must show and the route plan §6.5 gives them.
 # QEMU offers the invariant bit only to a guest that cannot migrate.
 KVM_CELLS = {
-    "invtsc1": "host,migratable=no,+invtsc",
-    "invtsc0": "host,-invtsc",
+    f"deadline{deadline}-invtsc{invariant}": (
+        ",".join((
+            "host",
+            f"{'+' if deadline else '-'}tsc-deadline",
+            "migratable=no,+invtsc" if invariant else "-invtsc",
+        )),
+        f"tsc_deadline={deadline} invtsc={invariant}",
+        "X86Paravirtual" if not invariant else "X86TscDeadline" if deadline else "X86CalibratedLapicAcpiPm",
+    )
+    for deadline in (1, 0) for invariant in (1, 0)
 }
+# `OVMF_CODE_4M.fd` of OVMF 2025.11-3ubuntu7.4. Other firmware is another platform.
+KVM_FIRMWARE = "0d362a7daf354c9b16cf6b257f6853a3e4e10b274de414060652b33d4e8f3730"
+PARAVIRT_LINE = re.compile(
+    r"FOS_CLOCK:paravirt arch=x86_64 attempt=(\S+) clock_ns=(\d+) ref_ns=(\d+) ok"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -342,17 +362,39 @@ def emit_event(
     events.append(ev)
 
 
+def judge_kvm_route(serial: str, attempt: str, route: str) -> tuple[str, dict[str, str]]:
+    """The wakes of the timer that `route` names and, on KVM's clock, how it agrees with the PM timer."""
+    reason, obs = frm06.judge_interrupts("x86_64", attempt, serial, route)
+    if reason != "ok":
+        return f"timer_route:{reason}", {}
+    kv = {"early_ppm": str(obs["early_ppm"])}
+    lines = [line.strip() for line in serial.splitlines() if line.startswith("FOS_CLOCK:paravirt")]
+    if route != "X86Paravirtual":
+        return ("paravirt_clock_on_another_route" if lines else "ok"), kv
+    match = PARAVIRT_LINE.fullmatch(lines[0]) if len(lines) == 1 else None
+    if match is None or match[1] != attempt:
+        return "paravirt_clock_refused", kv
+    clock, ref = int(match[2]), int(match[3])
+    # Both ran at least until the last deadline.
+    if ref < max(frm02.DEADLINES_NS) or abs(clock - ref) * 1_000_000 > frm02.MAX_EARLY_PPM * ref:
+        return f"paravirt_clock_off:{clock}/{ref}", kv
+    kv["clock_ppm"] = str(abs(clock - ref) * 1_000_000 // ref)
+    return "ok", kv
+
+
 def judge_kvm_boot(serial: str, attempt: str, rc: int | None, cpus: int, cell: str) -> tuple[str, dict[str, str]]:
-    """One KVM boot: the guest saw the processor its cell names, and its clock never stepped back."""
-    shown = f"invtsc={cell[-1]}"
+    """One KVM boot: the guest saw the processor of its cell, took its route, and no clock stepped back."""
+    _cpu, shown, route = KVM_CELLS[cell]
+    # What the guest itself read from CPUID.
     handoff = [line for line in serial.splitlines()
                if line.startswith("FOS_BOOT:handoff ") and f" attempt={attempt} " in line]
-    if len(handoff) != 1 or shown not in handoff[0].split():
+    if len(handoff) != 1 or not set(shown.split()) <= set(handoff[0].split()):
         return f"guest_did_not_see:{shown}", {}
+    reason, timer = judge_kvm_route(serial, attempt, route)
+    if reason != "ok":
+        return reason, timer
     ok, reason, kv = judge_cross_cpu_marker(serial, "x86_64", attempt, cpus)
-    if ok and rc != 0:
-        return f"qemu_exit:{rc}", kv
-    return reason, kv
+    return f"qemu_exit:{rc}" if ok and rc != 0 else reason, timer | kv
 
 
 def main_kvm(efi: Path, device: Path, timeout: int) -> int:
@@ -360,6 +402,8 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
     run_id = f"frm06-kvm-{uuid.uuid4().hex[:8]}"
     cells = [(f"fos-i1e28-x86-kvm-{cell}-{n}cpu", cell, n) for cell in KVM_CELLS for n in KVM_CPUS]
     controls = ("fos-i1e28-kvm-neg-backward-step-detected", "fos-i1e28-kvm-neg-wrong-cell-detected",
+                "fos-qoppz.1-kvm-neg-claims-masked-deadline", "fos-qoppz.1-kvm-neg-wrong-route-detected",
+                "fos-qoppz.1-kvm-neg-early-wake-detected", "fos-qoppz.1-kvm-neg-clock-drift-detected",
                 "fos-i1e28-kvm-neg-no-device-did-not-run")
     planned = [cid for cid, _cell, _n in cells] + list(controls)
     qemu = shutil.which("qemu-system-x86_64")
@@ -368,6 +412,8 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
         (f"x86_64 EFI: {efi}", efi.is_file()),
         ("qemu-system-x86_64", qemu is not None),
         ("OVMF firmware", fw is not None),
+        (f"the firmware this lane pins: sha256 {KVM_FIRMWARE}",
+         fw is not None and sha256_bytes(Path(fw).read_bytes()) == KVM_FIRMWARE),
         (f"readable and writable KVM device: {device}", os.access(device, os.R_OK | os.W_OK)),
         ("x86_64 host", platform.machine() == "x86_64"),
     ) if not there]
@@ -399,7 +445,7 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
         cid, cell, n, turn = job
         attempt = f"kvm-{cell}-{n}c-{turn}-{run_id}"
         serial, rc, ms = run_guest("x86_64", efi_bytes, wire, Path(fw), qemu, attempt, ["-smp", str(n)],
-                                   work_dir, timeout, kvm_cpu=KVM_CELLS[cell])
+                                   work_dir, timeout, kvm_cpu=KVM_CELLS[cell][0])
         reason, kv = judge_kvm_boot(serial, attempt, rc, n, cell)
         return cid, reason, kv, attempt, serial, ms
 
@@ -416,24 +462,37 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
         emit_event(
             events, run_id=run_id, attempt=f"kvm-{cell}-{n}c-*-{run_id}", case_id=cid, step=step,
             embedding="Native", isa="x86_64",
-            expected=f"boots={KVM_BOOTS},cpus={n},pairs={n * (n - 1)},backward=0,invtsc={cell[-1]}",
+            expected=f"boots={KVM_BOOTS},cpus={n},pairs={n * (n - 1)},backward=0,{KVM_CELLS[cell][1]},"
+                     f"source={KVM_CELLS[cell][2]}",
             observed=f"boots={len(rows)},passed={len(rows) - len(bad)}",
             status="pass" if len(rows) == KVM_BOOTS and not bad else "fail",
             reason=bad[0] if bad else "ok", elapsed_ms=sum(ms for _reason, _kv, ms in rows),
             first_divergence=bad[0] if bad else None,
             extra={"configured_cpus": n, "refusals": dict(Counter(bad)),
-                   "samples": sum(int(kv.get("samples", 0)) for _reason, kv, _ms in rows)},
+                   "samples": sum(int(kv.get("samples", 0)) for _reason, kv, _ms in rows),
+                   "early_ppm": sorted(int(kv["early_ppm"]) for _reason, kv, _ms in rows if "early_ppm" in kv),
+                   "clock_ppm": sorted(int(kv["clock_ppm"]) for _reason, kv, _ms in rows if "clock_ppm" in kv)},
         )
 
-    whole = "fos-i1e28-x86-kvm-invtsc1-4cpu"
-    for cid, change, cell, expect in (
-        (controls[0], ("backward=0", "backward=1"), "invtsc1", "backward_clock_step"),
-        (controls[1], ("", ""), "invtsc0", "guest_did_not_see"),
+    # Each a boot of the cell `taken` with one thing changed, judged as a boot of `cell`.
+    plain, masked, hidden = "deadline1-invtsc1", "deadline0-invtsc1", "deadline1-invtsc0"
+    for cid, change, taken, cell, expect in (
+        (controls[0], lambda text: text.replace("backward=0", "backward=1", 1), plain, plain, "backward_clock_step"),
+        (controls[1], str, plain, hidden, "guest_did_not_see"),
+        (controls[2], lambda text: text.replace("tsc_deadline=0", "tsc_deadline=1", 1), masked, masked,
+         "guest_did_not_see"),
+        (controls[3], lambda text: text.replace("source=X86CalibratedLapicAcpiPm", "source=X86TscDeadline", 1),
+         masked, masked, "timer_route:ForeignDeadlines"),
+        (controls[4], lambda text: frm06.altered_deadlines(text).get("EarlyWake", text), plain, plain,
+         "timer_route:EarlyWake"),
+        (controls[5], lambda text: text.replace(" clock_ns=", " clock_ns=9", 1), hidden, hidden,
+         "paravirt_clock_off"),
     ):
         reason = "missing_live_capture"
+        whole = f"fos-i1e28-x86-kvm-{taken}-4cpu"
         if whole in captures:
             attempt, serial, _ms = captures[whole]
-            reason, _kv = judge_kvm_boot(serial.replace(*change, 1), attempt, 0, 4, cell)
+            reason, _kv = judge_kvm_boot(change(serial), attempt, 0, 4, cell)
         caught = expect in reason
         emit_event(events, run_id=run_id, attempt=f"neg-{run_id}", case_id=cid, step=len(events) + 1,
                    embedding="Native", isa="x86_64", expected=f"refused:{expect}", observed=reason,
@@ -443,7 +502,7 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
                            "--kvm-device", str(work_dir / "no-kvm")], capture_output=True, text=True,
                           timeout=60, check=False)
     refused = none.returncode == 2 and '"status": "did_not_run"' in none.stdout and '"passed": 0' in none.stdout
-    emit_event(events, run_id=run_id, attempt=f"neg-{run_id}", case_id=controls[2], step=len(events) + 1,
+    emit_event(events, run_id=run_id, attempt=f"neg-{run_id}", case_id=controls[-1], step=len(events) + 1,
                embedding="Static", isa="x86_64", expected="did_not_run_rc_2", observed=f"rc={none.returncode}",
                status="pass" if refused else "fail", reason="no KVM device returned exit 2 did_not_run"
                if refused else f"unexpected rc={none.returncode}", elapsed_ms=0,
@@ -465,7 +524,10 @@ def main_kvm(efi: Path, device: Path, timeout: int) -> int:
         "unrun": len(planned) - len(events),
         "first_divergence": next((ev["first_divergence"] for ev in events if ev["first_divergence"]), None),
         "cells": {str(ev["case_id"]): ev["observed"] for ev in events},
+        "early_ppm": {str(ev["case_id"]): ev["early_ppm"] for ev in events if ev.get("early_ppm")},
+        "clock_ppm": {str(ev["case_id"]): ev["clock_ppm"] for ev in events if ev.get("clock_ppm")},
         "qualifies_kvm_cross_cpu_clock": rc == 0,
+        "qualifies_kvm_timer_routes": rc == 0,
         "events_path": str(events_path),
         "replay_cmd": f"python3 -IB scripts/test_frm06_cross_cpu_e2e.py --kvm --x86-efi {efi}",
         "exit_code": rc,

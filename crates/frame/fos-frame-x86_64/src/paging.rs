@@ -937,6 +937,52 @@ impl EarlyPageTables {
             })
     }
 
+    /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
+    /// [`LOADED`], to `leaf`, a frame with its writable and executable bits,
+    /// or nowhere. Supervisor only, through the loaded program's tables,
+    /// which must hold nothing else: otherwise refused without a change. The
+    /// caller has every CPU drop its old translation.
+    pub fn set_probe_page(
+        &mut self,
+        root: u64,
+        leaf: Option<(u64, bool, bool)>,
+    ) -> Result<(), PagingError> {
+        let leaf = match leaf {
+            Some((frame, writable, executable)) => {
+                Some(make_leaf_4k(frame, writable, executable, false)?)
+            }
+            None => None,
+        };
+        let links = [
+            Self::bundle_link(root, core::mem::offset_of!(Self, user_pdpt)),
+            Self::bundle_link(root, core::mem::offset_of!(Self, user_pd)),
+            Self::block_link(root, 0),
+        ];
+        let now = [
+            self.pml4.entries[LOADED_SLOT],
+            self.user_pdpt.entries[0],
+            self.user_pd.entries[0],
+        ];
+        let unused = |entries: &[u64]| entries.iter().all(|&entry| entry == 0);
+        let ours = (now == [0; 3] && self.user_pt[0].entries[0] == 0)
+            || (now.iter().zip(links)).all(|(&entry, link)| entry & !PTE_ACCESSED == link);
+        if !ours
+            || !unused(&self.user_pdpt.entries[1..])
+            || !unused(&self.user_pd.entries[1..])
+            || !unused(&self.user_pt[0].entries[1..])
+            || !(self.user_pt[1..].iter()).all(|table| unused(&table.entries))
+        {
+            return Err(PagingError::MmioWindowInUse);
+        }
+        let [top, middle, low] = if leaf.is_some() { links } else { [0; 3] };
+        // The leaf before the links that make it reachable.
+        self.user_pt[0].entries[0] = leaf.unwrap_or(0);
+        self.user_pd.entries[0] = low;
+        self.user_pdpt.entries[0] = middle;
+        self.pml4.entries[LOADED_SLOT] = top;
+        Ok(())
+    }
+
     pub const fn empty() -> Self {
         Self {
             pml4: PageTable::empty(),

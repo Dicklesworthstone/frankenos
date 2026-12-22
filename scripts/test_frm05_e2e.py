@@ -19,9 +19,19 @@ Joins every linked FRM.05 unit row (`fos-b8s5`, `fos-5oti`, `fos-lpmw`, `fos-0pm
      handoff write-fault protection (`protected=4`, `info_write_fault=1`,
      `info_unchanged=1`), isolated userspace (`isolated=1`, `retired=1`), and
      fresh-attempt repeats with ephemeral ESP teardown.
-3. Live-captured negative controls & inventory reconciliation:
+3. Live probe on four CPUs (`fos-zyju8`, `FOS_MMU:probe`): each CPU caches a
+   translation, the boot CPU changes it, and after every acknowledgement no CPU
+   reads the old frame; then no CPU runs instructions that were written over. x86
+   CPUs drop the translation themselves when told through shared memory, not by
+   an interrupt; Arm uses the broadcast TLBI. QEMU never keeps stale
+   instructions, so their control runs in the model only (`frm05_frm17`).
+   `--x86-stale-efi` and `--arm-stale-efi` name images built with
+   `--features lab-probe-no-invalidate`, which must be caught. Without them
+   those two cases did not run, and the script exits 2.
+4. Live-captured negative controls & inventory reconciliation:
    - W^X breach (`wx=broken`), missing guard unmap (`guards=1`), missing write-fault
-     protection (`info_write_fault=0`), and missing EFI prerequisite (exit 2).
+     protection (`info_write_fault=0`), a stale CPU in the probe's line, and
+     missing EFI prerequisite (exit 2).
 
 Strict Doctrine C5 exit contract:
   0 = passed
@@ -50,6 +60,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 import test_frm02_e2e as frm02  # noqa: E402
+import test_frm06_cross_cpu_e2e as xcpu  # noqa: E402
 
 X86_CPU_ARGS = "qemu64,+smep,+smap,+x2apic,+rdrand"
 ARM_CPU_ARGS = "max"
@@ -77,7 +88,24 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-s73e-neg-missing-efi-did-not-run",
 )
 
-ALL_CASES: tuple[str, ...] = SIMULATED_CASES + NATIVE_CASES
+PROBE_CPUS = 4
+PROBE_LIVE = {
+    "x86_64": "fos-zyju8-x86-live-no-stale-translation-or-instruction",
+    "aarch64": "fos-zyju8-aarch64-live-no-stale-translation-or-instruction",
+}
+PROBE_CONTROL = {
+    "x86_64": "fos-zyju8-x86-live-omitted-invalidation-detected",
+    "aarch64": "fos-zyju8-aarch64-live-omitted-invalidation-detected",
+}
+# A changed line of the live run, and what the judge must name.
+PROBE_MUTATIONS = (
+    ("fos-zyju8-neg-stale-translation-refused", "aarch64", "fresh=4", "fresh=3"),
+    ("fos-zyju8-neg-stale-instruction-refused", "aarch64", "code_fresh=4", "code_fresh=3"),
+    ("fos-zyju8-neg-nothing-was-cached-refused", "x86_64", "cached=3", "cached=0"),
+)
+PROBE_CASES = (*PROBE_LIVE.values(), *PROBE_CONTROL.values(), *(m[0] for m in PROBE_MUTATIONS))
+
+ALL_CASES: tuple[str, ...] = SIMULATED_CASES + NATIVE_CASES + PROBE_CASES
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -169,6 +197,27 @@ def judge_native_mmu_markers(serial: str, arch: str, attempt: str) -> tuple[bool
         "isolated": ready["isolated"],
         "retired": ready["retired"],
     }
+
+
+def probe_divergence(serial: str, arch: str, attempt: str, cpus: int, stale: bool = False) -> str | None:
+    """The first field of the guest's `FOS_MMU:probe` line that is not what `cpus`
+    processors give, or None. `stale`: the image whose other processors keep the
+    old translation, so that only the boot processor reads the new frame."""
+    lines = [line.strip() for line in serial.splitlines() if line.strip().startswith("FOS_MMU:probe")]
+    if len(lines) != 1:
+        return f"{len(lines)} FOS_MMU:probe lines"
+    code = 0 if stale else cpus
+    want = (
+        f"FOS_MMU:probe arch={arch} attempt={attempt} cpus={cpus} expected_cpus={cpus} first={cpus} "
+        f"cached={cpus - 1 if arch == 'x86_64' else 'none'} fresh={1 if stale else cpus} "
+        f"code_first={code} code_fresh={code} retired=1 {'fail' if stale else 'ok'}"
+    ).split()
+    got = lines[0].split()
+    for place, value in enumerate(want):
+        seen = got[place] if place < len(got) else "nothing"
+        if seen != value:
+            return f"{seen} instead of {value}"
+    return None if len(got) == len(want) else f"{got[len(want)]} after the end"
 
 
 def check_simulated_source_contracts() -> dict[str, tuple[bool, str]]:
@@ -351,6 +400,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.05 dual-ISA page-table & shootdown E2E verifier")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
+    parser.add_argument("--x86-stale-efi", type=Path,
+                        help="image built with --features lab-probe-no-invalidate")
+    parser.add_argument("--arm-stale-efi", type=Path,
+                        help="image built with --features lab-probe-no-invalidate")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
@@ -376,6 +429,9 @@ def main(argv: list[str] | None = None) -> int:
         missing.append(f"missing x86_64 EFI: {args.x86_efi}")
     if not args.arm_efi.is_file():
         missing.append(f"missing aarch64 EFI: {args.arm_efi}")
+    for control in (args.x86_stale_efi, args.arm_stale_efi):
+        if control is not None and not control.is_file():
+            missing.append(f"missing control EFI: {control}")
     if not x86_qemu:
         missing.append("missing qemu-system-x86_64")
     if not arm_qemu:
@@ -470,6 +526,72 @@ def main(argv: list[str] | None = None) -> int:
             elapsed_ms=elapsed_ms,
             first_divergence=None if ok else reason,
             extra={"efi_sha256": x86_sha if arch == "x86_64" else arm_sha, "granule": 4096},
+        )
+
+    # The live multi-CPU probe, and the images that skip its invalidation
+    probe_serial: dict[str, tuple[str, str]] = {}
+    machines = {
+        "x86_64": (args.x86_efi, args.x86_stale_efi, x86_wire, ovmf, x86_qemu),
+        "aarch64": (args.arm_efi, args.arm_stale_efi, arm_wire, aavmf, arm_qemu),
+    }
+    for arch, (efi, stale_efi, wire, fw, qbin) in machines.items():
+        for case_id, image, stale in ((PROBE_LIVE[arch], efi, False), (PROBE_CONTROL[arch], stale_efi, True)):
+            step += 1
+            attempt = f"frm05-{arch[:3]}-s{step}-{run_id}"
+            serial, elapsed_ms, reason = "", 0, "no control image was given"
+            status = "unrun"
+            if image is not None:
+                serial, rc, elapsed_ms = xcpu.run_guest(
+                    arch, image.read_bytes(), wire, fw, qbin, attempt, ["-smp", str(PROBE_CPUS)],
+                    work_dir, args.timeout,
+                )
+                divergence = probe_divergence(serial, arch, attempt, PROBE_CPUS, stale)
+                if divergence is None and not stale:
+                    # The window the probe borrowed still takes the user programs.
+                    fine, why, _meta = judge_native_mmu_markers(serial, arch, attempt)
+                    divergence = None if fine else why
+                    probe_serial[arch] = (attempt, serial)
+                if frm02.unreached(rc is None, serial, None):
+                    reason = "the firmware never started the image"
+                else:
+                    status, reason = ("pass", "ok") if divergence is None else ("fail", divergence)
+            emit_event(
+                events,
+                run_id=run_id,
+                attempt=attempt,
+                case_id=case_id,
+                step=step,
+                embedding="Native",
+                isa=arch,
+                expected="stale_translation_detected" if stale else "no_stale_translation_or_instruction",
+                observed=status,
+                status=status,
+                reason=reason,
+                elapsed_ms=elapsed_ms,
+                first_divergence=reason if status == "fail" else None,
+                extra={"efi_sha256": sha256_bytes(image.read_bytes()) if image is not None else None,
+                       "cpus": PROBE_CPUS, "granule": 4096,
+                       "marker": [ln.strip() for ln in serial.splitlines() if "FOS_MMU:probe" in ln]},
+            )
+    for case_id, arch, old, new in PROBE_MUTATIONS:
+        step += 1
+        attempt, serial = probe_serial.get(arch, ("", ""))
+        found = probe_divergence(serial.replace(f" {old} ", f" {new} ", 1), arch, attempt, PROBE_CPUS)
+        caught = found == f"{new} instead of {old}"
+        emit_event(
+            events,
+            run_id=run_id,
+            attempt=f"{attempt}-neg",
+            case_id=case_id,
+            step=step,
+            embedding="Native",
+            isa=arch,
+            expected=f"refused:{new} instead of {old}",
+            observed=f"refused:{found}" if found else "unexpected_accept",
+            status="pass" if caught else "fail" if serial else "unrun",
+            reason="negative control caught" if caught else f"{found}" if serial else "no live line to change",
+            elapsed_ms=0,
+            first_divergence=None if caught or not serial else f"{found}",
         )
 
     # 3. Live-captured negative controls
@@ -581,7 +703,8 @@ def main(argv: list[str] | None = None) -> int:
     dup_cases = sorted(cid for cid, cnt in seen.items() if cnt != 1)
 
     passed = sum(1 for e in events if e["status"] == "pass")
-    failed = sum(1 for e in events if e["status"] != "pass")
+    unrun = sorted(str(e["case_id"]) for e in events if e["status"] == "unrun")
+    failed = len(events) - passed - len(unrun)
     if missing_cases or foreign_cases or dup_cases:
         failed += 1
 
@@ -595,10 +718,12 @@ def main(argv: list[str] | None = None) -> int:
     replay_cmd = (
         f"python3 -IB scripts/test_frm05_e2e.py --x86-efi {args.x86_efi} "
         f"--arm-efi {args.arm_efi} --timeout {args.timeout}"
-    )
+    ) + "".join(f" {name} {image}" for name, image in (
+        ("--x86-stale-efi", args.x86_stale_efi), ("--arm-stale-efi", args.arm_stale_efi),
+    ) if image is not None)
     assert canary not in replay_cmd
 
-    overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
+    overall_rc = 1 if failed else 0 if passed == len(ALL_CASES) else 2
     summary = {
         "schema": "fos.frm05.e2e.summary.v1",
         "run_id": run_id,
@@ -608,7 +733,8 @@ def main(argv: list[str] | None = None) -> int:
         "expected": len(ALL_CASES),
         "passed": passed,
         "failed": failed,
-        "unrun": len(missing_cases),
+        "unrun": len(missing_cases) + len(unrun),
+        "unrun_cases": unrun,
         "missing_cases": missing_cases,
         "foreign_cases": foreign_cases,
         "duplicate_cases": dup_cases,

@@ -975,7 +975,7 @@ fn rdmsr(msr: u32) -> u64 {
 fn wrmsr(msr: u32, val: u64) {
     let lo = val as u32;
     let hi = (val >> 32) as u32;
-    // SAFETY: Privileged ring-0 architectural MSR write (EFER / x2APIC).
+    // SAFETY: ring-0 MSR write: EFER, x2APIC and, where CPUID has them, the TSC deadline and KVM's page (a static).
     unsafe {
         asm!(
             "wrmsr",
@@ -2357,7 +2357,7 @@ struct LoadedRun {
     last: Option<(UserTrap, LoadedStop)>,
     thread: user::ThreadState,
     record: LoadedRecord,
-    clock: Option<PmClock>,
+    clock: Option<RunClock>,
     tick: u32,
     free: [Option<u64>; LOADED_POOL],
     parked: [Option<Parked>; LOADED_SPARES],
@@ -3397,7 +3397,7 @@ impl LoadedRun {
     /// as they are, so no run may hold what firmware left in it. A run that
     /// cannot be scrubbed is no run.
     fn over(cfg: &HandoffConfig<'_>) -> Self {
-        let clock = PmClock::start(cfg);
+        let clock = RunClock::start(cfg);
         let mut free = [None; LOADED_POOL];
         let hole_lo = LoadedWindow::FIXED.base;
         let hole_hi = hole_lo + (LOADED_BLOCKS * LoadedWindow::BLOCK_BYTES) as u64;
@@ -3940,74 +3940,73 @@ impl LoadedRun {
 }
 
 use fos_frame_api::time::{
-    BOOT_DELAYS_NS, CalibrationSample, Interrupt, MonotonicClock, OneShot, TimeError,
-    fire_deadlines, write_deadlines,
+    BOOT_DELAYS_NS, CalibrationSample, ClockSource, Interrupt, MAX_EARLY_PPM, MonotonicClock,
+    OneShot, ParavirtualPage, TimeError, fire_deadlines, write_clock_check, write_deadlines,
 };
 
-/// The x2APIC one-shot timer at the rate the ACPI PM timer gives it, timed on
-/// the PM timer (`fos-5530c`).
+/// The one-shot timer of this processor's route (plan §6.5), always timed on
+/// the ACPI PM timer (`fos-5530c`). On KVM's clock also that and the PM timer
+/// at one moment (`fos-qoppz.1`).
 struct BootOneShot {
     clock: PmClock,
-    /// The interrupt that took the least time per tick so far.
+    /// The rate as it was measured, or by the interrupt since then that took
+    /// the least time per tick.
     best: CalibrationSample,
     timer: MonotonicClock,
+    caps: CpuTimerCaps,
     corrected: bool,
+    both: Option<(u64, u64)>,
 }
 
 impl BootOneShot {
-    const PROBE: u32 = 200_000;
+    /// One count of the PM timer in ns.
+    const PM_TICK_NS: u64 = 1_000_000_000_u64.div_ceil(smp::PM_HZ);
 
-    /// The host can make a probe longer, never shorter. The shortest of a few
-    /// is the nearest to the rate of the timer. A busy host delays them all,
-    /// and then [`Self::fire`] corrects the rate.
     fn start(cfg: &HandoffConfig<'_>) -> Result<Self, TimeError> {
         let mut clock = PmClock::start(cfg).ok_or(TimeError::NoTrustedClockSource)?;
-        let first = Self::read(&mut clock)?;
-        let mut shortest = u64::MAX;
-        for _ in 0..8 {
-            let start = Self::read(&mut clock)?;
-            let end = Self::take(&mut clock, Self::PROBE)?;
-            shortest = shortest.min(end - start);
-            // Eight probes take 26 ms on QEMU. A slow timer gets fewer.
-            if end - first > 100_000_000 {
-                break;
+        let (caps, mut both) = (timer_caps(), None);
+        let best = match MonotonicClock::route(&caps)? {
+            ClockSource::X86TscDeadline => counter_sample(&mut clock)?,
+            ClockSource::X86Paravirtual => {
+                start_paravirt();
+                both = Some(both_clocks(&mut clock)?);
+                Self::sample(ParavirtualPage::HZ, &mut paravirt_now)?
             }
-        }
-        let best = Self::sample(Self::PROBE, shortest);
-        let timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(best))?;
+            _ => Self::sample(smp::PM_HZ, &mut || Self::read(&mut clock))?,
+        };
         Ok(Self {
             clock,
             best,
-            timer,
+            timer: MonotonicClock::calibrate(1, caps, Some(best))?,
+            caps,
             corrected: false,
+            both,
         })
     }
 
-    /// The most PM timer ticks that `count` ticks can have taken, if the
-    /// interrupt was there after `passed_ns`. Two reads can miss one.
-    fn sample(count: u32, passed_ns: u64) -> CalibrationSample {
-        let passed = u128::from(passed_ns) * u128::from(smp::PM_HZ);
-        CalibrationSample {
-            ref_ticks: passed.div_ceil(1_000_000_000) as u64 + 1,
-            ref_hz: smp::PM_HZ,
-            local_ticks: u64::from(count),
-        }
+    /// The rate of the local APIC timer by the clock `now`, which runs at `hz`.
+    fn sample(hz: u64, now: &mut Now<'_>) -> Result<CalibrationSample, TimeError> {
+        CalibrationSample::of_one_shot(hz, |count| {
+            let start = now()?;
+            let end = Self::take(now, ClockSource::X86CalibratedLapicAcpiPm, count.into())?;
+            Ok(end.saturating_sub(start))
+        })
     }
 
     fn read(clock: &mut PmClock) -> Result<u64, TimeError> {
         clock.now().map_err(|_| TimeError::OneShotFault("clock"))
     }
 
-    /// One interrupt after `count` ticks. It stays pending while IF is clear,
-    /// so the clock is read before the handler runs. The boot's own count of
-    /// interrupts does not include it.
-    fn take(clock: &mut PmClock, count: u32) -> Result<u64, TimeError> {
+    /// One interrupt of the timer of `source` after `count` ticks. It stays
+    /// pending while IF is clear, so the clock is read before the handler runs.
+    /// The boot's own count of interrupts does not include it.
+    fn take(now: &mut Now<'_>, source: ClockSource, count: u64) -> Result<u64, TimeError> {
         let before = TIMER_IRQ_COUNT.load(Ordering::Acquire);
-        wrmsr(MSR_X2APIC_INIT_CNT, u64::from(count));
+        arm_one_shot(source, count)?;
         if !wait_x2apic_timer_pending() {
             return Err(TimeError::OneShotFault("not_pending"));
         }
-        let seen = Self::read(clock)?;
+        let seen = now()?;
         if TIMER_IRQ_COUNT.load(Ordering::Acquire) != before {
             return Err(TimeError::OneShotFault("not_masked"));
         }
@@ -4027,19 +4026,19 @@ impl OneShot for BootOneShot {
 
     fn fire(&mut self, delay_ns: u64) -> Result<Interrupt, TimeError> {
         let count = self.timer.ns_to_timer_ticks_ceil(delay_ns)?;
-        let count = u32::try_from(count).map_err(|_| TimeError::TimeOutOfRange)?;
+        let source = self.timer.source();
         let start = Self::read(&mut self.clock)?;
-        let set_ns = start + self.timer.timer_ticks_to_ns(u64::from(count))?;
-        let end = Self::take(&mut self.clock, count)?;
-        let sample = Self::sample(count, end - start);
+        let set_ns = start.saturating_add(self.timer.timer_ticks_to_ns(count)?);
+        let seen_ns = Self::take(&mut || Self::read(&mut self.clock), source, count)?;
+        // It never comes before its ticks are over, so they took this long at
+        // the most. Two looks at the clock can miss one count of it.
+        let most = seen_ns.saturating_sub(start) + Self::PM_TICK_NS;
+        let sample = CalibrationSample::over(count, most, self.best.ref_hz)?;
         if sample.is_faster_than(&self.best) {
-            self.timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(sample))?;
+            self.timer = MonotonicClock::calibrate(1, self.caps, Some(sample))?;
             (self.best, self.corrected) = (sample, true);
         }
-        Ok(Interrupt {
-            set_ns,
-            seen_ns: end,
-        })
+        Ok(Interrupt { set_ns, seen_ns })
     }
 
     fn corrected(&mut self) -> bool {
@@ -4059,20 +4058,43 @@ fn take_pending_irq() {
 }
 
 /// Arm deadlines out of order on the real timer and print when each one woke
-/// (`fos-5530c`). The boot goes on either way: `judge_deadlines` in
-/// `scripts/test_frm02_e2e.py` judges the line.
+/// (`fos-5530c`), and on KVM's clock how far that and the PM timer went
+/// meanwhile (`fos-qoppz.1`). `judge_deadlines` in `scripts/test_frm02_e2e.py`
+/// judges the first line, `scripts/test_frm06_cross_cpu_e2e.py` both. The boot
+/// goes on after a bad one, but it ends here if no clock qualifies.
 #[inline(never)]
 fn check_deadlines(cfg: &HandoffConfig<'_>) {
+    let mut paravirt = None;
     let run = BootOneShot::start(cfg).and_then(|mut hw| {
         let source = hw.timer.source();
         let native = PmClock::CAPS.provenance;
-        fire_deadlines(&mut hw, source, native, BOOT_DELAYS_NS).map(|run| (source, run))
+        let run = fire_deadlines(&mut hw, source, native, BOOT_DELAYS_NS);
+        stop_one_shot(source);
+        if let Some(first) = hw.both {
+            let last = both_clocks(&mut hw.clock)?;
+            let went = |from: u64, to: u64| to.saturating_sub(from);
+            let (clock, pm) = (went(first.0, last.0), went(first.1, last.1));
+            if CalibrationSample::verify_tolerance(clock, pm, MAX_EARLY_PPM).is_err() {
+                stop_paravirt();
+            }
+            paravirt = Some((clock, pm));
+        }
+        run.map(|run| (source, run))
     });
-    let mut line = MarkerBuf::new();
-    if crate::markers::is_valid_attempt(cfg.attempt)
-        && write_deadlines(&mut line, "x86_64", cfg.attempt, &run).is_ok()
-    {
-        com1_write_str(line.as_str());
+    if crate::markers::is_valid_attempt(cfg.attempt) {
+        let mut line = MarkerBuf::new();
+        if write_deadlines(&mut line, "x86_64", cfg.attempt, &run).is_ok() {
+            com1_write_str(line.as_str());
+        }
+        let mut line = MarkerBuf::new();
+        if let Some((clock, pm)) = paravirt
+            && write_clock_check(&mut line, "x86_64", cfg.attempt, clock, pm).is_ok()
+        {
+            com1_write_str(line.as_str());
+        }
+    }
+    if run.is_err_and(TimeError::stops_boot) {
+        poweroff_qemu();
     }
 }
 
@@ -4190,26 +4212,26 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
             continue;
         }
 
-        let done_now = {
+        {
             let audit = SMP_CLOCK_LOCK.lock(
                 cpu_id,
                 &fos_frame_mm::AlreadyMaskedIrq,
                 &fos_frame_mm::NoopYield,
             );
+            // The hint may have moved on while it waited for the lock.
+            if !audit.wants(cpu_id) {
+                wait_spins += 1;
+                continue;
+            }
             let raw = read_x86_clock_for_audit(cpu_id);
             let _ = audit.record_locked(cpu_id, raw);
             local_samples = local_samples.saturating_add(1);
             if audit.is_complete() {
                 SMP_CLOCK_HINT.store(CROSS_CPU_HINT_DONE, Ordering::Release);
-                true
-            } else {
-                let next = audit.next_missing_partner().unwrap_or(CROSS_CPU_HINT_NONE);
-                SMP_CLOCK_HINT.store(next, Ordering::Release);
-                false
+                break;
             }
-        };
-        if done_now {
-            break;
+            let next = audit.next_missing_partner().unwrap_or(CROSS_CPU_HINT_NONE);
+            SMP_CLOCK_HINT.store(next, Ordering::Release);
         }
         for _ in 0..16 {
             core::hint::spin_loop();
@@ -4235,6 +4257,7 @@ fn run_ap_cross_cpu_clock() {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
 }
 
 #[inline(never)]
@@ -4321,6 +4344,7 @@ fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
             com1_write_str(line.as_str());
         }
     }
+    emit_mmu_probe(cfg, expected_aps);
     if let Some(run_bsp) = cfg.smp_sched_bsp {
         run_bsp(
             ready_aps,
@@ -4377,6 +4401,7 @@ pub fn ap_join_and_frame_work(slot: u32, generation: u32) -> Option<usize> {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
     Some(my_cpu)
 }
 
@@ -4450,5 +4475,271 @@ impl LoadedRun {
         let stop = self.retire()?;
         self.forget()?;
         Ok(stop)
+    }
+}
+
+/// A clock in ns that a one-shot timer is measured with.
+type Now<'a> = dyn FnMut() -> Result<u64, TimeError> + 'a;
+
+/// How KVM names itself in EBX, ECX and EDX, and where its features are
+/// (<https://docs.kernel.org/virt/kvm/x86/cpuid.html>).
+const CPUID_HYPERVISOR: u32 = 0x4000_0000;
+const KVM_SIGNATURE: (u32, u32, u32) = (0x4b4d_564b, 0x564b_4d56, 0x4d);
+const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
+/// Where a processor says in which page KVM is to keep its time
+/// (<https://docs.kernel.org/virt/kvm/x86/msr.html>).
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6E0;
+/// The timer mode that waits for a count of the cycle counter.
+const LVT_TSC_DEADLINE: u64 = 0b10 << 17;
+
+/// The boot processor's time as KVM keeps it. The host writes here for as long
+/// as the guest runs, and the guest only ever loads it.
+static PARAVIRT: ParavirtualPage = ParavirtualPage::new();
+
+/// The clocks and timers this processor offers, by its own `CPUID` (plan §6.5).
+fn timer_caps() -> CpuTimerCaps {
+    let features = X86Features::from_raw(probe_cpuid());
+    let (_, ebx, ecx, edx) = cpuid_query(CPUID_HYPERVISOR, 0);
+    let kvm_clock = cpuid_query(1, 0).2 >> 31 != 0
+        && (ebx, ecx, edx) == KVM_SIGNATURE
+        && cpuid_query(CPUID_HYPERVISOR + 1, 0).0 & KVM_FEATURE_CLOCKSOURCE2 != 0;
+    CpuTimerCaps {
+        cpuid_tsc_deadline: features.tsc_deadline,
+        invariant_tsc: features.invtsc,
+        paravirt_hz: kvm_clock.then_some(ParavirtualPage::HZ),
+        ..PmClock::CAPS
+    }
+}
+
+/// Have KVM keep the time in [`PARAVIRT`], whose address is the same for the
+/// processor and the host. Only for a processor whose `CPUID` offers it.
+fn start_paravirt() {
+    wrmsr(MSR_KVM_SYSTEM_TIME_NEW, PARAVIRT.0.as_ptr() as u64 | 1);
+}
+
+/// Take the page back from KVM. It then has no time, so programs get the PM
+/// timer ([`RunClock::start`]).
+fn stop_paravirt() {
+    wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
+    PARAVIRT.0[0].store(0, Ordering::Release);
+}
+
+fn paravirt_now() -> Result<u64, TimeError> {
+    PARAVIRT.now(rdtsc)
+}
+
+/// KVM's clock and the PM timer at one moment: the look that took least of a
+/// few, with the first clock read on both sides of the second.
+fn both_clocks(clock: &mut PmClock) -> Result<(u64, u64), TimeError> {
+    let mut best = (u64::MAX, (0, 0));
+    for _ in 0..8 {
+        let before = paravirt_now()?;
+        let pm = BootOneShot::read(clock)?;
+        let took = paravirt_now()?.saturating_sub(before);
+        if took < best.0 {
+            best = (took, (before + took / 2, pm));
+        }
+    }
+    Ok(best.1)
+}
+
+/// The rate of the cycle counter over 20 ms of the PM timer. A timer that
+/// stands still does not hold the boot.
+fn counter_sample(clock: &mut PmClock) -> Result<CalibrationSample, TimeError> {
+    let mut look = || {
+        let (cycles, count) = PmClock::read(clock.port);
+        clock.clock.sample(cycles, count).map(|at| (cycles, at.ns))
+    };
+    let (first, start) = look()?;
+    for _ in 0..1_000_000 {
+        let (last, now) = look()?;
+        let passed = now.saturating_sub(start);
+        if passed >= 20_000_000 {
+            return CalibrationSample::over(last.wrapping_sub(first), passed, smp::PM_HZ);
+        }
+    }
+    Err(TimeError::OneShotFault("clock"))
+}
+
+/// Ask the timer of a route for one interrupt after `count` of its ticks.
+fn arm_one_shot(source: ClockSource, count: u64) -> Result<(), TimeError> {
+    if source == ClockSource::X86TscDeadline {
+        wrmsr(MSR_X2APIC_LVT_TIMER, LVT_TSC_DEADLINE | VECTOR_TIMER as u64);
+        // Neither write waits for the other, and a deadline counts only in its
+        // own mode (Intel SDM volume 3, "TSC-Deadline Mode").
+        core::sync::atomic::fence(Ordering::SeqCst);
+        wrmsr(MSR_IA32_TSC_DEADLINE, rdtsc().wrapping_add(count));
+        return Ok(());
+    }
+    let count = u32::try_from(count).map_err(|_| TimeError::TimeOutOfRange)?;
+    wrmsr(MSR_X2APIC_INIT_CNT, u64::from(count));
+    Ok(())
+}
+
+/// Leave the timer as the rest of the boot uses it: off, and counting ticks.
+fn stop_one_shot(source: ClockSource) {
+    if source == ClockSource::X86TscDeadline {
+        wrmsr(MSR_IA32_TSC_DEADLINE, 0);
+        wrmsr(MSR_X2APIC_LVT_TIMER, VECTOR_TIMER as u64);
+    }
+}
+
+/// The clock of loaded programs: KVM's if the boot took it, else the PM timer.
+/// KVM's may step back a little when the host moves the processor, so a program
+/// gets the latest time it had until the clock is past that.
+enum RunClock {
+    Pm(PmClock),
+    Paravirt { began: u64, last: u64 },
+}
+
+impl RunClock {
+    fn start(cfg: &HandoffConfig<'_>) -> Option<Self> {
+        match paravirt_now() {
+            Ok(began) => Some(Self::Paravirt { began, last: 0 }),
+            Err(_) => PmClock::start(cfg).map(Self::Pm),
+        }
+    }
+
+    fn now(&mut self) -> Result<u64, &'static str> {
+        match self {
+            Self::Pm(clock) => clock.now(),
+            Self::Paravirt { began, last } => {
+                let now = paravirt_now().map_err(|_| "reason=clock")?;
+                *last = now.saturating_sub(*began).max(*last);
+                Ok(*last)
+            }
+        }
+    }
+}
+
+use fos_frame_api::mmu::{PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage};
+
+/// The multi-CPU probe's address (`FRM.05`): the first page of the loaded
+/// program's window, which leads nowhere until Nucleus stages a program.
+const PROBE_AT: u64 = LOADED.base;
+/// Turns of a secondary's wait for the next step, and of the BSP's for the
+/// secondaries.
+const PROBE_FOLLOW_TURNS: u64 = 1_000_000_000;
+const PROBE_LEAD_TURNS: u64 = 100_000_000;
+
+static PROBE_GATE: ProbeGate = ProbeGate::new();
+
+#[repr(C, align(4096))]
+struct ProbeFrame([u32; 1024]);
+
+/// The two data frames, and the code frame. Every access goes through
+/// [`PROBE_AT`]: here only their addresses count.
+static PROBE_DATA: [ProbeFrame; 2] = [ProbeFrame([PROBE_OLD; 1024]), ProbeFrame([PROBE_NEW; 1024])];
+static PROBE_CODE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+
+/// This processor in the multi-CPU probe. The secondaries have no fault
+/// handler, so [`ProbeGate`] never has them use an address that leads
+/// nowhere, or run a page of data.
+struct ProbeSide;
+
+impl ProbeSide {
+    /// Drop this processor's translation of the probe address.
+    #[allow(unsafe_code)]
+    fn drop_translation() {
+        // SAFETY: INVLPG at CPL 0 only discards cached translations.
+        unsafe { asm!("invlpg [{at}]", at = in(reg) PROBE_AT, options(nostack, preserves_flags)) };
+    }
+}
+
+impl ProbeCpu for ProbeSide {
+    #[allow(unsafe_code)]
+    fn load(&mut self) -> u32 {
+        let word: u32;
+        // SAFETY: The gate asks for a load only while the address leads to a
+        // readable probe frame, before and after which it leads to another
+        // one: a stale translation reads that. No Rust reference covers it.
+        unsafe {
+            asm!("mov {word:e}, dword ptr [{at}]", at = in(reg) PROBE_AT, word = lateout(reg) word,
+                options(nostack, preserves_flags, readonly));
+        }
+        word
+    }
+
+    #[allow(unsafe_code)]
+    fn call(&mut self) -> u32 {
+        let word: u32;
+        // SAFETY: The gate asks for a call only when every processor has seen
+        // the last remap and acknowledged this one, to the code frame, RO+X.
+        // It holds `mov eax, value; ret`, which changes only EAX.
+        unsafe { asm!("call {at}", at = in(reg) PROBE_AT, lateout("eax") word) };
+        word
+    }
+
+    fn invalidate(&mut self) {
+        // The control build acknowledges without doing it.
+        if !cfg!(feature = "lab-probe-no-invalidate") {
+            Self::drop_translation();
+        }
+    }
+
+    fn synchronize(&mut self) {
+        // CPUID serializes: code another processor changed is fetched anew.
+        let _ = cpuid_query(0, 0);
+    }
+}
+
+impl ProbeOwner for ProbeSide {
+    const REPLACES_LIVE: bool = true;
+
+    #[allow(unsafe_code)]
+    fn map(&mut self, page: ProbePage) -> bool {
+        let [old, new] = &PROBE_DATA;
+        let code = PROBE_CODE.get() as u64;
+        let leaf = match page {
+            ProbePage::Unmapped => None,
+            ProbePage::Old => Some((old.0.as_ptr() as u64, false, false)),
+            ProbePage::New => Some((new.0.as_ptr() as u64, false, false)),
+            ProbePage::CodeWrite => Some((code, true, false)),
+            ProbePage::CodeExecute => Some((code, false, true)),
+        };
+        let root = EARLY_TABLES.get() as u64;
+        // SAFETY: Only the BSP changes the tables, here with IF clear and no
+        // other borrow of them. The secondaries' page walks may set accessed
+        // bits in them, never in the entries this writes while they answer
+        // no step. The frames are this image's own.
+        let set = unsafe { (*EARLY_TABLES.get()).set_probe_page(root, leaf) }.is_ok();
+        Self::drop_translation();
+        set
+    }
+
+    #[allow(unsafe_code)]
+    fn write_code(&mut self, value: u32) {
+        // `mov eax, value; ret`.
+        let code = 0xB8 | u64::from(value) << 8 | 0xC3 << 40;
+        // SAFETY: The address leads to the code frame, writable and not
+        // executable, and every processor has acknowledged that.
+        unsafe {
+            asm!("mov qword ptr [{at}], {code}", at = in(reg) PROBE_AT, code = in(reg) code,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    fn publish_code(&mut self) {
+        // Instruction fetch is coherent with stores on x86; the next step's
+        // release store orders this one before it.
+    }
+}
+
+/// `FRM.05` (`fos-0pmt`, `fos-okdo`): whether any processor used a stale
+/// translation or stale instructions, on one `FOS_MMU:probe` line.
+#[inline(never)]
+fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+    let report = PROBE_GATE.run(&mut ProbeSide, others as u32, PROBE_LEAD_TURNS);
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_MMU:probe arch=x86_64 attempt={} {report}",
+            cfg.attempt
+        )
+        .is_ok()
+    {
+        com1_write_str(line.as_str());
     }
 }

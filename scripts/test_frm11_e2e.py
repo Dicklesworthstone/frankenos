@@ -17,6 +17,7 @@ Joins:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -154,12 +155,26 @@ def write_scratch_miri_fixture(parent: Path, name: str, test_body: str) -> Path:
 
 
 KANI_TIMEOUT_S = 900
-# (harness, declared unwind bound, expectation). The weakened harness must fail on the
-# independent safety property and yield a concrete counterexample.
+# (crate, harness, declared unwind bound, expectation). The weakened harness must fail on the
+# independent safety property and yield a concrete counterexample. A `refuted` one leaves out one
+# check of the code beside it, and its own assertion must fail.
+FRM11, FRAME_API = "crates/lab/fos-frm11", "crates/frame/fos-frame-api"
 KANI_HARNESSES = (
-    ("kani_prove_frame_metadata_safety", 6, "verified"),
-    ("kani_prove_ring_index_bounds", 9, "verified"),
-    ("kani_refute_weakened_frame_guard", 6, "counterexample"),
+    (FRM11, "kani_prove_frame_metadata_safety", 6, "verified"),
+    (FRM11, "kani_prove_ring_index_bounds", 9, "verified"),
+    (FRM11, "kani_refute_weakened_frame_guard", 6, "counterexample"),
+    # The typed page tables themselves (`FRM.05`, `fos-zyju8`).
+    (FRAME_API, "mmu::proofs::mappings_never_share_an_address_or_a_frame", 6, "verified"),
+    (FRAME_API, "mmu::proofs::refute_comparing_only_the_starts", 6, "refuted"),
+    (FRAME_API, "mmu::proofs::a_frame_leaves_only_by_its_own_token", 6, "verified"),
+    (FRAME_API, "mmu::proofs::a_pcid_never_shows_another_root", 6, "verified"),
+    (FRAME_API, "mmu::proofs::refute_recycling_a_pcid_without_a_flush", 6, "refuted"),
+    (FRAME_API, "mmu::proofs::an_asid_never_shows_another_root", 6, "verified"),
+    (FRAME_API, "mmu::proofs::refute_rolling_over_without_a_flush", 6, "refuted"),
+    (FRAME_API, "mmu::proofs::no_answer_owed_means_no_stale_translation", 9, "verified"),
+    (FRAME_API, "mmu::proofs::refute_waking_without_a_flush", 9, "refuted"),
+    (FRAME_API, "mmu::proofs::a_processor_runs_only_code_it_synchronised_with", 9, "verified"),
+    (FRAME_API, "mmu::proofs::a_split_waits_for_every_answer", 9, "verified"),
 )
 KANI_SAFETY_ASSERTION = "assertion failed: independent_frame_safety_property(st, next)"
 
@@ -236,37 +251,55 @@ def run_live_kani(
                        "leaked_canary": False, "elapsed_ms": 0, "replay_cmd": f"{kani_bin} --version"})
         return "did-not-run"
 
-    # 2. Run each harness in the fos-frm11 crate. CBMC's goto-cc preprocesses Kani's C
-    #    library with the host C compiler; on macOS use Apple's toolchain, whose headers
-    #    goto-cc parses (a GCC 16 C23 stddef.h is rejected).
-    env = dict(os.environ, KANI_HOME=str(kani_home),
-               CARGO_TARGET_DIR=str(scratch / "kani-target"))
+    # 2. Run each harness in its crate, a few at a time and each in a target directory of its
+    #    own, so that none waits for the build lock of another. CBMC's goto-cc preprocesses
+    #    Kani's C library with the host C compiler; on macOS use Apple's toolchain, whose
+    #    headers goto-cc parses (a GCC 16 C23 stddef.h is rejected).
+    env = dict(os.environ, KANI_HOME=str(kani_home))
     if sys.platform == "darwin":
         env["PATH"] = "/usr/bin:" + env.get("PATH", "")
     status = "passed"
     total_checks = 0
-    for step, (harness, bound, expectation) in enumerate(KANI_HARNESSES, start=101):
-        cmd = [str(kani_bin), "--harness", harness]
+
+    def prove(numbered: tuple[int, tuple[str, str, int, str]]) -> tuple[Any, ...]:
+        step, (crate, harness, bound, expectation) = numbered
+        cmd = [str(kani_bin), "--exact", "--harness", harness]
         if expectation == "counterexample":
             cmd += ["-Z", "concrete-playback", "--concrete-playback=print"]
         t0 = time.monotonic()
-        rc, out = run(cmd, cwd=str(FRM11_MANIFEST.parent), env=env)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        rc, out = run(cmd, cwd=str(ROOT / crate),
+                      env=dict(env, CARGO_TARGET_DIR=str(scratch / f"kani-target-{step}")))
+        return step, crate, harness, bound, expectation, cmd, rc, out, int((time.monotonic() - t0) * 1000)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        proved = list(pool.map(prove, enumerate(KANI_HARNESSES, start=101)))
+    for step, crate, harness, bound, expectation, cmd, rc, out, elapsed_ms in proved:
         failed_n = first_match(r"\*\* (\d+) of \d+ failed", out)
         checks_n = first_match(r"\*\* \d+ of (\d+) failed", out)
         verdict = first_match(r"VERIFICATION:- (SUCCESSFUL|FAILED)", out)
+        covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", out)
         choices: list[int] = []
         if rc is None:
             divergence = f"did-not-run: {out[:200]}"
             if status == "passed":
                 status = "did-not-run"
         elif expectation == "verified":
+            # A case that `cover` names and no input reaches makes the proof empty there.
             divergence = None if (rc == 0 and verdict == "SUCCESSFUL" and failed_n == "0"
-                                  and checks_n and int(checks_n) > 0) else (
+                                  and checks_n and int(checks_n) > 0
+                                  and (crate == FRM11 or covered and covered[1] == covered[2])) else (
                 f"expected a non-vacuous proof, observed rc={rc} verdict={verdict} "
-                f"failed={failed_n} checks={checks_n}")
+                f"failed={failed_n} checks={checks_n} covered={covered and covered[0]}")
             if divergence is None:
                 total_checks += int(checks_n)
+        elif expectation == "refuted":
+            # A failed unwinding or overflow check would say nothing about the rule.
+            reasons = set(re.findall(r"^Failed Checks: (.*)$", out, re.M))
+            divergence = None if (rc == 0 and "encountered one or more panics as expected" in out
+                                  and reasons
+                                  and all(r.startswith("assertion failed: ") for r in reasons)) else (
+                f"expected the rule to break, observed rc={rc} verdict={verdict} "
+                f"reasons={sorted(reasons)}")
         else:
             choices = kani_counterexample(out)
             divergence = None if (rc != 0 and verdict == "FAILED"
@@ -278,13 +311,13 @@ def run_live_kani(
         events.append({
             "run": run_id, "step": step, "case": f"fos-tdm-live-kani-{harness}", "tree": tree,
             "fixture": sha256_bytes(f"{harness}|unwind={bound}".encode())[:16],
-            "expected": {"lane": "Kani", "harness": harness, "unwind": bound,
+            "expected": {"lane": "Kani", "crate": crate, "harness": harness, "unwind": bound,
                          "outcome": expectation},
             "observed": {"exit": rc, "verdict": verdict, "checks": checks_n,
                          "failed_checks": failed_n, "counterexample": choices or None},
             "first_divergence": divergence, "leaked_canary": leaked, "elapsed_ms": elapsed_ms,
             "replay_cmd": (f"KANI_HOME={kani_home} cargo kani --manifest-path "
-                           f"crates/lab/fos-frm11/Cargo.toml {' '.join(cmd[1:])}"),
+                           f"{crate}/Cargo.toml {' '.join(cmd[1:])}"),
         })
         if leaked or (rc is not None and divergence is not None):
             status = "failed"
@@ -294,13 +327,13 @@ def run_live_kani(
     if status == "passed":
         pin_args = ["kani-pin-check", "--observed-kani", version, "--observed-rustc", rustc,
                     "--observed-cbmc", cbmc, "--checks", str(total_checks),
-                    "--unwind", str(min(b for _, b, _ in KANI_HARNESSES))]
+                    "--unwind", str(min(b for _, _, b, _ in KANI_HARNESSES))]
         rc, stdout, stderr, payload = run_cli(bin_path, pin_args, canary)
         code = payload.get("code") if isinstance(payload, dict) else None
         divergence = None if (rc == 0 and code == "OK") else f"pin check rc={rc} code={code}"
         pin_leaked = canary in stdout + stderr
         events.append({
-            "run": run_id, "step": 104, "case": "fos-tdm-live-kani-pin", "tree": tree,
+            "run": run_id, "step": 101 + len(KANI_HARNESSES), "case": "fos-tdm-live-kani-pin", "tree": tree,
             "expected": {"code": "OK"},
             "observed": {"exit": rc, "code": code, "kani": version, "rustc": rustc,
                          "cbmc": cbmc, "checks": total_checks},
@@ -731,8 +764,9 @@ def run_suite(
         "qualifies_frm11": lane == "full" and exit_code == 0,
         "qualifies_miri_lane": lane in ("full", "miri") and live_miri_status == "passed" and not failures,
         "qualifies_kani_lane": lane in ("full", "kani") and live_kani_status == "passed" and not failures,
-        # The Kani harnesses check fos-frm11's bounded models, never the later Frame subject proofs.
-        "kani_subject": "fos-frm11 bounded models (not Frame subject proofs)",
+        # Proofs about the typed page tables that lab and backends share. Not about the tables a
+        # guest runs on, the processors' caches or memory order.
+        "kani_subject": "fos-frm11 bounded models and the page-table model of fos-frame-api",
         "cases_total": len(events),
         "cases_passed": cases_passed,
         "cases_failed": len(failures),

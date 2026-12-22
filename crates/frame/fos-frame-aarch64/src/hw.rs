@@ -3441,26 +3441,26 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
             continue;
         }
 
-        let done_now = {
+        {
             let audit = SMP_CLOCK_LOCK.lock(
                 cpu_id,
                 &fos_frame_mm::AlreadyMaskedIrq,
                 &fos_frame_mm::NoopYield,
             );
+            // The hint may have moved on while it waited for the lock.
+            if !audit.wants(cpu_id) {
+                wait_spins += 1;
+                continue;
+            }
             let raw = read_arm_clock_for_audit(cpu_id);
             let _ = audit.record_locked(cpu_id, raw);
             local_samples = local_samples.saturating_add(1);
             if audit.is_complete() {
                 SMP_CLOCK_HINT.store(CROSS_CPU_HINT_DONE, Ordering::Release);
-                true
-            } else {
-                let next = audit.next_missing_partner().unwrap_or(CROSS_CPU_HINT_NONE);
-                SMP_CLOCK_HINT.store(next, Ordering::Release);
-                false
+                break;
             }
-        };
-        if done_now {
-            break;
+            let next = audit.next_missing_partner().unwrap_or(CROSS_CPU_HINT_NONE);
+            SMP_CLOCK_HINT.store(next, Ordering::Release);
         }
         for _ in 0..16 {
             core::hint::spin_loop();
@@ -3486,6 +3486,7 @@ fn run_ap_cross_cpu_clock() {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
 }
 
 #[inline(never)]
@@ -3572,6 +3573,7 @@ fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
             pl011_write_str(line.as_str());
         }
     }
+    emit_mmu_probe(cfg, expected_aps);
     if let Some(run_bsp) = cfg.smp_sched_bsp {
         run_bsp(
             ready_aps,
@@ -3627,6 +3629,7 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
     Some(my_cpu)
 }
 
@@ -3700,5 +3703,159 @@ impl LoadedRun {
         let stop = self.retire()?;
         self.forget()?;
         Ok(stop)
+    }
+}
+
+use fos_frame_api::mmu::{PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage};
+
+/// The multi-CPU probe's address (`FRM.05`): the first page of the loaded
+/// program's window, which leads nowhere until Nucleus stages a program.
+const PROBE_AT: u64 = LOADED.base;
+/// Turns of a secondary's wait for the next step, and of the BSP's for the
+/// secondaries.
+const PROBE_FOLLOW_TURNS: u64 = 1_000_000_000;
+const PROBE_LEAD_TURNS: u64 = 100_000_000;
+
+static PROBE_GATE: ProbeGate = ProbeGate::new();
+
+#[repr(C, align(4096))]
+struct ProbeFrame([u32; 1024]);
+
+/// The two data frames, and the code frame. Every access goes through
+/// [`PROBE_AT`]: here only their addresses count.
+static PROBE_DATA: [ProbeFrame; 2] = [ProbeFrame([PROBE_OLD; 1024]), ProbeFrame([PROBE_NEW; 1024])];
+static PROBE_CODE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+
+/// This processor in the multi-CPU probe. The secondaries' vectors only
+/// park, so [`ProbeGate`] never has them use an address that leads nowhere,
+/// or run a page of data.
+struct ProbeSide;
+
+impl ProbeSide {
+    /// End every processor's use of the address's old translation, once the
+    /// tables no longer hold it.
+    #[allow(unsafe_code)]
+    fn broadcast() {
+        let page = PROBE_AT >> 12;
+        // SAFETY: At EL1 the barriers and TLBI only discard cached
+        // translations. The control build tells no other processor.
+        unsafe {
+            if cfg!(feature = "lab-probe-no-invalidate") {
+                asm!("dsb ishst", "tlbi vaae1, {page}", "dsb nsh", "isb",
+                    page = in(reg) page, options(nostack, preserves_flags));
+            } else {
+                asm!("dsb ishst", "tlbi vaae1is, {page}", "dsb ish", "isb",
+                    page = in(reg) page, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
+impl ProbeCpu for ProbeSide {
+    #[allow(unsafe_code)]
+    fn load(&mut self) -> u32 {
+        let word: u32;
+        // SAFETY: The gate asks for a load only while the address leads to a
+        // readable probe frame, after a broadcast. If that was missed, the
+        // stale translation leads to the other one. No Rust reference covers
+        // either.
+        unsafe {
+            asm!("ldr {word:w}, [{at}]", at = in(reg) PROBE_AT, word = lateout(reg) word,
+                options(nostack, preserves_flags, readonly));
+        }
+        word
+    }
+
+    #[allow(unsafe_code)]
+    fn call(&mut self) -> u32 {
+        let word: u32;
+        // SAFETY: The gate asks for a call only when every processor has seen
+        // the last remap and acknowledged this one, to the code frame, RO+X.
+        // It holds `mov w0, value; ret`, which changes only W0.
+        unsafe { asm!("blr {at}", at = in(reg) PROBE_AT, lateout("w0") word, out("lr") _) };
+        word
+    }
+
+    fn invalidate(&mut self) {
+        // The broadcast in `map` did it, and completed before this step.
+    }
+
+    #[allow(unsafe_code)]
+    fn synchronize(&mut self) {
+        // SAFETY: ISB only discards instructions already fetched.
+        unsafe { asm!("isb", options(nostack, preserves_flags)) };
+    }
+}
+
+impl ProbeOwner for ProbeSide {
+    const REPLACES_LIVE: bool = false;
+
+    #[allow(unsafe_code)]
+    fn map(&mut self, page: ProbePage) -> bool {
+        let [old, new] = &PROBE_DATA;
+        let code = PROBE_CODE.get() as u64;
+        let leaf = match page {
+            ProbePage::Unmapped => None,
+            ProbePage::Old => Some((old.0.as_ptr() as u64, false, false)),
+            ProbePage::New => Some((new.0.as_ptr() as u64, false, false)),
+            ProbePage::CodeWrite => Some((code, true, false)),
+            ProbePage::CodeExecute => Some((code, false, true)),
+        };
+        let root = EARLY_TABLES.get() as u64;
+        // SAFETY: Only the BSP changes the tables, here with interrupts
+        // masked and no other borrow of them, and no processor uses the
+        // address until the next step. The frames are this image's own.
+        let broken = unsafe { (*EARLY_TABLES.get()).set_probe_page(root, None) }.is_ok();
+        Self::broadcast();
+        if !broken || leaf.is_none() {
+            return broken;
+        }
+        // SAFETY: As above; the barriers show the new leaf to every walk.
+        unsafe {
+            let made = (*EARLY_TABLES.get()).set_probe_page(root, leaf).is_ok();
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+            made
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn write_code(&mut self, value: u32) {
+        // `mov w0, value; ret`, for a value of 16 bits.
+        let code = u64::from(0x5280_0000 | (value & 0xffff) << 5) | 0xD65F_03C0 << 32;
+        // SAFETY: The address leads to the code frame, writable and not
+        // executable, and every processor has acknowledged that.
+        unsafe {
+            asm!("str {code}, [{at}]", at = in(reg) PROBE_AT, code = in(reg) code,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn publish_code(&mut self) {
+        // SAFETY: Cache maintenance by address, on the mapped code frame. The
+        // function lies in one line, and DSB ISH completes it on every
+        // processor. Each then needs its own ISB.
+        unsafe {
+            asm!("dc cvau, {at}", "dsb ish", "ic ivau, {at}", "dsb ish", "isb",
+                at = in(reg) PROBE_AT, options(nostack, preserves_flags));
+        }
+    }
+}
+
+/// `FRM.05` (`fos-0pmt`, `fos-okdo`): whether any processor used a stale
+/// translation or stale instructions, on one `FOS_MMU:probe` line.
+#[inline(never)]
+fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+    let report = PROBE_GATE.run(&mut ProbeSide, others as u32, PROBE_LEAD_TURNS);
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_MMU:probe arch=aarch64 attempt={} {report}",
+            cfg.attempt
+        )
+        .is_ok()
+    {
+        pl011_write_str(line.as_str());
     }
 }

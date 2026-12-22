@@ -10,9 +10,9 @@ use fos_frame_api::mm::{
 };
 use fos_frame_api::time::{
     BOOT_DELAYS_NS, BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineRun,
-    DeadlineTimer, Interrupt, IrqController, IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock,
-    OneShot, TimeError, TimeOracle, TimeOracleFault, TimerWheel, WrappingClock, fire_deadlines,
-    write_deadlines,
+    DeadlineTimer, Interrupt, IrqController, IrqCx, IrqLine, MAX_EARLY_PPM, MAX_RECORDED_FIRES,
+    MonotonicClock, OneShot, ParavirtualPage, TimeError, TimeOracle, TimeOracleFault, TimerWheel,
+    WrappingClock, fire_deadlines, write_clock_check, write_deadlines,
 };
 use fos_frame_api::trap::{
     ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
@@ -1133,8 +1133,64 @@ fn fos_1kc_masked_tsc_deadline_lapic_calibration_and_monotonic_clock() {
         paravirt_hz: Some(1_000_000_000),
         ..caps_masked_hpet
     };
-    let pv_clock = MonotonicClock::calibrate(1, caps_pv, None).unwrap();
+    // The timer beside the paravirtual clock runs at its own rate, so it needs a sample of its
+    // own against that clock. Without one, or with one against another clock, there is no route.
+    let pv_sample = CalibrationSample {
+        ref_ticks: 10_000_000,
+        ref_hz: 1_000_000_000,
+        local_ticks: 625_000,
+    };
+    let pv_clock = MonotonicClock::calibrate(1, caps_pv, Some(pv_sample)).unwrap();
     assert_eq!(pv_clock.source(), ClockSource::X86Paravirtual);
+    assert_eq!(pv_clock.counter_hz(), 1_000_000_000);
+    assert_eq!(pv_clock.timer_hz(), 62_500_000);
+    assert_eq!(pv_clock.ns_to_timer_ticks_ceil(4_000_001), Ok(250_001));
+    for refused in [None, Some(sample), Some(pm_sample)] {
+        assert_eq!(
+            MonotonicClock::calibrate(1, caps_pv, refused).err(),
+            Some(TimeError::InvalidCalibrationSample)
+        );
+    }
+
+    // The four cells of a KVM guest that has a PM timer and a paravirtual clock (`fos-qoppz.1`):
+    // the deadline bit counts only beside an invariant counter.
+    for (deadline, invariant, sample, source) in [
+        (true, true, pm_sample, ClockSource::X86TscDeadline),
+        (
+            false,
+            true,
+            pm_sample,
+            ClockSource::X86CalibratedLapicAcpiPm,
+        ),
+        (true, false, pv_sample, ClockSource::X86Paravirtual),
+        (false, false, pv_sample, ClockSource::X86Paravirtual),
+    ] {
+        let caps = CpuTimerCaps {
+            cpuid_tsc_deadline: deadline,
+            invariant_tsc: invariant,
+            cpuid_tsc_hz: None,
+            paravirt_hz: Some(1_000_000_000),
+            ..caps_pm
+        };
+        let cell = MonotonicClock::calibrate(1, caps, Some(sample)).unwrap();
+        assert_eq!(cell.source(), source, "{deadline} {invariant}");
+        assert_eq!(MonotonicClock::route(&caps), Ok(source));
+        assert_eq!(Ok(cell.timer_hz()), sample.compute_local_hz());
+        // No clock at all stops every cell and the boot, whatever sample is at hand.
+        let none = CpuTimerCaps {
+            acpi_pm_hz: None,
+            paravirt_hz: None,
+            ..caps
+        };
+        assert_eq!(
+            MonotonicClock::calibrate(1, none, Some(sample)).err(),
+            Some(TimeError::NoTrustedClockSource)
+        );
+        let refused = MonotonicClock::route(&none).unwrap_err();
+        assert!(refused.stops_boot());
+    }
+    assert!(!TimeError::InvalidCalibrationSample.stops_boot());
+    assert!(!TimeError::OneShotFault("not_pending").stops_boot());
 
     // Untrusted TSC calibration sample when cpuid_tsc_hz is absent must fail closed!
     let caps_tsc_untrusted_ref = CpuTimerCaps {
@@ -1313,6 +1369,140 @@ impl OneShot for SimOneShot {
 
     fn corrected(&mut self) -> bool {
         std::mem::take(&mut self.corrected)
+    }
+}
+
+/// `fos-qoppz.1`: a timer whose interrupts are seen some microseconds late, as under KVM. One
+/// probe takes the delay for a slower timer, and its deadlines come early.
+#[test]
+fn fos_qoppz_1_one_shot_rate_is_free_of_the_delay_to_see_it() {
+    const HZ: u64 = 62_500_000;
+    const SEEN_LATE_NS: u64 = 13_000;
+    let took = |count: u32| u64::from(count) * 1_000_000_000 / HZ + SEEN_LATE_NS;
+    // How early a deadline of 2 ms comes, in ppm, if the timer is taken to run at `hz`.
+    let early_ppm = |hz: u64| {
+        let ticks = (2_000_000 * hz).div_ceil(1_000_000_000);
+        2_000_000_u64.saturating_sub(ticks * 1_000_000_000 / HZ) / 2
+    };
+    let one = CalibrationSample::over(100_000, took(100_000), 3_579_545).unwrap();
+    assert!(early_ppm(one.compute_local_hz().unwrap()) > MAX_EARLY_PPM);
+
+    // The host stops the processor in most probes, once for longer than a whole probe takes.
+    let mut asked = Vec::new();
+    let sample = CalibrationSample::of_one_shot(3_579_545, |count| {
+        asked.push(count);
+        let stopped = [0, 900_000, 7_000_000, 40_000, 5, 0][asked.len() % 6];
+        Ok(took(count) + stopped)
+    })
+    .unwrap();
+    let hz = sample.compute_local_hz().unwrap();
+    assert!(hz.abs_diff(HZ) * 1_000_000 / HZ < 100, "{hz}");
+    assert_eq!(asked.len(), 16);
+    assert_eq!(asked[..2], CalibrationSample::PROBES);
+
+    // A busy host holds up every probe of one kind, or of both by different times. The
+    // difference alone could make the timer nearly three times as fast as it is. What one
+    // probe gives is never too fast.
+    for (few_late, many_late, at_least) in [
+        (3_000_000, 0, 62_000_000),
+        (0, 1_600_000, 61_900_000),
+        (600_000, 1_900_000, 48_000_000),
+        (9_000_000, 1_000, 62_000_000),
+    ] {
+        let held = |count| took(count) + [many_late, few_late][usize::from(count == 100_000)];
+        let hz = CalibrationSample::of_one_shot(3_579_545, |count| Ok(held(count)))
+            .and_then(|sample| sample.compute_local_hz())
+            .unwrap();
+        assert!((at_least..=HZ).contains(&hz), "{few_late} {many_late} {hz}");
+    }
+
+    // A slow timer gets one round, and a clock that stands still or a refusal gives no rate.
+    let mut rounds = 0;
+    let slow = CalibrationSample::of_one_shot(1_000_000_000, |count| {
+        rounds += 1;
+        Ok(u64::from(count) * 1_000)
+    });
+    assert_eq!(slow.unwrap().compute_local_hz(), Ok(1_000_000));
+    assert_eq!(rounds, 2);
+    let still = CalibrationSample::of_one_shot(1_000_000_000, |_| Ok(5)).unwrap();
+    assert_eq!(
+        still.compute_local_hz(),
+        Err(TimeError::InvalidCalibrationSample)
+    );
+    let fault = TimeError::OneShotFault("not_pending");
+    assert_eq!(
+        CalibrationSample::of_one_shot(1, |_| Err(fault)),
+        Err(fault)
+    );
+
+    // The line of a guest on the hypervisor's clock, at the limit and just over it.
+    let line = |clock_ns| {
+        let mut line = String::new();
+        write_clock_check(&mut line, "x86_64", "a-1", clock_ns, 1_000_000).unwrap();
+        line
+    };
+    assert_eq!(
+        line(995_000),
+        "FOS_CLOCK:paravirt arch=x86_64 attempt=a-1 clock_ns=995000 ref_ns=1000000 ok\n"
+    );
+    assert!(line(1_005_001).ends_with(" fail\n") && line(0).ends_with(" fail\n"));
+}
+
+/// `fos-qoppz.1`: the time a KVM guest reads from its clock page. The expected values are worked
+/// out by hand from the published formula.
+#[test]
+fn fos_qoppz_1_paravirtual_page_gives_the_time_or_says_why_not() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let write = |page: &ParavirtualPage, version: u64, at: u64, time: u64, scale: [u8; 8]| {
+        let words = [version, at, time, u64::from_le_bytes(scale)];
+        for (word, value) in page.0.iter().zip(words) {
+            word.store(value, Relaxed);
+        }
+    };
+    // Half of 2^32 as the factor, then the shift and the flags.
+    let half = |shift: i8| [0, 0, 0, 0x80, shift as u8, 1, 0, 0];
+    let page = ParavirtualPage::new();
+    assert_eq!(page.now(|| 9), Err(TimeError::NoTrustedClockSource));
+
+    // 1,000 counts, halved by the shift and again by the factor. The upper half of the first
+    // word is padding.
+    write(&page, 2 | 7 << 32, 4_000, 90, half(-1));
+    assert_eq!(page.now(|| 5_000), Ok(340));
+    // A slow counter: 10 counts of 4 ns.
+    write(&page, 4, 4_000, 90, half(3));
+    assert_eq!(page.now(|| 4_010), Ok(130));
+    // One second at 2.4 GHz: 0xD555_5555 / 2^32 is 5/6, rounded down.
+    write(&page, 6, 0, 0, [0x55, 0x55, 0x55, 0xD5, 0xFF, 0, 0, 0]);
+    assert_eq!(page.now(|| 2_400_000_000), Ok(999_999_999));
+
+    // An update between the two looks at the version: only the second reading counts.
+    let mut reads = 0;
+    write(&page, 8, 0, 0, half(1));
+    let time = page.now(|| {
+        reads += 1;
+        if reads == 1 {
+            write(&page, 10, 100, 1_000, half(1));
+        }
+        107
+    });
+    assert_eq!((time, reads), (Ok(1_007), 2));
+
+    write(&page, 11, 100, 1_000, half(1));
+    let stuck = page.now(|| 107);
+    assert_eq!(stuck, Err(TimeError::OneShotFault("clock_page")));
+    write(&page, 12, 100, 1_000, half(1));
+    let backward = TimeError::ClockRegressed {
+        previous_ticks: 100,
+        observed_ticks: 99,
+    };
+    assert_eq!(page.now(|| 99), Err(backward));
+    write(&page, 14, 100, u64::MAX - 7, half(1));
+    assert_eq!(page.now(|| 107), Ok(u64::MAX));
+    assert_eq!(page.now(|| 108), Err(TimeError::TimeOutOfRange));
+    for shift in [32, i8::MAX, i8::MIN] {
+        write(&page, 16, 100, 0, half(shift));
+        let refused = page.now(|| 107);
+        assert_eq!(refused, Err(TimeError::InvalidCalibrationSample), "{shift}");
     }
 }
 
@@ -3003,4 +3193,78 @@ fn fos_i1e28_cross_cpu_clock_pair_accounting_missing_pair_single_cpu_and_wrap() 
     let sw_unlocked = wrap64.summary(2, 4, 0, 0);
     assert!(!sw_unlocked.passed());
     assert_eq!(sw_unlocked.unlocked_reads, 1);
+}
+
+/// The loop of the cross-CPU clock probe over a lock that serves in turn. Each
+/// processor looks at the hint at its own pace, which `seed` sets. With
+/// `recheck` it asks once more when it holds the lock.
+fn clock_probe(
+    cpus: usize,
+    mut seed: u64,
+    recheck: bool,
+) -> fos_frame_api::time::CrossCpuClockSummary {
+    use std::collections::VecDeque;
+    const FLOOR: u32 = 64;
+    const ROUNDS: u32 = 2048;
+    let audit = fos_frame_api::time::CrossCpuClockAudit::new(cpus, FLOOR, u64::MAX);
+    let mut below = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    let pace: Vec<u64> = (0..cpus)
+        .map(|_| [1, 1, 2, 3, 8][below(5) as usize])
+        .collect();
+    let mut looks_at: Vec<u64> = (0..cpus).map(|_| below(40)).collect();
+    let mut waiting = VecDeque::new();
+    let (mut hint, mut now, mut idle) = (None, 0u64, 0);
+    while idle < 100 {
+        now += 1;
+        for (cpu, looks) in looks_at.iter().enumerate() {
+            let taken = audit.cpu_samples(cpu);
+            let asks = now >= *looks
+                && taken < ROUNDS
+                && (taken < FLOOR || hint == Some(cpu))
+                && !waiting.contains(&cpu);
+            if asks {
+                waiting.push_back(cpu);
+            }
+        }
+        let Some(cpu) = waiting.pop_front() else {
+            idle += 1;
+            continue;
+        };
+        idle = 0;
+        looks_at[cpu] = now + pace[cpu];
+        if recheck && !audit.wants(cpu) {
+            continue;
+        }
+        assert_eq!(audit.record_locked(cpu, now), Ok(true));
+        if audit.is_complete() {
+            break;
+        }
+        hint = audit.next_missing_partner();
+    }
+    audit.summary(cpus, 0, 0, 0)
+}
+
+#[test]
+fn fos_i1e28_the_clock_probe_sees_every_pair_whatever_the_pace() {
+    let mut unfinished = 0;
+    for cpus in 1..=fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
+        for seed in 0..60 {
+            let run = clock_probe(cpus, seed, true);
+            assert!(run.passed(), "{cpus} processors, seed {seed}: {run:?}");
+            // Past the floor, one sample closes a pair, or leads to one that
+            // does unless a processor below the floor comes first.
+            let most = 2 * (64 * cpus + run.pairs_expected) as u64;
+            assert!(
+                run.total_samples <= most,
+                "{cpus} processors, seed {seed}: {run:?}"
+            );
+            // As the probe was: named by the hint, a processor samples however
+            // long ago that was.
+            unfinished += usize::from(!clock_probe(cpus, seed, false).passed());
+        }
+    }
+    assert!(unfinished > 0, "the model does not show the defect");
 }

@@ -6,11 +6,17 @@
 //! and Break-Before-Make huge-page splitting across 4 KiB and 16 KiB granules.
 #![forbid(unsafe_code)]
 
+#[cfg(kani)]
+mod proofs;
+
 pub const MAX_CPUS: usize = 8;
-pub const MAX_TABLE_SLOTS: usize = 32;
+/// The proofs (`mmu/proofs.rs`) take a table of four. A step treats every slot
+/// alike and writes to one, and the rules are about two.
+pub const MAX_TABLE_SLOTS: usize = if cfg!(kani) { 4 } else { 32 };
 pub const MAX_PCID_SLOTS: usize = 16;
 pub const MAX_ASID_SLOTS: usize = 16;
-pub const MAX_TLB_ENTRIES: usize = 32;
+/// The proofs follow one entry, and nothing the model does looks at two.
+pub const MAX_TLB_ENTRIES: usize = if cfg!(kani) { 2 } else { 32 };
 pub const USER_VA_LIMIT_48: u64 = 1u64 << 47;
 
 /// Safe replacement root reserved for kernel-only `CR3` (`PCID 0`) and empty
@@ -48,13 +54,27 @@ impl Granule {
         (self.huge_bytes() / self.page_bytes()) as usize
     }
 
-    pub const fn is_aligned(self, addr: u64, huge: bool) -> bool {
-        let size = if huge {
+    /// The bytes one leaf covers, always a power of two.
+    pub const fn leaf_bytes(self, huge: bool) -> u64 {
+        if huge {
             self.huge_bytes()
         } else {
             self.page_bytes()
-        };
-        addr.is_multiple_of(size)
+        }
+    }
+
+    pub const fn is_aligned(self, addr: u64, huge: bool) -> bool {
+        addr & (self.leaf_bytes(huge) - 1) == 0
+    }
+}
+
+/// Whether two ranges, each an address and its bytes, share a byte. This needs
+/// no end of either, which could be past the last address.
+const fn overlap((a, a_bytes): (u64, u64), (b, b_bytes): (u64, u64)) -> bool {
+    if a <= b {
+        b - a < a_bytes
+    } else {
+        a - b < b_bytes
     }
 }
 
@@ -373,7 +393,9 @@ impl PageTable {
         })
     }
 
-    /// Install a new validated mapping into an empty slot.
+    /// Install a new validated mapping into an empty slot. No address and no
+    /// frame it covers may belong to another mapping, also if one of the two is
+    /// huge or is being broken.
     ///
     /// Any invalid transition fails closed with **zero mutation** of slots,
     /// `root_gen`, `next_mapping_gen`, or frame ownership.
@@ -400,17 +422,17 @@ impl PageTable {
         if kind == MappingFrameKind::UserDevice && perm.is_executable() {
             return Err(MmuError::DeviceCannotExecute);
         }
+        let bytes = self.granule.leaf_bytes(huge);
         let mut free_idx = None;
         for (idx, slot) in self.slots.iter().enumerate() {
             match slot {
                 Some(existing) => {
-                    if existing.va == va {
+                    let (SlotState::Valid(e) | SlotState::Breaking(e)) = existing.state;
+                    let taken = e.granule.leaf_bytes(e.huge);
+                    if overlap((existing.va, taken), (va, bytes)) {
                         return Err(MmuError::BreakBeforeMakeRequired);
                     }
-                    let existing_paddr = match existing.state {
-                        SlotState::Valid(e) | SlotState::Breaking(e) => e.paddr,
-                    };
-                    if existing_paddr == paddr {
+                    if overlap((e.paddr, taken), (paddr, bytes)) {
                         return Err(MmuError::FrameAlreadyMapped);
                     }
                 }
@@ -455,8 +477,10 @@ impl PageTable {
             .root_gen
             .checked_add(1)
             .ok_or(MmuError::GenerationExhausted)?;
-        for slot in self.slots.iter_mut().flatten() {
-            if slot.va == va {
+        for slot in &mut self.slots {
+            if let Some(slot) = slot
+                && slot.va == va
+            {
                 return match slot.state {
                     SlotState::Valid(entry) => {
                         slot.state = SlotState::Breaking(entry);
@@ -623,8 +647,11 @@ impl PcidSpace {
         let seq = self.use_seq;
         let cap = self.max_pcid as usize;
 
-        for slot in self.lru[cpu][..cap].iter_mut().flatten() {
-            if slot.root == root && slot.root_gen == root_gen {
+        for slot in &mut self.lru[cpu][..cap] {
+            if let Some(slot) = slot
+                && slot.root == root
+                && slot.root_gen == root_gen
+            {
                 slot.last_use = seq;
                 self.active[cpu] = (slot.pcid, root, root_gen);
                 return Ok(PcidSwitchReport {
@@ -741,8 +768,11 @@ impl PcidSpace {
             return Err(MmuError::InvalidCpu);
         }
         let (pcid, _, _) = self.active[cpu];
-        for entry in self.tlb[cpu].iter().flatten() {
-            if entry.tag == pcid && entry.va == va {
+        for entry in &self.tlb[cpu] {
+            if let Some(entry) = entry
+                && entry.tag == pcid
+                && entry.va == va
+            {
                 if entry.owner_root != expected_root {
                     return Err(MmuError::StaleTlbSentinel {
                         cpu,
@@ -856,8 +886,11 @@ impl AsidSpace {
             });
         }
         let cap = self.max_asid as usize;
-        for b in self.bindings[..cap].iter().flatten() {
-            if b.root == root && b.asid_gen == self.asid_gen {
+        for b in &self.bindings[..cap] {
+            if let Some(b) = b
+                && b.root == root
+                && b.asid_gen == self.asid_gen
+            {
                 self.active[cpu] = (b.asid, root, self.asid_gen);
                 return Ok(AsidSwitchReport {
                     asid: b.asid,
@@ -873,11 +906,11 @@ impl AsidSpace {
 
         if self.next_asid > self.max_asid {
             rollover_occurred = true;
-            self.rollovers += 1;
             self.asid_gen = self
                 .asid_gen
                 .checked_add(1)
                 .ok_or(MmuError::GenerationExhausted)?;
+            self.rollovers += 1;
             self.bindings = [None; MAX_ASID_SLOTS];
             self.next_asid = 1;
 
@@ -898,8 +931,11 @@ impl AsidSpace {
                     continue;
                 }
                 let mut existing = None;
-                for b in self.bindings[..cap].iter().flatten() {
-                    if b.root == active_root && b.asid_gen == self.asid_gen {
+                for b in &self.bindings[..cap] {
+                    if let Some(b) = b
+                        && b.root == active_root
+                        && b.asid_gen == self.asid_gen
+                    {
                         existing = Some(b.asid);
                         break;
                     }
@@ -926,8 +962,11 @@ impl AsidSpace {
         }
 
         // Check if `root` was just pinned by another active CPU during rollover.
-        for b in self.bindings[..cap].iter().flatten() {
-            if b.root == root && b.asid_gen == self.asid_gen {
+        for b in &self.bindings[..cap] {
+            if let Some(b) = b
+                && b.root == root
+                && b.asid_gen == self.asid_gen
+            {
                 self.active[cpu] = (b.asid, root, self.asid_gen);
                 return Ok(AsidSwitchReport {
                     asid: b.asid,
@@ -997,8 +1036,11 @@ impl AsidSpace {
             return Err(MmuError::InvalidCpu);
         }
         let (asid, _, _) = self.active[cpu];
-        for entry in self.tlb[cpu].iter().flatten() {
-            if entry.tag == asid && entry.va == va {
+        for entry in &self.tlb[cpu] {
+            if let Some(entry) = entry
+                && entry.tag == asid
+                && entry.va == va
+            {
                 if entry.owner_root != expected_root {
                     return Err(MmuError::CrossRootAsidLeak {
                         cpu,
@@ -1322,12 +1364,14 @@ impl ShootdownDomain {
         if self.code_gen == 0 {
             return Err(MmuError::WriterNotRetired);
         }
-        self.writable_alias_active = false;
-        self.writer_retired = true;
+        // Without a new generation the old proofs of synchronisation would
+        // stand for the new code, so a refusal leaves the writer in place.
         self.exec_gen = self
             .exec_gen
             .checked_add(1)
             .ok_or(MmuError::GenerationExhausted)?;
+        self.writable_alias_active = false;
+        self.writer_retired = true;
         Ok(WriterRetirementEvidence {
             root: self.root,
             va,
@@ -1573,5 +1617,324 @@ impl ShootdownDomain {
                 woken_readers_mask: parked_readers_mask,
             })
         }
+    }
+}
+
+/// The word in the frame the multi-CPU probe leaves ([`ProbePage::Old`]).
+pub const PROBE_OLD: u32 = 0x0bad_01d0;
+/// The word in the frame it goes to ([`ProbePage::New`]).
+pub const PROBE_NEW: u32 = 0x600d_0e11;
+
+/// Where the one address of the multi-CPU probe leads (`FRM.05`). No page is
+/// writable and executable (`FOS-INV-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbePage {
+    /// Nowhere.
+    Unmapped,
+    /// The frame that holds [`PROBE_OLD`], read-only.
+    Old,
+    /// The frame that holds [`PROBE_NEW`], read-only.
+    New,
+    /// The code frame, writable and never executable.
+    CodeWrite,
+    /// The code frame, executable and read-only.
+    CodeExecute,
+}
+
+/// What one processor does to its own cached copies in the multi-CPU probe.
+/// The guest's processors and the tests' model run the same [`ProbeGate`].
+pub trait ProbeCpu {
+    /// The word at the probe address, through this processor's translation.
+    fn load(&mut self) -> u32;
+    /// What the function at the probe address returns.
+    fn call(&mut self) -> u32;
+    /// Be rid of this processor's translation of the probe address before
+    /// the answer. On x86 it drops it here; on Arm the owner's broadcast did.
+    fn invalidate(&mut self);
+    /// Forget instructions fetched before the code was published.
+    fn synchronize(&mut self);
+    /// One turn of a wait.
+    fn relax(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
+/// The processor that changes the mapping and the code.
+pub trait ProbeOwner: ProbeCpu {
+    /// Whether a live leaf may be replaced while other processors still hold
+    /// it. x86 allows that. Arm wants break-before-make, so there no
+    /// processor may use the address between the two.
+    const REPLACES_LIVE: bool;
+    /// Lead the probe address to `page` and drop this processor's own
+    /// translation. On Arm also break before make, with the broadcast that
+    /// drops every processor's. False: refused, nothing changed.
+    fn map(&mut self, page: ProbePage) -> bool;
+    /// Write a function that returns `value` through the probe address.
+    fn write_code(&mut self, value: u32);
+    /// Make the code written last what any processor fetches next.
+    fn publish_code(&mut self);
+}
+
+/// What the multi-CPU probe saw. Each count is of processors, the owner
+/// included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// Took part, and should have.
+    pub cpus: u32,
+    pub expected: u32,
+    /// Read the first frame before the change.
+    pub first: u32,
+    /// Still read it after the change and before their invalidation, which
+    /// shows that they had it cached. `None` where the architecture forbids
+    /// the read.
+    pub cached: Option<u32>,
+    /// Read the second frame after every processor's acknowledgement.
+    pub fresh: u32,
+    /// Ran the first function, then the one written over it.
+    pub code_first: u32,
+    pub code_fresh: u32,
+    /// Every processor answered every step and the address leads nowhere.
+    pub retired: bool,
+}
+
+impl ProbeReport {
+    /// Whether no processor used a stale translation or stale instructions.
+    pub fn passed(&self) -> bool {
+        self.retired
+            && self.cpus == self.expected
+            && [self.first, self.fresh, self.code_first, self.code_fresh]
+                .iter()
+                .all(|&count| count == self.cpus)
+    }
+}
+
+impl core::fmt::Display for ProbeReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "cpus={} expected_cpus={} first={} cached=",
+            self.cpus, self.expected, self.first
+        )?;
+        match self.cached {
+            Some(count) => write!(f, "{count}")?,
+            None => f.write_str("none")?,
+        }
+        write!(
+            f,
+            " fresh={} code_first={} code_fresh={} retired={} {}",
+            self.fresh,
+            self.code_first,
+            self.code_fresh,
+            u8::from(self.retired),
+            if self.passed() { "ok" } else { "fail" }
+        )
+    }
+}
+
+/// One step of the probe, which every processor does before the next begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeStep {
+    Load = 1,
+    Call = 2,
+    Invalidate = 3,
+    Synchronize = 4,
+    End = 5,
+}
+
+/// The joined count's flag: the owner has begun, nobody joins any more.
+const PROBE_CLOSED: u32 = 1 << 31;
+/// A step word is its number times this, plus the [`ProbeStep`].
+const PROBE_STEPS: u32 = 8;
+
+/// The stale-translation and stale-instruction probe of `FRM.05`
+/// (`fos-0pmt`, `fos-okdo`): one owner changes where an address leads, then
+/// the code there, and every processor uses the address at each stage. The
+/// owner begins a step only when all have answered the one before. So no
+/// processor touches the address while it leads nowhere, which matters where
+/// a secondary has no fault handler.
+pub struct ProbeGate {
+    joined: core::sync::atomic::AtomicU32,
+    step: core::sync::atomic::AtomicU32,
+    want: core::sync::atomic::AtomicU32,
+    done: core::sync::atomic::AtomicU32,
+    matched: core::sync::atomic::AtomicU32,
+}
+
+impl Default for ProbeGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProbeGate {
+    /// A gate for one run.
+    pub const fn new() -> Self {
+        use core::sync::atomic::AtomicU32;
+        Self {
+            joined: AtomicU32::new(0),
+            step: AtomicU32::new(0),
+            want: AtomicU32::new(0),
+            done: AtomicU32::new(0),
+            matched: AtomicU32::new(0),
+        }
+    }
+
+    /// Do `step` on this processor: whether it gave `want`.
+    fn perform<C: ProbeCpu>(cpu: &mut C, step: u32, want: u32) -> Option<bool> {
+        if step == ProbeStep::Load as u32 {
+            Some(cpu.load() == want)
+        } else if step == ProbeStep::Call as u32 {
+            Some(cpu.call() == want)
+        } else if step == ProbeStep::Invalidate as u32 {
+            cpu.invalidate();
+            Some(true)
+        } else if step == ProbeStep::Synchronize as u32 {
+            cpu.synchronize();
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Another processor's part, until the owner ends the run or gives no
+    /// step for `patience` turns. One that comes after the owner began does
+    /// nothing: nobody waits for it, and the address may lead nowhere.
+    pub fn follow<C: ProbeCpu>(&self, cpu: &mut C, patience: u64) {
+        use core::sync::atomic::Ordering;
+        if self.joined.fetch_add(1, Ordering::AcqRel) & PROBE_CLOSED != 0 {
+            return;
+        }
+        let mut last = 0;
+        loop {
+            let mut waited = 0;
+            let word = loop {
+                let word = self.step.load(Ordering::Acquire);
+                if word != last {
+                    break word;
+                }
+                if waited >= patience {
+                    return;
+                }
+                waited += 1;
+                cpu.relax();
+            };
+            last = word;
+            let want = self.want.load(Ordering::Relaxed);
+            let Some(matched) = Self::perform(cpu, word % PROBE_STEPS, want) else {
+                return;
+            };
+            self.matched
+                .fetch_add(u32::from(matched), Ordering::Relaxed);
+            self.done.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The owner's part: wait up to `patience` turns for `others` processors
+    /// to join, and again for each step. If one stops answering, the address
+    /// stays as it is, since that processor may still use it.
+    pub fn run<C: ProbeOwner>(&self, cpu: &mut C, others: u32, patience: u64) -> ProbeReport {
+        use core::sync::atomic::Ordering;
+        let mut waited = 0;
+        while self.joined.load(Ordering::Acquire) < others && waited < patience {
+            waited += 1;
+            cpu.relax();
+        }
+        let joined = self.joined.fetch_or(PROBE_CLOSED, Ordering::AcqRel) & !PROBE_CLOSED;
+        let mut report = ProbeReport {
+            cpus: joined.saturating_add(1),
+            expected: others.saturating_add(1),
+            ..ProbeReport::default()
+        };
+        let mut lead = ProbeLead {
+            gate: self,
+            cpu,
+            joined,
+            patience,
+            number: 0,
+        };
+        report.retired = lead.probe(&mut report).is_some();
+        lead.begin(ProbeStep::End, 0);
+        report
+    }
+}
+
+/// The owner's side of a run.
+struct ProbeLead<'a, C> {
+    gate: &'a ProbeGate,
+    cpu: &'a mut C,
+    joined: u32,
+    patience: u64,
+    number: u32,
+}
+
+impl<C: ProbeOwner> ProbeLead<'_, C> {
+    /// Publish the next step.
+    fn begin(&mut self, step: ProbeStep, want: u32) {
+        use core::sync::atomic::Ordering;
+        self.gate.want.store(want, Ordering::Relaxed);
+        self.gate.matched.store(0, Ordering::Relaxed);
+        self.gate.done.store(0, Ordering::Relaxed);
+        self.number += 1;
+        self.gate
+            .step
+            .store(self.number * PROBE_STEPS + step as u32, Ordering::Release);
+    }
+
+    /// Have every processor do `step`: how many gave `want`, or `None` when
+    /// one did not answer.
+    fn all(&mut self, step: ProbeStep, want: u32) -> Option<u32> {
+        use core::sync::atomic::Ordering;
+        self.begin(step, want);
+        let own = ProbeGate::perform(self.cpu, step as u32, want)?;
+        let mut waited = 0;
+        while self.gate.done.load(Ordering::Acquire) < self.joined {
+            if waited >= self.patience {
+                return None;
+            }
+            waited += 1;
+            self.cpu.relax();
+        }
+        Some(self.gate.matched.load(Ordering::Relaxed) + u32::from(own))
+    }
+
+    /// Lead the address to `page` and have every processor drop the old
+    /// translation.
+    fn turn(&mut self, page: ProbePage) -> Option<()> {
+        if !self.cpu.map(page) {
+            return None;
+        }
+        self.all(ProbeStep::Invalidate, 0).map(|_| ())
+    }
+
+    /// The whole run, or `None` where it stopped.
+    fn probe(&mut self, report: &mut ProbeReport) -> Option<()> {
+        self.turn(ProbePage::Old)?;
+        report.first = self.all(ProbeStep::Load, PROBE_OLD)?;
+        if !self.cpu.map(ProbePage::New) {
+            return None;
+        }
+        if C::REPLACES_LIVE {
+            report.cached = Some(self.all(ProbeStep::Load, PROBE_OLD)?);
+        }
+        self.all(ProbeStep::Invalidate, 0)?;
+        report.fresh = self.all(ProbeStep::Load, PROBE_NEW)?;
+        // A processor with a stale translation would run a page of data, and
+        // fault.
+        if report.fresh == report.cpus {
+            report.code_first = self.code(1)?;
+            report.code_fresh = self.code(2)?;
+        }
+        self.turn(ProbePage::Unmapped)
+    }
+
+    /// Write a function that returns `value`, publish it, and have every
+    /// processor run it.
+    fn code(&mut self, value: u32) -> Option<u32> {
+        self.turn(ProbePage::CodeWrite)?;
+        self.cpu.write_code(value);
+        self.turn(ProbePage::CodeExecute)?;
+        self.cpu.publish_code();
+        self.all(ProbeStep::Synchronize, 0)?;
+        self.all(ProbeStep::Call, value)
     }
 }

@@ -5557,3 +5557,99 @@ fn fos_op9q_arm_dtb_acpi_and_pptt_parsers_are_fuzz_clean() {
         "arm acpi fuzz coverage ok={acpi_ok} err={acpi_err}"
     );
 }
+
+#[test]
+fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
+    use fos_frame_aarch64::mmu::{DESC_SH_INNER, LOADED};
+    let root = 0x4100_0000;
+    let early = || {
+        let mut tables = Box::new(EarlyArmTables::empty());
+        tables
+            .build_virt_early(
+                root + 4096,
+                root + 8192,
+                root + 12288,
+                0x4420_1000,
+                0x4420_4000,
+                [0x4420_5000, 0x4420_a000],
+                0x4421_0000,
+            )
+            .unwrap();
+        tables
+    };
+    let mut tables = early();
+    let empty = copy_arm(&tables);
+    let link = |offset: usize| (root + offset as u64) | DESC_VALID | DESC_TABLE_OR_PAGE;
+    let links = [
+        link(std::mem::offset_of!(EarlyArmTables, l2_user)),
+        link(std::mem::offset_of!(EarlyArmTables, l3_user)),
+    ];
+    let top = (LOADED.base >> 30) as usize;
+    assert_eq!(LOADED.base, (top as u64) << 30);
+    let (frame, run) = (0x4440_0000, 0x4600_0000);
+    assert!(tables.holds_run(root, run));
+    let page =
+        DESC_VALID | DESC_TABLE_OR_PAGE | DESC_AF | DESC_UXN | DESC_ATTR_NORMAL | DESC_SH_INNER;
+    for (leaf, want) in [
+        (
+            (frame, false, false),
+            frame | page | DESC_AP_RO_EL1 | DESC_PXN,
+        ),
+        (
+            (frame + PAGE_SIZE_4K, false, false),
+            (frame + PAGE_SIZE_4K) | page | DESC_AP_RO_EL1 | DESC_PXN,
+        ),
+        ((frame, true, false), frame | page | DESC_PXN),
+        ((frame, false, true), frame | page | DESC_AP_RO_EL1),
+    ] {
+        tables.set_probe_page(root, Some(leaf)).unwrap();
+        assert_eq!(tables.l3_user[0].entries[0], want);
+        assert_eq!([tables.l1.entries[top], tables.l2_user.entries[0]], links);
+        // No program can be mapped meanwhile.
+        assert!(!tables.holds_run(root, run));
+        // A live page is not replaced: it must lead nowhere first.
+        let live = copy_arm(&tables);
+        assert_eq!(
+            tables.set_probe_page(root, Some((frame, false, false))),
+            Err(MmuError::DeviceWindowInUse)
+        );
+        assert!(same_arm(&tables, &live));
+        for _ in 0..2 {
+            tables.set_probe_page(root, None).unwrap();
+            assert!(same_arm(&tables, &empty));
+        }
+    }
+    assert!(tables.holds_run(root, run));
+
+    for (leaf, want) in [
+        ((frame, true, true), MmuError::WritableAndExecutable),
+        ((frame + 8, false, false), MmuError::MisalignedAddress),
+        ((1 << 52, false, false), MmuError::MisalignedAddress),
+    ] {
+        assert_eq!(tables.set_probe_page(root, Some(leaf)), Err(want));
+        assert!(same_arm(&tables, &empty));
+    }
+
+    // Anything else in the window's tables is refused, and kept.
+    let others: [fn(&mut EarlyArmTables) -> &mut u64; 6] = [
+        |t| &mut t.l1.entries[510],
+        |t| &mut t.l2_user.entries[0],
+        |t| &mut t.l2_user.entries[1],
+        |t| &mut t.l3_user[0].entries[0],
+        |t| &mut t.l3_user[0].entries[1],
+        |t| &mut t.l3_user.last_mut().unwrap().entries[511],
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        let mut used = early();
+        *other(&mut used) = 0x4700_0000 | DESC_VALID;
+        let before = copy_arm(&used);
+        for leaf in [None, Some((frame, false, false))] {
+            assert_eq!(
+                used.set_probe_page(root, leaf),
+                Err(MmuError::DeviceWindowInUse),
+                "{i}"
+            );
+            assert!(same_arm(&used, &before), "{i}");
+        }
+    }
+}

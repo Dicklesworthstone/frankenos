@@ -7169,3 +7169,89 @@ fn fos_op9q_x86_acpi_fuzzed_dmar_ivrs_tpm2_and_pptt_never_panic_and_keep_invaria
         }
     });
 }
+
+#[test]
+fn fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back() {
+    use fos_frame_x86_64::paging::LOADED;
+    let (mut tables, root) = early_tables();
+    let empty = snapshot(&tables);
+    let link = |offset: usize| (root + offset as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    let links = [
+        link(std::mem::offset_of!(EarlyPageTables, user_pdpt)),
+        link(std::mem::offset_of!(EarlyPageTables, user_pd)),
+        link(std::mem::offset_of!(EarlyPageTables, user_pt)),
+    ];
+    let (slot, pdpt, pd, pt) = split_vaddr(LOADED.base).unwrap();
+    assert_eq!((pdpt, pd, pt), (0, 0, 0));
+    let (frame, run) = (0x0640_0000, 0x0800_0000);
+    assert!(tables.holds_run(root, run));
+    // One after the other, as x86 allows: no leaf has the user bit.
+    for (leaf, want) in [
+        ((frame, false, false), frame | PTE_PRESENT | PTE_NO_EXECUTE),
+        (
+            (frame + PAGE_SIZE_4K, false, false),
+            (frame + PAGE_SIZE_4K) | PTE_PRESENT | PTE_NO_EXECUTE,
+        ),
+        (
+            (frame, true, false),
+            frame | PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE,
+        ),
+        ((frame, false, true), frame | PTE_PRESENT),
+    ] {
+        tables.set_probe_page(root, Some(leaf)).unwrap();
+        assert_eq!(tables.user_pt[0].entries[0], want);
+        assert_eq!(
+            [
+                tables.pml4.entries[slot],
+                tables.user_pdpt.entries[0],
+                tables.user_pd.entries[0],
+            ],
+            links
+        );
+        // No program can be mapped meanwhile.
+        assert!(!tables.holds_run(root, run));
+        // The CPU's own bits do not make the page somebody else's.
+        tables.pml4.entries[slot] |= PTE_ACCESSED;
+        tables.user_pdpt.entries[0] |= PTE_ACCESSED;
+        tables.user_pd.entries[0] |= PTE_ACCESSED;
+        tables.user_pt[0].entries[0] |= PTE_ACCESSED | PTE_DIRTY;
+    }
+    for _ in 0..2 {
+        tables.set_probe_page(root, None).unwrap();
+        assert!(snapshot(&tables) == empty);
+    }
+    assert!(tables.holds_run(root, run));
+
+    for (leaf, want) in [
+        ((frame, true, true), PagingError::WritableAndExecutable),
+        ((frame + 8, false, false), PagingError::MisalignedAddress),
+        ((1 << 52, false, false), PagingError::MisalignedAddress),
+    ] {
+        assert_eq!(tables.set_probe_page(root, Some(leaf)), Err(want));
+        assert!(snapshot(&tables) == empty);
+    }
+
+    // Anything else in the window's tables is refused, and kept.
+    let others: [fn(&mut EarlyPageTables) -> &mut u64; 7] = [
+        |t| &mut t.pml4.entries[255],
+        |t| &mut t.user_pdpt.entries[0],
+        |t| &mut t.user_pdpt.entries[1],
+        |t| &mut t.user_pd.entries[1],
+        |t| &mut t.user_pt[0].entries[0],
+        |t| &mut t.user_pt[0].entries[1],
+        |t| &mut t.user_pt.last_mut().unwrap().entries[511],
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        let (mut used, _) = early_tables();
+        *other(&mut used) = 0x0700_0000 | PTE_PRESENT;
+        let before = snapshot(&used);
+        for leaf in [None, Some((frame, false, false))] {
+            assert_eq!(
+                used.set_probe_page(root, leaf),
+                Err(PagingError::MmioWindowInUse),
+                "{i}"
+            );
+            assert!(snapshot(&used) == before, "{i}");
+        }
+    }
+}

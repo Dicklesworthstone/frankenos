@@ -203,9 +203,14 @@ def validate_timer_trace(
     return True, "ok", obs
 
 
-def judge_interrupts(arch: str, attempt: str, serial_text: str) -> tuple[str, dict[str, object]]:
-    """The judge of every gated boot, and here the timer must also have interrupted."""
-    reason, obs = judge_deadlines(deadline_lines(serial_text), arch, attempt)
+def judge_interrupts(
+    arch: str, attempt: str, serial_text: str, source: str | None = None
+) -> tuple[str, dict[str, object]]:
+    """The judge of every gated boot, and here the timer must also have interrupted.
+
+    `source` is the route the guest must have taken, by default that of an emulated processor.
+    """
+    reason, obs = judge_deadlines(deadline_lines(serial_text), arch, attempt, source)
     return ("NoInterrupt", obs) if reason == "ok" and obs["irqs"] == 0 else (reason, obs)
 
 

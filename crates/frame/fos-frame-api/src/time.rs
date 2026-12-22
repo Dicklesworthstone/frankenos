@@ -53,6 +53,14 @@ pub enum TimeError {
     OneShotFault(&'static str),
 }
 
+impl TimeError {
+    /// Whether a boot must end here: without a clock nothing after this can be
+    /// timed (plan §33, `FRM.06`).
+    pub const fn stops_boot(self) -> bool {
+        matches!(self, Self::NoTrustedClockSource)
+    }
+}
+
 /// Hardware or simulated timer backing route (§6.5, §6.6, `fos-1kc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockSource {
@@ -93,6 +101,77 @@ impl CalibrationSample {
     pub fn is_faster_than(&self, other: &Self) -> bool {
         u128::from(self.local_ticks) * u128::from(other.ref_ticks)
             > u128::from(other.local_ticks) * u128::from(self.ref_ticks)
+    }
+
+    /// The counts [`Self::of_one_shot`] asks for.
+    pub const PROBES: [u32; 2] = [100_000, 400_000];
+
+    /// How late a probe is seen at most, if the host does not hold it up.
+    const LATE_NS: u128 = 100_000;
+
+    /// `local_ticks` in `passed_ns` of a reference that runs at `ref_hz`.
+    pub fn over(local_ticks: u64, passed_ns: u64, ref_hz: u64) -> Result<Self, TimeError> {
+        let ref_ticks = (u128::from(passed_ns) * u128::from(ref_hz)).div_ceil(1_000_000_000);
+        let ref_ticks = u64::try_from(ref_ticks).map_err(|_| TimeError::TimeOutOfRange)?;
+        Ok(Self {
+            ref_ticks,
+            ref_hz,
+            local_ticks,
+        })
+    }
+
+    /// The rate of a one-shot timer. `probe` arms it with a count and says how
+    /// many ns of the reference passed until its interrupt was seen.
+    ///
+    /// It is always seen a little late, on a hypervisor by some microseconds.
+    /// One probe alone makes the timer look slow by that, and every deadline
+    /// then comes early (`fos-qoppz.1`). A short probe and a long one are late
+    /// by the same, so their difference is not. A host that stops the processor
+    /// makes a probe longer and never shorter, so the least of a few counts.
+    ///
+    /// A busy host can hold up all of them, and then the difference says
+    /// nothing. Either probe still gives a rate that the timer has at least,
+    /// and the higher of the two is taken. The caller can correct that one by
+    /// what later interrupts show ([`OneShot::corrected`]).
+    pub fn of_one_shot(
+        ref_hz: u64,
+        mut probe: impl FnMut(u32) -> Result<u64, TimeError>,
+    ) -> Result<Self, TimeError> {
+        let mut least = [u64::MAX; 2];
+        let mut spent = 0_u64;
+        for _ in 0..8 {
+            for (least, count) in least.iter_mut().zip(Self::PROBES) {
+                let passed = probe(count)?;
+                *least = passed.min(*least);
+                spent = spent.saturating_add(passed);
+            }
+            // Eight rounds take 64 ms at 62.5 MHz. A slow timer gets fewer.
+            if spent > 100_000_000 {
+                break;
+            }
+        }
+        let ([short, long], [few, many]) = (least, Self::PROBES.map(u64::from));
+        // What both are late by, if it is the same: times `many - few`.
+        let late = (u128::from(many) * u128::from(short))
+            .checked_sub(u128::from(few) * u128::from(long))
+            .filter(|late| *late <= Self::LATE_NS * u128::from(many - few));
+        match (late, long.checked_sub(short)) {
+            (Some(_), Some(passed)) => Self::over(many - few, passed, ref_hz),
+            _ => {
+                // Two looks at the clock can miss one count of it.
+                let alone = |count, passed| {
+                    let mut sample = Self::over(count, passed, ref_hz)?;
+                    sample.ref_ticks = sample.ref_ticks.saturating_add(1);
+                    Ok(sample)
+                };
+                let (short, long) = (alone(few, short)?, alone(many, long)?);
+                if short.is_faster_than(&long) {
+                    Ok(short)
+                } else {
+                    Ok(long)
+                }
+            }
+        }
     }
 
     /// Compute calibrated local frequency in Hz using exact 128-bit integer arithmetic.
@@ -162,9 +241,37 @@ pub struct MonotonicClock {
 }
 
 impl MonotonicClock {
+    /// The route of a processor with these capabilities (plan §6.5). The
+    /// deadline bit counts only beside an invariant counter, and where that is
+    /// hidden the hypervisor's own clock comes before every other.
+    pub fn route(caps: &CpuTimerCaps) -> Result<ClockSource, TimeError> {
+        let has = |hz: Option<u64>| hz.is_some_and(|hz| hz > 0);
+        let known = has(caps.cpuid_tsc_hz) || has(caps.hpet_hz) || has(caps.acpi_pm_hz);
+        let (source, qualifies) = match caps.isa {
+            Isa::Aarch64 => (ClockSource::Arm64GenericTimer, has(caps.arm_cntfrq_hz)),
+            Isa::X86_64 if caps.invariant_tsc && caps.cpuid_tsc_deadline => {
+                (ClockSource::X86TscDeadline, known)
+            }
+            Isa::X86_64 if !caps.invariant_tsc && has(caps.paravirt_hz) => {
+                (ClockSource::X86Paravirtual, true)
+            }
+            Isa::X86_64 if has(caps.hpet_hz) => (ClockSource::X86CalibratedLapicHpet, true),
+            Isa::X86_64 if has(caps.acpi_pm_hz) => (ClockSource::X86CalibratedLapicAcpiPm, true),
+            Isa::X86_64 => (ClockSource::X86Paravirtual, has(caps.paravirt_hz)),
+        };
+        if qualifies {
+            Ok(source)
+        } else {
+            Err(TimeError::NoTrustedClockSource)
+        }
+    }
+
     /// Select and calibrate the platform clock + one-shot timer source (`fos-1kc`).
     /// When x86_64 `cpuid_tsc_deadline == false`, MUST select calibrated LAPIC one-shot
     /// against HPET or ACPI PM timer (or fail closed if no trusted reference exists).
+    ///
+    /// The sample gives the rate of the timer of [`Self::route`] against that
+    /// route's own reference: the paravirtual clock, or HPET or the PM timer.
     pub fn calibrate(
         cpu_count: usize,
         caps: CpuTimerCaps,
@@ -173,74 +280,36 @@ impl MonotonicClock {
         if cpu_count == 0 || cpu_count > MAX_TIME_CPUS {
             return Err(TimeError::InvalidCpu);
         }
-        let (source, counter_hz, timer_hz) = match caps.isa {
-            Isa::X86_64 => {
-                if caps.invariant_tsc && caps.cpuid_tsc_deadline {
-                    let hz = match caps.cpuid_tsc_hz {
-                        Some(v) if v > 0 => v,
-                        _ => {
-                            let has_ref = caps.hpet_hz.is_some_and(|h| h > 0)
-                                || caps.acpi_pm_hz.is_some_and(|h| h > 0);
-                            if !has_ref {
-                                return Err(TimeError::NoTrustedClockSource);
-                            }
-                            let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
-                            if Some(sample.ref_hz) != caps.hpet_hz
-                                && Some(sample.ref_hz) != caps.acpi_pm_hz
-                            {
-                                return Err(TimeError::InvalidCalibrationSample);
-                            }
-                            sample.compute_local_hz()?
-                        }
-                    };
-                    (ClockSource::X86TscDeadline, hz, hz)
-                } else if !caps.invariant_tsc && caps.paravirt_hz.is_some_and(|h| h > 0) {
-                    // §6.5: Under a hypervisor that hides the invariant TSC bit,
-                    // Frame selects the hypervisor's paravirtual clock directly.
-                    let pv_hz = caps.paravirt_hz.ok_or(TimeError::NoTrustedClockSource)?;
-                    (ClockSource::X86Paravirtual, pv_hz, pv_hz)
-                } else if caps.hpet_hz.is_some_and(|h| h > 0) {
-                    let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
-                    if Some(sample.ref_hz) != caps.hpet_hz {
-                        return Err(TimeError::InvalidCalibrationSample);
-                    }
-                    let lapic_hz = sample.compute_local_hz()?;
-                    let cnt_hz = if caps.invariant_tsc {
-                        caps.cpuid_tsc_hz
-                            .filter(|&h| h > 0)
-                            .unwrap_or(sample.ref_hz)
-                    } else {
-                        sample.ref_hz
-                    };
-                    (ClockSource::X86CalibratedLapicHpet, cnt_hz, lapic_hz)
-                } else if caps.acpi_pm_hz.is_some_and(|h| h > 0) {
-                    let sample = lapic_sample.ok_or(TimeError::InvalidCalibrationSample)?;
-                    if Some(sample.ref_hz) != caps.acpi_pm_hz {
-                        return Err(TimeError::InvalidCalibrationSample);
-                    }
-                    let lapic_hz = sample.compute_local_hz()?;
-                    let cnt_hz = if caps.invariant_tsc {
-                        caps.cpuid_tsc_hz
-                            .filter(|&h| h > 0)
-                            .unwrap_or(sample.ref_hz)
-                    } else {
-                        sample.ref_hz
-                    };
-                    (ClockSource::X86CalibratedLapicAcpiPm, cnt_hz, lapic_hz)
-                } else if let Some(pv_hz) = caps.paravirt_hz.filter(|&h| h > 0) {
-                    (ClockSource::X86Paravirtual, pv_hz, pv_hz)
-                } else {
-                    return Err(TimeError::NoTrustedClockSource);
-                }
+        let source = Self::route(&caps)?;
+        // The timer's rate by the sample, which must be against one of these.
+        let against = |references: [Option<u64>; 2]| {
+            lapic_sample
+                .filter(|sample| references.contains(&Some(sample.ref_hz)))
+                .ok_or(TimeError::InvalidCalibrationSample)?
+                .compute_local_hz()
+        };
+        let tsc_hz = caps.cpuid_tsc_hz.filter(|&hz| hz > 0 && caps.invariant_tsc);
+        let (counter_hz, timer_hz) = match source {
+            ClockSource::X86TscDeadline => {
+                let hz = match tsc_hz {
+                    Some(hz) => hz,
+                    None => against([caps.hpet_hz, caps.acpi_pm_hz])?,
+                };
+                (Some(hz), hz)
             }
-            Isa::Aarch64 => {
-                let hz = caps
-                    .arm_cntfrq_hz
-                    .filter(|&h| h > 0)
-                    .ok_or(TimeError::NoTrustedClockSource)?;
-                (ClockSource::Arm64GenericTimer, hz, hz)
+            ClockSource::X86Paravirtual => (caps.paravirt_hz, against([caps.paravirt_hz, None])?),
+            ClockSource::X86CalibratedLapicHpet => {
+                (tsc_hz.or(caps.hpet_hz), against([caps.hpet_hz, None])?)
+            }
+            ClockSource::X86CalibratedLapicAcpiPm => (
+                tsc_hz.or(caps.acpi_pm_hz),
+                against([caps.acpi_pm_hz, None])?,
+            ),
+            ClockSource::Arm64GenericTimer | ClockSource::Simulated => {
+                (caps.arm_cntfrq_hz, caps.arm_cntfrq_hz.unwrap_or(0))
             }
         };
+        let counter_hz = counter_hz.ok_or(TimeError::NoTrustedClockSource)?;
 
         Ok(Self {
             cpu_count,
@@ -822,6 +891,70 @@ pub trait OneShot {
     }
 }
 
+/// The page through which KVM tells a processor the time, as four little-endian
+/// words (<https://docs.kernel.org/virt/kvm/x86/msr.html>,
+/// `MSR_KVM_SYSTEM_TIME_NEW`): the version in the low half of the first, the
+/// counter and the time in ns at the last update, then the factor in 32 bits,
+/// the shift in 8 and the flags.
+#[repr(C, align(64))]
+pub struct ParavirtualPage(pub [core::sync::atomic::AtomicU64; 4]);
+
+impl ParavirtualPage {
+    /// Its time counts nanoseconds.
+    pub const HZ: u64 = NS_PER_SEC;
+
+    pub const fn new() -> Self {
+        Self([const { core::sync::atomic::AtomicU64::new(0) }; 4])
+    }
+
+    /// The time at the count that `cycles` reads. An odd version is an update
+    /// under way and a changed one an update in between, so look again. A page
+    /// nothing has written has no time.
+    pub fn now(&self, mut cycles: impl FnMut() -> u64) -> Result<u64, TimeError> {
+        use core::sync::atomic::{Ordering, fence};
+        for _ in 0..64 {
+            let version = self.0[0].load(Ordering::Acquire) as u32;
+            let [at, time, scale] =
+                [1, 2, 3].map(|word: usize| self.0[word].load(Ordering::Acquire));
+            let count = cycles();
+            fence(Ordering::SeqCst);
+            let same = self.0[0].load(Ordering::Acquire) as u32 == version;
+            if version == 0 {
+                return Err(TimeError::NoTrustedClockSource);
+            }
+            if same && version.is_multiple_of(2) {
+                return Self::at(count, at, time, scale);
+            }
+        }
+        Err(TimeError::OneShotFault("clock_page"))
+    }
+
+    fn at(count: u64, at: u64, time: u64, scale: u64) -> Result<u64, TimeError> {
+        let passed = count.checked_sub(at).ok_or(TimeError::ClockRegressed {
+            previous_ticks: at,
+            observed_ticks: count,
+        })?;
+        let [_, _, _, _, shift, ..] = scale.to_le_bytes();
+        let shift = i32::from(shift as i8);
+        let passed = u128::from(passed);
+        // The count has 64 bits and the factor 32, so 31 more still fit.
+        let passed = match shift {
+            0..=31 => passed << shift,
+            -63..0 => passed >> -shift,
+            _ => return Err(TimeError::InvalidCalibrationSample),
+        };
+        let ns = (passed * u128::from(scale as u32)) >> 32;
+        let ns = u64::try_from(ns).ok().and_then(|ns| time.checked_add(ns));
+        ns.ok_or(TimeError::TimeOutOfRange)
+    }
+}
+
+impl Default for ParavirtualPage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One wake of [`fire_deadlines`]. The times count from its start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wake {
@@ -939,6 +1072,23 @@ pub const BOOT_DELAYS_NS: [u64; 3] = [6_000_000, 2_000_000, 4_000_000];
 /// How early an interrupt may come, in ppm of the delay to its deadline, before
 /// the rate of its timer is wrong (`OQ-TIME-01`).
 pub const MAX_EARLY_PPM: u64 = 5_000;
+
+/// Write the `FOS_CLOCK:paravirt` line of a guest that keeps its time by the
+/// hypervisor's clock: how far that and the reference went in the same while.
+pub fn write_clock_check(
+    out: &mut impl core::fmt::Write,
+    arch: &str,
+    attempt: &str,
+    clock_ns: u64,
+    ref_ns: u64,
+) -> core::fmt::Result {
+    let same = CalibrationSample::verify_tolerance(clock_ns, ref_ns, MAX_EARLY_PPM);
+    let ok = if same.is_ok() { "ok" } else { "fail" };
+    writeln!(
+        out,
+        "FOS_CLOCK:paravirt arch={arch} attempt={attempt} clock_ns={clock_ns} ref_ns={ref_ns} {ok}"
+    )
+}
 
 /// Write the `FOS_TIMER:deadlines` line of a guest.
 pub fn write_deadlines<const N: usize>(
@@ -1496,6 +1646,16 @@ impl CrossCpuClockAudit {
         } else {
             0
         }
+    }
+
+    /// Whether `cpu` is to take a sample now: it has not reached
+    /// `samples_per_cpu`, or it is the one that [`Self::next_missing_partner`]
+    /// names. Ask it under the lock. A processor that was named and then
+    /// waited for the lock may no longer be, and its sample would come between
+    /// the two that were to close a pair. Several such processors can keep
+    /// that up for as long as the probe runs.
+    pub fn wants(&self, cpu: usize) -> bool {
+        self.cpu_samples(cpu) < self.samples_per_cpu() || self.next_missing_partner() == Some(cpu)
     }
 
     /// True once every online CPU has reached `samples_per_cpu` AND every ordered

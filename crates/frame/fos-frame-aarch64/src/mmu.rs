@@ -620,6 +620,42 @@ impl EarlyArmTables {
         self.clear_loaded_tables(root, frames)
     }
 
+    /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
+    /// [`LOADED`], to `leaf`, a frame with its writable and executable bits,
+    /// or nowhere. EL1 only, through the loaded program's tables, which must
+    /// hold nothing else. A page that leads somewhere must lead nowhere
+    /// first, with the broadcast after it (break-before-make). Otherwise
+    /// refused without a change.
+    pub fn set_probe_page(
+        &mut self,
+        root: u64,
+        leaf: Option<(u64, bool, bool)>,
+    ) -> Result<(), MmuError> {
+        let leaf = match leaf {
+            Some((frame, writable, executable)) => {
+                Some(make_el1_page_4k(frame, writable, executable, false, false)?)
+            }
+            None => None,
+        };
+        let links = [Self::directory_link(root), Self::block_link(root, 0)];
+        let now = [self.l1.entries[LOADED_GIGABYTE], self.l2_user.entries[0]];
+        let unused = |entries: &[u64]| entries.iter().all(|&entry| entry == 0);
+        let nowhere = now == [0; 2] && self.l3_user[0].entries[0] == 0;
+        if !(nowhere || (leaf.is_none() && now == links))
+            || !unused(&self.l2_user.entries[1..])
+            || !unused(&self.l3_user[0].entries[1..])
+            || !(self.l3_user[1..].iter()).all(|table| unused(&table.entries))
+        {
+            return Err(MmuError::DeviceWindowInUse);
+        }
+        let [top, low] = if leaf.is_some() { links } else { [0; 2] };
+        // The leaf before the links that make it reachable.
+        self.l3_user[0].entries[0] = leaf.unwrap_or(0);
+        self.l2_user.entries[0] = low;
+        self.l1.entries[LOADED_GIGABYTE] = top;
+        Ok(())
+    }
+
     /// The root's link to the low directory.
     fn low_link(root: u64) -> u64 {
         (root + core::mem::offset_of!(Self, l2_low) as u64) | DESC_VALID | DESC_TABLE_OR_PAGE

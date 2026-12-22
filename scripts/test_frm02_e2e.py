@@ -1684,16 +1684,18 @@ def deadline_lines(serial: str) -> list[str]:
             if ln.lstrip(" \t").startswith("FOS_TIMER:")]
 
 
-def judge_deadlines(lines: list[str], arch: str, attempt: str) -> tuple[str, dict[str, object]]:
+def judge_deadlines(lines: list[str], arch: str, attempt: str,
+                    source: str | None = None) -> tuple[str, dict[str, object]]:
     """Judge the times at which a guest's real timer woke its three deadlines. `irqs=0` is no
-    defect: a host that stops the guest for 6 ms lets every deadline pass before it is armed."""
+    defect: a host that stops the guest for 6 ms lets every deadline pass before it is armed.
+    `source` is the route it must have taken, by default that of an emulated processor."""
     obs: dict[str, object] = {"line": lines}
     if len(lines) != 1:
         return "DeadlineLineCount", obs
     match = DEADLINE_LINE.fullmatch(lines[0])
     if match is None:
         return "DeadlinesRefused", obs
-    source = {"x86_64": "X86CalibratedLapicAcpiPm", "aarch64": "Arm64GenericTimer"}.get(arch)
+    source = source or {"x86_64": "X86CalibratedLapicAcpiPm", "aarch64": "Arm64GenericTimer"}.get(arch)
     if match.group(1, 2, 3) != (arch, attempt, source):
         return "ForeignDeadlines", obs
     wakes = [tuple(int(n) for n in wake.split(":")) for wake in match[4].split(",")]
@@ -1705,7 +1707,7 @@ def judge_deadlines(lines: list[str], arch: str, attempt: str) -> tuple[str, dic
         return "WakesOutOfOrder", obs
     if int(match[6]) > MAX_EARLY_PPM:
         return "EarlyInterrupt", obs
-    obs["irqs"], obs["tries"] = int(match[5]), int(match[7])
+    obs["irqs"], obs["early_ppm"], obs["tries"] = (int(match[n]) for n in (5, 6, 7))
     obs["late_ns"] = {ident: at - due for ident, due, at in wakes}
     return "ok", obs
 

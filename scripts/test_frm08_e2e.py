@@ -130,6 +130,16 @@ def parse_kv_marker(serial_text: str, stage: str, arch: str, attempt: str) -> di
     return None
 
 
+def damaged_marker(serial_text: str, stage: str, old: str, new: str) -> str:
+    """The log with `old` changed to `new` in the one line of `stage`. Other lines may print the same field."""
+    lines = serial_text.split("\n")
+    hits = [i for i, line in enumerate(lines) if line.startswith(f"FOS_BOOT:{stage} ") and line.split().count(old) == 1]
+    if len(hits) != 1:
+        raise ValueError(f"{len(hits)} lines of {stage} have {old} once")
+    lines[hits[0]] = lines[hits[0]].replace(f" {old}", f" {new}", 1)
+    return "\n".join(lines)
+
+
 def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple[bool, str, dict[str, object]]:
     """Independent FRM.08 trap, worker-switch, and user-lifecycle validator over captured serial output."""
     judged = lab06.judge_serial(
@@ -502,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
                     "fos-10ij",
                     "x86_64",
                     att_x86,
-                    serial_x86.replace("isolated=1", "isolated=0", 1),
+                    damaged_marker(serial_x86, "ready", "isolated=1", "isolated=0"),
                     "UserIsolationFailed",
                 ),
                 (
@@ -510,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
                     "fos-10ij",
                     "aarch64",
                     att_arm,
-                    serial_arm.replace("retired=1", "retired=0", 1),
+                    damaged_marker(serial_arm, "ready", "retired=1", "retired=0"),
                     "UserNotRetired",
                 ),
                 (
@@ -518,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
                     "fos-10ij",
                     "aarch64",
                     att_arm,
-                    serial_arm.replace("table=1", "table=0", 1),
+                    damaged_marker(serial_arm, "ready", "table=1", "table=0"),
                     "HandleTableIsolationFailed",
                 ),
                 (
@@ -526,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
                     "fos-zpsb",
                     "x86_64",
                     att_x86,
-                    serial_x86.replace("turns=4", "turns=2", 1),
+                    damaged_marker(serial_x86, "ready", "turns=4", "turns=2"),
                     "InsufficientContextSwitches",
                 ),
                 (

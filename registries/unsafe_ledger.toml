@@ -1795,9 +1795,179 @@ package = "fos-frame-x86_64"
 target_kind = "lib"
 target_name = "fos_frame_x86_64"
 path = "crates/frame/fos-frame-x86_64/src/hw.rs"
-line = 4056
+line = 4055
 invariant = "FOS-INV-01"
 safety_invariant = "Sets IF for one instruction on the boot processor, before any other processor starts, with the timer and spurious gates live, both 8259s masked and only the x2APIC timer armed; IF is clear again before it returns"
 evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_5530c_deadlines_wake_in_order_and_never_early;FRM.06:deadlines"
 fallback = "Anything but one delivery ends the deadline check (reason=irqs)"
 no_claim = "QEMU execution is separate from C1 proof"
+
+
+[[sites]]
+id = "SITE-X86-057"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4646
+invariant = "FOS-INV-01"
+safety_invariant = "INVLPG at CPL 0 only discards this processor's cached translations of one address"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-X86-058"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4657
+invariant = "FOS-INV-01"
+safety_invariant = "ProbeGate asks for the load only while the address leads to one of the two readable data frames, or a stale translation leads to the other; no Rust reference covers either"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-X86-059"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4670
+invariant = "FOS-INV-01"
+safety_invariant = "ProbeGate asks for the call only after every processor has read the last remap correctly and acknowledged this one; the frame is RO+X and holds mov eax, value; ret, which changes only EAX"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-X86-060"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4706
+invariant = "FOS-INV-01"
+safety_invariant = "Only the boot processor changes the tables, with IF clear and no other borrow; the secondaries use the address only in steps the boot processor begins afterwards, and the frames are this image's own statics"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-X86-061"
+package = "fos-frame-x86_64"
+target_kind = "lib"
+target_name = "fos_frame_x86_64"
+path = "crates/frame/fos-frame-x86_64/src/hw.rs"
+line = 4717
+invariant = "FOS-INV-01"
+safety_invariant = "The address leads to the code frame, RW+NX, and every processor has acknowledged that; no other view of the frame is used"
+evidence = "compiled:rustc-force-warn-unsafe-code:x86_64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_borrows_the_empty_program_window_and_gives_it_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-052"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3742
+invariant = "FOS-INV-01"
+safety_invariant = "The barriers and TLBI at EL1 only discard cached translations of one address"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-053"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3762
+invariant = "FOS-INV-01"
+safety_invariant = "ProbeGate asks for the load only after a broadcast, while the address leads to one of the two readable data frames, or a missed broadcast leaves the other; no Rust reference covers either"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-054"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3775
+invariant = "FOS-INV-01"
+safety_invariant = "ProbeGate asks for the call only after every processor has read the last remap correctly and acknowledged this one; the frame is RO+X and holds mov w0, value; ret, which changes only W0"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-055"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3786
+invariant = "FOS-INV-01"
+safety_invariant = "ISB only discards instructions already fetched"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-056"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3808
+invariant = "FOS-INV-01"
+safety_invariant = "Only the boot processor changes the tables, with interrupts masked and no other borrow; no processor uses the address between the break and the next step"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-057"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3814
+invariant = "FOS-INV-01"
+safety_invariant = "As at the break, whose broadcast has completed; DSB ISHST and ISB show the new leaf to every walk before the next step, and the frames are this image's own statics"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-058"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3827
+invariant = "FOS-INV-01"
+safety_invariant = "The address leads to the code frame, RW+PXN, and every processor has acknowledged that; no other view of the frame is used"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"
+
+[[sites]]
+id = "SITE-ARM-059"
+package = "fos-frame-aarch64"
+target_kind = "lib"
+target_name = "fos_frame_aarch64"
+path = "crates/frame/fos-frame-aarch64/src/hw.rs"
+line = 3838
+invariant = "FOS-INV-01"
+safety_invariant = "Cache maintenance by address on the mapped code frame; DSB ISH completes it on every processor before the step in which each runs its own ISB"
+evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;static:registry-check;unit:fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count;unit:fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back;FRM.05:probe"
+fallback = "If a processor stops acknowledging, the address stays mapped and no loaded program is accepted; the FOS_MMU:probe line says fail"
+no_claim = "QEMU execution is separate from C1 proof; QEMU does not keep stale instructions"

@@ -11,6 +11,8 @@ publish = false
 # Dedicated FRM.06 cross-CPU clock negative controls (fos-i1e28). Never enable on a normal guest.
 lab-clock-skew = []
 lab-clock-unlocked = []
+# Dedicated FRM.05 stale-translation negative control (fos-zyju8). Never enable on a normal guest.
+lab-probe-no-invalidate = []
 
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }

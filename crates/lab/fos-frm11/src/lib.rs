@@ -172,11 +172,11 @@ pub struct KaniPinCheckResult {
 
 pub fn expected_g0_kani_pin(source_sha256: &str) -> KaniToolPin {
     KaniToolPin {
-        // Observed from the installed kani-verifier 0.59.0 bundle: its toolchain's
+        // Observed from the installed kani-verifier 0.68.0 bundle: its toolchain's
         // `rustc --version` and `bin/cbmc --version`.
-        kani_version: "0.59.0".to_string(),
-        rustc_driver: "rustc 1.86.0-nightly (2f348cb7c 2025-01-27)".to_string(),
-        cbmc_solver: "cbmc-6.4.1".to_string(),
+        kani_version: "0.68.0".to_string(),
+        rustc_driver: "rustc 1.100.0-nightly (8925ea358 2026-08-20)".to_string(),
+        cbmc_solver: "cbmc-6.11.0".to_string(),
         unwind_bound: 6,
         target_pointer_width: 64,
         source_sha256: source_sha256.to_string(),

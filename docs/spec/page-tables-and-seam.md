@@ -12,14 +12,15 @@ This specification fixes the `FRM.05` page-table interface and TLB shootdown con
   * Active/idle/offline CPU membership tracking with safe replacement root on park/idle, store-load ordering on departure, and entry generation recheck plus stale-tag flush on wake (`fos-0pmt`).
   * Separate instruction publication (`sync_icache_for_exec`) consuming `WriterRetirementEvidence` and tracking `mapping_gen` and `exec_gen` independently per CPU (`fos-okdo`).
   * Huge-page splitting (`2 MiB` at `4 KiB` granule, `32 MiB` at `16 KiB` granule) under Break-Before-Make with `SPLITTING(g)` companion state, parked concurrent readers, remote acknowledgement barriers, and lock-held wait refusal (`fos-hmyw`).
+  * A probe that runs on every CPU of a booted guest, and unchanged on a model (`ProbeGate`, `fos-zyju8`): the boot CPU changes where one address leads, then the code there. After every CPU has acknowledged, none may read the old frame or run the old code.
   * Unified Frame seam conformance harness (`FrameSeamBackend`, `SEAM_VECTORS`, `compare_backends`) executing identical typed vectors across the Simulated, `x86_64`, and `aarch64` backends, classifying deliberately unimplemented vectors distinctly as `SeamOutcome::Unsupported`, and catching any seeded single-backend divergence (`fos-2b2f`, `fos-bezq`, `fos-8jsq`).
-* **Exclusions:** Hardware `INVLPGB`/`TLBSYNC` silicon tuning, live multi-CPU hardware IPI TLB shootdown execution inside UEFI boot (still gated on `FRM.07` `PerCpu`/`Ipi` scheduling on `fos-902ae`), and G4 hardware MTE tag assignment (`FRM.13`, deliberately classified `Unsupported`).
+* **Exclusions:** Hardware `INVLPGB`/`TLBSYNC` silicon tuning, x86_64 shootdown by interrupt (in the live probe a CPU that polls shared memory is told to run `INVLPG`; the interrupt route waits for `FRM.07` `PerCpu`/`Ipi` on `fos-902ae`), and G4 hardware MTE tag assignment (`FRM.13`, deliberately classified `Unsupported`).
 
 ## Objects and transitions
 
 1. **Typed permission & descriptor (`Perm`, `Granule`, `TableEntry`, `RetirementToken`).**
    * *Owner:* Frame page-table seam (`fos-frame-api::mmu`).
-   * *Precondition:* Caller supplies a granule-aligned physical address, a `FrameKind` permitted in user roots (`Anon`, `Sealed`, `Dma` — never `PageTable` or kernel-private), and a `Perm` variant (`None`, `Read`, `ReadWrite`, `ReadExec`). Raw integer forging is forbidden by private fields and compile-fail doctests.
+   * *Precondition:* Caller supplies a granule-aligned physical address, a `FrameKind` permitted in user roots (`Anon`, `Sealed`, `Dma` — never `PageTable` or kernel-private), and a `Perm` variant (`None`, `Read`, `ReadWrite`, `ReadExec`). Raw integer forging is forbidden by private fields and compile-fail doctests. No address and no frame that the new leaf covers belongs to another leaf of the table, whether that one is valid or being broken, and also if one of the two is huge.
    * *Linearization point:* Typed transition from `Invalid -> Valid(gen)` or `Valid(g1) -> Breaking(g1) -> Invalid -> Valid(g2)` (with `RetirementToken` issued only on break/unmap and bound to `(root, va, paddr, mapping_gen)`).
    * *Terminal state:* Retired frame released to the allocator only after every active/parked CPU invalidation obligation for `mapping_gen` is satisfied and the matching `RetirementToken` is consumed once.
    * *Recovery path:* Any invalid transition (misalignment, forbidden `FrameKind`, unretired token, stale generation, direct overwrite requiring Break-Before-Make) returns a typed `MmuError` with zero mutation of page tables or frame ownership.
@@ -45,13 +46,20 @@ This specification fixes the `FRM.05` page-table interface and TLB shootdown con
    * *Terminal state:* `ConformanceReport` with zero divergences and exact per-class counts (`identical_supported`, `identical_refused`, `classified_unsupported`).
    * *Recovery path:* Any discrepancy records the exact first differing vector, both backend names, and both outcomes, failing the gate immediately.
 
+5. **Multi-CPU probe (`ProbeGate`).**
+   * *Owner:* the boot CPU, once, before Nucleus runs. The address is the first page of the loaded program's window, supervisor only, whose tables must be empty.
+   * *Precondition:* a CPU takes part if it joined before the owner began. A later one does nothing.
+   * *Linearization point:* a step begins when every CPU has acknowledged the one before. No CPU uses the address while it leads nowhere, since the secondaries have no fault handler.
+   * *Terminal state:* the tables are empty again, or no loaded program can be mapped.
+   * *Recovery path:* if a CPU stops acknowledging, the address stays mapped, because that CPU may still use it, and the line says `fail`.
+
 ## Invariants
 
 | ID | Enforcement site | Independent check |
 |---|---|---|
 | `FOS-INV-01` | `fos-frame-api` is `#![forbid(unsafe_code)]`; `fos-frame-x86_64::seam` and `fos-frame-aarch64::seam` contain zero `unsafe` blocks. | `registry-check` (`GOV.02`) and MIR unsafe gate (`GOV.09`). |
 | `FOS-INV-11` | `Perm` excludes `RW+X`; `TableEntry` fields are private; `make_leaf_4k` and `make_el1_page_4k` reject `W+X`, `PTE.G`, and missing `UXN`; `sync_icache_for_exec` forbids writable aliases. | Compile-fail doctests on `Perm` and `TableEntry`; W^X vectors in `SEAM_VECTORS`; live QEMU `wx_ok=1` and `info_write_fault=1` markers. |
-| `FOS-INV-27` | `RetirementToken` binds `(root, va, paddr, mapping_gen)`; `PcidSpace`, `AsidSpace`, and `ShootdownDomain` forbid frame reuse, PCID/ASID recycle, wake access, and huge-split publication until required invalidations and acknowledgements complete. | Omitted-flush, stale-token, stale-ACK, parked-CPU wake, and delayed-icache negative controls in `tests/frm05_frm17.rs` and `scripts/test_frm05_e2e.py`. |
+| `FOS-INV-27` | `RetirementToken` binds `(root, va, paddr, mapping_gen)`; `PcidSpace`, `AsidSpace`, and `ShootdownDomain` forbid frame reuse, PCID/ASID recycle, wake access, and huge-split publication until required invalidations and acknowledgements complete. | Omitted-flush, stale-token, stale-ACK, parked-CPU wake, and delayed-icache negative controls in `tests/frm05_frm17.rs` and `scripts/test_frm05_e2e.py`. Kani proofs of every step (`fos-frame-api/src/mmu/proofs.rs`). |
 
 ## Failures
 
@@ -79,6 +87,7 @@ This specification fixes the `FRM.05` page-table interface and TLB shootdown con
 5. **`fos-okdo` (Separate instruction publication):** Write code on core 0, retire writer, publish `ReadExec`, verify core 1 fetch fails before `sync_icache_for_exec` and succeeds only after core 1 completes cache synchronization; verify stale writer evidence fails.
 6. **`fos-hmyw` (Huge-page split under BBM):** Split a `2 MiB` (`4 KiB` granule) and `32 MiB` (`16 KiB` granule) huge page; delay CPU 1's ACK, park a concurrent reader on subpage 500 mid-split, reject lock-held IPI wait, stale ACK, and premature finish, then complete on final ACK and verify coherent subpage 500 read.
 7. **`fos-2b2f`, `fos-bezq`, `fos-8jsq` (`FRM.17` seam conformance):** Run all `SEAM_VECTORS` across `SimulatedFrameBackend`, `X86FrameBackend`, and `ArmFrameBackend`; require 100% agreement on supported/refused vectors, separate `Unsupported` classification for `Granule16K` on `x86_64` and `HardwareMteTagCheck` on all three backends, and verify seeded behavioral defects in any single backend are caught immediately. Join with live dual-ISA QEMU guest conformance markers in `scripts/test_frm17_e2e.py` and `scripts/test_frm05_e2e.py`.
+8. **`fos-zyju8` (proofs):** Kani takes any state that keeps a rule, makes one step with any arguments and shows that the rule still holds (`fos-frame-api/src/mmu/proofs.rs`). The rules: two mappings share no address and no frame, a frame leaves only by its own token, a PCID or ASID never shows another root, no processor runs on an old translation once no answer is owed or on code it did not synchronise with, and a split waits for every answer. Four controls leave out one check each and must break. The bounds: a table of four slots, three PCIDs or four ASIDs, one cached translation, eight processors (three for the ASIDs), four steps of a split. `scripts/test_frm11_e2e.py --lane kani` runs them with the pinned Kani. They are about the model that the lab and both backends share. They say nothing of the tables a guest runs on, the processors' caches or memory order.
 
 ## Open questions
 

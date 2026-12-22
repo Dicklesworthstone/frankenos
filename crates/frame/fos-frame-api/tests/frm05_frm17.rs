@@ -9,14 +9,68 @@
 
 use fos_frame_api::Provenance;
 use fos_frame_api::mmu::{
-    AsidSpace, CpuLifecycle, Granule, KERNEL_ONLY_ROOT, MappingFrameKind, MmuError, PageTable,
-    PcidSpace, Perm, RootId, ShootdownDomain, SplitOutcome, SubpageRead, USER_VA_LIMIT_48,
+    AsidSpace, CpuLifecycle, Granule, KERNEL_ONLY_ROOT, MappingFrameKind, MmuError, PROBE_NEW,
+    PROBE_OLD, PageTable, PcidSpace, Perm, ProbeCpu, ProbeGate, ProbeOwner, ProbePage, ProbeReport,
+    RootId, ShootdownDomain, SplitOutcome, SubpageRead, USER_VA_LIMIT_48,
 };
 use fos_frame_api::seam::{
     BackendKind, DIGEST_LEAF_DEVICE_MMIO_4K, DIGEST_LEAF_RO_EXEC_4K, DIGEST_LEAF_RO_EXEC_16K,
     DIGEST_LEAF_RW_NX_4K, FrameSeamBackend, SEAM_VECTORS, SeamOutcome, SeamRefusal, SeamVector,
     SeededDefect, SimulatedFrameBackend, UnsupportedVector,
 };
+use std::sync::Mutex;
+
+/// A huge page and a small one never share an address or a frame, whichever
+/// came first and also while the first is being broken.
+#[test]
+fn fos_zyju8_a_mapping_inside_or_around_another_is_refused() {
+    for granule in [Granule::Page4K, Granule::Page16K] {
+        let (page, block) = (granule.page_bytes(), granule.huge_bytes());
+        let (va, pa) = (4 * block, 64 * block);
+        let map = |pt: &mut PageTable, va, pa, huge| {
+            let before = pt.census();
+            let mapped = pt.map_new(va, pa, Perm::Read, MappingFrameKind::UserAnon, huge);
+            assert_eq!(mapped.is_err(), pt.census() == before, "{va:#x} {pa:#x}");
+            mapped.map(|_| ())
+        };
+        let taken = Err(MmuError::BreakBeforeMakeRequired);
+        let owned = Err(MmuError::FrameAlreadyMapped);
+        for at in [0, page, block / 2, block - page] {
+            // A small page in a huge one, then a huge one around a small one.
+            for (first, second) in [(true, false), (false, true)] {
+                let offset = |huge: bool| if huge { 0 } else { at };
+                let (old, new) = (offset(first), offset(second));
+                let mut pt = PageTable::new(RootId(7), granule).unwrap();
+                map(&mut pt, va + old, pa + old, first).unwrap();
+                let far = 8 * block;
+                assert_eq!(map(&mut pt, va + new, pa + far + new, second), taken);
+                assert_eq!(map(&mut pt, va + far + new, pa + new, second), owned);
+
+                let token = pt.break_entry(va + old).unwrap();
+                assert_eq!(map(&mut pt, va + new, pa + far + new, second), taken);
+                assert_eq!(map(&mut pt, va + far + new, pa + new, second), owned);
+                pt.retire_token(&token, 0).unwrap();
+                map(&mut pt, va + new, pa + new, second).unwrap();
+            }
+        }
+
+        // What only touches is free, up to the last address and the last frame.
+        let mut pt = PageTable::new(RootId(7), granule).unwrap();
+        let (last_va, last_pa) = (USER_VA_LIMIT_48 - block, 0_u64.wrapping_sub(block));
+        for (va, pa, huge) in [
+            (va, pa, true),
+            (va - page, pa - page, false),
+            (va + block, pa + block, false),
+            (last_va, last_pa, true),
+            (last_va - page, last_pa - page, false),
+            (0, 0, true),
+        ] {
+            map(&mut pt, va, pa, huge).unwrap();
+        }
+        assert_eq!(map(&mut pt, last_va + page, 2 * block, false), taken);
+        assert_eq!(map(&mut pt, 2 * block, last_pa + page, false), owned);
+    }
+}
 
 #[test]
 fn fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k() {
@@ -575,5 +629,242 @@ fn fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace() {
     assert_ne!(
         bad_mte.run_vector(SeamVector::HardwareMteTagCheck),
         SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+    );
+}
+
+/// The step a model processor leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Omit {
+    Nothing,
+    /// The others acknowledge without dropping their translation.
+    Invalidate,
+    /// The written code stays in the owner's data cache.
+    Publish,
+    /// The processors run what they fetched before.
+    Synchronize,
+}
+
+/// The probe address on a machine whose processors keep stale copies until
+/// told otherwise.
+#[derive(Default)]
+struct Shared {
+    page: Option<ProbePage>,
+    /// The code as written, and as an instruction fetch finds it.
+    written: u32,
+    fetchable: u32,
+    /// Each processor's cached translation and fetched code.
+    cached: [Option<ProbePage>; 8],
+    fetched: [Option<u32>; 8],
+    faults: u32,
+}
+
+/// `LIVE`: x86, where each processor drops its own translation. Otherwise
+/// Arm, where the owner's broadcast drops them all.
+struct Model<'a, const LIVE: bool> {
+    shared: &'a Mutex<Shared>,
+    cpu: usize,
+    omit: Omit,
+}
+
+/// What a use of the address gives where the hardware would fault.
+const FAULT: u32 = u32::MAX;
+
+impl<const LIVE: bool> Model<'_, LIVE> {
+    fn translate(&self, shared: &mut Shared) -> Option<ProbePage> {
+        if shared.cached[self.cpu].is_none() {
+            shared.cached[self.cpu] = shared.page;
+        }
+        shared.cached[self.cpu]
+    }
+}
+
+impl<const LIVE: bool> ProbeCpu for Model<'_, LIVE> {
+    fn load(&mut self) -> u32 {
+        let mut shared = self.shared.lock().unwrap();
+        match self.translate(&mut shared) {
+            Some(ProbePage::Old) => PROBE_OLD,
+            Some(ProbePage::New) => PROBE_NEW,
+            _ => {
+                shared.faults += 1;
+                FAULT
+            }
+        }
+    }
+
+    fn call(&mut self) -> u32 {
+        let mut shared = self.shared.lock().unwrap();
+        if self.translate(&mut shared) != Some(ProbePage::CodeExecute) {
+            shared.faults += 1;
+            return FAULT;
+        }
+        let code = shared.fetchable;
+        *shared.fetched[self.cpu].get_or_insert(code)
+    }
+
+    fn invalidate(&mut self) {
+        if LIVE && self.omit != Omit::Invalidate {
+            self.shared.lock().unwrap().cached[self.cpu] = None;
+        }
+    }
+
+    fn synchronize(&mut self) {
+        if self.omit != Omit::Synchronize {
+            self.shared.lock().unwrap().fetched[self.cpu] = None;
+        }
+    }
+
+    fn relax(&mut self) {
+        std::thread::yield_now();
+    }
+}
+
+impl<const LIVE: bool> ProbeOwner for Model<'_, LIVE> {
+    const REPLACES_LIVE: bool = LIVE;
+
+    fn map(&mut self, page: ProbePage) -> bool {
+        let mut shared = self.shared.lock().unwrap();
+        shared.page = (page != ProbePage::Unmapped).then_some(page);
+        shared.cached[self.cpu] = None;
+        if !LIVE && self.omit != Omit::Invalidate {
+            shared.cached = [None; 8];
+        }
+        true
+    }
+
+    fn write_code(&mut self, value: u32) {
+        let mut shared = self.shared.lock().unwrap();
+        assert_eq!(self.translate(&mut shared), Some(ProbePage::CodeWrite));
+        shared.written = value;
+    }
+
+    fn publish_code(&mut self) {
+        if self.omit != Omit::Publish {
+            let mut shared = self.shared.lock().unwrap();
+            shared.fetchable = shared.written;
+        }
+    }
+}
+
+/// Turns no healthy run needs, even on a busy host.
+const PATIENCE: u64 = 1 << 32;
+
+/// Run the probe on `cpus` threads, and count the faults.
+fn probe<const LIVE: bool>(cpus: u32, omit: Omit) -> (ProbeReport, u32) {
+    let shared = Mutex::new(Shared::default());
+    let gate = ProbeGate::new();
+    let side = |cpu: u32| Model::<LIVE> {
+        shared: &shared,
+        cpu: cpu as usize,
+        omit,
+    };
+    let report = std::thread::scope(|scope| {
+        for cpu in 1..cpus {
+            let (gate, mut side) = (&gate, side(cpu));
+            scope.spawn(move || gate.follow(&mut side, PATIENCE));
+        }
+        gate.run(&mut side(0), cpus - 1, PATIENCE)
+    });
+    let shared = shared.into_inner().unwrap();
+    assert_eq!(shared.page, None, "the address leads nowhere afterwards");
+    (report, shared.faults)
+}
+
+#[test]
+fn fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count() {
+    for cpus in [1, 2, 4, 8] {
+        let good = ProbeReport {
+            cpus,
+            expected: cpus,
+            first: cpus,
+            cached: Some(cpus - 1),
+            fresh: cpus,
+            code_first: cpus,
+            code_fresh: cpus,
+            retired: true,
+        };
+        let arm = ProbeReport {
+            cached: None,
+            ..good
+        };
+        assert!(good.passed() && arm.passed());
+        assert_eq!(probe::<true>(cpus, Omit::Nothing), (good, 0));
+        assert_eq!(probe::<false>(cpus, Omit::Nothing), (arm, 0));
+
+        // Only the owner reads the new frame. The code is not tried: a stale
+        // translation would lead a call to data.
+        let stale = ProbeReport {
+            fresh: 1,
+            code_first: 0,
+            code_fresh: 0,
+            ..good
+        };
+        let stale_arm = ProbeReport {
+            cached: None,
+            ..stale
+        };
+        if cpus > 1 {
+            assert!(!stale.passed() && !stale_arm.passed());
+            assert_eq!(probe::<true>(cpus, Omit::Invalidate), (stale, 0));
+            assert_eq!(probe::<false>(cpus, Omit::Invalidate), (stale_arm, 0));
+        }
+
+        // The translations are right in both of these, and the code is not:
+        // never published, or published and not fetched again.
+        let unpublished = ProbeReport {
+            code_first: 0,
+            code_fresh: 0,
+            ..good
+        };
+        let unsynchronized = ProbeReport {
+            code_fresh: 0,
+            ..good
+        };
+        assert!(!unpublished.passed() && !unsynchronized.passed());
+        assert_eq!(probe::<true>(cpus, Omit::Publish), (unpublished, 0));
+        assert_eq!(probe::<true>(cpus, Omit::Synchronize), (unsynchronized, 0));
+    }
+}
+
+#[test]
+fn fos_zyju8_probe_leaves_the_address_alone_when_a_processor_is_missing() {
+    let shared = Mutex::new(Shared::default());
+    let side = |cpu: usize| Model::<true> {
+        shared: &shared,
+        cpu,
+        omit: Omit::Nothing,
+    };
+
+    // One of two never joins: the run is complete for those present, and is
+    // no pass. The late one then does nothing.
+    let gate = ProbeGate::new();
+    let report = gate.run(&mut side(0), 1, 10);
+    assert_eq!((report.cpus, report.expected), (1, 2));
+    assert!(report.retired && !report.passed());
+    gate.follow(&mut side(1), PATIENCE);
+    assert_eq!(shared.lock().unwrap().cached, [None; 8]);
+    assert_eq!(shared.lock().unwrap().faults, 0);
+
+    // One joins and never answers: the first page stays mapped, because that
+    // processor may still use it.
+    let gate = ProbeGate::new();
+    gate.follow(&mut side(1), 0);
+    let report = gate.run(&mut side(0), 1, 10);
+    assert_eq!((report.cpus, report.expected), (2, 2));
+    assert!(!report.retired && !report.passed());
+    assert_eq!(report.first, 0);
+    assert_eq!(shared.lock().unwrap().page, Some(ProbePage::Old));
+}
+
+#[test]
+fn fos_zyju8_probe_line_says_what_failed() {
+    let good = probe::<true>(4, Omit::Nothing).0;
+    assert_eq!(
+        good.to_string(),
+        "cpus=4 expected_cpus=4 first=4 cached=3 fresh=4 code_first=4 code_fresh=4 retired=1 ok"
+    );
+    let stale = probe::<false>(4, Omit::Invalidate).0;
+    assert_eq!(
+        stale.to_string(),
+        "cpus=4 expected_cpus=4 first=4 cached=none fresh=1 code_first=0 code_fresh=0 retired=1 fail"
     );
 }
