@@ -522,6 +522,15 @@ fn situation(host: &mut HostedState, key: &str, fields: Option<&str>) -> Dispatc
     // Only the nine declared report fields cross this boundary. The local
     // workflow also returns the workspace path and individual agent records.
     let Some(J::Object(mut data)) = env.get("data").and_then(report) else {
+        // A profile in use says nothing about its workspace. Asking again helps.
+        let code = env.get("error").and_then(|e| string(e, "code"));
+        if code == Some("WORKSPACE_BUSY") {
+            return refused(
+                key,
+                "WORKSPACE_BUSY",
+                "another workspace operation is active. Ask again",
+            );
+        }
         return refused(
             key,
             "REPORT_UNAVAILABLE",

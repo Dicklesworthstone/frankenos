@@ -1203,32 +1203,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            // Verify profile/workspace validity before binding Unix sockets.
-            if let Err(err) = workspace_situation(&p, &w) {
-                println!("{}", err.to_envelope().to_canonical_string());
-                return ExitCode::from(1);
-            }
-            let jail = match ProfileJail::open(&p) {
-                Ok(j) => j,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        WorkflowError::from_plane(e)
-                            .to_envelope()
-                            .to_canonical_string()
-                    );
-                    return ExitCode::from(1);
-                }
-            };
-            let server = match HostedServer::start_with_workspace(jail, w.clone()) {
+            let server = match HostedServer::serve_workspace(&p, &w) {
                 Ok(s) => s,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        WorkflowError::from_plane(e)
-                            .to_envelope()
-                            .to_canonical_string()
-                    );
+                Err(err) => {
+                    println!("{}", err.to_envelope().to_canonical_string());
                     return ExitCode::from(1);
                 }
             };

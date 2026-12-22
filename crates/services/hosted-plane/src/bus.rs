@@ -35,12 +35,12 @@ use crate::secrets::{
 };
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use crate::workflow::{
-    EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceProfile, WorkspaceProjection, live_swarm,
-    query_workspace_records, swarm_receipt, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
-    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
-    workspace_situation, workspace_undo,
+    EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
+    WorkspaceProjection, live_swarm, lock_server, lock_stores, query_workspace_records,
+    swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
+    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork,
+    workspace_fork_edit, workspace_idem_compact, workspace_lease_acquire, workspace_lease_list,
+    workspace_lease_release, workspace_promote, workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -52,7 +52,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,8 @@ const MAX_OCI_LAYERS: usize = 64;
 const MAX_APPROVAL_TTL_MS: u64 = 86_400_000;
 const MAX_NERVE_CONNECTIONS: usize = 16;
 const SERVICE_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+// How long start-up waits for a one-shot command to finish with the stores.
+const STORES_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_OCI_DOMAIN: &str = "oci";
 const WITNESS_FILE: &str = "witness.log";
 const ATLAS_FILE: &str = "atlas.view";
@@ -172,6 +174,8 @@ pub struct HostedState {
     exposure_ledger: BudgetLedger,
     live_capture_seq: u64,
     mcp_channels: mcp::Channels,
+    // Held while a server uses this state, so that no second one starts.
+    serving: Option<WorkspaceLock>,
 }
 
 impl Drop for HostedState {
@@ -205,16 +209,6 @@ impl HostedState {
         let depot_dir = jail.resolve_rel("depot")?;
         let depot = Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
         let atlas = HostedAtlas::rebuild_from_witness(&jail, WITNESS_FILE, ATLAS_FILE)?;
-        let next_session_seq = (atlas.sessions.len() as u64).saturating_add(1);
-        let next_lease_seq = (atlas.leases.len() as u64).saturating_add(1);
-        let next_fence_token = atlas
-            .leases
-            .values()
-            .map(|l| l.fence_token)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let next_mail_seq = (atlas.mail.len() as u64).saturating_add(1);
         let mut approvals = ApprovalBroker::new();
         approvals.register_neutral_spawner("init.supervisor");
         let vault_witness = HostedWitness::open(&jail, "secrets-witness.log")?;
@@ -239,16 +233,16 @@ impl HostedState {
         let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
         let exposure_ledger = BudgetLedger::new(1000, 100, 50)
             .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
-        Ok(Self {
+        let mut state = Self {
             jail,
             workspace_root,
             witness,
             depot,
             atlas,
-            next_session_seq,
-            next_lease_seq,
-            next_fence_token,
-            next_mail_seq,
+            next_session_seq: 1,
+            next_lease_seq: 1,
+            next_fence_token: 1,
+            next_mail_seq: 1,
             protected_bodies: BTreeMap::new(),
             faults: FaultHooks::default(),
             services: BTreeMap::new(),
@@ -270,16 +264,55 @@ impl HostedState {
             exposure_ledger,
             live_capture_seq: 1,
             mcp_channels: mcp::Channels::default(),
-        })
+            serving: None,
+        };
+        state.advance_counters();
+        Ok(state)
     }
 
-    fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
-        self.witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
+    /// The next numbers follow everything in the log, also what others wrote.
+    fn advance_counters(&mut self) {
+        let after = |count: usize| (count as u64).saturating_add(1);
+        let atlas = &self.atlas;
+        let fences = atlas.leases.values().map(|l| l.fence_token);
+        let next_fence = fences.max().unwrap_or(0).saturating_add(1);
+        self.next_session_seq = self.next_session_seq.max(after(atlas.sessions.len()));
+        self.next_lease_seq = self.next_lease_seq.max(after(atlas.leases.len()));
+        self.next_fence_token = self.next_fence_token.max(next_fence);
+        self.next_mail_seq = self.next_mail_seq.max(after(atlas.mail.len()));
+    }
+
+    /// Catch up with other processes. The caller holds the profile lock, so the
+    /// answer stays true until the request is finished.
+    fn refresh(&mut self) -> Result<(), PlaneError> {
+        if self.witness.has_new_records()? {
+            self.reload_log()?;
+        }
+        let behind = self.depot.behind_journals();
+        if behind.map_err(|e| PlaneError::Depot(e.to_string()))? {
+            self.reload_depot()?;
+        }
+        Ok(())
+    }
+
+    fn reload_log(&mut self) -> Result<(), PlaneError> {
+        let witness = HostedWitness::open(&self.jail, WITNESS_FILE)?;
+        self.atlas = HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE)?;
+        self.witness = witness;
+        self.advance_counters();
+        Ok(())
+    }
+
+    fn reload_depot(&mut self) -> Result<(), PlaneError> {
         let depot_dir = self.jail.resolve_rel("depot")?;
         self.depot =
             Depot::open_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
-        self.atlas = HostedAtlas::rebuild_from_witness(&self.jail, WITNESS_FILE, ATLAS_FILE)?;
         Ok(())
+    }
+
+    fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
+        self.reload_log()?;
+        self.reload_depot()
     }
 
     pub fn jail(&self) -> &ProfileJail {
@@ -384,6 +417,8 @@ impl HostedState {
         Ok(())
     }
 
+    /// One request at a time for the whole profile, also against one-shot
+    /// commands in other processes (`fos-zckc7.10`).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_method(
         &mut self,
@@ -406,6 +441,46 @@ impl HostedState {
                 JsonValue::obj(vec![("kernel_fencing", JsonValue::Bool(false))]),
             ));
         }
+
+        let ready = lock_stores(&self.jail).and_then(|lock| self.refresh().map(|()| lock));
+        match ready {
+            Ok(lock) => self.dispatch_locked(
+                &lock,
+                surface,
+                request_id,
+                principal,
+                participating,
+                op_id,
+                method,
+                args,
+            ),
+            Err(e) => {
+                let refusal = WorkflowError::from_plane(e);
+                DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    refusal.code,
+                    &refusal.message,
+                    refusal.details,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_locked(
+        &mut self,
+        lock: &WorkspaceLock,
+        surface: &str,
+        request_id: &str,
+        principal: &str,
+        participating: bool,
+        op_id: &str,
+        method: &str,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let posture = MediationPosture::from_participating(participating);
 
         // Guard against blindly repeating or conflicting an operation that already has
         // an existing Witness intent/commit record (`FOS-INV-16`).
@@ -1379,21 +1454,17 @@ impl HostedState {
                 let profile = WorkspaceProfile {
                     root: &prof_root,
                     vault: Some(&self.vault),
+                    held: Some(lock),
                 };
-                let witness_path = self.jail.resolve_rel(WITNESS_FILE).ok();
-                let witness_len_before = witness_path
-                    .as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len());
                 let res: Result<JsonValue, WorkflowError> = match method {
-                    "workspace.situation" => workspace_situation(&prof_root, &ws_root),
+                    "workspace.situation" => workspace_situation(profile, &ws_root),
                     "workspace.atlas" => {
                         let kind = args.get("kind").and_then(JsonValue::as_str);
                         let agent = args.get("agent").and_then(JsonValue::as_str);
                         let path = args.get("path").and_then(JsonValue::as_str);
                         match Self::parse_opt_bool(args, "reset_view") {
                             Ok(opt) => query_workspace_records(
-                                &prof_root,
+                                profile,
                                 Some(principal),
                                 kind,
                                 agent,
@@ -1428,7 +1499,7 @@ impl HostedState {
                             opt_u64("final_turn_reserve", 1),
                         ) {
                             (Ok(amount), Ok(cleanup), Ok(final_turn)) => workspace_budget_carve(
-                                &prof_root, &ws_root, agent, amount, cleanup, final_turn,
+                                profile, &ws_root, agent, amount, cleanup, final_turn,
                             ),
                             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
                         }
@@ -1436,13 +1507,13 @@ impl HostedState {
                     "workspace.lease.acquire" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_lease_acquire(&prof_root, &ws_root, principal, path, reason)
+                        workspace_lease_acquire(profile, &ws_root, principal, path, reason)
                     }
                     "workspace.lease.release" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_lease_release(&prof_root, &ws_root, principal, path)
+                        workspace_lease_release(profile, &ws_root, principal, path)
                     }
-                    "workspace.lease.list" => workspace_lease_list(&prof_root),
+                    "workspace.lease.list" => workspace_lease_list(profile),
                     "workspace.edit" | "workspace.edit.status" => {
                         let invalid = || {
                             DispatchOutcome::Reply(Self::err_envelope(
@@ -1482,7 +1553,7 @@ impl HostedState {
                                 return invalid();
                             };
                             workspace_edit_status_scoped(
-                                &prof_root, &ws_root, principal, key, session, epoch,
+                                profile, &ws_root, principal, key, session, epoch,
                             )
                         } else {
                             if fields.keys().any(|k| {
@@ -1542,7 +1613,7 @@ impl HostedState {
                                 JsonValue::Null,
                             ));
                         };
-                        workspace_epoch_advance(&prof_root, &ws_root, principal, new_epoch)
+                        workspace_epoch_advance(profile, &ws_root, principal, new_epoch)
                     }
                     "workspace.idem.compact" => {
                         let Some(through_seq) =
@@ -1557,7 +1628,7 @@ impl HostedState {
                                 JsonValue::Null,
                             ));
                         };
-                        workspace_idem_compact(&prof_root, &ws_root, principal, through_seq)
+                        workspace_idem_compact(profile, &ws_root, principal, through_seq)
                     }
                     "workspace.undo" => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
@@ -1576,7 +1647,7 @@ impl HostedState {
                         });
                         match (to_seq, force) {
                             (Ok(seq), Ok(force)) => workspace_undo(
-                                &prof_root,
+                                profile,
                                 &ws_root,
                                 principal,
                                 filter_agent,
@@ -1595,7 +1666,7 @@ impl HostedState {
                     ),
                     "workspace.fork" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_fork(&prof_root, &ws_root, branch, principal)
+                        workspace_fork(profile, &ws_root, branch, principal)
                     }
                     "workspace.fork.edit" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
@@ -1630,7 +1701,7 @@ impl HostedState {
                     "workspace.compare" => {
                         match Self::parse_opt_string_vec(args, "branches", true) {
                             Ok(branches) => {
-                                workspace_compare(&prof_root, &ws_root, branches.as_deref())
+                                workspace_compare(profile, &ws_root, branches.as_deref())
                             }
                             Err(msg) => {
                                 Err(WorkflowError::new("INVALID_ARGUMENT", msg, JsonValue::Null))
@@ -1678,35 +1749,14 @@ impl HostedState {
                     }
                     "workspace.discard" => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_discard(&prof_root, &ws_root, branch, principal)
+                        workspace_discard(profile, &ws_root, branch, principal)
                     }
                     _ => unreachable!(),
                 };
-                // Reload persists Atlas. A status lookup must stay read-only.
-                // A refused lock means another writer may be mid-append.
-                // A pure replay or refusal that appended zero bytes to Witness
-                // must not rewrite Atlas either.
-                let witness_len_after = witness_path
-                    .as_ref()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len());
-                let unchanged_readonly = matches!(method, "workspace.swarm.run" | "workspace.edit")
-                    && witness_len_before.is_some()
-                    && witness_len_before == witness_len_after
-                    && (res
-                        .as_ref()
-                        .ok()
-                        .and_then(|env| env.get("data"))
-                        .is_some_and(|d| {
-                            d.get("replayed").and_then(JsonValue::as_bool) == Some(true)
-                                || d.get("dry_run").and_then(JsonValue::as_bool) == Some(true)
-                        })
-                        || res.is_err());
-                if !matches!(method, "workspace.edit.status" | "workspace.swarm.status")
-                    && !matches!(&res, Err(e) if e.code == "WORKSPACE_BUSY")
-                    && !unchanged_readonly
-                    && let Err(e) = self.reload_from_disk()
-                {
+                // These calls write through stores of their own. Atlas is saved
+                // again only if the log grew, so a status lookup, a replay and a
+                // refusal leave it alone.
+                if let Err(e) = self.refresh() {
                     if method == "workspace.swarm.run" {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
@@ -8948,14 +8998,37 @@ pub struct HostedServer {
 
 impl HostedServer {
     pub fn start(jail: ProfileJail) -> Result<Self, PlaneError> {
-        Self::start_internal(jail, None)
+        let (serving, stores) = Self::claim(&jail)?;
+        Self::start_internal(jail, None, serving, stores)
     }
 
     pub fn start_with_workspace(
         jail: ProfileJail,
         workspace_root: PathBuf,
     ) -> Result<Self, PlaneError> {
-        Self::start_internal(jail, Some(workspace_root))
+        let (serving, stores) = Self::claim(&jail)?;
+        Self::start_internal(jail, Some(workspace_root), serving, stores)
+    }
+
+    /// Start for an operator: only on a profile that belongs to this workspace,
+    /// checked before any socket exists.
+    pub fn serve_workspace(
+        profile_root: &Path,
+        workspace_root: &Path,
+    ) -> Result<Self, WorkflowError> {
+        WorkspaceJail::open(workspace_root)?;
+        let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
+        let (serving, stores) = Self::claim(&jail).map_err(WorkflowError::from_plane)?;
+        let profile = WorkspaceProfile::offline(profile_root).holding(&stores);
+        workspace_situation(profile, workspace_root)?;
+        Self::start_internal(jail, Some(workspace_root.to_path_buf()), serving, stores)
+            .map_err(WorkflowError::from_plane)
+    }
+
+    /// The right to serve this profile, and its stores while they are loaded.
+    fn claim(jail: &ProfileJail) -> Result<(WorkspaceLock, WorkspaceLock), PlaneError> {
+        let serving = lock_server(jail)?;
+        Ok((serving, wait_for_stores(jail, STORES_WAIT)?))
     }
 
     fn bind_private_unix_socket(
@@ -9003,13 +9076,18 @@ impl HostedServer {
     fn start_internal(
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
+        serving: WorkspaceLock,
+        stores: WorkspaceLock,
     ) -> Result<Self, PlaneError> {
         let tool = mcp::situation_tool()?;
         let jail_for_sockets = jail.clone();
-        let state = Arc::new(Mutex::new(match workspace_root {
+        let mut state = match workspace_root {
             Some(ws) => HostedState::open_with_workspace(jail, ws)?,
             None => HostedState::open(jail)?,
-        }));
+        };
+        drop(stores);
+        state.serving = Some(serving);
+        let state = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));
         let handled = Arc::new(AtomicU64::new(0));
 
@@ -9085,6 +9163,11 @@ impl HostedServer {
         if fs::symlink_metadata(&self.mcp_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
             fs::remove_file(&self.mcp_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
         }
+        // The sockets are gone, so the next server may bind its own.
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving = None;
         Ok(!self.nerve_sock.exists() && !self.mcp_sock.exists())
     }
 }
@@ -9498,6 +9581,84 @@ fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], String> {
             .map_err(|_| format!("invalid hex byte `{pair}` in sha256"))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod one_writer_tests {
+    use super::*;
+
+    /// The check before each request, without the request. It leaves the copies
+    /// in memory alone unless another process wrote (`fos-zckc7.10`).
+    #[test]
+    fn refresh_reloads_only_what_others_changed() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "one-writer-{}-{}",
+            std::process::id(),
+            unique.as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let jail = ProfileJail::open(&root).unwrap();
+        let mut state = HostedState::open(jail.clone()).unwrap();
+        let session = |n: u64| {
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val(format!("s{n}"))),
+                ("alias", JsonValue::str_val("a")),
+                ("zone_id", JsonValue::str_val("z")),
+                ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+            ])
+        };
+        for n in 0..200 {
+            state
+                .record_and_apply(
+                    &format!("op{n}"),
+                    "a",
+                    WitnessKind::SessionRegister,
+                    session(n),
+                )
+                .unwrap();
+        }
+        let view = root.join(ATLAS_FILE);
+        let saved = fs::metadata(&view).unwrap().modified().unwrap();
+        let mut times = Vec::new();
+        for _ in 0..500 {
+            let start = Instant::now();
+            let lock = lock_stores(&jail).unwrap();
+            state.refresh().unwrap();
+            drop(lock);
+            times.push(start.elapsed());
+        }
+        assert_eq!(fs::metadata(&view).unwrap().modified().unwrap(), saved);
+        times.sort();
+        println!(
+            "lock and check, log of 200 records unchanged, n={}: median {:?}, longest {:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+
+        // Another process registers a session. The next number follows it.
+        let mut other = HostedWitness::open(&jail, WITNESS_FILE).unwrap();
+        other
+            .append("theirs", "b", WitnessKind::SessionRegister, session(200))
+            .unwrap();
+        state.next_session_seq = 1;
+        state.refresh().unwrap();
+        assert_eq!(state.witness.records().len(), 201);
+        assert_eq!(state.next_session_seq, 202);
+        assert!(state.atlas.sessions.contains_key("s200"));
+
+        // Start-up gives up on a command that never finishes.
+        let stuck = lock_stores(&jail).unwrap();
+        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        let refused = wait_for_stores(&jail, limit);
+        assert!(matches!(refused, Err(PlaneError::ProfileBusy(_))));
+        assert!(start.elapsed() >= limit);
+        drop(stuck);
+        wait_for_stores(&jail, limit).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[cfg(test)]

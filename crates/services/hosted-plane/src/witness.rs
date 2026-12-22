@@ -6,9 +6,12 @@ use depotd::{blake3, blake3_hex};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
+
+const TWO_WRITERS: &str =
+    "Two writers may have appended at the same time. The log is kept as it is";
 
 pub const GENESIS_HASH: &str =
     "blake3:0000000000000000000000000000000000000000000000000000000000000000";
@@ -43,6 +46,10 @@ pub enum PlaneError {
         fence_token: u64,
     },
     TransportInterrupted(String),
+    /// Another process holds the profile's stores. Nothing was done.
+    ProfileBusy(String),
+    /// Another server serves this profile.
+    ServerRunning(String),
     Depot(String),
     Io(String),
 }
@@ -1155,6 +1162,8 @@ pub struct HostedWitness {
     head_seq: u64,
     head_hash: String,
     records: Vec<WitnessRecord>,
+    // Bytes that `records` occupy in the log.
+    log_bytes: u64,
     stream_id: u64,
     mmr_enabled: bool,
     mmr_frontier: Option<HostedMmrFrontier>,
@@ -1203,7 +1212,7 @@ impl HostedWitness {
         let any_sidecar = has_frontier || has_slot0 || has_slot1;
 
         if !any_sidecar {
-            let records = Self::verify_path(&log_path)?;
+            let (records, log_bytes) = Self::verify_path(&log_path)?;
             let (head_seq, head_hash) = match records.last() {
                 Some(last) => (last.seq, last.record_hash.clone()),
                 None => (0, GENESIS_HASH.to_string()),
@@ -1217,6 +1226,7 @@ impl HostedWitness {
                     head_seq,
                     head_hash,
                     records,
+                    log_bytes,
                     stream_id: sid,
                     mmr_enabled: true,
                     mmr_frontier: Some(HostedMmrFrontier::empty(sid)),
@@ -1231,6 +1241,7 @@ impl HostedWitness {
                 head_seq,
                 head_hash,
                 records,
+                log_bytes,
                 stream_id: requested_stream.unwrap_or(DEFAULT_HOSTED_STREAM_ID),
                 mmr_enabled: false,
                 mmr_frontier: None,
@@ -1299,7 +1310,7 @@ impl HostedWitness {
 
         // Parse `.jsonl`, recovering ONLY a single torn trailing line strictly AFTER `best.leaf_count`.
         // Any damage or truncation at or before `best.leaf_count` fails closed (`fos-gmu0o.5`).
-        let (records, torn_tail_bytes) =
+        let (records, log_bytes, torn_tail_bytes) =
             Self::verify_and_recover_torn_tail(&log_path, best.leaf_count)?;
         let (head_seq, head_hash) = match records.last() {
             Some(last) => (last.seq, last.record_hash.clone()),
@@ -1407,6 +1418,7 @@ impl HostedWitness {
             head_seq,
             head_hash,
             records,
+            log_bytes,
             stream_id: disk_frontier.stream_id,
             mmr_enabled: true,
             mmr_frontier: Some(recomputed_full),
@@ -1443,14 +1455,14 @@ impl HostedWitness {
     fn verify_and_recover_torn_tail(
         log_path: &Path,
         committed_seq: u64,
-    ) -> Result<(Vec<WitnessRecord>, u64), PlaneError> {
+    ) -> Result<(Vec<WitnessRecord>, u64, u64), PlaneError> {
         let raw = match fs::read(log_path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0, 0)),
             Err(e) => return Err(PlaneError::Io(e.to_string())),
         };
         if raw.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), 0, 0));
         }
 
         let mut records = Vec::new();
@@ -1480,7 +1492,7 @@ impl HostedWitness {
                     file.set_len(valid_end as u64)
                         .map_err(|e| PlaneError::Io(e.to_string()))?;
                     file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-                    return Ok((records, discarded));
+                    return Ok((records, valid_end as u64, discarded));
                 }
                 return Err(PlaneError::ChainTampered(
                     "unterminated trailing witness record at or before committed MMR slot".into(),
@@ -1545,14 +1557,14 @@ impl HostedWitness {
                         file.set_len(valid_end as u64)
                             .map_err(|e| PlaneError::Io(e.to_string()))?;
                         file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-                        return Ok((records, discarded));
+                        return Ok((records, valid_end as u64, discarded));
                     }
                     return Err(err);
                 }
             }
         }
 
-        Ok((records, 0))
+        Ok((records, valid_end as u64, 0))
     }
 
     pub fn verify_and_read_all(
@@ -1560,17 +1572,50 @@ impl HostedWitness {
         filename: &str,
     ) -> Result<Vec<WitnessRecord>, PlaneError> {
         let log_path = jail.resolve_rel(filename)?;
-        Self::verify_path(&log_path)
+        Ok(Self::verify_path(&log_path)?.0)
     }
 
-    fn verify_path(log_path: &Path) -> Result<Vec<WitnessRecord>, PlaneError> {
+    /// Whether another writer appended since this instance last read or wrote.
+    /// A shorter log or a different last record is damage. Damage further back
+    /// is found by the next full read. The caller keeps other writers out.
+    pub(crate) fn has_new_records(&self) -> Result<bool, PlaneError> {
+        let len = match fs::metadata(&self.log_path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(PlaneError::Io(e.to_string())),
+        };
+        if len < self.log_bytes {
+            return Err(PlaneError::ChainTampered(format!(
+                "witness log lost records: {len} bytes, {} known",
+                self.log_bytes
+            )));
+        }
+        if let Some(last) = self.records.last() {
+            let mut known = last.to_json().to_canonical_string();
+            known.push('\n');
+            let mut found = vec![0; known.len()];
+            File::open(&self.log_path)
+                .and_then(|log| log.read_exact_at(&mut found, self.log_bytes - known.len() as u64))
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            if found != known.as_bytes() {
+                return Err(PlaneError::ChainTampered(format!(
+                    "witness record {} changed after it was read",
+                    last.seq
+                )));
+            }
+        }
+        Ok(len > self.log_bytes)
+    }
+
+    /// The records of a whole and unbroken log, and the bytes they occupy.
+    fn verify_path(log_path: &Path) -> Result<(Vec<WitnessRecord>, u64), PlaneError> {
         let raw = match fs::read_to_string(log_path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
             Err(e) => return Err(PlaneError::Io(e.to_string())),
         };
         if raw.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let Some(body) = raw.strip_suffix('\n') else {
             return Err(PlaneError::ChainTampered(
@@ -1605,7 +1650,7 @@ impl HostedWitness {
             }
             if rec.seq != expected_seq {
                 return Err(PlaneError::ChainTampered(format!(
-                    "sequence gap at line {}: expected {}, got {}",
+                    "sequence gap at line {}: expected {}, got {}. {TWO_WRITERS}",
                     line_idx + 1,
                     expected_seq,
                     rec.seq
@@ -1613,7 +1658,7 @@ impl HostedWitness {
             }
             if rec.prev_hash != expected_prev {
                 return Err(PlaneError::ChainTampered(format!(
-                    "broken prev_hash chain at seq {}: expected {}, got {}",
+                    "broken prev_hash chain at seq {}: expected {}, got {}. {TWO_WRITERS}",
                     rec.seq, expected_prev, rec.prev_hash
                 )));
             }
@@ -1623,7 +1668,7 @@ impl HostedWitness {
                 .ok_or_else(|| PlaneError::ChainTampered("sequence overflow".into()))?;
             records.push(rec);
         }
-        Ok(records)
+        Ok((records, raw.len() as u64))
     }
 
     pub fn append(
@@ -1685,6 +1730,7 @@ impl HostedWitness {
         }
         self.head_seq = seq;
         self.head_hash = rec.record_hash.clone();
+        self.log_bytes += line.len() as u64;
         self.records.push(rec.clone());
         Ok(rec)
     }
@@ -1867,6 +1913,7 @@ impl HostedWitness {
 
         self.head_seq = next_seq;
         self.head_hash = prev_hash;
+        self.log_bytes += wire_bytes.len() as u64;
         self.records.extend(new_records.iter().cloned());
         self.mmr_frontier = Some(next_frontier);
         self.commit_slot_gen = next_gen;

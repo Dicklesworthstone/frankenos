@@ -8,6 +8,7 @@ use hosted_plane::bus::{FosUnixClient, HostedServer, McpUnixClient};
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use hosted_plane::{PROTECTED_SENTINEL, run_hst02_integrated, run_hst02_negative_control};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -4909,4 +4910,452 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     );
 
     assert!(server.shutdown().expect("clean socket teardown"));
+}
+
+/// One initialized profile and workspace, used by a server and by commands in
+/// other processes (`fos-zckc7.10`).
+struct Shared {
+    root: CleanupDir,
+    profile: PathBuf,
+    ws: PathBuf,
+}
+
+impl Shared {
+    fn new(tag: &str) -> Self {
+        let root = CleanupDir(temp_profile_dir(tag));
+        let profile = root.0.join("prof");
+        let ws = root.0.join("ws");
+        fs::create_dir(&ws).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(ws.join(name), "initial").unwrap();
+        }
+        hosted_plane::workflow::workspace_init(&profile, &ws, 1000, 10, 10).unwrap();
+        Self { root, profile, ws }
+    }
+
+    fn jail(&self) -> ProfileJail {
+        ProfileJail::open(&self.profile).unwrap()
+    }
+
+    fn serve(&self) -> HostedServer {
+        HostedServer::start_with_workspace(self.jail(), self.ws.clone())
+            .expect("the server starts on this profile")
+    }
+
+    /// Run one command in its own process.
+    fn cli(&self, command: &[&str], flags: &[&str]) -> JsonValue {
+        let bound = [
+            "--profile",
+            self.profile.to_str().unwrap(),
+            "--workspace",
+            self.ws.to_str().unwrap(),
+        ];
+        run_cli_json(&hosted_plane_bin(), &[command, &bound[..], flags].concat()).1
+    }
+
+    /// Every file of the profile and the workspace.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut dirs = vec![self.root.0.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.is_file() {
+                    let bytes = fs::read(&path).unwrap();
+                    found.insert(path, bytes);
+                }
+            }
+        }
+        found
+    }
+
+    /// Fails when the log has a gap, a repeated number or a broken link.
+    fn records(&self) -> Vec<hosted_plane::witness::WitnessRecord> {
+        HostedWitness::verify_and_read_all(&self.jail(), "witness.log").expect("one unbroken log")
+    }
+}
+
+/// `ok`, or the code of the refusal.
+fn verdict(reply: &JsonValue) -> &str {
+    if reply.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+        return "ok";
+    }
+    reply
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(JsonValue::as_str)
+        .expect("a refusal carries a code")
+}
+
+fn text_args(fields: &[(&str, &str)]) -> JsonValue {
+    JsonValue::obj(
+        fields
+            .iter()
+            .map(|&(k, v)| (k, JsonValue::str_val(v)))
+            .collect(),
+    )
+}
+
+/// The reported case. Every step said yes, the log then held 1 to 9 followed by
+/// 6, 7, 8, and no server could open the profile again.
+#[test]
+fn fos_zckc7_10_one_shot_beside_a_server_keeps_one_log() {
+    let shared = Shared::new("turns");
+    let server = shared.serve();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut lease = |op: &str, path: &str| {
+        let args = text_args(&[("path", path)]);
+        fos.call("alice", true, op, "lease.acquire", args).unwrap()
+    };
+    assert_eq!(verdict(&lease("srv-1", "a")), "ok");
+    let flags = ["--agent", "bob", "--path", "b"];
+    let other = shared.cli(&["workspace-lease", "acquire"], &flags);
+    assert_eq!(verdict(&other), "ok");
+    assert_eq!(verdict(&lease("srv-2", "c")), "ok");
+
+    let records = shared.records();
+    for (holder, path) in [("alice", "a"), ("bob", "b"), ("alice", "c")] {
+        let granted = records.iter().filter(|r| {
+            r.kind == WitnessKind::LeaseAcquire
+                && r.principal == holder
+                && r.payload.get("path").and_then(JsonValue::as_str) == Some(path)
+        });
+        assert_eq!(granted.count(), 1, "{holder} was told yes for {path}");
+    }
+    assert!(server.shutdown().unwrap());
+    assert!(shared.serve().shutdown().unwrap());
+    assert_eq!(shared.records().len(), records.len());
+}
+
+/// Every method the server offers, with the profile free and in use, and with a
+/// log that grew, shrank or changed at its end since the last request.
+#[test]
+fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
+    use hosted_plane::workflow::{workspace_lease_acquire, workspace_lease_release};
+
+    let shared = Shared::new("each");
+    let server = shared.serve();
+    let listed = McpUnixClient::new(&server).tools_list(true).unwrap();
+    let methods: Vec<String> = listed
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|tool| tool.get("name").unwrap().as_str().unwrap().to_owned())
+        .collect();
+    for known in ["op.reconcile", "workspace.edit", "workspace.situation"] {
+        assert!(methods.iter().any(|m| m == known), "{known} is not listed");
+    }
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut seq = 0;
+    let mut ask = |method: &str| {
+        seq += 1;
+        let op = format!("each-{seq}");
+        fos.call("operator", true, &op, method, text_args(&[]))
+            .unwrap()
+    };
+
+    for (turn, method) in methods.iter().enumerate() {
+        assert_ne!(verdict(&ask(method)), "WORKSPACE_BUSY", "{method}, free");
+        // A library call has stores of its own, as a separate process has.
+        if turn % 2 == 0 {
+            workspace_lease_acquire(&shared.profile, &shared.ws, "bob", "b", "turn").unwrap();
+        } else {
+            workspace_lease_release(&shared.profile, &shared.ws, "bob", "b").unwrap();
+        }
+        assert_ne!(verdict(&ask(method)), "WORKSPACE_BUSY", "{method}, grown");
+        let known = server.state().lock().unwrap().witness().records().len();
+        assert_eq!(known, shared.records().len(), "{method} used an old log");
+    }
+
+    let before = shared.files();
+    let held = fs::File::open(&shared.profile).unwrap();
+    held.try_lock().unwrap();
+    for method in &methods {
+        let reply = ask(method);
+        assert_eq!(verdict(&reply), "WORKSPACE_BUSY", "{method}, taken");
+        let details = reply.get("error").and_then(|e| e.get("details")).unwrap();
+        assert_eq!(details.get("dispatched"), Some(&JsonValue::Bool(false)));
+    }
+    held.unlock().unwrap();
+    assert!(shared.files() == before, "a refused request left something");
+
+    let log = shared.profile.join("witness.log");
+    let whole = fs::read(&log).unwrap();
+    let lines = &whole[..whole.len() - 1];
+    let last = lines.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+    let mut changed = whole.clone();
+    changed[(last + whole.len()) / 2] ^= 1;
+    for (damage, bytes) in [("shorter", &whole[..last]), ("changed", &changed[..])] {
+        fs::write(&log, bytes).unwrap();
+        for method in &methods {
+            let reply = ask(method);
+            assert_eq!(
+                verdict(&reply),
+                "WITNESS_CHAIN_TAMPERED",
+                "{method}, {damage}"
+            );
+        }
+        assert!(fs::read(&log).unwrap() == bytes, "{damage} log was touched");
+    }
+    fs::write(&log, &whole).unwrap();
+    assert_eq!(verdict(&ask("atlas.query")), "ok");
+    assert!(server.shutdown().unwrap());
+}
+
+/// What a one-shot command did counts for the next request over the socket.
+#[test]
+fn fos_zckc7_10_requests_see_what_other_processes_wrote() {
+    use depotd::{Depot, ObjectKind};
+
+    let shared = Shared::new("seen");
+    let server = shared.serve();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut ask = |who: &str, op: &str, method: &str, fields: &[(&str, &str)]| {
+        fos.call(who, true, op, method, text_args(fields)).unwrap()
+    };
+    assert_eq!(verdict(&ask("bob", "first", "atlas.query", &[])), "ok");
+
+    let own = ["--agent", "bob", "--path", "a"];
+    let lease = shared.cli(&["workspace-lease", "acquire"], &own);
+    assert_eq!(verdict(&lease), "ok");
+    let content = ["--content", "changed", "--idempotency-key", "once"];
+    let edit = shared.cli(&["workspace-edit"], &[&own[..], &content].concat());
+    assert_eq!(verdict(&edit), "ok");
+    let op = edit.get("data").unwrap().get("op_id").unwrap();
+    let op = op.as_str().unwrap();
+    let written = shared.records().len();
+
+    let settled = ask("bob", "look", "op.reconcile", &[("op_id", op)]);
+    let settled = settled.get("data").unwrap();
+    assert_eq!(settled.get("op_id").and_then(JsonValue::as_str), Some(op));
+    assert_eq!(settled.get("execution_count"), Some(&JsonValue::Int(1)));
+    let reused = ask("bob", op, "session.register", &[]);
+    assert_eq!(verdict(&reused), "OP_ID_CONFLICT");
+    let same = [
+        ("path", "a"),
+        ("content", "changed"),
+        ("idempotency_key", "once"),
+    ];
+    let again = ask("bob", "again", "workspace.edit", &same);
+    let replayed = again.get("data").and_then(|d| d.get("replayed"));
+    assert_eq!(replayed, Some(&JsonValue::Bool(true)));
+    assert_eq!(shared.records().len(), written, "something ran again");
+    let held = ask("alice", "late", "lease.acquire", &[("path", "a")]);
+    assert_eq!(verdict(&held), "LEASE_CONFLICT");
+
+    // An edit writes to Depot first. This one died before its record.
+    {
+        let mut depot = Depot::open_hosted(&shared.profile.join("depot")).unwrap();
+        let put = depot
+            .put(
+                "workspace",
+                ObjectKind::Blob,
+                b"orphan",
+                &[],
+                "tx-orphan",
+                "bob",
+            )
+            .unwrap();
+        depot
+            .publish_root("orphan", &put.pub_id, &put.digest, put.generation, false)
+            .unwrap();
+    }
+    for name in ["one", "two"] {
+        let fields = [("root_name", name), ("content", name)];
+        assert_eq!(verdict(&ask("bob", name, "depot.publish", &fields)), "ok");
+    }
+    assert!(server.shutdown().unwrap());
+    let next = shared.serve();
+    let mut fos = FosUnixClient::new(next.nerve_socket().to_path_buf());
+    let fields = text_args(&[("root_name", "three"), ("content", "three")]);
+    let reply = fos.call("bob", true, "three", "depot.publish", fields);
+    assert_eq!(verdict(&reply.unwrap()), "ok");
+    assert!(next.shutdown().unwrap());
+}
+
+#[test]
+fn fos_zckc7_10_one_server_serves_a_profile() {
+    use std::time::{Duration, Instant};
+
+    let shared = Shared::new("one");
+    let answers = |server: &HostedServer| {
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let reply = fos.call("alice", true, "ask", "atlas.query", text_args(&[]));
+        assert_eq!(verdict(&reply.unwrap()), "ok");
+        assert!(UnixStream::connect(server.mcp_socket()).is_ok());
+    };
+    let is_refused = || {
+        let second = HostedServer::start_with_workspace(shared.jail(), shared.ws.clone());
+        assert!(matches!(second, Err(PlaneError::ServerRunning(_))));
+    };
+
+    let first = shared.serve();
+    is_refused();
+    let reply = shared.cli(&["workspace-serve"], &["--timeout-secs", "1"]);
+    assert_eq!(verdict(&reply), "SERVER_RUNNING");
+    answers(&first);
+    assert!(first.shutdown().unwrap());
+
+    // A killed server leaves its sockets and lock file behind.
+    let mut process = Command::new(hosted_plane_bin())
+        .args(["workspace-serve", "--timeout-secs", "30", "--profile"])
+        .arg(&shared.profile)
+        .arg("--workspace")
+        .arg(&shared.ws)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(process.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let ready = parse_json(ready.trim()).unwrap();
+    assert_eq!(verdict(&ready), "ok");
+    is_refused();
+    process.kill().unwrap();
+    process.wait().unwrap();
+    assert!(shared.profile.join("nerve.sock").exists());
+    let next = shared.serve();
+    answers(&next);
+    assert!(next.shutdown().unwrap());
+
+    // A one-shot command is still writing when the server starts.
+    let held = fs::File::open(&shared.profile).unwrap();
+    held.try_lock().unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let finished = Instant::now();
+        held.unlock().unwrap();
+        finished
+    });
+    let late = shared.serve();
+    let started = Instant::now();
+    assert!(started > writer.join().unwrap(), "the server did not wait");
+    answers(&late);
+    assert!(late.shutdown().unwrap());
+}
+
+/// One-shot commands take turns with every kind of work the server does.
+#[test]
+fn fos_zckc7_10_the_log_matches_every_reply() {
+    let shared = Shared::new("mixed");
+    let server = shared.serve();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut ask = |op: &str, method: &str, args: JsonValue| {
+        let reply = fos.call("alice", true, op, method, args).unwrap();
+        (op.to_owned(), reply)
+    };
+    let mut from_commands = Vec::new();
+    let mut from_requests = Vec::new();
+    for round in ["r1", "r2", "r3"] {
+        let mut run = |command: &[&str], flags: &[&str]| {
+            let reply = shared.cli(command, flags);
+            assert_eq!(verdict(&reply), "ok", "{command:?} {flags:?}: {reply:?}");
+            let seq = reply.get("data").unwrap().get("witness_seq").unwrap();
+            from_commands.push(seq.as_u64().unwrap());
+        };
+        let bob = ["--agent", "bob", "--path", "b"];
+        let path = format!("{round}.txt");
+        run(&["workspace-lease", "acquire"], &bob);
+        from_requests.push((
+            WitnessKind::LeaseAcquire,
+            ask(
+                &format!("{round}-lease"),
+                "lease.acquire",
+                text_args(&[("path", &path)]),
+            ),
+        ));
+        run(
+            &["workspace-edit"],
+            &[&bob[..], &["--content", round]].concat(),
+        );
+        from_requests.push((
+            WitnessKind::MailDeliver,
+            ask(
+                &format!("{round}-mail"),
+                "mail.send",
+                text_args(&[
+                    ("recipient", "bob"),
+                    ("idempotency_key", round),
+                    ("subject", round),
+                    ("body", round),
+                ]),
+            ),
+        ));
+        run(
+            &["workspace-budget-carve"],
+            &["--agent", round, "--amount", "20"],
+        );
+        from_requests.push((
+            WitnessKind::SessionRegister,
+            ask(
+                &format!("{round}-session"),
+                "session.register",
+                text_args(&[("alias", round)]),
+            ),
+        ));
+        run(
+            &["workspace-undo"],
+            &["--actor", "bob", "--agent", "bob", "--force"],
+        );
+        // Passwords never log in from a socket. The attempt itself is recorded.
+        let login = text_args(&[("username", "alice")]);
+        let (_, login) = ask(&format!("{round}-login"), "identity.password-login", login);
+        assert!(!["ok", "WORKSPACE_BUSY"].contains(&verdict(&login)));
+        run(&["workspace-fork"], &["--branch", round, "--agent", "bob"]);
+        let swarm = JsonValue::obj(vec![
+            ("run_id", JsonValue::str_val(round)),
+            ("agents", JsonValue::Int(2)),
+        ]);
+        let (_, swarm) = ask(&format!("{round}-swarm"), "workspace.swarm.run", swarm);
+        assert_eq!(verdict(&swarm), "ok", "{swarm:?}");
+        let op = swarm.get("data").unwrap().get("op_id").unwrap();
+        let op = op.as_str().unwrap().to_owned();
+        from_requests.push((WitnessKind::OpIntent, (op, swarm)));
+        run(&["workspace-lease", "release"], &bob);
+    }
+
+    let records = shared.records();
+    for (at, seq) in from_commands.iter().enumerate() {
+        assert!(!from_commands[..at].contains(seq), "{seq} was given twice");
+        let record = &records[*seq as usize - 1];
+        assert_ne!(record.principal, "alice", "{seq} belongs to the server");
+    }
+    for (kind, (op, reply)) in &from_requests {
+        assert_eq!(verdict(reply), "ok", "{op}: {reply:?}");
+        let kept = records.iter().filter(|r| r.kind == *kind && r.op_id == *op);
+        assert_eq!(kept.count(), 1, "{op} was answered with yes");
+    }
+    assert!(server.shutdown().unwrap());
+    assert!(shared.serve().shutdown().unwrap());
+
+    // With a stored credential only the server can judge an edit.
+    let shared = Shared::new("vault");
+    let server = shared.serve();
+    let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let value = format!("value-{}", std::process::id());
+    let unlock = [("passphrase", "frankenos-operator-unlock")];
+    let add = [("secret_id", "key"), ("value", &value[..])];
+    for (method, fields) in [("secret.unlock", &unlock[..]), ("secret.add", &add[..])] {
+        let reply = fos.call("operator", true, method, method, text_args(fields));
+        assert_eq!(verdict(&reply.unwrap()), "ok", "{method}");
+    }
+    let bob = ["--agent", "bob", "--path", "b"];
+    let lease = shared.cli(&["workspace-lease", "acquire"], &bob);
+    assert_eq!(verdict(&lease), "ok");
+    let text = [&bob[..], &["--content", "new"]].concat();
+    let refused = shared.cli(&["workspace-edit"], &text);
+    assert_eq!(verdict(&refused), "CUSTODY_UNAVAILABLE");
+    assert_eq!(fs::read(shared.ws.join("b")).unwrap(), b"initial");
+    let edit = text_args(&[("path", "b"), ("content", "new")]);
+    let edit = fos.call("bob", true, "live", "workspace.edit", edit);
+    assert_eq!(verdict(&edit.unwrap()), "ok");
+    assert_eq!(fs::read(shared.ws.join("b")).unwrap(), b"new");
+    shared.records();
+    assert!(server.shutdown().unwrap());
+    assert!(shared.serve().shutdown().unwrap());
 }

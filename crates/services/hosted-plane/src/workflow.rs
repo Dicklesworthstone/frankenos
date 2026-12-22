@@ -27,7 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const WITNESS_FILE: &str = "witness.log";
 const ATLAS_FILE: &str = "atlas.view";
@@ -73,6 +76,16 @@ impl WorkflowError {
 
     pub fn from_plane(err: PlaneError) -> Self {
         let code = match err {
+            PlaneError::ProfileBusy(message) => {
+                return Self::new(
+                    "WORKSPACE_BUSY",
+                    message,
+                    JsonValue::obj(vec![("dispatched", JsonValue::Bool(false))]),
+                );
+            }
+            PlaneError::ServerRunning(message) => {
+                return Self::new("SERVER_RUNNING", message, JsonValue::Null);
+            }
             PlaneError::LivePathForbidden(_) => "LIVE_PATH_FORBIDDEN",
             PlaneError::ChainTampered(_) => "WITNESS_CHAIN_TAMPERED",
             PlaneError::Depot(_) => "DEPOT_INTEGRITY_ERROR",
@@ -1109,11 +1122,42 @@ fn validate_agent_name(agent: &str) -> Result<(), WorkflowError> {
 pub struct WorkspaceProfile<'a> {
     pub(crate) root: &'a Path,
     pub(crate) vault: Option<&'a SecretsVault>,
+    // Set by a caller that already holds this profile's lock.
+    pub(crate) held: Option<&'a WorkspaceLock>,
+}
+
+/// A path names the profile without its live broker.
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for WorkspaceProfile<'a> {
+    fn from(root: &'a P) -> Self {
+        Self::offline(root.as_ref())
+    }
 }
 
 impl<'a> WorkspaceProfile<'a> {
     pub fn offline(root: &'a Path) -> Self {
-        Self { root, vault: None }
+        Self {
+            root,
+            vault: None,
+            held: None,
+        }
+    }
+
+    pub(crate) fn holding(self, lock: &'a WorkspaceLock) -> Self {
+        Self {
+            held: Some(lock),
+            ..self
+        }
+    }
+
+    // The lock belongs to the open file. Taking it again in this process would
+    // refuse the caller's own operation.
+    fn guard(self, jail: &ProfileJail) -> Result<Option<WorkspaceLock>, WorkflowError> {
+        if self.held.is_some() {
+            return Ok(None);
+        }
+        lock_stores(jail)
+            .map(Some)
+            .map_err(WorkflowError::from_plane)
     }
 
     fn require_custody(self, jail: &ProfileJail) -> Result<(), WorkflowError> {
@@ -1160,7 +1204,18 @@ fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), W
 // Explicit unlock on drop ensures a concurrent sibling-thread `fork()` before
 // `exec()` cannot transiently hold the inherited file description's `flock`
 // past the end of this operation and trigger spurious `WORKSPACE_BUSY`.
-struct WorkspaceLock(File);
+pub(crate) struct WorkspaceLock(File);
+
+impl WorkspaceLock {
+    /// `None` when somebody else holds it.
+    fn take(file: File) -> Result<Option<Self>, PlaneError> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(PlaneError::Io(e.to_string())),
+        }
+    }
+}
 
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
@@ -1171,27 +1226,55 @@ impl Drop for WorkspaceLock {
 // Clients can be separate processes. Lock the stable directory inode before
 // opening either store, not a file replaced during an atomic update. Contention
 // must return to the caller without waiting or dispatching a second operation.
-fn workspace_guard(jail: &ProfileJail) -> Result<WorkspaceLock, WorkflowError> {
-    let dir = File::open(jail.root())
-        .map_err(|e| WorkflowError::new("IO_ERROR", e.to_string(), JsonValue::Null))?;
-    dir.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => WorkflowError::new(
-            "WORKSPACE_BUSY",
-            "another workspace operation is active. Check its status before retrying",
-            JsonValue::obj(vec![("dispatched", JsonValue::Bool(false))]),
-        ),
-        std::fs::TryLockError::Error(err) => {
-            WorkflowError::new("IO_ERROR", err.to_string(), JsonValue::Null)
-        }
-    })?;
-    Ok(WorkspaceLock(dir))
+pub(crate) fn lock_stores(jail: &ProfileJail) -> Result<WorkspaceLock, PlaneError> {
+    let dir = File::open(jail.root()).map_err(|e| PlaneError::Io(e.to_string()))?;
+    WorkspaceLock::take(dir)?.ok_or_else(|| {
+        PlaneError::ProfileBusy(
+            "another workspace operation is active. Check its status before retrying".into(),
+        )
+    })
 }
 
-fn open_profile_stores(
-    profile_root: &Path,
-) -> Result<(ProfileJail, HostedWitness, Depot, WorkspaceLock), WorkflowError> {
-    let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
-    let guard = workspace_guard(&jail)?;
+/// Start-up has no caller to send back, so it outlasts a command that is still
+/// writing. `limit` keeps a stuck command from hanging it for good.
+pub(crate) fn wait_for_stores(
+    jail: &ProfileJail,
+    limit: Duration,
+) -> Result<WorkspaceLock, PlaneError> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match lock_stores(jail) {
+            Err(PlaneError::ProfileBusy(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// One server per profile, for as long as it serves. The file is never removed.
+/// Otherwise two servers could each lock a different file of this name.
+pub(crate) fn lock_server(jail: &ProfileJail) -> Result<WorkspaceLock, PlaneError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(jail.resolve_rel("server.lock")?)
+        .map_err(|e| PlaneError::Io(e.to_string()))?;
+    WorkspaceLock::take(file)?.ok_or_else(|| {
+        PlaneError::ServerRunning(
+            "another server serves this profile. Use its sockets, or stop it first".into(),
+        )
+    })
+}
+
+// Without a lock of its own when the caller holds it.
+type ProfileStores = (ProfileJail, HostedWitness, Depot, Option<WorkspaceLock>);
+
+fn open_profile_stores(profile: WorkspaceProfile<'_>) -> Result<ProfileStores, WorkflowError> {
+    let jail = ProfileJail::open(profile.root).map_err(WorkflowError::from_plane)?;
+    let guard = profile.guard(&jail)?;
     let witness = HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
     let depot_dir = jail
         .resolve_rel("depot")
@@ -1212,7 +1295,7 @@ fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, Workflow
 struct WorkspaceWriter<'a> {
     profile: WorkspaceProfile<'a>,
     workspace_root: &'a Path,
-    stores: Option<(ProfileJail, HostedWitness, Depot, WorkspaceLock)>,
+    stores: Option<ProfileStores>,
     batch_atlas: Option<HostedAtlas>,
 }
 
@@ -1226,12 +1309,10 @@ impl<'a> WorkspaceWriter<'a> {
         }
     }
 
-    fn stores(
-        &mut self,
-    ) -> Result<&mut (ProfileJail, HostedWitness, Depot, WorkspaceLock), WorkflowError> {
+    fn stores(&mut self) -> Result<&mut ProfileStores, WorkflowError> {
         Ok(match &mut self.stores {
             Some(stores) => stores,
-            slot @ None => slot.insert(open_profile_stores(self.profile.root)?),
+            slot @ None => slot.insert(open_profile_stores(self.profile)?),
         })
     }
 
@@ -1396,7 +1477,7 @@ pub fn workspace_init(
     let ws = WorkspaceJail::open(workspace_root)?;
     let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
         .map_err(budget_err)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root.into())?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     if proj.initialized {
@@ -1466,8 +1547,8 @@ pub fn workspace_init(
 }
 
 /// Register an agent and carve a bounded child budget strictly from root `available()`.
-pub fn workspace_budget_carve(
-    profile_root: &Path,
+pub fn workspace_budget_carve<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     amount: u64,
@@ -1475,7 +1556,7 @@ pub fn workspace_budget_carve(
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
     carve_in(
-        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        &mut WorkspaceWriter::new(profile.into(), workspace_root),
         agent,
         amount,
         cleanup_reserve,
@@ -1574,15 +1655,15 @@ fn carve_in(
 
 /// Acquire a durable Witness-backed advisory lease on a workspace-relative path.
 /// Contention from another agent records `WitnessKind::LeaseConflict` and returns `LEASE_CONFLICT`.
-pub fn workspace_lease_acquire(
-    profile_root: &Path,
+pub fn workspace_lease_acquire<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     rel_path: &str,
     reason: &str,
 ) -> Result<JsonValue, WorkflowError> {
     acquire_in(
-        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        &mut WorkspaceWriter::new(profile.into(), workspace_root),
         agent,
         rel_path,
         reason,
@@ -1731,14 +1812,14 @@ fn acquire_in(
 }
 
 /// Release a held advisory lease (holder-only).
-pub fn workspace_lease_release(
-    profile_root: &Path,
+pub fn workspace_lease_release<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     rel_path: &str,
 ) -> Result<JsonValue, WorkflowError> {
     release_in(
-        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        &mut WorkspaceWriter::new(profile.into(), workspace_root),
         agent,
         rel_path,
     )
@@ -1807,8 +1888,10 @@ fn release_in(
 }
 
 /// List all active advisory leases replayed from verified `HostedWitness`.
-pub fn workspace_lease_list(profile_root: &Path) -> Result<JsonValue, WorkflowError> {
-    let (_jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
+pub fn workspace_lease_list<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+) -> Result<JsonValue, WorkflowError> {
+    let (_jail, witness, _depot, _guard) = open_profile_stores(profile.into())?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     let leases: Vec<JsonValue> = proj
         .active_leases
@@ -1890,18 +1973,18 @@ fn validate_session_id(session: &str) -> Result<(), WorkflowError> {
 
 /// Resolve a lost response without accepting mutation arguments or dispatching
 /// an edit. Even a missing record cannot establish that a write did not occur.
-pub fn workspace_edit_status(
-    profile_root: &Path,
+pub fn workspace_edit_status<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     key: &str,
 ) -> Result<JsonValue, WorkflowError> {
-    workspace_edit_status_scoped(profile_root, workspace_root, agent, key, None, 0)
+    workspace_edit_status_scoped(profile, workspace_root, agent, key, None, 0)
 }
 
 /// Read-only status lookup scoped to `(principal, session, epoch, key)`.
-pub fn workspace_edit_status_scoped(
-    profile_root: &Path,
+pub fn workspace_edit_status_scoped<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     key: &str,
@@ -1914,12 +1997,13 @@ pub fn workspace_edit_status_scoped(
         validate_session_id(s)?;
     }
     let ws = WorkspaceJail::open(workspace_root)?;
+    let profile = profile.into();
     let Some(jail) =
-        ProfileJail::open_existing_optional(profile_root).map_err(WorkflowError::from_plane)?
+        ProfileJail::open_existing_optional(profile.root).map_err(WorkflowError::from_plane)?
     else {
         return Err(edit_unknown(None));
     };
-    let _guard = workspace_guard(&jail)?;
+    let _guard = profile.guard(&jail)?;
     let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
         .map_err(WorkflowError::from_plane)?;
     let proj = WorkspaceProjection::replay(&records)?;
@@ -1944,8 +2028,8 @@ pub fn workspace_edit_status_scoped(
 
 /// Monotonically advance the profile's authenticated idempotency epoch (`fos-zckc7.1`).
 /// Stale epochs are refused on subsequent writes while unresolved intents remain queryable.
-pub fn workspace_epoch_advance(
-    profile_root: &Path,
+pub fn workspace_epoch_advance<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     actor: &str,
     new_epoch: u64,
@@ -1959,7 +2043,7 @@ pub fn workspace_epoch_advance(
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root);
+    let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let (_, witness, _, _) = writer.stores()?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -1993,8 +2077,8 @@ pub fn workspace_epoch_advance(
 
 /// Durably compact committed idempotency replay keys up to `through_seq` while pinning
 /// every unresolved intent and preserving undo/budget history (`fos-zckc7.1`).
-pub fn workspace_idem_compact(
-    profile_root: &Path,
+pub fn workspace_idem_compact<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     actor: &str,
     through_seq: u64,
@@ -2008,7 +2092,7 @@ pub fn workspace_idem_compact(
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root);
+    let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let (_, witness, _, _) = writer.stores()?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -2510,8 +2594,8 @@ fn edit_in_scoped(
 
 /// Undo committed workspace edits in reverse Witness order, restoring BLAKE3-verified pre-edit
 /// bytes from `depotd` and appending durable undo receipts to `HostedWitness` (append-only).
-pub fn workspace_undo(
-    profile_root: &Path,
+pub fn workspace_undo<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     actor: &str,
     filter_agent: Option<&str>,
@@ -2519,7 +2603,7 @@ pub fn workspace_undo(
     force: bool,
 ) -> Result<JsonValue, WorkflowError> {
     undo_in(
-        &mut WorkspaceWriter::new(WorkspaceProfile::offline(profile_root), workspace_root),
+        &mut WorkspaceWriter::new(profile.into(), workspace_root),
         actor,
         filter_agent,
         to_seq,
@@ -3067,7 +3151,7 @@ pub(crate) fn live_swarm(
     ]);
     let ws = WorkspaceJail::open(workspace_root)?;
     let jail = ProfileJail::open_existing(profile.root).map_err(WorkflowError::from_plane)?;
-    let guard = workspace_guard(&jail)?;
+    let guard = profile.guard(&jail)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let mut witness =
         HostedWitness::open(&jail, WITNESS_FILE).map_err(WorkflowError::from_plane)?;
@@ -3249,12 +3333,12 @@ fn swarm_steps(
 
 /// Live situation report verified strictly from `HostedWitness`, rebuilt `HostedAtlas`,
 /// conserved `BudgetLedger`, active leases, host confinement probe, and workspace tree digest.
-pub fn workspace_situation(
-    profile_root: &Path,
+pub fn workspace_situation<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile.into())?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
@@ -3364,15 +3448,15 @@ pub fn workspace_atlas_query(
 
 // The local profile owner can inspect the full log. On either socket the
 // caller is independent of the optional agent filter supplied in the query.
-pub(crate) fn query_workspace_records(
-    profile_root: &Path,
+pub(crate) fn query_workspace_records<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     viewer: Option<&str>,
     kind_filter: Option<&str>,
     agent_filter: Option<&str>,
     path_substr: Option<&str>,
     reset_view: bool,
 ) -> Result<JsonValue, WorkflowError> {
-    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile.into())?;
     if reset_view {
         HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
     }
@@ -3733,8 +3817,8 @@ fn diff_line_counts(primary: &[u8], branch: &[u8]) -> (usize, usize) {
 
 /// Fork the primary workspace into an isolated candidate branch directory under `<profile>/forks/<branch>/`.
 /// Primary workspace files are copied read-only without mutating the primary workspace.
-pub fn workspace_fork(
-    profile_root: &Path,
+pub fn workspace_fork<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     branch: &str,
     agent: &str,
@@ -3742,7 +3826,7 @@ pub fn workspace_fork(
     validate_branch_name(branch)?;
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile.into())?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -3860,7 +3944,7 @@ pub fn workspace_fork_edit(
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let mut proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -4001,13 +4085,13 @@ pub fn workspace_fork_edit(
 
 /// Compare candidate fork branches against the primary workspace and detect cross-branch
 /// overlapping file modifications.
-pub fn workspace_compare(
-    profile_root: &Path,
+pub fn workspace_compare<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     branches: Option<&[String]>,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, witness, _depot, _guard) = open_profile_stores(profile.into())?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -4173,7 +4257,7 @@ pub fn workspace_promote(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile.root)?;
+    let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -4565,8 +4649,8 @@ pub fn workspace_promote(
 }
 
 /// Discard a candidate fork branch and remove its isolated staging copy under `<profile>/forks/<branch>/`.
-pub fn workspace_discard(
-    profile_root: &Path,
+pub fn workspace_discard<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     branch: &str,
     actor: &str,
@@ -4574,7 +4658,7 @@ pub fn workspace_discard(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root)?;
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile.into())?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
