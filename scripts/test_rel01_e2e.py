@@ -47,7 +47,7 @@ import sys
 import tempfile
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -580,8 +580,22 @@ def record_milestones(observer: milestones.LiveObserver, event: dict[str, Any], 
         event["milestone_save_failed"] = True
 
 
-def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
-                   timeout_s: float = 20.0, program: Path | None = None) -> None:
+class PreparedGuest(NamedTuple):
+    qemu: str
+    firmware: str
+    machine: str
+    cpu: str
+    inventory: tuple[str, ...]
+    image: Path
+    selector: bytes | None
+    before: bytes
+    linux: bytes
+    verify_after: Callable[[], None]
+
+
+def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
+                  program: Path | None, *, console: bool = False) -> PreparedGuest:
+    """Share the full signed disk checks with RUN.01. No preparation earns a boot verdict."""
     import test_frm02_e2e as frame
     from test_frm03_e2e import VIRT_INVENTORY
 
@@ -589,7 +603,9 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
 
     arch, attempt = event["arch"], event["attempt"]
     case = event["case"]
-    refuse = case == "journal-mac" or case in AUTHORITY_REFUSALS
+    if console and case != "dev-linux":
+        raise ValueError("the console requires a granted Linux disk")
+    path, arguments = ("bin/desk", ("console",)) if console else (PROGRAM_PATH, PROGRAM_ARGS)
     qemu = shutil.which(f"qemu-system-{arch}")
     firmware = frame.lab06.find_edk2_firmware(arch)
     if not qemu or not firmware:
@@ -624,13 +640,14 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     sealing = ["--init", str(init_path)]
     sealed = ["--expected-init", event["init_sha256"]]
     event["program_sha256"] = None
+    linux = b""
     if case in PROGRAM_CASES:
         if program is None:
             raise FileNotFoundError("no Linux program for this architecture")
         linux = program.read_bytes()
         event.update(init_sha256=None, program_sha256=hashlib.sha256(linux).hexdigest())
-        sealing = ["--program", f"{PROGRAM_PATH}={program}",
-                   *(word for arg in PROGRAM_ARGS for word in ("--program-arg", arg))]
+        sealing = ["--program", f"{path}={program}",
+                   *(word for arg in arguments for word in ("--program-arg", arg))]
         sealed = []
     trust = []
     if case in GRANTED_CASES and not DEV_ROOT_KEY.is_file():
@@ -663,7 +680,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise ValueError("missing ESP pin must name --expected-esp and leave no output")
     builds = [command(["build", "--qemu-esp", str(volume), *sealing, "--out", str(target)])
               for target in (guest, repeat)]
-    pinned = (dict(path=PROGRAM_PATH, sha256=event["program_sha256"], args=list(PROGRAM_ARGS))
+    pinned = (dict(path=path, sha256=event["program_sha256"], args=list(arguments))
               if case in PROGRAM_CASES else None)
     if builds[0]["init_sha256"] != event["init_sha256"] or builds[0]["program"] != pinned:
         raise ValueError("generated image sealed a different init or program")
@@ -753,7 +770,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         content = {"dev-linux-code": code_defect(linux), "dev-linux-short": linux[:len(linux) // 2]}.get(case, linux)
         start, length, _ = frame.data_volume(before)
         volume_at, volume_blocks = (start + 8) * 512, (length - 8) // 8
-        before = (before[:volume_at] + ext4_volume(volume_blocks, PROGRAM_PATH, content)
+        before = (before[:volume_at] + ext4_volume(volume_blocks, path, content)
                   + before[volume_at + volume_blocks * 4096:])
         guest = root / "program.img"
         with guest.open("xb") as out:
@@ -761,9 +778,25 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         if command([*verify, str(guest)]) != original:
             raise ValueError("the data volume changed the signed verification")
     event["before_sha256"] = hashlib.sha256(before).hexdigest()
-    disk = frame.disk_facts(guest)
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
+
+    def verify_after() -> None:
+        if command([*verify, str(guest)], reject=damaged) != expected_verify:
+            raise ValueError("signed verification changed after boot")
+        event["host_checks"].append("verify-after-shutdown")
+
+    return PreparedGuest(qemu, firmware, machine, cpu, inventory, guest, selector, before, linux, verify_after)
+
+
+def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
+                   timeout_s: float = 20.0, program: Path | None = None) -> None:
+    import test_frm02_e2e as frame
+    arch, attempt, case = event["arch"], event["attempt"], event["case"]
+    refuse = case == "journal-mac" or case in AUTHORITY_REFUSALS
+    qemu, firmware, machine, cpu, inventory, guest, selector, before, linux, verify_after = (
+        prepare_guest(bin_path, efi, event, canary, program))
+    disk = frame.disk_facts(guest)
     observer = linux_observer(event, guest)
     network = tcp_args(frame.LAB_GATEWAY, observer) if case == "dev-linux" else []
     result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
@@ -824,9 +857,7 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     problem = problem or frame.image_divergence(expected, after, event["mode"])
     if problem:
         raise ValueError(problem)
-    if command([*verify, str(guest)], reject=damaged) != expected_verify:
-        raise ValueError("signed verification changed after boot")
-    event["host_checks"].append("verify-after-shutdown")
+    verify_after()
     event["status"] = "passed"
 
 
