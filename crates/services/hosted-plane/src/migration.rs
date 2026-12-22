@@ -288,7 +288,7 @@ pub fn import_archive_read_only(
         deduplicated,
         stable_ids,
         atlas_applied_seq: atlas.applied_seq,
-        atlas_cut_digest: atlas.cut_digest,
+        atlas_cut_digest: atlas.cut_digest(),
     })
 }
 

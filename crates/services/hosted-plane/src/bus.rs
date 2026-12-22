@@ -182,7 +182,7 @@ pub struct HostedState {
     serving: Option<WorkspaceLock>,
     // Why Depot is open for reading only, until a change can open it again.
     depot_refused: Option<String>,
-    // Why the saved view is behind the one in memory.
+    // Why the last try to save the view failed. The next request tries again.
     view_unsaved: Option<String>,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
@@ -292,6 +292,10 @@ impl HostedState {
         }
     }
 
+    /// Write the whole view to its file. No request waits for this, because the
+    /// view holds everything that was ever recorded (`fos-zckc7.13`). The file is
+    /// written when the plane starts and stops, and for `atlas.rebuild`. In
+    /// between it is behind the log, which is the only source of state.
     fn save_view(&mut self) -> Result<(), PlaneError> {
         let saved = self.atlas.persist(&self.jail, ATLAS_FILE);
         self.view_unsaved = saved.as_ref().err().map(ToString::to_string);
@@ -338,7 +342,6 @@ impl HostedState {
         self.approvals = approvals;
         self.witness = witness;
         self.advance_counters();
-        let _ = self.save_view();
         Ok(())
     }
 
@@ -367,7 +370,6 @@ impl HostedState {
             if !self.witness.records().iter().any(|r| r.op_id == op_id) {
                 let rec = record_cut(&mut self.witness, &self.cuts[at])?;
                 self.atlas.apply(&rec)?;
-                let _ = self.save_view();
             }
             self.cuts[at].recorded = true;
         }
@@ -491,7 +493,6 @@ impl HostedState {
         let rec = self.witness.append(op_id, principal, kind, payload)?;
         let approvals = self.approvals.apply(&rec);
         let shown = self.atlas.apply(&rec).and(approvals);
-        let shown = shown.and_then(|()| self.save_view());
         shown.map_err(|e| PlaneError::RecordedOnly {
             seq: rec.seq,
             reason: e.to_string(),
@@ -1175,7 +1176,8 @@ impl HostedState {
                 let records = HostedWitness::verify_and_read_all(&self.jail, WITNESS_FILE);
                 match records.and_then(|records| HostedAtlas::rebuild_from_records(&records)) {
                     Ok(rebuilt) => {
-                        let matched = rebuilt.cut_digest == self.atlas.cut_digest
+                        let digest = rebuilt.cut_digest();
+                        let matched = digest == self.atlas.cut_digest()
                             && rebuilt.applied_seq == self.atlas.applied_seq;
                         self.atlas = rebuilt;
                         // A full disk is no damage. The next request saves it.
@@ -1186,7 +1188,7 @@ impl HostedState {
                             surface,
                             JsonValue::obj(vec![
                                 ("applied_seq", JsonValue::Int(self.atlas.applied_seq as i64)),
-                                ("cut_digest", JsonValue::str_val(&self.atlas.cut_digest)),
+                                ("cut_digest", JsonValue::str_val(digest)),
                                 ("matched_live_cut", JsonValue::Bool(matched)),
                                 ("isolated_only", JsonValue::Bool(true)),
                             ]),
@@ -1850,9 +1852,7 @@ impl HostedState {
                     }
                     _ => unreachable!(),
                 };
-                // These calls write through stores of their own. Atlas is saved
-                // again only if the log grew, so a status lookup, a replay and a
-                // refusal leave it alone.
+                // These calls write through stores of their own.
                 if let Err(e) = self.refresh() {
                     if method == "workspace.swarm.run" {
                         return DispatchOutcome::Reply(Self::err_envelope(
@@ -9240,6 +9240,11 @@ impl HostedServer {
         }
         if let Ok(mut guard) = self.state.lock() {
             guard.reap_all_services();
+            // A command that writes right now saves the view itself.
+            let _ = lock_stores(&guard.jail).and_then(|_lock| {
+                guard.refresh()?;
+                guard.save_view()
+            });
         }
         if fs::symlink_metadata(&self.nerve_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
             fs::remove_file(&self.nerve_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
@@ -9748,9 +9753,11 @@ mod one_writer_tests {
 #[cfg(test)]
 mod settle_tests {
     use super::*;
+    use crate::atlas::WHOLE_VIEWS;
+    use crate::doctor::{CheckStatus, diagnose_profile_readonly};
     use crate::witness::DiskStep::{Cut, Sync, View, Write};
     use crate::witness::settle_tests::{add, fail, profile};
-    use crate::workflow::workspace_lease_list;
+    use crate::workflow::{workspace_init, workspace_lease_list};
 
     const PINS: &str = "depot/pin_wal.log";
     const ROOTS: &str = "depot/roots.log";
@@ -9800,7 +9807,17 @@ mod settle_tests {
     /// starts each time with every earlier record. Damage is refused as before.
     #[test]
     fn fos_zckc7_8_the_plane_starts_after_a_crash_inside_any_last_line() {
-        let (root, jail) = profile("crash");
+        // Each start opens a vault, which is slow, so four profiles share them.
+        let starts: usize = thread::scope(|scope| {
+            let parts = [0, 1, 2, 3].map(|part| scope.spawn(move || start_after_crashes(part)));
+            parts.into_iter().map(|part| part.join().unwrap()).sum()
+        });
+        println!("{starts} starts on logs that were cut inside their last lines");
+        assert!(starts > 300);
+    }
+
+    fn start_after_crashes(part: usize) -> usize {
+        let (root, jail) = profile(&format!("crash{part}"));
         let mut state = HostedState::open(jail.clone()).unwrap();
         assert_eq!(code(&request(&mut state, "one", "depot.publish")), "ok");
         assert_eq!(code(&request(&mut state, "two", "depot.publish")), "ok");
@@ -9830,7 +9847,7 @@ mod settle_tests {
             let longest = torn
                 .iter()
                 .map(|&at| logs[at].len() - last_start(&logs[at]));
-            for lost in 1..=longest.max().unwrap() {
+            for lost in (1 + part..=longest.max().unwrap()).step_by(4) {
                 let mut kept = logs.clone();
                 let mut unfinished = Vec::new();
                 for &at in torn {
@@ -9873,8 +9890,6 @@ mod settle_tests {
                 assert_eq!(refusals(&mut state), Vec::<String>::new());
             }
         }
-        println!("{starts} starts on logs that were cut inside their last lines");
-        assert!(starts > 300);
 
         // A root that is missing although its publication is marked as done, and
         // a changed byte before an unfinished last line, are damage.
@@ -9892,6 +9907,90 @@ mod settle_tests {
                 fs::write(root.join(log), bytes).unwrap();
             }
             assert!(HostedState::open(jail.clone()).is_err(), "{damaged}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+        starts
+    }
+
+    /// Neither a request nor a record at start-up touches the whole view, so
+    /// their cost does not grow with the log (`fos-zckc7.13`).
+    #[test]
+    fn fos_zckc7_13_no_request_and_no_record_costs_a_whole_view() {
+        let (root, jail) = profile("growth");
+        let view = root.join(ATLAS_FILE);
+        let agreement = || {
+            let report = diagnose_profile_readonly(&root, false).unwrap();
+            let mut findings = report.findings.into_iter();
+            let found = findings.find(|f| f.check_id == "atlas_witness_agreement");
+            found.map(|f| (f.status, f.detail)).unwrap()
+        };
+        let mut state = HostedState::open(jail.clone()).unwrap();
+        let saved = fs::read(&view).unwrap();
+        const METHODS: [&str; 4] = [
+            "lease.acquire",
+            "session.register",
+            "mail.send",
+            "depot.publish",
+        ];
+        let mut random = 13_u64;
+        for n in 0..300 {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let method = METHODS[(random >> 40) as usize % 4];
+            let op_id = format!("op{n}");
+            let text = JsonValue::str_val(&op_id);
+            let mut args = vec![("recipient", JsonValue::str_val("b"))];
+            for name in ["path", "idempotency_key", "root_name", "content"] {
+                args.push((name, text.clone()));
+            }
+            let args = JsonValue::obj(args);
+            let who = ["a", "b", "c"][(random >> 50) as usize % 3];
+            let before = WHOLE_VIEWS.get();
+            let reply = state.dispatch_method("fos", "r", who, true, &op_id, method, &args);
+            let DispatchOutcome::Reply(reply) = reply else {
+                panic!("no reply to {op_id}");
+            };
+            assert_eq!(code(&reply), "ok", "{method}");
+            assert_eq!(WHOLE_VIEWS.get(), before, "{method} at {n}");
+            if n % 50 == 0 {
+                let read = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+                let rebuilt = HostedAtlas::rebuild_from_records(&read).unwrap();
+                let shown = request(&mut state, "query", "atlas.query");
+                let shown = shown.get("data").and_then(|d| d.get("cut_digest"));
+                let shown = shown.and_then(JsonValue::as_str);
+                assert_eq!(shown, Some(rebuilt.cut_digest().as_str()));
+            }
+        }
+        // The file is behind now, which is no damage.
+        assert_eq!(fs::read(&view).unwrap(), saved);
+        let (status, detail) = agreement();
+        assert_eq!(status, CheckStatus::Passed);
+        assert!(detail.contains("not in it yet"), "{detail}");
+        let count = state.witness.records().len();
+        assert!(count > 500, "{count}");
+        drop(state);
+
+        // A start reads every record, and builds the view once, to save it.
+        let before = WHOLE_VIEWS.get();
+        let state = HostedState::open(jail.clone()).unwrap();
+        assert_eq!(WHOLE_VIEWS.get(), before + 1);
+        assert_eq!(state.atlas.applied_seq, count as u64);
+        let (status, detail) = agreement();
+        assert_eq!(status, CheckStatus::Passed);
+        assert!(detail.contains("match witness head"), "{detail}");
+
+        // A view that says something else than the log is damage, wherever it stops.
+        let part = HostedAtlas::rebuild_from_records(&state.witness.records()[..count / 2]);
+        let part = part.unwrap().to_query_json().to_canonical_string();
+        fs::write(&view, &part).unwrap();
+        assert_eq!(agreement().0, CheckStatus::Passed);
+        let ahead = format!("\"applied_seq\":{}", count + 1);
+        let stops = format!("\"applied_seq\":{}", count / 2);
+        for (from, to) in [("\"b\"", "\"x\""), (&stops, &ahead)] {
+            assert!(part.contains(from), "{from}");
+            fs::write(&view, part.replacen(from, to, 1)).unwrap();
+            assert_eq!(agreement().0, CheckStatus::Failed, "{from}");
         }
         fs::remove_dir_all(&root).unwrap();
     }
@@ -9936,18 +10035,30 @@ mod settle_tests {
         assert!(in_log(&state, "s2") && in_log(&state, "s3"));
         assert_eq!(refusals(&mut state), Vec::<String>::new());
 
-        // Recorded, but the view cannot be saved.
+        // The view cannot be saved. A change does not depend on it, the status
+        // says so, and the first request that can saves it (`fos-zckc7.13`).
         let view = root.join(ATLAS_FILE);
-        let before = fs::read(&view).unwrap();
-        fail(&[View, View]);
-        let reply = request(&mut state, "s4", "session.register");
-        assert_eq!(code(&reply), "RECORDED_VIEW_NOT_UPDATED");
-        assert_eq!(recorded(&reply), Some(JsonValue::Bool(true)));
+        fail(&[View, View, View]);
+        assert_eq!(code(&request(&mut state, "v1", "atlas.rebuild")), "ok");
+        assert_eq!(code(&request(&mut state, "s4", "session.register")), "ok");
         assert!(in_log(&state, "s4"));
         assert_eq!(refusals(&mut state), [ATLAS_FILE]);
-        assert_eq!(fs::read(&view).unwrap(), before);
+        assert_eq!(fs::read(&view).unwrap(), b"");
         assert_eq!(refusals(&mut state), Vec::<String>::new());
-        assert_ne!(fs::read(&view).unwrap(), before);
+        let whole = HostedAtlas::rebuild_from_records(state.witness.records()).unwrap();
+        let whole = whole.to_query_json().to_canonical_string();
+        assert_eq!(fs::read_to_string(&view).unwrap(), whole + "\n");
+
+        // A command without a server saves the view itself, and says if it cannot.
+        let workspace = root.with_extension("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fail(&[View]);
+        let error = workspace_init(&root, &workspace, 100, 2, 1).unwrap_err();
+        assert_eq!(error.code, "RECORDED_VIEW_NOT_UPDATED");
+        assert_eq!(error.details.get("recorded"), Some(&JsonValue::Bool(true)));
+        let read = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+        assert!(read.iter().any(|rec| rec.op_id.starts_with("op-ws-init-")));
+        fs::remove_dir(&workspace).unwrap();
 
         // Depot takes no opening record. The first change that finds the disk
         // working again opens it as usual. It has journals to open only after

@@ -489,7 +489,7 @@ pub fn diagnose_profile_readonly(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let rebuilt_cut = HostedAtlas::rebuild_from_records(&verified_records)
-            .map(|a| a.cut_digest)
+            .map(|a| a.cut_digest())
             .unwrap_or_default();
         if proj_head == witness_head
             && proj_count == witness_count as i64
@@ -528,11 +528,28 @@ pub fn diagnose_profile_readonly(
             .and_then(|v| v.get("applied_seq"))
             .and_then(|v| v.as_i64())
             .unwrap_or(-1);
-        let rebuilt = HostedAtlas::rebuild_from_records(&verified_records).ok();
+        // A server writes the view when it starts and stops, so it can be behind
+        // the log. It has to be exactly what the log gave at that record.
+        let seen = usize::try_from(view_seq).ok();
+        let seen = seen.and_then(|seen| verified_records.get(..seen));
+        let rebuilt = seen.and_then(|seen| HostedAtlas::rebuild_from_records(seen).ok());
         let exact_match = rebuilt
             .as_ref()
             .is_some_and(|atlas| parsed.as_ref() == Some(&atlas.to_query_json()));
-        if exact_match {
+        let behind = i64::try_from(witness_count).unwrap_or(i64::MAX) - view_seq;
+        if exact_match && behind > 0 {
+            findings.push(CheckFinding {
+                check_id: "atlas_witness_agreement".into(),
+                invariant: "FOS-INV-15".into(),
+                status: CheckStatus::Passed,
+                severity: "info".into(),
+                detail: format!(
+                    "atlas.view matches the log up to record {view_seq}. {behind} newer records are not in it yet"
+                ),
+                repair_action: None,
+                missing_prerequisites: Vec::new(),
+            });
+        } else if exact_match {
             findings.push(CheckFinding {
                 check_id: "atlas_witness_agreement".into(),
                 invariant: "FOS-INV-15".into(),
@@ -714,7 +731,7 @@ fn seed_healthy_profile(dir: &Path) -> Result<(String, String), PlaneError> {
         ("witness_head", JsonValue::str_val(&rec2.record_hash)),
         ("record_count", JsonValue::Int(records.len() as i64)),
         ("applied_seq", JsonValue::Int(atlas.applied_seq as i64)),
-        ("cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+        ("cut_digest", JsonValue::str_val(atlas.cut_digest())),
     ]);
     fs::write(
         atlas_dir.join("projection.json"),

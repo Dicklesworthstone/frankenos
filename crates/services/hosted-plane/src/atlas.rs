@@ -333,12 +333,17 @@ pub struct HostedAtlas {
     pub mail_by_idem: BTreeMap<(String, String), String>,
     pub depot_roots: BTreeMap<(String, String), DepotRootProjection>,
     pub operations: BTreeMap<String, OpProjection>,
-    pub cut_digest: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread turned a whole view into JSON (`fos-zckc7.13`).
+    pub(crate) static WHOLE_VIEWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl HostedAtlas {
     pub fn empty() -> Self {
-        let mut atlas = Self {
+        Self {
             applied_seq: 0,
             witness_head_hash: GENESIS_HASH.to_string(),
             sessions: BTreeMap::new(),
@@ -347,10 +352,7 @@ impl HostedAtlas {
             mail_by_idem: BTreeMap::new(),
             depot_roots: BTreeMap::new(),
             operations: BTreeMap::new(),
-            cut_digest: String::new(),
-        };
-        atlas.recompute_cut_digest();
-        atlas
+        }
     }
 
     /// Rebuild an in-memory Atlas view strictly from a verified slice of Witness records.
@@ -525,7 +527,6 @@ impl HostedAtlas {
         }
         self.applied_seq = rec.seq;
         self.witness_head_hash = rec.record_hash.clone();
-        self.recompute_cut_digest();
         Ok(())
     }
 
@@ -538,6 +539,8 @@ impl HostedAtlas {
     }
 
     fn canonical_state_json(&self) -> JsonValue {
+        #[cfg(test)]
+        WHOLE_VIEWS.with(|n| n.set(n.get() + 1));
         let sessions: Vec<JsonValue> = self
             .sessions
             .values()
@@ -637,17 +640,20 @@ impl HostedAtlas {
     }
 
     pub fn to_query_json(&self) -> JsonValue {
-        let mut state = match self.canonical_state_json() {
+        let state = self.canonical_state_json();
+        let digest = state_digest(&state);
+        let mut state = match state {
             JsonValue::Object(m) => m,
             _ => BTreeMap::new(),
         };
-        state.insert("cut_digest".into(), JsonValue::str_val(&self.cut_digest));
+        state.insert("cut_digest".into(), JsonValue::str_val(digest));
         JsonValue::Object(state)
     }
 
-    fn recompute_cut_digest(&mut self) {
-        let canonical = self.canonical_state_json().to_canonical_string();
-        self.cut_digest = blake3_hex(canonical.as_bytes());
+    /// The digest of the whole view. It reads everything the view holds, so it is
+    /// for a reply or a comparison, not for each record (`fos-zckc7.13`).
+    pub fn cut_digest(&self) -> String {
+        state_digest(&self.canonical_state_json())
     }
 
     pub fn persist(&self, jail: &ProfileJail, atlas_file: &str) -> Result<(), PlaneError> {
@@ -706,6 +712,10 @@ impl HostedAtlas {
         }
         Ok(())
     }
+}
+
+fn state_digest(state: &JsonValue) -> String {
+    blake3_hex(state.to_canonical_string().as_bytes())
 }
 
 fn req_str(v: &JsonValue, key: &str) -> Result<String, PlaneError> {

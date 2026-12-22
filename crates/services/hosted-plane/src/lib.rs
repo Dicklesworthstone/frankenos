@@ -586,7 +586,7 @@ pub fn run_hst02_integrated(
     // Clean teardown: stop threads & remove Unix sockets, then verify independent offline rebuild!
     let sockets_clean = server.shutdown()?;
     let offline_atlas = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")?;
-    let offline_match = offline_atlas.cut_digest == cut_before && offline_atlas.applied_seq == seq_before;
+    let offline_match = offline_atlas.cut_digest() == cut_before && offline_atlas.applied_seq == seq_before;
     push_step(
         &mut steps,
         &mut step_idx,

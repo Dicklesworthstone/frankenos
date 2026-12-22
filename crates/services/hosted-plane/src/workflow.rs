@@ -1343,9 +1343,9 @@ impl<'a> WorkspaceWriter<'a> {
             for event in &witness.records()[atlas.applied_seq as usize..] {
                 atlas.apply(event).map_err(WorkflowError::from_plane)?;
             }
-            return Ok(atlas.cut_digest.clone());
+            return Ok(atlas.cut_digest());
         }
-        Ok(rebuild_and_persist_atlas(jail)?.cut_digest)
+        Ok(rebuild_and_persist_atlas(jail)?.cut_digest())
     }
 }
 
@@ -1553,7 +1553,7 @@ pub fn workspace_init(
             ("initial_file_count", JsonValue::Int(file_count as i64)),
             ("budget", budget_to_json(&ledger)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
             ("confinement", confinement.to_json()),
         ]),
     ))
@@ -2041,7 +2041,7 @@ fn edit_receipt(edit: &CommittedEdit, atlas: &HostedAtlas) -> JsonValue {
             ("post_digest", JsonValue::str_val(&edit.post_digest)),
             ("bytes_written", JsonValue::Int(edit.bytes_written as i64)),
             ("witness_seq", JsonValue::Int(edit.commit_seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
             (
                 "idempotency_epoch",
                 JsonValue::Int(edit.idempotency_epoch as i64),
@@ -3498,7 +3498,7 @@ pub fn workspace_situation<'a>(
                 JsonValue::str_val(&atlas.witness_head_hash),
             ),
             ("atlas_applied_seq", JsonValue::Int(atlas.applied_seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
             ("registered_agents", JsonValue::Int(proj.registered_agents.len() as i64)),
             ("root_budget", root_budget),
             ("child_budgets", JsonValue::Array(child_budgets)),
@@ -4007,7 +4007,7 @@ pub fn workspace_fork<'a>(
                 JsonValue::str_val(fork_jail.root().to_string_lossy().as_ref()),
             ),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
     ))
 }
@@ -4169,7 +4169,7 @@ pub fn workspace_fork_edit(
             ("post_digest", JsonValue::str_val(&sealed_post_digest)),
             ("branch_tree_digest", JsonValue::str_val(&branch_tree_digest)),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
     ))
 }
@@ -4734,7 +4734,7 @@ pub fn workspace_promote(
             ("applied_paths", JsonValue::Array(applied_paths)),
             ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
     ))
 }
@@ -4818,7 +4818,7 @@ pub fn workspace_discard<'a>(
             ("branch", JsonValue::str_val(branch)),
             ("status", JsonValue::str_val(BranchStatus::Discarded.as_str())),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
-            ("atlas_cut_digest", JsonValue::str_val(&atlas.cut_digest)),
+            ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
     ))
 }

@@ -39,6 +39,7 @@ NEGATIVE_FAULTS = (
 )
 SHARED_OPS = 8  # operations of each client on the shared profile
 CRASHES = 10  # kills of the served plane, two for each log
+GROWTH = 1000  # requests before a kill, and again after it
 APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
 LOGS = ("witness.log", "secrets-witness.log", "identity-witness.log", "depot/pin_wal.log", "depot/roots.log")
 
@@ -80,8 +81,8 @@ class Plane:
                              capture_output=True, text=True, timeout=60, check=False).stdout
         return json.loads(out)
 
-    def serve(self):
-        proc = subprocess.Popen([self.binary, "workspace-serve", *self.bound, "--timeout-secs", "120"],
+    def serve(self, *more):
+        proc = subprocess.Popen([self.binary, "workspace-serve", *self.bound, "--timeout-secs", "120", *more],
                                 stdout=subprocess.PIPE, text=True)
         self.servers.append(proc)
         return json.loads(proc.stdout.readline())
@@ -295,6 +296,69 @@ def one_lease_table(binary, root, seed, steps):
               == len({t for _, t in numbers}), sorted(numbers))
         steps.append(("counts", True, {"replies": len(replies), "records": len(records),
                                        "leases": len(numbers), "highest_token": last}))
+    finally:
+        plane.close()
+
+
+def growing_log(binary, root, seed, steps):
+    """Many requests on one log. None of them writes the whole view (fos-zckc7.13)."""
+    rng = random.Random(f"{seed}-growth")
+    (root / "gw").mkdir()
+    plane = Plane(binary, root / "gp", root / "gw")
+    view = plane.profile / "atlas.view"
+    replies = []
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def burst(count):
+        for _ in range(count):
+            n = len(replies)
+            who = rng.choice(("ann", "bob", "eve"))
+            method, fields = rng.choice((
+                ("lease.acquire", {"path": f"d{n % 40}/f{n}"}),
+                ("mail.send", {"recipient": "ann", "idempotency_key": str(n), "subject": "s", "body": "b"}),
+                ("session.register", {})))
+            replies.append((f"g{n}", code(plane.request(f"{who}{n % 20}", f"g{n}", method, **fields))))
+
+    def saved():
+        """How far the file goes, its digest, and which file it is. Each save makes a new one."""
+        data = json.loads(view.read_text())
+        return data["applied_seq"], data["cut_digest"], view.stat().st_ino
+
+    def live():
+        data = plane.request("op", "live", "atlas.query")["data"]
+        return data["applied_seq"], data["cut_digest"]
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        for when in ("before the kill", "after the kill"):
+            if not check(f"serves {when}", plane.serve().get("ok")):
+                return
+            first = saved()
+            check(f"the view is saved at the start {when}", first[:2] == live(), first)
+            burst(GROWTH)
+            check(f"no request writes the view {when}", saved() == first, (first, saved()))
+            check(f"the log goes on {when}", live()[0] >= first[0] + GROWTH, live())
+            if when == "before the kill":
+                plane.kill()
+        rebuilt = plane.request("op", "rebuild", "atlas.rebuild")["data"]
+        check("a rebuild gives the same view", rebuilt["matched_live_cut"], rebuilt)
+        check("a rebuild saves it", saved()[:2] == live() == (rebuilt["applied_seq"], rebuilt["cut_digest"]))
+        plane.kill()
+
+        # A server that stops in the normal way saves what it did.
+        check("serves once more", plane.serve("--max-requests", "3").get("ok"))
+        burst(3)
+        check("stops by itself", plane.servers[-1].wait(60) == 0)
+        records, broken = plane.chain()
+        check("the view is saved at the stop", saved()[0] == len(records), (saved()[0], len(records)))
+        refused = [r for r in replies if r[1] != "ok"]
+        check("every request is granted", not refused and not broken, (refused[:3], broken[:1]))
+        ops = {r["op_id"] for r in records}
+        check("every reply is in the log", all(op in ops for op, _ in replies))
+        steps.append(("counts", True, {"replies": len(replies), "records": len(records)}))
     finally:
         plane.close()
 
@@ -937,17 +1001,26 @@ def main():
                 )
                 stream.write(json.dumps(neg_ev) + "\n")
 
-            counts = {}
-            for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
-                                   ("fos-zckc7.11", leases_of_killed_agents),
-                                   ("fos-zckc7.3", approvals_across_kills),
-                                   ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume)):
+            def run(scenario):
                 steps = []
                 try:
                     scenario(binary, root, args.seed, steps)
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
                     steps.append((f"{scenario.__name__} stopped", False, repr(e)))
+                return steps
+
+            # Each scenario has a profile and servers of its own, so they run side by side.
+            scenarios = (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
+                         ("fos-zckc7.11", leases_of_killed_agents), ("fos-zckc7.13", growing_log),
+                         ("fos-zckc7.3", approvals_across_kills),
+                         ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
+            with ThreadPoolExecutor(len(scenarios)) as pool:
+                found = list(pool.map(run, [scenario for _, scenario in scenarios]))
+            counts = {}
+            for (case, scenario), steps in zip(scenarios, found):
                 counts[scenario.__name__] = steps[-1][2] if steps else None
+                if not steps:
+                    steps = [(f"{scenario.__name__} has no steps", None, None)]
                 for step, passed, detail in steps:
                     expected_total += 1
                     passed_total += passed is True

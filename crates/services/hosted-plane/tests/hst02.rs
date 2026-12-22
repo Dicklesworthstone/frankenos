@@ -172,7 +172,7 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     let rebuilt = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")
         .expect("rebuild from isolated witness");
     assert_eq!(rebuilt.applied_seq, live_seq);
-    assert_eq!(rebuilt.cut_digest, live_cut);
+    assert_eq!(rebuilt.cut_digest(), live_cut);
     assert_eq!(rebuilt.depot_roots.len(), 1);
 
     // 4. A last line without its newline was never acknowledged. A rebuild ignores
