@@ -8287,9 +8287,12 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("pinned truncated frame was not fenced and quarantined".into());
             }
             // Even under reclaim pressure, pinned quarantined frame MUST NOT be reused!
-            let _reclaim_rep = pc
-                .reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1))
-                .map_err(|e| format!("{e:?}"))?;
+            // No other frame is in use, so there is nothing to reclaim.
+            if pc.reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1))
+                != Err(CacheError::NoEvictableFrames)
+            {
+                return Err("reclaim with only a pinned frame in use was not refused".into());
+            }
             if pc
                 .frame(pinned_fid)
                 .map_err(|e| format!("{e:?}"))?
