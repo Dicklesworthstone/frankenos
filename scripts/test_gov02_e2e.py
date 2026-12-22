@@ -201,9 +201,9 @@ CASES = {
         (
             "status=passed",
             "group=ScriptDispositions",
-            "total=158",
+            "total=160",
             "gated=122",
-            "scheduled=28",
+            "scheduled=30",
             "superseded=8",
             "overdue=0",
         ),
@@ -756,7 +756,7 @@ def prepare_case(
             str(ROOT),
             "--check-scripts",
             "--as-of-date",
-            "2026-12-21",
+            "2026-12-22",
         ]
     elif case == "g1-scripts-planted-unreferenced":
         shutil.copy2(
