@@ -309,7 +309,7 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
   const size = { w: 1, h: 1, away: 25 };
   /** `free` is the share of the width, at the right, that nothing covers. The machine stands in its middle. */
   function resize(w: number, h: number, ratio: number, free = 1) {
-    Object.assign(size, { w, h, away: Math.max(24.5, 29 * (h / (w * free))) });
+    Object.assign(size, { w, h, away: Math.max(25.6, 30 * (h / (w * free))) });
     renderer.setPixelRatio(ratio);
     renderer.setSize(w, h, false);
     composer?.setPixelRatio(ratio);

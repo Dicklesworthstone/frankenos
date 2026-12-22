@@ -8,7 +8,7 @@ import { ref } from "../plan";
 const map = `<div class="calls"><div class="calls-top"><label class="calls-find">${icon("search")}<span class="sr">Find a system call</span><input type="search" placeholder="Find a call: open, futex, mmap" autocomplete="off" spellcheck="false" maxlength="30"></label><p data-say aria-live="polite"><b>${answered}</b> of ${calls.length} answered</p><p class="calls-used"><i aria-hidden="true"></i><b data-used>0</b> used by what you ran on this page</p></div><div class="calls-map" data-map>${families
   .map((f) => {
     const list = calls.filter((c) => c.family === f);
-    return `<section data-family="${escape(f)}"><h4>${escape(f)} <span>${f === "Refused by design" ? list.length : `${list.filter((c) => c.answered).length} of ${list.length}`}</span></h4><div class="cells"></div></section>`;
+    return `<section data-family="${escape(f)}"><h4>${escape(f)} <span>${list.some((c) => c.answered) ? `${list.filter((c) => c.answered).length} of ${list.length}` : list.length}</span></h4><div class="cells"></div></section>`;
   })
   .join("")}</div></div>${embed("calls", calls)}`;
 

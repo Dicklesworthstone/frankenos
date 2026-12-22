@@ -89,19 +89,10 @@ export default function lab(root: HTMLElement) {
     scripts.set(now.id, editor.value);
     paint();
   });
-  // Tab indents, and Escape gives Tab back its usual meaning.
-  let free = false;
-  editor.addEventListener("focus", () => (free = false));
   editor.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") free = true;
-    else if (e.key === "Tab" && !free && !e.shiftKey) {
-      e.preventDefault();
-      editor.setRangeText("  ", editor.selectionStart, editor.selectionEnd, "end");
-      editor.dispatchEvent(new Event("input"));
-    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      void fire();
-    }
+    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
+    e.preventDefault();
+    void fire();
   });
   for (const p of picks)
     p.addEventListener("click", () => {

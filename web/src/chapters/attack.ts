@@ -23,7 +23,7 @@ export const attack: Chapter = {
   hue: "#ff6f52",
   art: "vault",
   title: "Run the attack. *Keep the keys*.",
-  thesis: "In August 2025, hijacked releases of Nx searched developers’ machines for credentials and posted them to GitHub. That attack takes 20 lines, and you can run it here against the real kernel.",
+  thesis: "In August 2025, hijacked releases of Nx searched developers’ machines for credentials and posted them to GitHub. A version of it fits in 20 lines, and you can run it here against the real kernel.",
   sections: [
     {
       id: "lab",

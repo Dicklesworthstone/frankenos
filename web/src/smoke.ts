@@ -3,13 +3,15 @@
  *
  *   bun run smoke                       the build in out/
  *   bun run smoke https://franken-os.com  the live site
+ *   bun run smoke rig lab               some of the checks
  */
 import assert from "node:assert/strict";
 import { chromium, type Page } from "playwright-core";
 import { gpu } from "./art";
 import { serve } from "./serve";
 
-const live = process.argv[2];
+const asked = process.argv.slice(2);
+const live = asked[0]?.startsWith("http") ? asked.shift() : undefined;
 const server = live ? undefined : serve();
 const base = (live ?? `http://localhost:${server!.port}`).replace(/\/$/, "");
 const chrome = process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: "chrome" };
@@ -190,16 +192,71 @@ const checks: Record<string, () => Promise<void>> = {
     await f.locator(".cells .no").first().hover();
     assert.match(await text(page, ".calls-top [data-say]"), /refused by design/);
   },
+  async rig() {
+    for (const phone of [false, true]) {
+      const page = await visit("/", phone);
+      assert.equal(await page.evaluate(() => crossOriginIsolated), true, "Typing needs an isolated page.");
+      const f = await figure(page, "rig");
+      const screen = '[data-fig="rig"] [data-screen]';
+      await until(page, screen, /Great Chilean Earthquake/);
+      const ask = async (line: string, answer: RegExp) => {
+        await page.waitForSelector('[data-fig="rig"] form:not([data-busy])');
+        await f.locator("form input").fill(line);
+        await f.locator("form input").press("Enter");
+        await until(page, screen, answer);
+      };
+      await ask("SELECT 'typed '||(6*7);", /typed 42/);
+      await f.locator('[data-v="console"]').click();
+      await until(page, screen, /reply/);
+      await ask("save plan friday", /plan/);
+      await ask("reboot", /reboot jobs=/);
+      await ask("cat plan", /cat plan\s+[^]*friday/);
+      await until(page, '[data-fig="rig"] [data-meter="records"]', /^[1-9]/);
+      await page.context().close();
+    }
+  },
+  async lab() {
+    const page = await visit("/");
+    const f = await figure(page, "lab");
+    const verdict = '[data-fig="lab"] [data-verdict]';
+    await until(page, verdict, /The key stayed in/);
+    await f.locator('[data-do="rule"]').click();
+    await until(page, verdict, /The key is gone/);
+    for (const [id, says] of [["child", /stayed in/], ["home", /One server/], ["code", /Never ran/], ["flood", /Out of budget/], ["break", /No way in/]] as const) {
+      await f.locator(`[data-attack="${id}"]`).click();
+      await until(page, verdict, says);
+    }
+    await f.locator("textarea").fill('print("mine")');
+    await f.locator('[data-do="run"]').click();
+    await until(page, verdict, /Nothing to stop/);
+    assert.equal(await f.locator("[data-says]").innerText(), "mine");
+  },
+  async ways() {
+    const page = await visit("/", true);
+    const f = await figure(page, "ways");
+    await until(page, '[data-fig="ways"] [data-say]', /never reached the network/);
+    assert.equal(await f.locator('[data-of="held"]').innerText(), String(await f.locator("[data-way]").count()));
+    assert.equal(await f.locator('[data-of="out"]').innerText(), "0");
+  },
+  async flip() {
+    const page = await visit("/");
+    const f = await figure(page, "flip");
+    const result = '[data-fig="flip"] [data-result]';
+    await until(page, result, /Started/);
+    await f.locator("[data-bytes] button").nth(40).click();
+    await until(page, result, /Refused/);
+    await f.locator('[data-do="mend"]').click();
+    await until(page, result, /Started/);
+  },
   async record() {
     const page = await visit("/", true);
-    const f = await figure(page, "console");
-    for (let i = 0; i < 5; i++) await f.locator('[data-do="next"]').click();
-    assert.match(await text(page, ".turn[data-now]"), /witness matched=6/);
     const c = await figure(page, "chain");
     await c.locator("input").nth(2).fill("service-9");
     await until(page, ".chain-foot [data-say]", /Record 3 was changed.*the 4 after it/);
     await c.locator('[data-do="reset"]').click();
-    await until(page, ".chain-foot [data-say]", /All seven/);
+    await until(page, ".chain-foot [data-say]", /All 7 hashes match/);
+    await figure(page, "console");
+    await until(page, '[data-fig="console"] [data-say]', /^6 of 6 hashes are identical/);
   },
   async tools() {
     const page = await visit("/");
@@ -253,7 +310,8 @@ const checks: Record<string, () => Promise<void>> = {
 };
 
 let failed = 0;
-const queue = Object.entries(checks);
+const chosen = Object.entries(checks).filter(([name]) => !asked.length || asked.includes(name));
+const queue = [...chosen];
 await Promise.all(
   Array.from({ length: 5 }, async () => {
     for (let next = queue.shift(); next; next = queue.shift()) {
@@ -271,5 +329,5 @@ await Promise.all(
 await browser.close();
 server?.stop(true);
 for (const p of new Set(problems)) console.log(`page error: ${p}`);
-console.log(`${Object.keys(checks).length - failed} of ${Object.keys(checks).length} passed at ${base}`);
+console.log(`${chosen.length - failed} of ${chosen.length} passed at ${base}`);
 process.exit(failed || problems.length ? 1 : 0);

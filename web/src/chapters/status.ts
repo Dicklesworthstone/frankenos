@@ -58,7 +58,7 @@ const gates: [id: string, name: string, text: string][] = [
   ["G0", "Spark", "The simulator, the model and the kernel’s object code agree. Both architectures boot."],
   ["G1", "First Breath", "Static Linux programs, an ext4 root and TCP. The services run beside a real swarm for two weeks."],
   ["G2", "Stitched", "A Debian zone runs apt, cargo, git, python and node. SSH in. Undo a session. Build itself."],
-  ["G3", "Alive", "Version 1.0. Swarms on virtual machines and one real computer, inside its security and speed limits."],
+  ["G3", "Alive", "Swarms on virtual machines and one real computer, inside its security and speed limits."],
   ["G4", "Awake", "A graphical desktop, browsers, and the native filesystem as root."],
   ["G5", "Unbound", "Apple Silicon hardware, and work that moves when a machine disappears."],
 ];
@@ -66,8 +66,10 @@ const closed = [...gateWork.values()].reduce((a, g) => a + g.closed, 0);
 const track = `<ol class="track-gates">${gates
   .map(([id, name, text]) => {
     const work = gateWork.get(id)!;
-    const share = work.closed / work.all;
-    return `<li${share > 0.2 ? ' class="on"' : ""} style="--p:${share.toFixed(4)}"><svg viewBox="0 0 100 100" aria-hidden="true"><path class="ring" pathLength="1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/><path class="ring fill" pathLength="1" stroke-dasharray="${share.toFixed(4)} 1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/></svg><b>${id}</b><div><h4>${name}</h4><p class="tasks"><strong>${n(work.closed)}</strong> of ${n(work.all)} tasks done</p><p>${escape(text)}</p></div></li>`;
+    // A milestone is drawn once a fifth of its work is done.
+    const done = work.closed / work.all;
+    const share = done > 0.2 ? done : 0;
+    return `<li${share ? ' class="on"' : ""} style="--p:${share.toFixed(4)}"><svg viewBox="0 0 100 100" aria-hidden="true"><path class="ring" pathLength="1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/><path class="ring fill" pathLength="1" stroke-dasharray="${share.toFixed(4)} 1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/></svg><b>${id}</b><div><h4>${name}</h4><p class="tasks">${share ?`<strong>${n(work.closed)}</strong> tasks done` : id === "G2" ? "up next" : id === "G3" ? "version 1.0" : "after 1.0"}</p><p>${escape(text)}</p></div></li>`;
   })
   .join("")}</ol>`;
 
@@ -85,7 +87,7 @@ const faq: [q: string, a: string][] = [
   ["Is the demo on this page real?", `Yes. The kernel under SQLite, Lua and the attacks is the one in the repository, compiled to WebAssembly. The processor, disk and network card beneath it are [simulated in Rust](${repo}/tree/main/web/engine). Nothing is sent to a server.`],
   ["How do I run it myself?", `In this tab, or in QEMU [from the source](${repo}#boot-the-guest-console). Installing on your own computer arrives with version 1.0, milestone G3.`],
   ["Is it a Linux distribution?", `No. The kernel is new and shares no code with Linux. Linux programs run through [Graft](${ref("14")}), FrankenOS’s own implementation of the Linux system calls.`],
-  ["Will Claude Code or Codex run on it?", "Yes, unmodified, in a Debian zone. That is milestone G2, which calls for agents from at least two vendors to finish a model request from inside a zone."],
+  ["Will Claude Code or Codex run on it?", "Yes, that is what milestone G2 is for: agents from at least two vendors, unmodified, each finishing a model request from inside a Debian zone."],
   ["Why write a kernel for this?", `Budgets, lifetimes and permissions have to hold for a program that is trying to get around them, so they belong below it. [The longer answer](${ref("0.5")}) is in the plan.`],
   ["What’s the license?", `MIT with a rider that grants no rights to OpenAI or Anthropic. The [full text](${repo}/blob/main/LICENSE) is in the repository.`],
 ];
@@ -111,7 +113,7 @@ export const status: Chapter = {
       eyebrow: "Six milestones",
       title: "Each one is something it *can do*.",
       more: ["Read the criteria", ref("33.2")],
-      body: figure({ name: "gates", still: true, todo: "Work done so far, counted from the public tracker", kind: "registry", source: ".beads/issues.jsonl", body: track }),
+      body: figure({ name: "gates", still: true, todo: "What each milestone brings, and the tasks closed so far", kind: "registry", source: ".beads/issues.jsonl", body: track }),
     },
     {
       id: "try",
@@ -121,6 +123,6 @@ export const status: Chapter = {
       more: ["Or boot the kernel in QEMU", `${repo}#boot-the-guest-console`],
       body: tryit,
     },
-    { id: "questions", eyebrow: "Questions", title: "Asked *often*.", body: questions },
+    { id: "questions", eyebrow: "Questions", title: "Questions, *answered*.", body: questions },
   ],
 };

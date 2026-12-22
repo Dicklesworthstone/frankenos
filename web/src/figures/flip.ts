@@ -15,7 +15,7 @@ export default async function flip(root: HTMLElement) {
   const start = $<HTMLButtonElement>(root, '[data-do="boot"]');
   const mend = $<HTMLButtonElement>(root, '[data-do="mend"]');
   // Far enough in to be code. Which part is shown changes from visit to visit.
-  const from = 65536 + 16 * Math.floor(Math.random() * 8000);
+  let from = 65536 + 16 * Math.floor(Math.random() * 8000);
   let hit: { byte: number; bit: number } | undefined;
   let turn = 0;
 
@@ -26,7 +26,18 @@ export default async function flip(root: HTMLElement) {
     return b;
   });
   grid.append(...cells);
-  $(root, "[data-at]").textContent = `bytes ${fmt(from)} to ${fmt(from + SHOWN)} of ${fmt(disk.bytes)}`;
+  // The grid is one stop for the Tab key, and the arrows move inside it.
+  cells.forEach((c, i) => (c.tabIndex = i ? -1 : 0));
+  grid.addEventListener("keydown", (e) => {
+    const at = cells.indexOf(document.activeElement as HTMLButtonElement);
+    const row = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
+    const to = at + ({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -row, ArrowDown: row }[e.key] ?? 0);
+    if (at < 0 || to === at || !cells[to]) return;
+    e.preventDefault();
+    cells[at]!.tabIndex = -1;
+    cells[to].tabIndex = 0;
+    cells[to].focus();
+  });
   const bars = (name: string) => $$(root, `[data-hash="${name}"] i`);
   const pin = disk.sha256.match(/../g)!;
   const colour = (els: HTMLElement[], bytes: string[]) =>
@@ -41,6 +52,9 @@ export default async function flip(root: HTMLElement) {
   async function paint() {
     const copy = program.slice();
     if (hit) copy[hit.byte]! ^= 1 << hit.bit;
+    // A bit flipped elsewhere brings its own surroundings into view.
+    if (hit && (hit.byte < from || hit.byte >= from + SHOWN)) from = Math.min(Math.floor(hit.byte / 16) * 16 - SHOWN / 2, disk.bytes - SHOWN);
+    $(root, "[data-at]").textContent = `bytes ${fmt(from)} to ${fmt(from + SHOWN)} of ${fmt(disk.bytes)}`;
     cells.forEach((c, i) => {
       const at = from + i;
       c.textContent = hex(copy[at]!);

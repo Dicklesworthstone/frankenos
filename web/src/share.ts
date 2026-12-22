@@ -10,7 +10,7 @@
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { camera, launch } from "./art";
-import { cards, numeral, type Card } from "./cards";
+import { cards, type Card } from "./cards";
 import { escape, mark } from "./layout";
 import { title } from "./parts";
 
@@ -29,7 +29,7 @@ const STITCHES = 60;
 const seam = Array.from({ length: STITCHES }, (_, i) => `<path d="m${i * 20 + 7} 15 6-12" stroke="${SEAM[Math.floor((i / STITCHES) * SEAM.length)]}"/>`).join("");
 
 /** Wide objects stand further off and further right, clear of the words. */
-const PLACE: Partial<Record<Card["thing"], [x: number, closer: number]>> = { fan: [0.57, 0.8], chain: [0.56, 0.8], twins: [0.55, 0.86], gates: [0.52, 0.94] };
+const PLACE: Partial<Record<Card["thing"], [x: number, closer: number]>> = { fan: [0.57, 0.8], chain: [0.49, 0.8], twins: [0.55, 0.86], gates: [0.52, 0.94] };
 
 const html = (c: Card, art: string) => `<!doctype html><html><head><meta charset="utf-8"><style>
 @font-face{font-family:Inter;src:${sans};font-weight:100 900}
@@ -39,8 +39,12 @@ body{--tone:${c.hue};position:relative;isolation:isolate;width:1200px;height:100
 .wash,.veil,.art{position:absolute;inset:0;width:100%;height:100%}
 .wash{background:radial-gradient(720px 520px at 74% 48%,color-mix(in srgb,var(--tone) 21%,transparent),transparent 72%)}
 .art{object-fit:cover;mix-blend-mode:screen}
-.veil{background:linear-gradient(90deg,rgb(11 9 10 / .9) 18%,rgb(11 9 10 / .55) 44%,transparent 60%),linear-gradient(0deg,rgb(11 9 10 / .85),transparent 20%)}
-.numeral{position:absolute;right:46px;top:30px;font-weight:850;font-size:250px;line-height:.8;letter-spacing:-.07em;color:transparent;-webkit-text-stroke:2px color-mix(in srgb,var(--tone) 45%,transparent)}
+.veil{background:linear-gradient(90deg,rgb(11 9 10 / .9) 18%,rgb(11 9 10 / .55) 44%,transparent 60%),linear-gradient(0deg,rgb(11 9 10 / .8),transparent 16%)}
+.proof{position:absolute;right:52px;bottom:52px;width:452px;padding:19px 24px 20px;border:1.5px solid rgb(255 232 214 / .2);border-radius:20px;background:rgb(16 12 13 / .97);box-shadow:0 24px 60px rgb(0 0 0 / .6);font:500 25px/1.3 Mono;letter-spacing:-.02em}
+.proof div{display:flex;justify-content:space-between}
+.proof b{font-weight:650;color:#ff6f52}
+.proof small{display:flex;align-items:center;gap:10px;margin-top:7px;font:500 20px/1.3 Inter;letter-spacing:-.005em;color:#74e0c8}
+.proof small::before{content:"";width:11px;height:12px;background:currentColor;clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
 .copy{position:absolute;left:64px;top:52px;bottom:62px;width:606px;display:flex;flex-direction:column}
 .brand{display:flex;align-items:center;gap:15px;font-weight:800;font-size:30px;letter-spacing:-.035em}
 .mark{width:44px;height:44px}.mark .outer,.mark .stitch{fill:none;stroke:#ff6f52;stroke-width:2.4;stroke-linecap:round}.mark .stitch{stroke-width:1.7}.mark .inner{fill:#74e0c8}
@@ -49,16 +53,16 @@ body{--tone:${c.hue};position:relative;isolation:isolate;width:1200px;height:100
 .eyebrow{display:flex;align-items:center;gap:13px;margin-bottom:20px;font:500 18px/1.2 Mono;letter-spacing:.11em;text-transform:uppercase;color:#d8cfc5}
 .eyebrow i{width:13px;height:14px;background:var(--tone);clip-path:polygon(50% 0,100% 25%,100% 75%,50% 100%,0 75%,0 25%)}
 h1{font-weight:850;line-height:.95;letter-spacing:-.055em;text-wrap:balance}
-h1 em{font-style:normal;color:var(--tone)}
+h1 em{font-style:normal;color:transparent;background:linear-gradient(96deg,var(--tone) 10%,oklch(from var(--tone) calc(l + .06) c calc(h + 42)) 95%);background-clip:text;padding:0 .06em .12em 0;margin:0 -.06em -.12em 0;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 p{max-width:540px;margin-top:24px;font-size:27px;line-height:1.36;letter-spacing:-.012em;color:#ded6cc;text-wrap:pretty}
 .foot{display:flex;align-items:center;gap:18px;font:500 20px/1 Mono;color:#a89f96}
 .foot b{font-weight:600;color:#fff}
 .foot i{width:1.5px;height:18px;background:rgb(255 232 214 / .3)}
 .tick{position:absolute;width:24px;height:24px;border:solid color-mix(in srgb,var(--tone) 75%,transparent);border-width:2px 0 0 2px}
 .seam{position:absolute;left:0;bottom:8px;width:1200px;height:18px;fill:none;stroke-width:3.4;stroke-linecap:round}
-</style></head><body><div class="wash"></div><div class="numeral">${numeral(c.tag)}</div><img class="art" src="${art}" alt=""><div class="veil"></div>
+</style></head><body><div class="wash"></div><img class="art" src="${art}" alt=""><div class="veil"></div>
 <i class="tick" style="left:24px;top:24px"></i><i class="tick" style="right:24px;top:24px;transform:scaleX(-1)"></i>
-<div class="copy"><div class="brand">${mark}FrankenOS${c.tag ? `<span class="tag">${escape(c.tag)}</span>` : ""}</div><div class="main"><div class="eyebrow"><i></i>${escape(c.eyebrow)}</div><h1>${title(c.title)}</h1><p>${escape(c.line)}</p></div><div class="foot"><b>franken-os.com</b><i></i>in development</div></div><svg class="seam" viewBox="0 0 1200 18">${seam}</svg></body></html>`;
+<div class="copy"><div class="brand">${mark}FrankenOS${c.tag ? `<span class="tag">${escape(c.tag)}</span>` : ""}</div><div class="main"><div class="eyebrow"><i></i>${escape(c.eyebrow)}</div><h1>${title(c.title)}</h1><p>${escape(c.line)}</p></div><div class="foot"><b>franken-os.com</b><i></i>${escape(c.foot)}</div></div>${c.proof ? `<div class="proof"><div><span>${escape(c.proof[0])}</span><b>${escape(c.proof[1])}</b></div><small>${escape(c.proof[2])}</small></div>` : ""}<svg class="seam" viewBox="0 0 1200 18">${seam}</svg></body></html>`;
 
 const asked = process.argv.slice(2);
 const chosen = cards.filter((c) => !asked.length || asked.includes(c.id) || asked.includes(c.id.replace(/^plan-/, "")));
@@ -74,7 +78,7 @@ try {
       const frame = { w: 2400, h: height * 2 };
       const art =
         c.thing === "machine"
-          ? await machine({ ...frame, view: { at: [0.5, 0.01], away: 28 }, sway: Math.asin(c.turn[0]) * 9000 })
+          ? await machine({ ...frame, view: { at: c.proof ? [0.5, -0.07] : [0.5, 0.01], away: c.proof ? 25.5 : 27 }, sway: Math.asin(c.turn[0]) * 9000 })
           : await shoot({ ...frame, thing: c.thing, hue: c.hue, turn: [c.turn[0], c.turn[1], c.turn[2] * closer], at: [x, 0.02] });
       await easel.setViewportSize({ width: 1200, height });
       await easel.setContent(html(c, art), { waitUntil: "load" });
