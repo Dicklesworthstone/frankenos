@@ -1212,6 +1212,7 @@ mod uefi_entry {
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                     framebuffer: gop_fb,
                     ap_entry: Some(super::x86_boot_ap_main), smp_sched_bsp: Some(super::x86_bsp_smp_sched),
+                    probe_nmi: boot_cfg.probe_nmi,
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {

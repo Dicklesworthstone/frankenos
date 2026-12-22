@@ -2,8 +2,7 @@
 r"""FRM.08 G1 context switch, user entry/exit, and trap paths dual-ISA E2E verifier (`fos-91zi`).
 
 Exercises:
-1. Independent simulated canonicality/RFLAGS/SPSR validation (`fos-10ij`), SWAPGS disjoint
-   window & post-SWAPGS-only SMAP AC restore (`fos-n1sn`, `fos-yr6x`), and inventory
+1. Independent simulated canonicality/RFLAGS/SPSR validation (`fos-10ij`) and inventory
    reconciliation controls (`Simulated`).
 2. Real headless dual-ISA QEMU execution of `fos-boot.efi` (`Native`) verifying:
    - `x86_64` `FOS_BOOT:trap` (`bp_vector=3 bp_count=1 pf_vector=14 pf_count=1 cr2_matched=1
@@ -16,9 +15,20 @@ Exercises:
    - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
      live in registers alone visit every processor and lose nothing. Then the guest gives one
      of them a single kind of the other's registers, kind by kind, and the task has to name it.
+   - `x86_64` `FOS_TRAP:nmi` (`fos-n1sn`, `fos-yr6x`), with `probe_nmi` in BOOT.CFG: each of two
+     processors enters a program and copies from its page while the other sends it NMIs, which
+     have to come in at every place where the GS bases, AC or the stack are not the kernel's
+     usual ones. Then a watchdog's NMI ends each of two components that hang. Emulation looks for
+     an NMI only between blocks of code, so QEMU makes every instruction a block. `--kvm` runs
+     these guests on the host's processor instead: an AMD one showed `fos-dvffv`, which the
+     emulated one does not have.
+   - The same probe in two images with a wrong NMI entry: one leaves AC set (feature
+     `lab-nmi-keep-ac`), one forgets an NMI that comes at the end of another
+     (`lab-nmi-forget-last`). Without these images their cases do not run, and the exit is 2.
 3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
    user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
-   not noticed, missing trap marker, missing EFI exit 2).
+   not noticed, a place without an NMI, an NMI not taken, a hung component not ended, missing
+   trap marker, missing EFI exit 2).
 
 Strict Doctrine C5 three-state exit contract:
   0 = passed
@@ -34,6 +44,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -51,7 +62,6 @@ DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-bo
 
 UNIT_CASES: tuple[str, ...] = (
     "fos-10ij-sim-canonical-rflags-spsr",
-    "fos-n1sn-yr6x-sim-swapgs-smap-watchdog",
     "fos-91zi-reconcile-missing-duplicate-foreign",
 )
 
@@ -64,6 +74,12 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-zpsb-aarch64-two-tasks-on-one-processor",
     "fos-zpsb-x86-two-tasks-on-four-processors",
     "fos-zpsb-aarch64-two-tasks-on-four-processors",
+    "fos-n1sn-x86-nmi-at-every-place",
+    "fos-n1sn-x86-kept-ac-detected",
+    "fos-n1sn-x86-forgotten-nmi-detected",
+    "fos-n1sn-neg-place-without-an-nmi",
+    "fos-n1sn-neg-nmi-not-taken",
+    "fos-yr6x-neg-hung-component-not-ended",
     "fos-10ij-neg-user-isolation-failed",
     "fos-10ij-neg-unretired-user",
     "fos-10ij-neg-handle-table-leak",
@@ -75,6 +91,17 @@ NATIVE_CASES: tuple[str, ...] = (
 )
 
 ALL_CASES: tuple[str, ...] = UNIT_CASES + NATIVE_CASES
+
+# The fields of a `FOS_TRAP:nmi` line that count where NMIs came in. Each has to have some.
+NMI_PLACES = ("user", "entry", "swapped", "leave", "copy", "copy_swapped", "kernel", "nested", "last")
+# So many that chance leaves no place out: of the rarest, 25 or more are to be expected.
+NMI_COUNT = {"tcg": 12_000, "kvm": 500_000}
+NMI_ACCEL = {"tcg": ["-accel", "tcg,one-insn-per-tb=on"], "kvm": ["-accel", "kvm"]}
+# The case, the option with its image, and the fault that the guest has to name.
+NMI_CONTROLS = (
+    ("fos-n1sn-x86-kept-ac-detected", "x86_nmi_keep_ac_efi", "flags"),
+    ("fos-n1sn-x86-forgotten-nmi-detected", "x86_nmi_forget_efi", "lost"),
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -254,6 +281,37 @@ def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> 
     return (None if len(got) == len(want) else f"{got[len(want)]} after the end"), obs
 
 
+def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "none") -> tuple[str | None, list[str]]:
+    """The first thing in the guest's two `FOS_TRAP:nmi` lines that is not what `count` NMIs to
+    each processor and two watchdogs give, or None, and the lines. With a `fault`, the first
+    processor has to show it, and the second one gets no NMI."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:nmi ")]
+    if len(lines) != 2:
+        return f"{len(lines)} FOS_TRAP:nmi lines", lines
+    names = ["arch", "attempt", "ranges", "cpu", "sent", "taken", *NMI_PLACES, "abandoned", "fault"]
+    for line, cpu in zip(lines, (1, 0)):
+        *tokens, verdict = line.split()[1:]
+        got = dict(tok.split("=", 1) for tok in tokens if "=" in tok)
+        if len(tokens) != len(names) or list(got) != names:
+            return f"cpu {cpu}: the fields are {list(got)}", lines
+        want = {"arch": "x86_64", "attempt": attempt, "ranges": "ok", "cpu": str(cpu)}
+        if fault == "none":
+            want |= {"sent": str(count + 2), "taken": str(count + 2), "abandoned": "2", "fault": "none"}
+        elif cpu == 1:
+            want |= {"abandoned": "0", "fault": fault}
+        else:
+            want |= {"sent": "0", "taken": "0", "abandoned": "0", "fault": "none"}
+        for name, value in want.items():
+            if got[name] != value:
+                return f"cpu {cpu}: {name}={got[name]} instead of {value}", lines
+        for name in NMI_PLACES if fault == "none" else ():
+            if not got[name].isdigit() or int(got[name]) == 0:
+                return f"cpu {cpu}: {name}={got[name]}, so no NMI came there", lines
+        if verdict != ("ok" if fault == "none" else "fail"):
+            return f"cpu {cpu}: the line ends with {verdict}", lines
+    return None, lines
+
+
 def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
     counts = Counter(str(r["case"]) for r in rows)
     duplicates = sorted(name for name, c in counts.items() if c > 1)
@@ -288,6 +346,8 @@ def boot_qemu_capture_serial(
     *,
     timeout_sec: float = 45.0,
     smp_cpus: int | None = None,
+    nmis: int = 0,
+    accel: str | None = None,
 ) -> tuple[int, str, str, str]:
     qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
     fw_path = lab06.find_edk2_firmware(arch)
@@ -296,11 +356,16 @@ def boot_qemu_capture_serial(
     efi_sha = sha256_bytes(efi_bytes)
     efi_name_83 = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
     cfg_bytes = f"attempt={attempt}\n".encode("ascii")
+    if nmis:
+        cfg_bytes += f"probe_nmi={nmis}\n".encode("ascii")
     disk_sig = int.from_bytes(hashlib.sha256(f"frm08|{arch}|{attempt}".encode()).digest()[:4], "little")
     img_path = work_dir / f"{attempt}.img"
     lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
     img_sha = sha256_file(img_path)
-    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()), smp_cpus=smp_cpus)
+    cpu = "host" if accel == "kvm" else None
+    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, str(img_path.resolve()), cpu, smp_cpus=smp_cpus)
+    if accel is not None:
+        argv += NMI_ACCEL[accel]
     rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
     return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha
 
@@ -347,43 +412,7 @@ def run_simulated_controls(run_id: str, tree: str, replay_base: str) -> tuple[li
     )
     step += 1
 
-    # 2. fos-n1sn + fos-yr6x SWAPGS disjointness & post-SWAPGS-only AC restore check
-    t0 = time.monotonic()
-    pre_entry = (0xFFFF_8000_0001_0000, 0xFFFF_8000_0001_0040)
-    pre_exit = (0xFFFF_8000_0001_0080, 0xFFFF_8000_0001_00C0)
-    usercopy = (0xFFFF_8000_0002_0000, 0xFFFF_8000_0002_0200)
-    def overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
-        return a[0] < b[1] and b[0] < a[1]
-    disjoint = not overlaps(pre_entry, pre_exit) and not overlaps(pre_entry, usercopy) and not overlaps(pre_exit, usercopy)
-    # UserRpl3 NEVER restores AC even if AC=1 in interrupted frame!
-    user_rpl3_restore_ac = False
-    post_swapgs_usercopy_restore_ac = True
-    sim2_ok = disjoint and (not user_rpl3_restore_ac) and post_swapgs_usercopy_restore_ac
-    rows.append(
-        {
-            "run": run_id,
-            "attempt": f"{run_id}-sim",
-            "case": "fos-n1sn-yr6x-sim-swapgs-smap-watchdog",
-            "unit": "fos-n1sn+fos-yr6x",
-            "step": step,
-            "embedding": "Simulated",
-            "isa": "x86_64",
-            "cpu_feature_mask": "smap+swapgs+ist",
-            "granule": 4096,
-            "boot_id": "sim-n1sn",
-            "fixture_digest": sha256_bytes(b"swapgs-disjoint|smap-clac|iretq-trampoline"),
-            "expected": {"windows_disjoint": True, "user_ac_never_restored": True},
-            "observed": {"windows_disjoint": disjoint, "user_rpl3_restore_ac": user_rpl3_restore_ac, "register_class": "GS_BASE+RFLAGS.AC+IST"},
-            "first_mismatch": None if sim2_ok else "swapgs_smap_contract_violation",
-            "status": "passed" if sim2_ok else "failed",
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            "replay_cmd": replay_base,
-            "tree": tree,
-        }
-    )
-    step += 1
-
-    # 3. fos-91zi reconciler control
+    # 2. fos-91zi reconciler control
     t0 = time.monotonic()
     frozen = ("x", "y")
     r_m = reconcile_events(frozen, [{"case": "x", "status": "passed"}])
@@ -421,6 +450,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.08 G1 trap & user entry dual-ISA E2E verifier (`fos-91zi`)")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
+    parser.add_argument("--x86-nmi-keep-ac-efi", type=Path, help="image built with --features lab-nmi-keep-ac")
+    parser.add_argument("--x86-nmi-forget-efi", type=Path, help="image built with --features lab-nmi-forget-last")
+    parser.add_argument("--kvm", action="store_true", help="run the guests that take NMIs on this host's processor")
     parser.add_argument("--timeout", type=float, default=45.0)
     parser.add_argument("--unit-only", action="store_true")
     parser.add_argument("--events-out", type=Path, default=None)
@@ -431,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
     replay_base = (
         "python3 -IB scripts/test_frm08_e2e.py"
         + (" --unit-only" if args.unit_only else f" --x86-efi {args.x86_efi} --arm-efi {args.arm_efi}")
+        + "".join(f" --{name.replace('_', '-')} {getattr(args, name)}" for _, name, _ in NMI_CONTROLS if getattr(args, name))
+        + (" --kvm" if args.kvm else "")
     )
 
     missing_prereqs: list[str] = []
@@ -442,6 +476,12 @@ def main(argv: list[str] | None = None) -> int:
                 missing_prereqs.append(f"edk2-{arch}-code.fd")
             if not efi_path.is_file():
                 missing_prereqs.append(str(efi_path))
+        for _, name, _ in NMI_CONTROLS:
+            control = getattr(args, name)
+            if control is not None and not control.is_file():
+                missing_prereqs.append(str(control))
+        if args.kvm and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            missing_prereqs.append("/dev/kvm")
     if missing_prereqs:
         print(
             json.dumps(
@@ -452,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                     "tree": tree,
                     "missing_prerequisites": missing_prereqs,
                     "qualifies_arbitrary_userspace_or_smp": False,
-                    "qualifies_live_nmi_cet_injection": False,
+                    "qualifies_live_nmi_injection": False,
                     "replay_cmd": replay_base,
                 },
                 indent=2,
@@ -461,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    accel = "kvm" if args.kvm else "tcg"
     work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=str(safe_scratch_base())))
     events_path = args.events_out or (work_dir / "events.jsonl")
     rows: list[dict[str, object]] = []
@@ -621,6 +662,83 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
+            # NMIs at every place, and two watchdogs (`fos-n1sn`, `fos-yr6x`).
+            count = NMI_COUNT[accel]
+            sound_att, sound = "", ""
+            for case_name, efi_path, fault in (
+                ("fos-n1sn-x86-nmi-at-every-place", args.x86_efi, "none"),
+                *((name, getattr(args, option), fault) for name, option, fault in NMI_CONTROLS),
+            ):
+                if efi_path is None:
+                    continue
+                att = f"frm08-nmi-{secrets.token_hex(3)}"
+                t0 = time.monotonic()
+                rc, serial, img_sha, efi_sha = boot_qemu_capture_serial(
+                    work_dir, "x86_64", efi_path, att, timeout_sec=6 * args.timeout, smp_cpus=2, nmis=count, accel=accel
+                )
+                divergence, lines = nmi_divergence(att, serial, count, fault)
+                if fault == "none":
+                    sound_att, sound = att, serial
+                    if divergence is None:
+                        # The boot goes on as ever.
+                        fine, why, _ = validate_trap_user_trace("x86_64", att, serial)
+                        divergence = None if fine and rc == 0 else f"rc={rc} {why}"
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-n1sn+fos-yr6x",
+                        "step": step,
+                        "embedding": "Native",
+                        "isa": "x86_64",
+                        "cpu_feature_mask": "host" if args.kvm else "default-qemu-profile",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": img_sha,
+                        "efi_sha256": efi_sha,
+                        "expected": {"cpus": 2, "nmis_per_cpu": count, "fault": fault},
+                        "observed": {"rc": rc, "lines": lines, "accelerator": accel},
+                        "first_mismatch": divergence,
+                        "status": "passed" if divergence is None else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+            for case_name, field, value, reason in (
+                ("fos-n1sn-neg-place-without-an-nmi", "leave", "0", "cpu 1: leave=0, so no NMI came there"),
+                ("fos-n1sn-neg-nmi-not-taken", "taken", str(count + 1), f"cpu 1: taken={count + 1} instead of {count + 2}"),
+                ("fos-yr6x-neg-hung-component-not-ended", "abandoned", "1", "cpu 1: abandoned=1 instead of 2"),
+            ):
+                mutated = re.sub(rf"(FOS_TRAP:nmi [^\n]*? {field}=)\d+", rf"\g<1>{value}", sound, count=1)
+                found, _ = nmi_divergence(sound_att, mutated, count)
+                matched = mutated != sound and found == reason
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": sound_att,
+                        "case": case_name,
+                        "unit": "fos-n1sn+fos-yr6x",
+                        "step": step,
+                        "embedding": "Static",
+                        "isa": "x86_64",
+                        "cpu_feature_mask": f"seeded-fault:{field}={value}",
+                        "granule": 4096,
+                        "boot_id": sound_att,
+                        "fixture_digest": sha256_bytes(mutated.encode("utf-8")),
+                        "expected": {"valid": False, "reason": reason},
+                        "observed": {"reason": found},
+                        "first_mismatch": None if matched else f"{found}",
+                        "status": "passed" if matched else "failed",
+                        "elapsed_ms": 0,
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
             att_x86, serial_x86 = captures["x86_64"]
             att_arm, serial_arm = captures["aarch64"]
             neg_specs: list[tuple[str, str, str, str, str, str]] = [
@@ -729,9 +847,12 @@ def main(argv: list[str] | None = None) -> int:
 
         expected_cases = UNIT_CASES if args.unit_only else ALL_CASES
         rec = reconcile_events(expected_cases, rows)
+        # 2: nothing went wrong, but a case did not run.
+        wrong = rec["failed"] or rec["duplicates"] or rec["foreign"] or not rec["unrun"]
+        code = 0 if rec["ok"] else 1 if wrong else 2
         summary = {
-            "status": "passed" if rec["ok"] else "failed",
-            "exit_code": 0 if rec["ok"] else 1,
+            "status": ("passed", "failed", "did-not-run")[code],
+            "exit_code": code,
             "run": run_id,
             "tree": tree,
             "mode": "unit-only" if args.unit_only else "full-dual-isa",
@@ -746,12 +867,17 @@ def main(argv: list[str] | None = None) -> int:
             "foreign": rec["foreign"],
             "events_jsonl": str(events_path),
             "qualifies_arbitrary_userspace_or_smp": False,
-            "qualifies_live_nmi_cet_injection": False,
-            "non_claim_boundary": "fixed-bootstrap-user-on-bsp-qemu-native+safe-frame-api-simulated;arbitrary-userspace-smp-and-live-nmi-cet-await-FRM.07+GFT.02",
+            "qualifies_live_nmi_injection": code == 0 and not args.unit_only,
+            "nmi_accelerator": None if args.unit_only else accel,
+            "qualifies_cet": False,
+            "non_claim_boundary": (
+                "NMIs come from another processor and into the probe's own program and copy. None from a device, none "
+                "before a processor has its IDT, no shadow stacks (CET). Arbitrary userspace awaits GFT.02"
+            ),
             "replay_cmd": replay_base,
         }
         print(json.dumps(summary, indent=2, sort_keys=True))
-        return 0 if rec["ok"] else 1
+        return code
     finally:
         for item in work_dir.iterdir():
             if item.resolve() == events_path.resolve():

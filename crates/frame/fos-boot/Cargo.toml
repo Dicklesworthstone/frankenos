@@ -17,6 +17,9 @@ lab-clock-skew = ["fos-frame-x86_64/lab-clock-skew", "fos-frame-aarch64/lab-cloc
 lab-clock-unlocked = ["fos-frame-x86_64/lab-clock-unlocked", "fos-frame-aarch64/lab-clock-unlocked"]
 # Dedicated FRM.05 stale-translation negative image (fos-zyju8). Never enable on a normal guest.
 lab-probe-no-invalidate = ["fos-frame-x86_64/lab-probe-no-invalidate", "fos-frame-aarch64/lab-probe-no-invalidate"]
+# Dedicated FRM.08 NMI negative images (fos-n1sn), x86_64 only. Never enable on a normal guest.
+lab-nmi-keep-ac = ["fos-frame-x86_64/lab-nmi-keep-ac"]
+lab-nmi-forget-last = ["fos-frame-x86_64/lab-nmi-forget-last"]
 
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }

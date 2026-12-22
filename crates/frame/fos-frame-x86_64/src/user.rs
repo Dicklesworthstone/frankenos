@@ -29,20 +29,22 @@ pub const USER_CODE: u16 = 0x20 | 3;
 pub const TSS_SELECTOR: u16 = 0x28;
 
 /// `SYSCALL` loads CS from `STAR[47:32]`. `SYSRET` loads CS from
-/// `STAR[63:48] + 16` and SS from `STAR[63:48] + 8`, each with RPL 3.
-pub const STAR: u64 = ((KERNEL_DATA as u64) << 48) | ((KERNEL_CODE as u64) << 32);
+/// `STAR[63:48] + 16` and SS from `STAR[63:48] + 8`. That field has RPL 3
+/// itself, because AMD processors do not add it to SS (`fos-dvffv`): with RPL
+/// 0 the next interrupt could not return to the program.
+pub const STAR: u64 = ((KERNEL_DATA as u64 | 3) << 48) | ((KERNEL_CODE as u64) << 32);
 
 const RESERVED_1: u64 = 1 << 1;
 const TF: u64 = 1 << 8;
 const IF: u64 = 1 << 9;
-const DF: u64 = 1 << 10;
+pub(crate) const DF: u64 = 1 << 10;
 const IOPL: u64 = 3 << 12;
 const NT: u64 = 1 << 14;
 const RF: u64 = 1 << 16;
-const AC: u64 = 1 << 18;
+pub(crate) const AC: u64 = 1 << 18;
 const ID: u64 = 1 << 21;
 /// CF, PF, AF, ZF, SF and OF: the only flags the program itself may change.
-const ARITHMETIC: u64 = 0x8d5;
+pub(crate) const ARITHMETIC: u64 = 0x8d5;
 /// Linux programs may legitimately enter `SYSCALL` with `DF` or `ID` set (e.g.
 /// `CPUID` probes or string routines); `SYSRET` restores clean `USER_RFLAGS`.
 const LINUX_SYSCALL_FLAGS: u64 = ARITHMETIC | DF | ID;

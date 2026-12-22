@@ -20,6 +20,9 @@ pub struct BootCfg {
     pub probe_firmware: bool,
     pub probe_unmapped_vectors: bool,
     pub probe_boot_info: bool,
+    /// How many NMIs each of the first two processors sends the other
+    /// (`fos-n1sn`), on x86_64.
+    pub probe_nmi: u32,
     /// A defect for the loader's copy of its loaded program (`fos-bx7y4`).
     pub probe_loaded: Option<LoadedDefect>,
     /// `supervise=restart` (`fos-lbmwn`): kill the loaded program at its
@@ -71,6 +74,7 @@ impl BootCfg {
             probe_firmware: false,
             probe_unmapped_vectors: false,
             probe_boot_info: false,
+            probe_nmi: 0,
             probe_loaded: None,
             supervise_restart: false,
             linux_personality: false,
@@ -205,6 +209,12 @@ impl BootCfg {
                         _ => return Err(BootCfgError::InvalidFlag),
                     });
                     1 << 13
+                }
+                "probe_nmi" if !is_aarch64 => {
+                    cfg.probe_nmi = (val.parse().ok())
+                        .filter(|count| (1..=1_000_000).contains(count))
+                        .ok_or(BootCfgError::InvalidFlag)?;
+                    1 << 14
                 }
                 _ => return Err(BootCfgError::UnknownKey),
             };
@@ -410,6 +420,26 @@ mod tests {
         let probe = b"probe_boot_info=1";
         assert!(BootCfg::parse(probe, false).unwrap().probe_boot_info);
         assert!(BootCfg::parse(probe, true).unwrap().probe_boot_info);
+        // The NMIs of the probe are x86_64's, and it sends no more than fit
+        // its line.
+        assert_eq!(BootCfg::parse(b"", false).unwrap().probe_nmi, 0);
+        for (value, count) in [("1", 1), ("1000000", 1_000_000)] {
+            let input = format!("probe_nmi={value}");
+            let parsed = BootCfg::parse(input.as_bytes(), false).unwrap();
+            assert_eq!(parsed.probe_nmi, count);
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), true),
+                Err(BootCfgError::UnknownKey)
+            );
+        }
+        for value in ["0", "1000001", "-1", "", "many"] {
+            let input = format!("probe_nmi={value}");
+            assert!(BootCfg::parse(input.as_bytes(), false).is_err(), "{value}");
+        }
+        assert_eq!(
+            BootCfg::parse(b"probe_nmi=5\nprobe_nmi=5", false),
+            Err(BootCfgError::DuplicateKey)
+        );
         for key in [
             "attempt",
             "granule",

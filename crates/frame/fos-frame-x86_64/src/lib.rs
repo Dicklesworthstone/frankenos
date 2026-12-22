@@ -19,6 +19,7 @@ pub mod entropy;
 pub mod fb;
 pub mod idt;
 pub mod markers;
+pub mod nmi;
 pub mod paging;
 pub mod seam;
 pub mod smp;
@@ -65,4 +66,7 @@ pub struct HandoffConfig<'a> {
     pub ap_entry: Option<extern "sysv64" fn(u32, u32)>,
     /// Optional safe BSP multicore scheduler coordinator invoked after `FOS_CLOCK:cross_cpu`.
     pub smp_sched_bsp: Option<SmpSchedBspHook>,
+    /// How many NMIs one processor sends another at most, to look for one that
+    /// an entry stub cannot take (`fos-n1sn`). Zero sends none.
+    pub probe_nmi: u32,
 }

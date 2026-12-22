@@ -665,6 +665,12 @@ struct Shared {
     /// left them.
     register: [[u32; 2]; 8],
     saved: [[u32; 2]; 2],
+    /// Whether processors interrupt each other after the tasks, which one
+    /// finds something wrong when it is interrupted, and the parts they took:
+    /// the interrupted one, then the one whose part it is.
+    interrupts: bool,
+    wrong: Option<u32>,
+    parts: Vec<(u32, u32)>,
 }
 
 /// `LIVE`: x86, where each processor drops its own translation. Otherwise
@@ -768,6 +774,15 @@ impl<const LIVE: bool> ProbeCpu for Model<'_, LIVE> {
         None
     }
 
+    fn interrupt(&mut self, id: u32, victim: u32) -> bool {
+        let mut shared = self.shared.lock().unwrap();
+        if self.translate(&mut shared) != Some(ProbePage::Tasks) {
+            shared.faults += 1;
+        }
+        shared.parts.push((victim, id));
+        id != victim || shared.wrong != Some(victim)
+    }
+
     fn relax(&mut self) {
         let dead = self.shared.is_poisoned();
         assert!(!dead, "a processor panicked, so nobody answers for it");
@@ -777,6 +792,10 @@ impl<const LIVE: bool> ProbeCpu for Model<'_, LIVE> {
 
 impl<const LIVE: bool> ProbeOwner for Model<'_, LIVE> {
     const REPLACES_LIVE: bool = LIVE;
+
+    fn interrupts(&self) -> bool {
+        self.shared.lock().unwrap().interrupts
+    }
 
     fn map(&mut self, page: ProbePage) -> bool {
         let mut shared = self.shared.lock().unwrap();
@@ -1055,4 +1074,49 @@ fn fos_zpsb_a_seeded_loss_reaches_one_turn() {
             assert_eq!(none.damage(), None);
         }
     }
+}
+
+#[test]
+fn fos_n1sn_the_owner_is_interrupted_last_and_only_when_the_other_was_sound() {
+    let run = |cpus: u32, interrupts: bool, wrong: Option<u32>| {
+        let shared = Mutex::new(Shared {
+            interrupts,
+            wrong,
+            ..Shared::default()
+        });
+        let gate = ProbeGate::new();
+        let side = |cpu: u32| Model::<true> {
+            shared: &shared,
+            cpu: cpu as usize,
+            omit: Omit::Nothing,
+        };
+        let report = std::thread::scope(|scope| {
+            for cpu in 1..cpus {
+                let (gate, mut side) = (&gate, side(cpu));
+                scope.spawn(move || gate.follow(&mut side, PATIENCE));
+            }
+            gate.run(&mut side(0), cpus - 1, PATIENCE)
+        });
+        assert!(report.passed() && report.tasks.passed());
+        let mut shared = shared.into_inner().unwrap();
+        assert_eq!(shared.faults, 0);
+        // Those of one round come in any order.
+        shared
+            .parts
+            .chunk_by_mut(|a, b| a.0 == b.0)
+            .for_each(<[_]>::sort_unstable);
+        (shared.parts, shared.page)
+    };
+    for cpus in [2, 4, 8] {
+        let round = |victim| (0..cpus).map(move |id| (victim, id));
+        let both: Vec<_> = round(1).chain(round(0)).collect();
+        assert_eq!(run(cpus, true, None), (both.clone(), None));
+        assert_eq!(run(cpus, false, None), (vec![], None));
+        // The page stays where a processor may still use it.
+        let first: Vec<_> = round(1).collect();
+        assert_eq!(run(cpus, true, Some(1)), (first, Some(ProbePage::Tasks)));
+        assert_eq!(run(cpus, true, Some(0)), (both, Some(ProbePage::Tasks)));
+    }
+    // Nobody is there to send any.
+    assert_eq!(run(1, true, None), (vec![], None));
 }

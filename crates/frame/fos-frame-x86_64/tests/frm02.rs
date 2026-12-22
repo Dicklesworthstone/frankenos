@@ -1510,15 +1510,18 @@ fn fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split() {
         );
         assert_eq!(u64::from(sel & 3), ring);
     }
-    // SYSCALL: CS = STAR[47:32], SS = +8. SYSRET: CS = STAR[63:48] + 16, SS = +8, RPL 3.
+    // SYSCALL: CS = STAR[47:32], SS = +8. SYSRET: CS = STAR[63:48] + 16, SS = +8. Not every
+    // processor adds RPL 3 to them (`fos-dvffv`), so the sums are the selectors themselves.
     let syscall_cs = (user::STAR >> 32) & 0xffff;
     let sysret_base = user::STAR >> 48;
     assert_eq!(
         (syscall_cs, syscall_cs + 8),
         (u64::from(user::KERNEL_CODE), u64::from(user::KERNEL_DATA))
     );
-    assert_eq!((sysret_base + 16) | 3, u64::from(user::USER_CODE));
-    assert_eq!((sysret_base + 8) | 3, u64::from(user::USER_DATA));
+    assert_eq!(
+        (sysret_base + 16, sysret_base + 8),
+        (u64::from(user::USER_CODE), u64::from(user::USER_DATA))
+    );
     // The TSS descriptor: available 64-bit TSS, DPL 0, limit 103, base split across both words.
     let (low, high) = (
         selector(user::TSS_SELECTOR),
@@ -7458,5 +7461,273 @@ fn fos_zpsb_x86_a_task_says_what_it_lost() {
         let mut state = start;
         state.damage(task, TaskLoss::Control);
         assert_eq!(state.after(task, &tick, failed), Some(TaskLoss::Control));
+    }
+}
+
+use fos_frame_api::trap::CodeRange;
+use fos_frame_x86_64::nmi::{self, NmiFault, NmiFrame, NmiPlace, NmiReport, NmiWindows, Pauses};
+
+/// Five windows of 16 bytes. The first two touch, as the linked ones do, and
+/// so do the last two.
+fn nmi_windows() -> NmiWindows {
+    let range = |start| CodeRange {
+        start,
+        end: start + 16,
+    };
+    NmiWindows {
+        entry: range(0x1000),
+        swapped: range(0x1010),
+        leave: range(0x2000),
+        copy: range(0x3000),
+        copy_swapped: range(0x3010),
+    }
+}
+
+fn nmi_at(rip: u64, cs: u64) -> NmiFrame {
+    NmiFrame {
+        rip,
+        cs,
+        ..NmiFrame::default()
+    }
+}
+
+#[test]
+fn fos_n1sn_an_nmi_is_placed_by_its_cs_and_then_by_the_exact_range() {
+    let windows = nmi_windows();
+    assert!(windows.valid());
+    for (rip, place) in [
+        (0xfff, NmiPlace::Kernel),
+        (0x1000, NmiPlace::Entry),
+        (0x100f, NmiPlace::Entry),
+        (0x1010, NmiPlace::Swapped),
+        (0x101f, NmiPlace::Swapped),
+        (0x1020, NmiPlace::Kernel),
+        (0x1fff, NmiPlace::Kernel),
+        (0x2000, NmiPlace::Leave),
+        (0x200f, NmiPlace::Leave),
+        (0x2010, NmiPlace::Kernel),
+        (0x3000, NmiPlace::Copy),
+        (0x300f, NmiPlace::Copy),
+        (0x3010, NmiPlace::CopySwapped),
+        (0x301f, NmiPlace::CopySwapped),
+        (0x3020, NmiPlace::Kernel),
+    ] {
+        assert_eq!(windows.place(&nmi_at(rip, 0x08)), place, "{rip:#x}");
+        // A program that jumps there is still a program.
+        assert_eq!(
+            windows.place(&nmi_at(rip, 0x23)),
+            NmiPlace::User,
+            "{rip:#x}"
+        );
+    }
+    // Ranges that share a byte, or have none, cannot tell the places apart.
+    let mut shared = windows;
+    shared.swapped.start -= 1;
+    assert!(!shared.valid());
+    let mut empty = windows;
+    empty.leave.end = empty.leave.start;
+    assert!(!empty.valid());
+}
+
+#[test]
+fn fos_n1sn_each_place_has_its_gs_bases_whatever_the_program_chose() {
+    const BLOCK: u64 = 0x10_0000;
+    // Nothing, another processor's block, and an address with the high bit.
+    for program in [0, 0x20_0000, 0xffff_8000_0000_0000] {
+        for place in NmiPlace::ALL {
+            let (live, saved) = match place {
+                NmiPlace::Swapped | NmiPlace::CopySwapped => (BLOCK, program),
+                _ => (program, BLOCK),
+            };
+            assert!(place.has_bases(live, saved, BLOCK, program), "{place:?}");
+            assert!(!place.has_bases(saved, live, BLOCK, program), "{place:?}");
+            assert!(
+                !place.has_bases(live, saved + 8, BLOCK, program),
+                "{place:?}"
+            );
+            assert_eq!(
+                place.has_bases(live + 8, saved, BLOCK, program),
+                place == NmiPlace::Kernel,
+                "{place:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fos_n1sn_ac_comes_back_only_inside_the_copy() {
+    const AC: u64 = 1 << 18;
+    const REST: u64 = 0x0040_0cd7;
+    let windows = nmi_windows();
+    assert_eq!(nmi::CLEARED, AC | 1 << 10);
+    for (rip, cs, kept) in [
+        (0x3000, 0x23, false),
+        (0x9000, 0x23, false),
+        (0x3000, 0x08, true),
+        (0x301f, 0x08, true),
+        (0x1000, 0x08, false),
+        (0x1010, 0x08, false),
+        (0x2000, 0x08, false),
+        (0x3020, 0x08, false),
+    ] {
+        let mut frame = nmi_at(rip, cs);
+        frame.rflags = REST | AC;
+        let want = if kept { REST | AC } else { REST };
+        assert_eq!(windows.flags(&frame), want, "{rip:#x} {cs:#x}");
+        frame.rflags = REST;
+        assert_eq!(windows.flags(&frame), REST, "{rip:#x} {cs:#x}");
+    }
+}
+
+#[test]
+fn fos_n1sn_the_interrupted_program_shows_whatever_it_lost() {
+    use fos_frame_x86_64::user::{R11, RCX, RSP};
+    let (pc, sp, after) = (0x4000_0100, 0x4000_2000, 0x4000_0110);
+    for sysret in [false, true] {
+        let plan = nmi::call_plan(pc, sp, sysret).unwrap();
+        assert_eq!(plan.transfer == UserReturnPlan::Sysret, sysret);
+        assert_eq!((plan.pc, plan.sp), (pc, sp));
+        assert_eq!(plan.flags, user::USER_RFLAGS | nmi::CLEARED);
+        // An address that is not canonical, and one of the kernel's.
+        for bad in [1 << 47, 1 << 63] {
+            assert_eq!(nmi::call_plan(bad, sp, sysret), None);
+            assert_eq!(nmi::call_plan(pc, bad, sysret), None);
+        }
+    }
+    let regs = nmi::call_regs(7);
+    assert!((0..16).all(|a| (0..a).all(|b| regs[a] != regs[b])));
+    assert_ne!(regs, nmi::call_regs(8));
+
+    let mut good = UserTrap {
+        pc: after,
+        sp,
+        status: user::USER_RFLAGS | nmi::CLEARED | 0x44, // the countdown ends with ZF and PF
+        syndrome: user::SYSCALL_SYNDROME,
+        regs,
+        ..UserTrap::default()
+    };
+    good.regs[RCX] = after;
+    good.regs[R11] = good.status;
+    good.regs[RSP] = 0;
+    let lost = |trap: &UserTrap| nmi::call_lost(trap, &regs, sp, after);
+    assert_eq!(lost(&good), None);
+    for at in 0..16 {
+        let mut trap = good;
+        trap.regs[at] ^= 1 << 40;
+        assert_eq!(lost(&trap), Some(NmiFault::Registers), "register {at}");
+    }
+    let mut trap = good;
+    trap.status ^= 1 << 18;
+    trap.regs[R11] = trap.status;
+    assert_eq!(lost(&trap), None, "an NMI takes AC away");
+    for flag in [1 << 21, 1 << 10, 1 << 9, 1 << 8] {
+        let mut trap = good;
+        trap.status ^= flag;
+        trap.regs[R11] = trap.status;
+        assert_eq!(lost(&trap), Some(NmiFault::Registers), "flag {flag:#x}");
+    }
+    let mut trap = good;
+    trap.sp += 8;
+    assert_eq!(lost(&trap), Some(NmiFault::Registers));
+    trap = good;
+    trap.pc += 2;
+    assert_eq!(lost(&trap), Some(NmiFault::Trap));
+    trap = good;
+    trap.syndrome = user::fault_syndrome(14, 0b100);
+    assert_eq!(lost(&trap), Some(NmiFault::Trap));
+}
+
+#[test]
+fn fos_yr6x_the_nmi_line_passes_only_with_every_place_and_both_watchdogs() {
+    let good = NmiReport {
+        cpu: 1,
+        sent: 40,
+        taken: 40,
+        places: [9, 1, 2, 3, 4, 5, 16],
+        nested: 6,
+        last: 1,
+        fault: None,
+        abandoned: 2,
+    };
+    assert!(good.passed());
+    assert_eq!(
+        good.to_string(),
+        "cpu=1 sent=40 taken=40 user=9 entry=1 swapped=2 leave=3 copy=4 copy_swapped=5 kernel=16 \
+         nested=6 last=1 abandoned=2 fault=none ok"
+    );
+    // Nothing special happens in the rest of the kernel, so that one may be 0.
+    for at in 0..7 {
+        let mut report = good;
+        report.places[at] = 0;
+        assert_eq!(report.passed(), at == 6, "{at}");
+    }
+    for bad in [
+        NmiReport { taken: 39, ..good },
+        NmiReport { nested: 0, ..good },
+        NmiReport { last: 0, ..good },
+        NmiReport {
+            abandoned: 1,
+            ..good
+        },
+        NmiReport {
+            abandoned: 3,
+            ..good
+        },
+        NmiReport::default(),
+    ] {
+        assert!(!bad.passed() && bad.to_string().ends_with(" fault=none fail"));
+    }
+    for code in 1..=7 {
+        let fault = NmiFault::from_code(code).unwrap();
+        assert_eq!(fault as u32, code);
+        let line = NmiReport {
+            fault: Some(fault),
+            ..good
+        }
+        .to_string();
+        assert!(
+            line.ends_with(&format!(" fault={} fail", fault.name())),
+            "{line}"
+        );
+    }
+    assert_eq!(NmiFault::from_code(0), None);
+    assert_eq!(NmiFault::from_code(8), None);
+
+    // The widest line still fits the buffer, which drops one that does not.
+    let widest = NmiReport {
+        cpu: 1,
+        sent: 1_000_002,
+        taken: 1_000_002,
+        places: [1_000_002; 7],
+        nested: 1_000_002,
+        last: 1_000_002,
+        fault: Some(NmiFault::Registers),
+        abandoned: 2,
+    };
+    use core::fmt::Write as _;
+    let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
+    let attempt = "a".repeat(64);
+    writeln!(
+        line,
+        "FOS_TRAP:nmi arch=x86_64 attempt={attempt} ranges=fail {widest}"
+    )
+    .unwrap();
+    assert!(line.as_str().len() <= 384 - 32, "{}", line.as_str().len());
+}
+
+#[test]
+fn fos_n1sn_pauses_reach_both_a_window_and_a_whole_round() {
+    for seed in [0, 1, 2, 0x9E37_79B9, u32::MAX] {
+        let turns =
+            |mut pauses: Pauses| -> Vec<u32> { (0..4000).map(|_| pauses.turns()).collect() };
+        let all = turns(Pauses::new(seed));
+        assert_eq!(all, turns(Pauses::new(seed)));
+        assert!(all.iter().all(|&turns| turns < Pauses::LIMIT));
+        let short = all.iter().filter(|&&turns| turns < 16).count();
+        let long = all.iter().filter(|&&turns| turns >= 1024).count();
+        assert!(
+            short > 1000 && long > 200,
+            "{seed:#x}: {short} short, {long} long"
+        );
     }
 }

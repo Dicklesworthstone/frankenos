@@ -12,7 +12,7 @@ use crate::HandoffConfig;
 use crate::cpuid::{RawCpuid, X86Features};
 use crate::entropy::condition_boot_entropy;
 use crate::idt::{
-    Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TICK, VECTOR_TIMER,
+    Idt, VECTOR_BP, VECTOR_MSIX, VECTOR_NMI, VECTOR_PF, VECTOR_SPURIOUS, VECTOR_TICK, VECTOR_TIMER,
 };
 use crate::markers::{MarkerBuf, READY_CAPACITY, marker_line, ready_line};
 use crate::paging::{ADDR_MASK_4K, EarlyPageTables, LOADED, PagingError, USER_DATA_PAGES};
@@ -239,9 +239,13 @@ extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
     // SAFETY: Every fault stub passes the live exception frame on the kernel stack.
     let f = unsafe { &mut *frame };
     if !retire_user(f, vector as u8, 0) {
-        com1_write_str(
-            "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_fault fail\n",
+        let mut line = MarkerBuf::<128>::sized();
+        let _ = writeln!(
+            line,
+            "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_fault vector={vector} error={:#x} fail",
+            f.err_code
         );
+        com1_write_str(line.as_str());
         poweroff_qemu();
     }
 }
@@ -536,6 +540,8 @@ mod user_stubs {
         "mov rcx, rsi",
         "mov r11, r8",
         "mov rsp, rdx",
+        ".global fos_x86_user_leave",
+        "fos_x86_user_leave:",
         "mov rax, [rdi]",
         "mov rdx, [rdi + 16]",
         "mov rbx, [rdi + 24]",
@@ -550,10 +556,14 @@ mod user_stubs {
         "mov r15, [rdi + 120]",
         "mov rdi, [rdi + 56]",
         "sysretq",
+        ".global fos_x86_user_left",
+        "fos_x86_user_left:",
 
         ".global fos_x86_syscall_entry",
         "fos_x86_syscall_entry:",
         "swapgs",
+        ".global fos_x86_syscall_swapped",
+        "fos_x86_syscall_swapped:",
         "mov gs:[{trap} + {t_sp}], rsp",
         "mov rsp, gs:[{kernel_rsp}]",
         "mov gs:[{trap} + {t_pc}], rcx",
@@ -832,6 +842,16 @@ mod user_stubs {
         "5: ud2",
         "6: ud2",
         "7: ud2",
+        // The program that is interrupted while NMIs come (`fos-n1sn`).
+        ".global fos_x86_task_calls",
+        "fos_x86_task_calls:",
+        "mov ecx, 8",
+        "2: dec ecx",
+        "jnz 2b",
+        "syscall",
+        ".global fos_x86_task_called",
+        "fos_x86_task_called:",
+        "ud2",
         ".balign {task_words}, 0xcc",
         ".global fos_x86_task_words",
         "fos_x86_task_words:",
@@ -1004,6 +1024,8 @@ unsafe extern "C" {
     static fos_x86_tasks: u8;
     static fos_x86_task_failed: u8;
     static fos_x86_task_words: u8;
+    static fos_x86_task_calls: u8;
+    static fos_x86_task_called: u8;
     fn fos_x86_bp_stub();
     fn fos_x86_pf_stub();
     fn fos_x86_timer_stub();
@@ -1295,10 +1317,11 @@ struct GdtPointer {
 }
 
 /// Replace this processor's GDT with that of its block, `cpu`, and its TSS,
-/// with the fault stacks that end at `faults`, then program SYSCALL. An IDT
-/// must follow: every gate names the kernel code selector.
+/// with the fault stacks that end at `faults` and its own `nmi` area, then
+/// program SYSCALL. An IDT must follow: every gate names the kernel code
+/// selector.
 #[allow(unsafe_code)]
-fn install_user_cpu(cpu: &'static UserCpu, faults: [u64; 2]) {
+fn install_user_cpu(cpu: &'static UserCpu, faults: [u64; 2], nmi: &'static NmiArea) {
     // SAFETY: Each processor does this once per start, with IRQs masked and
     // before it runs ring 3, for the one block it owns. The block lives
     // forever and stays mapped RW+NX. The far return reloads CS from the new
@@ -1307,6 +1330,7 @@ fn install_user_cpu(cpu: &'static UserCpu, faults: [u64; 2]) {
     unsafe {
         *cpu.tss.get() = Tss::new();
         init_tss_ists(&mut *cpu.tss.get(), faults);
+        let _ = (*cpu.tss.get()).set_ist(NMI_IST, nmi.landing());
         *cpu.gdt.get() = user::gdt(cpu.tss.get() as u64);
         let ptr = GdtPointer {
             limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
@@ -1358,7 +1382,11 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
         asm!("cli", options(nomem, nostack));
     }
     let top = |stack: &BootCell<AlignedPage>| stack.get() as u64 + 4096;
-    install_user_cpu(&USER_CPUS[0], [top(&IST_DB_STACK), top(&IST_DF_STACK)]);
+    install_user_cpu(
+        &USER_CPUS[0],
+        [top(&IST_DB_STACK), top(&IST_DF_STACK)],
+        &NMI_AREAS[0],
+    );
     install_idt()?;
 
     // 2. Enable EFER.NXE (bit 11) BEFORE loading PTEs with bit 63 (NO_EXECUTE) set!
@@ -1544,6 +1572,7 @@ fn install_idt() -> Result<(), &'static str> {
         for (vector, stub, ist) in [
             (0, fos_x86_fault0 as *const (), 0),
             (1, fos_x86_fault1 as *const (), 1),
+            (VECTOR_NMI, fos_x86_nmi_stub as *const (), NMI_IST as u8),
             (7, fos_x86_fault7 as *const (), 0), (8, fos_x86_fault8 as *const (), 2),
             (11, fos_x86_fault11 as *const (), 0),
             (12, fos_x86_fault12 as *const (), 0),
@@ -2376,16 +2405,28 @@ fn enter_user(step: UserStep, boot_file: bool) -> Result<UserStop, &'static str>
 /// encoding order, and the rest of the program's state from `thread`, which
 /// holds what the program left there afterwards. Return the trap that ended
 /// the entry. DS, ES, FS and GS hold null selectors at every return to it.
-#[allow(unsafe_code)]
 fn enter_ring3(
     cpu: &'static UserCpu,
     plan: user::EntryPlan,
     regs: &[u64; 16],
     thread: &mut user::ThreadState,
 ) -> UserTrap {
+    enter_ring3_with_gs(cpu, plan, regs, thread, 0)
+}
+
+/// [`enter_ring3`] with a GS base other than zero, which only a probe gives a
+/// program. It is a canonical address.
+#[allow(unsafe_code)]
+fn enter_ring3_with_gs(
+    cpu: &'static UserCpu,
+    plan: user::EntryPlan,
+    regs: &[u64; 16],
+    thread: &mut user::ThreadState,
+    gs_base: u64,
+) -> UserTrap {
     // `ThreadState::set_fs_base` took only lower-half canonical addresses.
     wrmsr(MSR_IA32_FS_BASE, thread.fs_base());
-    wrmsr(MSR_IA32_GS_BASE, 0);
+    wrmsr(MSR_IA32_GS_BASE, gs_base);
     // Only a program with watchpoints pays for them, before and after.
     let watched = thread.watch().active_mask != 0;
     if watched {
@@ -4827,10 +4868,18 @@ impl ProbeCpu for ProbeSide {
         // Nobody else has it: the turn before is over on every processor.
         PROBE_TASKS[task].with(run).unwrap_or(Some(TaskLoss::Trap))
     }
+
+    fn interrupt(&mut self, id: u32, victim: u32) -> bool {
+        interrupt_probe(id, victim)
+    }
 }
 
 impl ProbeOwner for ProbeSide {
     const REPLACES_LIVE: bool = true;
+
+    fn interrupts(&self) -> bool {
+        NMI_COUNT.load(Ordering::Relaxed) > 0
+    }
 
     #[allow(unsafe_code)]
     fn map(&mut self, page: ProbePage) -> bool {
@@ -4876,6 +4925,7 @@ impl ProbeOwner for ProbeSide {
 /// translation or stale instructions, on one `FOS_MMU:probe` line.
 #[inline(never)]
 fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+    NMI_COUNT.store(cfg.probe_nmi, Ordering::Relaxed);
     let report = PROBE_GATE.run(&mut ProbeSide, others as u32, PROBE_LEAD_TURNS);
     let mut line = MarkerBuf::new();
     if crate::markers::is_valid_attempt(cfg.attempt)
@@ -4901,6 +4951,7 @@ fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
     {
         com1_write_str(line.as_str());
     }
+    emit_nmi_probe(cfg);
 }
 
 /// One of the two tasks, and whether a processor has it.
@@ -5061,10 +5112,13 @@ static AP_STACKS: AtomicU64 = AtomicU64::new(0);
 /// common IDT, and a local APIC that delivers its timer, at the same rate.
 fn prepare_secondary(slot: usize) {
     let stacks = AP_STACKS.load(Ordering::Acquire);
-    let Some(cpu) = USER_CPUS.get(slot + 1).filter(|_| stacks != 0) else {
+    let (Some(cpu), Some(nmi)) = (USER_CPUS.get(slot + 1), NMI_AREAS.get(slot + 1)) else {
         return;
     };
-    install_user_cpu(cpu, smp::ApPlan::fault_stacks(stacks, slot));
+    if stacks == 0 {
+        return;
+    }
+    install_user_cpu(cpu, smp::ApPlan::fault_stacks(stacks, slot), nmi);
     load_idt();
     wrmsr(MSR_X2APIC_TPR, 0);
     wrmsr(MSR_X2APIC_SVR, 0x100 | VECTOR_SPURIOUS as u64);
@@ -5089,4 +5143,590 @@ fn user_cpu() -> Option<&'static UserCpu> {
     let at = rdmsr(MSR_IA32_KERNEL_GS_BASE).checked_sub(USER_CPUS.as_ptr() as u64)? as usize;
     let size = core::mem::size_of::<UserCpu>();
     USER_CPUS.get(at / size).filter(|_| at.is_multiple_of(size))
+}
+
+use crate::nmi::{self, NmiFault, NmiFrame, NmiPlace, NmiReport, NmiWindows, Pauses, WATCHDOGS};
+use core::sync::atomic::AtomicU32;
+use fos_frame_api::trap::CodeRange;
+
+/// The interrupt stack of NMIs, after those of `#DB` and `#DF`.
+const NMI_IST: usize = 3;
+/// An NMI to one processor: asserted, physical.
+const ICR_NMI: u64 = 0x4400;
+const NMI_STACK_BYTES: usize = 4096 - 4 * 8;
+
+/// Where one processor takes its NMIs (`fos-n1sn`). The CPU pushes every frame
+/// to the end of `stack`, the landing. The stub moves it to the place below
+/// and runs the handler on the rest, so an NMI that comes while another is
+/// handled has the landing to itself. The words behind the landing are the
+/// stub's, which finds them from RSP alone.
+#[repr(C, align(4096))]
+struct NmiArea {
+    stack: UnsafeCell<[u8; NMI_STACK_BYTES]>,
+    /// Set while the moved frame is in use.
+    latch: AtomicU64,
+    /// Set by an NMI that found it so. The handler then runs once more.
+    pending: AtomicU64,
+    /// How many NMIs came between the stub's last look at `pending` and its
+    /// end, where they go on with the frame of the one they interrupted.
+    last: AtomicU64,
+}
+
+// SAFETY: Only the processor that the area belongs to uses its stack, through
+// the CPU's pushes and the stub. No Rust reference ever covers the stack.
+#[allow(unsafe_code)]
+unsafe impl Sync for NmiArea {}
+
+/// One for each of [`USER_CPUS`], in the same order.
+static NMI_AREAS: [NmiArea; 1 + smp::MAX_APS] = [const {
+    NmiArea {
+        stack: UnsafeCell::new([0; NMI_STACK_BYTES]),
+        latch: AtomicU64::new(0),
+        pending: AtomicU64::new(0),
+        last: AtomicU64::new(0),
+    }
+}; 1 + smp::MAX_APS];
+
+impl NmiArea {
+    /// The end of the landing, for the TSS.
+    fn landing(&self) -> u64 {
+        core::ptr::from_ref(&self.latch) as u64
+    }
+}
+
+// SAFETY: Entered only by the CPU, through the interrupt gate of vector 2, at
+// the end of this processor's `NmiArea::stack`, which is 16-byte aligned. It
+// uses no GS base and no other stack. NMIs stay blocked until an IRETQ, and
+// before the first one the frame and the three scratch registers have moved
+// off the landing. One that comes later finds the latch set and only notes
+// itself. After the last look at `pending` nobody would see the note, and once
+// the latch is clear a new NMI would write over the frame that is still needed:
+// so one that interrupts that part, known by its RIP and a kernel CS, goes on
+// with the frame there. All other registers are the interrupted code's again
+// by then. The handler gets the moved frame, 16-byte aligned. The probe's
+// copy sets AC only while it reads the page of the tasks, which is mapped, and
+// swaps GS twice. The component runs on a stack of its own, and its caller's
+// callee-saved registers wait on the caller's, which the handler makes the
+// abandoned component return to.
+#[allow(unsafe_code)]
+mod nmi_stubs {
+    use super::{NMI_STACK_BYTES, NmiArea, fos_x86_nmi_handler};
+    use core::arch::global_asm;
+    use core::mem::offset_of;
+
+    const FRAME: usize = core::mem::size_of::<crate::nmi::NmiFrame>();
+
+    global_asm!(
+        ".text",
+        ".global fos_x86_nmi_stub",
+        "fos_x86_nmi_stub:",
+        "cld",
+        ".if {keep_ac} == 0",
+        "clac",
+        ".endif",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "test byte ptr [rsp + {cs}], 3",
+        "jnz 2f",
+        "mov rax, [rsp + {rip}]",
+        "lea rcx, [rip + fos_x86_nmi_last]",
+        "cmp rax, rcx",
+        "jb 2f",
+        "lea rcx, [rip + fos_x86_nmi_gone]",
+        "cmp rax, rcx",
+        "jae 2f",
+        "inc qword ptr [rsp + {frame} + {last}]",
+        ".if {forget_last} == 0",
+        "mov qword ptr [rsp + {frame} + {latch}], 1",
+        "sub rsp, {frame}",
+        "jmp 3f",
+        ".endif",
+        "2:",
+        "cmp qword ptr [rsp + {frame} + {latch}], 0",
+        "jne 4f",
+        "mov qword ptr [rsp + {frame} + {latch}], 1",
+        ".irp at,0,8,16,24,32,40,48,56",
+        "mov rax, [rsp + \\at]",
+        "mov [rsp + \\at - {frame}], rax",
+        ".endr",
+        "sub rsp, {frame}",
+        "3:",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "lea rdi, [rsp + 48]",
+        "call {handler}",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        ".global fos_x86_nmi_last",
+        "fos_x86_nmi_last:",
+        "cmp qword ptr [rsp + 2 * {frame} - {rip} + {pending}], 0",
+        "jne 5f",
+        "mov qword ptr [rsp + 2 * {frame} - {rip} + {latch}], 0",
+        "iretq",
+        ".global fos_x86_nmi_gone",
+        "fos_x86_nmi_gone:",
+        "5:",
+        "sub rsp, {rip}",
+        "jmp 3b",
+        "4:",
+        "mov qword ptr [rsp + {frame} + {pending}], 1",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "iretq",
+
+        // Add up the RSI words at RDI twice, into RAX and RDX, with AC set.
+        // The second time GS is swapped.
+        ".global fos_x86_nmi_copies",
+        "fos_x86_nmi_copies:",
+        "xor eax, eax",
+        "xor edx, edx",
+        "xor ecx, ecx",
+        "stac",
+        ".global fos_x86_nmi_copy",
+        "fos_x86_nmi_copy:",
+        "2: add rax, [rdi + rcx * 8]",
+        "rol rax, 7",
+        "inc rcx",
+        "cmp rcx, rsi",
+        "jb 2b",
+        "xor ecx, ecx",
+        "swapgs",
+        ".global fos_x86_nmi_copy_swapped",
+        "fos_x86_nmi_copy_swapped:",
+        "2: add rdx, [rdi + rcx * 8]",
+        "rol rdx, 7",
+        "inc rcx",
+        "cmp rcx, rsi",
+        "jb 2b",
+        "swapgs",
+        ".global fos_x86_nmi_copied",
+        "fos_x86_nmi_copied:",
+        "clac",
+        "ret",
+
+        // Leave the caller's stack at [RDI], move to the one that ends at RSI
+        // and count at [RDX] for ever.
+        ".global fos_x86_component_enter",
+        "fos_x86_component_enter:",
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov [rdi], rsp",
+        "mov rsp, rsi",
+        ".irp r,rbx,rbp,r12,r13,r14,r15",
+        "mov \\r, rsi",
+        ".endr",
+        ".global fos_x86_component_hangs",
+        "fos_x86_component_hangs:",
+        "inc qword ptr [rdx]",
+        "pause",
+        "jmp fos_x86_component_hangs",
+        ".global fos_x86_component_end",
+        "fos_x86_component_end:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "ret",
+
+        keep_ac = const cfg!(feature = "lab-nmi-keep-ac") as u8,
+        forget_last = const cfg!(feature = "lab-nmi-forget-last") as u8,
+        frame = const FRAME,
+        rip = const offset_of!(crate::nmi::NmiFrame, rip),
+        cs = const offset_of!(crate::nmi::NmiFrame, cs),
+        latch = const offset_of!(NmiArea, latch) - NMI_STACK_BYTES,
+        pending = const offset_of!(NmiArea, pending) - NMI_STACK_BYTES,
+        last = const offset_of!(NmiArea, last) - NMI_STACK_BYTES,
+        handler = sym fos_x86_nmi_handler,
+    );
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn fos_x86_nmi_stub();
+    static fos_x86_user_leave: u8;
+    static fos_x86_user_left: u8;
+    static fos_x86_syscall_swapped: u8;
+    static fos_x86_nmi_copy: u8;
+    static fos_x86_nmi_copy_swapped: u8;
+    static fos_x86_nmi_copied: u8;
+    static fos_x86_component_hangs: u8;
+    static fos_x86_component_end: u8;
+    fn fos_x86_nmi_copies();
+    fn fos_x86_component_enter();
+}
+
+/// The ranges of the linked image that [`NmiWindows`] is about.
+fn nmi_windows() -> NmiWindows {
+    let range = |start: *const u8, end: *const u8| CodeRange {
+        start: start as u64,
+        end: end as u64,
+    };
+    let swapped = &raw const fos_x86_syscall_swapped;
+    NmiWindows {
+        entry: range(fos_x86_syscall_entry as *const u8, swapped),
+        swapped: range(swapped, fos_x86_user_resume as *const u8),
+        leave: range(&raw const fos_x86_user_leave, &raw const fos_x86_user_left),
+        copy: range(
+            &raw const fos_x86_nmi_copy,
+            &raw const fos_x86_nmi_copy_swapped,
+        ),
+        copy_swapped: range(
+            &raw const fos_x86_nmi_copy_swapped,
+            &raw const fos_x86_nmi_copied,
+        ),
+    }
+}
+
+/// How many NMIs the probe sends each of its processors.
+static NMI_COUNT: AtomicU32 = AtomicU32::new(0);
+/// A program can leave any address in its GS base, also that of another
+/// processor's block. This one's processor does not run the probe.
+static NMI_DECOY: &UserCpu = &USER_CPUS[smp::MAX_APS];
+/// How long a component may run before the probe's watchdog ends it.
+const WATCHDOG_TURNS: u32 = 10_000;
+
+/// One of the first two processors while the other sends it NMIs.
+struct NmiProbe {
+    /// The place of its block in [`USER_CPUS`], plus one, while it is ready
+    /// for them, and its APIC ID.
+    block: AtomicU32,
+    apic: AtomicU32,
+    sent: AtomicU32,
+    taken: AtomicU32,
+    places: [AtomicU32; NmiPlace::ALL.len()],
+    nested: AtomicU32,
+    last: AtomicU32,
+    /// The first [`NmiFault`], or zero.
+    fault: AtomicU32,
+    /// Set when no more come but the watchdog's.
+    finished: AtomicBool,
+    /// What each hung component counts, and where its caller waits.
+    beats: [AtomicU64; WATCHDOGS as usize],
+    caller: AtomicU64,
+    /// Set for the NMI that is to end the component, and how many have.
+    abandon: AtomicBool,
+    abandoned: AtomicU32,
+}
+
+static NMI_PROBES: [NmiProbe; 2] = [const {
+    NmiProbe {
+        block: AtomicU32::new(0),
+        apic: AtomicU32::new(0),
+        sent: AtomicU32::new(0),
+        taken: AtomicU32::new(0),
+        places: [const { AtomicU32::new(0) }; NmiPlace::ALL.len()],
+        nested: AtomicU32::new(0),
+        last: AtomicU32::new(0),
+        fault: AtomicU32::new(0),
+        finished: AtomicBool::new(false),
+        beats: [const { AtomicU64::new(0) }; WATCHDOGS as usize],
+        caller: AtomicU64::new(0),
+        abandon: AtomicBool::new(false),
+        abandoned: AtomicU32::new(0),
+    }
+}; 2];
+
+static COMPONENT_STACK: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
+
+/// What every NMI runs, on this processor's [`NmiArea`]. Nobody but the probe
+/// sends any, so another one ends the boot. The screen may be what it
+/// interrupted, so that goes to the serial port alone.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "sysv64" fn fos_x86_nmi_handler(frame: *mut NmiFrame) {
+    let flags: u64;
+    // SAFETY: Reads the flags over one word of this stack.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
+    let size = core::mem::size_of::<NmiArea>();
+    let at = (frame as usize).wrapping_sub(NMI_AREAS.as_ptr() as usize) / size;
+    let probe =
+        (NMI_PROBES.iter()).find(|probe| probe.block.load(Ordering::Acquire) == at as u32 + 1);
+    if let (Some(probe), Some(area), Some(cpu)) = (probe, NMI_AREAS.get(at), USER_CPUS.get(at)) {
+        // SAFETY: The stub passes the moved frame, which it reads again only
+        // after this returns. An NMI that comes meanwhile leaves it alone.
+        probe.interrupted(area, cpu, unsafe { &mut *frame }, flags);
+        return;
+    }
+    for byte in "FOS_BOOT:trap arch=x86_64 attempt=unhandled reason=unexpected_nmi fail\n".bytes() {
+        com1_write_byte(byte);
+    }
+    poweroff_qemu();
+}
+
+impl NmiProbe {
+    fn fail(&self, fault: NmiFault) {
+        // Only the first is kept.
+        let _ = (self.fault).compare_exchange(0, fault as u32, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    fn sound(&self) -> bool {
+        self.fault.load(Ordering::Acquire) == 0
+    }
+
+    /// The handler's part.
+    fn interrupted(&self, area: &NmiArea, cpu: &UserCpu, frame: &mut NmiFrame, flags: u64) {
+        let windows = nmi_windows();
+        let place = windows.place(frame);
+        if flags & nmi::CLEARED != 0 {
+            self.fail(NmiFault::Flags);
+        }
+        let (live, saved) = (rdmsr(MSR_IA32_GS_BASE), rdmsr(MSR_IA32_KERNEL_GS_BASE));
+        let [block, decoy] = [cpu, NMI_DECOY].map(|cpu| core::ptr::from_ref(cpu) as u64);
+        if !place.has_bases(live, saved, block, decoy) {
+            self.fail(NmiFault::GsBase);
+        }
+        self.places[place as usize].fetch_add(1, Ordering::Relaxed);
+        if area.pending.swap(0, Ordering::AcqRel) != 0 {
+            self.nested.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last
+            .store(area.last.load(Ordering::Relaxed) as u32, Ordering::Relaxed);
+        frame.rflags = windows.flags(frame);
+        self.end_component(frame);
+        let taken = self.taken.load(Ordering::Relaxed) + 1;
+        // Every second one takes a breakpoint, whose IRETQ lets NMIs in again,
+        // and then stays for a while.
+        let open = taken.is_multiple_of(2);
+        if open {
+            trigger_breakpoint();
+        }
+        self.taken.store(taken, Ordering::Release);
+        if open {
+            pause_for(Pauses::new(taken.wrapping_mul(0x9E37_79B9)).turns());
+        }
+    }
+
+    /// Have a hung component go back to its caller instead of where it was, if
+    /// the watchdog says so (`fos-yr6x`): the frame is the only thing that
+    /// changes, and the stub leaves by the same IRETQ as ever.
+    fn end_component(&self, frame: &mut NmiFrame) {
+        let end = &raw const fos_x86_component_end as u64;
+        let hangs = CodeRange {
+            start: &raw const fos_x86_component_hangs as u64,
+            end,
+        };
+        if frame.cs & 3 != 0
+            || !hangs.contains(frame.rip)
+            || !self.abandon.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        frame.rip = end;
+        frame.rsp = self.caller.load(Ordering::Acquire);
+        frame.rflags = 0x2;
+        self.abandoned.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The interrupted processor's part: enter ring 3 and copy from a
+    /// program's page, over and over, until no more NMIs come, then run
+    /// components that hang.
+    fn suffer(&self) -> bool {
+        let block = user_cpu().and_then(|cpu| {
+            let at = USER_CPUS
+                .iter()
+                .position(|other| core::ptr::eq(other, cpu))?;
+            Some((cpu, at as u32 + 1))
+        });
+        let task =
+            |label: *const u8| TaskState::PAGE + (label as u64 - &raw const fos_x86_tasks as u64);
+        let (pc, after) = (
+            task(&raw const fos_x86_task_calls),
+            task(&raw const fos_x86_task_called),
+        );
+        let words = TaskState::PAGE + TaskState::WORDS;
+        // Nothing is mapped there.
+        let sp = TaskState::PAGE + 0x2000;
+        let plans = [false, true].map(|sysret| nmi::call_plan(pc, sp, sysret));
+        let (Some((cpu, block)), [Some(by_iretq), Some(by_sysret)]) = (block, plans) else {
+            self.fail(NmiFault::Trap);
+            return false;
+        };
+        let undisturbed = sum_twice(words);
+        if undisturbed.0 != undisturbed.1 || undisturbed.0 == 0 {
+            self.fail(NmiFault::Copy);
+        }
+        self.apic
+            .store(rdmsr(MSR_X2APIC_ID) as u32, Ordering::Relaxed);
+        self.block.store(block, Ordering::Release);
+        let mut thread = user::ThreadState::FRESH;
+        let mut round = 0;
+        while !self.finished.load(Ordering::Acquire) {
+            for plan in [by_iretq, by_sysret] {
+                let regs = nmi::call_regs(round);
+                let base = core::ptr::from_ref(NMI_DECOY) as u64;
+                let trap = enter_ring3_with_gs(cpu, plan, &regs, &mut thread, base);
+                if let Some(fault) = nmi::call_lost(&trap, &regs, sp, after) {
+                    self.fail(fault);
+                }
+                wrmsr(MSR_IA32_GS_BASE, base);
+                if sum_twice(words) != undisturbed {
+                    self.fail(NmiFault::Copy);
+                }
+                round += 1;
+            }
+        }
+        for beats in &self.beats {
+            if self.sound() && !run_component(&self.caller, beats) {
+                self.fail(NmiFault::Abandoned);
+            }
+        }
+        wrmsr(MSR_IA32_GS_BASE, 0);
+        // After a fault one may still be on its way.
+        if self.sound() {
+            self.block.store(0, Ordering::Release);
+        }
+        self.sound()
+    }
+
+    /// The other processor's part: `count` NMIs, each once the one before was
+    /// taken, then one for each component that does not come back.
+    fn send(&self, count: u32) -> bool {
+        if !wait_until(|| self.block.load(Ordering::Acquire) != 0) {
+            self.fail(NmiFault::Lost);
+        }
+        let mut pauses = Pauses::new(self.apic.load(Ordering::Relaxed));
+        for _ in 0..count {
+            if !self.sound() {
+                break;
+            }
+            pause_for(pauses.turns());
+            self.send_one();
+        }
+        self.finished.store(true, Ordering::Release);
+        for beats in &self.beats {
+            if !wait_until(|| beats.load(Ordering::Relaxed) != 0 || !self.sound()) {
+                self.fail(NmiFault::Lost);
+            }
+            if !self.sound() {
+                break;
+            }
+            pause_for(WATCHDOG_TURNS);
+            self.abandon.store(true, Ordering::Release);
+            self.send_one();
+        }
+        self.sound()
+    }
+
+    fn send_one(&self) {
+        let sent = self.sent.load(Ordering::Relaxed) + 1;
+        self.sent.store(sent, Ordering::Relaxed);
+        // x2APIC register writes do not order stores.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let apic = u64::from(self.apic.load(Ordering::Relaxed));
+        wrmsr(MSR_X2APIC_ICR, apic << 32 | ICR_NMI);
+        if !wait_until(|| self.taken.load(Ordering::Acquire) == sent) {
+            self.fail(NmiFault::Lost);
+        }
+    }
+
+    fn report(&self, cpu: u32) -> NmiReport {
+        let load = |word: &AtomicU32| word.load(Ordering::Acquire);
+        NmiReport {
+            cpu,
+            sent: load(&self.sent),
+            taken: load(&self.taken),
+            places: core::array::from_fn(|at| load(&self.places[at])),
+            nested: load(&self.nested),
+            last: load(&self.last),
+            fault: NmiFault::from_code(load(&self.fault)),
+            abandoned: load(&self.abandoned),
+        }
+    }
+}
+
+fn pause_for(turns: u32) {
+    for _ in 0..turns {
+        core::hint::spin_loop();
+    }
+}
+
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    (0..PROBE_LEAD_TURNS).any(|_| {
+        core::hint::spin_loop();
+        done()
+    })
+}
+
+/// What the words of the tasks' page add up to, before and after SWAPGS.
+#[allow(unsafe_code)]
+fn sum_twice(words: u64) -> (u64, u64) {
+    let (first, second): (u64, u64);
+    // SAFETY: The page of the tasks is mapped for ring 3 for the whole probe
+    // step, and AC is set only for these reads. GS is swapped twice, so both
+    // bases are back, and no Rust code runs in between.
+    unsafe {
+        asm!("call {copies}", copies = sym fos_x86_nmi_copies, in("rdi") words, in("rsi") 32_u64,
+            lateout("rax") first, lateout("rdx") second, out("rcx") _);
+    }
+    (first, second)
+}
+
+/// Run a component that hangs, until a watchdog's NMI brings this back. False
+/// if anything used the component's stack or the component goes on.
+#[allow(unsafe_code)]
+fn run_component(caller: &AtomicU64, beats: &AtomicU64) -> bool {
+    let stack = COMPONENT_STACK.get();
+    // SAFETY: The component gets this static stack, which nobody else has: the
+    // probe runs one at a time. It writes only its count and `caller`. The
+    // abandoned entry comes back through `fos_x86_component_end` on this
+    // stack, with the callee-saved registers as they were.
+    let untouched = unsafe {
+        asm!("call {enter}", enter = sym fos_x86_component_enter, in("rdi") caller.as_ptr(),
+            in("rsi") stack as u64 + 4096, in("rdx") beats.as_ptr(), clobber_abi("sysv64"));
+        (*stack).0.iter().all(|&byte| byte == 0)
+    };
+    let then = beats.load(Ordering::Relaxed);
+    pause_for(64);
+    untouched && beats.load(Ordering::Relaxed) == then
+}
+
+/// This processor's part in the NMI probe, by its number in the gate.
+fn interrupt_probe(id: u32, victim: u32) -> bool {
+    match NMI_PROBES.get(victim as usize) {
+        Some(probe) if id == victim => probe.suffer(),
+        Some(probe) if id == 1 - victim => probe.send(NMI_COUNT.load(Ordering::Relaxed)),
+        _ => true,
+    }
+}
+
+/// `FRM.08` (`fos-n1sn`, `fos-yr6x`): whether the first two processors took
+/// every NMI wherever it came, one `FOS_TRAP:nmi` line for each.
+#[inline(never)]
+fn emit_nmi_probe(cfg: &HandoffConfig<'_>) {
+    if cfg.probe_nmi == 0 || !crate::markers::is_valid_attempt(cfg.attempt) {
+        return;
+    }
+    let ranges = if nmi_windows().valid() { "ok" } else { "fail" };
+    for cpu in [1, 0] {
+        let mut line = MarkerBuf::new();
+        if writeln!(
+            line,
+            "FOS_TRAP:nmi arch=x86_64 attempt={} ranges={ranges} {}",
+            cfg.attempt,
+            NMI_PROBES[cpu].report(cpu as u32)
+        )
+        .is_ok()
+        {
+            com1_write_str(line.as_str());
+        }
+    }
 }

@@ -13,6 +13,10 @@ lab-clock-skew = []
 lab-clock-unlocked = []
 # Dedicated FRM.05 stale-translation negative control (fos-zyju8). Never enable on a normal guest.
 lab-probe-no-invalidate = []
+# Dedicated FRM.08 NMI negative controls (fos-n1sn): the entry stub leaves AC
+# set, or takes an NMI in its last instructions for a new one.
+lab-nmi-keep-ac = []
+lab-nmi-forget-last = []
 
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }

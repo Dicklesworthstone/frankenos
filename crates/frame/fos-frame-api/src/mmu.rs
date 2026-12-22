@@ -1662,6 +1662,12 @@ pub trait ProbeCpu {
     /// Run this processor's task of `turn`, if any, in user mode until its
     /// time is up (`fos-zpsb`), and return what it had lost.
     fn task(&mut self, turn: TaskTurn) -> Option<TaskLoss>;
+    /// This processor's part, as number `id`, while `victim` is interrupted
+    /// where nothing masks it (`fos-n1sn`). False if it saw something wrong.
+    fn interrupt(&mut self, id: u32, victim: u32) -> bool {
+        let _ = (id, victim);
+        true
+    }
     /// One turn of a wait.
     fn relax(&mut self) {
         core::hint::spin_loop();
@@ -1682,6 +1688,10 @@ pub trait ProbeOwner: ProbeCpu {
     fn write_code(&mut self, value: u32);
     /// Make the code written last what any processor fetches next.
     fn publish_code(&mut self);
+    /// Whether to go on to [`ProbeCpu::interrupt`] after the tasks.
+    fn interrupts(&self) -> bool {
+        false
+    }
 }
 
 /// What the multi-CPU probe saw. Each count is of processors, the owner
@@ -1913,6 +1923,7 @@ enum ProbeStep {
     Synchronize = 4,
     End = 5,
     Task = 6,
+    Interrupt = 7,
 }
 
 /// The joined count's flag: the owner has begun, nobody joins any more.
@@ -1981,6 +1992,8 @@ impl ProbeGate {
                 let _ = (self.lost).compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed);
             }
             Some(lost.is_none())
+        } else if step == ProbeStep::Interrupt as u32 {
+            Some(cpu.interrupt(id, want))
         } else {
             None
         }
@@ -2046,6 +2059,9 @@ impl ProbeGate {
         report.retired = lead.probe(&mut report).is_some();
         if report.passed() {
             report.tasks.retired = lead.tasks(&mut report.tasks).is_some();
+        }
+        if report.tasks.passed() && lead.cpu.interrupts() {
+            lead.interrupts();
         }
         lead.begin(ProbeStep::End, 0);
         report
@@ -2135,6 +2151,23 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
             for &residue in C::RESIDUES {
                 let (_, lost) = self.migrate(2, Some(residue))?;
                 report.caught += u32::from(lost.is_some_and(|(_, loss)| loss == residue));
+            }
+        }
+        self.turn(ProbePage::Unmapped)
+    }
+
+    /// Have the first two processors interrupt each other, one after the other,
+    /// over the page of the tasks. What they saw is theirs to report. `None`
+    /// where a processor gave no answer or saw something wrong. The owner is
+    /// interrupted last, so that it can still say so.
+    fn interrupts(&mut self) -> Option<()> {
+        if self.joined == 0 {
+            return None;
+        }
+        self.turn(ProbePage::Tasks)?;
+        for victim in [1, 0] {
+            if self.all(ProbeStep::Interrupt, victim)? != self.joined + 1 {
+                return None;
             }
         }
         self.turn(ProbePage::Unmapped)
