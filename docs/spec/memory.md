@@ -119,7 +119,7 @@ Fixes the `NUC.09 G1` contract (`fos-hs0yo`: `fos-4izm`, `fos-unu8`, `fos-5njt`,
 * **Stale pager reply:** A reply whose `(object_id, object_gen, mount_gen)` disagrees with the live VMO or pending request returns `CacheError::StalePagerGeneration` without publishing any frame.
 * **Fault waiter cancellation:** Cancelling one waiter on a coalesced page fault leaves surviving waiters intact and never holds any cache lock across pager IPC.
 * **Truncate/revocation quarantine:** Truncated or revoked frames with `pin_count > 0` enter `QuarantinedPinned`, fail all new accesses with `CacheError::AccessFenced`, and cannot be reused until `pin_count` drops to zero (scrubbing `no_dump` frames before returning to the free list).
-* **Dirty-RAM saturation (§9.10):** Emergency reclaim executes solely over preallocated reserve writeback slots and preallocated S3-FIFO / free-frame storage with zero heap allocations (`AllocBudget::new(0)`), respecting per-zone dirty quotas and preserving `SealedAnonymous` frames.
+* **Dirty-RAM saturation (§9.10):** Emergency reclaim executes solely over preallocated reserve writeback slots and preallocated S3-FIFO / free-frame storage with zero heap allocations (`AllocBudget::new(0)`), respecting per-zone dirty quotas and preserving `SealedAnonymous` frames. It frees clean pages and stages dirty ones. A staged page stays dirty and its epoch is not durable until the pager reports a successful write; after a failure the page is kept and every holder sees `CacheError::StickyWritebackError`. While all progress depends on writes in flight, reclaim returns `CacheError::ReserveExhausted`.
 
 ### Lab scenarios (`fos-hpjh`)
 

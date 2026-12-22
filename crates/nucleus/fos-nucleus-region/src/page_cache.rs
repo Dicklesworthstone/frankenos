@@ -65,6 +65,7 @@ pub enum CacheError {
     PrefixNotYetDurable,
     StickyWritebackError,
     NoEvictableFrames,
+    /// Reclaim has to wait for writes that it has already started.
     ReserveExhausted,
     InvariantViolation(&'static str),
 }
@@ -291,30 +292,6 @@ pub enum WritebackOutcome {
     IoErrorSticky,
 }
 
-/// Preallocated emergency writeback slot for zero-allocation reclaim (`fos-fu4x`, `§9.10`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReserveWritebackSlot {
-    in_use: bool,
-    frame_id: usize,
-    vmo_id: VmoId,
-    page_index: u64,
-    frozen_dirty_gen: u64,
-    frozen_bytes: [u8; CACHE_PAGE_BYTES],
-}
-
-impl ReserveWritebackSlot {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            frame_id: 0,
-            vmo_id: VmoId(0),
-            page_index: 0,
-            frozen_dirty_gen: 0,
-            frozen_bytes: [0u8; CACHE_PAGE_BYTES],
-        }
-    }
-}
-
 fn remove_at<T: Copy>(v: &mut FallibleVec<T>, idx: usize) {
     let len = v.len();
     if idx >= len {
@@ -333,6 +310,7 @@ fn remove_at<T: Copy>(v: &mut FallibleVec<T>, idx: usize) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReclaimReport {
     pub frames_reclaimed: usize,
+    /// Dirty pages staged by this call. Each is reclaimable once its write has succeeded.
     pub reserve_slots_used: usize,
     pub sealed_anon_preserved: usize,
     pub heap_alloc_bytes: usize,
@@ -349,8 +327,8 @@ pub struct PageCacheRuntime {
     s3_small: FallibleVec<usize>,
     s3_main: FallibleVec<usize>,
     s3_ghost: FallibleVec<u64>,
-    /// Preallocated emergency writeback descriptors (`fos-fu4x`: zero alloc under saturation!).
-    reserve_wb: FallibleVec<ReserveWritebackSlot>,
+    /// Preallocated slots for the writes that reclaim starts (`fos-fu4x`); a completed one is free.
+    reserve_wb: FallibleVec<WritebackOp>,
     zones: FallibleVec<ZoneAccount>,
     mounts: FallibleVec<MountRecord>,
     vmos: FallibleVec<MemoryObject>,
@@ -398,9 +376,18 @@ impl PageCacheRuntime {
             .map_err(|_| CacheError::OutOfMemory)?;
         let mut reserve_wb = FallibleVec::try_with_capacity(reserve_wb_slots, budget)
             .map_err(|_| CacheError::OutOfMemory)?;
-        for _ in 0..reserve_wb_slots {
+        for slot in 0..reserve_wb_slots {
+            let free = WritebackOp {
+                id: WritebackId(slot),
+                vmo_id: VmoId(0),
+                frame_id: 0,
+                page_index: 0,
+                frozen_dirty_gen: 0,
+                frozen_bytes: [0; CACHE_PAGE_BYTES],
+                completed: true,
+            };
             reserve_wb
-                .try_push(ReserveWritebackSlot::empty(), budget)
+                .try_push(free, budget)
                 .map_err(|_| CacheError::OutOfMemory)?;
         }
         Ok(Self {
@@ -1440,10 +1427,39 @@ impl PageCacheRuntime {
         if let Some(wbm) = self.writebacks.get_mut(wb_id.0) {
             wbm.completed = true;
         }
+        Ok(self.finish_writeback(wb, io_ok))
+    }
+
+    /// `fos-fu4x`: The write that reclaim has staged in reserve slot `slot` for the pager.
+    pub fn staged_writeback(&self, slot: usize) -> Option<&WritebackOp> {
+        self.reserve_wb
+            .as_slice()
+            .get(slot)
+            .filter(|w| !w.completed)
+    }
+
+    /// `fos-fu4x`: The pager reports what became of the write in reserve slot `slot`, and the
+    /// slot is free again. As in `complete_writeback`, only a success makes the page clean.
+    pub fn complete_staged_writeback(
+        &mut self,
+        slot: usize,
+        io_ok: bool,
+    ) -> Result<WritebackOutcome, CacheError> {
+        let wb = *self
+            .staged_writeback(slot)
+            .ok_or(CacheError::InvalidWriteback)?;
+        if let Some(wbm) = self.reserve_wb.get_mut(slot) {
+            wbm.completed = true;
+        }
+        Ok(self.finish_writeback(wb, io_ok))
+    }
+
+    fn finish_writeback(&mut self, wb: WritebackOp, io_ok: bool) -> WritebackOutcome {
         let still_in_flight = self
             .writebacks
             .as_slice()
             .iter()
+            .chain(self.reserve_wb.as_slice())
             .any(|w| !w.completed && w.frame_id == wb.frame_id);
         if let Some(fm) = self.frames.get_mut(wb.frame_id) {
             fm.under_writeback = still_in_flight;
@@ -1463,7 +1479,7 @@ impl PageCacheRuntime {
             {
                 self.release_frame_to_free(wb.frame_id);
             }
-            return Ok(WritebackOutcome::IoErrorSticky);
+            return WritebackOutcome::IoErrorSticky;
         }
 
         let f = self.frames.as_slice()[wb.frame_id];
@@ -1471,13 +1487,13 @@ impl PageCacheRuntime {
             if f.pin_count == 0 && !f.under_writeback {
                 self.release_frame_to_free(wb.frame_id);
             }
-            return Ok(WritebackOutcome::Cleaned);
+            return WritebackOutcome::Cleaned;
         }
         if f.lifecycle != FrameLifecycle::Live
             || f.owner_vmo != Some(wb.vmo_id)
             || f.page_index != wb.page_index
         {
-            return Ok(WritebackOutcome::Cleaned);
+            return WritebackOutcome::Cleaned;
         }
 
         // Mark all epoch writes for `(vmo_id, page_index)` covered by `frozen_dirty_gen` as durable!
@@ -1494,7 +1510,7 @@ impl PageCacheRuntime {
         self.recompute_durable_prefix(wb.vmo_id);
         if f.dirty_gen > wb.frozen_dirty_gen {
             // Redirtied during stalled writeback -> preserve successor's dirty state & quota debt!
-            return Ok(WritebackOutcome::RedirtiedPreserved);
+            return WritebackOutcome::RedirtiedPreserved;
         }
         if f.dirty {
             if let Some(fm) = self.frames.get_mut(wb.frame_id) {
@@ -1513,7 +1529,7 @@ impl PageCacheRuntime {
                 mm.dirty_pages_charged = mm.dirty_pages_charged.saturating_sub(1);
             }
         }
-        Ok(WritebackOutcome::Cleaned)
+        WritebackOutcome::Cleaned
     }
 
     /// `fos-ivw8` + `fos-a5k7`: Request `fsync` up to `target_epoch` via `handle_id`.
@@ -1713,6 +1729,8 @@ impl PageCacheRuntime {
     /// Uses ONLY preallocated `reserve_wb` slots, preallocated S3-FIFO queues, and preallocated
     /// `free_frames` — guaranteed `0` heap bytes allocated even when `zero_budget` has `0` bytes
     /// remaining! NEVER evicts `SealedAnonymous` frames!
+    /// A dirty page is only staged here. The pager writes `staged_writeback`, reports the result
+    /// with `complete_staged_writeback`, and the next call reclaims the pages that are now clean.
     pub fn reclaim_under_pressure_zero_alloc(
         &mut self,
         target_free_frames: usize,
@@ -1778,51 +1796,44 @@ impl PageCacheRuntime {
             }
         }
 
-        // Pass 2: Drain dirty `PagerBacked` frames using ONLY preallocated `reserve_wb` slots!
+        // Pass 2: stage dirty `PagerBacked` frames in the preallocated slots. They stay dirty, and
+        // their epochs are not durable, until `complete_staged_writeback` reports a success.
+        let mut in_flight = self
+            .reserve_wb
+            .as_slice()
+            .iter()
+            .filter(|w| !w.completed)
+            .count();
         for fid in 0..self.total_frames {
-            if self.free_frames.len() >= target_free_frames {
+            if self.free_frames.len() + in_flight >= target_free_frames {
                 break;
             }
             let f = self.frames.as_slice()[fid];
             if !self.is_frame_reclaimable(&f) || !f.dirty {
                 continue;
             }
-            let Some(slot_idx) = self.reserve_wb.as_slice().iter().position(|s| !s.in_use) else {
+            let Some(slot) = self.reserve_wb.as_slice().iter().position(|w| w.completed) else {
                 break;
             };
             let Some(vid) = f.owner_vmo else {
                 continue;
             };
-            // Stage frozen writeback image in preallocated reserve slot (ZERO allocation!).
-            if let Some(slot) = self.reserve_wb.get_mut(slot_idx) {
-                *slot = ReserveWritebackSlot {
-                    in_use: true,
-                    frame_id: fid,
+            if let Some(wbm) = self.reserve_wb.get_mut(slot) {
+                *wbm = WritebackOp {
+                    id: WritebackId(slot),
                     vmo_id: vid,
+                    frame_id: fid,
                     page_index: f.page_index,
                     frozen_dirty_gen: f.dirty_gen,
                     frozen_bytes: f.bytes,
+                    completed: false,
                 };
             }
+            if let Some(fm) = self.frames.get_mut(fid) {
+                fm.under_writeback = true;
+            }
             reserve_used += 1;
-            // Mark covered epoch writes durable and advance durable prefix cleanly!
-            for i in 0..self.epoch_writes.len() {
-                let ew = self.epoch_writes.as_slice()[i];
-                if ew.vmo_id == vid
-                    && ew.page_index == f.page_index
-                    && ew.target_dirty_gen <= f.dirty_gen
-                    && let Some(ewm) = self.epoch_writes.get_mut(i)
-                {
-                    ewm.durable = true;
-                }
-            }
-            self.recompute_durable_prefix(vid);
-            // Release reserve slot & reclaim now-durable frame to preallocated `free_frames`!
-            if let Some(slot) = self.reserve_wb.get_mut(slot_idx) {
-                slot.in_use = false;
-            }
-            self.release_frame_to_free(fid);
-            reclaimed += 1;
+            in_flight += 1;
         }
 
         let sealed_anon_preserved = self
@@ -1843,8 +1854,12 @@ impl PageCacheRuntime {
                 "reclaim path allocated heap memory under zero-allocation constraint (§9.10)",
             ));
         }
-        if reclaimed == 0 && self.free_frames.len() < target_free_frames {
-            return Err(CacheError::NoEvictableFrames);
+        if reclaimed == 0 && reserve_used == 0 && self.free_frames.len() < target_free_frames {
+            return Err(if in_flight > 0 {
+                CacheError::ReserveExhausted
+            } else {
+                CacheError::NoEvictableFrames
+            });
         }
         Ok(ReclaimReport {
             frames_reclaimed: reclaimed,
@@ -1872,6 +1887,17 @@ impl PageCacheRuntime {
         let mut quar_cnt = 0usize;
         let mut free_state_cnt = 0usize;
         for f in self.frames.as_slice() {
+            let in_flight = self
+                .writebacks
+                .as_slice()
+                .iter()
+                .chain(self.reserve_wb.as_slice())
+                .any(|w| !w.completed && w.frame_id == f.frame_id);
+            if f.under_writeback != in_flight {
+                return Err(CacheError::InvariantViolation(
+                    "a frame and its writes in flight disagree (fos-fu4x)",
+                ));
+            }
             match f.lifecycle {
                 FrameLifecycle::Free => free_state_cnt += 1,
                 FrameLifecycle::Live => live_cnt += 1,

@@ -8154,23 +8154,41 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             }
             // Deny ALL heap allocations (`AllocBudget::fail_on(1)`) and drain dirty RAM via preallocated reserve!
             let mut zero_budget = AllocBudget::fail_on(1);
-            let rep = pc
+            let err = |e: CacheError| format!("{e:?}");
+            // The four slots take four dirty pages, and a second call has to wait for them.
+            let staged = pc
                 .reclaim_under_pressure_zero_alloc(5, &mut zero_budget)
-                .map_err(|e| format!("{e:?}"))?;
-            // Verify SealedAnonymous frame STILL intact & 5 dirty frames reclaimed with 0 heap allocations!
+                .map_err(err)?;
+            let when_full = pc.reclaim_under_pressure_zero_alloc(5, &mut zero_budget);
+            let sync_unwritten = pc.sync_via_handle(fh, 1);
+            // The pager writes them; the first write fails.
+            let mut written = Vec::new();
+            for slot in 0..4 {
+                let image = pc.staged_writeback(slot).ok_or("a slot holds no write")?;
+                written.push((image.page_index, image.frozen_bytes[0]));
+                pc.complete_staged_writeback(slot, slot != 0).map_err(err)?;
+            }
+            let sync_failed = pc.sync_via_handle(fh, 1);
+            let (_, kept) = pc.read_via_handle(fh, 0).map_err(err)?;
+            // The three clean pages go, the failed one and the fifth are written, then those go.
+            let second = pc
+                .reclaim_under_pressure_zero_alloc(5, &mut zero_budget)
+                .map_err(err)?;
+            for slot in 0..second.reserve_slots_used {
+                pc.complete_staged_writeback(slot, true).map_err(err)?;
+            }
+            let third = pc
+                .reclaim_under_pressure_zero_alloc(5, &mut zero_budget)
+                .map_err(err)?;
+            let sync_written = pc.sync_via_handle(fh, 5);
             let ro_sealed = pc
                 .open_handle(sealed_vmo, false, false, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let (_, sealed_bytes) = pc
                 .read_via_handle(ro_sealed, 0)
                 .map_err(|e| format!("{e:?}"))?;
-            if rep.frames_reclaimed != 5
-                || rep.heap_alloc_bytes != 0
-                || rep.sealed_anon_preserved != 1
-                || pc.free_frame_count() != 5
-                || &sealed_bytes[..20] != b"PRESERVE-SEALED-ANON"
-            {
-                return Err(format!("zero-alloc saturation reclaim failed: {rep:?}"));
+            if pc.free_frame_count() != 5 || &sealed_bytes[..20] != b"PRESERVE-SEALED-ANON" {
+                return Err(format!("zero-alloc saturation reclaim failed: {third:?}"));
             }
             // Attempting to reclaim the last (SealedAnonymous) frame MUST refuse with NoEvictableFrames!
             if pc.reclaim_under_pressure_zero_alloc(6, &mut zero_budget)
@@ -8179,9 +8197,15 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("reclaim evicted SealedAnonymous frame".into());
             }
             pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            let calls = [staged, second, third];
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-fu4x\",\"case\":\"{case_id}\",\"frames_reclaimed\":{},\"heap_alloc_bytes\":0,\"sealed_anon_preserved\":1}}",
-                rep.frames_reclaimed
+                "{{\"status\":\"passed\",\"unit\":\"fos-fu4x\",\"case\":\"{case_id}\",\"frames_reclaimed\":{:?},\"slots_used\":{:?},\"heap_alloc_bytes\":{},\"sealed_anon_preserved\":{},\"when_full\":\"{when_full:?}\",\"written\":\"{written:?}\",\"kept\":{},\"sync\":\"{:?}\"}}",
+                calls.map(|c| c.frames_reclaimed),
+                calls.map(|c| c.reserve_slots_used),
+                calls.iter().map(|c| c.heap_alloc_bytes).sum::<usize>(),
+                third.sealed_anon_preserved,
+                kept[0],
+                [sync_unwritten, sync_failed, sync_written],
             );
             Ok(())
         }

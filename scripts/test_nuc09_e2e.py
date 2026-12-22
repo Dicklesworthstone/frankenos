@@ -92,10 +92,17 @@ def check_unit_invariants(unit: str, p: dict[str, Any]) -> str | None:
         if not (p.get("quarantined") and p.get("scrubbed") and p.get("free_restored") == 8):
             return f"missing fos-ejlt invariants: {p}"
     elif unit == "fos-fu4x":
+        # Pages 0 to 4 hold 0xA0 to 0xA4. The first write of page 0 fails, so it has to be written again.
         if not (
-            p.get("frames_reclaimed") == 5
+            p.get("frames_reclaimed") == [0, 3, 2]
+            and p.get("slots_used") == [4, 2, 0]
             and p.get("heap_alloc_bytes") == 0
             and p.get("sealed_anon_preserved") == 1
+            and p.get("when_full") == "Err(ReserveExhausted)"
+            and p.get("written") == "[(0, 160), (1, 161), (2, 162), (3, 163)]"
+            and p.get("kept") == 0xA0
+            and p.get("sync")
+            == "[Err(PrefixNotYetDurable), Err(StickyWritebackError), Ok(5)]"
         ):
             return f"missing fos-fu4x invariants: {p}"
     return None
