@@ -356,6 +356,15 @@ owner = "FRM.11"
 entry = "rust:crates/lab/fos-frm11/tests/frm11_e2e.rs"
 
 [[scripts]]
+path = "scripts/test_frm12_e2e.py"
+disposition = "scheduled"
+owner = "FRM.12"
+cadence_days = 14
+last_pass_commit = "8b3c5ff1fc03d62cf3b595be0c21c34b11212578"
+last_pass_date = "2026-12-22"
+reason = "FRM.12 VMX/SVM/Arm EL2 virtualization extensions contract E2E; scheduled bi-weekly alongside Frame lanes (nested QEMU remains did-not-run)."
+
+[[scripts]]
 path = "scripts/test_frm14_e2e.py"
 disposition = "scheduled"
 owner = "FRM.14"

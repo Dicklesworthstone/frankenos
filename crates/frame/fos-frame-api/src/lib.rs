@@ -35,6 +35,9 @@
 //! - [`unwind`]: `FRM.16` two-way component stack pivot, NMI-visible ownership transitions,
 //!   allocation-free hold retirement (`fos-3ujm`), and separate user-only bounded unwind
 //!   table parser/walker (`fos-c288`).
+//! - [`virt`]: `FRM.12` save-state-coupled VM capabilities, default-deny CPUID/MSR/port
+//!   filtering, Arm EL2/VHE (`OQ-11`) exception-return isolation, synchronous second-stage
+//!   page-table/IRQ retirement, and VMX/SVM cross-CPU context migration.
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
@@ -49,6 +52,7 @@ pub mod smp;
 pub mod time;
 pub mod trap;
 pub mod unwind;
+pub mod virt;
 
 /// Provenance tag carried by backend-originated measurements and capabilities (§6.2).
 /// Evidence from one embedding is never reported as evidence from another (Doctrine C5).

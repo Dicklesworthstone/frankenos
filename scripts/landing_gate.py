@@ -899,6 +899,7 @@ ISOLATED = {
             "tests/frm04_frm08.rs": ("test", "frm04_frm08", "frm04_frm08"),
             "tests/frm05_frm17.rs": ("test", "frm05_frm17", "frm05_frm17"),
             "tests/frm09_iommu.rs": ("test", "frm09_iommu", "frm09_iommu"),
+            "tests/frm12_virt.rs": ("test", "frm12_virt", "frm12_virt"),
             "tests/frm14_power.rs": ("test", "frm14_power", "frm14_power"),
             "tests/frm16_unwind.rs": ("test", "frm16_unwind", "frm16_unwind"),
         },
@@ -957,6 +958,13 @@ ISOLATED = {
                 "fos_k5lp_synchronous_host_and_device_atc_invalidation_before_reuse",
                 "fos_mkj2_interrupt_remapping_three_families_sparse_ids_and_stale_vector_block",
                 "fos_pwgh_wedged_hardware_drain_timeout_retains_charged_quarantine_across_retries",
+            ],
+            "frm12_virt": [
+                "fos_n6iz_qualified_vm_capabilities_save_state_coupling_and_el2_gating",
+                "fos_dzz6_deny_masked_cpu_features_and_disallowed_msrs_preserving_host_state",
+                "fos_mh4p_arm_el2_entry_exception_return_and_cross_vcpu_isolation",
+                "fos_f5t6_retire_stale_stage2_translations_and_interrupt_bindings",
+                "fos_e4yk_save_migrate_and_restore_vmx_and_svm_contexts",
             ],
             "frm14_power": [
                 "fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions",
