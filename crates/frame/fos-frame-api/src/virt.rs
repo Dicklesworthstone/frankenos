@@ -97,15 +97,19 @@ impl VmFeature {
 
     /// True if this feature is architecturally valid on `arch`.
     pub const fn supported_on(self, arch: VirtArch) -> bool {
-        match (arch, self) {
-            (_, Self::NestedPaging | Self::DebugRegs | Self::PostedInterrupts) => true,
+        matches!(
+            (arch, self),
             (
+                _,
+                Self::NestedPaging | Self::DebugRegs | Self::PostedInterrupts
+            ) | (
                 VirtArch::AmdSvm | VirtArch::IntelVmx,
                 Self::XsaveAvx | Self::XsaveAvx512 | Self::Lbr | Self::CetShadowStack,
-            ) => true,
-            (VirtArch::ArmEl2Vhe | VirtArch::ArmEl1El2Stub, Self::ArmSve | Self::ArmPac) => true,
-            _ => false,
-        }
+            ) | (
+                VirtArch::ArmEl2Vhe | VirtArch::ArmEl1El2Stub,
+                Self::ArmSve | Self::ArmPac
+            )
+        )
     }
 }
 
@@ -1119,15 +1123,18 @@ impl VirtController {
         if cpu >= self.host.max_cpus {
             return Err(VirtError::TargetCpuOffline);
         }
-        let valid_kind = match (self.host.arch, kind) {
-            (VirtArch::IntelVmx, Stage2InvalidationKind::VmxInveptAndVpid) => true,
-            (VirtArch::AmdSvm, Stage2InvalidationKind::SvmAsidTlbControlOrRollover) => true,
-            (
-                VirtArch::ArmEl2Vhe | VirtArch::ArmEl1El2Stub,
-                Stage2InvalidationKind::ArmIpas2ThenVmalle1Is,
-            ) => true,
-            _ => false,
-        };
+        let valid_kind = matches!(
+            (self.host.arch, kind),
+            (VirtArch::IntelVmx, Stage2InvalidationKind::VmxInveptAndVpid)
+                | (
+                    VirtArch::AmdSvm,
+                    Stage2InvalidationKind::SvmAsidTlbControlOrRollover
+                )
+                | (
+                    VirtArch::ArmEl2Vhe | VirtArch::ArmEl1El2Stub,
+                    Stage2InvalidationKind::ArmIpas2ThenVmalle1Is,
+                )
+        );
         if !valid_kind {
             return Err(VirtError::InsufficientInvalidationScope);
         }
@@ -1174,14 +1181,15 @@ impl VirtController {
         running: bool,
         pending_irq: Option<u8>,
     ) -> Result<(), VirtError> {
-        if !matches!(self.host.arch, VirtArch::AmdSvm | VirtArch::IntelVmx) {
+        let arch = self.host.arch;
+        if !matches!(arch, VirtArch::AmdSvm | VirtArch::IntelVmx) {
             return Err(VirtError::WrongVirtArch);
         }
         let v = self.find_vcpu_mut(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
         v.x86_ctx = snapshot;
         v.running = running;
         v.pending_irq = pending_irq;
-        if self.host.arch == VirtArch::IntelVmx {
+        if arch == VirtArch::IntelVmx {
             v.vmcs_launched = true;
             v.vmx_vmclear_clean = false;
         } else {
