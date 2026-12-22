@@ -14,10 +14,10 @@ export const copy = (s: string) =>
 /** How a figure knows what it shows. */
 export type Evidence = "live" | "recorded" | "registry" | "design";
 const EVIDENCE: Record<Evidence, [text: string, title: string]> = {
-  live: ["Live", "Runs FrankenOS code in your browser, compiled to WebAssembly"],
+  live: ["Live", "Runs FrankenOS's own code in your browser, compiled to WebAssembly"],
   recorded: ["Recorded", "Copied from a run of the kernel in QEMU"],
   registry: ["From source", "Counted in the repository when this page was built"],
-  design: ["Design", "Describes the finished system, not what runs today"],
+  design: ["Design", "How version 1.0 works, from the published plan"],
 };
 export const evidence = (kind: Evidence, source?: string) =>
   `<span class="tags">${source ? `<code class="src">${escape(source)}</code>` : ""}<span class="evd evd-${kind}" title="${EVIDENCE[kind][1]}">${EVIDENCE[kind][0]}</span></span>`;
@@ -53,8 +53,8 @@ export interface Chapter {
   label: string;
   /** Its color, as #rrggbb. */
   hue: string;
-  /** The rendered object beside its title: media/art/<art>.webp. */
-  art: string;
+  /** The rendered object beside its title: media/art/<art>.webp. Without one, the first figure follows at once. */
+  art?: string;
   title: string;
   thesis: string;
   /** The numbers under its title. */
@@ -65,8 +65,8 @@ export interface Chapter {
 export const rgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(" ");
 const section = (s: Section) =>
   `<section class="sec" id="${s.id}" aria-labelledby="${s.id}-title"><div class="wrap"><header class="sec-head reveal"><div><p class="kick small"><span class="joint" aria-hidden="true"></span>${escape(s.eyebrow)}</p><h3 class="d3" id="${s.id}-title">${title(s.title)}</h3>${s.kicker ? `<p class="kicker">${copy(s.kicker)}</p>` : ""}</div>${s.more ? `<a class="more" href="${s.more[1]}">${escape(s.more[0])}${icon("right")}</a>` : ""}</header>${s.body}</div></section>`;
-export const chapter = (c: Chapter, i: number, art: string) =>
-  `<div class="chapter" data-chapter="${c.id}" style="--tone:${c.hue};--wash:${rgb(c.hue)}"><section class="opener" id="${c.id}" aria-labelledby="${c.id}-title"><span class="suture" aria-hidden="true"></span><div class="art" aria-hidden="true"><img src="${art}" alt="" width="1100" height="900" loading="lazy" decoding="async"></div><div class="wrap"><span class="numeral" aria-hidden="true">${String(i + 1).padStart(2, "0")}</span><div class="opener-copy reveal"><p class="kick"><span class="joint" aria-hidden="true"></span>${escape(c.label)}</p><h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>${c.facts ? `<dl class="figures">${c.facts.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${v}</dd></div>`).join("")}</dl>` : ""}${c.sections.length > 1 ? `<ul class="index">${c.sections.map((s) => `<li><a href="#${s.id}">${escape(s.eyebrow)}</a></li>`).join("")}</ul>` : ""}</div></div></section>${c.sections.map(section).join("")}</div>`;
+export const chapter = (c: Chapter, i: number, art?: string) =>
+  `<div class="chapter" data-chapter="${c.id}" style="--tone:${c.hue};--wash:${rgb(c.hue)}"><section class="opener${art ? "" : " plain"}" id="${c.id}" aria-labelledby="${c.id}-title"><span class="suture" aria-hidden="true"></span>${art ? `<div class="art" aria-hidden="true"><img src="${art}" alt="" width="1100" height="900" loading="lazy" decoding="async"></div>` : ""}<div class="wrap"><div class="opener-copy reveal"><p class="kick"><span class="no" aria-hidden="true">${String(i + 1).padStart(2, "0")}</span>${escape(c.label)}</p><h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>${c.facts ? `<dl class="figures">${c.facts.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${v}</dd></div>`).join("")}</dl>` : ""}${c.sections.length > 1 ? `<ul class="index">${c.sections.map((s) => `<li><a href="#${s.id}">${escape(s.eyebrow)}</a></li>`).join("")}</ul>` : ""}</div></div></section>${c.sections.map(section).join("")}</div>`;
 
 /** Three or four short facts in a row, each with a sign. */
 export const notes = (list: [glyph: Icon, heading: string, text: string][]) =>
@@ -81,11 +81,11 @@ export const seg = (name: string, label: string, options: [value: string, text: 
     .map(([v, text]) => `<button type="button" data-v="${v}" aria-pressed="${v === chosen}">${escape(text)}</button>`)
     .join("")}</div>`;
 
-/** Whether something runs in QEMU now, or the gate that has to show it. */
+/** Whether something runs now, or the milestone it belongs to. */
 export const due = (when: string) =>
   when.startsWith("G")
-    ? `<span class="due" title="Must pass from end to end at gate ${when}">due at ${when}</span>`
-    : `<span class="due now" title="Tested in the kernel that boots today">${escape(when)}</span>`;
+    ? `<span class="due" title="Part of milestone ${when}">${when}</span>`
+    : `<span class="due now" title="Runs on the kernel today">${escape(when)}</span>`;
 
 /** Data a figure reads from its own markup. */
 export const embed = (name: string, data: unknown) =>

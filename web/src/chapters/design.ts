@@ -1,9 +1,10 @@
-/** 02. The layers, the crates in them, and three operations traced through them. */
+/** 09. The layers, the crates in them, and three operations traced through them. */
 import { crates, packages, thirdParty, unsafeSites, type Crate } from "../facts";
 import { icon } from "../icons";
 import { escape } from "../layout";
 import { button, embed, figure, seg, type Chapter } from "../parts";
 import { ref } from "../plan";
+import { checks } from "./proof";
 
 const n = (v: number) => v.toLocaleString("en-US");
 const sum = (list: Crate[]) => list.reduce((a, c) => a + c.lines, 0);
@@ -18,8 +19,8 @@ interface Layer {
   hue: string;
 }
 const layers: Layer[] = [
-  { id: "zones", name: "Zones", what: "Where agents and Linux programs run. A zone sees only what it was given: no shared root, no list of everyone’s processes.", holds: ["agent", "dev", "net-facing", "operator", "microVM"], crates: [], state: "Design. Today one zone at a time boots in QEMU.", hue: "#f2ece4" },
-  { id: "services", name: "Services", what: "Everything with a policy, a protocol or a file format. Each is an ordinary process with a list of permissions, and restarts without a reboot.", holds: ["Warden policy", "Witness log", "Atlas queries", "Depot packages", "files", "network", "drivers"], crates: [...crates.services, ...crates.drivers], state: "Tested on an existing system. Not yet on the kernel.", hue: "#74e0c8" },
+  { id: "zones", name: "Zones", what: "Where agents and Linux programs run. A zone sees only what it was given: no shared root, no list of everyone’s processes.", holds: ["agent", "dev", "net-facing", "operator", "microVM"], crates: [], state: "One zone boots today. Many side by side come next.", hue: "#f2ece4" },
+  { id: "services", name: "Services", what: "Everything with a policy, a protocol or a file format. Each is an ordinary process with a list of permissions, and restarts without a reboot.", holds: ["Warden policy", "Witness log", "Atlas queries", "Depot packages", "files", "network", "drivers"], crates: [...crates.services, ...crates.drivers], state: "Running today on the system you have. Moving onto the kernel next.", hue: "#74e0c8" },
   { id: "nucleus", name: "Nucleus", what: "The kernel proper, in safe Rust. It holds the mechanisms that nothing may go around.", holds: ["regions", "budgets", "capabilities", "labels", "scheduler", "memory", "Graft"], crates: crates.nucleus, state: "Boots in QEMU on x86-64 and Arm64", hue: "#f4c25b" },
   { id: "frame", name: "Frame", what: "The only layer that touches raw memory and hardware. Every unsafe site in it has a row in a ledger, with the reason it is sound.", holds: ["boot", "page tables", "traps", "context switch", "interrupts", "timers", "PCI"], crates: crates.frame, state: "Boots in QEMU on x86-64 and Arm64", hue: "#ff6f52" },
 ];
@@ -103,12 +104,12 @@ const life = `<div class="life"><div class="life-top">${seg("trip", "Operation",
 
 export const design: Chapter = {
   id: "design",
-  nav: "Design",
+  nav: "Inside",
   label: "The machine",
-  hue: "#ffa05c",
+  hue: "#c8ea6a",
   art: "stack",
   title: "Unsafe code lives in *one layer*.",
-  thesis: "Hardware access is confined to Frame. The kernel above it is safe Rust, and anything with a policy or a file format runs outside the kernel.",
+  thesis: "Hardware access is confined to Frame. The kernel above it is safe Rust, checked step by step against a second implementation, and the boot image holds nobody else’s code.",
   facts: [
     [String(unsafeSites), "unsafe sites, all in Frame"],
     [n(sum(crates.frame) + sum(crates.nucleus)), "lines in Frame and Nucleus"],
@@ -120,7 +121,7 @@ export const design: Chapter = {
       eyebrow: "The layers",
       title: "Four layers, *pulled apart*.",
       more: ["The architecture in the plan", ref("5")],
-      body: figure({ name: "layers", todo: "Pick a layer to see what it holds and how big it is", kind: "registry", source: "crates/", body: stack, foot: "Line counts include tests. Moving the services onto the kernel is G2 work." }),
+      body: figure({ name: "layers", todo: "Pick a layer to see what it holds and how big it is", kind: "registry", source: "crates/", body: stack, foot: "Line counts include tests." }),
     },
     {
       id: "life",
@@ -129,5 +130,6 @@ export const design: Chapter = {
       more: ["Five operations, end to end", ref("5.8")],
       body: figure({ name: "life", todo: "Pick an operation and follow it across the system", kind: "design", source: "plan §5.8", body: life }),
     },
+    ...checks,
   ],
 };

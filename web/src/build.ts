@@ -1,7 +1,8 @@
 /** Builds the site into out/. `--index` also builds the search index. */
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { alt, cardOf, cards } from "./cards";
+import { calls } from "./facts";
 import { home, homeNav } from "./home";
 import { origin, shell, type Shell } from "./layout";
 import { bytes, definitions, entries, render, version } from "./plan";
@@ -31,6 +32,32 @@ if (!existsSync(wasmFile)) throw Error("The engine is not built: run `bun run en
 const wasm = readFileSync(wasmFile);
 const engine = `/assets/engine-${hash(wasm)}.wasm`;
 emit(engine, wasm);
+
+/* ---------- The machine and its disks ---------- */
+/** Puts a file under /assets/ with its hash in its name, and gives its address. */
+function keep(file: string, ext: string) {
+  const data = readFileSync(join(root, file));
+  const path = `/assets/${basename(file).split(".")[0]}-${hash(data)}.${ext}`;
+  emit(path, data);
+  return path;
+}
+const runner = await Bun.build({ entrypoints: [join(root, "src/client/guest-worker.ts")], target: "browser", format: "esm", minify: true });
+if (!runner.success) throw new AggregateError(runner.logs, "The machine's worker did not bundle");
+const runnerCode = await runner.outputs[0]!.text();
+const worker = `/assets/guest-worker-${hash(runnerCode)}.js`;
+emit(worker, runnerCode);
+const machine = {
+  wasm: keep("engine/fos-guest.wasm", "wasm"),
+  worker,
+  quakes: keep("data/quakes.csv", "csv"),
+  disks: Object.fromEntries(
+    ["console", "sqlite", "lua", "lab"].map((name) => [
+      name,
+      { ...JSON.parse(readFileSync(join(root, `engine/disks/${name}.json`), "utf8")), url: keep(`engine/disks/${name}.img.gz`, "bin") },
+    ]),
+  ),
+  calls: Object.fromEntries(calls.filter((c) => c.arm !== null).map((c) => [c.arm, c.name])),
+};
 
 /* ---------- Scripts ---------- */
 // Each module in src/figures/ runs the figure of the same name and loads when that figure comes near.
@@ -90,7 +117,7 @@ page({
   path: "/",
   share: share("home"),
   title: "FrankenOS · Let AI agents run unattended",
-  body: home(still),
+  body: `${home(still)}<script type="application/json" id="machine-manifest">${JSON.stringify(machine)}</script>`,
   nav: homeNav,
   head: `${js}<meta name="fos-engine" content="${engine}"><link rel="stylesheet" href="${asset("/home.css")}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,
 });

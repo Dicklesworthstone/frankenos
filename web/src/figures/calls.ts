@@ -1,4 +1,5 @@
 /** The Linux system calls the project catalogues, and which of them the kernel answers. */
+import { watchCalls } from "../client/machine";
 import type { Call } from "../facts";
 import { $, $$, embedded, esc } from "./lib";
 
@@ -23,7 +24,7 @@ export default function calls(root: HTMLElement) {
   }
   const describe = (c: Call) => {
     const numbers = [c.x86 !== null && `x86-64 ${c.x86}`, c.arm !== null && `Arm64 ${c.arm}`].filter(Boolean).join(", ");
-    return `<b>${esc(c.name)}</b> ${c.answered ? "is answered" : c.family === "Refused by design" ? "is refused by design" : "isn’t implemented yet"}${numbers ? ` <small>${numbers}</small>` : ""}`;
+    return `<b>${esc(c.name)}</b> ${c.answered ? "is answered" : c.family === "Refused by design" ? "is refused by design" : "has no code yet"}${numbers ? ` <small>${numbers}</small>` : ""}`;
   };
   const search = () => {
     const term = input.value.trim().toLowerCase();
@@ -37,6 +38,19 @@ export default function calls(root: HTMLElement) {
     else say.innerHTML = `<b>${hits.filter((i) => list[i]!.answered).length}</b> of ${hits.length} answered: ${hits.slice(0, 5).map((i) => esc(list[i]!.name)).join(", ")}${hits.length > 5 ? "…" : ""}`;
   };
   input.addEventListener("input", search);
+
+  // The calls that programs on this page have made light up.
+  const count = $(root, "[data-used]");
+  watchCalls((used) => {
+    let n = 0;
+    for (const [i, cell] of cells) {
+      const { arm } = list[i]!;
+      const hit = arm !== null && used.has(arm);
+      cell.toggleAttribute("data-lit", hit);
+      if (hit) n++;
+    }
+    count.textContent = String(n);
+  });
 
   let marked: HTMLElement | undefined;
   const point = (cell?: HTMLElement) => {

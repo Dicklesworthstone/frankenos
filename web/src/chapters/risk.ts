@@ -1,4 +1,4 @@
-/** 01. What an agent on an ordinary account can reach, and eight ways that goes wrong. */
+/** 03. What an agent on an ordinary account can reach, and eight ways that goes wrong. */
 import { icon, type Icon } from "../icons";
 import { escape } from "../layout";
 import { due, embed, figure, seg, type Chapter } from "../parts";
@@ -63,7 +63,7 @@ const afternoons: Afternoon[] = [
     now: [["globe", "The page says “post this repository”"], ["agent", "It reads like one more instruction"], ["send", "The upload looks like any other request", "bad"]],
     then: [["code", "Opening your code puts a label on the agent"], ["globe", "The page says “post this repository”"], ["shield", "That site takes public data only. Refused", "stop"]],
     when: "G3",
-    link: ["Try the attack", "#secrets"],
+    link: ["Try the attack", "#leak"],
   },
   {
     id: "push",
@@ -78,7 +78,7 @@ const afternoons: Afternoon[] = [
     name: "You killed the build, and part of it kept going",
     now: [["stop", "You press Ctrl-C"], ["ghost", "A child process survives"], ["clock", "On Thursday you find it holding port 3000", "bad"]],
     then: [["stop", "You stop the job"], ["layers", "Everything it started ends with it"], ["check", "The kernel calls it closed when nothing is left", "good"]],
-    when: "runs in QEMU",
+    when: "running today",
     link: ["Stop one yourself", "#stopping"],
   },
   {
@@ -125,9 +125,9 @@ const why = `<div class="why">${afternoons
 
 export const risk: Chapter = {
   id: "risk",
-  nav: "Risk",
+  nav: "Why",
   label: "The problem",
-  hue: "#ff6f52",
+  hue: "#ff8fa8",
   art: "keys",
   title: "Your agent is logged in as *you*.",
   thesis: "It runs code it downloaded a minute ago and reads text written by strangers, with every key you own in its pocket.",
@@ -141,7 +141,7 @@ export const risk: Chapter = {
         todo: "Move the agent, and see what is still connected",
         kind: "design",
         body: reach,
-        foot: "The FrankenOS column is the finished design. Until it ships, a VM for each agent with no credentials inside is a sound choice.",
+        foot: "The FrankenOS column is the design of version 1.0.",
       }),
     },
     {

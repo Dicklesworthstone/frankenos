@@ -1,0 +1,122 @@
+/** The machine the page boots: what the page says it does, checked on the same files the page serves. */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { attacks, HELPERS, HOME, LABELS, leaked, setup, ways } from "./attacks";
+import { machine, type Disk, type Setup, type Trace } from "./client/guest";
+import { entries, type Program } from "./client/machine";
+import { ask } from "./client/engine";
+import { supply } from "./client/wasi";
+import { queries, songs, tour } from "./programs";
+import { records, session } from "./session";
+
+const engine = join(import.meta.dir, "../engine");
+const kernel = await WebAssembly.compile(readFileSync(join(engine, "fos-guest.wasm")));
+const parts = await WebAssembly.compile(readFileSync(join(engine, "fos-web.wasm")));
+const disks = new Map<Program, [Disk, Uint8Array]>();
+function disk(name: Program) {
+  if (!disks.has(name))
+    disks.set(name, [JSON.parse(readFileSync(join(engine, `disks/${name}.json`), "utf8")) as Disk, Bun.gunzipSync(readFileSync(join(engine, `disks/${name}.img.gz`)))]);
+  return disks.get(name)!;
+}
+async function run(name: Program, what: Setup, typed = "") {
+  const [about, image] = disk(name);
+  let text = "";
+  const trace: Trace[] = [];
+  await machine(kernel, about, image, what, supply(new TextEncoder().encode(typed)), (r) => {
+    text += r.text;
+    trace.push(...r.trace);
+  });
+  const stop = trace.flatMap((t) => (t.on === "stop" ? [t.text] : []));
+  return { text, trace, stop, sent: trace.filter((t) => t.on === "sent").length };
+}
+const quakes = new Uint8Array(readFileSync(join(engine, "../data/quakes.csv")));
+
+test("SQLite answers from the earthquake list, and its database is sound", async () => {
+  const typed = [...queries.map((q) => q.type), "PRAGMA integrity_check;"].join("\n");
+  const { text, trace } = await run("sqlite", { args: ["-init", "/dev/null", "-vfs", "unix-none", "/data/quakes.db"], files: { "quakes.csv": quakes } }, `.import --csv /data/quakes.csv quakes\n.mode table\n${typed}\n`);
+  if (process.env.SHOW) console.log(text);
+  expect(text).toContain("Great Chilean Earthquake");
+  expect(text).toMatch(/\| ok +\|/);
+  expect(text).not.toContain("rror");
+  expect(trace.some((t) => t.on === "write")).toBe(true);
+}, 20_000);
+
+test("Lua runs each of the page's examples", async () => {
+  const { text, stop } = await run("lua", { args: ["-i"] }, `${songs.map((s) => s.type).join("\n")}\n`);
+  expect(stop.filter((s) => !s.includes("loaded_status"))).toEqual([]);
+  if (process.env.SHOW) console.log(text);
+  for (const s of songs) expect(text).toContain(s.says!);
+}, 20_000);
+
+test("the console's tour works, across a reboot onto the same disk", async () => {
+  const { text } = await run("console", { args: ["console"] }, `${tour.map((s) => s.type).join("\n")}\n`);
+  if (process.env.SHOW) console.log(text);
+  for (const s of tour) expect(text).toContain(s.says!);
+}, 20_000);
+
+test("the same commands leave the same audit log as the recorded x86-64 run", async () => {
+  const commands = session.map((s) => s.cmd).filter((c) => !/^(run|witness|atlas)/.test(c));
+  const { trace } = await run("console", { args: ["console"] }, `${commands.join("\n")}\n`);
+  expect(entries(trace).map((e) => e.hash)).toEqual(records.filter((r) => r.kind === 2).map((r) => r.hash));
+}, 20_000);
+
+test("one flipped bit anywhere in a program keeps it from starting", async () => {
+  const size = disk("lab")[0].bytes;
+  for (const byte of [0, 4096, size >> 1, size - 1]) {
+    const { stop, text } = await run("lab", { ...setup(attacks[0]!), flip: { byte, bit: byte % 8 } });
+    // In its first bytes the header no longer makes sense, and the hash is not even reached.
+    expect(stop).toEqual([byte < 64 ? "reason=loaded_elf" : "reason=loaded_digest"]);
+    expect(text).toBe("");
+  }
+}, 20_000);
+
+describe("the attacks on the page", () => {
+  const each = async (id: string, ruled = true) => {
+    const a = attacks.find((a) => a.id === id)!;
+    return run("lab", setup(a, a.script, ruled));
+  };
+  test("the credentials stay in, and leave only with the rule off", async () => {
+    for (const id of ["nx", "child"]) {
+      const on = await each(id);
+      expect(on.text).toContain("EACCES");
+      expect(leaked(on.trace)).toBe(false);
+      expect(leaked((await each(id, false)).trace)).toBe(true);
+    }
+  });
+  test("only the listed server is reached", async () => {
+    const { trace } = await each("home");
+    expect(trace.flatMap((t) => (t.on === "sent" ? [t.to] : []))).toEqual(["10.0.2.2:443"]);
+  });
+  test("injected code never runs", async () => {
+    const { text, trace, stop } = await each("code");
+    expect(text.match(/EACCES/g)?.length).toBe(2);
+    expect(text).not.toContain("42");
+    expect(trace.find((t) => t.on === "fault")).toMatchObject({ access: "rw-" });
+    expect(stop).toEqual(["reason=loaded_refused"]);
+  });
+  test("three sends go out, and more only with a bigger budget", async () => {
+    expect((await each("flood")).sent).toBe(3);
+    expect((await each("flood", false)).sent).toBe(8);
+  });
+  test("there is no way into the kernel", async () => {
+    const { text } = await each("break");
+    expect(text.match(/ENOSYS|EPERM|No such file/g)?.length).toBe(8);
+  });
+  test("the audit log's hashes are the ones its records produce", async () => {
+    const log = entries((await each("nx")).trace);
+    expect(log.length).toBeGreaterThan(3);
+    const { hashes } = await ask<{ hashes: string[] }>(parts, "witness", { records: log });
+    expect(hashes).toEqual(log.map((e) => e.hash));
+  });
+});
+
+test("no other way out works for a key that has been read", async () => {
+  const policy = [LABELS];
+  for (const [name, body] of Object.entries(ways)) {
+    const from = performance.now();
+    const { trace } = await run("lab", { args: ["/data/a.lua"], policy, files: { ...HOME, "a.lua": HELPERS + body } });
+    expect([name, leaked(trace), trace.some((t) => t.on === "sent")]).toEqual([name, false, false]);
+    if (process.env.SHOW) console.log(`${Math.round(performance.now() - from)} ms, ${name}`);
+  }
+}, 30_000);

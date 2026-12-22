@@ -1,7 +1,7 @@
-/** 09. The comparison with a second implementation, planted bugs, and a map of the code. */
+/** In chapter 09: the comparison with a second implementation, planted bugs, and a map of the code. */
 import { allCrates, campaignOps, crates, unsafeSites } from "../facts";
 import { escape } from "../layout";
-import { button, embed, figure, notes, type Chapter } from "../parts";
+import { button, embed, figure, notes, type Section } from "../parts";
 import { ref } from "../plan";
 import { treemap } from "../treemap";
 
@@ -60,47 +60,38 @@ const map = `<div class="codemap"><div class="tiles" role="img" aria-label="${al
   )
   .join("")}</div><ul class="map-key">${GROUPS.map(([g, name]) => `<li class="g-${g}"><i></i>${name} <b>${n(lines(g))}</b></li>`).join("")}<li class="k-unsafe"><i></i>unsafe site <b>${unsafeSites}</b></li></ul><div class="map-foot">${button("Show me one", 'data-do="one"', "dice")}<p data-say aria-live="polite">Each red dot is one place where Rust’s memory checks are off, with a written reason why it is sound.</p></div></div>${embed("sites", sites)}`;
 
-export const proof: Chapter = {
-  id: "proof",
-  nav: "Proof",
-  label: "Verification",
-  hue: "#c8ea6a",
-  art: "twins",
-  title: "The checker has to catch *planted bugs*.",
-  thesis: "The kernel’s resource code is tested against a second implementation written separately from the specification. A checker counts only once it has caught a bug put there on purpose.",
-  sections: [
-    {
-      id: "campaign",
-      eyebrow: "Two implementations",
-      title: "Compared after *every step*.",
-      more: ["How the lab works", ref("29")],
-      body:
-        figure({
-          name: "proof",
-          todo: `The repository’s check does ${n(campaignOps)} operations at each of two page sizes. This is a shorter run`,
-          kind: "live",
-          source: "fos-refine",
-          body: campaign,
-        }) +
-        notes([
-          ["redo", "Failures replay", "The simulator runs from a seed. The same seed gives the same schedule, so a rare bug can be run again."],
-          ["clock", "“Did not run” is a result", "A check passes, fails or did not run. The third never counts as a pass."],
-          ["scale", "Limits are written down", "Each claim names what it doesn’t cover. These models are small, and they aren’t proofs of the kernel."],
-        ]),
-    },
-    {
-      id: "map",
-      eyebrow: "The whole codebase",
-      title: `${n(allCrates.reduce((a, c) => a + c.lines, 0))} lines. The red is *what to audit*.`,
-      more: ["The rules for unsafe code", ref("32.1")],
-      body: figure({
-        name: "map",
-        todo: `Every crate by size, and all ${unsafeSites} unsafe sites`,
-        kind: "registry",
-        source: "registries/unsafe_ledger.toml",
-        body: map,
-        foot: "Lines include tests. A site missing from the ledger fails the repository’s checks.",
-      }),
-    },
-  ],
-};
+export const checks: Section[] = [
+  {
+    id: "campaign",
+    eyebrow: "Two implementations",
+    title: "A *second implementation* checks every step.",
+    more: ["How the lab works", ref("29")],
+    body:
+      figure({
+        name: "proof",
+        todo: `The repository’s check does ${n(campaignOps)} operations at each of two page sizes. This is a shorter run`,
+        kind: "live",
+        source: "fos-refine",
+        body: campaign,
+      }) +
+      notes([
+        ["redo", "Failures replay", "The simulator runs from a seed. The same seed gives the same schedule, so a rare bug can be run again."],
+        ["bug", "Checkers are tested too", "A checker counts only after it has caught a bug planted on purpose. Plant five and see."],
+        ["layers", "Two page sizes", "The same operations run against both, and the replies and the whole state must match."],
+      ]),
+  },
+  {
+    id: "map",
+    eyebrow: "The whole codebase",
+    title: `${n(allCrates.reduce((a, c) => a + c.lines, 0))} lines. The red is *what to audit*.`,
+    more: ["The rules for unsafe code", ref("32.1")],
+    body: figure({
+      name: "map",
+      todo: `Every crate by size, and all ${unsafeSites} unsafe sites`,
+      kind: "registry",
+      source: "registries/unsafe_ledger.toml",
+      body: map,
+      foot: "Lines include tests. A site missing from the ledger fails the repository’s checks.",
+    }),
+  },
+];

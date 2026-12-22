@@ -182,7 +182,7 @@ test("reading a stranger's page or a secret changes where the agent may send", a
 
 test("the recorded session's hashes are the ones its records produce", async () => {
   const { hashes } = await ask<{ hashes: string[] }>(engine, "witness", {
-    records: records.map(({ seq, kind, target }) => ({ seq, kind, target })),
+    records: records.map(({ seq, kind, target }) => ({ seq, kind, decision: 1, outcome: 0, target })),
   });
   expect(hashes).toEqual(records.map((r) => r.hash));
 });

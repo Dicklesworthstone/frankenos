@@ -4,7 +4,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
-import { HUE, studio } from "./kit";
+import { dither, HUE, studio } from "./kit";
 import { floorLight, POSES, type Pose, type Thing } from "./objects";
 import { world, type Picture, type View } from "./world";
 
@@ -77,6 +77,7 @@ window.shoot = ({ thing, w, h, hue, turn = [0, 0, 1], at = [0, 0] }, lit) => {
   composer.addPass(new RenderPass(scene, camera));
   composer.addPass(new UnrealBloomPass(new Vector2(w, h), 0.34, 0.7, 0.74));
   composer.addPass(new OutputPass());
+  composer.addPass(dither());
   composer.renderTarget1.samples = composer.renderTarget2.samples = 8;
   composer.render();
   const data = canvas.toDataURL("image/png");

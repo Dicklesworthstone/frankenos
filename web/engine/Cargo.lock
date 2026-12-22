@@ -3,7 +3,60 @@
 version = 4
 
 [[package]]
+name = "fos-boot"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-aarch64",
+ "fos-frame-api",
+ "fos-frame-mm",
+ "fos-frame-pci",
+ "fos-frame-sync",
+ "fos-frame-x86_64",
+ "fos-kernel-crypto",
+ "fos-nucleus-object",
+ "fos-nucleus-region",
+ "fos-nucleus-sched",
+]
+
+[[package]]
+name = "fos-frame-aarch64"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-api",
+ "fos-frame-mm",
+ "fos-frame-pci",
+]
+
+[[package]]
+name = "fos-frame-api"
+version = "0.1.0"
+
+[[package]]
+name = "fos-frame-mm"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+]
+
+[[package]]
+name = "fos-frame-pci"
+version = "0.1.0"
+
+[[package]]
 name = "fos-frame-sync"
+version = "0.1.0"
+
+[[package]]
+name = "fos-frame-x86_64"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-api",
+ "fos-frame-mm",
+ "fos-frame-pci",
+]
+
+[[package]]
+name = "fos-kernel-crypto"
 version = "0.1.0"
 
 [[package]]
@@ -39,6 +92,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fos-nucleus-sched"
+version = "0.1.0"
+dependencies = [
+ "fos-frame-sync",
+ "fos-nucleus-collections",
+ "fos-nucleus-region",
+]
+
+[[package]]
 name = "fos-reference"
 version = "0.1.0"
 
@@ -61,6 +123,9 @@ version = "0.1.0"
 name = "fos-web"
 version = "0.0.1"
 dependencies = [
+ "fos-boot",
+ "fos-frame-api",
+ "fos-frame-pci",
  "fos-frame-sync",
  "fos-lab",
  "fos-nucleus-region",

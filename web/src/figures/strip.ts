@@ -1,0 +1,34 @@
+/** Under the opening: the six attacks, run on the kernel once the page has settled. */
+import { attacks, leaked, setup } from "../attacks";
+import { prepare, run } from "../client/machine";
+import { $, fmt, onShow, reduced, sleep } from "./lib";
+
+export default function strip(root: HTMLElement) {
+  const say = $(root, "[data-say]");
+  async function go() {
+    await prepare("lab");
+    let ran = 0;
+    let ms = 0;
+    let out = 0;
+    for (const a of attacks) {
+      const chip = $(root, `[data-chip="${a.id}"]`);
+      chip.dataset.state = "running";
+      const r = await run("lab", setup(a));
+      ran += r.trace.findLast((t) => t.on === "ran")?.count ?? 0;
+      ms += r.ms;
+      if (leaked(r.trace)) out++;
+      chip.dataset.state = leaked(r.trace) ? "lost" : "held";
+      if (!reduced) await sleep(150);
+    }
+    say.innerHTML = `Just now this tab booted the kernel <b>${attacks.length}</b> times and attacked it. <b>${fmt(ran)}</b> instructions, <b>${Math.round(ms)}</b> ms, and <b>${out}</b> keys got out.`;
+  }
+  let begun = false;
+  onShow(root, (shown) => {
+    if (!shown || begun) return;
+    begun = true;
+    const start = () => void go().catch((error) => console.error(error));
+    // After the opening has drawn itself.
+    if ("requestIdleCallback" in window) requestIdleCallback(start, { timeout: 2500 });
+    else setTimeout(start, 900);
+  });
+}

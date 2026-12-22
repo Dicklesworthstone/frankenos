@@ -27,7 +27,9 @@ export interface Shell {
 const site = (path: string) =>
   [
     ["/", "Overview"],
-    ["/#status", "What runs today"],
+    ["/#boot", "Boot it"],
+    ["/#attack", "Attack it"],
+    ["/#status", "Roadmap"],
     ["/plan/", "The plan"],
   ]
     .map(
@@ -37,7 +39,7 @@ const site = (path: string) =>
     .join("");
 
 export const DESCRIPTION =
-  "An operating system in development, for machines where AI agents do the work. Each agent gets root in a sealed zone with its own budget. It can’t read your keys, and it needs your approval to push to main. Written in Rust.";
+  "A new operating system in Rust, for machines where AI agents do the work. Boot its kernel in your browser, run SQLite on it, then attack it and watch the keys stay in.";
 
 export function shell(o: Shell) {
   const description = o.description ?? DESCRIPTION;
@@ -65,5 +67,5 @@ export function shell(o: Shell) {
     .map(([kind, key, value]) => `<meta ${kind}="${key}" content="${escape(value)}">`)
     .join("")}<link rel="canonical" href="${url}"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="${o.version("/site.css")}">${o.head ?? ""}<script type="module" src="${o.version("/site.js")}"></script></head>
 <body class="${[o.solid && "solid", o.dock && "docked"].filter(Boolean).join(" ")}"><a class="skip" href="#main">Skip to content</a><header class="top"><div class="bar"><a href="/" class="brand">${mark}${NAME}</a><nav class="chapters" aria-label="${o.nav ? "Chapters" : "Site"}">${o.nav ?? site(o.path)}</nav><div class="tools"><a class="find" href="/search/" data-palette aria-label="Search the plan">${icon("search")}<span>Search</span><kbd>/</kbd></a><a class="btn go sm" href="${repo}">GitHub${icon("out")}</a><details class="menu"><summary aria-label="Menu">${icon("menu")}</summary><nav aria-label="Menu">${o.nav ? `${o.nav}<a href="/plan/">The plan</a>` : site(o.path)}<a class="btn go" href="${repo}">GitHub${icon("out")}</a></nav></details></div></div><span class="progress" aria-hidden="true"><i></i></span></header>
-<main id="main">${o.body}</main><footer class="end"><div class="wrap"><a href="/" class="brand">${mark}${NAME}</a><a href="/#status">What runs today</a><a href="/plan/">The plan</a><a href="/plan.md" download>Plan as Markdown</a><a href="${repo}">Source</a></div></footer>${o.dock ? `<nav class="dock" aria-label="Quick navigation"><ul>${o.dock}</ul></nav>` : ""}</body></html>`;
+<main id="main">${o.body}</main><footer class="end"><div class="wrap"><a href="/" class="brand">${mark}${NAME}</a><a href="/#boot">Boot it</a><a href="/#status">Roadmap</a><a href="/plan/">The plan</a><a href="/plan.md" download>Plan as Markdown</a><a href="${repo}">Source</a><a href="/licenses.txt">Licenses</a></div></footer>${o.dock ? `<nav class="dock" aria-label="Quick navigation"><ul>${o.dock}</ul></nav>` : ""}</body></html>`;
 }

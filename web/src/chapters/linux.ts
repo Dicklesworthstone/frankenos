@@ -5,7 +5,7 @@ import { escape, repo } from "../layout";
 import { due, embed, figure, notes, type Chapter } from "../parts";
 import { ref } from "../plan";
 
-const map = `<div class="calls"><div class="calls-top"><label class="calls-find">${icon("search")}<span class="sr">Find a system call</span><input type="search" placeholder="Find a call: open, futex, mmap" autocomplete="off" spellcheck="false" maxlength="30"></label><p data-say aria-live="polite"><b>${answered}</b> of ${calls.length} answered</p></div><div class="calls-map" data-map>${families
+const map = `<div class="calls"><div class="calls-top"><label class="calls-find">${icon("search")}<span class="sr">Find a system call</span><input type="search" placeholder="Find a call: open, futex, mmap" autocomplete="off" spellcheck="false" maxlength="30"></label><p data-say aria-live="polite"><b>${answered}</b> of ${calls.length} answered</p><p class="calls-used"><i aria-hidden="true"></i><b data-used>0</b> used by what you ran on this page</p></div><div class="calls-map" data-map>${families
   .map((f) => {
     const list = calls.filter((c) => c.family === f);
     return `<section data-family="${escape(f)}"><h4>${escape(f)} <span>${f === "Refused by design" ? list.length : `${list.filter((c) => c.answered).length} of ${list.length}`}</span></h4><div class="cells"></div></section>`;
@@ -17,7 +17,7 @@ type Part = [name: string, whose: "app" | "ours" | "theirs"];
 const rungs: [name: string, runs: string, when: string, parts: Part[]][] = [
   ["Native", "Rust programs that call FrankenOS directly", "G1", [["your program", "app"], ["FrankenOS calls", "ours"], ["Nucleus", "ours"]]],
   ["Linux program, Rust libc", "Dynamic programs whose libc calls FrankenLibC covers", "G3", [["your program", "app"], ["FrankenLibC", "ours"], ["Graft", "ours"], ["Nucleus", "ours"]]],
-  ["Linux program, its own libc", "git, cargo, python and node from Debian. Static programs run today", "G2", [["your program", "app"], ["its glibc or musl", "theirs"], ["Graft", "ours"], ["Nucleus", "ours"]]],
+  ["Linux program, its own libc", "Static programs run today, as SQLite does above. Next: git, cargo, python and node from Debian", "running today", [["your program", "app"], ["its glibc or musl", "theirs"], ["Graft", "ours"], ["Nucleus", "ours"]]],
   ["A whole Linux", "Docker, kernel modules, GPU stacks", "G3", [["your program", "app"], ["a Linux image", "theirs"], ["a Linux kernel", "theirs"], ["Vessel microVM", "ours"], ["Nucleus", "ours"]]],
 ];
 const ladder = `<ol class="rungs">${rungs
@@ -34,25 +34,25 @@ export const linux: Chapter = {
   hue: "#5fd39a",
   art: "tiles",
   title: "Your Linux programs, without the *Linux kernel*.",
-  thesis: "Agents need git, cargo, python and node just as they are. Graft answers Linux system calls inside the FrankenOS kernel, and a program holds only what its zone was given.",
+  thesis: "Agents need their tools just as they are. Graft answers Linux system calls inside the FrankenOS kernel, and a program holds only what its zone was given.",
   facts: [
-    [`${answered}<small> of ${calls.length}</small>`, "calls with code in the kernel"],
-    ["2", "architectures tested"],
+    [`${answered}<small> of ${calls.length}</small>`, "Linux calls answered"],
+    ["2", "architectures, one source"],
   ],
   sections: [
     {
       id: "calls",
       eyebrow: "Call by call",
-      title: `${calls.length} calls, *${answered} answered*.`,
+      title: `${answered} Linux calls, *answered in Rust*.`,
       more: ["Graft in the plan", ref("14")],
       body:
         figure({
           name: "calls",
-          todo: "Filled cells have code in the kernel that boots today. Pick one, or search",
+          todo: "Filled cells have code in the kernel today. The bright ones were used by the programs you ran above",
           kind: "registry",
           source: "registries/linux_abi.toml",
           body: map,
-          foot: "Having code for a call doesn’t mean every option of it works. Outlined calls, such as the ones that load kernel modules, will always be refused.",
+          foot: "Outlined calls, such as the ones that load kernel modules, are refused on purpose.",
         }) +
         notes([
           ["terminal", "A real executable", `The [disk test](${repo}/blob/main/scripts/test_rel01_e2e.py) loads a static Linux program from ext4. It starts children and talks to them over pipes.`],

@@ -3,7 +3,7 @@
  * It is a WASI command that reads one JSON request and writes one JSON reply. The page fetches and
  * compiles it once, when the first figure needs it.
  */
-import { run } from "./wasi";
+import { start, supply } from "./wasi";
 
 /** [parent or -1, phase 0..4, grant, free, spent, held] */
 export type Region = [parent: number, phase: number, grant: number, free: number, spent: number, held: number];
@@ -44,12 +44,16 @@ export function load() {
 }
 
 export async function ask<T>(module: WebAssembly.Module, op: string, request: Record<string, unknown> = {}) {
-  const r = await run(module, JSON.stringify({ op, ...request }));
-  const text = new TextDecoder().decode(r.stdout);
-  if (!text) throw Error(r.stderr || `The engine exited ${r.code}`);
-  const reply = JSON.parse(text) as T & { ok: boolean; error?: string };
+  const said = { out: "", err: "" };
+  const heard = { out: new TextDecoder(), err: new TextDecoder() };
+  const { code, ms } = await start(module, {
+    read: supply(new TextEncoder().encode(JSON.stringify({ op, ...request }))),
+    write: (to, bytes) => void (said[to] += heard[to].decode(bytes, { stream: true })),
+  });
+  if (!said.out) throw Error(said.err || `The engine exited ${code}`);
+  const reply = JSON.parse(said.out) as T & { ok: boolean; error?: string };
   if (!reply.ok) throw Error(reply.error);
-  return { ...reply, ms: r.ms };
+  return { ...reply, ms };
 }
 export const call = async <T>(op: string, request: Record<string, unknown> = {}) =>
   ask<T>(await load(), op, request);

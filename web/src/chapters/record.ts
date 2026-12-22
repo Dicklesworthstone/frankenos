@@ -1,21 +1,21 @@
-/** 07. A recorded console session, and the hash chain it left on disk. */
+/** 07. The audit log the visitor's own programs left, and one session with the same log on two processors. */
+import { button, embed, figure, notes, type Chapter } from "../parts";
 import { escape } from "../layout";
-import { button, embed, figure, type Chapter } from "../parts";
 import { ref } from "../plan";
-import { banner, records, run, session } from "../session";
+import { records, run, session } from "../session";
 
-const replay = `<div class="replay"><ol class="steps">${session
-  .map((s, i) => `<li><button type="button" data-step="${i}"${i ? "" : ' aria-current="step"'}><code>${escape(s.cmd)}</code><span>${escape(s.note)}</span></button></li>`)
-  .join("")}</ol><div class="term" tabindex="0" role="region" aria-label="Recorded console session"><pre class="term-head">${banner.map(escape).join("\n")}</pre>${session
-  .map((s, i) => `<div class="turn" data-turn="${i}"><p><i>fos&gt;</i> ${escape(s.cmd)}</p><pre>${s.out.map(escape).join("\n")}</pre></div>`)
-  .join("")}</div></div><div class="replay-foot"><p class="micro" data-at></p>${button("Next command", 'data-do="next"', "right", "go")}</div>`;
+const ALLOW = 1;
+const chain = `<p class="micro chain-from" data-from>From a console session on ${run.date}</p><ol class="chain" data-list></ol><div class="chain-foot">${button("Put it back", 'data-do="reset" disabled', "redo")}<p data-say aria-live="polite">Change any name.</p></div>${embed(
+  "records",
+  records.map((r) => ({ ...r, decision: ALLOW, outcome: 0 })),
+)}`;
 
-const chain = `<ol class="chain">${records
-  .map(
-    (r) =>
-      `<li data-seq="${r.seq}"><span class="seq">${r.seq}</span><p class="what">${escape(r.what)}</p><input type="text" value="${escape(r.target)}" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Record ${r.seq}: ${escape(r.what)}"><dl><div><dt>hash now</dt><dd><code class="now">${r.hash}</code></dd></div><div><dt>on its disk</dt><dd><code class="disk">${r.hash}</code></dd></div></dl></li>`,
-  )
-  .join("")}</ol><div class="chain-foot">${button("Put it back", 'data-do="reset" disabled', "redo")}<p data-say aria-live="polite">All seven hashes match the ones the kernel wrote to its disk.</p></div>${embed("records", records.map(({ seq, kind, target, hash }) => ({ seq, kind, target, hash })))}`;
+/** What the page types, and the records that both machines write for it. The last record is Atlas's own query. */
+const compared = records.filter((r) => r.kind === 2);
+const commands = session.map((s) => s.cmd).filter((c) => !/^(run|witness|atlas)/.test(c));
+const twice = `<div class="twice"><div class="twice-ends"><p><b>x86-64</b><span>QEMU, ${run.date}</span></p><p class="twice-typed">${commands.map((c) => `<code>${escape(c)}</code>`).join("")}</p><p><b>Arm64</b><span>this tab, just now</span></p></div><ol>${compared
+  .map((r) => `<li data-row><code>${r.hash}</code><span><b>${escape(r.what)}</b><i aria-hidden="true"></i></span><code class="mine">················</code></li>`)
+  .join("")}</ol><div class="chain-foot">${button("Run it again", 'data-do="run"', "redo")}<p data-say aria-live="polite">The page types the same commands at its own kernel.</p></div></div>${embed("session", { commands, records: compared })}`;
 
 export const record: Chapter = {
   id: "record",
@@ -23,35 +23,28 @@ export const record: Chapter = {
   label: "Evidence",
   hue: "#a9b4ff",
   art: "chain",
-  title: "A log that shows *tampering*.",
-  thesis: "Actions and decisions go into Witness, which is only ever added to. Atlas answers questions from it, including how things stood at an earlier point.",
+  title: "It writes down *what you did*.",
+  thesis: "Decisions go into Witness, a log the kernel only adds to. Each record carries the hash of the one before, so nobody can quietly rewrite the past. You have already left one.",
   sections: [
     {
-      id: "session",
-      eyebrow: "At the kernel’s prompt",
-      title: "Follow a service through *a restart*.",
-      more: ["Boot it yourself", "#try"],
-      body: figure({
-        name: "console",
-        todo: "Ten commands typed at the real console, with its replies",
-        kind: "recorded",
-        source: `${run.id} · ${run.date}`,
-        body: replay,
-      }),
+      id: "chain",
+      eyebrow: "Your own audit log",
+      title: "Now try to *change the past*.",
+      more: ["Witness in the plan", ref("20")],
+      body:
+        figure({ name: "chain", todo: "These records came off the virtual disk. Edit any name", kind: "live", source: "SHA-256 chain", body: chain }) +
+        notes([
+          ["log", "Decisions, with reasons", "A refusal is written down just like a success, with what was asked and the answer."],
+          ["search", "Ask how it was", "Atlas answers questions from the log, including how things stood after any earlier record."],
+          ["redo", "It outlives a reboot", "Type `reboot` and then `witness` in the FrankenOS console above. The records are still there."],
+        ]),
     },
     {
-      id: "chain",
-      eyebrow: "The seven records it left",
-      title: "Now *change the past*.",
-      more: ["Witness in the plan", ref("20")],
-      body: figure({
-        name: "chain",
-        todo: "Edit any name, and see which hashes stop matching",
-        kind: "live",
-        source: "SHA-256 chain",
-        body: chain,
-        foot: "A chain can’t show that the newest records were cut off the end. For that, a copy of the latest hash has to be kept somewhere else.",
-      }),
+      id: "session",
+      eyebrow: "Two processors",
+      title: "Same commands, *same history*.",
+      kicker: "The recording was made on an x86-64 kernel. Your tab runs an Arm64 one. Given the same commands they write the same log, down to the last hash.",
+      body: figure({ name: "console", todo: "Your hashes arrive on the right", kind: "live", source: run.id, body: twice }),
     },
   ],
 };

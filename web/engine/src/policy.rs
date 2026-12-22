@@ -291,12 +291,14 @@ pub fn witness(req: &JsonValue) -> Reply {
     let mut link = [0u8; 32];
     let mut out = Vec::new();
     for rec in list(req, "records")? {
+        let byte = |key| u8::try_from(num(rec, key)?).map_err(|e| e.to_string());
         let mut body = [0u8; 32];
         body[..8].copy_from_slice(b"FOSWIT01");
         let seq = u32::try_from(num(rec, "seq")?).map_err(|e| e.to_string())?;
         body[8..12].copy_from_slice(&seq.to_le_bytes());
-        body[12] = u8::try_from(num(rec, "kind")?).map_err(|e| e.to_string())?;
-        body[14] = 1;
+        body[12] = byte("kind")?;
+        body[14] = byte("decision")?;
+        body[15] = byte("outcome")?;
         let target = text(rec, "target")?.as_bytes();
         let len = target.len().min(16);
         body[16..16 + len].copy_from_slice(&target[..len]);

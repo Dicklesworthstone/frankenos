@@ -62,7 +62,7 @@ export const approvals: Chapter = {
         kind: "live",
         source: "fos-nucleus-region::warden",
         body: desk,
-        foot: "Warden, the policy engine, decides these in your browser. The remote is a counter on this page. Publishing through a real git broker is due at G2.",
+        foot: "Warden, the policy engine, decides these in your browser. The remote is a counter on this page.",
       }),
     },
   ],

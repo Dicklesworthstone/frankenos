@@ -1,4 +1,4 @@
-/** 10. What runs, what doesn't, the six gates, and how to try it. */
+/** 10. What runs today, the six milestones, and how to join in. */
 import { gateWork } from "../facts";
 import { icon, type Icon } from "../icons";
 import { escape, repo } from "../layout";
@@ -9,21 +9,21 @@ const n = (v: number) => v.toLocaleString("en-US");
 const board: [kind: string, name: string, where: string, glyph: Icon, items: [glyph: Icon, name: string, text: string][]][] = [
   [
     "boot",
-    "The kernel",
-    "in QEMU, on x86-64 and Arm64",
+    "The kernel, today",
+    "in QEMU, and in this tab",
     "play",
     [
-      ["chip", "Boots", "through UEFI, and runs programs in user mode"],
-      ["terminal", "Runs a static Linux program", "files, child processes, pipes, timers, TCP"],
+      ["chip", "Boots x86-64 and Arm64", "through UEFI, from one source"],
+      ["terminal", "Runs Linux programs", "files, child processes, pipes, timers, TCP"],
       ["redo", "Restarts a failed service", "after taking back all it held"],
-      ["shield", "Asks before sending", "labels and policy, before network sends and file writes"],
-      ["key", "Refuses a changed program", "one different byte is enough"],
+      ["shield", "Judges every send", "with labels and policy, before a packet exists"],
+      ["key", "Refuses a changed program", "one flipped bit is enough"],
     ],
   ],
   [
     "host",
-    "The service layer",
-    "as ordinary programs on an existing system",
+    "The service layer, today",
+    "on the system you already have",
     "play",
     [
       ["folder", "File leases", "that refuse overlapping claims"],
@@ -34,16 +34,16 @@ const board: [kind: string, name: string, where: string, glyph: Icon, items: [gl
     ],
   ],
   [
-    "not",
-    "Not yet",
-    "designed, and in some cases modeled",
-    "clock",
+    "next",
+    "Next",
+    "on the way to version 1.0",
+    "right",
     [
-      ["chip", "A real computer", "the installer refuses real disks"],
-      ["terminal", "git, cargo, python and node", "with Debian packages, in a zone"],
-      ["layers", "Several processor cores", "for one program’s threads"],
-      ["branch", "A real git broker", "that holds the key and makes the push"],
-      ["clock", "Any speed measurement", "every number in the plan is a target"],
+      ["terminal", "A Debian zone", "with git, cargo, python and node"],
+      ["branch", "The git broker", "holds the key and makes the push"],
+      ["layers", "More processor cores", "for one program’s threads"],
+      ["undo", "Session undo", "puts back what an agent changed"],
+      ["chip", "The installer", "for your own computer"],
     ],
   ],
 ];
@@ -62,11 +62,12 @@ const gates: [id: string, name: string, text: string][] = [
   ["G4", "Awake", "A graphical desktop, browsers, and the native filesystem as root."],
   ["G5", "Unbound", "Apple Silicon hardware, and work that moves when a machine disappears."],
 ];
+const closed = [...gateWork.values()].reduce((a, g) => a + g.closed, 0);
 const track = `<ol class="track-gates">${gates
   .map(([id, name, text]) => {
-    const { closed, all } = gateWork.get(id)!;
-    const share = closed / all;
-    return `<li${share > 0.2 ? ' class="on"' : ""} style="--p:${share.toFixed(4)}"><svg viewBox="0 0 100 100" aria-hidden="true"><path class="ring" pathLength="1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/><path class="ring fill" pathLength="1" stroke-dasharray="${share.toFixed(4)} 1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/></svg><b>${id}</b><div><h4>${name}</h4><p class="tasks"><strong>${n(closed)}</strong> of ${n(all)} tasks closed</p><p>${escape(text)}</p></div></li>`;
+    const work = gateWork.get(id)!;
+    const share = work.closed / work.all;
+    return `<li${share > 0.2 ? ' class="on"' : ""} style="--p:${share.toFixed(4)}"><svg viewBox="0 0 100 100" aria-hidden="true"><path class="ring" pathLength="1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/><path class="ring fill" pathLength="1" stroke-dasharray="${share.toFixed(4)} 1" d="M50 6 88.100 28v44L50 94 11.900 72V28z"/></svg><b>${id}</b><div><h4>${name}</h4><p class="tasks"><strong>${n(work.closed)}</strong> of ${n(work.all)} tasks done</p><p>${escape(text)}</p></div></li>`;
   })
   .join("")}</ol>`;
 
@@ -81,44 +82,40 @@ const story: [glyph: Icon, text: string][] = [
 const tryit = `<div class="tryit reveal"><div class="shell"><div class="pane-head"><p class="micro">needs git and rustup</p><button type="button" class="copybtn" data-copy="${escape(lab.join("\n"))}">Copy</button></div><pre tabindex="0">${lab.map((l) => `<span>${escape(l)}</span>`).join("\n")}</pre></div><ol class="story">${story.map(([g, t]) => `<li>${icon(g)}<span>${escape(t)}</span></li>`).join("")}</ol></div>`;
 
 const faq: [q: string, a: string][] = [
-  ["Can I install it?", "No. It boots in QEMU, and the installer refuses real disks. Version 1.0 is gate G3, and the plan gives no date for it."],
+  ["Is the demo on this page real?", `Yes. The kernel under SQLite, Lua and the attacks is the one in the repository, compiled to WebAssembly. The processor, disk and network card beneath it are [simulated in Rust](${repo}/tree/main/web/engine). Nothing is sent to a server.`],
+  ["How do I run it myself?", `In this tab, or in QEMU [from the source](${repo}#boot-the-guest-console). Installing on your own computer arrives with version 1.0, milestone G3.`],
   ["Is it a Linux distribution?", `No. The kernel is new and shares no code with Linux. Linux programs run through [Graft](${ref("14")}), FrankenOS’s own implementation of the Linux system calls.`],
-  ["Will Claude Code or Codex run on it?", "Unmodified, in a Debian zone, at G2. That gate can’t pass until at least two vendors’ agents complete a model request from inside a zone."],
-  ["How fast is it?", `Nobody knows. Nothing has been measured, and every speed in the plan is a target. G1 requires [benchmarks against Linux](${ref("30")}), published whatever they say.`],
-  ["What should I use until then?", "A virtual machine per agent, or a container under gVisor, with no credentials inside and pushes going through a separate account you review."],
-  ["Why write a kernel for this?", `Budgets, lifetimes and permissions have to hold for a program that is trying to get around them, so they belong below it. The service layer runs on Linux too, but an agent on Linux can go around it. [The longer answer](${ref("0.5")}) is in the plan.`],
+  ["Will Claude Code or Codex run on it?", "Yes, unmodified, in a Debian zone. That is milestone G2, which calls for agents from at least two vendors to finish a model request from inside a zone."],
+  ["Why write a kernel for this?", `Budgets, lifetimes and permissions have to hold for a program that is trying to get around them, so they belong below it. [The longer answer](${ref("0.5")}) is in the plan.`],
   ["What’s the license?", `MIT with a rider that grants no rights to OpenAI or Anthropic. The [full text](${repo}/blob/main/LICENSE) is in the repository.`],
 ];
 const questions = `<div class="faq reveal">${faq.map(([q, a]) => `<details><summary>${escape(q)}</summary><p>${copy(a)}</p></details>`).join("")}</div>`;
 
 export const status: Chapter = {
   id: "status",
-  nav: "Status",
-  label: "Where it stands",
-  hue: "#ff8fa8",
+  nav: "Roadmap",
+  label: "What’s here, what’s next",
+  hue: "#ffa05c",
   art: "gates",
-  title: "Early, and *no gate* passed yet.",
-  thesis: "The kernel and the service layer both run, separately. Neither is ready for your work, and nothing here has a release date.",
+  title: "Running today. *More every week*.",
+  thesis: "The kernel boots and runs Linux programs. The services run beside your agents on the system you have now. The roadmap brings the two together, and every task on it is public.",
+  facts: [
+    [n(closed), "tasks done"],
+    ["6", "milestones"],
+    ["G3", "is version 1.0"],
+  ],
   sections: [
-    { id: "today", eyebrow: "What runs today", title: "Two halves, *not yet joined*.", body: `<div class="reveal">${today}</div>` },
+    { id: "today", eyebrow: "Working now", title: "Two halves, and *what joins them*.", body: `<div class="reveal">${today}</div>` },
     {
       id: "gates",
-      eyebrow: "The six gates",
-      title: "Each one is a list of things that *must work*.",
-      more: ["Read the gate criteria", ref("33.2")],
-      body: figure({
-        name: "gates",
-        still: true,
-        todo: "Work items closed, by the gate that needs them",
-        kind: "registry",
-        source: ".beads/issues.jsonl",
-        body: track,
-        foot: "Closing every task isn’t passing. A gate passes when its scenarios run from end to end, and a scenario that didn’t run blocks it.",
-      }),
+      eyebrow: "Six milestones",
+      title: "Each one is something it *can do*.",
+      more: ["Read the criteria", ref("33.2")],
+      body: figure({ name: "gates", still: true, todo: "Work done so far, counted from the public tracker", kind: "registry", source: ".beads/issues.jsonl", body: track }),
     },
     {
       id: "try",
-      eyebrow: "Try it",
+      eyebrow: "On your machine",
       title: "Start with one *race*.",
       kicker: "The simulator needs only a Rust toolchain. It settles one small question and prints every step.",
       more: ["Or boot the kernel in QEMU", `${repo}#boot-the-guest-console`],

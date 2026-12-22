@@ -19,7 +19,7 @@ import {
   type Material,
 } from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import { HUE, bone, candy, glow, hexagon, hexEdges, iron, lettering, metal, pane, pool, roundedRect, slab, sutures } from "./kit";
+import { BEVEL, HUE, bone, candy, glass, glow, hexagon, iron, lettering, lip, metal, pool, roundedRect, slab, sutures } from "./kit";
 
 const put = <T extends Mesh | Group>(o: T, x = 0, y = 0, z = 0) => {
   o.position.set(x, y, z);
@@ -38,15 +38,6 @@ function cubes(at: Vector3[], size: number, m: Material) {
   mesh.castShadow = true;
   return mesh;
 }
-/** A hexagonal glass case: faces, rims and uprights. */
-function glass(r: number, h: number, color: string, strength = 1, base = 0.07) {
-  const g = new Group();
-  const walls = new Mesh(slab(hexagon(r), h, 0.02), pane(color, strength, base));
-  walls.renderOrder = 2 + r;
-  const rim = (y: number) => put(new Mesh(new TubeGeometry(new CatmullRomCurve3(hexagon(r).getSpacedPoints(96).map((p) => new Vector3(p.x, 0, -p.y)), true), 220, 0.018 + r * 0.004, 8, true), glow(color, 1.7)), 0, y, 0);
-  g.add(walls, rim(0), rim(h), hexEdges(r, h, color, 0.75));
-  return g;
-}
 /** Budget cubes heaped in the middle of a hexagon. */
 function heap(count: number, size: number, r: number) {
   const at: Vector3[] = [];
@@ -63,8 +54,8 @@ function key(m: Material) {
   const g = new Group();
   g.add(solid(new TorusGeometry(0.62, 0.17, 20, 56), m));
   g.add(put(block(0.26, 2.5, 0.24, m, 0.09), 0, -1.86, 0));
-  g.add(put(block(0.56, 0.24, 0.22, m, 0.06), 0.34, -2.92, 0));
-  g.add(put(block(0.4, 0.24, 0.22, m, 0.06), 0.27, -2.46, 0));
+  g.add(put(block(0.56, 0.24, 0.17, m, 0.05), 0.34, -2.92, 0));
+  g.add(put(block(0.4, 0.24, 0.17, m, 0.05), 0.27, -2.46, 0));
   g.add(put(block(0.44, 0.18, 0.3, m, 0.06), 0, -0.84, 0));
   return g;
 }
@@ -97,25 +88,24 @@ export function stack(hue: string, gap = 0.62) {
   for (const [name, body, h, edge] of layers) {
     const plate = solid(slab(hexagon(r), h, 0.06), iron(body, 0.36));
     g.add(put(plate, 0, y, 0));
-    const lip = new Mesh(slab(hexagon(r + 0.066), 0.03, 0), glow(edge, 1.9));
-    g.add(put(lip, 0, y + h - 0.11, 0));
+    g.add(put(lip(hexagon(r), edge, 1.9, 0.03), 0, y + h - 0.12, 0));
     const front = lettering(name, "#fff6ec", name.length * 0.27);
     const flat = r * Math.cos(Math.PI / 6);
     // The flat side that faces the camera.
     const a = Math.PI / 3;
-    front.position.set(Math.cos(a) * (flat + 0.075), y + h * 0.42, Math.sin(a) * (flat + 0.075));
+    front.position.set(Math.cos(a) * (flat + BEVEL + 0.03), y + h * 0.4, Math.sin(a) * (flat + BEVEL + 0.03));
     front.rotation.y = Math.PI / 2 - a;
     g.add(front);
     y += h + gap;
   }
-  g.add(put(sutures(r, 0, 0.62, glow(HUE.thread, 1.3), gap * 0.72), 0, 0.3 + gap + 0.34 + gap / 2, 0));
+  g.add(put(sutures(r, 0, 0.62, glow(HUE.thread, 1.3), gap * 1.08), 0, 0.3 + gap + 0.34 + gap / 2, 0));
   const top = y - gap;
   for (let i = 0; i < 6; i++) {
     const a = (Math.PI / 3) * i + Math.PI / 6;
     const zone = new Group();
     zone.add(glass(0.84, 1.2, i === 2 ? HUE.thread : HUE.live, 1, 0.09));
-    zone.add(put(cubes(heap(18 + ((i * 11) % 23), 0.2, 0.84), 0.2, candy(HUE.units)), 0, 0.05, 0));
-    g.add(put(zone, Math.cos(a) * 1.86, top + 0.28, Math.sin(a) * 1.86));
+    zone.add(put(cubes(heap(18 + ((i * 11) % 23), 0.2, 0.84), 0.2, candy(HUE.units)), 0, 0.01, 0));
+    g.add(put(zone, Math.cos(a) * 1.86, top, Math.sin(a) * 1.86));
   }
   g.add(put(cubes(heap(75, 0.2, 1.1), 0.2, candy(HUE.units, 0.8)), 0, top, 0));
   return put(g, 0, -2, 0);
@@ -123,11 +113,11 @@ export function stack(hue: string, gap = 0.62) {
 /** A secret in a sealed case. */
 function vault(hue: string) {
   const g = new Group();
-  g.add(solid(slab(hexagon(2.1), 0.5, 0.07), iron("#231a2c", 0.34)));
-  g.add(put(new Mesh(slab(hexagon(2.175), 0.04, 0), glow(hue, 1.9)), 0, 0.28, 0));
-  g.add(put(glass(1.76, 3.56, hue, 1, 0.1), 0, 0.54, 0));
-  g.add(put(solid(slab(hexagon(1.95), 0.36, 0.07), iron("#231a2c", 0.34)), 0, 4.12, 0));
-  g.add(put(sutures(1.95, 0, 0.5, glow(HUE.thread, 1.5), 0.34), 0, 4.12, 0));
+  g.add(solid(slab(hexagon(2.1), 0.5), iron("#231a2c", 0.34)));
+  g.add(put(lip(hexagon(2.1), hue, 1.9, 0.04), 0, 0.28, 0));
+  g.add(put(glass(1.76, 3.56, hue, 1, 0.1), 0, 0.5, 0));
+  g.add(put(solid(slab(hexagon(1.86), 0.4), iron("#231a2c", 0.34)), 0, 4.06, 0));
+  g.add(put(sutures(1.86, 0, 0.5, glow(HUE.thread, 1.5), 0.42), 0, 4.14, 0));
   const k = key(metal("#f0c063"));
   k.scale.setScalar(0.72);
   k.rotation.set(0, 0.5, 0.35);
@@ -149,7 +139,7 @@ function permit(hue: string) {
   g.add(sheet(iron("#2a211c", 0.5), -0.55, 0.2), sheet(iron("#3a2f25", 0.5), -0.28, 0.09));
   const front = sheet(bone(), 0, -0.03);
   const ink = new MeshStandardMaterial({ color: "#3b302a", roughness: 0.8 });
-  [2.5, 1.9, 2.2, 1.3].forEach((w, i) => front.add(put(block(w, 0.17, 0.06, i ? ink : glow(HUE.thread, 0.75), 0.03), -1.4 + w / 2, 1.75 - i * 0.52, 0.17)));
+  [2.5, 1.9, 2.2, 1.3].forEach((w, i) => front.add(put(block(w, 0.17, 0.06, i ? ink : glow(HUE.thread, 0.75), 0.03), -1.4 + w / 2, 1.75 - i * 0.52, 0.15)));
   const seal = new Group();
   const rim = solid(new CylinderGeometry(1.02, 1.08, 0.26, 40), metal(hue));
   rim.rotation.x = Math.PI / 2;
@@ -163,7 +153,7 @@ function permit(hue: string) {
   const mark = solid(slab(tick, 0.16, 0.03), iron("#3a240c", 0.5));
   mark.rotation.x = Math.PI / 2;
   seal.add(put(mark, 0, -0.04, 0.1));
-  front.add(put(seal, 0.72, -1.28, 0.3));
+  front.add(put(seal, 0.72, -1.28, 0.25));
   g.add(front);
   g.rotation.set(-0.14, -0.46, 0.06);
   return g;
@@ -172,11 +162,11 @@ function permit(hue: string) {
 function nest(hue: string) {
   const g = new Group();
   g.add(solid(slab(hexagon(2.75), 0.34, 0.06), iron("#13211f", 0.36)));
-  g.add(put(new Mesh(slab(hexagon(2.82), 0.035, 0), glow(hue, 1.9)), 0, 0.2, 0));
+  g.add(put(lip(hexagon(2.75), hue, 1.9), 0, 0.18, 0));
   for (const [r, h, c] of [[2.35, 3.3, hue], [1.62, 2.3, HUE.units], [0.92, 1.35, HUE.thread]] as const) {
-    g.add(put(glass(r, h, c, 0.9, 0.055), 0, 0.38 + (2.4 - r) * 0.02, 0));
+    g.add(put(glass(r, h, c, 0.9, 0.055), 0, 0.34, 0));
   }
-  g.add(put(cubes(heap(22, 0.27, 0.95), 0.27, candy(HUE.units, 0.6)), 0, 0.4, 0));
+  g.add(put(cubes(heap(22, 0.27, 0.95), 0.27, candy(HUE.units, 0.6)), 0, 0.35, 0));
   // Budget on its way back to the parent.
   const back = Array.from({ length: 13 }, (_, i) => {
     const t = i / 12;
@@ -217,8 +207,8 @@ function chain(hue: string) {
     const bad = i === 4;
     const edge = bad ? HUE.thread : hue;
     b.add(block(1.06, 1.06, 1.06, iron(bad ? "#3a1812" : "#1b1d31", 0.32), 0.14));
-    for (const y of [-0.4, 0.4]) b.add(put(new Mesh(new RoundedBoxGeometry(1.085, 0.035, 1.085, 2, 0.015), glow(edge, 1.9)), 0, y, 0));
-    b.add(put(lettering(String(i + 1), "#ffffff", 0.42), 0.06, 0, 0.545));
+    for (const y of [-0.38, 0.34]) b.add(put(lip(roundedRect(1.06, 1.06, 0.14), edge, 1.9, 0.03, 0), 0, y, 0));
+    b.add(put(lettering(String(i + 1), "#ffffff", 0.42), 0, 0, 0.55));
     b.position.copy(p);
     b.rotation.set(0.1 * (i % 2), -0.26 + i * 0.09, bad ? 0.26 : 0);
     if (bad) b.position.y += 0.34;
@@ -244,7 +234,7 @@ function fan(hue: string) {
   const g = new Group();
   const source = new Group();
   source.add(block(1.5, 2.1, 0.5, iron("#12242e", 0.32), 0.18));
-  [0.85, 0.6, 0.95, 0.5].forEach((w, i) => source.add(put(block(w, 0.1, 0.05, glow(i ? "#d8f1ff" : hue, i ? 0.55 : 1.5), 0.02), -0.48 + w / 2, 0.62 - i * 0.32, 0.27)));
+  [0.85, 0.6, 0.95, 0.5].forEach((w, i) => source.add(put(block(w, 0.1, 0.05, glow(i ? "#d8f1ff" : hue, i ? 0.55 : 1.5), 0.02), -0.48 + w / 2, 0.62 - i * 0.32, 0.255)));
   g.add(put(source, -2.7, 0, 0));
   const ends: [string, number, Group][] = [
     [HUE.live, 1.75, new Group()],
@@ -262,13 +252,13 @@ function fan(hue: string) {
       g.add(new Mesh(new TubeGeometry(curve, 60, 0.022, 8), glow(color, 1.7)));
     }
     end.add(block(1.5, 1.06, 0.5, iron("#1d1b1f", 0.32), 0.18));
-    end.add(put(new Mesh(new RoundedBoxGeometry(1.53, 0.05, 0.53, 2, 0.02), glow(color, 1.6)), 0, -0.36, 0));
+    end.add(put(lip(roundedRect(1.5, 0.5, 0.18), color, 1.6, 0.035, 0), 0, -0.32, 0));
     g.add(put(end, 2.6, y, 0));
   }
   const [mcp, cli, rust] = ends.map(([, , e]) => e) as [Group, Group, Group];
-  mcp.add(put(lettering("{ }", "#d5fff4", 0.6), 0, 0.08, 0.26));
-  cli.add(put(lettering("$ _", "#fff0c9", 0.6), 0, 0.08, 0.26));
-  rust.add(put(lettering("fn", "#e3e6ff", 0.42), 0, 0.08, 0.26));
+  mcp.add(put(lettering("{ }", "#d5fff4", 0.6), 0, 0.08, 0.27));
+  cli.add(put(lettering("$ _", "#fff0c9", 0.6), 0, 0.08, 0.27));
+  rust.add(put(lettering("fn", "#e3e6ff", 0.42), 0, 0.08, 0.27));
   return g;
 }
 /** The kernel and the model, side by side, and the one place where they differ. */
@@ -294,7 +284,7 @@ function twins(hue: string) {
   }
   return g;
 }
-/** Six gates. Work is on the first two, and none has been passed. */
+/** The six gates of the roadmap, lit as far as the work has come. */
 function gates(hue: string) {
   const g = new Group();
   const arch = (lit: number) => {
@@ -328,16 +318,16 @@ export interface Pose {
   floor?: number;
 }
 export const POSES = {
-  keys: { make: keys, hue: HUE.thread, from: [0.42, 0.06, 16.5] },
-  stack: { make: (h) => stack(h), hue: HUE.units, from: [0.2, 0.46, 21], floor: -2.1 },
-  vault: { make: vault, hue: HUE.violet, from: [0.35, 0.24, 14.5], floor: -2.3 },
+  keys: { make: keys, hue: HUE.rose, from: [0.42, 0.06, 16.5] },
+  stack: { make: (h) => stack(h), hue: HUE.lime, from: [0.2, 0.46, 21], floor: -2.1 },
+  vault: { make: vault, hue: HUE.thread, from: [0.35, 0.24, 14.5], floor: -2.3 },
   permit: { make: permit, hue: HUE.units, from: [0.1, 0.1, 14] },
   nest: { make: nest, hue: HUE.live, from: [0.35, 0.44, 18], floor: -1.8 },
   tiles: { make: tiles, hue: "#5fd39a", from: [0.55, 0.62, 25] },
   chain: { make: chain, hue: HUE.log, from: [0.24, 0.24, 22] },
   fan: { make: fan, hue: HUE.sky, from: [-0.3, 0.14, 18] },
   twins: { make: twins, hue: HUE.lime, from: [0.3, 0.3, 17] },
-  gates: { make: gates, hue: HUE.rose, from: [0.62, 0.17, 19], floor: -2.2 },
+  gates: { make: gates, hue: "#ffa05c", from: [0.62, 0.17, 19], floor: -2.2 },
 } satisfies Record<string, Pose>;
 export type Thing = keyof typeof POSES;
 export const floorLight = (hue: string) => pool(hue, 16, 0.34);

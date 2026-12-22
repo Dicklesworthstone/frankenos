@@ -1,35 +1,44 @@
-/** The recorded session, one command at a time. */
-import { $, $$, reduced } from "./lib";
+/** One console session on two processors: recorded on x86-64, run now on the page's Arm64 machine. */
+import { entries, run } from "../client/machine";
+import type { LogRecord } from "../session";
+import { $, $$, embedded, onShow, reduced, sleep } from "./lib";
 
-export default function replay(root: HTMLElement) {
-  const steps = $$<HTMLButtonElement>(root, "[data-step]");
-  const turns = $$(root, "[data-turn]");
-  const term = $(root, ".term");
-  const next = $<HTMLButtonElement>(root, '[data-do="next"]');
-  let at = 0;
-  const show = (i: number) => {
-    at = i;
-    steps.forEach((s, j) => {
-      if (j === i) s.setAttribute("aria-current", "step");
-      else s.removeAttribute("aria-current");
-      s.toggleAttribute("data-past", j < i);
-    });
-    turns.forEach((t, j) => {
-      t.hidden = j > i;
-      t.toggleAttribute("data-now", j === i);
-    });
-    $(root, "[data-at]").textContent = `${i + 1} of ${steps.length}`;
-    $(next, "span").textContent = i === steps.length - 1 ? "Start again" : "Next command";
-    const turn = turns[i]!;
-    const top = turn.offsetTop + turn.offsetHeight - term.clientHeight + 24;
-    term.scrollTo({ top: Math.max(0, top), behavior: reduced ? "auto" : "smooth" });
-    // On a phone the commands are a strip that scrolls sideways.
-    const strip = steps[i]!.closest("ol")!;
-    const item = steps[i]!.parentElement!;
-    if (strip.scrollWidth > strip.clientWidth) strip.scrollTo({ left: item.offsetLeft - 16, behavior: reduced ? "auto" : "smooth" });
-  };
-  steps.forEach((s, i) => s.addEventListener("click", () => show(i)));
-  next.addEventListener("click", () => show((at + 1) % steps.length));
-  // Opens on the restart, with the service's first life above it.
-  show(3);
+export default function twice(root: HTMLElement) {
+  const { commands, records } = embedded<{ commands: string[]; records: LogRecord[] }>(root, "session");
+  const rows = $$(root, "[data-row]");
+  const say = $(root, "[data-say]");
+  const go = $<HTMLButtonElement>(root, '[data-do="run"]');
+  async function compare() {
+    go.disabled = true;
+    for (const r of rows) {
+      delete r.dataset.state;
+      $(r, ".mine").textContent = "················";
+    }
+    try {
+      const { trace, ms } = await run("console", { args: ["console"] }, `${commands.join("\n")}\n`);
+      const mine = entries(trace);
+      let same = 0;
+      for (const [i, row] of rows.entries()) {
+        const hash = mine[i]?.hash ?? "missing";
+        $(row, ".mine").textContent = hash;
+        const match = hash === records[i]!.hash;
+        row.dataset.state = match ? "same" : "other";
+        if (match) same++;
+        if (!reduced) await sleep(170);
+      }
+      say.textContent = `${same} of ${rows.length} hashes are identical. The Arm64 run took ${Math.round(ms)} ms in this tab.`;
+    } catch (error) {
+      say.textContent = "The machine didn’t load. Run it again to retry.";
+      console.error(error);
+    } finally {
+      go.disabled = false;
+    }
+  }
+  go.addEventListener("click", () => void compare());
+  let begun = false;
+  onShow(root, (shown) => {
+    if (!shown || begun) return;
+    begun = true;
+    void compare();
+  });
 }

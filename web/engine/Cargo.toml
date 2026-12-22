@@ -12,6 +12,9 @@ publish = false
 [workspace]
 
 [dependencies]
+fos-boot = { path = "../../crates/frame/fos-boot" }
+fos-frame-api = { path = "../../crates/frame/fos-frame-api" }
+fos-frame-pci = { path = "../../crates/frame/fos-frame-pci" }
 fos-frame-sync = { path = "../../crates/frame/fos-frame-sync" }
 fos-lab = { path = "../../crates/lab/fos-lab" }
 fos-nucleus-region = { path = "../../crates/nucleus/fos-nucleus-region" }

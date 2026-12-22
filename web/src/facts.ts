@@ -1,5 +1,5 @@
 /** Numbers the page states, read from the repository each time the site is built. */
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dir, "../..");
@@ -37,7 +37,7 @@ const FAMILIES: [name: string, groups: string[]][] = [
   ["Identity and limits", ["credentials", "limits_info", "sandboxing", "namespaces"]],
   ["Shared-memory IPC", ["sysv_posix_ipc"]],
   ["Refused by design", ["refused_by_design"]],
-  ["Unclassified", ["unclassified_absent"]],
+  ["Everything else", ["unclassified_absent"]],
 ];
 const camel = (name: string) => name.replace(/(?:^|_+)(\w)/g, (_, c: string) => c.toUpperCase());
 /** The kernel's own source, without its test modules. */
@@ -70,6 +70,13 @@ if (answered < 80) throw Error(`Only ${answered} system calls found in the kerne
 const refine = read("crates/lab/fos-refine/src/lib.rs");
 const constant = (name: string) => Number(refine.match(new RegExp(`const ${name}: \\w+ = ([\\d_]+)`))![1]!.replaceAll("_", ""));
 export const campaignOps = constant("OBJECTS_V1_SEEDS") * constant("OBJECTS_V1_STEPS");
+
+/* ---------- The machine in the page ---------- */
+export const guest = {
+  /** Bytes of the kernel and the computer under it, compiled. */
+  kernel: statSync(join(repo, "web/engine/fos-guest.wasm")).size,
+  quakes: read("web/data/quakes.csv").trim().split("\n").length - 1,
+};
 
 /* ---------- The interface definition the compiler figure starts from ---------- */
 export const lease = read("nerve/lease.nerve");

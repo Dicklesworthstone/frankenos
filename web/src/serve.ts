@@ -1,6 +1,7 @@
 /** Serves out/ the way the Worker does. PORT chooses the port; 0 takes any free one. */
 import { existsSync, statSync } from "node:fs";
 import { join, normalize, resolve } from "node:path";
+import { isolation } from "../headers.js";
 
 const out = resolve(import.meta.dir, "../out");
 const find = (path: string) => {
@@ -16,7 +17,7 @@ export const serve = (port = 0) =>
     fetch(request) {
       const found = find(new URL(request.url).pathname);
       // The card page is set from a string, so its fonts are cross-origin requests.
-      const headers = { "access-control-allow-origin": "*" };
+      const headers = { ...isolation, "access-control-allow-origin": "*" };
       return found
         ? new Response(Bun.file(found), { headers })
         : new Response(Bun.file(join(out, "404.html")), { status: 404, headers });
