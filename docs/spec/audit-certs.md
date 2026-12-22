@@ -12,14 +12,37 @@ anti-vacuity verifier controls (`crates/services/hosted-plane/src/audit.rs`).
 
 ## Objects and transitions
 
-- `AuditWitness` / `AuditRecord`: append-only effect log recording direct and delegated
-  capability effects (`ReadSubtree`, `WriteSubtree`, `SendNetwork`, `DelegateHandle`,
-  `RetireHandle`), persisting to disk and rebuilding cleanly from scratch.
+- `AuditWitness` / `AuditRecord`: direct and delegated effects (`ReadSubtree`, `WriteSubtree`,
+  `SendNetwork`, `DelegateHandle`, `RetireHandle`). The hosted plane keeps no second log of them. It
+  derives them from the Witness log, on opening and after each record, so a restart finds the same.
 - `AuditCheckpoint`: commits `[start_seq..=end_seq]`, the BLAKE3 `merkle_root`, the
   authenticated `scope_counts` per principal closure (direct + transitive delegated handles),
-  and `known_retired_handles`.
+  `known_retired_handles`, the coverage and the gaps.
+- Coverage: the places whose changes the server always records before or together with the change.
+  These are `/workspace`, `/forks`, `/config` and `/mail`. Network sends are not covered, because the
+  hosted plane sees only those that a caller reports with `audit.record`.
+- Gap: a time or place that the records do not explain, with the reason. There are two kinds:
+  `no_recorded_outcome` (a change began and the log does not say how it ended) and
+  `record_without_a_rule` (this version of the server does not know what a record changed).
 - `UseCertificate` / `NonUseCertificate`: scoped receipt bundles carrying Merkle inclusion
   proofs verified into a 3-way `CertificateVerdict` (`Verified`, `Refuted`, `Withheld`).
+
+## Rules of the hosted plane (`fos-hvqp0.1`)
+
+- `said` in `src/audit.rs` has one rule for each kind of Witness record. It names the principal and the
+  places that the record changed. A test takes every record name out of the sources and fails if one has no
+  rule. A record without a rule makes every later non-use certificate `Withheld`.
+- Verdicts on non-use are decided in this order. A record that touches the subtree refutes. A subtree
+  outside the coverage is withheld (`place_not_recorded`). A gap that overlaps it is withheld with the
+  reason of the gap. Only then is the certificate `Verified`.
+- A promotion counts for the caller and for everyone who worked on that branch. A swarm agent counts as a
+  delegate of the caller who started it.
+- `/depot` and `/services` are never `Verified`. Publications and ended services are recorded after they
+  happen, so a crash can hide one. A record of one still refutes.
+- Paths are compared without their case, because the disk of a Mac takes `A` and `a` for one file. An
+  absolute path below the workspace of the server means the same file as its `/workspace` name.
+- A service is named by the digest of its token. No record or reply holds the token itself.
+- Every reply says what it covers under `covers`: no reads, and no changes made past this server.
 
 ## Invariants
 
@@ -41,8 +64,8 @@ anti-vacuity verifier controls (`crates/services/hosted-plane/src/audit.rs`).
   receipt set, unauthorized network sink, or observed direct/delegated access to the protected
   subtree.
 - `CertificateVerdict::Withheld`: truncated Witness history (`observed_history_start >
-  checkpoint.start_seq`), unknown principal scope, or missing retired handle in reconstructed
-  handle closure.
+  checkpoint.start_seq`), unknown principal scope, missing retired handle in reconstructed
+  handle closure, a place outside the coverage, or a gap.
 
 ## Nerve interface
 
@@ -59,8 +82,14 @@ by `hosted-plane sec11 --profile <dir>`.
   handle or truncated history, refute on seeded hidden delegated access, and reject
   `AlwaysRefuseVerifier`.
 
+- `fos-hvqp0.1`: a certificate after each kind of change, before and after a restart
+  (`fos_hvqp0_1_*` in `src/bus.rs` and `src/audit.rs`). `certificates_across_kills` in
+  `scripts/test_hst02_e2e.py` kills the server as soon as an edit is in the log and compares each
+  certificate with the file on the disk.
+
 ## Open questions
 
+- Reads are not recorded, so no certificate can say that a file was not read. That needs mediated reads.
 - Full native kernel-emitted Witness traces for live zones stay gated on `GFT.01` / `SEC.01`
   native integration (default: verify the exact Merkle/completeness/non-use certificate format
   and verifier under `Hosted` and `Simulated` first).

@@ -634,7 +634,8 @@ service Workspace {
     tier core;
   }
 
-  /// Issue and verify a Merkle-authenticated use certificate over a principal's delegation closure.
+  /// Certificate about the network sends of a principal and its delegates. The hosted plane sees only
+  /// reported sends, so it refutes or withholds and never verifies.
   method audit_use_cert(
     workspace: DirHandle,
     root_principal: PrincipalRef,
@@ -644,7 +645,8 @@ service Workspace {
     tier core;
   }
 
-  /// Issue and verify a Merkle-authenticated non-use certificate proving a subtree was untouched.
+  /// Certificate that a principal and its delegates changed nothing under a subtree through this server.
+  /// It does not cover reads or changes made past the server.
   method audit_non_use_cert(
     workspace: DirHandle,
     root_principal: PrincipalRef,

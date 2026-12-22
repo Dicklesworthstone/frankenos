@@ -1803,9 +1803,14 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             .and_then(|d| d.get("receipt_count"))
             .and_then(JsonVal::as_i64)
             .unwrap_or(0);
-        if code != 0 || uc_verdict != "Verified" || uc_count != 5 {
+        // All reported sends are allowed, but the server does not see each send.
+        if code != 0
+            || uc_verdict != "Withheld"
+            || !uc_ok_raw.contains("network_sends_are_not_recorded")
+            || uc_count != 5
+        {
             return Err(format!(
-                "T36 use-cert must be Verified(5): code={code} out={uc_ok_raw} err={err}"
+                "T36 use-cert must be Withheld(5): code={code} out={uc_ok_raw} err={err}"
             ));
         }
         let (code, uc_bad_sink, err) = eval_cmd(
@@ -1837,7 +1842,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // + delegated subtree-touch refutation!
         let (code, nu_ok_raw, err) = eval_cmd(
             &mut sh,
-            "fos audit non-use-cert agent-audit /vault/secrets --json",
+            "fos audit non-use-cert agent-audit /workspace/other --json",
         )?;
         if code != 0
             || !nu_ok_raw.contains("\"verdict\":\"Verified\"")
@@ -1845,6 +1850,18 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         {
             return Err(format!(
                 "T37 non-use-cert must verify with retired h-del-1: code={code} out={nu_ok_raw} err={err}"
+            ));
+        }
+        let (code, nu_place, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert agent-audit /vault/secrets --json",
+        )?;
+        if code != 0
+            || !nu_place.contains("\"verdict\":\"Withheld\"")
+            || !nu_place.contains("place_not_recorded")
+        {
+            return Err(format!(
+                "T37 a place that no record covers must withhold: code={code} out={nu_place} err={err}"
             ));
         }
         let (code, nu_trunc, err) = eval_cmd(

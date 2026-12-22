@@ -6,7 +6,7 @@
 
 use crate::durable;
 use crate::json::JsonValue;
-use crate::witness::{PlaneError, ProfileJail};
+use crate::witness::{PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::ct_eq;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,17 @@ impl AuditEffectKind {
             Self::SendNetwork => "send_network",
             Self::DelegateHandle => "delegate_handle",
             Self::RetireHandle => "retire_handle",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "read_subtree" => Some(Self::ReadSubtree),
+            "write_subtree" => Some(Self::WriteSubtree),
+            "send_network" => Some(Self::SendNetwork),
+            "delegate_handle" => Some(Self::DelegateHandle),
+            "retire_handle" => Some(Self::RetireHandle),
+            _ => None,
         }
     }
 }
@@ -155,14 +166,8 @@ impl AuditRecord {
             return Err("malformed audit line".into());
         }
         let seq = parts[0].parse::<u64>().map_err(|e| e.to_string())?;
-        let kind = match parts[6] {
-            "read_subtree" => AuditEffectKind::ReadSubtree,
-            "write_subtree" => AuditEffectKind::WriteSubtree,
-            "send_network" => AuditEffectKind::SendNetwork,
-            "delegate_handle" => AuditEffectKind::DelegateHandle,
-            "retire_handle" => AuditEffectKind::RetireHandle,
-            other => return Err(format!("unknown audit kind {other}")),
-        };
+        let kind = AuditEffectKind::parse(parts[6])
+            .ok_or_else(|| format!("unknown audit kind {}", parts[6]))?;
         Ok(Self {
             seq,
             principal: unescape_audit_field(parts[1])?,
@@ -189,6 +194,24 @@ pub struct ScopedReceipt {
     pub proof: Vec<MerkleStep>,
 }
 
+/// What a set of audit records is complete for. A certificate says no more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditCoverage {
+    /// Every change at or below these is in the records.
+    pub places: Vec<String>,
+    /// Every network send is in the records.
+    pub sends: bool,
+}
+
+/// Something may have been changed, and the records do not say whether it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditGap {
+    /// Without a name, anyone may have done it.
+    pub principal: Option<String>,
+    pub subtree: String,
+    pub why: String,
+}
+
 /// Authenticated Witness checkpoint committing the Merkle root, window bounds,
 /// and per-principal scoped-effect count (covering both direct and delegated handles)
 /// so omitting even one delegated receipt fails completeness (`fos-apl0`).
@@ -199,17 +222,20 @@ pub struct AuditCheckpoint {
     pub merkle_root: String,
     pub scope_counts: BTreeMap<String, usize>,
     pub known_retired_handles: BTreeSet<String>,
+    pub coverage: AuditCoverage,
+    pub gaps: Vec<AuditGap>,
     pub checkpoint_digest: String,
 }
 
 impl AuditCheckpoint {
     /// Deterministic length-prefixed commitment over every checkpoint field,
-    /// including all per-principal scope counts and every retired handle ID.
+    /// including all per-principal scope counts, every retired handle ID, and what
+    /// the records do not cover.
     #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
     pub fn compute_digest(&self) -> String {
         use std::fmt::Write as _;
         let mut preimage = format!(
-            "ckpt-v2:{}:{}:{};scopes={};",
+            "ckpt-v3:{}:{}:{};scopes={};",
             self.start_seq,
             self.end_seq,
             self.merkle_root,
@@ -226,6 +252,21 @@ impl AuditCheckpoint {
         );
         for handle in &self.known_retired_handles {
             push_len_prefixed(&mut preimage, handle);
+        }
+        let _ = write!(
+            &mut preimage,
+            "sends={};places={};",
+            self.coverage.sends,
+            self.coverage.places.len()
+        );
+        for place in &self.coverage.places {
+            push_len_prefixed(&mut preimage, place);
+        }
+        let _ = write!(&mut preimage, "gaps={};", self.gaps.len());
+        for gap in &self.gaps {
+            push_opt_len_prefixed(&mut preimage, gap.principal.as_deref());
+            push_len_prefixed(&mut preimage, &gap.subtree);
+            push_len_prefixed(&mut preimage, &gap.why);
         }
         blake3_hex(preimage.as_bytes())
     }
@@ -261,16 +302,327 @@ pub enum CertificateVerdict {
     Withheld(String),
 }
 
+/// The places of the hosted plane whose changes are all in its log. A record is
+/// there before each of them begins, or the record is itself the change.
+///
+/// - `/workspace/<path>`: a file of the workspace, zones included.
+/// - `/forks/<branch>/<path>`: a file of a branch.
+/// - `/config/<key>`: a setting.
+/// - `/mail/<recipient>`.
+///
+/// `/depot/<domain>/<name>` and `/services/<name>` are not here. A publication and
+/// the end of a service are recorded after they happened, so a crash can hide one.
+/// A record of them refutes a certificate, and without one it is withheld.
+pub const PLACES: [&str; 4] = ["/workspace", "/forks", "/config", "/mail"];
+
+const REPORT: &str = "audit.record";
+const SWARM: &str = "workspace.swarm.run";
+
+/// What one record of the log says about the places of the plane.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Nothing,
+    /// These may change from now on, until a record tells how it ended.
+    Begins(Vec<String>),
+    Changed(Vec<String>),
+}
+
+/// A name as one part of a path.
+fn part(name: &str) -> String {
+    match name {
+        "." => "%2E".into(),
+        ".." => "%2E%2E".into(),
+        _ => name
+            .replace('/', "%2F")
+            .replace('\\', "%5C")
+            .replace('\0', "%00"),
+    }
+}
+
+/// A field of a record, or of the receipt in it.
+fn field<'a>(rec: &'a WitnessRecord, key: &str) -> Option<&'a JsonValue> {
+    let receipt = || rec.payload.get("receipt")?.get(key);
+    rec.payload.get(key).or_else(receipt)
+}
+
+fn text<'a>(rec: &'a WitnessRecord, key: &str) -> Option<&'a str> {
+    let value = field(rec, key).and_then(JsonValue::as_str);
+    value.filter(|value| !value.is_empty())
+}
+
+/// The rule for each kind of record. A record without one, or without the names
+/// that its rule needs, gives `None`. After that nothing can be excluded.
+fn said(rec: &WitnessRecord) -> Option<Said> {
+    let below = |place: &str, path: &str| {
+        let parts = path.split('/').map(part).collect::<Vec<_>>();
+        format!("{place}/{}", parts.join("/"))
+    };
+    let named = |place: &str, key: &str| Some(format!("{place}/{}", part(text(rec, key)?)));
+    let what = match rec.kind {
+        WitnessKind::SessionRegister
+        | WitnessKind::LeaseAcquire
+        | WitnessKind::LeaseConflict
+        | WitnessKind::MailDeliver
+        | WitnessKind::MailAck => return Some(Said::Nothing),
+        WitnessKind::MailIntent => {
+            return Some(Said::Changed(vec![named("/mail", "recipient")?]));
+        }
+        WitnessKind::DepotPublish => {
+            let domain = named("/depot", "domain")?;
+            return Some(Said::Changed(vec![named(&domain, "root_name")?]));
+        }
+        WitnessKind::SessionEvent => text(rec, "event")?,
+        WitnessKind::OpIntent | WitnessKind::OpCommit => text(rec, "method")?,
+    };
+    let places = match what {
+        "workspace.edit" | "workspace.undo" => vec![below("/workspace", text(rec, "path")?)],
+        "workspace.fork" | "workspace.discard" => vec![named("/forks", "branch")?],
+        "workspace.fork.edit" => {
+            vec![below(&named("/forks", "branch")?, text(rec, "path")?)]
+        }
+        "oci.materialize" => vec![named("/workspace/zones", "zone")?],
+        "config.views" => vec![format!("{}/etc", named("/workspace/zones", "zone")?)],
+        "service.start" | "service.restart" | "service.stop" | "service.fault" => {
+            vec![named("/services", "service").or_else(|| named("/services", "name"))?]
+        }
+        // Until `fos-zckc7.15` the record did not say which settings changed.
+        "config.commit" => match field(rec, "changes") {
+            Some(changes) => {
+                let keys = changes.as_object()?.keys();
+                keys.map(|key| format!("/config/{}", part(key))).collect()
+            }
+            None => vec!["/config".into()],
+        },
+        // The record of the mail itself says that there is mail.
+        "mail.send" if rec.kind == WitnessKind::OpIntent => vec![named("/mail", "recipient")?],
+        // The rest changes what the server knows, and none of the places. What a
+        // caller reports about itself is taken in as it is. A swarm run and a
+        // promotion consist of steps that have their own records.
+        "mail.send"
+        | REPORT
+        | SWARM
+        | "workspace.promote"
+        | "allowance.spend"
+        | "anchor.capture"
+        | "approval.challenge"
+        | "approval.return"
+        | "approval.spend"
+        | "approval.vote"
+        | "budget.carve"
+        | "config.authority_spend"
+        | "config.trial_confirmed"
+        | "edit.refused"
+        | "exposure.cancel"
+        | "exposure.reconcile"
+        | "exposure.reserve"
+        | "lease.acquire"
+        | "lease.expire"
+        | "lease.release"
+        | "lease.renew"
+        | "log.cut"
+        | "log.gap"
+        | "workspace.epoch.advance"
+        | "workspace.idem.compact"
+        | "workspace.init" => return Some(Said::Nothing),
+        _ => return None,
+    };
+    Some(if rec.kind == WitnessKind::OpIntent {
+        Said::Begins(places)
+    } else {
+        Said::Changed(places)
+    })
+}
+
 /// Append-only Audit Witness supporting Merkle inclusion proofs, checkpoints, and clean rebuild.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditWitness {
     records: Vec<AuditRecord>,
     retired_handles: BTreeSet<String>,
+    coverage: AuditCoverage,
+    /// Everyone in the log, also those who changed nothing.
+    seen: BTreeSet<String>,
+    /// What has begun and has no recorded end, by operation and method.
+    open: BTreeMap<(String, String), Vec<AuditGap>>,
+    /// The first record that says nothing usable.
+    unexplained: Option<AuditGap>,
+    /// Who changed something in a branch that exists.
+    branches: BTreeMap<String, BTreeSet<String>>,
+    /// The digest of the token that a running service has.
+    service_tokens: BTreeMap<String, String>,
+    applied_seq: u64,
+}
+
+impl Default for AuditWitness {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            retired_handles: BTreeSet::new(),
+            coverage: AuditCoverage {
+                places: vec!["/".into()],
+                sends: true,
+            },
+            seen: BTreeSet::new(),
+            open: BTreeMap::new(),
+            unexplained: None,
+            branches: BTreeMap::new(),
+            service_tokens: BTreeMap::new(),
+            applied_seq: 0,
+        }
+    }
 }
 
 impl AuditWitness {
+    /// Records that are complete, because whoever makes them writes down everything.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What the log of a hosted plane says about [`PLACES`] (`fos-hvqp0.1`).
+    pub fn from_records(records: &[WitnessRecord]) -> Self {
+        let mut audit = Self {
+            coverage: AuditCoverage {
+                places: PLACES.map(str::to_owned).to_vec(),
+                // The plane does not see what its callers send elsewhere.
+                sends: false,
+            },
+            ..Self::default()
+        };
+        for rec in records {
+            audit.apply(rec);
+        }
+        audit
+    }
+
+    pub fn applied_seq(&self) -> u64 {
+        self.applied_seq
+    }
+
+    /// Take in the next record of the log. None is refused: one that cannot be
+    /// understood is a gap, and then nothing is certified.
+    pub fn apply(&mut self, rec: &WitnessRecord) {
+        let follows = rec.seq == self.applied_seq + 1;
+        self.applied_seq = rec.seq;
+        self.seen.insert(rec.principal.clone());
+        let method = text(rec, "method").unwrap_or_default();
+        let operation = (rec.op_id.clone(), method.to_owned());
+        if rec.kind == WitnessKind::OpCommit {
+            self.open.remove(&operation);
+        }
+        let done = follows.then(|| said(rec)).flatten();
+        let done = done.filter(|_| self.take_side_effects(rec, method));
+        match done {
+            Some(Said::Nothing) => {}
+            Some(Said::Begins(places)) => {
+                let mut gaps = Vec::new();
+                for who in self.writers(rec) {
+                    gaps.extend(places.iter().map(|place| AuditGap {
+                        principal: Some(who.clone()),
+                        subtree: place.clone(),
+                        why: format!("no_recorded_outcome:witness_seq={}", rec.seq),
+                    }));
+                }
+                self.open.insert(operation, gaps);
+            }
+            Some(Said::Changed(places)) => {
+                let handle = text(rec, "lease_id").unwrap_or(&rec.op_id);
+                for who in self.writers(rec) {
+                    for place in &places {
+                        let kind = AuditEffectKind::WriteSubtree;
+                        self.append(&who, None, handle, place, None, kind);
+                    }
+                }
+            }
+            None => {
+                self.unexplained.get_or_insert_with(|| AuditGap {
+                    principal: None,
+                    subtree: "/".into(),
+                    why: format!("record_without_a_rule:witness_seq={}", rec.seq),
+                });
+            }
+        }
+    }
+
+    /// The caller, and for a change that comes from a branch everyone who worked
+    /// on that branch.
+    fn writers(&self, rec: &WitnessRecord) -> BTreeSet<String> {
+        let branch = text(rec, "promoted_from_branch");
+        let authors = branch.and_then(|branch| self.branches.get(branch));
+        let authors = authors.into_iter().flatten().cloned();
+        authors.chain([rec.principal.clone()]).collect()
+    }
+
+    /// Branches, the agents of a swarm, service tokens, and what callers report.
+    /// It is false if the record lacks something that is needed here.
+    fn take_side_effects(&mut self, rec: &WitnessRecord, method: &str) -> bool {
+        use AuditEffectKind::{DelegateHandle, RetireHandle};
+        match (method, rec.kind) {
+            ("workspace.fork", WitnessKind::OpIntent) => {
+                let Some(branch) = text(rec, "branch") else {
+                    return false;
+                };
+                let authors = BTreeSet::from([rec.principal.clone()]);
+                self.branches.insert(branch.to_owned(), authors);
+            }
+            ("workspace.fork.edit", WitnessKind::OpIntent) => {
+                let Some(branch) = text(rec, "branch") else {
+                    return false;
+                };
+                let authors = self.branches.entry(branch.to_owned()).or_default();
+                authors.insert(rec.principal.clone());
+            }
+            (SWARM, WitnessKind::OpIntent) => {
+                let request = field(rec, "request");
+                let count = request.and_then(|request| request.get("agents"));
+                let count = count.and_then(JsonValue::as_u64);
+                let (Some(run), Some(count @ ..=64)) = (text(rec, "run_id"), count) else {
+                    return false;
+                };
+                let handle = format!("swarm:{run}");
+                let place = format!("/workspace/swarm/{}", part(run));
+                for nth in 1..=count {
+                    let agent = format!("{run}-agent-{nth}");
+                    let caller = Some(rec.principal.as_str());
+                    self.append(&agent, caller, &handle, &place, None, DelegateHandle);
+                }
+            }
+            (
+                "service.start" | "service.restart" | "service.stop" | "service.fault",
+                WitnessKind::OpCommit,
+            ) => {
+                let Some(name) = text(rec, "name") else {
+                    return false;
+                };
+                let (service, place) = (format!("svc:{name}"), format!("/services/{}", part(name)));
+                let parent = Some("init.supervisor");
+                if let Some(old) = self.service_tokens.remove(name) {
+                    self.append(&service, parent, &old, &place, None, RetireHandle);
+                }
+                if matches!(method, "service.start" | "service.restart") {
+                    let Some(token) = text(rec, "token_digest") else {
+                        return false;
+                    };
+                    self.append(&service, parent, token, &place, None, DelegateHandle);
+                    self.service_tokens
+                        .insert(name.to_owned(), token.to_owned());
+                }
+            }
+            (REPORT, _) => {
+                let kind = text(rec, "kind").and_then(AuditEffectKind::parse);
+                let (Some(handle), Some(place), Some(kind)) =
+                    (text(rec, "handle_id"), text(rec, "subtree"), kind)
+                else {
+                    return false;
+                };
+                let (parent, sink) = (text(rec, "delegated_from"), text(rec, "sink"));
+                self.append(&rec.principal, parent, handle, place, sink, kind);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn last(&self) -> Option<&AuditRecord> {
+        self.records.last()
     }
 
     pub fn append(
@@ -367,23 +719,34 @@ impl AuditWitness {
         compute_merkle_proof(&leaves, leaf_index)
     }
 
-    /// Resolve all principals & handles owned by or transitively delegated from `root_principal`.
-    pub fn principal_closure(&self, root_principal: &str) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut principals = BTreeSet::new();
-        principals.insert(root_principal.to_string());
-        loop {
-            let before = principals.len();
-            for rec in &self.records {
-                if let Some(ref parent) = rec.delegated_from
-                    && principals.contains(parent)
-                {
-                    principals.insert(rec.principal.clone());
-                }
-            }
-            if principals.len() == before {
-                break;
+    /// Who got something from whom.
+    fn delegates(&self) -> BTreeMap<&str, BTreeSet<&str>> {
+        let mut delegates: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for rec in &self.records {
+            if let Some(parent) = &rec.delegated_from {
+                let below = delegates.entry(parent).or_default();
+                below.insert(&rec.principal);
             }
         }
+        delegates
+    }
+
+    /// The receipts of these principals.
+    fn receipts_of(&self, principals: &BTreeSet<String>) -> Vec<ScopedReceipt> {
+        let levels = merkle_levels(self.leaf_hashes());
+        let records = self.records.iter().enumerate();
+        let theirs = records.filter(|(_, rec)| principals.contains(&rec.principal));
+        let receipt = |(leaf_index, record): (usize, &AuditRecord)| ScopedReceipt {
+            record: record.clone(),
+            leaf_index,
+            proof: proof_from(&levels, leaf_index),
+        };
+        theirs.map(receipt).collect()
+    }
+
+    /// Resolve all principals & handles owned by or transitively delegated from `root_principal`.
+    pub fn principal_closure(&self, root_principal: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        let principals = closure(root_principal, &self.delegates());
         let mut handles = BTreeSet::new();
         for rec in &self.records {
             if principals.contains(&rec.principal) {
@@ -398,23 +761,21 @@ impl AuditWitness {
         let end_seq = self.records.last().map_or(0, |r| r.seq);
         let merkle_root = self.merkle_root();
 
-        let mut roots = BTreeSet::new();
+        let mut own: BTreeMap<&str, usize> = BTreeMap::new();
         for rec in &self.records {
-            roots.insert(rec.principal.clone());
-            if let Some(ref parent) = rec.delegated_from {
-                roots.insert(parent.clone());
-            }
+            *own.entry(&rec.principal).or_default() += 1;
         }
-        let mut scope_counts = BTreeMap::new();
-        for root in roots {
-            let (principals, _) = self.principal_closure(&root);
-            let count = self
-                .records
-                .iter()
-                .filter(|r| principals.contains(&r.principal))
-                .count();
-            scope_counts.insert(root, count);
-        }
+        let delegates = self.delegates();
+        let roots = self.seen.iter().map(String::as_str);
+        let roots = roots.chain(own.keys().copied());
+        let roots: BTreeSet<&str> = roots.chain(delegates.keys().copied()).collect();
+        let scope = |root: &str| {
+            let principals = closure(root, &delegates);
+            let counts = principals.iter().filter_map(|who| own.get(who.as_str()));
+            (root.to_owned(), counts.sum::<usize>())
+        };
+        let scope_counts = roots.into_iter().map(scope).collect();
+        let gaps = self.unexplained.iter().chain(self.open.values().flatten());
 
         let mut ckpt = AuditCheckpoint {
             start_seq,
@@ -422,6 +783,8 @@ impl AuditWitness {
             merkle_root,
             scope_counts,
             known_retired_handles: self.retired_handles.clone(),
+            coverage: self.coverage.clone(),
+            gaps: gaps.cloned().collect(),
             checkpoint_digest: String::new(),
         };
         ckpt.checkpoint_digest = ckpt.compute_digest();
@@ -434,18 +797,7 @@ impl AuditWitness {
         allowed_sinks: BTreeSet<String>,
     ) -> UseCertificate {
         let (principals, _) = self.principal_closure(root_principal);
-        let mut receipts = Vec::new();
-        for (idx, rec) in self.records.iter().enumerate() {
-            if principals.contains(&rec.principal)
-                && let Some(proof) = self.merkle_proof(idx)
-            {
-                receipts.push(ScopedReceipt {
-                    record: rec.clone(),
-                    leaf_index: idx,
-                    proof,
-                });
-            }
-        }
+        let receipts = self.receipts_of(&principals);
         UseCertificate {
             root_principal: root_principal.to_string(),
             allowed_sinks,
@@ -462,18 +814,7 @@ impl AuditWitness {
         protected_subtree: &str,
     ) -> NonUseCertificate {
         let (principals, handles) = self.principal_closure(root_principal);
-        let mut receipts = Vec::new();
-        for (idx, rec) in self.records.iter().enumerate() {
-            if principals.contains(&rec.principal)
-                && let Some(proof) = self.merkle_proof(idx)
-            {
-                receipts.push(ScopedReceipt {
-                    record: rec.clone(),
-                    leaf_index: idx,
-                    proof,
-                });
-            }
-        }
+        let receipts = self.receipts_of(&principals);
         let retired_in_scope: BTreeSet<String> = self
             .retired_handles
             .iter()
@@ -532,7 +873,21 @@ fn certified_principal_closure(
     principals
 }
 
-fn normalize_absolute_subtree(path: &str) -> Option<String> {
+/// `root` and everyone who got something from it, directly or not.
+fn closure(root: &str, delegates: &BTreeMap<&str, BTreeSet<&str>>) -> BTreeSet<String> {
+    let mut found = BTreeSet::from([root.to_owned()]);
+    let mut next = vec![root];
+    while let Some(parent) = next.pop() {
+        for child in delegates.get(parent).into_iter().flatten() {
+            if found.insert((*child).to_owned()) {
+                next.push(child);
+            }
+        }
+    }
+    found
+}
+
+pub fn normalize_absolute_subtree(path: &str) -> Option<String> {
     if !path.starts_with('/') || path.contains('\0') || path.contains('\\') {
         return None;
     }
@@ -561,8 +916,11 @@ fn is_subtree_ancestor_or_eq(parent: &str, child: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether a change at one of them can be a change of the other. The disk of a Mac
+/// takes `A` and `a` for one file, so letters count without their case.
 fn subtrees_overlap(a: &str, b: &str) -> bool {
-    is_subtree_ancestor_or_eq(a, b) || is_subtree_ancestor_or_eq(b, a)
+    let [a, b] = [a, b].map(|path| path.to_uppercase().to_lowercase());
+    is_subtree_ancestor_or_eq(&a, &b) || is_subtree_ancestor_or_eq(&b, &a)
 }
 
 impl AuditVerifier for WitnessAuditVerifier {
@@ -666,6 +1024,9 @@ impl AuditVerifier for WitnessAuditVerifier {
                     return CertificateVerdict::Refuted(format!("unauthorized_sink:{sink}"));
                 }
             }
+        }
+        if !checkpoint.coverage.sends {
+            return CertificateVerdict::Withheld("network_sends_are_not_recorded".into());
         }
         CertificateVerdict::Verified
     }
@@ -814,6 +1175,19 @@ impl AuditVerifier for WitnessAuditVerifier {
                 }
             }
         }
+        // Nothing in the records speaks against it. Now they must also be able to.
+        let mut places = checkpoint.coverage.places.iter();
+        if !places.any(|place| is_subtree_ancestor_or_eq(place, &protected)) {
+            return CertificateVerdict::Withheld("place_not_recorded".into());
+        }
+        let open = checkpoint.gaps.iter().find(|gap| {
+            let who = gap.principal.as_ref();
+            who.is_none_or(|who| allowed_principals.contains(who))
+                && subtrees_overlap(&gap.subtree, &protected)
+        });
+        if let Some(gap) = open {
+            return CertificateVerdict::Withheld(gap.why.clone());
+        }
         CertificateVerdict::Verified
     }
 }
@@ -844,12 +1218,10 @@ fn merkle_parent(left: &str, right: &str) -> String {
     blake3_hex(format!("merkle-node:{left}:{right}").as_bytes())
 }
 
-pub fn compute_merkle_root(leaves: &[String]) -> String {
-    if leaves.is_empty() {
-        return blake3_hex(b"merkle-empty");
-    }
-    let mut level = leaves.to_vec();
-    while level.len() > 1 {
+/// The leaves, and above them each level up to the root.
+fn merkle_levels(leaves: Vec<String>) -> Vec<Vec<String>> {
+    let mut levels = vec![leaves];
+    while let Some(level) = levels.last().filter(|level| level.len() > 1) {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         let mut i = 0;
         while i < level.len() {
@@ -862,18 +1234,24 @@ pub fn compute_merkle_root(leaves: &[String]) -> String {
             }
             i += 2;
         }
-        level = next;
+        levels.push(next);
     }
-    level.remove(0)
+    levels
 }
 
-pub fn compute_merkle_proof(leaves: &[String], mut index: usize) -> Option<Vec<MerkleStep>> {
-    if index >= leaves.len() {
-        return None;
-    }
+pub fn compute_merkle_root(leaves: &[String]) -> String {
+    let levels = merkle_levels(leaves.to_vec());
+    let root = levels.last().and_then(|level| level.first());
+    root.cloned().unwrap_or_else(|| blake3_hex(b"merkle-empty"))
+}
+
+pub fn compute_merkle_proof(leaves: &[String], index: usize) -> Option<Vec<MerkleStep>> {
+    (index < leaves.len()).then(|| proof_from(&merkle_levels(leaves.to_vec()), index))
+}
+
+fn proof_from(levels: &[Vec<String>], mut index: usize) -> Vec<MerkleStep> {
     let mut proof = Vec::new();
-    let mut level = leaves.to_vec();
-    while level.len() > 1 {
+    for level in levels.iter().filter(|level| level.len() > 1) {
         let is_right = index % 2 == 1;
         if is_right {
             proof.push(MerkleStep {
@@ -886,20 +1264,9 @@ pub fn compute_merkle_proof(leaves: &[String], mut index: usize) -> Option<Vec<M
                 sibling_hash: level[index + 1].clone(),
             });
         }
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                next.push(merkle_parent(&level[i], &level[i + 1]));
-            } else {
-                next.push(level[i].clone());
-            }
-            i += 2;
-        }
-        level = next;
         index /= 2;
     }
-    Some(proof)
+    proof
 }
 
 fn leaf_index_matches_merkle_path(
@@ -1105,4 +1472,147 @@ pub fn run_sec11_integrated(
         ("merkle_root", JsonValue::str_val(&ckpt.merkle_root)),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of this kind with every field that a rule can need.
+    fn record(seq: u64, kind: WitnessKind, what: &str) -> WitnessRecord {
+        let what_is = match kind {
+            WitnessKind::SessionEvent => "event",
+            _ => "method",
+        };
+        let changes = JsonValue::obj(vec![("a.b", JsonValue::Int(1))]);
+        let mut fields = vec![
+            (what_is, JsonValue::str_val(what)),
+            ("path", JsonValue::str_val("dir/file")),
+            ("changes", changes),
+        ];
+        for key in ["branch", "domain", "name", "recipient", "root_name", "zone"] {
+            fields.push((key, JsonValue::str_val(key)));
+        }
+        WitnessRecord {
+            seq,
+            prev_hash: String::new(),
+            op_id: format!("op-{seq}"),
+            principal: "ann".into(),
+            kind,
+            payload: JsonValue::obj(fields),
+            record_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn fos_hvqp0_1_each_record_names_its_place() {
+        use WitnessKind::{DepotPublish, MailIntent, OpCommit, OpIntent, SessionEvent};
+        let rules = [
+            (OpCommit, "workspace.edit", "/workspace/dir/file"),
+            (OpCommit, "workspace.undo", "/workspace/dir/file"),
+            (OpCommit, "workspace.fork", "/forks/branch"),
+            (OpCommit, "workspace.fork.edit", "/forks/branch/dir/file"),
+            (OpCommit, "workspace.discard", "/forks/branch"),
+            (OpCommit, "oci.materialize", "/workspace/zones/zone"),
+            (OpCommit, "config.views", "/workspace/zones/zone/etc"),
+            (OpCommit, "config.commit", "/config/a.b"),
+            (OpCommit, "service.start", "/services/name"),
+            (OpCommit, "service.stop", "/services/name"),
+            (DepotPublish, "", "/depot/domain/root_name"),
+            (MailIntent, "", "/mail/recipient"),
+        ];
+        for (kind, what, place) in rules {
+            let changed = Said::Changed(vec![place.to_owned()]);
+            assert_eq!(said(&record(1, kind, what)), Some(changed), "{what}");
+            // Without the names in it, such a record explains nothing.
+            let mut bare = record(1, kind, what);
+            let method = ("method", JsonValue::str_val(what));
+            bare.payload = JsonValue::obj(vec![method]);
+            let expected = (what == "config.commit").then(|| vec!["/config".to_owned()]);
+            assert_eq!(said(&bare), expected.map(Said::Changed), "{what}");
+        }
+        let begins = Said::Begins(vec!["/workspace/dir/file".into()]);
+        let begun = record(1, OpIntent, "workspace.edit");
+        assert_eq!(said(&begun), Some(begins));
+        assert_eq!(said(&record(1, SessionEvent, "workspace.edit.v2")), None);
+        assert_eq!(part("../a"), "..%2Fa");
+        assert_eq!(part(".."), "%2E%2E");
+    }
+
+    /// Whoever adds a kind of record has to say here what it changes.
+    #[test]
+    fn fos_hvqp0_1_every_record_in_the_source_has_a_rule() {
+        let sources = [
+            include_str!("anchors.rs"),
+            include_str!("approvals.rs"),
+            include_str!("atlas.rs"),
+            include_str!("bus.rs"),
+            include_str!("config.rs"),
+            include_str!("witness.rs"),
+            include_str!("workflow.rs"),
+        ];
+        let heads = [
+            ("(\"method\", JsonValue::str_val(\"", WitnessKind::OpCommit),
+            (
+                "(\"event\", JsonValue::str_val(\"",
+                WitnessKind::SessionEvent,
+            ),
+            ("record_change(op_id, principal, \"", WitnessKind::OpCommit),
+            ("record_change(op_id, caller, \"", WitnessKind::OpCommit),
+        ];
+        let mut found = BTreeSet::new();
+        for source in sources {
+            let end = source.find("#[cfg(test)]\nmod ").unwrap_or(source.len());
+            for (head, kind) in heads {
+                for rest in source[..end].split(head).skip(1) {
+                    let name = rest.split('"').next().unwrap();
+                    // Requests to another program, which are not in the log.
+                    if !name.starts_with("tools/") {
+                        found.insert(name);
+                        assert!(said(&record(1, kind, name)).is_some(), "{name}");
+                    }
+                }
+            }
+        }
+        for name in ["audit.record", "config.views", "edit.refused", "log.cut"] {
+            assert!(found.contains(name), "{name}: {found:?}");
+        }
+        assert!(found.len() > 25, "{found:?}");
+    }
+
+    /// The live token of a service opened the service, and it stood in the replies.
+    #[test]
+    fn fos_hvqp0_1_a_service_is_named_by_the_digest_of_its_token() {
+        let service = |seq, method: &str, digest: Option<&str>| {
+            let mut fields = vec![("name", JsonValue::str_val("svc"))];
+            fields.extend(digest.map(|digest| ("token_digest", JsonValue::str_val(digest))));
+            let mut rec = record(seq, WitnessKind::OpCommit, method);
+            rec.payload = JsonValue::obj(vec![
+                ("method", JsonValue::str_val(method)),
+                ("receipt", JsonValue::obj(fields)),
+            ]);
+            rec
+        };
+        let mut log = vec![
+            service(1, "service.start", Some("d1")),
+            service(2, "service.restart", Some("d2")),
+            service(3, "service.stop", None),
+        ];
+        let audit = AuditWitness::from_records(&log);
+        let (names, handles) = audit.principal_closure("init.supervisor");
+        assert!(names.contains("svc:svc"));
+        assert_eq!(handles, BTreeSet::from(["d1".into(), "d2".into()]));
+        let retired = audit.create_checkpoint().known_retired_handles;
+        assert_eq!(retired, handles);
+        assert!(audit.create_checkpoint().gaps.is_empty());
+
+        // A start without the digest is not understood, and so is a hole in the log.
+        log.push(service(4, "service.start", None));
+        let gaps = AuditWitness::from_records(&log).create_checkpoint().gaps;
+        assert_eq!(gaps[0].why, "record_without_a_rule:witness_seq=4");
+        let gaps = AuditWitness::from_records(&log[1..])
+            .create_checkpoint()
+            .gaps;
+        assert_eq!(gaps[0].why, "record_without_a_rule:witness_seq=2");
+    }
 }

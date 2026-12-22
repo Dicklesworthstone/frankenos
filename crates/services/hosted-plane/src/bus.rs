@@ -16,7 +16,8 @@ use crate::approvals::{
 };
 use crate::atlas::{HostedAtlas, OpLifecycle, OpProjection, lease_end, workspace_path};
 use crate::audit::{
-    AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
+    AuditCheckpoint, AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict,
+    WitnessAuditVerifier, normalize_absolute_subtree,
 };
 use crate::config::{ConfigError, ConfigTransactor, ConfigValue, TrialOutcome, trial_op_id};
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
@@ -339,6 +340,7 @@ impl HostedState {
         let vault = SecretsVault::open(vault_witness, &passphrase, seal_policy, boot_profile);
         let config = config_from(witness.records())?;
         let recorded = Recorded::from_records(witness.records())?;
+        let audit = AuditWitness::from_records(witness.records());
         let mut graph = SystemGraph::new();
         graph.add_node("init.supervisor", "public", "hosted-plane-supervisor");
         let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
@@ -367,7 +369,7 @@ impl HostedState {
             vault,
             config,
             recorded,
-            audit: AuditWitness::new(),
+            audit,
             crashes: LocalCrashStore::new(),
             last_sealed_blob: None,
             next_crash_seq: 1,
@@ -448,6 +450,9 @@ impl HostedState {
     /// Take in the records that the view and the approvals have not seen yet.
     fn catch_up(&mut self) -> Result<(), PlaneError> {
         let new = |seen: u64| self.witness.records().iter().skip(seen as usize);
+        for rec in new(self.audit.applied_seq()) {
+            self.audit.apply(rec);
+        }
         for rec in new(self.atlas.applied_seq) {
             self.atlas.apply(rec)?;
         }
@@ -473,6 +478,7 @@ impl HostedState {
         let recorded = Recorded::from_records(witness.records())?;
         self.atlas = HostedAtlas::rebuild_from_records(witness.records())?;
         (self.approvals, self.config, self.recorded) = (approvals, config, recorded);
+        self.audit = AuditWitness::from_records(witness.records());
         self.witness = witness;
         self.advance_counters();
         Ok(())
@@ -1771,12 +1777,14 @@ impl HostedState {
             "config.trial.eval" => {
                 self.handle_config_trial_eval(request_id, posture, surface, op_id, principal, args)
             }
-            "config.views" => self.handle_config_views(request_id, posture, surface, args),
+            "config.views" => {
+                self.handle_config_views(request_id, posture, surface, op_id, principal, args)
+            }
             "config.import-view" => {
                 self.handle_config_import_view(request_id, posture, surface, args)
             }
             "audit.record" => {
-                self.handle_audit_record(request_id, posture, surface, principal, args)
+                self.handle_audit_record(request_id, posture, surface, op_id, principal, args)
             }
             "audit.checkpoint" => self.handle_audit_checkpoint(request_id, posture, surface),
             "audit.cert.use" => self.handle_audit_cert_use(request_id, posture, surface, args),
@@ -3117,14 +3125,6 @@ impl HostedState {
                     EdgeKind::MemberOfZone,
                     "public",
                 );
-                self.audit.append(
-                    principal,
-                    None,
-                    &zone_node,
-                    &format!("/zones/{zone_name}"),
-                    None,
-                    AuditEffectKind::WriteSubtree,
-                );
                 let mut fields = match receipt {
                     JsonValue::Object(f) => f,
                     _ => BTreeMap::new(),
@@ -3194,15 +3194,7 @@ impl HostedState {
         if let Some(svc) = self.services.get_mut(name) {
             svc.state = "wait_unconfirmed".into();
             if let Some(tok) = svc.active_token.take() {
-                self.revoked_service_tokens.insert(tok.clone());
-                self.audit.append(
-                    &format!("svc:{name}"),
-                    Some("init.supervisor"),
-                    &tok,
-                    &format!("/services/{name}"),
-                    None,
-                    AuditEffectKind::RetireHandle,
-                );
+                self.revoked_service_tokens.insert(tok);
             }
         }
     }
@@ -3229,15 +3221,7 @@ impl HostedState {
         }
         let svc_node = format!("svc:{name}");
         if let Some(tok) = svc.active_token.take() {
-            self.revoked_service_tokens.insert(tok.clone());
-            self.audit.append(
-                &svc_node,
-                Some("init.supervisor"),
-                &tok,
-                &format!("/services/{name}"),
-                None,
-                AuditEffectKind::RetireHandle,
-            );
+            self.revoked_service_tokens.insert(tok);
         }
         self.record_worker_exit(name, CrashKind::ServiceCrash, pid, status);
         self.graph.remove_edge(
@@ -3721,14 +3705,6 @@ impl HostedState {
             .add_edge("init.supervisor", &svc_node, EdgeKind::Delegates, "public");
         self.graph
             .add_edge(&svc_node, &reg_node, EdgeKind::OwnsRegion, "public");
-        self.audit.append(
-            &svc_node,
-            Some("init.supervisor"),
-            &token,
-            &format!("/services/{name}"),
-            None,
-            AuditEffectKind::DelegateHandle,
-        );
         let receipt = JsonValue::obj(vec![
             ("name", JsonValue::str_val(name)),
             ("state", JsonValue::str_val("ready")),
@@ -3838,16 +3814,6 @@ impl HostedState {
                 &format!("region:{old_region}"),
                 EdgeKind::OwnsRegion,
                 "public",
-            );
-        }
-        if let Some(ref tok) = retired_tok {
-            self.audit.append(
-                &svc_node,
-                Some("init.supervisor"),
-                tok,
-                &format!("/services/{name}"),
-                None,
-                AuditEffectKind::RetireHandle,
             );
         }
         let receipt = JsonValue::obj(vec![
@@ -3966,16 +3932,6 @@ impl HostedState {
                 "public",
             );
         }
-        if let Some(ref tok) = retired_tok {
-            self.audit.append(
-                &svc_node,
-                Some("init.supervisor"),
-                tok,
-                &format!("/services/{name}"),
-                None,
-                AuditEffectKind::RetireHandle,
-            );
-        }
         let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
         let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
         let generation = prev_gen.saturating_add(1);
@@ -4028,14 +3984,6 @@ impl HostedState {
             .add_edge("init.supervisor", &svc_node, EdgeKind::Delegates, "public");
         self.graph
             .add_edge(&svc_node, &new_reg_node, EdgeKind::OwnsRegion, "public");
-        self.audit.append(
-            &svc_node,
-            Some("init.supervisor"),
-            &new_token,
-            &format!("/services/{name}"),
-            None,
-            AuditEffectKind::DelegateHandle,
-        );
         let receipt = JsonValue::obj(vec![
             ("name", JsonValue::str_val(name)),
             (
@@ -6457,10 +6405,12 @@ impl HostedState {
     }
 
     fn handle_config_views(
-        &self,
+        &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let lost = self.config.values_not_recorded();
@@ -6470,7 +6420,7 @@ impl HostedState {
                 request_id, posture, surface, code, &msg, det,
             ));
         }
-        let views = self.config.generated_views();
+        let views = self.config.generated_views().clone();
         let mut synced_zone: Option<String> = None;
         if let Some(zone) = args
             .get("zone")
@@ -6574,7 +6524,7 @@ impl HostedState {
                     ));
                 }
             };
-            match fs::symlink_metadata(&etc_dir) {
+            let missing = match fs::symlink_metadata(&etc_dir) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -6585,19 +6535,8 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Err(e) = durable::create_dirs(&etc_dir) {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            e.code(),
-                            &format!("create zone etc dir: {e}"),
-                            JsonValue::Null,
-                        ));
-                    }
-                }
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                 Err(e) => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -6608,6 +6547,28 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
+            };
+            // The files change in the workspace, so the log says so before and after.
+            let fields = JsonValue::obj(vec![
+                ("method", JsonValue::str_val("config.views")),
+                ("zone", JsonValue::str_val(zone)),
+                ("views_digest", JsonValue::str_val(&views.views_digest)),
+            ]);
+            let begun = fields.clone();
+            if let Err(e) = self.record_and_apply(op_id, principal, WitnessKind::OpIntent, begun) {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id, posture, surface, &e,
+                ));
+            }
+            if missing && let Err(e) = durable::create_dirs(&etc_dir) {
+                return DispatchOutcome::Reply(Self::err_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    e.code(),
+                    &format!("create zone etc dir: {e}"),
+                    JsonValue::Null,
+                ));
             }
             for (fname, body) in [
                 ("resolv.conf", views.resolv_conf.as_str()),
@@ -6624,6 +6585,12 @@ impl HostedState {
                         err.details,
                     ));
                 }
+            }
+            let done = self.record_and_apply(op_id, principal, WitnessKind::OpCommit, fields);
+            if let Err(e) = done {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id, posture, surface, &e,
+                ));
             }
             synced_zone = Some(zone.to_string());
         }
@@ -6714,15 +6681,32 @@ impl HostedState {
         ))
     }
 
-    fn parse_audit_kind(s: &str) -> Option<AuditEffectKind> {
-        match s {
-            "read_subtree" => Some(AuditEffectKind::ReadSubtree),
-            "write_subtree" => Some(AuditEffectKind::WriteSubtree),
-            "send_network" => Some(AuditEffectKind::SendNetwork),
-            "delegate_handle" => Some(AuditEffectKind::DelegateHandle),
-            "retire_handle" => Some(AuditEffectKind::RetireHandle),
-            _ => None,
+    /// A path as the audit records name it. A file of the workspace has one name
+    /// there, also when a caller gives its place on this machine.
+    fn audited_place(&self, path: &str) -> String {
+        let Some(place) = normalize_absolute_subtree(path) else {
+            return path.to_owned();
+        };
+        let root = self.workspace_root.as_deref().and_then(Path::to_str);
+        let inside = root.and_then(|root| place.strip_prefix(root));
+        match inside.filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+            Some(rest) => format!("/workspace{rest}"),
+            None => place,
         }
+    }
+
+    /// What a certificate speaks about, and what it says nothing about.
+    fn audit_coverage(checkpoint: &AuditCheckpoint) -> JsonValue {
+        let places = checkpoint.coverage.places.iter();
+        JsonValue::obj(vec![
+            (
+                "changes_through_this_server_under",
+                JsonValue::Array(places.map(JsonValue::str_val).collect()),
+            ),
+            ("changes_past_this_server", JsonValue::Bool(false)),
+            ("reads", JsonValue::Bool(false)),
+            ("network_sends", JsonValue::Bool(checkpoint.coverage.sends)),
+        ])
     }
 
     fn handle_audit_record(
@@ -6730,6 +6714,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
         caller: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
@@ -6759,7 +6744,6 @@ impl HostedState {
                 }
             }
         }
-        let target_principal = caller;
         let delegated_from = args
             .get("delegated_from")
             .and_then(JsonValue::as_str)
@@ -6795,7 +6779,7 @@ impl HostedState {
         let Some(kind) = args
             .get("kind")
             .and_then(JsonValue::as_str)
-            .and_then(Self::parse_audit_kind)
+            .and_then(AuditEffectKind::parse)
         else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -6810,14 +6794,29 @@ impl HostedState {
             .get("sink")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty());
-        let rec = self.audit.append(
-            target_principal,
-            delegated_from,
-            handle_id,
-            subtree,
-            sink,
-            kind,
-        );
+        let place = self.audited_place(subtree);
+        let mut fields = vec![
+            ("handle_id", JsonValue::str_val(handle_id)),
+            ("subtree", JsonValue::str_val(&place)),
+            ("kind", JsonValue::str_val(kind.as_str())),
+        ];
+        let optional = [("delegated_from", delegated_from), ("sink", sink)];
+        for (key, value) in optional {
+            fields.extend(value.map(|value| (key, JsonValue::str_val(value))));
+        }
+        if let Err(e) = self.record_change(op_id, caller, "audit.record", fields) {
+            return Self::refusal(request_id, posture, surface, &e);
+        }
+        let Some(rec) = self.audit.last() else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "WITNESS_ERROR",
+                "the report is recorded, and the audit records do not show it",
+                JsonValue::Null,
+            ));
+        };
         let leaf_digest = rec.leaf_digest();
         let merkle_root = self.audit.merkle_root();
         DispatchOutcome::Reply(Self::ok_envelope(
@@ -6865,6 +6864,15 @@ impl HostedState {
             .iter()
             .map(JsonValue::str_val)
             .collect();
+        let gaps = ckpt.gaps.iter().map(|gap| {
+            let who = gap.principal.as_ref();
+            let origin = who.map_or("hosted-plane", String::as_str);
+            JsonValue::obj(vec![
+                ("principal", who.map_or(JsonValue::Null, JsonValue::str_val)),
+                ("subtree", reply::untrusted(&gap.subtree, origin)),
+                ("why", JsonValue::str_val(&gap.why)),
+            ])
+        });
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -6879,6 +6887,8 @@ impl HostedState {
                 ),
                 ("scope_counts", JsonValue::Object(scope_counts)),
                 ("retired_handles", JsonValue::Array(retired)),
+                ("covers", Self::audit_coverage(&ckpt)),
+                ("gaps", JsonValue::Array(gaps.collect())),
             ]),
         ))
     }
@@ -6955,6 +6965,7 @@ impl HostedState {
                 ("end_seq", JsonValue::Int(cert.end_seq as i64)),
                 ("merkle_root", JsonValue::str_val(&cert.merkle_root)),
                 ("receipt_count", JsonValue::Int(cert.receipts.len() as i64)),
+                ("covers", Self::audit_coverage(&ckpt)),
                 ("verdict", JsonValue::str_val(v_str)),
                 ("reason", reason),
             ]),
@@ -7023,9 +7034,8 @@ impl HostedState {
             }
         };
         let ckpt = self.audit.create_checkpoint();
-        let mut cert = self
-            .audit
-            .build_non_use_certificate(root_principal, protected_subtree);
+        let place = self.audited_place(protected_subtree);
+        let mut cert = self.audit.build_non_use_certificate(root_principal, &place);
         if let Some(t) = tamper_truncate_start {
             cert.observed_history_start = t;
         }
@@ -7058,6 +7068,7 @@ impl HostedState {
                     JsonValue::Int(cert.receipts_in_scope.len() as i64),
                 ),
                 ("retired_handles_included", JsonValue::Array(retired)),
+                ("covers", Self::audit_coverage(&ckpt)),
                 ("verdict", JsonValue::str_val(v_str)),
                 ("reason", reason),
             ]),
@@ -12641,7 +12652,8 @@ mod recorded_tests {
     fn fos_zckc7_16_no_operation_id_stops_the_server() {
         const STEPS: u64 = 1000;
         // These take the id of the request into the log.
-        const BY_ID: [&str; 13] = [
+        const BY_ID: [&str; 14] = [
+            "audit.record",
             "session.register",
             "depot.publish",
             "lease.acquire",
@@ -12717,6 +12729,11 @@ mod recorded_tests {
                 args.push(("recipient", text(NET)));
                 args.push(("health_credited", JsonValue::Bool(true)));
             }
+            if method == "audit.record" {
+                args.push(("handle_id", one_of(8)));
+                args.push(("kind", text("read_subtree")));
+                args.push(("subtree", text("/elsewhere")));
+            }
             let at = format!("step {nth}: {who} {id} {method}");
             let reply = send(&mut plane, who, &id, method, args);
             assert!(!code(&reply).starts_with("WITNESS"), "{at}: {reply:?}");
@@ -12737,6 +12754,176 @@ mod recorded_tests {
             assert!(done.contains(method), "never done: {method}, of {done:?}");
         }
         assert!(done.len() > 25, "{done:?}");
+        // Each record of all this has a rule, and a restart would find the same.
+        let audit = &plane.state.audit;
+        let records = plane.state.witness.records();
+        assert!(*audit == AuditWitness::from_records(records));
+        let gaps = audit.create_checkpoint().gaps;
+        let unknown = gaps.iter().find(|gap| gap.principal.is_none());
+        assert_eq!(unknown, None);
+        plane.remove();
+    }
+
+    /// The verdict on whether somebody left a place alone, and the reason.
+    fn certificate(plane: &mut Plane, who: &str, place: &str) -> (String, String) {
+        let args = vec![
+            ("root_principal", text(who)),
+            ("protected_subtree", text(place)),
+        ];
+        let told = data(&plane.call("op", "audit.cert.non-use", args));
+        let covers = told.get("covers").unwrap();
+        for key in ["reads", "network_sends", "changes_past_this_server"] {
+            assert_eq!(covers.get(key), Some(&JsonValue::Bool(false)), "{key}");
+        }
+        let field = |key| told.get(key).and_then(JsonValue::as_str).unwrap_or("");
+        (field("verdict").to_owned(), field("reason").to_owned())
+    }
+
+    /// Before a restart and after it.
+    fn certificates(plane: &mut Plane, expected: &[(&str, &str, &str)]) {
+        for restarted in [false, true] {
+            if restarted {
+                plane.restart();
+            }
+            for (who, place, verdict) in expected {
+                let (told, reason) = certificate(plane, who, place);
+                let at = format!("{who} {place}, restarted: {restarted}, {reason}");
+                assert_eq!(told, *verdict, "{at}");
+            }
+        }
+    }
+
+    /// The server certified that a file was left alone right after it had changed
+    /// that file for the same caller, and again after each restart.
+    #[test]
+    fn fos_hvqp0_1_a_change_refutes_a_certificate() {
+        let mut plane = Plane::new("certificates");
+        let path = |s: &str| ("path", text(s));
+        let branch = || ("branch", text("b"));
+        for who in ["ann", "bob", "eve"] {
+            let file = format!("{who}/File");
+            data(&plane.call(who, "workspace.lease.acquire", vec![path(&file)]));
+            let args = vec![path(&file), ("content", text("x"))];
+            data(&plane.call(who, "workspace.edit", args));
+        }
+        let own = ("agent", text("eve"));
+        data(&plane.call("eve", "workspace.undo", vec![own]));
+        data(&plane.call("bob", "workspace.fork", vec![branch()]));
+        let args = vec![branch(), path("late"), ("content", text("x"))];
+        data(&plane.call("bob", "workspace.fork.edit", args));
+        data(&plane.call("ann", "workspace.promote", vec![branch()]));
+        let args = vec![head(&plane), change(HOST, text("name"))];
+        data(&plane.call(NET, "config.commit", args));
+        let args = vec![
+            ("domain", text("d")),
+            ("root_name", text("r")),
+            ("content", text("x")),
+        ];
+        data(&plane.call("eve", "depot.publish", args));
+        let args = vec![
+            ("recipient", text("bob")),
+            ("idempotency_key", text("k")),
+            ("subject", text("s")),
+            ("body", text("private words")),
+        ];
+        data(&plane.call("eve", "mail.send", args));
+        let on_disk = format!("{}/ann/File", plane.ws.display());
+        let args = vec![
+            ("handle_id", text("h")),
+            ("kind", text("read_subtree")),
+            ("subtree", text(&on_disk)),
+        ];
+        data(&plane.call(SYS, "audit.record", args));
+
+        certificates(
+            &mut plane,
+            &[
+                ("ann", "/workspace/ann/File", "Refuted"),
+                ("ann", "/workspace/ann", "Refuted"),
+                ("ann", "/workspace/x/../ann//File", "Refuted"),
+                // For a Mac this is the same file.
+                ("ann", "/workspace/ANN/file", "Refuted"),
+                ("ann", &on_disk, "Refuted"),
+                ("ann", "/", "Refuted"),
+                ("ann", "/workspace/bob", "Verified"),
+                ("ann", "/workspace/an", "Verified"),
+                // Bob wrote it in a branch, and Ann brought it here.
+                ("ann", "/workspace/late", "Refuted"),
+                ("bob", "/workspace/late", "Refuted"),
+                ("bob", "/forks/b/late", "Refuted"),
+                ("ann", "/forks/b/late", "Verified"),
+                ("eve", "/workspace/late", "Verified"),
+                // An undo is a change too.
+                ("eve", "/workspace/eve/File", "Refuted"),
+                (NET, "/config/zone.hostname", "Refuted"),
+                (NET, "/config/net.dns.nameserver", "Verified"),
+                ("ann", "/config", "Verified"),
+                ("eve", "/mail/bob", "Refuted"),
+                ("ann", "/mail/bob", "Verified"),
+                (SYS, "/workspace/ann/File", "Refuted"),
+                // A record can speak against these, and nothing speaks for them.
+                ("eve", "/depot/d/r", "Refuted"),
+                ("eve", "/depot/d/other", "Withheld"),
+                ("ann", "/depot/d/r", "Withheld"),
+                ("ann", "/services/x", "Withheld"),
+                ("ann", "/etc/passwd", "Withheld"),
+                ("bob", "/", "Refuted"),
+                (NET, "/", "Refuted"),
+                ("nobody", "/workspace", "Withheld"),
+            ],
+        );
+        let shown = data(&plane.call("op", "audit.checkpoint", vec![]));
+        assert!(!format!("{shown:?}").contains("private words"));
+
+        let args = vec![("root_principal", text("ann"))];
+        let told = data(&plane.call("op", "audit.cert.use", args));
+        assert_eq!(told.get("verdict"), Some(&text("Withheld")), "{told:?}");
+        plane.remove();
+    }
+
+    #[test]
+    fn fos_hvqp0_1_what_no_record_explains_is_not_certified() {
+        let mut plane = Plane::new("unexplained");
+        let edit = vec![("path", text("a")), ("content", text("x"))];
+        data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
+        data(&plane.call("ann", "workspace.edit", edit));
+        // An edit that began, by a server that was killed then.
+        let begun = JsonValue::obj(vec![
+            ("method", text("workspace.edit")),
+            ("path", text("b")),
+        ]);
+        let log = &mut plane.state.witness;
+        let begun = log.append("begun", "bob", WitnessKind::OpIntent, begun);
+        let begun = begun.unwrap().seq;
+        certificates(
+            &mut plane,
+            &[
+                ("bob", "/workspace/b", "Withheld"),
+                ("bob", "/workspace", "Withheld"),
+                ("bob", "/workspace/a", "Verified"),
+                ("ann", "/workspace/b", "Verified"),
+                ("ann", "/workspace/a", "Refuted"),
+            ],
+        );
+        let why = certificate(&mut plane, "bob", "/workspace/b").1;
+        assert_eq!(why, format!("no_recorded_outcome:witness_seq={begun}"));
+
+        // A later version of the server records something that this one does not know.
+        let log = &mut plane.state.witness;
+        let new = JsonValue::obj(vec![("event", text("disk.format"))]);
+        let new = log.append("new", "eve", WitnessKind::SessionEvent, new);
+        let new = new.unwrap().seq;
+        certificates(
+            &mut plane,
+            &[
+                ("bob", "/workspace/a", "Withheld"),
+                ("ann", "/workspace/b", "Withheld"),
+                ("ann", "/config", "Withheld"),
+                ("ann", "/workspace/a", "Refuted"),
+            ],
+        );
+        let why = certificate(&mut plane, "ann", "/config").1;
+        assert_eq!(why, format!("record_without_a_rule:witness_seq={new}"));
         plane.remove();
     }
 }

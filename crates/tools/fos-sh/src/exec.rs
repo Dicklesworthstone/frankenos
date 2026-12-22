@@ -6602,7 +6602,7 @@ impl ShellState {
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
                                     stdout.push_str(&format!(
-                                        "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason}\n"
+                                        "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers=reported-sends\n"
                                     ));
                                 }
                                 0
@@ -6679,7 +6679,7 @@ impl ShellState {
                                         .and_then(JsonVal::as_str)
                                         .unwrap_or("-");
                                     stdout.push_str(&format!(
-                                        "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason}\n"
+                                        "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers=changes-through-this-server\n"
                                     ));
                                 }
                                 0

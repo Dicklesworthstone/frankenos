@@ -2300,11 +2300,13 @@ def main() -> int:
                 nerve_sock,
                 "fos audit record a1 read_subtree h1 /ws && fos audit record a1 send_network h2 /ws --sink https://ok.test && fos audit use-cert a1 --allow-sink https://ok.test --json",
             )
-            if r_au.returncode != 0 or '"verdict":"Verified"' not in r_au.stdout:
+            if r_au.returncode != 0 or '"verdict":"Withheld"' not in r_au.stdout or "sends_are_not" not in r_au.stdout:
                 errors.append(f"audit use-cert failed: {r_au.stdout!r} {r_au.stderr!r}")
-            r_nu = run_fos(fos_bin, nerve_sock, "fos audit non-use-cert a1 /vault/secrets --json")
-            if r_nu.returncode != 0 or '"verdict":"Verified"' not in r_nu.stdout:
-                errors.append(f"audit non-use-cert failed: {r_nu.stdout!r} {r_nu.stderr!r}")
+            # What a1 reports about itself refutes, and nothing certifies a place that the server does not record.
+            for place, verdict in (("/workspace/none-of-a1", "Verified"), ("/ws/x", "Refuted"), ("/vault/secrets", "Withheld")):
+                r_nu = run_fos(fos_bin, nerve_sock, f"fos audit non-use-cert a1 {place} --json")
+                if r_nu.returncode != 0 or f'"verdict":"{verdict}"' not in r_nu.stdout:
+                    errors.append(f"audit non-use-cert {place} is not {verdict}: {r_nu.stdout!r} {r_nu.stderr!r}")
 
             try:
                 worker_crash = check_worker_crash(fos_bin, nerve_sock, profile, s2)

@@ -22,6 +22,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -46,6 +47,8 @@ GROWTH = 1000  # requests before a kill, and again after it
 APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
 SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
 FEW_IDS = 400  # requests, with three operation ids for each 20 of them
+CERTIFICATES = 10  # edits, each with a kill
+AN_HOUR = 3_600_000  # An approval lasts a minute if nobody asks for more. A busy machine needs longer for some scenarios.
 # Appendix D.1 to D.3, written by hand.
 ENVELOPE = ["ok", "tool_version", "data", "meta", "warnings", "commands"]
 ERROR = ["code", "class", "message", "wrote", "retryable", "fix", "retry_after_ms", "evidence"]
@@ -104,7 +107,7 @@ class Plane:
         return json.loads(out)
 
     def serve(self, *more):
-        proc = subprocess.Popen([self.binary, "workspace-serve", *self.bound, "--timeout-secs", "120", *more],
+        proc = subprocess.Popen([self.binary, "workspace-serve", *self.bound, "--timeout-secs", "900", *more],
                                 stdout=subprocess.PIPE, text=True)
         self.servers.append(proc)
         return json.loads(proc.stdout.readline())
@@ -433,12 +436,18 @@ def leases_of_killed_agents(binary, root, seed, steps):
         if not check("serve", plane.serve().get("ok")):
             return
         for n, method in enumerate(("lease.acquire", "workspace.lease.acquire")):
-            ttl, bob, eve = rng.randrange(3000, 4000), f"bob{n}", f"eve{n}"
+            # On a busy machine a change can take seconds. The lease has to outlast some of them.
+            began = time.monotonic()
+            check(f"{method}: pace", edit("pat", f"pace{n}") == "LEASE_REQUIRED"
+                  and all(ask("pat", f"workspace.lease.{verb}", "pace").get("ok") for verb in ("acquire", "release")))
+            pace = int(1000 * (time.monotonic() - began))
+            ttl, bob, eve = rng.randrange(3000, 4000) + 5 * pace, f"bob{n}", f"eve{n}"
             agent = subprocess.Popen([sys.executable, "-IBc", AGENT, str(plane.profile / "nerve.sock"),
                                       bob, method, "d", str(ttl)], stdout=subprocess.PIPE, text=True)
             try:
                 first = json.loads(agent.stdout.readline())
-                check(f"{method}: granted", first.get("ok"), first)
+                if not check(f"{method}: granted", first.get("ok"), first):
+                    return
                 check(f"{method}: covers a file below", edit(bob, f"{bob} works") == "ok")
                 # Longer than the lease would last without the renewals.
                 refusals, until = [], time.monotonic() + 1.6 * ttl / 1000
@@ -458,7 +467,7 @@ def leases_of_killed_agents(binary, root, seed, steps):
             check(f"{method}: starts again", plane.serve().get("ok"))
             dead = time.monotonic()
             while (code(reply := ask(eve, method, "d")) == "LEASE_CONFLICT"
-                   and time.monotonic() < dead + 20):
+                   and time.monotonic() < dead + 20 + ttl / 1000):
                 time.sleep(0.1)
             waits.append(round(time.monotonic() - dead, 2))
             if not check(f"{method}: free by itself", reply.get("ok"), reply):
@@ -472,6 +481,8 @@ def leases_of_killed_agents(binary, root, seed, steps):
         # The same with commands beside the server. Nobody releases anything.
         lease = lambda verb, who, *more: plane.command("workspace-lease", [verb], "--agent", who, "--path", "d", *more)
         cat = lease("acquire", "cat", "--ttl-ms", "1000")
+        if not check("command: acquired", cat.get("ok"), cat):
+            return
         time.sleep(max(0, cat["data"]["expires_at_ms"] / 1000 - time.time()) + 0.01)
         check("command: over", code(lease("renew", "cat")) == "LEASE_NOT_HELD")
         dan = lease("acquire", "dan")
@@ -740,7 +751,7 @@ def settings_across_kills(binary, root, seed, steps):
         # A guarded setting that needed somebody's approval.
         wanted = {"expected_head": head(), "changes": {dns: "10.9.9.9"}}
         terms = ask("admin:net", "approval.challenge", operation_id="dns", effect_method="config.commit",
-                    effect_args=json.dumps(wanted), compensation_summary="undo it", presence_nonce="dns")["data"]
+                    effect_args=json.dumps(wanted), compensation_summary="undo it", presence_nonce="dns", ttl_ms=AN_HOUR)["data"]
         vote = ask("bob", "approval.vote", operation_id="dns", presence_nonce="dns", approved=True,
                    signed_challenge_digest=terms["canonical_digest"], presented_compensation_summary="undo it")
         reply = ask("admin:net", "config.commit", **wanted, approval_op_id="dns")
@@ -890,7 +901,125 @@ def few_operation_ids(binary, root, seed, steps):
         check("most kinds of change were made", len(done) >= 22, sorted(set(methods) - done))
         restart("at the end")
         check("one chain", not plane.chain()[1])
+        check("each record has a rule", not without_a_rule(plane), without_a_rule(plane))
         steps.append(("counts", True, {"requests": FEW_IDS, "kinds": len(done), "refused": refused}))
+    finally:
+        plane.close()
+
+
+def without_a_rule(plane):
+    """Records that no rule explains, so that no certificate can speak about that time (fos-hvqp0.1)."""
+    gaps = plane.request("op", "gaps", "audit.checkpoint")["data"]["gaps"]
+    return [gap["why"] for gap in gaps if gap["why"].startswith("record_without_a_rule")]
+
+
+def certificates_across_kills(binary, root, seed, steps):
+    """A server is killed while an agent changes a file. No certificate says that the agent left the file alone
+    when the disk shows the change (fos-hvqp0.1)."""
+    rng = random.Random(f"{seed}-certificates")
+    (root / "cw").mkdir()
+    plane = Plane(binary, root / "cp", root / "cw")
+    files = [(who, f"{who}/f{n}") for who in ("ann", "bob") for n in range(4)]
+    seen = {"edits": 0, "no reply": 0, "on the disk without a reply": 0, "Refuted": 0, "Withheld": 0, "Verified": 0}
+    on_disk, acknowledged, tried = set(), set(), set()
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def verdict(who, place):
+        reply = plane.request("op", "ask", "audit.cert.non-use", root_principal=who, protected_subtree=place)
+        return reply["data"]["verdict"], reply["data"]["reason"], reply["data"]["covers"]
+
+    def content(name):
+        path = plane.workspace / name
+        return path.read_text() if path.exists() else None
+
+    def edit(n, who, name):
+        """Change a file, and kill the server in turn when the log says that this began, when the disk shows the
+        change, and after the reply. The first server is stopped before it can read the request, so one kill
+        surely comes before a change. The others race with it."""
+        log, answer = plane.profile / "witness.log", []
+
+        def send():
+            try:
+                answer.append(plane.raw(who, f"c{n}", "workspace.edit", path=name, content=f"{n}"))
+            except OSError:
+                pass
+
+        if n == 0:
+            plane.servers[-1].send_signal(signal.SIGSTOP)
+        size = log.stat().st_size
+        came = (lambda: log.stat().st_size > size, lambda: content(name) == f"{n}", lambda: bool(answer))[n % 3]
+        client = threading.Thread(target=send)
+        client.start()
+        deadline = time.monotonic() + 30
+        while n and not came() and client.is_alive() and time.monotonic() < deadline:
+            pass
+        if n % 3 == 0:
+            time.sleep(rng.choice((0, 0, 0.001, 0.005)))
+        plane.kill()
+        client.join(60)
+        return bool(answer and answer[0] and json.loads(answer[0]).get("ok"))
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        for who, name in files:
+            plane.request(who, f"lease-{name}", "workspace.lease.acquire", path=name)
+        head = plane.request("op", "look", "config.get")["data"]["authority_head"]
+        reply = plane.request("admin:net", "host", "config.commit", expected_head=head, changes={"zone.hostname": "name"})
+        check("a setting is changed", reply.get("ok"), reply)
+        token = plane.request("op", "service", "service.start", name="svc")["data"]["active_token"]
+        wrong = []
+        for n in range(3 * CERTIFICATES):
+            if n >= CERTIFICATES and seen["on the disk without a reply"]:
+                break
+            who, name = rng.choice(files)
+            seen["edits"] += 1
+            tried.add((who, name))
+            done = edit(n, who, name)
+            written = content(name) == f"{n}"
+            if not check(f"starts again {n}", plane.serve().get("ok")):
+                return
+            if written or content(name) == f"{n}":
+                on_disk.add((who, name))
+                seen["on the disk without a reply"] += not done
+            if done:
+                acknowledged.add((who, name))
+            seen["no reply"] += not done
+            for asked in ("ann", "bob"):
+                for writer, place in files:
+                    told, why, _ = verdict(asked, f"/workspace/{place}")
+                    seen[told] += 1
+                    if asked != writer or (writer, place) not in tried:
+                        right = told == "Verified"
+                    elif (writer, place) in acknowledged:
+                        right = told == "Refuted"
+                    else:
+                        right = told != "Verified" or (writer, place) not in on_disk
+                    if not right:
+                        wrong.append((n, asked, place, told, why))
+        check("no certificate contradicts the disk", not wrong, wrong[:5])
+        check("a change without a reply was on the disk", seen["on the disk without a reply"], seen)
+        check("a kill came before a change", seen["no reply"] > seen["on the disk without a reply"], seen)
+        check("all three verdicts", seen["Refuted"] and seen["Verified"] and seen["Withheld"], seen)
+        for who, place, expected in (("admin:net", "/config/zone.hostname", "Refuted"),
+                                     ("admin:net", "/config/net.dns.nameserver", "Verified"),
+                                     ("ann", f"{plane.workspace.resolve()}/bob", "Verified"),
+                                     ("ann", "/depot/d/r", "Withheld"), ("ann", "/etc/passwd", "Withheld")):
+            told, why, covers = verdict(who, place)
+            check(f"{who} and {place.replace(str(plane.workspace.resolve()), '')}", told == expected, (told, why))
+        check("it does not speak about reads",
+              covers["reads"] is False and covers["changes_past_this_server"] is False
+              and covers["changes_through_this_server_under"] == ["/workspace", "/forks", "/config", "/mail"], covers)
+        check("each record has a rule", not without_a_rule(plane), without_a_rule(plane))
+        shown = [plane.raw("op", "token", "audit.checkpoint"),
+                 plane.raw("op", "token", "audit.cert.use", root_principal="init.supervisor")]
+        check("no reply shows the token of a service", not any(token.encode() in line for line in shown))
+        check("one chain", not plane.chain()[1])
+        steps.append(("counts", True, seen))
     finally:
         plane.close()
 
@@ -1217,7 +1346,7 @@ def approvals_across_kills(binary, root, seed, steps):
     def challenge(name, **more):
         return ask("ann", "approval.challenge", operation_id=name, effect_method="workspace.promote",
                    effect_args=json.dumps({"branch": name}), compensation_summary="undo it", presence_nonce=name,
-                   **more)["data"]
+                   **{"ttl_ms": AN_HOUR, **more})["data"]
 
     def vote(who, of):
         return code(ask(who, "approval.vote", operation_id=of["operation_id"], presence_nonce=of["presence_nonce"],
@@ -1689,7 +1818,7 @@ def main():
                 try:
                     own.mkdir()
                     scenario(binary, own, args.seed, steps)
-                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+                except Exception as e:  # Whatever it is, the steps before it say more.
                     steps.append((f"{scenario.__name__} stopped", False, repr(e)))
                 return steps
 
@@ -1698,7 +1827,7 @@ def main():
                          ("fos-zckc7.11", leases_of_killed_agents), ("fos-zckc7.13", growing_log),
                          ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
                          ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
-                         ("fos-zckc7.5", every_method),
+                         ("fos-zckc7.5", every_method), ("fos-hvqp0.1", certificates_across_kills),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
                 found = list(pool.map(run, range(len(scenarios)), [scenario for _, scenario in scenarios]))
@@ -1714,7 +1843,9 @@ def main():
                     unrun_total += passed is None
                     if not passed:
                         all_ok = False
-                        first_divergence = first_divergence or f"{case}:{step}: {detail}"[:600]
+                        why = f"{case}:{step}: {detail}"[:600]
+                        first_divergence = first_divergence or why
+                        print(why, file=sys.stderr)
                     stream.write(json.dumps({"case": case, "step_name": step, "passed": passed,
                                              "observed": detail, "replay_cmd": replay_cmd}) + "\n")
 

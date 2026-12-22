@@ -941,6 +941,9 @@ ISOLATED = {
         },
         cases={
             "hosted-plane": [
+                "audit::tests::fos_hvqp0_1_a_service_is_named_by_the_digest_of_its_token",
+                "audit::tests::fos_hvqp0_1_each_record_names_its_place",
+                "audit::tests::fos_hvqp0_1_every_record_in_the_source_has_a_rule",
                 "bus::approval_tests::fos_9is0m_2_an_approval_is_for_one_effect",
                 "bus::approval_tests::fos_9is0m_2_an_effect_in_the_words_of_a_caller_counts_for_nothing",
                 "bus::approval_tests::fos_9is0m_2_files_that_change_in_between_stop_a_promotion",
@@ -963,6 +966,8 @@ ISOLATED = {
                 "bus::lease_tests::fos_zckc7_9_an_old_log_opens_and_the_numbers_go_on_above_it",
                 "bus::lease_tests::fos_zckc7_9_both_calls_agree_with_a_small_model",
                 "bus::one_writer_tests::refresh_reloads_only_what_others_changed",
+                "bus::recorded_tests::fos_hvqp0_1_a_change_refutes_a_certificate",
+                "bus::recorded_tests::fos_hvqp0_1_what_no_record_explains_is_not_certified",
                 "bus::recorded_tests::fos_zckc7_5_a_refusal_says_what_was_written",
                 "bus::recorded_tests::fos_zckc7_15_protected_text_reaches_no_record",
                 "bus::recorded_tests::fos_zckc7_15_the_log_gives_what_was_confirmed",
