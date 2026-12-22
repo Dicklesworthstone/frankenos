@@ -4,9 +4,10 @@
 
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_vm::{
-    AREA_BYTES, Access, AreaId, AreaRights, CensusFault, MAPPING_BYTES, MAX_SPACE_MAPPINGS,
-    MapRequest, Mapping, ObjectHandle, ObjectKind, PAGE, Perm, RegionId, Rights, Seed, Sharing,
-    SpaceId, Translation, Vm, VmError,
+    AREA_BYTES, Access, AreaId, AreaRights, CensusFault, FaultEvent, FrameId, Granule, LockKind,
+    LockOracle, LockViolation, MAPPING_BYTES, MAX_AREAS, MAX_RECORDED_LOCKS, MAX_SPACE_MAPPINGS,
+    MapRequest, Mapping, ObjectHandle, ObjectId, ObjectKind, PAGE, Perm, RegionId, Resolved,
+    ReverseAction, ReverseStepOutcome, Rights, Seed, Sharing, SpaceId, Translation, Vm, VmError,
 };
 
 const BASE: u64 = 0x1000_0000;
@@ -3299,4 +3300,870 @@ fn fos_71g2_interleaved_protect_unmap_and_close_at_both_granules() {
         assert_eq!(vm.lock_violation(), None);
         assert_eq!(vm.census(), Ok(()));
     }
+}
+
+// The tests below were written because planted defects went unnoticed (`fos-gmu0o.7`): each one
+// fails for defects that every older test let through.
+
+/// The whole model as text, without the record of locks taken.
+fn exact_state(vm: &Vm) -> String {
+    let text = format!("{vm:?}");
+    let (records, rest) = text.split_once(", locks: LockOracle").unwrap();
+    let (_, counters) = rest.split_once(", next_frame: ").unwrap();
+    format!("{records}, next_frame: {counters}")
+}
+
+/// The same without what a refused operation may use up: ids, whose slots stay empty at the end
+/// of a table, and the numbers of frames and generations, which are never given out twice.
+fn kept_state(vm: &Vm) -> String {
+    let text = exact_state(vm);
+    let (records, _) = text.split_once(", next_frame: ").unwrap();
+    let mut kept = String::new();
+    for part in records.split_inclusive(']') {
+        let list = part.trim_end_matches(']').trim_end_matches(", None");
+        kept.push_str(
+            list.strip_suffix("[None")
+                .map_or(list, |_| &list[..list.len() - 4]),
+        );
+        if part.ends_with(']') {
+            kept.push(']');
+        }
+    }
+    kept
+}
+
+/// Refuse the first, then the second, … allocation of `op`, each time in a new world, until it
+/// succeeds. Every refusal must leave the model as it was. Returns the refusals tried.
+fn refuse_each_allocation(
+    name: &str,
+    build: &dyn Fn() -> World,
+    op: &dyn Fn(&mut World, &mut AllocBudget) -> Result<(), VmError>,
+) -> usize {
+    for nth in 1..=400 {
+        let mut w = build();
+        assert_eq!(w.vm.census(), Ok(()), "{name}");
+        let before = kept_state(&w.vm);
+        let done = op(&mut w, &mut AllocBudget::fail_on(nth));
+        assert_eq!(w.vm.census(), Ok(()), "{name}, allocation {nth}");
+        if done.is_ok() {
+            return nth - 1;
+        }
+        assert_eq!(done, Err(VmError::NoMemory), "{name}, allocation {nth}");
+        assert!(
+            kept_state(&w.vm) == before,
+            "{name}: refusing allocation {nth} left a trace"
+        );
+    }
+    panic!("{name} never succeeded");
+}
+
+/// A frame of `object` that CPU `cpu` can write, faulted in at `addr`.
+fn written(w: &mut World, cpu: u16, addr: u64) -> FrameId {
+    match w
+        .vm
+        .fault_on_cpu(cpu, w.space, addr, Access::Write, &mut alloc())
+    {
+        Ok(Resolved::Mapped { frame, .. }) => frame,
+        other => panic!("no writable page at {addr:#x}: {other:?}"),
+    }
+}
+
+/// `pages` pages of a new object of the home region, mapped at `start` in `area`.
+fn mapped(w: &mut World, area: AreaId, start: u64, pages: u64, sharing: Sharing) -> ObjectHandle {
+    let object =
+        w.vm.vmo_create(w.home, pages, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let request = MapRequest {
+        sharing,
+        ..req(start, pages, Perm::RW, w.owner)
+    };
+    w.vm.vm_map(area, object, request, &mut alloc()).unwrap();
+    object
+}
+
+/// A world with `spare` further spaces and objects, each object with a written page. Every table is
+/// full after a different number of entries, so one of these worlds makes it grow at each point of
+/// an operation, also between the first change and the last.
+fn crowded(spare: usize) -> World {
+    let mut w = world();
+    let root = w.root;
+    for at in (0..spare as u64).map(|n| BASE + 128 * MIB + n * PAGE) {
+        mapped(&mut w, root, at, 1, Sharing::Private);
+        written(&mut w, 2, at);
+        w.vm.space_create(w.home, BASE, TOP, &mut alloc()).unwrap();
+    }
+    w
+}
+
+/// One space with everything `as_clone` treats differently: nested areas, a shared mapping, one
+/// that is wiped, a page shared by copy-on-write and a pinned page that must be copied.
+fn busy_world(spare: usize) -> World {
+    let mut w = crowded(spare);
+    let outer =
+        w.vm.area_create(w.root, BASE + MIB, MIB, AreaRights::ALL, &mut alloc())
+            .unwrap();
+    let inner_rights = AreaRights::MAP.union(AreaRights::UNMAP);
+    let inner =
+        w.vm.area_create(outer, BASE + MIB, 16 * PAGE, inner_rights, &mut alloc())
+            .unwrap();
+    let (root, home) = (w.root, w.home);
+    mapped(&mut w, root, BASE, 2, Sharing::Private);
+    mapped(&mut w, root, BASE + 4 * PAGE, 1, Sharing::Shared);
+    let pinned = mapped(&mut w, inner, BASE + MIB, 2, Sharing::Private);
+    let wiped =
+        w.vm.vmo_create(home, 1, ObjectKind::Anonymous, true, &mut alloc())
+            .unwrap();
+    let request = req(BASE + 8 * PAGE, 1, Perm::RW, w.owner);
+    w.vm.vm_map_wipe_on_clone(root, wiped, request, &mut alloc())
+        .unwrap();
+    for addr in [BASE, BASE + 4 * PAGE, BASE + 8 * PAGE, BASE + MIB + PAGE] {
+        w.vm.fault(w.space, addr, Access::Write, &mut alloc())
+            .unwrap();
+    }
+    w.vm.frame_pin(pinned.object, 0, &mut alloc()).unwrap();
+    w
+}
+
+#[test]
+fn nuc05_a_refused_allocation_leaves_no_trace() {
+    type Build<'a> = &'a dyn Fn() -> World;
+    type Op<'a> = &'a dyn Fn(&mut World, &mut AllocBudget) -> Result<(), VmError>;
+    let mut tried = std::collections::BTreeMap::new();
+    let mut refuse = |name: &'static str, build: Build<'_>, op: Op<'_>| {
+        *tried.entry(name).or_insert(0) += refuse_each_allocation(name, build, op);
+    };
+    for spare in 0..9 {
+        let build = || busy_world(spare);
+        refuse("as_clone", &build, &|w, budget| {
+            w.vm.as_clone(w.space, w.home, budget).map(|_| ())
+        });
+        refuse("vmo_clone", &build, &|w, budget| {
+            // The object with a pinned and an unpinned page.
+            let object = w.vm.mappings().find(|(_, m)| m.start == BASE + MIB);
+            let source = ObjectHandle {
+                object: object.unwrap().1.object,
+                rights: Rights::READ,
+            };
+            w.vm.vmo_clone(source, w.home, budget).map(|_| ())
+        });
+
+        let plain = || crowded(spare);
+        refuse("vmo_create", &plain, &|w, budget| {
+            w.vm.vmo_create(w.home, 1, ObjectKind::Anonymous, false, budget)
+                .map(|_| ())
+        });
+        refuse("seal", &plain, &|w, budget| {
+            w.vm.vmo_seal(w.anon, true, budget).map(|_| ())
+        });
+        refuse("pinned object", &plain, &|w, budget| {
+            w.vm.vmo_pin(w.home, 1, ObjectKind::Physical, 0x8000, false, budget)
+                .map(|_| ())
+        });
+        refuse("4 KiB space", &plain, &|w, budget| {
+            w.vm.space_create(w.home, BASE, TOP, budget).map(|_| ())
+        });
+        refuse("16 KiB space", &plain, &|w, budget| {
+            w.vm.space_create_with_granule(w.home, BASE, TOP, Granule::K16, budget)
+                .map(|_| ())
+        });
+
+        // Sixteen MiB at a 2 MiB boundary need no leaf table until a page of them is used.
+        let sealed = || {
+            let mut w = crowded(spare);
+            let source =
+                w.vm.vmo_create(w.home, 4096, ObjectKind::Anonymous, false, &mut alloc())
+                    .unwrap();
+            let code = w.vm.vmo_seal(source, true, &mut alloc()).unwrap();
+            w.vm.vm_map(
+                w.root,
+                code,
+                req(BASE, 4096, Perm::RX, w.owner),
+                &mut alloc(),
+            )
+            .unwrap();
+            w
+        };
+        refuse("execute fault", &sealed, &|w, budget| {
+            w.vm.fault_on_cpu(1, w.space, BASE + 5 * PAGE, Access::Execute, budget)
+                .map(|_| ())
+        });
+        refuse("instruction sync", &sealed, &|w, budget| {
+            w.vm.sync_icache_for_exec(w.space, BASE, 1, budget)
+                .map(|_| ())
+        });
+
+        let data = || {
+            let mut w = crowded(spare);
+            let root = w.root;
+            mapped(&mut w, root, BASE, 4096, Sharing::Private);
+            w
+        };
+        refuse("write fault", &data, &|w, budget| {
+            w.vm.fault_on_cpu(1, w.space, BASE + 5 * PAGE, Access::Write, budget)
+                .map(|_| ())
+        });
+        refuse("pin", &data, &|w, budget| {
+            w.vm.frame_pin(w.anon.object, 3, budget).map(|_| ())
+        });
+        refuse("split", &data, &|w, budget| {
+            w.vm.vm_unmap(w.root, BASE + 5 * PAGE, PAGE, budget)
+        });
+        refuse("move", &data, &|w, budget| {
+            let to = BASE + 32 * MIB + 3 * PAGE;
+            w.vm.vm_move(w.root, BASE, w.root, to, 4096 * PAGE, budget)
+                .map(|_| ())
+        });
+
+        let frozen = || {
+            let mut w = data();
+            w.vm.fault(w.space, BASE, Access::Write, &mut alloc())
+                .unwrap();
+            w.vm.as_clone(w.space, w.home, &mut alloc()).unwrap();
+            w
+        };
+        refuse("copy on write", &frozen, &|w, budget| {
+            w.vm.fault_on_cpu(1, w.space, BASE, Access::Write, budget)
+                .map(|_| ())
+        });
+    }
+    assert!(tried.values().all(|refusals| *refusals > 0), "{tried:?}");
+
+    // Control: a table that stays split after a refusal is a trace.
+    let mut w = world();
+    let request = req(BASE + PAGE, 2 * 512, Perm::RW, w.owner);
+    let big =
+        w.vm.vmo_create(w.home, 1024, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let before = kept_state(&w.vm);
+    w.vm.seed(Seed::PartialMultiRootCommit);
+    let traced = (1..40).any(|nth| {
+        let refused =
+            w.vm.vm_map(w.root, big, request, &mut AllocBudget::fail_on(nth));
+        refused.is_err() && kept_state(&w.vm) != before
+    });
+    assert!(traced);
+}
+
+#[test]
+fn nuc05_a_refused_request_changes_nothing() {
+    /// `op` is refused with `expected` and leaves the model exactly as it was.
+    fn refused<T: std::fmt::Debug + PartialEq>(
+        w: &mut World,
+        expected: VmError,
+        op: impl FnOnce(&mut Vm) -> Result<T, VmError>,
+    ) {
+        let before = exact_state(&w.vm);
+        assert_eq!(op(&mut w.vm), Err(expected));
+        assert!(exact_state(&w.vm) == before, "{expected:?} left a trace");
+        assert_eq!(w.vm.census(), Ok(()));
+    }
+
+    let mut w = world();
+    let (root, home) = (w.root, w.home);
+    let (_, elsewhere) = w.vm.space_create(home, BASE, TOP, &mut alloc()).unwrap();
+    mapped(&mut w, root, BASE, 1, Sharing::Private);
+    let mut area = |at: u64, rights| {
+        w.vm.area_create(root, BASE + at * MIB, MIB, rights, &mut alloc())
+            .unwrap()
+    };
+    let map_only = area(1, AreaRights::MAP);
+    let unmap_only = area(2, AreaRights::UNMAP);
+    let divided = area(3, AreaRights::MAP.union(AreaRights::SUBDIVIDE));
+    let child =
+        w.vm.area_create(divided, BASE + 3 * MIB, PAGE, AreaRights::MAP, &mut alloc())
+            .unwrap();
+    let map_only_page = BASE + MIB;
+    mapped(&mut w, map_only, map_only_page, 1, Sharing::Private);
+
+    // A move stays inside its space, and needs UNMAP where it starts and MAP where it ends.
+    refused(&mut w, VmError::Rule, |vm| {
+        vm.vm_move(root, BASE, elsewhere, BASE, PAGE, &mut alloc())
+    });
+    refused(&mut w, VmError::Rights, |vm| {
+        vm.vm_move(
+            map_only,
+            map_only_page,
+            root,
+            BASE + PAGE,
+            PAGE,
+            &mut alloc(),
+        )
+    });
+    refused(&mut w, VmError::Rights, |vm| {
+        vm.vm_move(root, BASE, unmap_only, BASE + 2 * MIB, PAGE, &mut alloc())
+    });
+    // A move to where the mapping already is does nothing.
+    let before = exact_state(&w.vm);
+    w.vm.vm_move(root, BASE, root, BASE, PAGE, &mut alloc())
+        .unwrap();
+    assert!(exact_state(&w.vm) == before);
+
+    // Only the parent of an area may destroy it, and only with UNMAP.
+    refused(&mut w, VmError::Stale, |vm| vm.area_destroy(root, child));
+    refused(&mut w, VmError::Rights, |vm| {
+        vm.area_destroy(divided, child)
+    });
+    // The range of a child area belongs to the child.
+    refused(&mut w, VmError::Overlap, |vm| {
+        vm.vm_unmap(root, BASE, 2 * MIB, &mut alloc())
+    });
+
+    // An object has at least one page, and a size that can be written down.
+    for pages in [0, u64::MAX / PAGE + 1] {
+        refused(&mut w, VmError::Range, |vm| {
+            vm.vmo_create(home, pages, ObjectKind::Anonymous, false, &mut alloc())
+        });
+    }
+
+    // The 65th area of a space.
+    let mut w = world();
+    let root = w.root;
+    for n in 1..MAX_AREAS as u64 {
+        w.vm.area_create(root, BASE + n * PAGE, PAGE, AreaRights::MAP, &mut alloc())
+            .unwrap();
+    }
+    refused(&mut w, VmError::Limit, |vm| {
+        vm.area_create(root, BASE, PAGE, AreaRights::MAP, &mut alloc())
+    });
+
+    // At the limit of mappings a hole in the middle of one would make another. Its end is fine.
+    let mut w = world();
+    let root = w.root;
+    mapped(&mut w, root, BASE, 3, Sharing::Private);
+    for n in 1..MAX_SPACE_MAPPINGS as u64 {
+        let request = req(BASE + 2 * (n + 1) * PAGE, 1, Perm::RW, w.owner);
+        w.vm.vm_map(root, w.anon, request, &mut alloc()).unwrap();
+    }
+    refused(&mut w, VmError::Limit, |vm| {
+        vm.vm_unmap(root, BASE + PAGE, PAGE, &mut alloc())
+    });
+    w.vm.vm_unmap(root, BASE + 2 * PAGE, PAGE, &mut alloc())
+        .unwrap();
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_clones_pins_and_copies_are_paid_for_first() {
+    // A region that is gone can own nothing.
+    let mut w = busy_world(0);
+    let gone = w.vm.region_open(1 << 20, &mut alloc()).unwrap();
+    w.vm.region_close(gone).unwrap();
+    let before = exact_state(&w.vm);
+    let plain = w.vm.mappings().next().unwrap().1.object;
+    let plain = ObjectHandle {
+        object: plain,
+        rights: Rights::READ,
+    };
+    assert_eq!(
+        w.vm.vmo_clone(plain, gone, &mut alloc()),
+        Err(VmError::Stale)
+    );
+    assert_eq!(
+        w.vm.as_clone(w.space, gone, &mut alloc()),
+        Err(VmError::Stale)
+    );
+    assert_eq!(
+        w.vm.vmo_create(gone, 1, ObjectKind::Anonymous, false, &mut alloc()),
+        Err(VmError::Stale)
+    );
+    let boot = 0x4000_0000;
+    assert_eq!(
+        w.vm.vmo_pin(gone, 1, ObjectKind::Physical, boot, false, &mut alloc()),
+        Err(VmError::Stale)
+    );
+    assert_eq!(w.vm.region_close(gone), Err(VmError::Stale));
+    // A handle that cannot read cannot clone.
+    let blind = ObjectHandle {
+        rights: Rights::MAP_READ,
+        ..plain
+    };
+    assert_eq!(
+        w.vm.vmo_clone(blind, w.home, &mut alloc()),
+        Err(VmError::Rights)
+    );
+    assert_eq!(exact_state(&w.vm), before);
+    let pinned =
+        w.vm.vmo_pin(w.home, 1, ObjectKind::Physical, boot, false, &mut alloc())
+            .unwrap();
+    assert!(!w.vm.object(pinned.object).unwrap().no_dump);
+
+    // A space costs its top table and its root area, and each further area is paid for too.
+    let mut w = world();
+    for limit in [AREA_BYTES + PAGE - 1, 2 * AREA_BYTES + PAGE - 1] {
+        let poor = w.vm.region_open(limit, &mut alloc()).unwrap();
+        let before = exact_state(&w.vm);
+        let made = w.vm.space_create(poor, BASE, TOP, &mut alloc());
+        if limit < AREA_BYTES + PAGE {
+            assert_eq!(made, Err(VmError::NoMemory));
+            assert_eq!(exact_state(&w.vm), before);
+            continue;
+        }
+        let (_, root) = made.unwrap();
+        let before = exact_state(&w.vm);
+        assert_eq!(
+            w.vm.area_create(root, BASE, MIB, AreaRights::ALL, &mut alloc()),
+            Err(VmError::NoMemory)
+        );
+        assert_eq!(exact_state(&w.vm), before);
+    }
+
+    // The copy of a pinned page is paid for by the clone's home.
+    let mut w = world();
+    let past_the_end = w.vm.frame_pin(w.anon.object, 64, &mut alloc());
+    assert_eq!(past_the_end, Err(VmError::Range));
+    let frame = w.vm.frame_pin(w.anon.object, 0, &mut alloc()).unwrap();
+    let poor = w.vm.region_open(PAGE - 1, &mut alloc()).unwrap();
+    let before = exact_state(&w.vm);
+    assert_eq!(
+        w.vm.vmo_clone(w.anon, poor, &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(exact_state(&w.vm), before);
+    // So is the first page of an object, here brought in by a pin.
+    let small =
+        w.vm.vmo_create(poor, 1, ObjectKind::Anonymous, false, &mut alloc())
+            .unwrap();
+    let before = exact_state(&w.vm);
+    assert_eq!(
+        w.vm.frame_pin(small.object, 0, &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(exact_state(&w.vm), before);
+    let enough = w.vm.region_open(PAGE, &mut alloc()).unwrap();
+    let copy = w.vm.vmo_clone(w.anon, enough, &mut alloc()).unwrap();
+    assert_ne!(w.vm.committed_frame(copy.object, 0), Some(frame));
+    assert_eq!(w.vm.region_charged(enough), Some(PAGE));
+
+    // So is the page a write to a shared frozen page needs.
+    let mut w = world();
+    let root = w.root;
+    let parent = mapped(&mut w, root, BASE, 1, Sharing::Private);
+    let shared = written(&mut w, 1, BASE);
+    w.vm.vm_protect(w.root, BASE, PAGE, Perm::RW).unwrap();
+    let poor = w.vm.region_open(PAGE - 1, &mut alloc()).unwrap();
+    let copy = w.vm.vmo_clone(parent, poor, &mut alloc()).unwrap();
+    let request = req(BASE + MIB, 1, Perm::RW, w.owner);
+    w.vm.vm_map(w.root, copy, request, &mut alloc()).unwrap();
+    // The first read builds the page tables, which the space's home pays for.
+    w.vm.fault(w.space, BASE + MIB, Access::Read, &mut alloc())
+        .unwrap();
+    let before = exact_state(&w.vm);
+    assert_eq!(
+        w.vm.fault(w.space, BASE + MIB, Access::Write, &mut alloc()),
+        Err(VmError::NoMemory)
+    );
+    assert_eq!(exact_state(&w.vm), before);
+    assert_eq!(w.vm.committed_frame(copy.object, 0), Some(shared));
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_a_refused_clone_changes_nothing_at_all() {
+    // A device still writes to a pinned page.
+    let mut w = world();
+    let root = w.root;
+    let object = mapped(&mut w, root, BASE, 1, Sharing::Private);
+    let frame = w.vm.frame_pin(object.object, 0, &mut alloc()).unwrap();
+    w.vm.external_writer_begin(frame).unwrap();
+    let before = exact_state(&w.vm);
+    let clone = w.vm.as_clone(w.space, w.home, &mut alloc());
+    assert_eq!(clone, Err(VmError::Busy));
+    assert_eq!(exact_state(&w.vm), before);
+
+    // Device memory cannot be cloned.
+    let mut w = world();
+    let device =
+        w.vm.vmo_create(w.home, 1, ObjectKind::Physical, false, &mut alloc())
+            .unwrap();
+    w.vm.vm_map(
+        w.root,
+        device,
+        req(BASE, 1, Perm::RW, w.owner),
+        &mut alloc(),
+    )
+    .unwrap();
+    let before = exact_state(&w.vm);
+    let clone = w.vm.as_clone(w.space, w.home, &mut alloc());
+    assert_eq!(clone, Err(VmError::Rule));
+    let readable = ObjectHandle {
+        rights: Rights::READ,
+        ..device
+    };
+    assert_eq!(
+        w.vm.vmo_clone(readable, w.home, &mut alloc()),
+        Err(VmError::Rule)
+    );
+    assert_eq!(exact_state(&w.vm), before);
+
+    // A freeze can wait for eight processors. A ninth writer is refused, not forgotten.
+    let mut w = world();
+    let root = w.root;
+    let object = mapped(&mut w, root, BASE, 1, Sharing::Private);
+    let frame = written(&mut w, 0, BASE);
+    for cpu in 1..9 {
+        assert_eq!(written(&mut w, cpu, BASE), frame);
+    }
+    let before = exact_state(&w.vm);
+    assert_eq!(w.vm.begin_cow_freeze(frame), Err(VmError::Limit));
+    assert_eq!(
+        w.vm.vmo_clone(object, w.home, &mut alloc()),
+        Err(VmError::Limit)
+    );
+    let clone = w.vm.as_clone(w.space, w.home, &mut alloc());
+    assert_eq!(clone, Err(VmError::Limit));
+    assert_eq!(exact_state(&w.vm), before);
+    // Refusals keep no lock: the next operation and the census still work.
+    let nowhere = FrameId::Model(999);
+    assert_eq!(w.vm.begin_cow_freeze(nowhere), Err(VmError::Stale));
+    assert_eq!(w.vm.ack_shootdown(nowhere, 0, 1), Err(VmError::Stale));
+    assert_eq!(w.vm.ack_shootdown(frame, 0, 1), Err(VmError::Stale));
+    w.vm.vm_unmap(w.root, BASE, PAGE, &mut alloc()).unwrap();
+    assert_eq!(w.vm.census(), Ok(()));
+
+    // Eight are fine, and an answer from a processor that was not asked counts for nothing.
+    let mut w = world();
+    let root = w.root;
+    mapped(&mut w, root, BASE, 1, Sharing::Private);
+    let frame = written(&mut w, 0, BASE);
+    for cpu in 1..8 {
+        written(&mut w, cpu, BASE);
+    }
+    let generation = w.vm.begin_cow_freeze(frame).unwrap();
+    assert_eq!(
+        w.vm.ack_shootdown(frame, 20, generation),
+        Err(VmError::Stale)
+    );
+    for cpu in 0..8 {
+        let last = cpu == 7;
+        assert_eq!(w.vm.ack_shootdown(frame, cpu, generation), Ok(last));
+    }
+    // Freezing it again is the same freeze, and keeps no lock.
+    assert_eq!(w.vm.begin_cow_freeze(frame), Ok(generation));
+    assert_eq!(w.vm.begin_cow_freeze(frame), Ok(generation));
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_a_clone_has_the_same_areas_and_a_move_changes_its_area() {
+    /// Every area of `space` as its range, its rights and the range of its parent.
+    fn tree(vm: &Vm, space: SpaceId) -> Vec<String> {
+        vm.areas()
+            .filter(|(_, a)| a.space == space)
+            .map(|(_, a)| {
+                let parent = a.parent.and_then(|p| vm.area(p)).map(|p| (p.start, p.end));
+                format!("{:x}..{:x} {:?} in {parent:x?}", a.start, a.end, a.rights)
+            })
+            .collect()
+    }
+    let mut w = busy_world(0);
+    let (child, _) = w.vm.as_clone(w.space, w.home, &mut alloc()).unwrap();
+    assert_eq!(tree(&w.vm, w.space).len(), 3);
+    assert_eq!(tree(&w.vm, child), tree(&w.vm, w.space));
+    // The mapping of the innermost area is in the clone's innermost area, with its rights.
+    let (_, copy) =
+        w.vm.mappings()
+            .find(|(_, m)| m.space == child && m.start == BASE + MIB)
+            .unwrap();
+    let area = copy.area;
+    assert_eq!(w.vm.area(area).unwrap().space, child);
+    assert_eq!(
+        w.vm.vm_protect(area, BASE + MIB, 2 * PAGE, Perm::R),
+        Err(VmError::Rights)
+    );
+
+    // A moved mapping belongs to the area it moved to, and goes when that area goes.
+    let mut w = world();
+    let from =
+        w.vm.area_create(w.root, BASE, MIB, AreaRights::ALL, &mut alloc())
+            .unwrap();
+    let to =
+        w.vm.area_create(w.root, BASE + MIB, MIB, AreaRights::ALL, &mut alloc())
+            .unwrap();
+    mapped(&mut w, from, BASE, 2, Sharing::Private);
+    let frame = written(&mut w, 1, BASE);
+    let id =
+        w.vm.vm_move(from, BASE, to, BASE + MIB, 2 * PAGE, &mut alloc())
+            .unwrap();
+    assert_eq!(w.vm.mapping(id).unwrap().area, to);
+    // The old address no longer leads to the page. The new one does.
+    assert_eq!(w.vm.translation(w.space, BASE), None);
+    assert_eq!(written(&mut w, 1, BASE + MIB), frame);
+    assert_eq!(w.vm.census(), Ok(()));
+    w.vm.area_destroy(w.root, from).unwrap();
+    assert!(w.vm.mapping(id).is_some());
+    w.vm.area_destroy(w.root, to).unwrap();
+    assert!(w.vm.mapping(id).is_none());
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_each_operation_takes_exactly_its_locks() {
+    const FAR: u64 = 5 << 39;
+    let mut w = world();
+    let (space, root) =
+        w.vm.space_create(w.home, BASE, 3 << 39, &mut alloc())
+            .unwrap();
+    let (object, owner) = (w.anon, w.owner);
+    let slot = |slot| LockKind::RootSlot { space, slot };
+    let reverse = LockKind::ObjectReverse(object.object);
+    /// Run `op` after a fault that finds nothing in slot 5, and return the locks on record. An
+    /// operation that starts a record of its own does not show slot 5.
+    fn locks<T>(w: &mut World, space: SpaceId, op: impl FnOnce(&mut Vm) -> T) -> Vec<LockKind> {
+        w.vm.fault(space, FAR, Access::Read, &mut alloc()).unwrap();
+        op(&mut w.vm);
+        let (all, len) = w.vm.last_lock_set();
+        all[..len].iter().flatten().copied().collect()
+    }
+    let request = req(BASE, 4, Perm::RW, owner);
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_map(root, object, request, &mut alloc()).unwrap()
+    });
+    assert_eq!(taken, [slot(0), reverse], "vm_map");
+    let mut frame = FrameId::Model(0);
+    let taken = locks(&mut w, space, |vm| {
+        let fault = vm.fault_on_cpu(1, space, BASE, Access::Write, &mut alloc());
+        let Ok(Resolved::Mapped { frame: got, .. }) = fault else {
+            panic!("{fault:?}");
+        };
+        frame = got;
+    });
+    assert_eq!(taken, [slot(0)], "fault");
+    let guard = [slot(5), LockKind::FrameGuard(frame)];
+    let taken = locks(&mut w, space, |vm| {
+        vm.write_frame_content(frame, 7).unwrap()
+    });
+    assert_eq!(taken, guard, "write_frame_content");
+    let pin = |vm: &mut Vm| vm.frame_pin(object.object, 0, &mut alloc()).unwrap();
+    assert_eq!(locks(&mut w, space, pin), guard, "frame_pin");
+    let taken = locks(&mut w, space, |vm| vm.external_writer_begin(frame).unwrap());
+    assert_eq!(taken, guard, "external_writer_begin");
+    let taken = locks(&mut w, space, |vm| {
+        vm.external_writer_drain(frame, None).unwrap()
+    });
+    assert_eq!(taken, guard, "external_writer_drain");
+    let taken = locks(&mut w, space, |vm| vm.frame_unpin(frame).unwrap());
+    assert_eq!(taken, guard, "frame_unpin");
+    let taken = locks(&mut w, space, |vm| vm.begin_cow_freeze(frame).unwrap());
+    assert_eq!(taken, guard, "begin_cow_freeze");
+    let taken = locks(&mut w, space, |vm| {
+        vm.late_store_via_stale_tlb(1, space, BASE, 9).unwrap()
+    });
+    assert_eq!(taken, guard, "late_store_via_stale_tlb");
+    // The write protection takes the last writer away, which ends the freeze.
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_protect(root, BASE, 4 * PAGE, Perm::R).unwrap()
+    });
+    assert_eq!(taken, [slot(0), LockKind::FrameGuard(frame)], "vm_protect");
+    assert!(w.vm.frame_meta(frame).unwrap().epoch.is_frozen());
+    w.vm.vm_protect(root, BASE, 4 * PAGE, Perm::RW).unwrap();
+    let fault =
+        w.vm.fault_on_cpu(1, space, BASE + PAGE, Access::Write, &mut alloc());
+    let Ok(Resolved::Mapped { frame: second, .. }) = fault else {
+        panic!("{fault:?}");
+    };
+    let generation = w.vm.begin_cow_freeze(second).unwrap();
+    let taken = locks(&mut w, space, |vm| {
+        vm.ack_shootdown(second, 1, generation).unwrap()
+    });
+    let guard = [slot(5), LockKind::FrameGuard(second)];
+    assert_eq!(taken, guard, "ack_shootdown");
+
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_unmap(root, BASE + 3 * PAGE, PAGE, &mut alloc())
+            .unwrap()
+    });
+    assert_eq!(taken, [slot(0), reverse], "vm_unmap at the end");
+    let far = 2 << 39;
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_move(root, BASE, root, far, 3 * PAGE, &mut alloc())
+            .unwrap()
+    });
+    assert_eq!(taken, [slot(0), slot(2), reverse], "vm_move");
+    let mut walk = None;
+    let taken = locks(&mut w, space, |vm| {
+        walk = Some(vm.reverse_walk_begin(object.object, &mut alloc()).unwrap());
+    });
+    assert_eq!(taken, [reverse], "reverse_walk_begin");
+    let mut walk = walk.unwrap();
+    let taken = locks(&mut w, space, |vm| {
+        vm.reverse_walk_step(&mut walk, ReverseAction::InvalidateTranslations)
+            .unwrap()
+    });
+    assert_eq!(taken, [slot(2)], "reverse_walk_step");
+    let taken = locks(&mut w, space, |vm| {
+        vm.vm_unmap(root, far, 3 * PAGE, &mut alloc()).unwrap()
+    });
+    assert_eq!(taken, [slot(2), reverse], "vm_unmap of everything");
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_the_lock_record_says_when_it_is_full() {
+    let guard = |n| LockKind::FrameGuard(FrameId::Model(n));
+    let mut locks = LockOracle::default();
+    for n in 0..MAX_RECORDED_LOCKS {
+        locks.acquire(guard(n));
+    }
+    assert_eq!(locks.violation(), None);
+    assert!(!locks.last_op_snapshot().overflowed());
+    // One more is taken: neither the record nor the list of held locks may lose it silently.
+    let extra = guard(MAX_RECORDED_LOCKS);
+    locks.acquire(extra);
+    assert!(locks.last_op_snapshot().overflowed());
+    assert_eq!(locks.last_op_len(), MAX_RECORDED_LOCKS);
+    assert_eq!(
+        locks.violation(),
+        Some(LockViolation::CapacityExceeded { requested: extra })
+    );
+    locks.release_all_held();
+    assert!((0..=MAX_RECORDED_LOCKS).all(|n| !locks.is_holding(guard(n))));
+    // Nothing is held now, so there is room for as many again.
+    locks.begin_op();
+    for n in 0..MAX_RECORDED_LOCKS {
+        locks.acquire(guard(n));
+    }
+    assert!((0..MAX_RECORDED_LOCKS).all(|n| locks.is_holding(guard(n))));
+
+    // Giving back the middle of a range keeps both ends.
+    let mut locks = LockOracle::default();
+    let slot = |slot| LockKind::RootSlot {
+        space: SpaceId(0),
+        slot,
+    };
+    for n in 3..=7 {
+        locks.acquire(slot(n));
+    }
+    locks.release(slot(5));
+    assert_eq!(
+        [3, 4, 5, 6, 7].map(|n| locks.is_holding(slot(n))),
+        [true, true, false, true, true]
+    );
+    assert_eq!(locks.violation(), None);
+}
+
+#[test]
+fn nuc05_generations_never_repeat_and_a_parked_cpu_proves_nothing() {
+    let mut w = world();
+    let root = w.root;
+    // Map, map, move and split: every new mapping state has a number of its own.
+    let mut seen = Vec::new();
+    for page in [0, 8] {
+        mapped(&mut w, root, BASE + page * PAGE, 4, Sharing::Private);
+        seen.push(w.vm.mappings().last().unwrap().1.generation);
+    }
+    let id =
+        w.vm.vm_move(root, BASE, root, BASE + 16 * PAGE, 4 * PAGE, &mut alloc())
+            .unwrap();
+    seen.push(w.vm.mapping(id).unwrap().generation);
+    w.vm.vm_unmap(root, BASE + 17 * PAGE, PAGE, &mut alloc())
+        .unwrap();
+    seen.push(w.vm.mappings().last().unwrap().1.generation);
+    mapped(&mut w, root, BASE + 32 * PAGE, 1, Sharing::Private);
+    seen.push(w.vm.mappings().last().unwrap().1.generation);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+
+    let code = w.vm.vmo_seal(w.anon, true, &mut alloc()).unwrap();
+    let at = BASE + MIB;
+    w.vm.vm_map(root, code, req(at, 4, Perm::RX, w.owner), &mut alloc())
+        .unwrap();
+    // Two pages published by a fault and two by the sync itself.
+    let mut seen = Vec::new();
+    for page in 0..2 {
+        let addr = at + page * PAGE;
+        w.vm.fault_on_cpu(1, w.space, addr, Access::Execute, &mut alloc())
+            .unwrap();
+        seen.push(w.vm.exec_pub_state(w.space, addr).unwrap().exec_gen);
+    }
+    for page in 2..4 {
+        let addr = at + page * PAGE;
+        let generation = w.vm.sync_icache_for_exec(w.space, addr, 1, &mut alloc());
+        seen.push(generation.unwrap());
+    }
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+
+    // The sync answers only for a mapped, executable page.
+    let sync = |vm: &mut Vm, addr| vm.sync_icache_for_exec(w.space, addr, 1, &mut alloc());
+    assert_eq!(sync(&mut w.vm, at + 64 * PAGE), Err(VmError::Stale));
+    assert_eq!(sync(&mut w.vm, BASE + 8 * PAGE), Err(VmError::Rule));
+
+    // A proof is gone once the processor parks, and once it comes back, parked before or not.
+    let proof = at + 2 * PAGE;
+    assert!(w.vm.cpu_synced_exec_gen(1, w.space, proof).is_some());
+    w.vm.cpu_park(1, &mut alloc()).unwrap();
+    assert_eq!(w.vm.cpu_synced_exec_gen(1, w.space, proof), None);
+    assert_eq!(sync(&mut w.vm, proof), Err(VmError::Busy));
+    w.vm.cpu_reenter(1);
+    sync(&mut w.vm, proof).unwrap();
+    w.vm.cpu_reenter(1);
+    assert_eq!(w.vm.cpu_synced_exec_gen(1, w.space, proof), None);
+    let fetch =
+        w.vm.fault_on_cpu(1, w.space, proof, Access::Execute, &mut alloc());
+    assert!(matches!(
+        fetch,
+        Ok(Resolved::Event(FaultEvent::ExecNotPublished { .. }))
+    ));
+    assert_eq!(w.vm.census(), Ok(()));
+}
+
+#[test]
+fn nuc05_a_reverse_walk_takes_translations_away() {
+    for action in [
+        ReverseAction::WriteProtect,
+        ReverseAction::InvalidateTranslations,
+    ] {
+        let mut w = world();
+        let root = w.root;
+        let object = mapped(&mut w, root, BASE, 1, Sharing::Private);
+        written(&mut w, 1, BASE);
+        assert!(w.vm.translation(w.space, BASE).is_some());
+        let mut walk =
+            w.vm.reverse_walk_begin(object.object, &mut alloc())
+                .unwrap();
+        let step = w.vm.reverse_walk_step(&mut walk, action).unwrap();
+        assert!(matches!(step, ReverseStepOutcome::Applied { .. }));
+        assert_eq!(w.vm.translation(w.space, BASE), None, "{action:?}");
+        let done = w.vm.reverse_walk_step(&mut walk, action);
+        assert_eq!(done, Ok(ReverseStepOutcome::Done));
+        assert_eq!(w.vm.census(), Ok(()));
+    }
+    let mut w = world();
+    let nothing = w.vm.reverse_walk_begin(ObjectId(999), &mut alloc());
+    assert_eq!(nothing.map(|_| ()), Err(VmError::Stale));
+
+    // Each balance of the census has a defect that only it can see.
+    for (seed, fault) in [
+        (Seed::ForgetMappingCount, CensusFault::Count(SpaceId(0))),
+        (
+            Seed::ForgetReverseUnlink,
+            CensusFault::ReverseIndex(ObjectId(1)),
+        ),
+    ] {
+        let mut w = world();
+        let root = w.root;
+        mapped(&mut w, root, BASE, 1, Sharing::Private);
+        mapped(&mut w, root, BASE + MIB, 1, Sharing::Private);
+        w.vm.seed(seed);
+        w.vm.clear_seed();
+        w.vm.vm_unmap(root, BASE + MIB, PAGE, &mut alloc()).unwrap();
+        assert_eq!(w.vm.census(), Ok(()));
+        w.vm.seed(seed);
+        w.vm.vm_unmap(root, BASE, PAGE, &mut alloc()).unwrap();
+        assert_eq!(w.vm.census(), Err(fault));
+    }
+    // So does the balance of what each processor may execute: a proof that outlives its page.
+    let mut w = world();
+    let code = w.vm.vmo_seal(w.anon, true, &mut alloc()).unwrap();
+    let request = req(BASE, 1, Perm::RX, w.owner);
+    w.vm.vm_map(w.root, code, request, &mut alloc()).unwrap();
+    w.vm.sync_icache_for_exec(w.space, BASE, 1, &mut alloc())
+        .unwrap();
+    assert_eq!(w.vm.census(), Ok(()));
+    w.vm.seed(Seed::KeepTranslations);
+    w.vm.vm_unmap(w.root, BASE, PAGE, &mut alloc()).unwrap();
+    let fault = CensusFault::ExecPublication {
+        cpu: 1,
+        space: w.space,
+        page: BASE,
+    };
+    assert_eq!(w.vm.census(), Err(fault));
 }

@@ -321,6 +321,10 @@ pub enum Seed {
     AcceptOverlap,
     ProtectAllowsRx,
     ForgetUnlink,
+    /// Leave a removed mapping on its object's reverse list, but not on its region's list.
+    ForgetReverseUnlink,
+    /// Do not count a removed mapping down in its address space.
+    ForgetMappingCount,
     KeepTranslations,
     SkipTableClear,
     AcceptPinnedOverlap,
@@ -731,10 +735,14 @@ impl Vm {
             {
                 let _ = region.list.try_swap_remove(at);
             }
-            self.reverse_remove(m.object, id);
+            if !self.seeded(Seed::ForgetReverseUnlink) {
+                self.reverse_remove(m.object, id);
+            }
         }
         self.refund(m.region, MAPPING_BYTES);
-        if let Ok(space) = self.space_mut(m.space) {
+        if !self.seeded(Seed::ForgetMappingCount)
+            && let Ok(space) = self.space_mut(m.space)
+        {
             space.mappings -= 1;
         }
     }

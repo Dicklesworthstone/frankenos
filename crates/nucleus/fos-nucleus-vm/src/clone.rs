@@ -23,6 +23,12 @@ use crate::{
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
 
+/// Refuses every allocation: for a push whose room was reserved before the first change, so
+/// that a missing reservation is an error and not a rollback note that was never written.
+const fn reserved() -> AllocBudget {
+    AllocBudget::fail_on(1)
+}
+
 impl Vm {
     /// Clone an anonymous or sealed memory object (`fos-urkl`, `fos-molk`, Plan §9.4).
     ///
@@ -67,7 +73,6 @@ impl Vm {
             FallibleVec::default();
         let mut eager_bytes: u64 = 0;
         let mut pinned_count: usize = 0;
-        let mut unpinned_count: usize = 0;
         for &((oid, page_idx), frame) in self.committed.as_slice() {
             if oid != source.object.0 {
                 continue;
@@ -101,24 +106,24 @@ impl Vm {
                         }
                     }
                 }
-                unpinned_count += 1;
                 pages_to_clone
                     .try_push((page_idx, frame, false, meta.content, meta.no_dump), alloc)?;
+                if let Some(freeze_list) = deferred_freeze.as_mut() {
+                    // The enclosing `as_clone` freezes these once nothing can fail any more.
+                    freeze_list.try_push(frame, alloc)?;
+                }
             }
         }
         if eager_bytes > 0 {
             self.afford(home, eager_bytes)?;
         }
 
-        // Pre-reserve rollback tracking vectors and any deferred-freeze queue BEFORE
-        // mutating `self.objects`, `self.frames`, or `self.committed`.
+        // Reserve the rollback notes BEFORE mutating `self.objects`, `self.frames`, or
+        // `self.committed`.
         let mut inserted_keys: FallibleVec<(usize, u64)> = FallibleVec::default();
         inserted_keys.try_reserve(pages_to_clone.len(), alloc)?;
         let mut created_frames: FallibleVec<FrameId> = FallibleVec::default();
         created_frames.try_reserve(pinned_count, alloc)?;
-        if let Some(ref mut freeze_list) = deferred_freeze {
-            freeze_list.try_reserve(unpinned_count, alloc)?;
-        }
 
         let child_id = ObjectId(self.objects.len());
         let child_obj = Object {
@@ -142,6 +147,8 @@ impl Vm {
             for &(page_idx, parent_frame, is_pinned, content, frame_no_dump) in
                 pages_to_clone.as_slice()
             {
+                // Each note comes before its change: undoing a change that was refused does nothing.
+                inserted_keys.try_push((child_id.0, page_idx), &mut reserved())?;
                 if is_pinned {
                     // Stabilized pinned private frame: eager copy into a brand-new private frame!
                     let new_frame = FrameId::Model(self.next_frame);
@@ -154,8 +161,8 @@ impl Vm {
                         no_dump: frame_no_dump || src.no_dump,
                         epoch: FrameEpoch::Mutable { generation: 1 },
                     };
+                    created_frames.try_push(new_frame, &mut reserved())?;
                     self.frames.try_insert(new_frame, new_meta, alloc)?;
-                    let _ = created_frames.try_push(new_frame, &mut AllocBudget::unlimited());
                     self.next_frame += 1;
 
                     if self.seeded(Seed::RedirectParentPinnedFrame) {
@@ -168,8 +175,6 @@ impl Vm {
                         self.committed
                             .try_insert((child_id.0, page_idx), new_frame, alloc)?;
                     }
-                    let _ = inserted_keys
-                        .try_push((child_id.0, page_idx), &mut AllocBudget::unlimited());
                     if charged {
                         self.charge(home, src.page_size);
                         charged_so_far += src.page_size;
@@ -179,8 +184,6 @@ impl Vm {
                     // fallible allocations succeed so a failed clone touches nothing.
                     self.committed
                         .try_insert((child_id.0, page_idx), parent_frame, alloc)?;
-                    let _ = inserted_keys
-                        .try_push((child_id.0, page_idx), &mut AllocBudget::unlimited());
                 }
             }
             Ok(())
@@ -202,18 +205,12 @@ impl Vm {
             return Err(e);
         }
 
-        // Non-fallible phase: either defer COW freeze until an enclosing `as_clone`
-        // finishes all fallible work, or transition shared unpinned parent frames now.
-        if let Some(freeze_list) = deferred_freeze {
+        // Non-fallible phase: transition shared unpinned parent frames now, unless an
+        // enclosing `as_clone` still has fallible work to do.
+        if deferred_freeze.is_none() {
             for &(_, parent_frame, is_pinned, _, _) in pages_to_clone.as_slice() {
                 if !is_pinned {
-                    let _ = freeze_list.try_push(parent_frame, &mut AllocBudget::unlimited());
-                }
-            }
-        } else {
-            for &(_, parent_frame, is_pinned, _, _) in pages_to_clone.as_slice() {
-                if !is_pinned {
-                    let _ = self.begin_cow_freeze(parent_frame)?;
+                    self.begin_cow_freeze(parent_frame)?;
                 }
             }
         }

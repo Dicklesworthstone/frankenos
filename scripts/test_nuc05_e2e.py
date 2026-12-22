@@ -68,6 +68,15 @@ FROZEN_NUC05_TESTS: tuple[str, ...] = (
     "nuc05_fault_commits_on_first_touch_and_invalidates_on_change",
     "nuc05_sparse_companions_split_only_on_fault",
     "nuc05_pinned_backing_models_the_boot_user_image",
+    "nuc05_a_refused_allocation_leaves_no_trace",
+    "nuc05_a_refused_request_changes_nothing",
+    "nuc05_clones_pins_and_copies_are_paid_for_first",
+    "nuc05_a_refused_clone_changes_nothing_at_all",
+    "nuc05_a_clone_has_the_same_areas_and_a_move_changes_its_area",
+    "nuc05_each_operation_takes_exactly_its_locks",
+    "nuc05_the_lock_record_says_when_it_is_full",
+    "nuc05_generations_never_repeat_and_a_parked_cpu_proves_nothing",
+    "nuc05_a_reverse_walk_takes_translations_away",
 )
 
 # Frozen fos-pcex row table mapping every NUC.05 work unit to its focused test,
@@ -79,6 +88,7 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
         "tests": (
             "nuc05_tree_attenuation_and_destroy",
             "nuc05_map_checks_refuse_without_state_change",
+            "nuc05_a_refused_request_changes_nothing",
             "nuc05_limits_budget_and_allocation_failure",
         ),
         "seeded_controls": ("Seed::SkipSubset", "Seed::AcceptOverlap", "Seed::ProtectAllowsRx"),
@@ -87,7 +97,11 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-r0w8-multi-root-atomicity-and-disjoint-slot-locks",
         "unit": "fos-r0w8",
-        "tests": ("nuc05_limits_budget_and_allocation_failure",),
+        "tests": (
+            "nuc05_limits_budget_and_allocation_failure",
+            "nuc05_each_operation_takes_exactly_its_locks",
+            "nuc05_the_lock_record_says_when_it_is_full",
+        ),
         "seeded_controls": ("Seed::PartialMultiRootCommit",),
         "expected": "disjoint RootSlot locks, full rollback on last-slot exhaustion, atomic cross-root & overlapping vm_move",
     },
@@ -101,9 +115,14 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-5z37-reverse-walks-outside-mapping-locks",
         "unit": "fos-5z37",
-        "tests": ("nuc05_region_close_removes_exactly_its_mappings",),
+        "tests": (
+            "nuc05_region_close_removes_exactly_its_mappings",
+            "nuc05_a_reverse_walk_takes_translations_away",
+        ),
         "seeded_controls": (
             "Seed::ForgetUnlink",
+            "Seed::ForgetReverseUnlink",
+            "Seed::ForgetMappingCount",
             "Seed::ReverseWalkLockInversion",
             "Seed::SkipReverseGenerationCheck",
         ),
@@ -112,14 +131,23 @@ FROZEN_ROWS: tuple[dict[str, Any], ...] = (
     {
         "case": "fos-bjud-separate-execute-publication-from-mapping-perm",
         "unit": "fos-bjud",
-        "tests": ("nuc05_wx_rules_and_per_page_census",),
+        "tests": (
+            "nuc05_wx_rules_and_per_page_census",
+            "nuc05_generations_never_repeat_and_a_parked_cpu_proves_nothing",
+        ),
         "seeded_controls": ("Seed::SkipExecSyncCheck",),
         "expected": "unsynced CPU blocked with ExecNotPublished, per-CPU sync isolation, parked-CPU re-entry and PTE-change bump",
     },
     {
         "case": "fos-urkl-safe-clone-pinned-and-unpinned-memory",
         "unit": "fos-urkl",
-        "tests": ("nuc05_pinned_backing_models_the_boot_user_image",),
+        "tests": (
+            "nuc05_pinned_backing_models_the_boot_user_image",
+            "nuc05_a_refused_allocation_leaves_no_trace",
+            "nuc05_clones_pins_and_copies_are_paid_for_first",
+            "nuc05_a_refused_clone_changes_nothing_at_all",
+            "nuc05_a_clone_has_the_same_areas_and_a_move_changes_its_area",
+        ),
         "seeded_controls": (
             "Seed::AcceptPinnedOverlap",
             "Seed::AllowUnstabilizedPinnedClone",

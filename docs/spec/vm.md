@@ -231,6 +231,14 @@ The model test `nuc05` fixes these cases before execution. Each has an expected 
 14. **Interleaved protect, unmap, close, and teardown at 4 KiB and 16 KiB granules (`fos-71g2`):**
     * Runs interleaved map, multi-CPU fault, cross-root protect, split unmap, region close, and space teardown at both `Granule::K4` and `Granule::K16` (including 16 KiB alignment/object-granule enforcement and 32 MiB sparse L2 reservation), matching an independent flat page reference at every step with zero surviving translations, tables, or lock violations.
 
+15. **What planted defects showed to be unchecked (`fos-gmu0o.7`):**
+    * Each allocation of map, move, split, pin, fault, seal, sync, `vmo_clone` and `as_clone` is refused in turn. A refusal leaves the whole model as it was, apart from used-up ids and generation numbers. A clone refused with `Busy`, `Rule`, `Limit` or `Stale` uses up none of these either.
+    * The home region pays before a pinned page is copied, a page is pinned for the first time or a frozen page is written. A region that is gone can own no clone.
+    * Every operation leaves exactly its own locks on record. A lock too many for the record is a `CapacityExceeded` violation.
+    * A clone has the same tree of areas, a moved mapping belongs to its new area, and no mapping or publication number is used twice.
+    * A processor that parks or comes back has no instruction-sync proof. A reverse walk removes the translations of what it protects.
+    * *Seeded faults:* `ForgetMappingCount` fails only the count census and `ForgetReverseUnlink` only the reverse-index census.
+
 *Stopping rule:* every case runs once, deterministically. *Evidence boundary:* this is Simulated evidence about the model only. It makes no claim about hardware translations, live SMP concurrency, or the `PL-vm` hypothesis.
 
 ## Open questions
