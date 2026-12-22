@@ -157,11 +157,15 @@ fn fos_0yil_tsync_incompatible_sibling_atomic_rollback_and_sigsys_metadata() {
     t3_ok.set_no_new_privs();
     t3_ok.install_filter(base).unwrap();
     tg.add_thread(t3_ok);
+    // One without a filter could still gain privileges until now.
+    tg.add_thread(FilteredThread::new(1004));
     tg.install_with_tsync(1001, trap_new)
         .expect("compatible TSYNC succeeds");
     assert_eq!(tg.threads[&1001].filters.len(), 2);
     assert_eq!(tg.threads[&1002].filters.len(), 2);
     assert_eq!(tg.threads[&1003].filters.len(), 2);
+    assert_eq!(tg.threads[&1004].filters.len(), 2);
+    assert!(tg.threads.values().all(|thread| thread.no_new_privs));
 
     // Verify exact SIGSYS metadata on a trapped call in synced sibling 1002!
     let known: BTreeSet<u32> = [41].into_iter().collect();

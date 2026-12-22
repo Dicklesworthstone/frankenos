@@ -1756,18 +1756,19 @@ fn nuc19_console_probe_writes_port0() {
 
 // ---- virtio-net: two queues and a peer on the wire ----
 
+// Above 4 GiB, so that the upper half of every address counts.
 const NET_FRAMES: NetFrames = NetFrames {
     receive: ProbeFrames {
-        desc: 0x60_0000,
-        avail: 0x60_0000 + PAGE_SIZE,
-        used: 0x60_0000 + 2 * PAGE_SIZE,
-        buffer: 0x62_0000,
+        desc: 0x1_0060_0000,
+        avail: 0x1_0060_0000 + PAGE_SIZE,
+        used: 0x1_0060_0000 + 2 * PAGE_SIZE,
+        buffer: 0x1_0062_0000,
     },
     transmit: ProbeFrames {
-        desc: 0x61_0000,
-        avail: 0x61_0000 + PAGE_SIZE,
-        used: 0x61_0000 + 2 * PAGE_SIZE,
-        buffer: 0x63_0000,
+        desc: 0x1_0061_0000,
+        avail: 0x1_0061_0000 + PAGE_SIZE,
+        used: 0x1_0061_0000 + 2 * PAGE_SIZE,
+        buffer: 0x1_0063_0000,
     },
 };
 const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];

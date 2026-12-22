@@ -111,6 +111,15 @@ fn fos_qur2_fos_dz8i_reserved_writeback_under_zero_credits_and_cross_isa_samplin
     // Now those flushed pages are clean and reclaimable!
     assert_eq!(rc.reclaim_clean(2), vec![301, 302]);
     assert_eq!(rc.free_pages, 2);
+    // A page passed over because it was dirty is found again once it is clean, and the
+    // reserve is as large as before.
+    for (page, dirty) in [(303, true), (304, false)] {
+        rc.insert_page(page, 1, PageClass::CleanFile, S3Queue::Small, dirty, false)
+            .unwrap();
+    }
+    assert_eq!(rc.reclaim_clean(2), vec![304]);
+    assert_eq!(rc.flush_dirty_with_reserve(2), Ok(vec![303]));
+    assert_eq!(rc.reclaim_clean(2), vec![303]);
 
     // fos-dz8i: cross-ISA accessed-bit sampling on BOTH x86_64 and aarch64!
     for mode in [

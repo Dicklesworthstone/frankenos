@@ -2211,6 +2211,7 @@ fn verify_nuc11_and_nuc20_unit_suite() {
     let mut esc = PerCpuEscrow::new(4, 100).unwrap();
     assert_eq!(esc.draw(0, 101), Err(FinalizerError::InsufficientEscrow));
     assert_eq!(esc.draw(4, 1), Err(FinalizerError::InvalidCpu));
+    assert_eq!(esc.spend_local(4, 0), Err(FinalizerError::InvalidCpu));
     esc.draw(1, 40).unwrap();
     esc.spend_local(1, 15).unwrap();
     assert_eq!(esc.recall_cpu(1), Ok(25));
@@ -6824,6 +6825,11 @@ fn verify_sto04_unit_suite() {
     // Fresh ticket hits I/O error -> sticky error stays until BOTH open holders observe it!
     let t2 = m.issue_write_ticket(42, 0, 4096, &mut alloc).unwrap();
     m.complete_write_ticket(t2.ticket_id, Some(5)).unwrap();
+    // A ticket settles once, so a late second answer cannot call the page clean.
+    assert_eq!(
+        m.complete_write_ticket(t2.ticket_id, None),
+        Err(FsProtoError::StaleWriteTicket)
+    );
     assert_eq!(m.node_state(42).unwrap().sticky_error, Some(5));
     assert!(m.node_state(42).unwrap().dirty);
     assert_eq!(m.consume_holder_sticky_error(42).unwrap(), Some(5));
@@ -6879,6 +6885,18 @@ fn verify_sto06_unit_suite() {
     rt.mknod_device(1, 1, null_t, true, &mut alloc).unwrap();
     rt.mknod_device(1, 2, zero_t, true, &mut alloc).unwrap();
     rt.mknod_device(1, 3, full_t, true, &mut alloc).unwrap();
+    // A random device goes on from read to read.
+    let random_t = rt
+        .register_pseudo_target(PseudoDeviceKind::Random, 7, &mut alloc)
+        .unwrap();
+    rt.mknod_device(1, 4, random_t, true, &mut alloc).unwrap();
+    let hr = rt.open_device_node(1, 4, &mut alloc).unwrap();
+    let (mut one, mut two) = ([0u8; 16], [0u8; 16]);
+    assert_eq!(rt.device_read(hr, &mut one).unwrap(), 16);
+    assert_eq!(rt.device_read(hr, &mut two).unwrap(), 16);
+    assert_ne!(one, two);
+    assert_ne!(one[..8], one[8..]);
+    rt.close_device_handle(hr).unwrap();
     let hn = rt.open_device_node(1, 1, &mut alloc).unwrap();
     let hz = rt.open_device_node(1, 2, &mut alloc).unwrap();
     let hf = rt.open_device_node(1, 3, &mut alloc).unwrap();
@@ -7387,6 +7405,8 @@ fn verify_agt05_unit_suite() {
     let pid = rt
         .store_labelled_prompt(2, b"secret-prompt", &mut alloc)
         .unwrap();
+    let other = rt.store_labelled_prompt(2, b"other", &mut alloc).unwrap();
+    assert_ne!(pid, other);
     let e_real = rt
         .append_journal_event(
             pred.session_id,
@@ -9273,4 +9293,423 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
     assert!(saw_ring_full > 0, "expected RING_FULL pressure during property run");
     assert_eq!(ring.allocated_bytes(), fixed_bytes);
     assert_eq!(no_alloc.allocations, 0);
+}
+
+/// What a sink lets out is on the audit log, like what it refuses (`fos-gmu0o.7`).
+#[test]
+fn an_allowed_sink_leaves_an_audit_record() {
+    use fos_nucleus_region::labels::{
+        CAT_PUBLIC, Clearance, InfoLabel, Integrity, LabelPolicyEngine, SinkPolicy, TAINT_NONE,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let mut eng = LabelPolicyEngine::new(1);
+    let label = InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE);
+    let clearance = Clearance {
+        max_conf: CAT_PUBLIC,
+        min_integrity: Integrity::Untrusted,
+        allowed_taint: TAINT_NONE,
+    };
+    eng.add_node(7, label, clearance, &mut alloc).unwrap();
+    let sink = SinkPolicy {
+        sink_id: 9,
+        max_conf: CAT_PUBLIC,
+        min_integrity: Integrity::Agent,
+        forbidden_taint: TAINT_NONE,
+        allows_endorsement: false,
+    };
+    eng.add_sink(sink, &mut alloc).unwrap();
+    let before = eng.audit_log().len();
+    eng.evaluate_sink(7, 9, 42, None, &mut alloc).unwrap();
+    assert_eq!(eng.sink_outputs_emitted(), 1);
+    assert_eq!(eng.audit_log().len(), before + 1);
+    let last = eng.audit_log()[before];
+    assert_eq!((last.node_id, last.sink_id, last.allowed, last.error), (7, 9, true, None));
+}
+
+/// A path may pass through as many links as the limit says, and not one more (`fos-gmu0o.7`).
+#[test]
+fn a_path_follows_the_allowed_number_of_links_and_no_more() {
+    use fos_nucleus_region::vfs::{MAX_SYMLINK_HOPS, NodeKind, VfsError, VfsRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut vfs = VfsRuntime::new();
+    let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
+    let file = vfs
+        .create_entry(root, "link0", 100, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+        .unwrap();
+    // link1 names the file, and each further link names the one before it.
+    for n in 1..=MAX_SYMLINK_HOPS + 1 {
+        let (name, target) = (format!("link{n}"), format!("link{}", n - 1));
+        let (inode, link) = (100 + n as u64, NodeKind::Symlink);
+        vfs.create_entry(root, &name, inode, link, Some(&target), 0, 0, 0o777, 0, &mut alloc)
+            .unwrap();
+    }
+    let dir = vfs.open_node(1, 1, root, Rights::READ, 0, None, &mut alloc).unwrap();
+    let longest = format!("link{MAX_SYMLINK_HOPS}");
+    assert_eq!(vfs.resolve_beneath(dir, &longest), Ok(file));
+    let too_long = format!("link{}", MAX_SYMLINK_HOPS + 1);
+    assert_eq!(vfs.resolve_beneath(dir, &too_long), Err(VfsError::SymlinkLoop));
+}
+
+/// A page that a device still holds when its file is cut short is fenced until the device lets
+/// go of it (`fos-gmu0o.7`).
+#[test]
+fn a_pinned_page_is_fenced_when_its_file_is_truncated() {
+    use fos_nucleus_region::page_cache::{FrameLifecycle, PageCacheRuntime, VmoKind};
+    let mut alloc = AllocBudget::unlimited();
+    let mut pc = PageCacheRuntime::try_new(8, 2, &mut alloc).unwrap();
+    pc.register_zone(1, 8, 8, &mut alloc).unwrap();
+    let mount_gen = pc.register_mount(1, 8, &mut alloc).unwrap();
+    let kind = VmoKind::PagerBacked { mount_id: 1, mount_gen, inode_id: 90 };
+    let vmo = pc.create_vmo(kind, 90, 2, 1, 1, true, &mut alloc).unwrap();
+    let file = pc.open_handle(vmo, true, true, false, &mut alloc).unwrap();
+    pc.write_via_handle(file, 1, 0, b"held", &mut alloc).unwrap();
+    let held = pc.pin_frame(vmo, 1).unwrap();
+    assert_eq!(pc.pin_frame(vmo, 1), Ok(held));
+    assert!(!pc.frame(held).unwrap().fenced);
+    assert_eq!(pc.truncate_via_handle(file, 1), Ok(1));
+    let frame = pc.frame(held).unwrap();
+    assert!(frame.fenced);
+    assert_eq!(frame.lifecycle, FrameLifecycle::QuarantinedPinned);
+    pc.verify_invariants().unwrap();
+    // It was held twice, so it is free again after the second release and not before.
+    assert_eq!(pc.unpin_frame(held), Ok(false));
+    assert_eq!(pc.unpin_frame(held), Ok(true));
+    pc.verify_invariants().unwrap();
+}
+
+/// Each lease has a number of its own (`fos-gmu0o.7`).
+#[test]
+fn two_leases_never_share_a_number() {
+    use fos_nucleus_region::mail_leases::{MailLeaseRuntime, MediationLevel};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = MailLeaseRuntime::new(MediationLevel::CooperativeGate);
+    rt.bind_path_alias(0xA, 1, &mut alloc).unwrap();
+    rt.bind_path_alias(0xB, 2, &mut alloc).unwrap();
+    let first = rt.acquire_lease(1, 1, 0xA, 0, 10, &mut alloc).unwrap();
+    let second = rt.acquire_lease(1, 1, 0xB, 0, 10, &mut alloc).unwrap();
+    assert_ne!(first.lease_id, second.lease_id);
+    assert_ne!(first.fence_token, second.fence_token);
+}
+
+/// The end of one transfer releases that transfer's memory and not another's (`fos-gmu0o.7`).
+#[test]
+fn a_finished_transfer_releases_its_own_bytes() {
+    use fos_nucleus_region::socket_obj::{SOCK_RIGHT_SEND, SocketAddr, SocketKind, SocketRuntime};
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SocketRuntime::new();
+    rt.register_region(1, &mut alloc).unwrap();
+    let kind = SocketKind::StreamNativePeer { remote: SocketAddr { ip: [10, 0, 0, 5], port: 443 } };
+    let socket = rt.create_socket(1, kind, SOCK_RIGHT_SEND, &[], &mut alloc).unwrap();
+    let _held = rt.begin_pinned_dma_send(socket, 100, &mut alloc).unwrap();
+    let done = rt.begin_pinned_dma_send(socket, 7, &mut alloc).unwrap();
+    rt.retire_dma_transfer(done).unwrap();
+    let region = rt.region(1).unwrap();
+    assert_eq!((region.pinned_dma_count, region.pinned_dma_bytes), (1, 100));
+    assert_eq!(region.settled_tx_bytes, 7);
+    rt.verify_invariants().unwrap();
+}
+
+/// The digest of an input around and beyond one chunk of 1024 bytes is the one that BLAKE3's
+/// published test vectors give for it, in one piece and in many (`fos-gmu0o.7`).
+#[test]
+fn a_long_input_has_its_published_digest() {
+    use fos_nucleus_region::bootfs::{Blake3Hasher, blake3_hash};
+    let input: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    for (len, want) in [
+        (1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"),
+        (1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"),
+        (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
+        (1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
+        (2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
+        (2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"),
+        (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+        (5000, "ee78d92070de3df1c57c37002abf0a6b1a6589acdeef4d8ffac7cf3d9e8f2836"),
+    ] {
+        let hex = |digest: [u8; 32]| digest.map(|byte| format!("{byte:02x}")).concat();
+        assert_eq!(hex(blake3_hash(&input[..len])), want, "{len}");
+        for part in [1, 63, 700, 1024] {
+            let mut hasher = Blake3Hasher::new();
+            input[..len].chunks(part).for_each(|bytes| hasher.update(bytes));
+            assert_eq!(hex(hasher.finalize()), want, "{len} in parts of {part}");
+        }
+    }
+}
+
+/// A poller that goes to sleep says that it wants to be called, or the next submission would
+/// wait for nobody (`fos-gmu0o.7`).
+#[test]
+fn a_parked_poller_asks_to_be_called() {
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::ring::{CompletionRing, RingError, RingPageLayout, Sqe};
+    let mut alloc = AllocBudget::unlimited();
+    let layout = RingPageLayout {
+        page_size: 4096,
+        kernel_header_pfn: 0x10,
+        cqe_ring_pfn: 0x11,
+        user_index_pfn: 0x20,
+        sqe_ring_pfn: 0x21,
+    };
+    let mut ring = CompletionRing::try_new(layout, 4, 4, 3, 1, 1, 0, &mut alloc).unwrap();
+    assert!(!ring.header().need_enter);
+    assert!(ring.poller_try_park());
+    assert!(ring.header().need_enter);
+    // With work waiting it stays awake and asks for nothing.
+    ring.user_publish_sqe(Sqe::nop(1, 0)).unwrap();
+    assert!(!ring.poller_try_park());
+    assert!(!ring.header().need_enter);
+    let label = LabelSet::new(1, 8, 0, 1);
+    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc).unwrap();
+    assert!(ring.poller_try_park());
+    assert!(ring.header().need_enter);
+    // The call it asked for answers the question.
+    ring.user_publish_sqe(Sqe::nop(2, 0)).unwrap();
+    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc).unwrap();
+    assert!(!ring.header().need_enter);
+    // A closed ring takes no more work, and nobody sleeps on it.
+    ring.close_and_drain(0, &mut alloc).unwrap();
+    ring.user_publish_sqe(Sqe::nop(3, 0)).unwrap();
+    assert_eq!(
+        ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc),
+        Err(RingError::RingClosed)
+    );
+    assert_eq!(ring.poller_consume(0, &mut alloc), Err(RingError::RingClosed));
+    assert!(!ring.poller_try_park());
+}
+
+/// An effect under a standing grant uses up some of the cost that the grant allows
+/// (`fos-gmu0o.7`).
+#[test]
+fn a_standing_grant_pays_for_each_effect() {
+    use fos_nucleus_region::warden::{
+        DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity,
+        EffectProposal, ExecutionProvenance, MediationPosture, RepoRefScope, ResolvedTarget,
+        RetryResolution, StandingGrant, WardenEngine, WardenError,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let grant = StandingGrant {
+        grant_id: 1,
+        family: EffectFamily::RepoPublish,
+        broker_id: 9,
+        session_principal: 42,
+        session_id: 1,
+        zone_id: 1,
+        repo_scope_filter: Some(RepoRefScope::Staging),
+        max_conf: 0x0F,
+        forbidden_taint: 0xFF,
+        policy_epoch: 5,
+        principal_generation: 2,
+        requires_full_coverage: true,
+        max_uses: 10,
+        uses_remaining: 10,
+        max_bytes: 1000,
+        bytes_remaining: 1000,
+        max_cost: 1000,
+        cost_remaining: 1000,
+        expires_ns: 10_000,
+        revoked: false,
+    };
+    let effect = |key: u8| EffectProposal {
+        identity: EffectIdentity {
+            family: EffectFamily::RepoPublish,
+            class: EffectClass::R2,
+            session_principal: 42,
+            session_id: 1,
+            zone_id: 1,
+            execution: ExecutionProvenance {
+                principal_generation: 2,
+                manifest_digest: [1; 32],
+                execution_generation: 1,
+                full_coverage: true,
+            },
+            target: ResolvedTarget::RepoRef {
+                repo_id: 1,
+                ref_scope: RepoRefScope::Staging,
+                ref_name_hash: 1,
+                expected_old_oid: 1,
+                target_new_oid: 2,
+            },
+            commitment: EffectCommitment::FrozenEffect { payload_digest: [2; 32], payload_size: 5 },
+            broker_id: 9,
+            contract_version: 1,
+        },
+        context: DecisionContext {
+            region_id: 1,
+            trace_id: 1,
+            effective_label_conf: 1,
+            effective_label_taint: 0,
+            qty_bytes: 5,
+            qty_calls: 1,
+            qty_cost: 5,
+            operation_key: [key; 32],
+            has_compensation: true,
+            deadline_ns: 9_000,
+            policy_epoch: 5,
+            decision_snapshot_seq: 1,
+        },
+    };
+    // Each allowance on its own is enough for one effect and not for two.
+    for (uses, bytes, cost) in [(1, 1000, 1000), (10, 9, 1000), (10, 1000, 9)] {
+        let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+        let grant = StandingGrant {
+            max_uses: uses,
+            uses_remaining: uses,
+            max_bytes: bytes,
+            bytes_remaining: bytes,
+            max_cost: cost,
+            cost_remaining: cost,
+            ..grant
+        };
+        eng.register_standing_grant(grant, &mut alloc).unwrap();
+        let first = eng.reserve_permit_and_intent(&effect(1), 100, &mut alloc);
+        assert!(matches!(first, Ok(RetryResolution::FreshReservation { .. })));
+        assert_eq!(
+            eng.reserve_permit_and_intent(&effect(2), 100, &mut alloc),
+            Err(WardenError::GrantAllowanceExhausted),
+            "{uses} {bytes} {cost}"
+        );
+    }
+}
+
+/// A full log refuses an ordinary record and still takes one about containment (`fos-gmu0o.7`).
+#[test]
+fn a_full_log_refuses_an_ordinary_record() {
+    use fos_nucleus_region::witness::{DurabilityClass, WitnessError, WitnessKind, WitnessStore};
+    let mut alloc = AllocBudget::unlimited();
+    let mut log = WitnessStore::new(42, 2, 1);
+    let mut append = |kind| {
+        log.append_framed(42, 42, 1, 1, 0, DurabilityClass::Async, kind, b"x", false, &mut alloc)
+    };
+    let first = append(WitnessKind::Ordinary).unwrap();
+    assert_eq!(append(WitnessKind::Ordinary), Ok(first + 1));
+    assert_eq!(append(WitnessKind::Ordinary), Err(WitnessError::RegionBudgetExhausted));
+    assert_eq!(append(WitnessKind::Containment), Ok(first + 2));
+    assert_eq!(append(WitnessKind::Containment), Err(WitnessError::ReserveExhausted));
+}
+
+/// A session that takes over has a number, a principal and a zone of its own, and so has the
+/// next one (`fos-gmu0o.7`).
+#[test]
+fn a_session_that_takes_over_shares_no_number() {
+    use fos_nucleus_region::sessiond::SessionRuntime;
+    let mut alloc = AllocBudget::unlimited();
+    let mut rt = SessionRuntime::new();
+    let first = rt.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
+    let second = rt.handoff_session(first.session_id, 10, &mut alloc).unwrap();
+    let third = rt.register_session(1, 0x98, 1, 1, 10, &mut alloc).unwrap();
+    for (a, b) in [(first, second), (second, third), (first, third)] {
+        assert_ne!(a.session_id, b.session_id);
+        assert_ne!(a.principal_id, b.principal_id);
+        assert_ne!(a.exec_zone_id, b.exec_zone_id);
+    }
+    rt.verify_invariants().unwrap();
+}
+
+/// Once the bus has changed, a device moves no data and interrupts nobody until it is admitted
+/// again (`fos-gmu0o.7`).
+#[test]
+fn a_device_is_quiet_after_its_bus_changed() {
+    use fos_nucleus_region::drv_framework::{DmaDir, DriverFramework, DrvError};
+    let mut alloc = AllocBudget::unlimited();
+    let mut fw = DriverFramework::new();
+    fw.discover_function(1, 1, 1, 1, true, 3, &mut alloc).unwrap();
+    fw.admit_isolation_group(&[1], fw.topology_gen()).unwrap();
+    fw.alloc_dma_slot(1, 1, 0x100, &mut alloc).unwrap();
+    fw.cpu_write_slot(1, 1, *b"outgoing").unwrap();
+    fw.sync_for_device(1, 1, DmaDir::ToDevice).unwrap();
+    assert_eq!(fw.device_dma_transfer(1, 1, None), Ok(*b"outgoing"));
+    fw.bind_irq(5, 1, &mut alloc).unwrap();
+    fw.interrupt_arm(5, 0).unwrap();
+    assert!(!fw.irq(5).unwrap().masked);
+    // An interrupt masks its vector until the driver arms it again.
+    assert_eq!(fw.deliver_irq_edge(5, false), Ok(1));
+    assert!(fw.irq(5).unwrap().masked);
+    fw.interrupt_arm(5, 1).unwrap();
+    fw.on_topology_change();
+    assert!(fw.irq(5).unwrap().masked);
+    assert_eq!(fw.device_dma_transfer(1, 1, None), Err(DrvError::SlotOwnershipViolation));
+}
+
+/// A process that starts a Linux program is a Linux process: it may install a filter, and the
+/// filter sees each call first (`fos-gmu0o.7`).
+#[test]
+fn a_process_that_starts_a_linux_program_obeys_its_filter() {
+    use fos_nucleus_region::gateway::{
+        AbiOutcome, GatewayDispatcher, GatewayMapping, NATIVE_ABI_VERSION, Personality,
+        ProcessSpace, TrapDisposition, TrapRequest,
+    };
+    let gateway = GatewayMapping {
+        base_va: 0x0000_7FFF_F000_0000,
+        mapping_id: 0x5EA1,
+        sealed: true,
+        pinned: true,
+    };
+    for personality in [Personality::Hybrid, Personality::Native] {
+        let mut space = ProcessSpace::new(3, personality, Some(gateway)).unwrap();
+        let before = space.as_generation;
+        space.downgrade_to_linux_exec();
+        assert_ne!(space.as_generation, before);
+        assert_eq!(space.personality, Personality::Linux);
+        assert_eq!(space.install_linux_sandbox(), AbiOutcome::Ok(0));
+        let trap = TrapRequest {
+            trap_pc: gateway.base_va,
+            observed_mapping_id: gateway.mapping_id,
+            observed_as_gen: space.as_generation,
+            abi_version: NATIVE_ABI_VERSION,
+            call_number: 0,
+            handle: 0,
+            arg_size_bytes: 16,
+            unknown_tail_nonzero: false,
+            reserved_flags: 0,
+            call_deadline_expired: false,
+            cx_deadline_expired: false,
+            audit_degraded: false,
+            ring_gen_operand: None,
+        };
+        assert_eq!(
+            GatewayDispatcher::new().dispatch_trap(&mut space, &trap),
+            TrapDisposition::RouteToGraft { raw_registers_preserved: true, seccomp_pre_lookup: true }
+        );
+    }
+}
+
+/// Memory that a display resource shows stays until the resource lets go of it (`fos-gmu0o.7`).
+#[test]
+fn memory_behind_a_display_resource_stays() {
+    use fos_nucleus_region::virtqueue_guard::{
+        GuardError, MsixWindow, VIRTIO_F_VERSION_1, VirtioDeviceClass, VirtqueueGuard,
+    };
+    let mut alloc = AllocBudget::unlimited();
+    let msix = MsixWindow {
+        table_pa: 0xFEB0_2000,
+        table_len: 0x1000,
+        pba_pa: 0xFEB0_3000,
+        pba_len: 0x1000,
+    };
+    let class = VirtioDeviceClass::Gpu2d;
+    let mut guard =
+        VirtqueueGuard::negotiate(class, false, VIRTIO_F_VERSION_1, true, false, msix, 1).unwrap();
+    guard.register_buffer(4, 0x200, 4096, Rights::READ, false, false, &mut alloc).unwrap();
+    guard.gpu_attach_backing(7, 0, 4, 0, 4096, 1, false, &mut alloc).unwrap();
+    guard.verify_invariants().unwrap();
+    assert_eq!(
+        guard.release_buffer(4, &mut alloc),
+        Err(GuardError::BufferPinnedByLiveDescriptor)
+    );
+    guard.gpu_detach_backing(7, &mut alloc).unwrap();
+    guard.release_buffer(4, &mut alloc).unwrap();
+    guard.verify_invariants().unwrap();
+}
+
+/// A chain of callers grows to its limit, and one more is refused (`fos-gmu0o.7`).
+#[test]
+fn a_chain_of_callers_ends_at_its_limit() {
+    use fos_nucleus_region::cx::{CxError, MAX_CHAIN_DEPTH, PrincipalChain, PrincipalRef};
+    let caller = |n: usize| PrincipalRef { slot: n as u32, generation: 1, stable_id: n as u64 };
+    let mut chain = PrincipalChain::from_root(caller(0));
+    for n in 1..MAX_CHAIN_DEPTH {
+        chain = chain.with_appended(caller(n)).unwrap();
+        assert_eq!((chain.root(), chain.leaf()), (Some(caller(0)), Some(caller(n))));
+    }
+    let more = chain.with_appended(caller(MAX_CHAIN_DEPTH));
+    assert_eq!(more, Err(CxError::DelegationDepthExceeded));
 }

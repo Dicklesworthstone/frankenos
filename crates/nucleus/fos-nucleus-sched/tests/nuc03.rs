@@ -748,6 +748,7 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
 #[test]
 fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
     check_weighted_clock();
+    check_tick_balance();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [
@@ -828,6 +829,39 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
         diff <= 4 * DEFAULT_TIMESLICE_NS,
         "equal-weight skewed groups diverged beyond lag bound: g1={svc1}, g2={svc2}, diff={diff}"
     );
+}
+
+/// The timer tick divides a group's weight anew, once per interval.
+fn check_tick_balance() {
+    use fos_nucleus_sched::BALANCE_INTERVAL_NS;
+    let mut b = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&topology, 8, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    let mut pinned = spec(1, 1, 4, LaneKind::Ready, 0, None);
+    pinned.pinned = true;
+    s.spawn_thread(pinned, &mut b, &NoopYield).unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    let shares = |s: &Scheduler| {
+        let group = s.group(1).unwrap();
+        let share = group.per_cpu_share.as_slice();
+        [share[0], share[1]]
+    };
+    assert_ne!(shares(&s)[1], 0);
+    s.on_timer_tick(0, BALANCE_INTERVAL_NS, &mut b, &NoopYield)
+        .unwrap();
+    assert_eq!(shares(&s)[1], 0);
+    pinned.id = 2;
+    pinned.initial_cpu = 1;
+    s.spawn_thread(pinned, &mut b, &NoopYield).unwrap();
+    s.on_timer_tick(0, BALANCE_INTERVAL_NS + 1, &mut b, &NoopYield)
+        .unwrap();
+    assert_eq!(shares(&s)[1], 0);
+    s.on_timer_tick(0, 2 * BALANCE_INTERVAL_NS, &mut b, &NoopYield)
+        .unwrap();
+    let [first, second] = shares(&s);
+    assert_eq!(first, second);
+    assert_ne!(first, 0);
 }
 
 fn check_weighted_clock() {
@@ -1405,8 +1439,58 @@ fn check_leased_handoff() {
     SchedulerOracle::verify(&s).unwrap();
 }
 
+/// A thread taken from another processor's queue is never lost when memory runs out, and a slot
+/// that is in use or was in use since is not handed over.
+fn check_remote_funding() {
+    use fos_nucleus_sched::GroupSlotPool;
+    let mut b = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&topology, 8, &mut b).unwrap();
+    s.add_group(1, 100, Some(2), &mut b).unwrap();
+    s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    // Fill the queue, so that the running thread needs a new cell to return to it.
+    let capacity = s.cpu(0).unwrap().local_threads.capacity() as u64;
+    for id in 2..=capacity + 1 {
+        s.spawn_thread(spec(id, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+            .unwrap();
+    }
+    let wanted = capacity + 2;
+    let far = spec(wanted, 1, 4, LaneKind::Ready, 1, None);
+    s.spawn_thread(far, &mut b, &NoopYield).unwrap();
+    let free = s.group(1).unwrap().slots.slots.as_slice()[1];
+    assert_eq!(free.occupant, None);
+    let mut refused = 0;
+    let taken = loop {
+        let mut short = AllocBudget::fail_on(refused + 1);
+        match s.direct_dispatch_slot(0, wanted, 1, free.generation, &mut short, &NoopYield) {
+            Err(SchedError::OutOfMemory) => refused += 1,
+            other => break other,
+        }
+        assert_eq!(s.cpu(1).unwrap().local_threads.as_slice(), &[wanted]);
+        assert_eq!(s.cpu(0).unwrap().current, Some(1));
+        SchedulerOracle::verify(&s).unwrap();
+    };
+    assert_ne!(refused, 0);
+    assert!(matches!(taken, Ok(DispatchAction::Switch { to, .. }) if to == wanted));
+    SchedulerOracle::verify(&s).unwrap();
+
+    let mut pool = GroupSlotPool::try_new(Some(1), &mut b).unwrap();
+    let (_, held) = pool.acquire_any(1).unwrap().unwrap();
+    assert_eq!(pool.acquire_specific(0, held, 2), Err(SchedError::SlotBusy));
+    let gone = pool.begin_relinquish(0, held, 1).unwrap();
+    let free = pool.ack_relinquish(0, gone).unwrap();
+    assert_eq!(
+        pool.acquire_specific(0, held, 2),
+        Err(SchedError::StaleSlotHandoff)
+    );
+    assert!(pool.acquire_specific(0, free, 2).is_ok());
+}
+
 fn check_occupied_slot() {
     check_remote_holder();
+    check_remote_funding();
     let mut budget = AllocBudget::unlimited();
     let topology = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
     let mut s = Scheduler::try_new(&topology, 2, &mut budget).unwrap();
@@ -1903,6 +1987,7 @@ fn work_stealing_respects_topology_cancel_first_and_unstealable_flags() {
         }
     ));
     assert_eq!(sched.thread(1).unwrap().on_queue_cpu, Some(0));
+    assert_eq!(sched.thread(3).unwrap().last_cpu, 1);
     SchedulerOracle::verify(&sched).unwrap();
 }
 
@@ -3022,7 +3107,27 @@ fn check_region_cutoffs(sched: &mut Scheduler, budget: &mut AllocBudget) {
     sched.regions().unwrap().verify_invariants().unwrap();
 }
 
+/// A timer in a used slot has its own slack, and one that is already due is due now.
+fn check_used_timer_slot() {
+    use fos_nucleus_collections::FallibleVec;
+    use fos_nucleus_sched::timer::CpuTimerWheel;
+    let mut b = AllocBudget::unlimited();
+    let mut wheel = CpuTimerWheel::try_new(0, &mut b).unwrap();
+    let old = wheel.arm(1, 1, 1_000, 5_000, &mut b).unwrap();
+    wheel.cancel(old).unwrap();
+    let exact = wheel.arm(1, 2, 2_000, 0, &mut b).unwrap();
+    assert_eq!(exact.slot, old.slot);
+    wheel.arm(1, 3, 4_000, 0, &mut b).unwrap();
+    assert_eq!(wheel.next_shot_ns(None, None), Some(2_000));
+    let mut out = FallibleVec::new();
+    assert_eq!(wheel.advance_to(5_000, &mut out, &mut b), Ok(2));
+    assert_eq!(wheel.now_ns(), 5_000);
+    wheel.arm(1, 4, 100, 0, &mut b).unwrap();
+    assert_eq!(wheel.next_shot_ns(None, None), Some(5_000));
+}
+
 fn check_reclaimed_timer_destinations() {
+    check_used_timer_slot();
     use fos_nucleus_collections::FallibleVec;
     use fos_nucleus_sched::timer::{CpuTimerWheel, WHEEL_TICK_NS};
 
@@ -3186,7 +3291,39 @@ fn check_timer_retries() {
     panic!("timer allocation campaign never reached successful delivery");
 }
 
+/// Two sources that stay ready are served in turn, and an edge that was told is not told again.
+fn check_port_turns() {
+    use fos_nucleus_sched::port::{PortTable, Signals, TriggerMode};
+    let mut budget = AllocBudget::unlimited();
+    let mask = Signals::READABLE.union(Signals::WRITABLE);
+    let mut port = PortTable::new();
+    let (obj, generation) = port.create_event(&mut budget).unwrap();
+    for key in [1, 2] {
+        let level = TriggerMode::LevelTriggered;
+        port.bind(obj, generation, key, mask, level, &mut budget)
+            .unwrap();
+    }
+    port.update_signals(obj, generation, Signals::READABLE, Signals::NONE)
+        .unwrap();
+    let served = [(); 4].map(|()| port.port_wait().unwrap().key);
+    assert_eq!(served, [1, 2, 1, 2]);
+
+    let mut port = PortTable::new();
+    let (obj, generation) = port.create_event(&mut budget).unwrap();
+    let edge = TriggerMode::EdgeTriggered;
+    port.bind(obj, generation, 1, mask, edge, &mut budget)
+        .unwrap();
+    for (set, clear) in [
+        (Signals::READABLE, Signals::NONE),
+        (Signals::WRITABLE, Signals::READABLE),
+    ] {
+        port.update_signals(obj, generation, set, clear).unwrap();
+        assert_eq!(port.port_wait().unwrap().observed, set);
+    }
+}
+
 fn check_port_retry() {
+    check_port_turns();
     use fos_nucleus_sched::port::{PortTable, Signals, SyncPrimError, TriggerMode};
     let mut budget = AllocBudget::unlimited();
     let mut port = PortTable::new();
