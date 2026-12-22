@@ -62,6 +62,11 @@ ROW_RE = re.compile(
 TITLE_TASK_RE = re.compile(r"^([A-Z]{3}\.\d{2})\b")
 TITLE_UCR_RE = re.compile(r"^(UCR-\d{2})\b")
 UPSTREAM_RE = re.compile(r"•\s+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+WAITS_ON_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])waits-on:\s*([A-Za-z0-9._-]+(?:\s+G[0-5])?)",
+    re.IGNORECASE,
+)
+WAITS_ON_TASK_RE = re.compile(r"^([A-Z]{3}\.\d{2})(?:\s+G([0-5]))?$")
 
 ALLOWED_PROSE_DEPS = frozenset({
     ("GOV.08", "review rounds (§36)"),
@@ -1406,6 +1411,8 @@ def verify_plan_vs_beads(
                     f"work_unit_task_parent_mismatch:{wuid}:{tm_w.group(1)}!=parent:{pid}:{tm_p.group(1)}"
                 )
 
+    waits_on_failures = check_waits_on_prerequisites(beads, by_id, blocks_adj, obs_nodes)
+
     # 8. Determine exact `first_failing_path` in deterministic priority order!
     first_failing_path: str | None = None
     if cycle is not None:
@@ -1438,6 +1445,8 @@ def verify_plan_vs_beads(
         first_failing_path = e2e_failures[0]
     elif work_unit_failures:
         first_failing_path = work_unit_failures[0]
+    elif waits_on_failures:
+        first_failing_path = waits_on_failures[0]
 
     direct_edges = sum(len(r["deps"]) for r in plan_tasks.values())
     return dict(
@@ -1499,9 +1508,78 @@ def verify_plan_vs_beads(
         assignment_conflicts=assignment_conflicts,
         unassigned_siblings_reconciliation=unassigned_siblings_reconciliation,
         work_unit_failures=work_unit_failures[:15],
+        waits_on_failures=waits_on_failures[:15],
         first_failing_path=first_failing_path,
         first_mismatch=first_failing_path,
     )
+
+
+def check_waits_on_prerequisites(
+    beads: list[dict[str, Any]],
+    by_id: dict[str, dict[str, Any]],
+    blocks_adj: dict[str, list[str]],
+    obs_nodes: dict[tuple[str, int, str], str],
+) -> list[str]:
+    """Fail when an open bead's notes or comments declare `waits-on: <id>` for a
+    prerequisite that the `blocks` graph places at or after that bead (`fos-dst8j`).
+
+    Requires the explicit structured `waits-on:` marker (never plain prose mentions).
+    Closed beads are skipped so historical comments remain auditable without false hits.
+    """
+    failures: list[str] = []
+    for row in sorted(beads, key=lambda r: str(r.get("id") or "")):
+        if (row.get("status") or "open") == "closed":
+            continue
+        bid = str(row.get("id") or "")
+        if not bid:
+            continue
+        sources: list[str] = []
+        notes = row.get("notes")
+        if isinstance(notes, str) and notes:
+            sources.append(notes)
+        comments = row.get("comments")
+        if isinstance(comments, list):
+            for entry in comments:
+                if isinstance(entry, str) and entry:
+                    sources.append(entry)
+                elif isinstance(entry, dict):
+                    txt = entry.get("text") or entry.get("body")
+                    if isinstance(txt, str) and txt:
+                        sources.append(txt)
+        if not sources:
+            continue
+        gate_nums = [
+            int(m.group(1))
+            for lbl in (row.get("labels") or [])
+            if isinstance(lbl, str) and (m := GATE_LABEL_RE.match(lbl))
+        ]
+        seen_targets: set[str] = set()
+        for text in sources:
+            for match in WAITS_ON_RE.finditer(text):
+                raw = match.group(1).strip().rstrip(".,;:")
+                targets: list[str] = []
+                if raw in by_id:
+                    targets.append(raw)
+                elif tm := WAITS_ON_TASK_RE.match(raw):
+                    t_code = tm.group(1)
+                    t_gate = int(tm.group(2)) if tm.group(2) is not None else None
+                    for (ntask, ngate, _nrole), nid in sorted(obs_nodes.items()):
+                        if ntask != t_code:
+                            continue
+                        if t_gate is not None and ngate != t_gate:
+                            continue
+                        if t_gate is None and gate_nums and ngate not in gate_nums:
+                            continue
+                        targets.append(nid)
+                for target_id in targets:
+                    if target_id in seen_targets:
+                        continue
+                    seen_targets.add(target_id)
+                    if target_id == bid:
+                        failures.append(f"waits_on_self:{bid}:waits-on:{target_id}")
+                    elif reachable(blocks_adj, target_id, bid):
+                        failures.append(f"waits_on_inversion:{bid}:waits-on:{target_id}")
+    return failures
 
 
 def verify_ucr_reciprocal_links(
@@ -1963,6 +2041,22 @@ def run_negative_controls(
     controls["broken_reciprocal_producer"] = dict(
         caught=not res_ucr["ok"] and "missing_producer" in str(res_ucr["first_failing_path"]),
         first_failing_path=res_ucr["first_failing_path"],
+    )
+
+    # 13. Open bead with structured `waits-on:` naming a downstream bead placed after it (fos-dst8j).
+    mut_wait = _clone_beads(beads)
+    for row in mut_wait:
+        if row["id"] == "fos-5530c":
+            row["status"] = "open"
+            row["notes"] = (row.get("notes") or "") + "\nwaits-on: fos-902ae"
+            break
+    res_wait = verify_plan_vs_beads(plan_tasks, mut_wait, plan_text=plan_text)
+    controls["waits_on_inverted_prerequisite"] = dict(
+        caught=(
+            not res_wait["ok"]
+            and "waits_on_inversion:fos-5530c:waits-on:fos-902ae" in res_wait["waits_on_failures"]
+        ),
+        first_failing_path=res_wait["first_failing_path"],
     )
 
     return dict(
@@ -2938,6 +3032,119 @@ class Gov08GraphUnitTests(unittest.TestCase):
         r_drift = verify_plan_vs_beads(tasks, m_drift, reference_assignments=ref_asgn)
         self.assertFalse(r_drift["ok"])
         self.assertTrue(any("e2e_assignment_drifted_from_reference:fos-u1" in e for e in r_drift["e2e_failures"]))
+
+    def test_waits_on_structured_marker_rejects_inverted_prerequisite_and_ignores_harmless_mentions(self) -> None:
+        """Unit test for `fos-dst8j`: structured `waits-on: <id>` catches an open bead waiting
+        on a prerequisite placed after it (the FRM.06/FRM.07 inversion) while harmless mentions
+        in comments/notes, valid upstream `waits-on:`, and closed historical notes do not fire.
+        """
+        frm_plan = """
+### 33.4 Tasks
+| ID | Summary | Dependencies | Gate | Size |
+|---|---|---|---|---|
+| FRM.06 | Interrupts and timers | — | G1 | M |
+| FRM.07 | SMP bring-up | FRM.06 | G1 | M |
+"""
+        tasks = parse_plan_tasks(frm_plan)
+        base_beads = [
+            dict(
+                id="b-frm06",
+                title="FRM.06 G1 — Interrupts and timers",
+                labels=["G1", "FRM", "plan-task"],
+                status="open",
+                notes="",
+                comments=[],
+                dependencies=[],
+            ),
+            dict(
+                id="b-frm07",
+                title="FRM.07 G1 — SMP bring-up",
+                labels=["G1", "FRM", "plan-task"],
+                status="open",
+                notes="",
+                comments=[],
+                dependencies=[dict(issue_id="b-frm07", depends_on_id="b-frm06", type="blocks")],
+            ),
+        ]
+        self.assertTrue(verify_plan_vs_beads(tasks, base_beads)["ok"])
+
+        # 1. Open FRM.06 comment naming downstream FRM.07 via structured `waits-on: b-frm07` MUST FAIL.
+        inv_comment = _clone_beads(base_beads)
+        inv_comment[0]["comments"] = [dict(author="agent", text="Cross-CPU check waits-on: b-frm07")]
+        r_inv = verify_plan_vs_beads(tasks, inv_comment)
+        self.assertFalse(r_inv["ok"])
+        self.assertEqual(r_inv["first_failing_path"], "waits_on_inversion:b-frm06:waits-on:b-frm07")
+
+        # 2. Structured task-ID form `waits-on: FRM.07` in notes also fails on the same inversion.
+        inv_notes = _clone_beads(base_beads)
+        inv_notes[0]["notes"] = "waits-on: FRM.07"
+        r_inv_task = verify_plan_vs_beads(tasks, inv_notes)
+        self.assertFalse(r_inv_task["ok"])
+        self.assertEqual(r_inv_task["first_failing_path"], "waits_on_inversion:b-frm06:waits-on:b-frm07")
+
+        # 3. Harmless prose mention without `waits-on:`, valid upstream `waits-on: b-frm06` on FRM.07,
+        #    and a closed bead with a historical `waits-on:` MUST NOT fire.
+        harmless = _clone_beads(base_beads)
+        harmless[0]["notes"] = "Downstream consumer FRM.07 (b-frm07) starts secondary CPUs later."
+        harmless[0]["comments"] = [dict(author="agent", text="See b-frm07 and FRM.07 after boot.")]
+        harmless[1]["notes"] = "waits-on: b-frm06"
+        r_ok = verify_plan_vs_beads(tasks, harmless)
+        self.assertTrue(r_ok["ok"], r_ok)
+
+        closed_hist = _clone_beads(inv_comment)
+        closed_hist[0]["status"] = "closed"
+        self.assertTrue(verify_plan_vs_beads(tasks, closed_hist)["ok"])
+
+    def test_judged_tree_plan_and_tracker_validate_and_reject_27ad70a2_missing_frm06_readiness(self) -> None:
+        """Landing-gate control (`fos-dst8j`): validate the actual plan and exported tracker of
+        the judged tree, confirm `fos-i1e28` is a child of `fos-qoppz`, and confirm dropping the
+        FRM.06 readiness->full edge (the 2026-12-21 `27ad70a2` defect) fails with
+        `missing_required_edge:G1:readiness_to_full:FRM.06`.
+        """
+        self.assertTrue(DEFAULT_PLAN.is_file(), f"missing plan: {DEFAULT_PLAN}")
+        self.assertTrue(DEFAULT_BEADS.is_file(), f"missing tracker export: {DEFAULT_BEADS}")
+        plan_text = DEFAULT_PLAN.read_text(encoding="utf-8")
+        plan_tasks = parse_plan_tasks(plan_text)
+        beads: list[dict[str, Any]] = []
+        with DEFAULT_BEADS.open(encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    row = _strict_json_loads(line)
+                    self.assertIsInstance(row, dict)
+                    beads.append(row)  # type: ignore[arg-type]
+
+        res = verify_plan_vs_beads(plan_tasks, beads, plan_text=plan_text)
+        self.assertTrue(res["ok"], f"judged tree GOV.08 graph failed: {res['first_failing_path']}")
+        self.assertIsNone(res["cycle"])
+        self.assertEqual(res["waits_on_failures"], [])
+
+        # Confirm fos-i1e28 is a parent-child of the FRM.06 integration bead fos-qoppz.
+        by_id = {b["id"]: b for b in beads}
+        i1e28 = by_id["fos-i1e28"]
+        self.assertTrue(
+            any(
+                d.get("type") == "parent-child" and d.get("depends_on_id") == "fos-qoppz"
+                for d in i1e28.get("dependencies", [])
+            ),
+            "fos-i1e28 must be a child of fos-qoppz",
+        )
+
+        # Control from staged tree 27ad70a2 (2026-12-21): drop fos-qoppz -> fos-5530c blocks edge.
+        mut_27ad70a2 = _clone_beads(beads)
+        for row in mut_27ad70a2:
+            if row["id"] == "fos-qoppz":
+                row["dependencies"] = [
+                    d
+                    for d in row.get("dependencies", [])
+                    if not (d.get("type") == "blocks" and d.get("depends_on_id") == "fos-5530c")
+                ]
+                break
+        res_bad = verify_plan_vs_beads(plan_tasks, mut_27ad70a2, plan_text=plan_text)
+        self.assertFalse(res_bad["ok"])
+        self.assertTrue(
+            any("missing_required_edge:G1:readiness_to_full:FRM.06" in e for e in res_bad["edge_failures"]),
+            f"expected missing_required_edge:G1:readiness_to_full:FRM.06, got {res_bad['edge_failures']}",
+        )
 
 
 if __name__ == "__main__":
