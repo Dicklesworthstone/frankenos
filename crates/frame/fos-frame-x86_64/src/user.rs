@@ -326,9 +326,12 @@ impl TaskState {
         Self::PAGE + Self::WORDS + task as u64 * Self::WORDS_BYTES
     }
 
-    /// Give `task` what the other task starts with, of one kind.
+    /// Start `task` again with what the other task starts with, of one kind, so
+    /// that its first check for that names the loss. Where a turn ended in the
+    /// middle of a round, another check may come first and name something else.
     #[inline(never)]
     pub fn damage(&mut self, task: usize, loss: TaskLoss) {
+        self.reset(task);
         let mut other = Self::EMPTY;
         other.reset(1 - task);
         let (to, from) = (&mut self.thread, &other.thread);

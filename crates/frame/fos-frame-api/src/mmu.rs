@@ -1838,8 +1838,8 @@ impl TaskTurn {
         self.turn == 0 || (self.cpus < 2 && self.turn == 1)
     }
 
-    /// What the task has to begin this turn with as the other task would have
-    /// it: in the second turn of a run that takes something away.
+    /// What the task has to begin again with as the other task would have it:
+    /// in the second turn of a run that takes something away.
     pub const fn damage(self) -> Option<TaskLoss> {
         if self.turn == 1 { self.residue } else { None }
     }

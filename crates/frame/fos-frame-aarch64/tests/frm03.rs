@@ -5847,6 +5847,13 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
     use fos_frame_aarch64::vectors::{SVC_SYNDROME, TICK_SYNDROME, TaskState};
     use fos_frame_api::mmu::TaskLoss;
     const WATCHPOINT: u64 = 0xD200_0022;
+    const LOSSES: [TaskLoss; 5] = [
+        TaskLoss::Integer,
+        TaskLoss::Vector,
+        TaskLoss::Control,
+        TaskLoss::ThreadPointer,
+        TaskLoss::Watchpoint,
+    ];
     let brk = |code: u64| 0xF200_0000 | code;
     for task in [0, 1] {
         let mut start = TaskState::EMPTY;
@@ -5887,6 +5894,14 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
         let mut state = start;
         state.damage(task, TaskLoss::Control);
         assert_eq!(state.after(task, &tick), Some(TaskLoss::Control));
+        // Wherever the task was stopped, it begins a round without the thing.
+        for loss in LOSSES {
+            let (mut stopped, mut fresh) = (start, start);
+            assert_eq!(stopped.after(task, &tick), None);
+            stopped.damage(task, loss);
+            fresh.damage(task, loss);
+            assert_eq!((stopped, stopped.pc), (fresh, start.pc), "{loss:?}");
+        }
     }
 }
 
