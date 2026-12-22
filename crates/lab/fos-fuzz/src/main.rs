@@ -1,5 +1,6 @@
 //! `fos-fuzz` CLI entrypoint (`LAB.09` G0: `fos-4xmfd`, `fos-4rf`, `fos-2ii`, `fos-6f8`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use fos_fuzz::boot_info::{
     BOOT_INFO_BRANCH_TOTAL, BootInfoCoverage, parse_boot_info, seeded_overflowing_extent_bytes,
@@ -405,8 +406,20 @@ fn cmd_fuzz_campaign(args: &[String]) -> ExitCode {
     let mut trace_acc = String::new();
 
     // Always seed deterministic baseline inputs first.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "baseline seed populates coverage map regardless of parse outcome"
+    )]
     let _ = parse_boot_info(&base_boot_4k, &mut boot_cov);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "baseline seed populates coverage map regardless of parse outcome"
+    )]
     let _ = parse_boot_info(&base_boot_16k, &mut boot_cov);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "baseline seed populates coverage map regardless of replay outcome"
+    )]
     let _ = parse_and_replay_handle_ops(&base_handle, &mut handle_cov);
 
     for i in 0..iterations {

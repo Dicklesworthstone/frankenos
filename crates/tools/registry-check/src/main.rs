@@ -1,5 +1,6 @@
 //! GOV.02 CLI validator (`registry-check`), zero dependencies outside `std`.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;

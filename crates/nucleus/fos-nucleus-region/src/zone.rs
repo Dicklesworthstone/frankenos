@@ -621,6 +621,20 @@ fn ct_eq_u64(a: u64, b: u64) -> bool {
     acc == 0
 }
 
+/// Count of zone Witness records lost under memory exhaustion on non-fatal refusal/abort paths
+/// (`fos-gmu0o.19`, plan §7.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoneWitnessLostCounts {
+    pub transfer_refused: u64,
+    pub transfer_aborted: u64,
+}
+
+impl ZoneWitnessLostCounts {
+    pub const fn total(&self) -> u64 {
+        self.transfer_refused + self.transfer_aborted
+    }
+}
+
 /// `SEC.02 G1→G2` Zone Hierarchy, Capability-Monotonicity, Limit Enforcement, Budget Carving,
 /// `RegionAccounting`, & Witness Chain Manager.
 pub struct ZoneManager {
@@ -629,6 +643,8 @@ pub struct ZoneManager {
     zones: FallibleVec<ZoneDescriptor>,
     witness_log: FallibleVec<WitnessDescriptorEvent>,
     witness_head_hash: u64,
+    next_witness_seq: u64,
+    lost_witness_records: ZoneWitnessLostCounts,
 }
 
 impl ZoneManager {
@@ -724,6 +740,8 @@ impl ZoneManager {
             zones,
             witness_log: FallibleVec::new(),
             witness_head_hash: 0x5EC0_2000_0000_0001,
+            next_witness_seq: 1,
+            lost_witness_records: ZoneWitnessLostCounts::default(),
         };
         mgr.record_witness(
             ZoneId(0),
@@ -753,6 +771,17 @@ impl ZoneManager {
 
     pub fn witness_head_hash(&self) -> u64 {
         self.witness_head_hash
+    }
+
+    /// Next monotonic Witness sequence number; advances even when OOM drops a refusal/abort record
+    /// so gaps are always visible (`fos-gmu0o.19`, plan §7.10).
+    pub const fn next_witness_seq(&self) -> u64 {
+        self.next_witness_seq
+    }
+
+    /// Count of Witness records lost under OOM on refusal/abort paths (`fos-gmu0o.19`).
+    pub const fn lost_witness_counts(&self) -> ZoneWitnessLostCounts {
+        self.lost_witness_records
     }
 
     pub fn live_child_count(&self, id: ZoneId) -> u32 {
@@ -886,7 +915,7 @@ impl ZoneManager {
         detail_hash: u64,
         alloc: &mut AllocBudget,
     ) -> Result<(), ZoneError> {
-        let seq = (self.witness_log.len() as u64) + 1;
+        let seq = self.next_witness_seq;
         let prev_hash = self.witness_head_hash;
         let event_hash = chain_hash(
             prev_hash,
@@ -911,8 +940,44 @@ impl ZoneManager {
                 alloc,
             )
             .map_err(|_| ZoneError::OutOfMemory)?;
+        self.next_witness_seq = self.next_witness_seq.saturating_add(1);
         self.witness_head_hash = event_hash;
         Ok(())
+    }
+
+    /// Record a refusal/abort Witness entry, advancing `next_witness_seq` and raising the
+    /// matching lost-record counter if `alloc` is exhausted (`fos-gmu0o.19`, plan §7.10).
+    #[allow(clippy::too_many_arguments)]
+    fn record_witness_or_count(
+        &mut self,
+        zone_id: ZoneId,
+        parent_zone: Option<ZoneId>,
+        policy_epoch: u64,
+        event_kind: ZoneEventKind,
+        detail_hash: u64,
+        is_abort: bool,
+        alloc: &mut AllocBudget,
+    ) {
+        if self
+            .record_witness(
+                zone_id,
+                parent_zone,
+                policy_epoch,
+                event_kind,
+                detail_hash,
+                alloc,
+            )
+            .is_err()
+        {
+            self.next_witness_seq = self.next_witness_seq.saturating_add(1);
+            if is_abort {
+                self.lost_witness_records.transfer_aborted =
+                    self.lost_witness_records.transfer_aborted.saturating_add(1);
+            } else {
+                self.lost_witness_records.transfer_refused =
+                    self.lost_witness_records.transfer_refused.saturating_add(1);
+            }
+        }
     }
 
     fn validate_child_zone(
@@ -1483,11 +1548,14 @@ impl ZoneManager {
     /// Independent capability-monotonicity, quiescence, budget-conservation, limit-monotonicity,
     /// and Witness hash-chain oracle (`fos-b9wwz`, `fos-qiva4`)!
     pub fn verify_invariants(&self) -> Result<(), ZoneError> {
-        // 1. Verify Witness hash chain integrity!
+        // 1. Verify Witness hash chain integrity and lost-record sequence accounting!
         let mut expected_prev = 0x5EC0_2000_0000_0001_u64;
-        for (idx, ev) in self.witness_log.as_slice().iter().enumerate() {
-            let seq = (idx as u64) + 1;
-            if ev.seq != seq || ev.prev_hash != expected_prev {
+        let mut last_seq = 0u64;
+        for ev in self.witness_log.as_slice() {
+            if ev.seq <= last_seq
+                || ev.seq >= self.next_witness_seq
+                || ev.prev_hash != expected_prev
+            {
                 return Err(ZoneError::InvariantViolation("witness log chain broken"));
             }
             let h = chain_hash(
@@ -1502,6 +1570,14 @@ impl ZoneManager {
                 return Err(ZoneError::InvariantViolation("witness event hash mismatch"));
             }
             expected_prev = h;
+            last_seq = ev.seq;
+        }
+        let accounted =
+            (self.witness_log.len() as u64).saturating_add(self.lost_witness_records.total());
+        if accounted != self.next_witness_seq.saturating_sub(1) {
+            return Err(ZoneError::InvariantViolation(
+                "witness log records plus lost counters do not match sequence counter",
+            ));
         }
         if expected_prev != self.witness_head_hash {
             return Err(ZoneError::InvariantViolation("witness head hash mismatch"));
@@ -2586,7 +2662,10 @@ impl NativeZonePlane {
             self.zones.refund_local(obj.home, home_mem, 1);
         }
 
-        let _ = self.descriptors.try_swap_remove(meta_idx);
+        let _removed = self
+            .descriptors
+            .try_swap_remove(meta_idx)
+            .expect("descriptor index returned by position() is in bounds");
         if let Some(z) = self.zones.zones.get_mut(zone_id.0) {
             z.active_descriptors = z.active_descriptors.saturating_sub(1);
         }
@@ -2685,14 +2764,15 @@ impl NativeZonePlane {
             return Err(ZoneError::DescriptorInFlight);
         }
 
-        // Helper to log a refusal in Witness (preserving OOM safety if alloc is tight).
+        // Helper to log a refusal in Witness (counting lost record + sequence gap on OOM).
         let record_refusal = |zones: &mut ZoneManager, code: u64, alloc: &mut AllocBudget| {
-            let _ = zones.record_witness(
+            zones.record_witness_or_count(
                 req.dst,
                 dst_parent,
                 dst_epoch,
                 ZoneEventKind::TransferRefused,
                 meta.cap_object_id ^ req.requested_rights.bits() ^ code,
+                false,
                 alloc,
             );
         };
@@ -2946,13 +3026,16 @@ impl NativeZonePlane {
         .err();
 
         if let Some(err) = failure {
-            let _ = self.release_pending_reservation(id);
-            let _ = self.zones.record_witness(
+            let _released = self
+                .release_pending_reservation(id)
+                .expect("verified pending transfer reservation can be released");
+            self.zones.record_witness_or_count(
                 rec.dst,
                 dst_parent,
                 dst_epoch,
                 ZoneEventKind::TransferRefused,
                 rec.cap_object_id ^ rec.requested_rights.bits() ^ dst_epoch,
+                false,
                 alloc,
             );
             return Err(err);
@@ -2963,7 +3046,9 @@ impl NativeZonePlane {
         if self.descriptors.try_reserve(1, alloc).is_err()
             || self.zones.witness_log.try_reserve(1, alloc).is_err()
         {
-            let _ = self.release_pending_reservation(id);
+            let _released = self
+                .release_pending_reservation(id)
+                .expect("verified pending transfer reservation can be released");
             return Err(ZoneError::OutOfMemory);
         }
 
@@ -2981,14 +3066,17 @@ impl NativeZonePlane {
             Ok(h) => h,
             Err(obj_err) => {
                 let zerr = map_object_error(obj_err);
-                let _ = self.release_pending_reservation(id);
+                let _released = self
+                    .release_pending_reservation(id)
+                    .expect("verified pending transfer reservation can be released");
                 if zerr != ZoneError::OutOfMemory {
-                    let _ = self.zones.record_witness(
+                    self.zones.record_witness_or_count(
                         rec.dst,
                         dst_parent,
                         dst_epoch,
                         ZoneEventKind::TransferRefused,
                         rec.cap_object_id ^ dst_epoch,
+                        false,
                         alloc,
                     );
                 }
@@ -3003,7 +3091,10 @@ impl NativeZonePlane {
             .iter()
             .position(|m| m.zone_id == rec.src && m.handle == rec.src_handle)
         {
-            let _ = self.descriptors.try_swap_remove(old_idx);
+            let _removed = self
+                .descriptors
+                .try_swap_remove(old_idx)
+                .expect("descriptor index returned by position() is in bounds");
         }
         self.descriptors
             .try_push(
@@ -3064,13 +3155,16 @@ impl NativeZonePlane {
             let d = self.zones.zone(rec.dst)?;
             (d.parent, d.policy_epoch)
         };
-        let _ = self.release_pending_reservation(id);
-        let _ = self.zones.record_witness(
+        let _released = self
+            .release_pending_reservation(id)
+            .ok_or(ZoneError::InvalidReservation)?;
+        self.zones.record_witness_or_count(
             rec.dst,
             dst_parent,
             dst_epoch,
             ZoneEventKind::TransferRefused,
             rec.cap_object_id ^ 0xAB07,
+            true,
             alloc,
         );
         Ok(())

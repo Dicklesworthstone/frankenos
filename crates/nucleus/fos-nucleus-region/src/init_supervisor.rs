@@ -240,6 +240,7 @@ pub struct InitSupervisor {
     graph_validated: bool,
     next_region_id: u64,
     next_audit_seq: u64,
+    lost_audit_records: u64,
     ordinary_capacity: usize,
     ordinary_used: usize,
     init_reserve_capacity: usize,
@@ -267,6 +268,7 @@ impl InitSupervisor {
             graph_validated: false,
             next_region_id: 100,
             next_audit_seq: 1,
+            lost_audit_records: 0,
             ordinary_capacity,
             ordinary_used: 0,
             init_reserve_capacity,
@@ -289,6 +291,17 @@ impl InitSupervisor {
 
     pub fn audit_ring(&self) -> &[SerialAuditLine] {
         self.audit_ring.as_slice()
+    }
+
+    /// Count of supervisor audit records lost under OOM or audit-reserve exhaustion (`fos-gmu0o.19`).
+    pub const fn lost_audit_records(&self) -> u64 {
+        self.lost_audit_records
+    }
+
+    /// Next monotonic supervisor audit sequence number; advances even when a recovery audit record
+    /// cannot be enqueued so gaps stay visible (`fos-gmu0o.19`).
+    pub const fn next_audit_seq(&self) -> u64 {
+        self.next_audit_seq
     }
 
     pub fn service_slot(&self, service_id: u64) -> Option<ServiceSlot> {
@@ -928,14 +941,20 @@ impl InitSupervisor {
         if new_restarts_in_window > slot.manifest.max_restarts {
             if slot.manifest.critical {
                 self.mode = SupervisorMode::RecoveryMode;
-                let _ = self.emit_audit(
-                    now_tick,
-                    service_id,
-                    0,
-                    AuditEventKind::RecoveryModeEntered,
-                    true,
-                    budget,
-                );
+                if self
+                    .emit_audit(
+                        now_tick,
+                        service_id,
+                        0,
+                        AuditEventKind::RecoveryModeEntered,
+                        true,
+                        budget,
+                    )
+                    .is_err()
+                {
+                    self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+                    self.lost_audit_records = self.lost_audit_records.saturating_add(1);
+                }
             }
             return Err(InitError::RestartIntensityExceeded { service_id });
         }
@@ -1467,7 +1486,70 @@ impl KernelServiceSupervisor {
             RegionOp::Finalize(child),
             RegionOp::Close(child),
         ] {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "idempotent child-region teardown walk during failed launch rollback; earlier phases may already be settled"
+            )]
             let _ = regions.step(op, &mut teardown_budget);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_kernel_launch(
+        &mut self,
+        regions: &mut RegionRuntime,
+        processes: &mut ProcessManager,
+        service_id: u64,
+        now_tick: u64,
+        stop_supervisor: bool,
+        process_id: Option<ProcessId>,
+        grant_id: Option<GrantId>,
+        transient_dup: Option<HandleValue>,
+        release_root: Option<HandleValue>,
+        child_region: RegionId,
+        staged: Option<StagedElfImage>,
+        budget: &mut AllocBudget,
+    ) {
+        if stop_supervisor {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "rolling back just-started supervisor state while returning primary allocation failure"
+            )]
+            let _ = self.supervisor.stop_service(service_id, now_tick, budget);
+        }
+        if let Some(pid) = process_id {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "exiting uncommitted process during failed launch rollback"
+            )]
+            let _ = processes.exit_process(pid, RegionOutcome::Faulted, -1);
+        }
+        if let Some(gid) = grant_id {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "revoking uncommitted grant during failed launch rollback"
+            )]
+            let _ = processes.revoke_grant(gid);
+        }
+        if let Some(dup) = transient_dup {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "releasing transient duplicated mailbox handle during failed transfer rollback"
+            )]
+            let _ = regions
+                .objects
+                .release(&mut regions.core, regions.table_id, dup, budget);
+        }
+        if let Some(root_h) = release_root {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "releasing newly created root mailbox handle during failed launch rollback"
+            )]
+            let _ = regions.step(RegionOp::Release(root_h), budget);
+        }
+        Self::rollback_kernel_child(regions, child_region, budget);
+        if let Some(img) = staged {
+            release_staged_elf(img, &mut self.loader_ledger);
         }
     }
 
@@ -1607,6 +1689,7 @@ impl KernelServiceSupervisor {
         };
 
         let dup_mask = granted_rights.union(Rights::TRANSFER);
+        let root_opt = created_root.then_some(root_mailbox_handle);
         let transient_dup = match regions.objects.duplicate(
             &mut regions.core,
             regions.table_id,
@@ -1616,11 +1699,20 @@ impl KernelServiceSupervisor {
         ) {
             Ok(h) => h,
             Err(err) => {
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    None,
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(err.into());
             }
         };
@@ -1638,17 +1730,20 @@ impl KernelServiceSupervisor {
         ) {
             Ok(h) => h,
             Err(err) => {
-                let _ = regions.objects.release(
-                    &mut regions.core,
-                    regions.table_id,
-                    transient_dup,
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    None,
+                    Some(transient_dup),
+                    root_opt,
+                    child_region,
+                    Some(staged),
                     budget,
                 );
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
                 return Err(err.into());
             }
         };
@@ -1656,11 +1751,20 @@ impl KernelServiceSupervisor {
         let service_handle_bits = match encode_handle(service_mailbox_handle) {
             Ok(bits) => bits,
             Err(_) => {
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    None,
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(ObjectError::StaleHandle.into());
             }
         };
@@ -1671,11 +1775,20 @@ impl KernelServiceSupervisor {
             match processes.register_grant(spec.service_id, granted_rights, svc_label, budget) {
                 Ok(pair) => pair,
                 Err(err) => {
-                    if created_root {
-                        let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                    }
-                    Self::rollback_kernel_child(regions, child_region, budget);
-                    release_staged_elf(staged, &mut self.loader_ledger);
+                    self.rollback_kernel_launch(
+                        regions,
+                        processes,
+                        spec.service_id,
+                        now_tick,
+                        false,
+                        None,
+                        None,
+                        None,
+                        root_opt,
+                        child_region,
+                        Some(staged),
+                        budget,
+                    );
                     return Err(err.into());
                 }
             };
@@ -1683,12 +1796,20 @@ impl KernelServiceSupervisor {
         let mut mappings = match FallibleVec::try_with_capacity(staged.segments.len(), budget) {
             Ok(v) => v,
             Err(_) => {
-                let _ = processes.revoke_grant(grant_id);
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    Some(grant_id),
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(InitError::OutOfMemory.into());
             }
         };
@@ -1709,12 +1830,20 @@ impl KernelServiceSupervisor {
                 )
                 .is_err()
             {
-                let _ = processes.revoke_grant(grant_id);
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    Some(grant_id),
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(InitError::OutOfMemory.into());
             }
         }
@@ -1753,12 +1882,20 @@ impl KernelServiceSupervisor {
         let process_id = match processes.process_spawn(&spawn_spec, budget) {
             Ok(pid) => pid,
             Err(err) => {
-                let _ = processes.revoke_grant(grant_id);
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    None,
+                    Some(grant_id),
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(err.into());
             }
         };
@@ -1774,13 +1911,20 @@ impl KernelServiceSupervisor {
         let supervisor_region_token = match sup_res {
             Ok(tok) => tok,
             Err(err) => {
-                let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
-                let _ = processes.revoke_grant(grant_id);
-                if created_root {
-                    let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                }
-                Self::rollback_kernel_child(regions, child_region, budget);
-                release_staged_elf(staged, &mut self.loader_ledger);
+                self.rollback_kernel_launch(
+                    regions,
+                    processes,
+                    spec.service_id,
+                    now_tick,
+                    false,
+                    Some(process_id),
+                    Some(grant_id),
+                    None,
+                    root_opt,
+                    child_region,
+                    Some(staged),
+                    budget,
+                );
                 return Err(err.into());
             }
         };
@@ -1806,16 +1950,20 @@ impl KernelServiceSupervisor {
                     )
                     .is_err()
                 {
-                    let _ = self
-                        .supervisor
-                        .stop_service(spec.service_id, now_tick, budget);
-                    let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
-                    let _ = processes.revoke_grant(grant_id);
-                    if created_root {
-                        let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-                    }
-                    Self::rollback_kernel_child(regions, child_region, budget);
-                    release_staged_elf(staged, &mut self.loader_ledger);
+                    self.rollback_kernel_launch(
+                        regions,
+                        processes,
+                        spec.service_id,
+                        now_tick,
+                        true,
+                        Some(process_id),
+                        Some(grant_id),
+                        None,
+                        root_opt,
+                        child_region,
+                        Some(staged),
+                        budget,
+                    );
                     return Err(InitError::OutOfMemory.into());
                 }
                 1
@@ -1860,15 +2008,20 @@ impl KernelServiceSupervisor {
             {
                 rm.generation = rm.generation.saturating_sub(1);
             }
-            let _ = self
-                .supervisor
-                .stop_service(spec.service_id, now_tick, budget);
-            let _ = processes.exit_process(process_id, RegionOutcome::Faulted, -1);
-            let _ = processes.revoke_grant(grant_id);
-            if created_root {
-                let _ = regions.step(RegionOp::Release(root_mailbox_handle), budget);
-            }
-            Self::rollback_kernel_child(regions, child_region, budget);
+            self.rollback_kernel_launch(
+                regions,
+                processes,
+                spec.service_id,
+                now_tick,
+                true,
+                Some(process_id),
+                Some(grant_id),
+                None,
+                root_opt,
+                child_region,
+                None,
+                budget,
+            );
             self.loader_ledger.live_images = self.loader_ledger.live_images.saturating_sub(1);
             self.loader_ledger.live_staged_pages = self
                 .loader_ledger

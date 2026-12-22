@@ -1116,3 +1116,224 @@ fn fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases() {
     assert!(uas16.map_page(0x0040_1000, rw_perm, &mut b).is_err());
     assert!(uas16.map_page(0x0040_4000, rw_perm, &mut b).is_ok());
 }
+
+#[test]
+fn fos_gmu0o_19_oom_audit_and_evidence_gap_accounting() {
+    use fos_frame_sync::{AllocBudget, PAGE_SIZE_4K};
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::bootfs::{
+        BOOTFS_PAGE_SIZE, BootfsArchive, BootfsError, BootfsInput, MODE_EXEC, MODE_READ,
+        build_bootfs,
+    };
+    use fos_nucleus_region::init_supervisor::{
+        InitError, InitSupervisor, RestartPolicy, ServiceManifest, SupervisorMode,
+    };
+    use fos_nucleus_region::labels::{
+        CAT_PUBLIC, CAT_REPO_FIRST_PARTY, CAT_SECRET_CRED, Clearance, EndorsementReceipt,
+        InfoLabel, Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT,
+        TAINT_NONE,
+    };
+    use fos_nucleus_region::virtqueue_guard::{
+        GuardError, MsixWindow, VIRTIO_F_VERSION_1, VirtioDeviceClass, VirtqueueGuard,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+
+    // 1. LabelPolicyEngine: exhaust AllocBudget at every allowed & refused audit decision.
+    let mut eng = LabelPolicyEngine::new(9);
+    let pub_lbl = InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE);
+    let wide = Clearance {
+        max_conf: CAT_REPO_FIRST_PARTY | CAT_SECRET_CRED,
+        min_integrity: Integrity::Untrusted,
+        allowed_taint: TAINT_EXTERNAL_TEXT,
+    };
+    let narrow = Clearance {
+        max_conf: CAT_PUBLIC,
+        min_integrity: Integrity::Agent,
+        allowed_taint: TAINT_NONE,
+    };
+    eng.add_node(1, pub_lbl, wide, &mut alloc).unwrap();
+    eng.add_node(2, pub_lbl, narrow, &mut alloc).unwrap();
+    eng.add_sink(
+        SinkPolicy {
+            sink_id: 7,
+            max_conf: CAT_PUBLIC,
+            min_integrity: Integrity::Agent,
+            forbidden_taint: TAINT_EXTERNAL_TEXT,
+            allows_endorsement: true,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+    eng.issue_endorsement(
+        EndorsementReceipt {
+            receipt_id: 42,
+            sink_id: 7,
+            artifact_digest: 0xABCD,
+            policy_revision: 9,
+            clears_taint: TAINT_EXTERNAL_TEXT,
+            endorses_to_integrity: Integrity::Agent,
+            releases_conf: CAT_SECRET_CRED,
+            remaining_uses: 1,
+        },
+        &mut alloc,
+    )
+    .unwrap();
+
+    let secret = InfoLabel::new(CAT_SECRET_CRED, Integrity::Operator, TAINT_NONE);
+    // Refused propagation under OOM -> still refuses + raises refused_propagation + advances seq!
+    assert_eq!(
+        eng.private_read_and_propagate(2, secret, &mut AllocBudget::fail_on(1)),
+        Err(LabelError::FlowDeniedByClearance)
+    );
+    // Allowed propagation under OOM -> raises label + raises allowed_propagation + advances seq!
+    let rep = eng
+        .private_read_and_propagate(1, secret, &mut AllocBudget::fail_on(1))
+        .unwrap();
+    assert_eq!(rep.nodes_raised, 1);
+    // Refused sink under OOM -> still refuses + 0 outputs + raises refused_sink + advances seq!
+    assert_eq!(
+        eng.evaluate_sink(1, 7, 0xABCD, None, &mut AllocBudget::fail_on(1)),
+        Err(LabelError::SinkDeniedConfidentiality)
+    );
+    assert_eq!(eng.sink_outputs_emitted(), 0);
+    // Allowed sink under OOM (without pre-reserved slot) -> fails closed (C8), receipt NOT burned,
+    // 0 outputs, raises refused_sink + advances seq!
+    assert_eq!(
+        eng.evaluate_sink(1, 7, 0xABCD, Some(42), &mut AllocBudget::fail_on(1)),
+        Err(LabelError::OutOfMemory)
+    );
+    assert_eq!(eng.sink_outputs_emitted(), 0);
+    assert_eq!(eng.audit_log().len(), 0);
+    assert_eq!(eng.lost_audit_counts().refused_propagation, 1);
+    assert_eq!(eng.lost_audit_counts().allowed_propagation, 1);
+    assert_eq!(eng.lost_audit_counts().refused_sink, 2);
+    assert_eq!(eng.next_audit_seq(), 5);
+    eng.verify_invariants().unwrap();
+
+    // Pre-reserve 1 audit slot, then run allowed sink under zero runtime budget -> succeeds & logs seq==5!
+    eng.try_reserve_audit(1, &mut alloc).unwrap();
+    eng.evaluate_sink(1, 7, 0xABCD, Some(42), &mut AllocBudget::fail_on(1))
+        .unwrap();
+    assert_eq!(eng.sink_outputs_emitted(), 1);
+    assert_eq!(eng.audit_log().len(), 1);
+    assert_eq!(eng.audit_log()[0].seq, 5);
+    eng.verify_invariants().unwrap();
+
+    // 2. BootfsArchive: exhaust AllocBudget at FileHashMismatch, PageHashMismatch, and trailing padding!
+    let body = vec![0x33u8; BOOTFS_PAGE_SIZE + 17];
+    let inputs = [BootfsInput {
+        path: "/sbin/test",
+        mode: MODE_READ | MODE_EXEC,
+        body: &body,
+    }];
+    let built = build_bootfs(&inputs, &mut alloc).unwrap();
+    let mut archive =
+        BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc).unwrap();
+    let obj = archive.open_sealed("/sbin/test", &mut alloc).unwrap();
+    let mut p0 = archive
+        .fault_page_from_image(&obj, 0, built.image.as_slice(), &mut alloc)
+        .unwrap();
+    p0[0] ^= 0xFF;
+    assert_eq!(
+        archive.verify_and_fault_page(&obj, 0, &p0, &mut AllocBudget::fail_on(1)),
+        Err(BootfsError::PageHashMismatch)
+    );
+    assert_eq!(archive.evidence().len(), 0);
+    assert_eq!(archive.lost_evidence_counts().page_hash_mismatch, 1);
+    assert_eq!(archive.next_evidence_seq(), 2);
+    archive.verify_wx_audit().unwrap();
+
+    // Corrupted file_hash in manifest (without pinned root) -> open_sealed fails under OOM and counts loss!
+    let mut bad_file_hash_img = built.image.as_slice().to_vec();
+    // Entry 0 starts at byte 64; file_hash is at +28..+60 (bytes 92..124).
+    bad_file_hash_img[92] ^= 0x01;
+    let mut bad_archive = BootfsArchive::mount(&bad_file_hash_img, None, &mut alloc).unwrap();
+    assert_eq!(
+        bad_archive.open_sealed("/sbin/test", &mut AllocBudget::fail_on(1)),
+        Err(BootfsError::FileHashMismatch)
+    );
+    assert_eq!(bad_archive.evidence().len(), 0);
+    assert_eq!(bad_archive.lost_evidence_counts().file_hash_mismatch, 1);
+    assert_eq!(bad_archive.next_evidence_seq(), 2);
+    bad_archive.verify_wx_audit().unwrap();
+
+    // Restore budget on `archive` -> next mismatch writes seq==2, exposing the 1-record gap!
+    assert_eq!(
+        archive.verify_and_fault_page(&obj, 0, &p0, &mut alloc),
+        Err(BootfsError::PageHashMismatch)
+    );
+    assert_eq!(archive.evidence().len(), 1);
+    assert_eq!(archive.evidence()[0].seq, 2);
+    archive.verify_wx_audit().unwrap();
+
+    // 3. VirtqueueGuard: refusal under OOM still refuses, increments lost_refusals & advances seq!
+    let msix = MsixWindow {
+        table_pa: 0xFEB0_0000,
+        table_len: PAGE_SIZE_4K,
+        pba_pa: 0xFEB0_1000,
+        pba_len: PAGE_SIZE_4K,
+    };
+    let mut vg = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        msix,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        vg.check_register_window(
+            0xFEB0_0000,
+            PAGE_SIZE_4K,
+            PAGE_SIZE_4K,
+            &mut AllocBudget::fail_on(1),
+        ),
+        Err(GuardError::MsixAliasOrWriteDenied)
+    );
+    assert_eq!(vg.refusals().len(), 0);
+    assert_eq!(vg.lost_refusals(), 1);
+    assert_eq!(vg.next_refusal_seq(), 2);
+    assert_eq!(
+        vg.check_register_window(0xFEB0_0000, PAGE_SIZE_4K, PAGE_SIZE_4K, &mut alloc),
+        Err(GuardError::MsixAliasOrWriteDenied)
+    );
+    assert_eq!(vg.refusals().len(), 1);
+    assert_eq!(vg.refusals()[0].seq, 2);
+
+    // 4. InitSupervisor: RecoveryModeEntered audit loss under OOM advances seq & lost_audit_records!
+    let mut sup = InitSupervisor::new(Rights::READ.bits(), 1, None, 8, 8);
+    let m = ServiceManifest::new(
+        1,
+        b"svc-1",
+        Rights::READ.bits(),
+        &[],
+        &[],
+        RestartPolicy::Permanent,
+        0,
+        1000,
+        1,
+        10,
+        true,
+        true,
+    )
+    .unwrap();
+    sup.register_manifest(m, &mut alloc).unwrap();
+    sup.validate_and_plan_boot_order(&mut alloc).unwrap();
+    sup.start_service(1, 10, &mut alloc).unwrap();
+    sup.signal_ready(1, 11, &mut alloc).unwrap();
+    let old_reg = sup.fault_service(1, 12, &mut alloc).unwrap();
+    let earliest = sup
+        .complete_region_closure(1, old_reg, 13, &mut alloc)
+        .unwrap();
+    let seq_before = sup.next_audit_seq();
+    assert_eq!(
+        sup.spawn_replacement(1, earliest, &mut AllocBudget::fail_on(1)),
+        Err(InitError::RestartIntensityExceeded { service_id: 1 })
+    );
+    assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
+    assert_eq!(sup.lost_audit_records(), 1);
+    assert_eq!(sup.next_audit_seq(), seq_before + 1);
+}

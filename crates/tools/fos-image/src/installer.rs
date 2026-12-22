@@ -72,6 +72,10 @@ fn escape_json_string(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
                 use std::fmt::Write as _;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write for String is infallible"
+                )]
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -476,6 +480,10 @@ pub fn install_to_disposable_image(
             .min(built.image_bytes.len());
         fs::write(&tmp_path, &built.image_bytes[..slot_a_end])
             .map_err(|e| InstallerError::Io(e.to_string()))?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of simulated torn staging file before returning InstallInterrupted"
+        )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
     }
@@ -512,6 +520,10 @@ pub fn install_to_disposable_image(
 
     if cut == InstallCutStage::AfterTempStagingBeforeSwap {
         // Power cut while staging: prior target_img stays 100% intact!
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of uncommitted staging image during simulated pre-swap cut"
+        )]
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::InstallInterrupted(cut));
     }
@@ -525,6 +537,10 @@ pub fn install_to_disposable_image(
     if cut == InstallCutStage::AfterImageSwapBeforeProvisioning {
         // Power cut after atomic image swap but before external provisioning sidecar rename:
         // the complete new image layout is already intact and verifiable!
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of uncommitted provisioning sidecar during simulated post-swap cut"
+        )]
         let _ = fs::remove_file(&sidecar_tmp);
         return Err(InstallerError::InstallInterrupted(cut));
     }
@@ -726,8 +742,20 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 .any(|w| w == prov.host_id.as_bytes())
                 && prov_text.contains("host-disposable-1");
 
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp artifacts"
+            )]
             let _ = fs::remove_file(&img_path);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp artifacts"
+            )]
             let _ = fs::remove_file(&prov_path);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of disposable REL.01 G3 scenario temp directory"
+            )]
             let _ = fs::remove_dir(&tmp_dir);
 
             if v1_verified.payload_sha256 != built_v1.payload_sha256

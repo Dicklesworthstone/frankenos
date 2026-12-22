@@ -330,7 +330,9 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
     let mut clock_jump_target: Option<u64> = None;
 
     if plan.deadline_tick >= 5 {
-        let _ = clock.advance_to(5);
+        let _timers = clock
+            .advance_to(5)
+            .expect("fresh virtual clock starts at tick 0 before advancing to tick 5");
         events.push("t=5:dev=boot-block:submit:req=1".to_string());
         irqc.enqueue(5, 0x30, 5, false);
 
@@ -522,7 +524,9 @@ pub fn execute_boot_plan(plan: &FaultPlan) -> Result<BootTraceReport, String> {
     }
 
     if clock.now() < plan.deadline_tick {
-        let _ = clock.advance_to(plan.deadline_tick);
+        let _timers = clock
+            .advance_to(plan.deadline_tick)
+            .expect("guarded by clock.now() < plan.deadline_tick");
     }
 
     if !req1_completed {

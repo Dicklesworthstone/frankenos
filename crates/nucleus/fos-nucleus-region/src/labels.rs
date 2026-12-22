@@ -173,10 +173,31 @@ pub struct PropagationReport {
     pub iterations: u32,
 }
 
+/// Count of label-policy audit records lost under memory exhaustion, grouped by decision kind
+/// (`fos-gmu0o.19`, plan §7.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelAuditLostCounts {
+    pub allowed_propagation: u64,
+    pub refused_propagation: u64,
+    pub allowed_sink: u64,
+    pub refused_sink: u64,
+}
+
+impl LabelAuditLostCounts {
+    pub const fn total(&self) -> u64 {
+        self.allowed_propagation
+            + self.refused_propagation
+            + self.allowed_sink
+            + self.refused_sink
+    }
+}
+
 /// `SEC.04 G1` Label Lattice, DEC-61 Transitive Closure & Sink Policy Engine (`FOS-INV-12`).
 pub struct LabelPolicyEngine {
     policy_revision: u64,
     next_edge_id: u64,
+    next_audit_seq: u64,
+    lost_audit: LabelAuditLostCounts,
     nodes: FallibleVec<FlowNode>,
     edges: FallibleVec<FlowEdge>,
     sinks: FallibleVec<SinkPolicy>,
@@ -192,6 +213,8 @@ impl LabelPolicyEngine {
         Self {
             policy_revision,
             next_edge_id: 1,
+            next_audit_seq: 1,
+            lost_audit: LabelAuditLostCounts::default(),
             nodes: FallibleVec::new(),
             edges: FallibleVec::new(),
             sinks: FallibleVec::new(),
@@ -214,10 +237,34 @@ impl LabelPolicyEngine {
         self.audit_log.as_slice()
     }
 
+    /// Next monotonic audit sequence number; advances even when a record is lost to OOM so gaps
+    /// are always observable (`fos-gmu0o.19`, plan §7.10).
+    pub const fn next_audit_seq(&self) -> u64 {
+        self.next_audit_seq
+    }
+
+    /// Count of audit records lost under memory exhaustion, grouped by decision kind.
+    pub const fn lost_audit_counts(&self) -> LabelAuditLostCounts {
+        self.lost_audit
+    }
+
+    /// Pre-reserve space in the audit log before entering a memory-constrained decision path.
+    pub fn try_reserve_audit(
+        &mut self,
+        additional: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), LabelError> {
+        self.audit_log
+            .try_reserve(additional, budget)
+            .map_err(|_| LabelError::OutOfMemory)
+    }
+
     /// Drop the records of this log, for a caller that keeps its own. The next
     /// record goes on with the next number.
     pub fn clear_audit_log(&mut self) {
-        self.audit_cleared += self.audit_log.len() as u64;
+        self.audit_cleared = self
+            .audit_cleared
+            .saturating_add(self.audit_log.len() as u64);
         self.audit_log.clear();
     }
 
@@ -306,7 +353,7 @@ impl LabelPolicyEngine {
         self.next_edge_id += 1;
         // Bring full graph into DEC-61 closure if labels differed at creation!
         let joined_src = src.effective_label;
-        let _ = self.private_read_and_propagate(from_node, joined_src, budget)?;
+        let _report = self.private_read_and_propagate(from_node, joined_src, budget)?;
         Ok(eid)
     }
 
@@ -356,19 +403,41 @@ impl LabelPolicyEngine {
         edges_revoked: u32,
         budget: &mut AllocBudget,
     ) {
-        let seq = self.audit_cleared + self.audit_log.len() as u64 + 1;
-        let _ = self.audit_log.try_push(
-            PolicyAuditRecord {
-                seq,
-                node_id,
-                sink_id,
-                allowed,
-                error,
-                policy_revision: self.policy_revision,
-                edges_revoked,
-            },
-            budget,
-        );
+        let seq = self.next_audit_seq;
+        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        if self
+            .audit_log
+            .try_push(
+                PolicyAuditRecord {
+                    seq,
+                    node_id,
+                    sink_id,
+                    allowed,
+                    error,
+                    policy_revision: self.policy_revision,
+                    edges_revoked,
+                },
+                budget,
+            )
+            .is_err()
+        {
+            match (sink_id == 0, allowed) {
+                (true, true) => {
+                    self.lost_audit.allowed_propagation =
+                        self.lost_audit.allowed_propagation.saturating_add(1);
+                }
+                (true, false) => {
+                    self.lost_audit.refused_propagation =
+                        self.lost_audit.refused_propagation.saturating_add(1);
+                }
+                (false, true) => {
+                    self.lost_audit.allowed_sink = self.lost_audit.allowed_sink.saturating_add(1);
+                }
+                (false, false) => {
+                    self.lost_audit.refused_sink = self.lost_audit.refused_sink.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// `fos-ifso` (`DEC-61`, `FOS-INV-12`): Raise `reader_node`'s effective label (e.g. via a
@@ -646,9 +715,13 @@ impl LabelPolicyEngine {
 
         // Fail closed per Doctrine C8: reserve audit slot BEFORE consuming receipt uses or
         // emitting sink output so an audit-log OOM can never authorize an unaudited emission.
-        self.audit_log
-            .try_reserve(1, budget)
-            .map_err(|_| LabelError::OutOfMemory)?;
+        if self.audit_log.try_reserve(1, budget).is_err() {
+            // Advance sequence and record the lost refused-sink audit so the OOM refusal leaves
+            // an explicit gap and counter increment (`fos-gmu0o.19`, plan §7.10).
+            self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+            self.lost_audit.refused_sink = self.lost_audit.refused_sink.saturating_add(1);
+            return Err(LabelError::OutOfMemory);
+        }
 
         if let Some(rp) = rpos_used
             && let Some(rm) = self.receipts.get_mut(rp)
@@ -662,8 +735,27 @@ impl LabelPolicyEngine {
 
     /// Independent `FOS-INV-12` + `DEC-61` closure oracle:
     /// verifies EVERY active edge satisfies `label(from) ⊑ label(to)` (and symmetric equality on
-    /// active writable aliases!) and EVERY node remains within its clearance!
+    /// active writable aliases!), EVERY node remains within its clearance, and every audit
+    /// decision is accounted for by either a stored record or an explicit lost-record counter!
     pub fn verify_invariants(&self) -> Result<(), LabelError> {
+        let mut prev_seq = 0u64;
+        for rec in self.audit_log.as_slice() {
+            if rec.seq <= prev_seq || rec.seq >= self.next_audit_seq {
+                return Err(LabelError::InvariantViolation(
+                    "audit log sequence numbers are non-monotonic or out of bounds",
+                ));
+            }
+            prev_seq = rec.seq;
+        }
+        let accounted = self
+            .audit_cleared
+            .saturating_add(self.audit_log.len() as u64)
+            .saturating_add(self.lost_audit.total());
+        if accounted != self.next_audit_seq.saturating_sub(1) {
+            return Err(LabelError::InvariantViolation(
+                "audit log records plus lost counters do not match sequence counter",
+            ));
+        }
         for n in self.nodes.as_slice() {
             if !n.effective_label.within_clearance(n.clearance) {
                 return Err(LabelError::InvariantViolation(

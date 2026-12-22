@@ -202,11 +202,10 @@ impl Vm {
         if let Err(e) = self.exec_pub.try_insert((space.0, page), state, alloc) {
             match prev_cpu_sync {
                 Some(old) => {
-                    let _ = self.cpu_exec_sync.try_insert(
-                        (cpu, space.0, page),
-                        old,
-                        &mut AllocBudget::unlimited(),
-                    );
+                    let _prev = self
+                        .cpu_exec_sync
+                        .try_insert((cpu, space.0, page), old, &mut AllocBudget::unlimited())
+                        .expect("restoring existing cpu_exec_sync key under unlimited budget");
                 }
                 None => {
                     self.cpu_exec_sync.remove(&(cpu, space.0, page));

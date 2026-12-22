@@ -3,6 +3,7 @@
 //! two-segment Cold Update Journal, and fail-closed candidate verifier.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod bootfs;
 pub mod candidate;

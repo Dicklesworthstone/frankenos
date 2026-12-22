@@ -704,6 +704,10 @@ impl DescriptorAliasManager {
                         budget,
                     ) {
                         let mut rollback_budget = AllocBudget::unlimited();
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "releasing freshly duplicated child handle while returning OFD allocation failure"
+                        )]
                         let _ = mgr.release(
                             accounting,
                             child_table,
@@ -717,6 +721,10 @@ impl DescriptorAliasManager {
                     {
                         let _ = self.ofds.pop();
                         let mut rollback_budget = AllocBudget::unlimited();
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "releasing freshly duplicated child handle while returning ofd_map allocation failure"
+                        )]
                         let _ = mgr.release(
                             accounting,
                             child_table,
@@ -768,6 +776,10 @@ impl DescriptorAliasManager {
         if let Err(err) = build_result {
             let mut rollback_budget = AllocBudget::unlimited();
             for &(_, child_handle, _, _) in ofd_map.as_slice() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "releasing cloned child handles during failed fork rollback"
+                )]
                 let _ = mgr.release(accounting, child_table, child_handle, &mut rollback_budget);
             }
             while self.ofds.len() > initial_ofds_len {

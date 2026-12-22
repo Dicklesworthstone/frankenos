@@ -6,6 +6,7 @@
 //! telemetry (`IrqSpinStats`) and `#![forbid(unsafe_code)]`.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -916,6 +917,10 @@ impl Frame<'_> {
 
 impl Drop for Frame<'_> {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot return Result; frame ownership is always live until Drop frees it"
+        )]
         let _ = self
             .owner
             .free_id(self.id, 0, &AlreadyMaskedIrq, &NoopYield);

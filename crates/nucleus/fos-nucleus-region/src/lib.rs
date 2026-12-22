@@ -7,6 +7,7 @@
 //! `fos-frame-sync` (`FRM.18`).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -1125,9 +1126,9 @@ impl RegionAccounting for RegionCore {
             &mut lock_budget,
             &NoopYield,
         ) {
-            let _ = self
-                .lock_state
-                .release(LockClass::PageTable(first as u64), &NoopYield);
+            self.lock_state
+                .release(LockClass::PageTable(first as u64), &NoopYield)
+                .expect("first page-table lock just acquired must release cleanly");
             return Err(e.into());
         }
 
@@ -1164,12 +1165,12 @@ impl RegionAccounting for RegionCore {
             Ok(())
         })();
 
-        let _ = self
-            .lock_state
-            .release(LockClass::PageTable(second as u64), &NoopYield);
-        let _ = self
-            .lock_state
-            .release(LockClass::PageTable(first as u64), &NoopYield);
+        self.lock_state
+            .release(LockClass::PageTable(second as u64), &NoopYield)
+            .expect("second page-table lock just acquired must release cleanly");
+        self.lock_state
+            .release(LockClass::PageTable(first as u64), &NoopYield)
+            .expect("first page-table lock just acquired must release cleanly");
         res
     }
 }

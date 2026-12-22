@@ -1,5 +1,6 @@
 //! `fos-oracle-readiness` CLI entrypoint (`LAB.11` `fos-t6oo6`, `LAB.04` `fos-3iml4` / `fos-wse`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use fos_oracle_readiness::g1::{G1OracleReport, run_g1_case};
 use fos_oracle_readiness::{

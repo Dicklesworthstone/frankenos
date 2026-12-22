@@ -321,7 +321,10 @@ impl MemfsRuntime {
             (should_reclaim, fm.owner_region, fm.data.len())
         };
         if reclaim {
-            let _ = self.files.try_swap_remove(fpos);
+            let _removed = self
+                .files
+                .try_swap_remove(fpos)
+                .expect("files index returned by lookup is in bounds");
             self.refund_region(owner_region, charged);
         }
         Ok(())
@@ -451,7 +454,10 @@ impl MemfsRuntime {
             )
         };
         if reclaim {
-            let _ = self.pipes.try_swap_remove(ppos);
+            let _removed = self
+                .pipes
+                .try_swap_remove(ppos)
+                .expect("pipes index returned by lookup is in bounds");
             self.refund_region(owner_region, capacity);
         }
         Ok(())
@@ -479,7 +485,10 @@ impl MemfsRuntime {
             )
         };
         if reclaim {
-            let _ = self.pipes.try_swap_remove(ppos);
+            let _removed = self
+                .pipes
+                .try_swap_remove(ppos)
+                .expect("pipes index returned by lookup is in bounds");
             self.refund_region(owner_region, capacity);
         }
         Ok(())
@@ -675,7 +684,10 @@ impl MemfsRuntime {
             return Err(MemfsError::PathNotFound);
         };
         let target_id = self.dev_nodes.as_slice()[pos].target_id;
-        let _ = self.dev_nodes.try_swap_remove(pos);
+        let _removed = self
+            .dev_nodes
+            .try_swap_remove(pos)
+            .expect("dev_nodes index returned by position() is in bounds");
         self.decrement_target_ref(target_id);
         Ok(())
     }
@@ -690,7 +702,10 @@ impl MemfsRuntime {
             return Err(MemfsError::HandleInvalid);
         };
         let target_id = self.dev_handles.as_slice()[pos].target_id;
-        let _ = self.dev_handles.try_swap_remove(pos);
+        let _removed = self
+            .dev_handles
+            .try_swap_remove(pos)
+            .expect("dev_handles index returned by position() is in bounds");
         self.decrement_target_ref(target_id);
         Ok(())
     }

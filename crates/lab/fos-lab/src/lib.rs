@@ -1,5 +1,6 @@
 //! A deterministic reference campaign. No native service or Nucleus code runs here.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod cpu;
 pub mod crashpack;

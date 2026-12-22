@@ -565,7 +565,9 @@ impl PageCacheRuntime {
                     } if mid == mount_id && mg == old_gen
                 )
             {
-                let _ = self.revoke_vmo(v.id);
+                let _freed = self
+                    .revoke_vmo(v.id)
+                    .expect("non-revoked VMO from live vmos table must revoke cleanly");
             }
         }
         Ok(new_gen)
@@ -701,6 +703,10 @@ impl PageCacheRuntime {
             let fid = match self.alloc_frame_for_vmo(snap_id, pidx, was_dirty) {
                 Ok(f) => f,
                 Err(e) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "revoking partially populated snapshot VMO while propagating frame allocation error"
+                    )]
                     let _ = self.revoke_vmo(snap_id);
                     return Err(e);
                 }
@@ -746,6 +752,10 @@ impl PageCacheRuntime {
         let dst_fid = match self.alloc_frame_for_vmo(child, page_index, false) {
             Ok(f) => f,
             Err(e) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "revoking newly created COW child VMO while propagating frame allocation error"
+                )]
                 let _ = self.revoke_vmo(child);
                 return Err(e);
             }
@@ -836,14 +846,18 @@ impl PageCacheRuntime {
         if let Some(gp) = was_ghost {
             remove_at(&mut self.s3_ghost, gp);
             if self.s3_main.len() < self.total_frames {
-                let _ = self.s3_main.try_push(frame_id, &mut zero_b);
+                self.s3_main
+                    .try_push(frame_id, &mut zero_b)
+                    .expect("s3_main is preallocated to total_frames");
             }
             if let Some(fm) = self.frames.get_mut(frame_id) {
                 fm.s3_queue = S3Queue::Main;
             }
         } else {
             if self.s3_small.len() < self.total_frames {
-                let _ = self.s3_small.try_push(frame_id, &mut zero_b);
+                self.s3_small
+                    .try_push(frame_id, &mut zero_b)
+                    .expect("s3_small is preallocated to total_frames");
             }
             if let Some(fm) = self.frames.get_mut(frame_id) {
                 fm.s3_queue = S3Queue::Small;
@@ -860,7 +874,9 @@ impl PageCacheRuntime {
             remove_at(&mut self.s3_ghost, 0);
         }
         let mut zero_b = AllocBudget::fail_on(1);
-        let _ = self.s3_ghost.try_push(key, &mut zero_b);
+        self.s3_ghost
+            .try_push(key, &mut zero_b)
+            .expect("s3_ghost is preallocated to total_frames");
     }
 
     /// Allocate one physical frame from preallocated `free_frames` charging `vmo.home_zone`
@@ -965,7 +981,9 @@ impl PageCacheRuntime {
         }
         // `free_frames` was preallocated to `total_frames` -> ZERO heap allocation!
         let mut noop = AllocBudget::fail_on(1);
-        let _ = self.free_frames.try_push(frame_id, &mut noop);
+        self.free_frames
+            .try_push(frame_id, &mut noop)
+            .expect("free_frames is preallocated to total_frames");
     }
 
     /// `fos-5njt` + `fos-unu8`: Initiate a page fault on a `PagerBacked` VMO, coalescing duplicate
@@ -1751,7 +1769,9 @@ impl PageCacheRuntime {
                     remove_at(&mut self.s3_small, idx);
                     let mut noop = AllocBudget::fail_on(1);
                     if self.s3_main.len() < self.total_frames {
-                        let _ = self.s3_main.try_push(fid, &mut noop);
+                        self.s3_main
+                            .try_push(fid, &mut noop)
+                            .expect("s3_main is preallocated to total_frames");
                     }
                     if let Some(fm) = self.frames.get_mut(fid) {
                         fm.access_freq = 0;

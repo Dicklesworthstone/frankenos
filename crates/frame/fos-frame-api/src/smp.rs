@@ -221,10 +221,11 @@ impl PreemptGuard<'_> {
 
 impl Drop for PreemptGuard<'_> {
     fn drop(&mut self) {
-        let _ = self
+        let _prev = self
             .state
             .depth
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1))
+            .expect("PreemptGuard drop always balances a prior increment");
     }
 }
 

@@ -418,7 +418,10 @@ impl FsProtoMount {
         let mut i = 0usize;
         while i < self.negative_cache.len() {
             if self.negative_cache.as_slice()[i].name_hash == name_hash {
-                let _ = self.negative_cache.try_swap_remove(i);
+                let _removed = self
+                    .negative_cache
+                    .try_swap_remove(i)
+                    .expect("loop bound i < negative_cache.len()");
             } else {
                 i += 1;
             }
@@ -739,7 +742,10 @@ impl FsProtoMount {
                     .iter()
                     .position(|e| e.name_hash == name_hash)
                 {
-                    let _ = self.applied_namespace.try_swap_remove(pos);
+                    let _removed = self
+                        .applied_namespace
+                        .try_swap_remove(pos)
+                        .expect("applied_namespace index returned by position() is in bounds");
                 }
             }
             MutationKind::Rename {
@@ -772,7 +778,10 @@ impl FsProtoMount {
                         }
                     }
                     (Some(op), Some(_)) => {
-                        let _ = self.applied_namespace.try_swap_remove(op);
+                        let _removed = self
+                            .applied_namespace
+                            .try_swap_remove(op)
+                            .expect("old-path index returned by position() is in bounds");
                         if let Some(np) = self
                             .applied_namespace
                             .as_slice()
@@ -907,7 +916,10 @@ impl FsProtoMount {
             };
             let kind = self.committed_log.as_slice()[cidx].staging.kind;
             self.apply_mutation_to_namespace(next_lsn, kind, budget)?;
-            let _ = self.pending_verdicts.try_swap_remove(pidx);
+            let _removed = self
+                .pending_verdicts
+                .try_swap_remove(pidx)
+                .expect("pending_verdicts index returned by position() is in bounds");
             if let Some(cm) = self.committed_log.get_mut(cidx) {
                 cm.applied = true;
                 cm.apply_count += 1;
@@ -949,7 +961,10 @@ impl FsProtoMount {
             let mut i = 0usize;
             while i < self.negative_cache.len() {
                 if self.negative_cache.as_slice()[i].name_hash == name_hash {
-                    let _ = self.negative_cache.try_swap_remove(i);
+                    let _removed = self
+                        .negative_cache
+                        .try_swap_remove(i)
+                        .expect("loop bound i < negative_cache.len()");
                 } else {
                     i += 1;
                 }

@@ -1593,7 +1593,9 @@ impl TcpEndpoint {
             // Acknowledgement is cumulative, so what is done is a prefix.
             let sent = self.sent_queue.as_slice();
             let done = sent.iter().take_while(|s| s.acked).count();
-            let _ = self.sent_queue.try_remove_range(0..done);
+            self.sent_queue
+                .try_remove_range(0..done)
+                .expect("acked prefix length is bounded by sent_queue.len()");
 
             if self.cc_enabled && established_data {
                 if self.in_recovery {
@@ -1732,7 +1734,10 @@ impl TcpEndpoint {
             }
         }
         while let Some(used) = self.ooo_queue.as_slice().iter().position(|o| !o.valid) {
-            let _ = self.ooo_queue.try_swap_remove(used);
+            let _removed = self
+                .ooo_queue
+                .try_swap_remove(used)
+                .expect("ooo_queue index selected from live slice is in bounds");
         }
         Ok(())
     }
@@ -2405,7 +2410,10 @@ impl TcpStream {
     /// Drop the first `n` of the bytes that are ready.
     pub fn consume(&mut self, n: usize) {
         let n = n.min(self.readable());
-        let _ = self.ep.delivered.try_remove_range(0..n);
+        self.ep
+            .delivered
+            .try_remove_range(0..n)
+            .expect("clamped byte count is bounded by delivered.len()");
     }
 
     fn readable(&self) -> usize {

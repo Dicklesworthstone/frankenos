@@ -1,6 +1,7 @@
 //! Executable specification for budget, capability and cancellation scenarios.
 //! A region index or ticket is a model coordinate, never an OS capability.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod cx;
 pub mod kernel_profile;

@@ -12,6 +12,7 @@
 //!     (`fos-e6n`).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -628,8 +629,16 @@ impl RadixWriter {
                 // Slot was published but never exposed; ensure reclaim headroom exists
                 // even on a fresh insert (`old_entry.is_none()`) so `new_slot` is not leaked.
                 if old_entry.is_none() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reclaim reservation while propagating directory-entry pack failure"
+                    )]
                     let _ = self.reclaim_queue.try_reserve_one(budget);
                 }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort retirement of unpublished slot while propagating pack failure"
+                )]
                 let _ = self
                     .reclaim_queue
                     .retire_reserved(&dir.domain, new_slot, new_gen, hook);

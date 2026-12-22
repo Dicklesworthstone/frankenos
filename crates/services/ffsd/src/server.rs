@@ -1431,6 +1431,10 @@ impl Ext4SocketServer {
 
 fn push_len_prefixed(buf: &mut String, val: &str) {
     use std::fmt::Write as _;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
     let _ = write!(buf, "{}:{val};", val.len());
 }
 
@@ -1488,25 +1492,22 @@ pub fn serve_unix_socket_with_options(
     let listener = match UnixListener::bind(&staged_sock) {
         Ok(l) => l,
         Err(e) => {
-            let _ = fs::remove_dir(&stage_dir);
+            cleanup_staged_socket(None, &stage_dir);
             return Err(FfsdError::Io(e.to_string()));
         }
     };
     if let Err(e) = fs::set_permissions(&staged_sock, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&staged_sock);
-        let _ = fs::remove_dir(&stage_dir);
+        cleanup_staged_socket(Some(&staged_sock), &stage_dir);
         return Err(FfsdError::Io(e.to_string()));
     }
     if let Err(e) = fs::hard_link(&staged_sock, sock_path) {
-        let _ = fs::remove_file(&staged_sock);
-        let _ = fs::remove_dir(&stage_dir);
+        cleanup_staged_socket(Some(&staged_sock), &stage_dir);
         return Err(FfsdError::Io(format!(
             "refusing to clobber existing socket path `{}`: {e}",
             sock_path.display()
         )));
     }
-    let _ = fs::remove_file(&staged_sock);
-    let _ = fs::remove_dir(&stage_dir);
+    cleanup_staged_socket(Some(&staged_sock), &stage_dir);
 
     // Emit one deterministic readiness line on stdout (including live backend & provenance fields)
     // and flush immediately.
@@ -1553,14 +1554,21 @@ pub fn serve_unix_socket_with_options(
         json_escape(base_digest),
         json_escape(source_rev),
     );
-    let _ = io::stdout().flush();
+    io::stdout()
+        .flush()
+        .map_err(|e| FfsdError::Io(e.to_string()))?;
 
     let mut run_res = Ok(());
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                if stream
+                    .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+                    .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)))
+                    .is_err()
+                {
+                    continue;
+                }
                 handle_connection(&mut server, &mut stream);
                 if server.shutdown_requested() {
                     break;
@@ -1574,8 +1582,38 @@ pub fn serve_unix_socket_with_options(
     }
 
     // Best-effort remove ONLY the runtime socket file created by this listener.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort unlink of runtime socket on server exit; startup refuses to clobber stale paths"
+    )]
     let _ = fs::remove_file(sock_path);
     run_res
+}
+
+fn cleanup_staged_socket(staged_sock: Option<&Path>, stage_dir: &Path) {
+    if let Some(sock) = staged_sock {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort unlink of private staged socket; primary bind/publish error or published socket already determined outcome"
+        )]
+        let _ = fs::remove_file(sock);
+    }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort removal of private temporary socket staging directory"
+    )]
+    let _ = fs::remove_dir(stage_dir);
+}
+
+fn write_reply_line(stream: &mut UnixStream, line: &str) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "client disconnected before receiving final JSON reply frame"
+    )]
+    let _ = stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush());
 }
 
 /// Stream read chunk size for `ffsd` Unix-socket IPC framing (not a CPU page size).
@@ -1594,9 +1632,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
                 server.mount_gen(),
                 server.durable_seq(),
             );
-            let _ = stream.write_all(err.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
+            write_reply_line(stream, &err);
             return;
         };
         if remaining.is_zero() {
@@ -1606,12 +1642,19 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
                 server.mount_gen(),
                 server.durable_seq(),
             );
-            let _ = stream.write_all(err.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
+            write_reply_line(stream, &err);
             return;
         }
-        let _ = stream.set_read_timeout(Some(remaining));
+        if let Err(e) = stream.set_read_timeout(Some(remaining)) {
+            let err = error_json(
+                "IO_ERROR",
+                &e.to_string(),
+                server.mount_gen(),
+                server.durable_seq(),
+            );
+            write_reply_line(stream, &err);
+            return;
+        }
         let max_want = (MAX_FRAME_BYTES + 1).saturating_sub(raw.len());
         let to_read = chunk.len().min(max_want);
         match stream.read(&mut chunk[..to_read]) {
@@ -1630,9 +1673,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
                         server.mount_gen(),
                         server.durable_seq(),
                     );
-                    let _ = stream.write_all(err.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                    let _ = stream.flush();
+                    write_reply_line(stream, &err);
                     return;
                 }
             }
@@ -1652,9 +1693,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
                     server.mount_gen(),
                     server.durable_seq(),
                 );
-                let _ = stream.write_all(err.as_bytes());
-                let _ = stream.write_all(b"\n");
-                let _ = stream.flush();
+                write_reply_line(stream, &err);
                 return;
             }
         }
@@ -1669,9 +1708,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             server.mount_gen(),
             server.durable_seq(),
         );
-        let _ = stream.write_all(err.as_bytes());
-        let _ = stream.write_all(b"\n");
-        let _ = stream.flush();
+        write_reply_line(stream, &err);
         return;
     }
     if !saw_newline {
@@ -1681,9 +1718,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             server.mount_gen(),
             server.durable_seq(),
         );
-        let _ = stream.write_all(err.as_bytes());
-        let _ = stream.write_all(b"\n");
-        let _ = stream.flush();
+        write_reply_line(stream, &err);
         return;
     }
     let line = match String::from_utf8(raw) {
@@ -1695,9 +1730,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
                 server.mount_gen(),
                 server.durable_seq(),
             );
-            let _ = stream.write_all(err.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
+            write_reply_line(stream, &err);
             return;
         }
     };
@@ -1710,9 +1743,7 @@ fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
             server.durable_seq(),
         );
     }
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.write_all(b"\n");
-    let _ = stream.flush();
+    write_reply_line(stream, &resp);
 }
 
 /// Send one JSON request frame to a running `ffsd serve` Unix socket and return its JSON reply line.
@@ -1724,8 +1755,10 @@ pub fn send_client_request(sock_path: &Path, req: &SocketRequest) -> Result<Stri
         ));
     }
     let mut stream = UnixStream::connect(sock_path).map_err(|e| FfsdError::Io(e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+    stream
+        .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)))
+        .map_err(|e| FfsdError::Io(e.to_string()))?;
     stream
         .write_all(payload.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))

@@ -16,6 +16,7 @@
 //!      injection at reservation and hold-list boundaries (`fos-e4g`, `fos-tv9`, `fos-pkf`).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -1697,14 +1698,17 @@ impl<S> IrqSpinLock<S> {
     ) -> Result<CheckedIrqSpinGuard<'a, S, M>, SyncError> {
         cpu.acquire(LockClass::MaskIrq, budget, hook)?;
         if let Err(err) = cpu.acquire(LockClass::IrqShared(self.lock_id), budget, hook) {
-            let _ = cpu.release(LockClass::MaskIrq, hook);
+            cpu.release(LockClass::MaskIrq, hook)
+                .expect("MaskIrq just acquired in lock_with_cpu_state must release cleanly");
             return Err(err);
         }
         let guard = self.lock(cpu.cpu_id(), mask, hook);
         if !mask.is_masked() {
             drop(guard);
-            let _ = cpu.release(LockClass::IrqShared(self.lock_id), hook);
-            let _ = cpu.release(LockClass::MaskIrq, hook);
+            cpu.release(LockClass::IrqShared(self.lock_id), hook)
+                .expect("IrqShared just acquired in lock_with_cpu_state must release cleanly");
+            cpu.release(LockClass::MaskIrq, hook)
+                .expect("MaskIrq just acquired in lock_with_cpu_state must release cleanly");
             return Err(SyncError::IrqNotMaskedWhileHeld);
         }
         Ok(CheckedIrqSpinGuard { guard: Some(guard) })

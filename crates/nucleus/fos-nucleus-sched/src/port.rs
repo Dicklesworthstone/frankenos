@@ -449,7 +449,9 @@ impl TimerPort {
             {
                 // An armed periodic timer with unread edges counts once.
                 retired += usize::from(!self.wheel.is_armed(handle));
-                let _ = bindings.try_swap_remove(i);
+                let _removed = bindings
+                    .try_swap_remove(i)
+                    .expect("loop bound i < bindings.len()");
             }
         }
         retired + self.wheel.cancel_matching(remove)

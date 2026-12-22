@@ -4,6 +4,7 @@
 //! §19.6 boot-scoped swap AEAD, and §31.5 prearmed CPU crash sealing).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod blake3;
 pub mod chacha20poly1305;

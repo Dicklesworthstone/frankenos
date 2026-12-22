@@ -3,6 +3,7 @@
 //! staging, zero-allocation dirty-RAM drain, full-data journal recovery) and exhaustive
 //! numbered write/flush crash-cut campaign.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod branch;
 pub mod campaign;

@@ -1064,6 +1064,10 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     let masks = [AtomicIrqMask::new(false), AtomicIrqMask::new(false)];
     // Schedule [0, 1, 0, 1]: CPU 0 yields inside the unlocked read-modify-write,
     // CPU 1 reads the identical free bit and receives the identical frame!
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "negative-control schedule expects race outcomes captured directly into shared outputs"
+    )]
     let _ = cpu::run(2, &[0, 1, 0, 1], |vcpu| {
         let hook = LabYield::new(vcpu);
         let id = hook.id();

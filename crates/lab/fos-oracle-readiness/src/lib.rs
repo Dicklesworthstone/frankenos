@@ -2,6 +2,7 @@
 //! `fos-1iq`, `fos-lt0`, `fos-ofj`, `fos-wse`) readiness suite driven directly against
 //! `fos-reference::Model` and `fos-lab::oracle::check`.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod g1;
 pub mod sha256;

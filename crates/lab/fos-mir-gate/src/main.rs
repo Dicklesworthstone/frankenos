@@ -1,6 +1,7 @@
 //! GOV.09 CLI verifier (`fos-mir-gate`).
 //! Exit 0 = passed, Exit 1 = policy defect or stale receipt, Exit 2 = unavailable/did-not-run.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::fs::File;

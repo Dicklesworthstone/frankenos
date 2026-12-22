@@ -1,5 +1,6 @@
 //! Runnable CLI harness for `NUC.01` (`fos-zkltf`, `fos-27m`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::process::ExitCode;
@@ -2493,7 +2494,8 @@ fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
                         ) {
                             Ok(_) => accepted += 1,
                             Err(_) => {
-                                let _ = mgr.release(&mut ledger, table_id, hv, &mut budget);
+                                mgr.release(&mut ledger, table_id, hv, &mut budget)
+                                    .map_err(|e| format!("release failed fuzz handle: {e:?}"))?;
                                 refused += 1;
                             }
                         }
@@ -2806,7 +2808,9 @@ fn cmd_descriptor_alias_fuzz(steps: usize, seed: u64) -> Result<(), String> {
         }
     }
 
-    let _ = dm.scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget);
+    let _closed_flight = dm
+        .scm_close_channel(&mut mgr, &mut ledger, chan, &mut budget)
+        .map_err(|e| format!("close fuzz scm channel: {e:?}"))?;
     dm.verify_invariants()
         .map_err(|e| format!("final descriptor invariant failed: {e:?}"))?;
     let census = mgr.census();

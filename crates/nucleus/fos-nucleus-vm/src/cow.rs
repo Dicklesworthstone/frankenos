@@ -394,7 +394,10 @@ impl Vm {
                 .get(i)
                 .is_some_and(|t| t.space == space && start <= t.page && t.page < end);
             if hit {
-                let _ = self.active_writable_tlbs.try_swap_remove(i);
+                let _removed = self
+                    .active_writable_tlbs
+                    .try_swap_remove(i)
+                    .expect("loop bound i < active_writable_tlbs.len()");
                 dropped_any = true;
             } else {
                 i += 1;
@@ -646,7 +649,10 @@ impl Vm {
                 .get(i)
                 .is_some_and(|t| t.cpu == cpu && t.frame == frame);
             if hit {
-                let _ = self.active_writable_tlbs.try_swap_remove(i);
+                let _removed = self
+                    .active_writable_tlbs
+                    .try_swap_remove(i)
+                    .expect("loop bound i < active_writable_tlbs.len()");
             } else {
                 i += 1;
             }

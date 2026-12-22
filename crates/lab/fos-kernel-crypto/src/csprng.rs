@@ -183,7 +183,8 @@ impl ProcessCsprng {
     /// Generate 16 bytes for ELF `AT_RANDOM` from the per-process CSPRNG.
     pub fn fill_at_random(&mut self) -> [u8; AT_RANDOM_LEN] {
         let mut out = [0u8; AT_RANDOM_LEN];
-        let _ = self.fill_bytes(&mut out);
+        self.fill_bytes(&mut out)
+            .expect("AT_RANDOM_LEN fits within single CSPRNG request");
         out
     }
 

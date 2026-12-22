@@ -1,5 +1,6 @@
 //! `fos-utils` multi-call binary entrypoint (`RUN.02 G3`, `plan §26.4`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use fos_utils::utils::run_utility;
 use std::env;

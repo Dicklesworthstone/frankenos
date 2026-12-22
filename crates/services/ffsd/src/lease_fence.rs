@@ -1039,7 +1039,9 @@ impl PathLeaseFencer {
             .map(|l| l.token)
             .collect();
         for &tok in &expired_tokens {
-            let _ = self.transition_out(tok, LeaseState::Expired);
+            let _state = self
+                .transition_out(tok, LeaseState::Expired)
+                .expect("expired active non-internal lease must exist in lease table");
         }
         expired_tokens
     }

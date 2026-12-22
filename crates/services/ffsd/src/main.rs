@@ -1,5 +1,6 @@
 //! `ffsd` CLI entrypoint (`STO.05`, `STO.10` G1; `STO.14`, `STO.08` G2).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use ffsd::change_notify::run_sto07_integrated;
 use ffsd::ext4_fs::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};

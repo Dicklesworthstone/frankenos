@@ -463,6 +463,7 @@ pub struct IpcRuntime {
     activations: FallibleVec<ActivationRecord>,
     region_guests: FallibleVec<u32>,
     dispatch_trace: FallibleVec<DispatchPath>,
+    dispatch_trace_dropped: u64,
     charges: FallibleVec<ChargeRecord>,
     leaks: FallibleVec<LeakRecord>,
     total_cost_charged: u64,
@@ -483,6 +484,7 @@ impl IpcRuntime {
             activations: FallibleVec::new(),
             region_guests: FallibleVec::new(),
             dispatch_trace: FallibleVec::new(),
+            dispatch_trace_dropped: 0,
             charges: FallibleVec::new(),
             leaks: FallibleVec::new(),
             total_cost_charged: 0,
@@ -496,6 +498,11 @@ impl IpcRuntime {
 
     pub fn dispatch_trace(&self) -> &[DispatchPath] {
         self.dispatch_trace.as_slice()
+    }
+
+    /// Count of post-commit IPC dispatch trace entries dropped under OOM (`fos-gmu0o.19`).
+    pub const fn dispatch_trace_dropped(&self) -> u64 {
+        self.dispatch_trace_dropped
     }
 
     pub fn charges(&self) -> &[ChargeRecord] {
@@ -1472,8 +1479,11 @@ impl IpcRuntime {
                 reason,
             },
         };
-        // Best-effort lab trace push (call is already durably queued/dispatched; never fail after commit!).
-        let _ = self.dispatch_trace.try_push(dispatch, budget);
+        // Post-commit lab trace push: call is already durably queued/dispatched, so record a drop
+        // counter if the trace vector cannot grow under OOM instead of failing after commit.
+        if self.dispatch_trace.try_push(dispatch, budget).is_err() {
+            self.dispatch_trace_dropped = self.dispatch_trace_dropped.saturating_add(1);
+        }
         Ok((call_id, dispatch))
     }
 

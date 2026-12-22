@@ -1,5 +1,6 @@
 //! `depotd` CLI harness for `STA.05 G1` (`fos-n9d38` / `fos-zot`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use depotd::oci::{Content, Layer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, KernelPin, ObjectKind, PinState, PublisherScope, blake3_hex};
@@ -91,6 +92,10 @@ fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(2 * bytes.len());
     for byte in bytes {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write for String is infallible"
+        )]
         let _ = write!(encoded, "{byte:02x}");
     }
     encoded

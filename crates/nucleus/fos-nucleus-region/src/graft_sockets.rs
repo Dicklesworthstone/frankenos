@@ -186,7 +186,9 @@ impl GraftStreamSocket {
                 self.rx_buf.clear();
                 self.rx_offset = 0;
             } else if self.rx_offset >= 1024 {
-                let _ = self.rx_buf.try_remove_range(0..self.rx_offset);
+                self.rx_buf
+                    .try_remove_range(0..self.rx_offset)
+                    .expect("rx_offset is always bounded by rx_buf.len()");
                 self.rx_offset = 0;
             }
             return Ok(n);

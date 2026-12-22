@@ -13,6 +13,7 @@
 //!   fos-image sta08 <case-id|all>
 
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::fs;
@@ -103,6 +104,10 @@ fn json_escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
                 use std::fmt::Write as _;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write for String is infallible"
+                )]
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),

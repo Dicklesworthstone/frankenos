@@ -572,7 +572,10 @@ impl EvidenceRuntime {
             .position(|r| r.id == res_id)
             .ok_or(EvidenceError::InvalidReservation)?;
         let res = self.active_reservations.as_slice()[pos];
-        let _ = self.active_reservations.try_swap_remove(pos);
+        let _removed = self
+            .active_reservations
+            .try_swap_remove(pos)
+            .expect("active_reservations index returned by position() is in bounds");
         self.ordinary_reserved = self.ordinary_reserved.saturating_sub(1);
         if let Some(zpos) = self
             .zones
@@ -618,7 +621,10 @@ impl EvidenceRuntime {
                 budget,
             )
             .map_err(|_| EvidenceError::OutOfMemory)?;
-        let _ = self.active_reservations.try_swap_remove(pos);
+        let _removed = self
+            .active_reservations
+            .try_swap_remove(pos)
+            .expect("active_reservations index returned by position() is in bounds");
         self.ordinary_reserved = self.ordinary_reserved.saturating_sub(1);
         self.next_seq += 1;
         Ok(seq)
@@ -689,7 +695,8 @@ impl EvidenceRuntime {
             .iter()
             .any(|r| r.region == to_region)
         {
-            let _ = self.release_reservation(res.id);
+            self.release_reservation(res.id)
+                .expect("just-acquired audit reservation must release cleanly");
             return Err(EvidenceError::InvalidRegion);
         }
         let hpos = match self
@@ -700,7 +707,8 @@ impl EvidenceRuntime {
         {
             Some(p) => p,
             None => {
-                let _ = self.release_reservation(res.id);
+                self.release_reservation(res.id)
+                    .expect("just-acquired audit reservation must release cleanly");
                 return Err(EvidenceError::HandleNotOwnedByCaller);
             }
         };
@@ -712,7 +720,8 @@ impl EvidenceRuntime {
                 handle_id,
                 budget,
             ) {
-                let _ = self.release_reservation(res.id);
+                self.release_reservation(res.id)
+                    .expect("uncommitted audit reservation must release cleanly");
                 return Err(err);
             }
             return Ok(false);
@@ -1184,7 +1193,10 @@ impl EvidenceRuntime {
             .position(|&(r, _)| r == region)
         {
             Some(pos) if mask == 0 => {
-                let _ = self.trace_enabled.try_swap_remove(pos);
+                let _removed = self
+                    .trace_enabled
+                    .try_swap_remove(pos)
+                    .expect("trace_enabled index returned by position() is in bounds");
             }
             Some(pos) => {
                 if let Some(entry) = self.trace_enabled.get_mut(pos) {

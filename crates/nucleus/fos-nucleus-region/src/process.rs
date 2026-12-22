@@ -661,7 +661,10 @@ impl ProcessManager {
             .iter()
             .position(|&r| r == root_reg)
         {
-            let _ = self.open_regions.try_swap_remove(pos);
+            let _removed = self
+                .open_regions
+                .try_swap_remove(pos)
+                .expect("open_regions index returned by position() is in bounds");
         }
         Ok((outcome, exit_code))
     }

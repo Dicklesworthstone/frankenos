@@ -794,6 +794,10 @@ pub fn fuzz_parser(target: ParserTarget, input: &[u8]) -> Result<(), String> {
                 let h = pool
                     .alloc_from_slice(input)
                     .map_err(|e| format!("pool alloc: {e:?}"))?;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fuzz target feeds malformed frames and checks PacketPool slot-leak invariants afterward"
+                )]
                 let _ = pool.parse_and_release_eth_ipv4(h);
                 if pool.owned_count() != 0 {
                     return Err("eth parser leaked PacketPool slot".into());
@@ -810,6 +814,10 @@ pub fn fuzz_parser(target: ParserTarget, input: &[u8]) -> Result<(), String> {
                 return Err("arp accepted invalid opcode".into());
             }
             let mut tbl = NeighborTable::new();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fuzz target exercises ARP parser crash-freedom on arbitrary malformed frames"
+            )]
             let _ = tbl.process_arp_frame(input, 100, &mut alloc);
         }
         ParserTarget::Ipv4 => {
@@ -837,6 +845,10 @@ pub fn fuzz_parser(target: ParserTarget, input: &[u8]) -> Result<(), String> {
             }
         }
         ParserTarget::Icmp => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fuzz target exercises ICMP error parser crash-freedom on arbitrary bytes"
+            )]
             let _ = decode_icmp_error(input);
         }
         ParserTarget::Udp => {
@@ -855,6 +867,10 @@ pub fn fuzz_parser(target: ParserTarget, input: &[u8]) -> Result<(), String> {
         }
         ParserTarget::PacketScript => {
             if let Ok(text) = core::str::from_utf8(input) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fuzz target exercises packet-script parser crash-freedom on arbitrary UTF-8"
+                )]
                 let _ = parse_packet_script(text);
             }
         }

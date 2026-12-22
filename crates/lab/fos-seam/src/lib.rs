@@ -1,6 +1,7 @@
 //! Evidence types at the boundary between service code and the execution environment.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};

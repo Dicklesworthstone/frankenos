@@ -312,7 +312,8 @@ impl Vm {
 
         let mut area_map: FallibleVec<(AreaId, AreaId)> = FallibleVec::default();
         if let Err(e) = area_map.try_push((sp.root, child_root), alloc) {
-            let _ = self.space_destroy(child_space);
+            self.space_destroy(child_space)
+                .expect("freshly created child_space must destroy cleanly on rollback");
             return Err(e.into());
         }
 
@@ -324,18 +325,21 @@ impl Vm {
             let Some(&(_, new_parent)) =
                 area_map.as_slice().iter().find(|&&(o, _)| o == old_parent)
             else {
-                let _ = self.space_destroy(child_space);
+                self.space_destroy(child_space)
+                    .expect("freshly created child_space must destroy cleanly on rollback");
                 return Err(VmError::Stale);
             };
             let new_area = match self.area_create(new_parent, start, end - start, rights, alloc) {
                 Ok(a) => a,
                 Err(e) => {
-                    let _ = self.space_destroy(child_space);
+                    self.space_destroy(child_space)
+                        .expect("freshly created child_space must destroy cleanly on rollback");
                     return Err(e);
                 }
             };
             if let Err(e) = area_map.try_push((old_id, new_area), alloc) {
-                let _ = self.space_destroy(child_space);
+                self.space_destroy(child_space)
+                    .expect("freshly created child_space must destroy cleanly on rollback");
                 return Err(e.into());
             }
         }
@@ -348,7 +352,8 @@ impl Vm {
         let mut frames_to_freeze: FallibleVec<FrameId> = FallibleVec::default();
         let cleanup_clone =
             |vm: &mut Self, child_space: SpaceId, created: &FallibleVec<ObjectId>| {
-                let _ = vm.space_destroy(child_space);
+                vm.space_destroy(child_space)
+                    .expect("freshly created child_space must destroy cleanly on rollback");
                 for &oid in created.as_slice().iter().rev() {
                     vm.destroy_unmapped_object(oid);
                 }

@@ -32,7 +32,20 @@ ROOT = Path(__file__).resolve().parent.parent
 FROZEN_CASES: tuple[tuple[str, str], ...] = (
     ("fos-ayma-shuffled-inputs-yield-identical-bootfs-and-root-digest", "fos-ayma"),
     ("fos-omq9-reject-malformed-offset-and-evicted-page-reread-tamper", "fos-omq9"),
+    ("fos-gmu0o-19-sto02-oom-evidence-gap-and-hash-refusal", "fos-gmu0o.19"),
 )
+
+
+def current_source_tree() -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unbound"
 
 
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
@@ -64,8 +77,12 @@ def main() -> int:
         return 2
 
     run_id = f"sto02-{uuid.uuid4().hex[:10]}"
+    source_tree = current_source_tree()
     canary = f"CANARY_STO02_{uuid.uuid4().hex[:10]}"
     events: list[dict[str, Any]] = []
+    if not FROZEN_CASES:
+        print(json.dumps({"status": "did-not-run", "reason": "zero cases", "source_tree": source_tree}))
+        return 2
 
     for case_id, unit in FROZEN_CASES:
         rc1, out1, err1, ms1, lk1 = invoke(bin_path, case_id, canary)
@@ -94,6 +111,16 @@ def main() -> int:
                 and p1.get("evidence_records", 0) >= 1
             ):
                 detail = f"missing fos-omq9 invariants: {p1}"
+            elif unit == "fos-gmu0o.19" and not (
+                p1.get("oom_refused") is True
+                and type(p1.get("lost_page_hash")) is int
+                and p1["lost_page_hash"] == 1
+                and type(p1.get("recovered_seq")) is int
+                and p1["recovered_seq"] == 2
+                and type(p1.get("next_seq")) is int
+                and p1["next_seq"] == 3
+            ):
+                detail = f"missing fos-gmu0o.19 OOM bootfs evidence invariants: {p1}"
             else:
                 ok = True
         except Exception as exc:
@@ -103,10 +130,15 @@ def main() -> int:
             "run": run_id,
             "attempt": "attempt-1",
             "step": len(events) + 1,
+            "source_tree": source_tree,
+            "target": "fos-nucleus-region",
+            "embedding": "Simulated",
             "case": case_id,
             "unit": unit,
             "evidence_class": "Simulated",
             "fixture": hashlib.sha256(f"{case_id}:sto02".encode()).hexdigest()[:16],
+            "expected": "status=passed deterministic",
+            "observed": "passed" if ok and not leaked else detail,
             "first_divergence": "canary leaked" if leaked else (None if ok else detail),
             "leaked_canary": leaked,
             "elapsed_ms": ms1 + ms2,
@@ -130,6 +162,9 @@ def main() -> int:
 
     summary = {
         "run": run_id,
+        "source_tree": source_tree,
+        "target": "fos-nucleus-region",
+        "embedding": "Simulated",
         "evidence_class": "Simulated",
         "cases_total": len(FROZEN_CASES),
         "cases_passed": passed,
@@ -137,6 +172,8 @@ def main() -> int:
         "missing": missing,
         "unexpected": unexpected,
         "duplicates": duplicates,
+        "first_divergence": next((e["first_divergence"] for e in events if e["first_divergence"]), None),
+        "replay_cmd": "python3 -IB scripts/test_sto02_e2e.py --bin <fos-nucleus-region>",
         "status": "passed" if ok_all else "failed",
         "events": events,
     }

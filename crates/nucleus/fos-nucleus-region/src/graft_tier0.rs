@@ -1102,18 +1102,28 @@ impl GraftTier0Runtime {
                     .find(|f| f.pid == child_pid && f.open)
                     .map(|f| f.fd)
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "closing cloned child FDs during fork OOM rollback before removing partial child entry"
+                    )]
                     let _ = self.sys_close(child_pid, fd);
                 }
                 let mut i = 0;
                 while i < self.fds.len() {
                     if self.fds.as_slice()[i].pid == child_pid {
-                        let _ = self.fds.try_swap_remove(i);
+                        let _removed = self
+                            .fds
+                            .try_swap_remove(i)
+                            .expect("loop bound i < self.fds.len()");
                     } else {
                         i += 1;
                     }
                 }
                 if let Some(ppos) = self.procs.as_slice().iter().position(|p| p.pid == child_pid) {
-                    let _ = self.procs.try_swap_remove(ppos);
+                    let _removed = self
+                        .procs
+                        .try_swap_remove(ppos)
+                        .expect("procs index returned by position() is in bounds");
                 }
                 self.next_pid = prev_next_pid;
                 return Err(GraftError::OutOfMemory);
@@ -1141,7 +1151,7 @@ impl GraftTier0Runtime {
             .find(|f| f.pid == pid && f.open && f.cloexec)
             .map(|f| f.fd)
         {
-            let _ = self.sys_close(pid, fd);
+            self.sys_close(pid, fd)?;
         }
         Ok(())
     }
@@ -1162,7 +1172,7 @@ impl GraftTier0Runtime {
             .find(|f| f.pid == pid && f.open)
             .map(|f| f.fd)
         {
-            let _ = self.sys_close(pid, fd);
+            self.sys_close(pid, fd)?;
         }
         if let Some(pm) = self.procs.get_mut(ppos) {
             pm.state = ProcState::Zombie(exit_code);
@@ -1799,16 +1809,37 @@ impl<'a> ZoneProcIo<'a> {
                 slot.open = false;
                 match slot.kind {
                     ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "tearing down all open VFS handles during process exit cleanup"
+                        )]
                         let _ = vfs.close_handle(vfs_handle);
                     }
                     ZoneFdKind::GraftPipeRead { graft_fd }
                     | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "tearing down all open Graft pipe handles during process exit cleanup"
+                        )]
                         let _ = graft.sys_close(self.pid, graft_fd);
                     }
                     _ => {}
                 }
             }
         }
+    }
+
+    fn rollback_pipe_fds(&self, graft: &mut GraftTier0Runtime, gr: i32, gw: i32) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing uncommitted pipe ends during pipe2 OOM/EFAULT rollback"
+        )]
+        let _ = graft.sys_close(self.pid, gr);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing uncommitted pipe ends during pipe2 OOM/EFAULT rollback"
+        )]
+        let _ = graft.sys_close(self.pid, gw);
     }
 
     fn write_fd_bytes(
@@ -2289,6 +2320,10 @@ impl<'a> ZoneProcIo<'a> {
                 };
 
                 if want_trunc && want_write && vfs.truncate_file(vfs_handle, 0).is_err() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "closing freshly opened VFS handle before returning -EACCES on truncate denial"
+                    )]
                     let _ = vfs.close_handle(vfs_handle);
                     return Ok(-EACCES);
                 }
@@ -2312,6 +2347,10 @@ impl<'a> ZoneProcIo<'a> {
                     )
                     .is_err()
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "closing freshly opened VFS handle before returning -ENOMEM on FD table OOM"
+                    )]
                     let _ = vfs.close_handle(vfs_handle);
                     return Ok(-ENOMEM);
                 }
@@ -2591,10 +2630,18 @@ impl<'a> ZoneProcIo<'a> {
                     slot.open = false;
                     match slot.kind {
                         ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "close(2) retires the FD slot; VfsRuntime::close_handle only fails with InvalidHandle if already closed"
+                            )]
                             let _ = vfs.close_handle(vfs_handle);
                         }
                         ZoneFdKind::GraftPipeRead { graft_fd }
                         | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "close(2) retires the FD slot; Graft pipe close only fails if the peer handle was already retired"
+                            )]
                             let _ = graft.sys_close(self.pid, graft_fd);
                         }
                         _ => {}
@@ -2625,8 +2672,7 @@ impl<'a> ZoneProcIo<'a> {
                     )
                     .is_err()
                 {
-                    let _ = graft.sys_close(self.pid, gr);
-                    let _ = graft.sys_close(self.pid, gw);
+                    self.rollback_pipe_fds(graft, gr, gw);
                     return Ok(-ENOMEM);
                 }
                 let w_fd = self.alloc_lowest_fd();
@@ -2643,8 +2689,7 @@ impl<'a> ZoneProcIo<'a> {
                     .is_err()
                 {
                     let _ = self.fds.pop();
-                    let _ = graft.sys_close(self.pid, gr);
-                    let _ = graft.sys_close(self.pid, gw);
+                    self.rollback_pipe_fds(graft, gr, gw);
                     return Ok(-ENOMEM);
                 }
                 const PIPE_PAIR_CAP: usize = if linux_abi::x86_64::layout::pipefd_pair::STRIDE
@@ -2673,8 +2718,7 @@ impl<'a> ZoneProcIo<'a> {
                 if mem.write_bytes(fds_ptr, &pair_bytes[..pair_stride]).is_err() {
                     let _ = self.fds.pop();
                     let _ = self.fds.pop();
-                    let _ = graft.sys_close(self.pid, gr);
-                    let _ = graft.sys_close(self.pid, gw);
+                    self.rollback_pipe_fds(graft, gr, gw);
                     return Ok(-EFAULT);
                 }
                 Ok(0)
@@ -3792,11 +3836,15 @@ impl GraftZoneExec {
                         .map_err(GraftExecFault::Vfs)?
                 }
                 Err(e) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "closing transient directory handle while propagating lookup error"
+                    )]
                     let _ = self.vfs.close_handle(h);
                     return Err(GraftExecFault::Vfs(e));
                 }
             };
-            let _ = self.vfs.close_handle(h);
+            self.vfs.close_handle(h).map_err(GraftExecFault::Vfs)?;
             cur = next;
         }
         Ok(cur)
@@ -3845,8 +3893,9 @@ impl GraftZoneExec {
             )
             .map_err(GraftExecFault::Vfs)?;
         let res = self.vfs.write_file(h, 0, contents);
-        let _ = self.vfs.close_handle(h);
+        let close_res = self.vfs.close_handle(h);
         res.map_err(GraftExecFault::Vfs)?;
+        close_res.map_err(GraftExecFault::Vfs)?;
         Ok(key)
     }
 
@@ -4057,6 +4106,10 @@ impl GraftZoneExec {
         ) {
             Ok(p) => p,
             Err(e) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "settling zone obligation opened earlier in exec_static_elf64 while returning spawn error"
+                )]
                 let _ = self.zones.settle_obligation(self.zone_id);
                 release_staged_elf(staged, &mut self.ledger);
                 return Err(GraftExecFault::Graft(e));
@@ -4082,7 +4135,15 @@ impl GraftZoneExec {
         ) {
             Ok(io) => io,
             Err(e) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "exiting freshly spawned process while propagating ZoneProcIo initialization error"
+                )]
                 let _ = self.graft.sys_exit(pid, -1);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "settling zone obligation opened earlier in exec_static_elf64 while propagating ZoneProcIo error"
+                )]
                 let _ = self.zones.settle_obligation(self.zone_id);
                 release_staged_elf(staged, &mut self.ledger);
                 return Err(e);
@@ -4129,11 +4190,17 @@ impl GraftZoneExec {
         // 6. Mandatory zero-leak retirement on BOTH exit AND fault!
         self.next_inode_id = io.next_inode_id;
         io.close_all(&mut self.vfs, &mut self.graft);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "process may already have been reaped or exited cleanly; retirement ensures zombie state"
+        )]
         let _ = self.graft.sys_exit(pid, io.exited.unwrap_or(-1));
         self.zones
             .spend_zone_budget(self.zone_id, 1, steps.max(1))
             .map_err(GraftExecFault::Zone)?;
-        let _ = self.zones.settle_obligation(self.zone_id);
+        self.zones
+            .settle_obligation(self.zone_id)
+            .map_err(GraftExecFault::Zone)?;
         release_staged_elf(staged, &mut self.ledger);
 
         self.graft
@@ -4165,7 +4232,9 @@ impl GraftZoneExec {
 
     /// Close the zone cleanly, refunding unspent budget to parent and sealing Witness audit chain.
     pub fn close(mut self, budget: &mut AllocBudget) -> Result<ZoneManager, GraftExecFault> {
-        let _ = self.vfs.close_handle(self.zone_root_dir_handle);
+        self.vfs
+            .close_handle(self.zone_root_dir_handle)
+            .map_err(GraftExecFault::Vfs)?;
         self.zones
             .close_zone(self.zone_id, budget)
             .map_err(GraftExecFault::Zone)?;
@@ -4623,7 +4692,7 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             assert_eq!(&sent_after, b"KEEP");
 
             io.close_all(&mut exec.vfs, &mut exec.graft);
-            let _ = exec.graft.sys_exit(pid, 0);
-            let _ = exec.close(&mut budget).expect("close");
+            let _surviving = exec.graft.sys_exit(pid, 0).expect("exit parity test pid");
+            let _closed = exec.close(&mut budget).expect("close");
         }
 }

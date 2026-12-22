@@ -700,6 +700,10 @@ fn drive_unified<'a>(
                         handle: cpu_handle,
                     };
                     let result = work(&mut cpu).map(|()| CarrierBoundary::Exit);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "invalid schedule already dropped the scheduler receiver; worker thread exits cleanly"
+                    )]
                     let _ = cpu.park.send(result);
                 })
                 .map_err(|_| SchedulerStop::Cpu(Stop::SpawnFailed))?;

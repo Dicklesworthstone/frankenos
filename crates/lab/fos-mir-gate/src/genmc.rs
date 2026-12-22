@@ -266,17 +266,29 @@ pub fn emit_harness(
     id.update_len_prefixed("subject", subject_sha256.as_bytes());
     let label = format!("fos-genmc:{}:{}", spec.case, &id.finalize_hex()[..16]);
 
+    fn push_fmt(dst: &mut String, args: core::fmt::Arguments<'_>) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write for String is infallible"
+        )]
+        let _ = dst.write_fmt(args);
+    }
+
     let mut t = String::new();
-    let _ = writeln!(
-        t,
-        "// fos-mir-gate GOV.09 G2 bounded GenMC harness, schema {RECORD_SCHEMA}. Generated: never edit or ship."
+    push_fmt(
+        &mut t,
+        format_args!(
+            "// fos-mir-gate GOV.09 G2 bounded GenMC harness, schema {RECORD_SCHEMA}. Generated: never edit or ship.\n"
+        ),
     );
-    let _ = writeln!(
-        t,
-        "// case={} model={} unroll={} spec_sha256={spec_sha256} subject_sha256={subject_sha256}",
-        spec.case,
-        spec.model.name(),
-        spec.unroll
+    push_fmt(
+        &mut t,
+        format_args!(
+            "// case={} model={} unroll={} spec_sha256={spec_sha256} subject_sha256={subject_sha256}\n",
+            spec.case,
+            spec.model.name(),
+            spec.unroll
+        ),
     );
     t.push_str("#![allow(dead_code, unused_imports, unused_variables, unused_mut)]\n\n");
     t.push_str("mod subject {\n");
@@ -292,27 +304,31 @@ pub fn emit_harness(
     t.push_str("}\n\n");
     t.push_str("fn fos_genmc_check(ok: bool) {\n    if !ok {\n");
     t.push_str("        // SAFETY: GenMC's error hook reads two NUL-terminated static strings.\n");
-    let _ = writeln!(
-        t,
-        "        unsafe {{ __VERIFIER_assert_fail(c\"{label}\".as_ptr(), c\"fos-mir-gate\".as_ptr(), 0) }}"
+    push_fmt(
+        &mut t,
+        format_args!(
+            "        unsafe {{ __VERIFIER_assert_fail(c\"{label}\".as_ptr(), c\"fos-mir-gate\".as_ptr(), 0) }}\n"
+        ),
     );
     t.push_str("    }\n}\n");
     for (i, call) in spec.threads.iter().enumerate() {
-        let _ = write!(
-            t,
-            "\nfn fos_genmc_thread_{i}() {{\n    let _ = {call};\n}}\n"
+        push_fmt(
+            &mut t,
+            format_args!("\nfn fos_genmc_thread_{i}() {{\n    let _ = {call};\n}}\n"),
         );
     }
     t.push_str("\nfn main() {\n");
     for i in 0..spec.threads.len() {
         t.push_str("    // SAFETY: genmc-std starts a plain fn item that captures nothing.\n");
-        let _ = writeln!(
-            t,
-            "    let _fos_genmc_t{i} = unsafe {{ std::thread::spawn_f(fos_genmc_thread_{i}) }};"
+        push_fmt(
+            &mut t,
+            format_args!(
+                "    let _fos_genmc_t{i} = unsafe {{ std::thread::spawn_f(fos_genmc_thread_{i}) }};\n"
+            ),
         );
     }
-    let _ = writeln!(t, "    let observed = {};", spec.observe);
-    let _ = writeln!(t, "    fos_genmc_check({});", spec.check);
+    push_fmt(&mut t, format_args!("    let observed = {};\n", spec.observe));
+    push_fmt(&mut t, format_args!("    fos_genmc_check({});\n", spec.check));
     t.push_str("}\n");
 
     let sha256 = digest_hex(t.as_bytes());
@@ -461,9 +477,17 @@ impl GraphEvent {
     pub fn summary(&self) -> String {
         let mut s = format!("({}, {}) {}", self.thread, self.index, self.kind);
         if let Some(v) = &self.value {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String is infallible"
+            )]
             let _ = write!(s, " value={v}");
         }
         if let Some(rf) = &self.rf {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String is infallible"
+            )]
             let _ = write!(s, " rf={rf}");
         }
         s
@@ -1128,7 +1152,15 @@ fn run_genmc(
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "killing timed-out GenMC child process before returning GenmcTimeout"
+                )]
                 let _ = child.kill();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "reaping killed GenMC child process before returning GenmcTimeout"
+                )]
                 let _ = child.wait();
                 return Err(fail("GenmcTimeout"));
             }

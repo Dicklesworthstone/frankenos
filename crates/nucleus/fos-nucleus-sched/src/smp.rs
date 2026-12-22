@@ -832,7 +832,8 @@ impl SmpScheduler {
             }
             t.state.store(STATE_QUEUED, Ordering::Release);
             let q = me.queue.lock(cpu_id, &AlreadyMaskedIrq, &NoopYield);
-            let _ = q.push_back(tid_u16);
+            let pushed = q.push_back(tid_u16);
+            debug_assert!(pushed, "per-CPU SMP queue capacity exceeds MAX_SMP_THREADS");
             drop(q);
             me.inbox_wakes.fetch_add(1, Ordering::Relaxed);
             if t.last_cpu.load(Ordering::Acquire) != cpu_id {
@@ -961,7 +962,7 @@ impl SmpScheduler {
         {
             let obj = self.objects[obj_idx].lock(cpu_id, &AlreadyMaskedIrq, &NoopYield);
             let return_stamp = read_clock();
-            let _ = obj.record(cpu_id, tid, call_stamp, return_stamp);
+            let _recorded = obj.record(cpu_id, tid, call_stamp, return_stamp);
         }
 
         // Account work unit cleanly (or inject UnlockedSharedCounter fault control).
@@ -995,7 +996,15 @@ impl SmpScheduler {
                 .is_ok()
         {
             let peer = (cpu_id + 1) % configured;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "DoubleQueued negative-control fault deliberately double-queues a thread across two CPUs"
+            )]
             let _ = self.enqueue_local_checked(cpu_id, tid, cpu_id);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "DoubleQueued negative-control fault deliberately double-queues a thread across two CPUs"
+            )]
             let _ = self.enqueue_local_checked(peer, tid, cpu_id);
             return self.all_threads_done();
         }
@@ -1012,8 +1021,12 @@ impl SmpScheduler {
         {
             t.pinned.store(false, Ordering::Release);
             t.state.store(STATE_QUEUED, Ordering::Release);
-            let _ = self.post_remote_wake(migrate_target, tid);
+            let _posted = self.post_remote_wake(migrate_target, tid);
         } else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "requeueing active thread onto its own CPU; double-queue/capacity errors are already tracked in double_queue_violations"
+            )]
             let _ = self.enqueue_local_checked(cpu_id, tid, cpu_id);
         }
 

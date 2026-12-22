@@ -359,6 +359,10 @@ fn drive_with_state<S>(
                         .and_then(|()| cpu.check_return())
                         .map(|()| Boundary::Exit);
                     // An invalid schedule drops the receiving end and releases every waiter.
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "invalid schedule already dropped the coordinator receiver; worker thread exits cleanly"
+                    )]
                     let _ = cpu.park.send(result);
                 })
                 .map_err(|_| Stop::SpawnFailed)?;

@@ -4,6 +4,7 @@
 //! from `registry-check` and all shipping images. Runs the pinned nightly `rustc`
 //! compiler to inspect post-expansion unsafe sites and typed built MIR bodies.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod analysis;
 pub mod genmc;
@@ -314,6 +315,10 @@ struct ScratchGuard(PathBuf);
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cleanup of ephemeral scratch dir cannot propagate I/O errors"
+        )]
         let _ = fs::remove_dir_all(&self.0);
     }
 }

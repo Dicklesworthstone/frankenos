@@ -3,6 +3,7 @@
 //! checksummed provisional pin WAL, `ReopenDepotPins` live kernel-pin fencing, and
 //! barrier-serialized mark/sweep collection (`plan §21.1`, `docs/spec/depot.md`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod blake3;
 pub mod oci;
@@ -117,6 +118,10 @@ pub fn blake3_hex(data: &[u8]) -> String {
     out.push_str("blake3:");
     for b in raw {
         use std::fmt::Write as _;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write for String is infallible"
+        )]
         let _ = write!(&mut out, "{b:02x}");
     }
     out
@@ -393,12 +398,27 @@ impl Backing {
                     Ok(())
                 })();
                 if let Err(e) = write_res {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort removal of uncommitted temp object while returning write/sync error"
+                    )]
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
                 #[cfg(unix)]
-                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+                if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort removal of temp object after chmod 0600 failure"
+                    )]
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(DepotError::IoError(e.to_string()));
+                }
                 if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort removal of temp object after failed atomic rename"
+                    )]
                     let _ = fs::remove_file(&tmp_path);
                     return Err(DepotError::IoError(e.to_string()));
                 }
@@ -1256,6 +1276,10 @@ impl Depot {
         match (offer, cancel_err) {
             (Err(err), _) => Err(err),
             (Ok(receipt), Some(err)) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rolling back provisional publish receipt while returning prior hold-cancel failure"
+                )]
                 let _ = self.cancel_publish(&receipt.pub_id);
                 Err(err)
             }

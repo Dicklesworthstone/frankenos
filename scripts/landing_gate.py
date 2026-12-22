@@ -476,6 +476,7 @@ ISOLATED = {
                 "fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
                 "fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence",
                 "fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases",
+                "fos_gmu0o_19_oom_audit_and_evidence_gap_accounting",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",

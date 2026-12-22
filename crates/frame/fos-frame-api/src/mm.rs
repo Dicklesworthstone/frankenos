@@ -792,6 +792,10 @@ impl KernelSlabHeap {
         };
         let generation = self.next_generation;
         let Some(next_gen) = generation.checked_add(1) else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "releasing freshly allocated backing frame during generation-overflow rollback"
+            )]
             let _ = source.release_frame(backing);
             budget.refund_refill();
             return Err(MmError::SlabTableFull);
@@ -799,6 +803,10 @@ impl KernelSlabHeap {
         let mut new_slab = SlabPage::new(backing, class_idx as u8, generation);
         let Some(slot_idx) = new_slab.claim_free_slot() else {
             // Roll back backing frame AND budget if page cannot hold even one slot.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "releasing freshly allocated backing frame during invalid-granule rollback"
+            )]
             let _ = source.release_frame(backing);
             budget.refund_refill();
             return Err(MmError::InvalidGranule);

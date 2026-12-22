@@ -848,6 +848,14 @@ impl Ext4Volume {
         Ok(())
     }
 
+    fn rollback_allocated_inode(&mut self, ino: u32) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "rolling back an inode just allocated by alloc_inode while returning the primary allocation or directory-entry error"
+        )]
+        let _ = self.free_inode(ino);
+    }
+
     fn alloc_blocks(&mut self, count: usize) -> Result<Vec<Extent>, FfsdError> {
         if count == 0 {
             return Ok(Vec::new());
@@ -1331,7 +1339,7 @@ impl Ext4Volume {
         let data_extents = match self.alloc_blocks(1) {
             Ok(e) => e,
             Err(err) => {
-                let _ = self.free_inode(new_ino);
+                self.rollback_allocated_inode(new_ino);
                 return Err(err);
             }
         };
@@ -1354,7 +1362,7 @@ impl Ext4Volume {
         self.write_inode(new_ino, &dir_inode)?;
         if let Err(err) = self.insert_dir_entry(parent_ino, name, new_ino, EXT4_FT_DIR) {
             self.free_extents(&dir_inode.extents);
-            let _ = self.free_inode(new_ino);
+            self.rollback_allocated_inode(new_ino);
             return Err(err);
         }
         let mut parent = self.read_inode(parent_ino)?;
@@ -1478,7 +1486,7 @@ impl Ext4Volume {
             let new_extents = match self.alloc_blocks(blocks_needed) {
                 Ok(e) => e,
                 Err(err) => {
-                    let _ = self.free_inode(new_ino);
+                    self.rollback_allocated_inode(new_ino);
                     return Err(err);
                 }
             };
@@ -1500,7 +1508,7 @@ impl Ext4Volume {
             self.write_inode(new_ino, &inode)?;
             if let Err(err) = self.insert_dir_entry(parent_ino, name, new_ino, EXT4_FT_REG_FILE) {
                 self.free_extents(&inode.extents);
-                let _ = self.free_inode(new_ino);
+                self.rollback_allocated_inode(new_ino);
                 return Err(err);
             }
             new_ino

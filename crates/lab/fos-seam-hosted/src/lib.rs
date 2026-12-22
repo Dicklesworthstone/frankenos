@@ -1,5 +1,6 @@
 //! Unix host operations on resources already opened by the embedding.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::cell::{Cell, RefCell};
 use std::fs::File;

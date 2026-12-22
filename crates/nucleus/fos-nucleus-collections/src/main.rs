@@ -1,5 +1,6 @@
 //! CLI diagnostic and verification driver for `fos-nucleus-collections` (`NUC.21`, `fos-4sup2`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::collections::BTreeMap;
 use std::env;
@@ -160,7 +161,8 @@ fn cmd_alloc_fail_sweep() -> ExitCode {
     // Prove overwrite of existing map key performs ZERO allocations (fail_on(1) succeeds!).
     let mut fmap = FallibleMap::new();
     let mut ok_b = AllocBudget::unlimited();
-    let _ = fmap.try_insert(7u32, 100u64, &mut ok_b);
+    fmap.try_insert(7u32, 100u64, &mut ok_b)
+        .expect("seed insert with unlimited budget");
     let mut zero_b = AllocBudget::fail_on(1);
     let update_zero_alloc =
         fmap.try_insert(7u32, 200u64, &mut zero_b) == Ok(Some(100u64)) && zero_b.allocations == 0;

@@ -116,7 +116,9 @@ impl Vm {
             .and_then(Option::as_mut)
             && let Some(pos) = list.as_slice().iter().position(|e| e.mapping == mapping)
         {
-            let _ = list.try_swap_remove(pos);
+            let _removed = list
+                .try_swap_remove(pos)
+                .expect("reverse-map index returned by position() is in bounds");
         }
         self.locks.release(rev_lock);
     }

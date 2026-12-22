@@ -9,6 +9,7 @@
 //! [`Memory`]. Every value the device wrote is checked before it is used.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod console;
 pub mod net;

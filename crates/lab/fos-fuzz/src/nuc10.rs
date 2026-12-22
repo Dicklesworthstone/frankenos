@@ -1076,12 +1076,16 @@ pub fn run_nuc10_timer_ports_differential(
 
         // Cancel all regions 0..4 and confirm tickless idle `None` on both CPUs!
         for r in 0..4 {
-            let _ = sched.cancel_region_timers(r);
-            let _ = ref_model.cancel_region_timers(r);
+            let _cancelled_sched = sched.cancel_region_timers(r);
+            let _cancelled_ref = ref_model.cancel_region_timers(r);
         }
         if ref_model.is_region_open(1) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "cleanup cancel at end of fuzz sequence; region 1 may already be closing"
+            )]
             let _ = sched.region_step(RegionOp::Cancel(1), &mut budget);
-            let _ = ref_model.cancel_region_tree(1);
+            let _cancelled_tree = ref_model.cancel_region_tree(1);
         }
         for c in 0..2 {
             let shot = sched.compute_next_deadline(c).map_err(|e| {

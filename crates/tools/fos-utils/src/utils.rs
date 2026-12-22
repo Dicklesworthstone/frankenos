@@ -595,7 +595,8 @@ fn copy_tree(
         ops.push(format!("symlink {} -> {}", dst.display(), target.display()));
         if !dry_run {
             if dst.symlink_metadata().is_ok() {
-                let _ = fs::remove_file(dst);
+                fs::remove_file(dst)
+                    .map_err(|e| format!("remove existing {}: {e}", dst.display()))?;
             }
             symlink(&target, dst).map_err(|e| format!("symlink {}: {e}", dst.display()))?;
         }

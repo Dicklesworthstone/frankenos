@@ -158,6 +158,10 @@ impl Sha256 {
         let mut out = String::with_capacity(64);
         for word in self.state {
             use std::fmt::Write;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String is infallible"
+            )]
             let _ = write!(out, "{word:08x}");
         }
         out

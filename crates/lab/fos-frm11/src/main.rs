@@ -1,5 +1,6 @@
 //! `fos-frm11` CLI entrypoint (`FRM.11` G0: `fos-g2vf3`, `fos-m69`, `fos-tdm`, `fos-rv5`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use fos_frm11::{
     MIRI_EXCLUDED_INSTRUCTIONS, MIRI_SURFACE_TABLE, exercise_release_acquire_publication,

@@ -7,6 +7,7 @@
 //! `fos-frame-sync`.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -890,9 +891,9 @@ impl RegionAccounting for SimpleRegionLedger {
             &mut lock_budget,
             &NoopYield,
         ) {
-            let _ = self
-                .lock_state
-                .release(LockClass::PageTable(first as u64), &NoopYield);
+            self.lock_state
+                .release(LockClass::PageTable(first as u64), &NoopYield)
+                .expect("first page-table lock just acquired must release cleanly");
             return Err(e.into());
         }
 
@@ -944,12 +945,12 @@ impl RegionAccounting for SimpleRegionLedger {
             Ok(())
         })();
 
-        let _ = self
-            .lock_state
-            .release(LockClass::PageTable(second as u64), &NoopYield);
-        let _ = self
-            .lock_state
-            .release(LockClass::PageTable(first as u64), &NoopYield);
+        self.lock_state
+            .release(LockClass::PageTable(second as u64), &NoopYield)
+            .expect("second page-table lock just acquired must release cleanly");
+        self.lock_state
+            .release(LockClass::PageTable(first as u64), &NoopYield)
+            .expect("first page-table lock just acquired must release cleanly");
         result
     }
 }
@@ -1425,6 +1426,7 @@ pub struct ObjectManager {
     cells: FallibleVec<RevocationCell>,
     consumers: FallibleVec<ForeignConsumer>,
     events: FallibleVec<LinearizationEvent>,
+    events_dropped: u64,
     record_events: bool,
     next_ticket_id: TeardownTicketId,
     max_foreign_consumers: usize,
@@ -1438,6 +1440,7 @@ impl ObjectManager {
             cells: FallibleVec::new(),
             consumers: FallibleVec::new(),
             events: FallibleVec::new(),
+            events_dropped: 0,
             record_events,
             next_ticket_id: 1,
             max_foreign_consumers: MAX_FOREIGN_CONSUMERS,
@@ -1581,9 +1584,14 @@ impl ObjectManager {
         Ok(id)
     }
 
+    /// Count of optional linearization trace events dropped under OOM (`fos-gmu0o.19`).
+    pub const fn events_dropped(&self) -> u64 {
+        self.events_dropped
+    }
+
     fn emit_event(&mut self, ev: LinearizationEvent, budget: &mut AllocBudget) {
-        if self.record_events {
-            let _ = self.events.try_push(ev, budget);
+        if self.record_events && self.events.try_push(ev, budget).is_err() {
+            self.events_dropped = self.events_dropped.saturating_add(1);
         }
     }
 

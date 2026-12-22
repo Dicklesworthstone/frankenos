@@ -5,6 +5,7 @@
 //! side-by-side against the independent specification (`fos-reference::Model`)
 //! and validates every projected Nucleus transition with `fos-lab::oracle::check`.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod nuc13;
 pub mod sha256;
@@ -221,7 +222,8 @@ fn empty_ref_rights() -> RefRights {
     static EMPTY: OnceLock<RefRights> = OnceLock::new();
     *EMPTY.get_or_init(|| {
         let mut m = RefModel::new(4);
-        let _ = m.step(RefOp::Carve(ROOT, 2));
+        m.step(RefOp::Carve(ROOT, 2))
+            .expect("seed carve in empty_ref_rights fixture");
         let Ok(RefReply::Handle(h0)) = m.step(RefOp::Create(1, 0)) else {
             unreachable!("empty_ref_rights seed create");
         };
@@ -1828,6 +1830,10 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 }
                 continue;
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "step_checked already verified lockstep Nucleus/reference reply equality across mixed accepted and refused ops"
+            )]
             let _ = pair
                 .step_checked(0, idx + 1, op, false)
                 .map_err(|d| format!("{d:?}"))?;
@@ -1841,12 +1847,12 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
         // PLUS Ownership (implicit home move), Authority (stale read returning Ok),
         // AND empty-rights Duplicate (`(READ|DUPLICATE) & WRITE == 0`) with zero panic!
         let mut xfer = DifferentialPair::new_cost(16, page_size)?;
-        let _ = xfer
-            .step_checked(1, 1, RefOp::Carve(ROOT, 6), false)
-            .map_err(|d| format!("{d:?}"))?;
-        let _ = xfer
-            .step_checked(1, 2, RefOp::Carve(ROOT, 6), false)
-            .map_err(|d| format!("{d:?}"))?;
+        xfer.step_checked(1, 1, RefOp::Carve(ROOT, 6), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal carving region 1: {r:?}"))?;
+        xfer.step_checked(1, 2, RefOp::Carve(ROOT, 6), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal carving region 2: {r:?}"))?;
         let Ok(RefReply::Handle(h0)) = xfer
             .step_checked(1, 3, RefOp::Create(1, 77), false)
             .map_err(|d| format!("{d:?}"))?
@@ -1893,19 +1899,19 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
         if xfer.reference.state().entries[&empty_h.slot].rights.bits() != 0 {
             return Err("expected empty rights bits == 0".into());
         }
-        let _ = xfer
-            .step_checked(1, 7, RefOp::Release(empty_h), false)
-            .map_err(|d| format!("{d:?}"))?;
+        xfer.step_checked(1, 7, RefOp::Release(empty_h), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal releasing empty_h: {r:?}"))?;
         // Release slot 2 (h2), then Create twice to reuse slots 1 & 2 at generation 2!
-        let _ = xfer
-            .step_checked(1, 8, RefOp::Release(h2), false)
-            .map_err(|d| format!("{d:?}"))?;
-        let _ = xfer
-            .step_checked(1, 9, RefOp::Create(1, 100), false)
-            .map_err(|d| format!("{d:?}"))?;
-        let _ = xfer
-            .step_checked(1, 10, RefOp::Create(2, 200), false)
-            .map_err(|d| format!("{d:?}"))?;
+        xfer.step_checked(1, 8, RefOp::Release(h2), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal releasing h2: {r:?}"))?;
+        xfer.step_checked(1, 9, RefOp::Create(1, 100), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal creating slot 1 reuse object: {r:?}"))?;
+        xfer.step_checked(1, 10, RefOp::Create(2, 200), false)
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal creating slot 2 reuse object: {r:?}"))?;
         // Stale read of h2 (slot 2, gen 1) MUST return Err(Stale); forging Ok(Value(77)) triggers Authority!
         let before_stale = project_state(&xfer.nucleus);
         let stale_op = RefOp::Read(h2);
@@ -1944,7 +1950,7 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
             true,
             page_size,
         )?;
-        let _ = rehome
+        rehome
             .step_checked(
                 2,
                 1,
@@ -1960,8 +1966,9 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 ),
                 false,
             )
-            .map_err(|d| format!("{d:?}"))?;
-        let _ = rehome
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal carving rehome region 1: {r:?}"))?;
+        rehome
             .step_checked(
                 2,
                 2,
@@ -1977,8 +1984,9 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 ),
                 false,
             )
-            .map_err(|d| format!("{d:?}"))?;
-        let _ = rehome
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal carving rehome region 2: {r:?}"))?;
+        rehome
             .step_checked(
                 2,
                 3,
@@ -1994,7 +2002,8 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
                 ),
                 false,
             )
-            .map_err(|d| format!("{d:?}"))?;
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal carving rehome region 3: {r:?}"))?;
         let Ok(RefReply::Handle(orig)) = rehome
             .step_checked(2, 4, RefOp::Create(1, 55), false)
             .map_err(|d| format!("{d:?}"))?
@@ -2064,9 +2073,10 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
             ));
         }
         // Transfer to unfunded region 3 (memory_limit=1 already full after transfer) -> Exhausted.
-        let _ = rehome
+        rehome
             .step_checked(2, 12, RefOp::Release(moved_no_right), false)
-            .map_err(|d| format!("{d:?}"))?;
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal releasing moved_no_right: {r:?}"))?;
         let Ok(RefReply::Handle(in_poor)) = rehome
             .step_checked(2, 13, RefOp::Transfer(moved_ok, 3), false)
             .map_err(|d| format!("{d:?}"))?
@@ -2082,9 +2092,10 @@ pub fn run_hand_worked_and_seeded_faults() -> Result<[usize; 2], String> {
             ));
         }
         // Closing target -> Closing.
-        let _ = rehome
+        rehome
             .step_checked(2, 15, RefOp::Cancel(3), false)
-            .map_err(|d| format!("{d:?}"))?;
+            .map_err(|d| format!("{d:?}"))?
+            .map_err(|r| format!("unexpected refusal cancelling region 3: {r:?}"))?;
         let r_cls = rehome
             .step_checked(2, 16, RefOp::Rehome(in_poor), false)
             .map_err(|d| format!("{d:?}"))?;
@@ -2552,6 +2563,10 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
             RefOp::Finalize(1),
         ];
         for (idx, op) in ops.into_iter().enumerate() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "step_checked already proved Nucleus and reference replies match across expected Ok and post-Shutdown Err steps"
+            )]
             let _ = pair
                 .step_checked(9_001, idx + 1, op, false)
                 .map_err(|d| format!("{d:?}"))?;
@@ -2603,9 +2618,10 @@ pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStat
             RefOp::Close(1),
         ];
         for (idx, op) in close_ops.into_iter().enumerate() {
-            let _ = pair_close
+            pair_close
                 .step_checked(9_002, idx + 1, op, false)
-                .map_err(|d| format!("{d:?}"))?;
+                .map_err(|d| format!("{d:?}"))?
+                .map_err(|r| format!("unexpected refusal in close_ops step {}: {r:?}", idx + 1))?;
         }
         let tomb = pair_close.nucleus.accounts()[1]
             .tombstone

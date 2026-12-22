@@ -344,13 +344,39 @@ pub enum BootfsError {
 }
 
 /// Failure evidence record retained whenever bootfs refuses malformed or tampered bytes (`C8`).
+/// Pre-mount failures report `seq == 0`; mounted-archive verification failures assign a
+/// strictly increasing `seq >= 1` that advances even under OOM so dropped records leave an
+/// observable sequence gap (`fos-gmu0o.19`, plan §7.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootfsEvidenceRecord {
+    pub seq: u64,
     pub error: BootfsError,
     pub entry_index: u32,
     pub page_index: u32,
     pub observed_digest_prefix: u64,
     pub expected_digest_prefix: u64,
+}
+
+/// Count of bootfs verification-failure evidence records lost under memory exhaustion, grouped
+/// by failure kind (`fos-gmu0o.19`, plan §7.10).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootfsEvidenceLostCounts {
+    pub file_hash_mismatch: u64,
+    pub page_hash_mismatch: u64,
+    pub trailing_padding_nonzero: u64,
+}
+
+impl BootfsEvidenceLostCounts {
+    pub const fn total(&self) -> u64 {
+        self.file_hash_mismatch + self.page_hash_mismatch + self.trailing_padding_nonzero
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootfsEvidenceKind {
+    FileHashMismatch,
+    PageHashMismatch,
+    TrailingPaddingNonZero,
 }
 
 fn digest_prefix(d: &[u8; BLAKE3_OUT_LEN]) -> u64 {
@@ -632,6 +658,8 @@ pub struct BootfsArchive {
     entries: FallibleVec<ParsedEntry>,
     page_hashes: FallibleVec<[u8; BLAKE3_OUT_LEN]>,
     evidence: FallibleVec<BootfsEvidenceRecord>,
+    next_evidence_seq: u64,
+    lost_evidence: BootfsEvidenceLostCounts,
 }
 
 fn read_u16(b: &[u8], off: usize) -> Option<u16> {
@@ -665,6 +693,7 @@ impl BootfsArchive {
             (
                 error,
                 BootfsEvidenceRecord {
+                    seq: 0,
                     error,
                     entry_index: entry,
                     page_index: page,
@@ -854,6 +883,8 @@ impl BootfsArchive {
             entries,
             page_hashes,
             evidence: FallibleVec::new(),
+            next_evidence_seq: 1,
+            lost_evidence: BootfsEvidenceLostCounts::default(),
         })
     }
 
@@ -877,6 +908,75 @@ impl BootfsArchive {
         self.evidence.as_slice()
     }
 
+    /// Next monotonic failure-evidence sequence number; advances even when OOM drops a record so
+    /// gaps remain visible (`fos-gmu0o.19`, plan §7.10).
+    pub const fn next_evidence_seq(&self) -> u64 {
+        self.next_evidence_seq
+    }
+
+    /// Count of failure-evidence records lost under memory exhaustion, grouped by kind.
+    pub const fn lost_evidence_counts(&self) -> BootfsEvidenceLostCounts {
+        self.lost_evidence
+    }
+
+    /// Pre-reserve evidence slots before verifying pages under a tight memory budget.
+    pub fn try_reserve_evidence(
+        &mut self,
+        additional: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), BootfsError> {
+        self.evidence
+            .try_reserve(additional, budget)
+            .map_err(|_| BootfsError::OutOfMemory)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_evidence(
+        &mut self,
+        kind: BootfsEvidenceKind,
+        error: BootfsError,
+        entry_index: u32,
+        page_index: u32,
+        observed_digest_prefix: u64,
+        expected_digest_prefix: u64,
+        budget: &mut AllocBudget,
+    ) {
+        let seq = self.next_evidence_seq;
+        self.next_evidence_seq = self.next_evidence_seq.saturating_add(1);
+        if self
+            .evidence
+            .try_push(
+                BootfsEvidenceRecord {
+                    seq,
+                    error,
+                    entry_index,
+                    page_index,
+                    observed_digest_prefix,
+                    expected_digest_prefix,
+                },
+                budget,
+            )
+            .is_err()
+        {
+            match kind {
+                BootfsEvidenceKind::FileHashMismatch => {
+                    self.lost_evidence.file_hash_mismatch =
+                        self.lost_evidence.file_hash_mismatch.saturating_add(1);
+                }
+                BootfsEvidenceKind::PageHashMismatch => {
+                    self.lost_evidence.page_hash_mismatch =
+                        self.lost_evidence.page_hash_mismatch.saturating_add(1);
+                }
+                BootfsEvidenceKind::TrailingPaddingNonZero => {
+                    self.lost_evidence.trailing_padding_nonzero = self
+                        .lost_evidence
+                        .trailing_padding_nonzero
+                        .saturating_add(1);
+                }
+            }
+        }
+    }
+
     /// Open a sealed file by path: verifies the entry's page-hash slice matches `entry.file_hash`
     /// BEFORE returning the `SealedBootfsObject` (`§18.3`).
     pub fn open_sealed(
@@ -889,35 +989,45 @@ impl BootfsArchive {
             .as_slice()
             .binary_search_by(|e| e.path.as_slice().cmp(path.as_bytes()))
             .map_err(|_| BootfsError::FileNotFound)?;
-        let e = &self.entries.as_slice()[pos];
-        let start = e.hash_start as usize;
-        let end = start + (e.page_count as usize);
-        let computed = compute_file_hash(&self.page_hashes.as_slice()[start..end]);
-        if !ct_eq_32(&computed, &e.file_hash) {
-            let _ = self.evidence.try_push(
-                BootfsEvidenceRecord {
-                    error: BootfsError::FileHashMismatch,
-                    entry_index: pos as u32,
-                    page_index: 0,
-                    observed_digest_prefix: digest_prefix(&computed),
-                    expected_digest_prefix: digest_prefix(&e.file_hash),
-                },
+        let (entry_mode, body_offset, body_len, page_count, expected_hash, computed) = {
+            let e = &self.entries.as_slice()[pos];
+            let start = e.hash_start as usize;
+            let end = start + (e.page_count as usize);
+            let computed = compute_file_hash(&self.page_hashes.as_slice()[start..end]);
+            (
+                e.mode,
+                e.body_offset,
+                e.body_len,
+                e.page_count,
+                e.file_hash,
+                computed,
+            )
+        };
+        if !ct_eq_32(&computed, &expected_hash) {
+            self.record_evidence(
+                BootfsEvidenceKind::FileHashMismatch,
+                BootfsError::FileHashMismatch,
+                pos as u32,
+                0,
+                digest_prefix(&computed),
+                digest_prefix(&expected_hash),
                 budget,
             );
             return Err(BootfsError::FileHashMismatch);
         }
         Ok(SealedBootfsObject {
             entry_index: pos as u32,
-            mode: e.mode,
-            body_offset: e.body_offset,
-            body_len: e.body_len,
-            page_count: e.page_count,
-            file_hash: e.file_hash,
+            mode: entry_mode,
+            body_offset,
+            body_len,
+            page_count,
+            file_hash: expected_hash,
         })
     }
 
     /// Lazy per-page BLAKE3 verification on fault-in OR evicted-page block reread (`fos-omq9`, `§18.3`).
-    /// Never exposes bytes on mismatch; records failure evidence!
+    /// Never exposes bytes on mismatch; records failure evidence or advances the lost-evidence
+    /// counter and sequence number under OOM (`fos-gmu0o.19`)!
     pub fn verify_and_fault_page<'a>(
         &mut self,
         obj: &SealedBootfsObject,
@@ -925,49 +1035,52 @@ impl BootfsArchive {
         page_bytes: &'a [u8; BOOTFS_PAGE_SIZE],
         budget: &mut AllocBudget,
     ) -> Result<&'a [u8], BootfsError> {
-        let e = self
-            .entries
-            .as_slice()
-            .get(obj.entry_index as usize)
-            .ok_or(BootfsError::FileNotFound)?;
-        if e.file_hash != obj.file_hash
-            || e.body_offset != obj.body_offset
-            || e.body_len != obj.body_len
-            || e.page_count != obj.page_count
-            || e.mode != obj.mode
-        {
-            return Err(BootfsError::FileNotFound);
-        }
-        if page_index >= e.page_count {
-            return Err(BootfsError::PageOutOfRange);
-        }
-        let expected = self.page_hashes.as_slice()[(e.hash_start + page_index) as usize];
+        let (expected, body_len) = {
+            let e = self
+                .entries
+                .as_slice()
+                .get(obj.entry_index as usize)
+                .ok_or(BootfsError::FileNotFound)?;
+            if e.file_hash != obj.file_hash
+                || e.body_offset != obj.body_offset
+                || e.body_len != obj.body_len
+                || e.page_count != obj.page_count
+                || e.mode != obj.mode
+            {
+                return Err(BootfsError::FileNotFound);
+            }
+            if page_index >= e.page_count {
+                return Err(BootfsError::PageOutOfRange);
+            }
+            (
+                self.page_hashes.as_slice()[(e.hash_start + page_index) as usize],
+                e.body_len,
+            )
+        };
         let actual = blake3_hash(page_bytes);
         if !ct_eq_32(&actual, &expected) {
-            let _ = self.evidence.try_push(
-                BootfsEvidenceRecord {
-                    error: BootfsError::PageHashMismatch,
-                    entry_index: obj.entry_index,
-                    page_index,
-                    observed_digest_prefix: digest_prefix(&actual),
-                    expected_digest_prefix: digest_prefix(&expected),
-                },
+            self.record_evidence(
+                BootfsEvidenceKind::PageHashMismatch,
+                BootfsError::PageHashMismatch,
+                obj.entry_index,
+                page_index,
+                digest_prefix(&actual),
+                digest_prefix(&expected),
                 budget,
             );
             return Err(BootfsError::PageHashMismatch);
         }
-        let valid_len = ((e.body_len as usize)
+        let valid_len = ((body_len as usize)
             .saturating_sub((page_index as usize) * BOOTFS_PAGE_SIZE))
         .min(BOOTFS_PAGE_SIZE);
         if page_bytes[valid_len..].iter().any(|&b| b != 0) {
-            let _ = self.evidence.try_push(
-                BootfsEvidenceRecord {
-                    error: BootfsError::PageHashMismatch,
-                    entry_index: obj.entry_index,
-                    page_index,
-                    observed_digest_prefix: digest_prefix(&actual),
-                    expected_digest_prefix: digest_prefix(&expected),
-                },
+            self.record_evidence(
+                BootfsEvidenceKind::TrailingPaddingNonZero,
+                BootfsError::PageHashMismatch,
+                obj.entry_index,
+                page_index,
+                digest_prefix(&actual),
+                digest_prefix(&expected),
                 budget,
             );
             return Err(BootfsError::PageHashMismatch);
@@ -1005,11 +1118,11 @@ impl BootfsArchive {
             .ok_or(BootfsError::MalformedOffset)?;
         let mut page = [0u8; BOOTFS_PAGE_SIZE];
         page.copy_from_slice(slice);
-        let _ = self.verify_and_fault_page(obj, page_index, &page, budget)?;
+        let _verified = self.verify_and_fault_page(obj, page_index, &page, budget)?;
         Ok(page)
     }
 
-    /// Independent W^X & table monotonicity audit (`STO.02` acceptance criterion).
+    /// Independent W^X, table monotonicity, and evidence-accounting audit (`STO.02`, `fos-gmu0o.19`).
     pub fn verify_wx_audit(&self) -> Result<(), BootfsError> {
         for e in self.entries.as_slice() {
             if (e.mode & MODE_WRITE) != 0 || (e.mode & (MODE_READ | MODE_EXEC)) == 0 {
@@ -1018,6 +1131,21 @@ impl BootfsArchive {
             if !e.body_offset.is_multiple_of(BOOTFS_PAGE_SIZE as u64) {
                 return Err(BootfsError::InvariantViolation("unaligned bootfs body"));
             }
+        }
+        let mut prev_seq = 0u64;
+        for ev in self.evidence.as_slice() {
+            if ev.seq <= prev_seq || ev.seq >= self.next_evidence_seq {
+                return Err(BootfsError::InvariantViolation(
+                    "bootfs evidence sequence numbers are non-monotonic or out of bounds",
+                ));
+            }
+            prev_seq = ev.seq;
+        }
+        let accounted = (self.evidence.len() as u64).saturating_add(self.lost_evidence.total());
+        if accounted != self.next_evidence_seq.saturating_sub(1) {
+            return Err(BootfsError::InvariantViolation(
+                "bootfs evidence records plus lost counters do not match sequence counter",
+            ));
         }
         Ok(())
     }

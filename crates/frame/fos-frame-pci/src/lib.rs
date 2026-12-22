@@ -38,6 +38,7 @@
 //! the console.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod nvme;
 
@@ -1763,6 +1764,10 @@ impl<P: Port> LentNvme<P> {
                         ecam,
                         port: &mut self.port,
                     };
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "clearing bus-master bit on previously enabled bridges while returning bridge-enable error"
+                    )]
                     let _ = set_command(&mut rollback_cfg, *prior, COMMAND_BUS_MASTER, false);
                 }
                 return Err(err);

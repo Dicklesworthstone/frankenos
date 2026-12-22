@@ -14,6 +14,7 @@
 //! no counter with the operations they check.
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -733,7 +734,10 @@ impl Vm {
             if let Ok(region) = self.region_mut(m.region)
                 && let Some(at) = region.list.as_slice().iter().position(|&x| x == id)
             {
-                let _ = region.list.try_swap_remove(at);
+                let _removed = region
+                    .list
+                    .try_swap_remove(at)
+                    .expect("region mapping index returned by position() is in bounds");
             }
             if !self.seeded(Seed::ForgetReverseUnlink) {
                 self.reverse_remove(m.object, id);
@@ -1123,7 +1127,9 @@ impl Vm {
                 origin_gen: generation,
             };
             if let Err(e) = self.reverse_insert(handle.object, rev_entry, alloc) {
-                let _ = self.region_mut(req.region).map(|r| r.list.pop());
+                if let Ok(r) = self.region_mut(req.region) {
+                    let _ = r.list.pop();
+                }
                 self.mappings.pop();
                 self.unsplit_all(&splits);
                 return Err(e);
@@ -1366,7 +1372,9 @@ impl Vm {
                     origin_gen: m.origin_gen,
                 };
                 if let Err(err) = self.reverse_insert(m.object, rev_entry, alloc) {
-                    let _ = self.region_mut(m.region).map(|r| r.list.pop());
+                    if let Ok(r) = self.region_mut(m.region) {
+                        let _ = r.list.pop();
+                    }
                     self.mappings.pop();
                     self.unsplit_all(&splits);
                     return Err(err);

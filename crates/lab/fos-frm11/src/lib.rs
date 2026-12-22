@@ -6,6 +6,7 @@
 //! - §6.10 `fos-frame-simd` scalar references (CRC32C, Internet checksum), known-answer
 //!   vectors, boot self-test, mismatch fallback to scalar, and separate supported/executed reporting.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

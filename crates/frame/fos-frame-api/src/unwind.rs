@@ -550,6 +550,10 @@ impl ComponentPivot {
             }
             self.frames[self.depth - 1] = None;
             self.depth -= 1;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "retiring abandoned component stack during fault unwind; pool state already bounded"
+            )]
             let _ = pool.mark_retired(frame.stack);
             abandoned_activations += 1;
             last_continuation = frame.core_continuation;

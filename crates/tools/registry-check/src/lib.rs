@@ -1,5 +1,6 @@
 //! GOV.02 checks on normalized rows, before any gate can use them as evidence.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod boot_inventory;
 pub mod json;

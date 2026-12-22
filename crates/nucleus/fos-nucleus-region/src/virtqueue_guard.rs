@@ -382,7 +382,13 @@ pub struct VirtqueueGuard {
     buffers: FallibleVec<PinnedBufferHandle>,
     live_descs: FallibleVec<LiveDescriptor>,
     gpu_pins: FallibleVec<GpuResourcePin>,
+    /// Refusal records emitted on failed descriptor/window/ring validations (`fos-gmu0o.19`).
     refusals: FallibleVec<GuardRefusal>,
+    /// Next monotonic refusal sequence number; advances even under OOM so dropped refusals
+    /// leave an observable sequence gap (`fos-gmu0o.19`, plan §7.10).
+    next_refusal_seq: u64,
+    /// Number of refusal records lost under memory exhaustion (`fos-gmu0o.19`, plan §7.10).
+    lost_refusals: u64,
 }
 
 fn page_aligned_span(addr: u64, len: u64, granule: u64) -> Option<(u64, u64)> {
@@ -472,6 +478,8 @@ impl VirtqueueGuard {
             live_descs: FallibleVec::new(),
             gpu_pins: FallibleVec::new(),
             refusals: FallibleVec::new(),
+            next_refusal_seq: 1,
+            lost_refusals: 0,
         })
     }
 
@@ -623,6 +631,17 @@ impl VirtqueueGuard {
         self.refusals.as_slice()
     }
 
+    /// Next monotonic refusal sequence number; advances even under OOM so dropped records leave
+    /// an observable gap (`fos-gmu0o.19`).
+    pub const fn next_refusal_seq(&self) -> u64 {
+        self.next_refusal_seq
+    }
+
+    /// Number of refusal records lost under memory exhaustion (`fos-gmu0o.19`).
+    pub const fn lost_refusals(&self) -> u64 {
+        self.lost_refusals
+    }
+
     pub fn live_descriptors(&self) -> &[LiveDescriptor] {
         self.live_descs.as_slice()
     }
@@ -735,10 +754,15 @@ impl VirtqueueGuard {
     }
 
     fn record_refusal(&mut self, error: GuardError, detail: u64, budget: &mut AllocBudget) {
-        let seq = (self.refusals.len() as u64) + 1;
-        let _ = self
+        let seq = self.next_refusal_seq;
+        self.next_refusal_seq = self.next_refusal_seq.saturating_add(1);
+        if self
             .refusals
-            .try_push(GuardRefusal { seq, error, detail }, budget);
+            .try_push(GuardRefusal { seq, error, detail }, budget)
+            .is_err()
+        {
+            self.lost_refusals = self.lost_refusals.saturating_add(1);
+        }
     }
 
     /// `fos-7r5m`: Validate a proposed driver MMIO register window against MSI-X table & PBA
@@ -1615,7 +1639,10 @@ impl VirtqueueGuard {
             }
         };
         let hid = self.gpu_pins.as_slice()[pos].buf_handle;
-        let _ = self.gpu_pins.try_swap_remove(pos);
+        let _removed = self
+            .gpu_pins
+            .try_swap_remove(pos)
+            .expect("gpu_pins index returned by position() is in bounds");
         if let Some(bpos) = self
             .buffers
             .as_slice()

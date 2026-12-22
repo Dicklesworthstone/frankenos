@@ -9,6 +9,7 @@
 //! never holds two queue locks (`docs/spec/locking.md`, DEC-19).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
@@ -733,7 +734,10 @@ impl CpuRunQueue {
 
     fn remove_thread(&mut self, tid: ThreadId) -> bool {
         if let Some(pos) = self.local_threads.as_slice().iter().position(|&t| t == tid) {
-            let _ = self.local_threads.try_swap_remove(pos);
+            let _removed = self
+                .local_threads
+                .try_swap_remove(pos)
+                .expect("local_threads index returned by position() is in bounds");
             true
         } else {
             false
@@ -999,9 +1003,9 @@ impl<'r> Scheduler<'r> {
             rq.lock_state
                 .acquire(LockClass::RunQueue(spec.initial_cpu), budget, hook)?;
             let push_res = rq.local_threads.try_push(spec.id, budget);
-            let _ = rq
-                .lock_state
-                .release(LockClass::RunQueue(spec.initial_cpu), hook);
+            rq.lock_state
+                .release(LockClass::RunQueue(spec.initial_cpu), hook)
+                .expect("run-queue lock just acquired must release cleanly");
             push_res?;
         }
 
@@ -1100,7 +1104,9 @@ impl<'r> Scheduler<'r> {
                 rq.idle = true;
                 rq.slice_deadline_ns = None;
             }
-            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
+            rq.lock_state
+                .release(LockClass::RunQueue(cpu), hook)
+                .expect("run-queue lock just acquired must release cleanly");
             cur.ok_or(SchedError::WrongState)?
         };
         let (group_id, held_slot) = {
@@ -1168,7 +1174,9 @@ impl<'r> Scheduler<'r> {
                 rq.idle = true;
                 rq.slice_deadline_ns = None;
             }
-            let _ = rq.lock_state.release(LockClass::RunQueue(cpu), hook);
+            rq.lock_state
+                .release(LockClass::RunQueue(cpu), hook)
+                .expect("run-queue lock just acquired must release cleanly");
             cur.ok_or(SchedError::WrongState)?
         };
         let (group_id, held_slot) = {
@@ -1941,7 +1949,9 @@ impl<'r> Scheduler<'r> {
         let second = rq
             .lock_state
             .acquire(LockClass::RunQueue(cpu_b), budget, hook);
-        let _ = rq.lock_state.release(LockClass::RunQueue(cpu_a), hook);
+        rq.lock_state
+            .release(LockClass::RunQueue(cpu_a), hook)
+            .expect("first run-queue lock just acquired must release cleanly");
         second.map_err(SchedError::from)
     }
 

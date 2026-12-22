@@ -38,6 +38,10 @@ impl Drop for Turn<'_, '_> {
     fn drop(&mut self) {
         if let Some((model, id)) = self.ticket.take() {
             // Never panic while unwinding. The terminal record retains the fault.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop during unwind cannot propagate errors; model terminal record retains the fault"
+            )]
             let _ = model.borrow_mut().step(Op::AbandonService(id));
         }
     }

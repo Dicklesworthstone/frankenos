@@ -28,6 +28,10 @@ impl Steps {
         let mut out = format!("{{\"check\":{:?},\"steps\":[", self.check);
         for (i, (step, observed)) in self.steps.iter().enumerate() {
             let sep = if i == 0 { "" } else { "," };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write for String is infallible"
+            )]
             let _ = write!(out, "{sep}[{step:?},{observed:?}]");
         }
         out.push_str("]}");

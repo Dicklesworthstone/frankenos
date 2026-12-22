@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::io::{self, Write};
 use std::path::Path;

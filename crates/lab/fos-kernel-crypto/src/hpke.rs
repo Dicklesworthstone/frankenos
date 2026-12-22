@@ -103,7 +103,8 @@ pub fn derive_key_pair(ikm: &[u8]) -> Result<([u8; N_SK], [u8; N_PK]), HpkeError
     }
     let mut dkp_prk = labeled_extract(&KEM_SUITE_ID, b"", b"dkp_prk", ikm);
     let mut sk = [0u8; N_SK];
-    let _ = labeled_expand(&KEM_SUITE_ID, &dkp_prk, b"sk", &[], &mut sk);
+    labeled_expand(&KEM_SUITE_ID, &dkp_prk, b"sk", &[], &mut sk)
+        .expect("RFC 9180 N_SK fits within HKDF-SHA256 output bound");
     wipe_bytes(&mut dkp_prk);
     let pk = x25519::public_key(&sk);
     Ok((sk, pk))
@@ -112,13 +113,14 @@ pub fn derive_key_pair(ikm: &[u8]) -> Result<([u8; N_SK], [u8; N_PK]), HpkeError
 fn extract_and_expand(dh: &[u8; 32], enc: &[u8; N_ENC], pk_r: &[u8; N_PK]) -> [u8; N_SECRET] {
     let mut eae_prk = labeled_extract(&KEM_SUITE_ID, b"", b"eae_prk", dh);
     let mut shared_secret = [0u8; N_SECRET];
-    let _ = labeled_expand(
+    labeled_expand(
         &KEM_SUITE_ID,
         &eae_prk,
         b"shared_secret",
         &[enc, pk_r],
         &mut shared_secret,
-    );
+    )
+    .expect("RFC 9180 N_SECRET fits within HKDF-SHA256 output bound");
     wipe_bytes(&mut eae_prk);
     shared_secret
 }
@@ -141,23 +143,26 @@ fn key_schedule_base(shared_secret: &[u8; N_SECRET], info: &[u8]) -> KeySchedule
     let mut secret = labeled_extract(&HPKE_SUITE_ID, shared_secret, b"secret", b"");
 
     let mut key = [0u8; N_K];
-    let _ = labeled_expand(&HPKE_SUITE_ID, &secret, b"key", &[&ks_ctx], &mut key);
+    labeled_expand(&HPKE_SUITE_ID, &secret, b"key", &[&ks_ctx], &mut key)
+        .expect("RFC 9180 N_K fits within HKDF-SHA256 output bound");
     let mut base_nonce = [0u8; N_N];
-    let _ = labeled_expand(
+    labeled_expand(
         &HPKE_SUITE_ID,
         &secret,
         b"base_nonce",
         &[&ks_ctx],
         &mut base_nonce,
-    );
+    )
+    .expect("RFC 9180 N_N fits within HKDF-SHA256 output bound");
     let mut exporter_secret = [0u8; N_SECRET];
-    let _ = labeled_expand(
+    labeled_expand(
         &HPKE_SUITE_ID,
         &secret,
         b"exp",
         &[&ks_ctx],
         &mut exporter_secret,
-    );
+    )
+    .expect("RFC 9180 N_SECRET fits within HKDF-SHA256 output bound");
 
     wipe_bytes(&mut secret);
     wipe_bytes(&mut ks_ctx);

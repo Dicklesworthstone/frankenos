@@ -1,5 +1,6 @@
 //! `fos-simdev` CLI entrypoint (`LAB.03` G0: `fos-e26jf`, `fos-8x4`, `fos-f7f`, `fos-beg`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use fos_simdev::devices_g1::{
     NetScenarioPlan, NetScenarioReport, StorageScenarioPlan, StorageScenarioReport,

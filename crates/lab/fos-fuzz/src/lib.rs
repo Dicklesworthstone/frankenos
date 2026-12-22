@@ -1,5 +1,6 @@
 //! Deterministic `LAB.09` G0 loader & handle fuzzer, minimizer, and corpus replay crate.
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod boot_info;
 pub mod frm04;

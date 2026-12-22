@@ -126,11 +126,10 @@ impl Vm {
                         }
                         match prev_trans {
                             Some(t) => {
-                                let _ = self.translations.try_insert(
-                                    (space.0, page),
-                                    t,
-                                    &mut AllocBudget::unlimited(),
-                                );
+                                let _prev = self
+                                    .translations
+                                    .try_insert((space.0, page), t, &mut AllocBudget::unlimited())
+                                    .expect("restoring existing translation key under unlimited budget");
                             }
                             None => {
                                 self.translations.remove(&(space.0, page));
@@ -186,9 +185,10 @@ impl Vm {
         let prev_trans = self.translations.get(&(space.0, page)).copied();
         let restore_trans = |vm: &mut Self| match prev_trans {
             Some(t) => {
-                let _ =
-                    vm.translations
-                        .try_insert((space.0, page), t, &mut AllocBudget::unlimited());
+                let _prev = vm
+                    .translations
+                    .try_insert((space.0, page), t, &mut AllocBudget::unlimited())
+                    .expect("restoring existing translation key under unlimited budget");
             }
             None => {
                 vm.translations.remove(&(space.0, page));
@@ -302,9 +302,10 @@ impl Vm {
                     alloc,
                 )
             {
-                let _ = self
+                let _prev = self
                     .committed
-                    .try_insert(key, old_frame, &mut AllocBudget::unlimited());
+                    .try_insert(key, old_frame, &mut AllocBudget::unlimited())
+                    .expect("restoring existing committed frame key under unlimited budget");
                 restore_trans(self);
                 self.frames.remove(&new_frame);
                 return Err(e);

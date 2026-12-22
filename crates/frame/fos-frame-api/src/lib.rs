@@ -34,6 +34,7 @@
 //!   table parser/walker (`fos-c288`).
 #![no_std]
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod acpi;
 pub mod mm;

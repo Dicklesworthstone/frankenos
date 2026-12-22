@@ -1,5 +1,6 @@
 //! Runnable CLI harness for `NUC.02` (`fos-yvfi6`, `fos-vn5h`, `fos-wcev`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use std::env;
 use std::process::ExitCode;
@@ -433,6 +434,10 @@ fn cmd_permit_matrix() -> Result<(), String> {
                 5 => RegionOp::AdvanceTo(10),
                 _ => unreachable!(),
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "randomized permit-matrix exercises both accepted and refused RegionOps before checking verify_invariants"
+            )]
             let _ = rt.step(op, &mut budget);
             rt.verify_invariants()
                 .map_err(|v| format!("matrix invariant violation: {v:?}"))?;
@@ -6566,6 +6571,58 @@ fn cmd_sto02(case_id: &str) -> Result<(), String> {
             );
             Ok(())
         }
+        "fos-gmu0o-19-sto02-oom-evidence-gap-and-hash-refusal" => {
+            let built = build_bootfs(&order_a, &mut alloc).map_err(|e| format!("{e:?}"))?;
+            let mut archive =
+                BootfsArchive::mount(built.image.as_slice(), Some(built.root_digest), &mut alloc)
+                    .map_err(|(e, _)| format!("{e:?}"))?;
+            let obj = archive
+                .open_sealed("/sbin/blockd", &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            let mut bad_page = archive
+                .fault_page_from_image(&obj, 1, built.image.as_slice(), &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            bad_page[64] ^= 0x55;
+
+            // Exhaust allocation budget at the evidence push: mismatch MUST STILL refuse,
+            // raise the lost-evidence counter, and advance next_evidence_seq!
+            let mut oom = AllocBudget::fail_on(1);
+            if archive.verify_and_fault_page(&obj, 1, &bad_page, &mut oom)
+                != Err(BootfsError::PageHashMismatch)
+            {
+                return Err("tampered page was not refused under exhausted budget".into());
+            }
+            if !archive.evidence().is_empty()
+                || archive.lost_evidence_counts().page_hash_mismatch != 1
+                || archive.next_evidence_seq() != 2
+            {
+                return Err(format!(
+                    "expected lost page_hash_mismatch=1 and next_seq=2, got lost={:?} next={}",
+                    archive.lost_evidence_counts(),
+                    archive.next_evidence_seq()
+                ));
+            }
+            // Restore memory and trigger a second mismatch -> recorded entry MUST show seq==2 gap!
+            if archive.verify_and_fault_page(&obj, 1, &bad_page, &mut alloc)
+                != Err(BootfsError::PageHashMismatch)
+            {
+                return Err("second tampered page was not refused".into());
+            }
+            if archive.evidence().len() != 1 || archive.evidence()[0].seq != 2 {
+                return Err(format!(
+                    "expected seq==2 gap after 1 dropped evidence record, got {:?}",
+                    archive.evidence()
+                ));
+            }
+            archive.verify_wx_audit().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.19\",\"case\":\"{case_id}\",\"oom_refused\":true,\"lost_page_hash\":{},\"recovered_seq\":{},\"next_seq\":{}}}",
+                archive.lost_evidence_counts().page_hash_mismatch,
+                archive.evidence()[0].seq,
+                archive.next_evidence_seq()
+            );
+            Ok(())
+        }
         other => Err(format!("unknown sto02 case `{other}`")),
     }
 }
@@ -7473,6 +7530,94 @@ fn cmd_sec04(case_id: &str) -> Result<(), String> {
             );
             Ok(())
         }
+        "fos-gmu0o-19-sec04-oom-audit-gap-and-refusal-preservation" => {
+            let mut eng = LabelPolicyEngine::new(11);
+            let pub_lbl = InfoLabel::new(CAT_PUBLIC, Integrity::Agent, TAINT_NONE);
+            let wide_clear = Clearance {
+                max_conf: CAT_REPO_FIRST_PARTY | CAT_SECRET_CRED,
+                min_integrity: Integrity::Untrusted,
+                allowed_taint: TAINT_EXTERNAL_TEXT,
+            };
+            let narrow_clear = Clearance {
+                max_conf: CAT_PUBLIC,
+                min_integrity: Integrity::Agent,
+                allowed_taint: TAINT_NONE,
+            };
+            eng.add_node(1, pub_lbl, wide_clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            eng.add_node(2, pub_lbl, narrow_clear, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            eng.add_sink(
+                SinkPolicy {
+                    sink_id: 20,
+                    max_conf: CAT_PUBLIC,
+                    min_integrity: Integrity::Agent,
+                    forbidden_taint: TAINT_EXTERNAL_TEXT,
+                    allows_endorsement: false,
+                },
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+            // Exhaust budget at every label decision (allowed & refused):
+            // 1. Refused clearance propagation under OOM -> still refuses, bumps refused_propagation + seq!
+            let secret = InfoLabel::new(CAT_SECRET_CRED, Integrity::Operator, TAINT_NONE);
+            if eng.private_read_and_propagate(2, secret, &mut AllocBudget::fail_on(1))
+                != Err(LabelError::FlowDeniedByClearance)
+            {
+                return Err("clearance violation did not refuse under OOM".into());
+            }
+            // 2. Allowed propagation under OOM -> raises label, bumps allowed_propagation + seq!
+            let _rep = eng
+                .private_read_and_propagate(1, secret, &mut AllocBudget::fail_on(1))
+                .map_err(|e| format!("{e:?}"))?;
+            // 3. Refused sink under OOM -> still denies confidentiality, 0 outputs, bumps refused_sink + seq!
+            if eng.evaluate_sink(1, 20, 0x1234, None, &mut AllocBudget::fail_on(1))
+                != Err(LabelError::SinkDeniedConfidentiality)
+                || eng.sink_outputs_emitted() != 0
+            {
+                return Err("confidentiality sink refusal did not hold under OOM".into());
+            }
+            // 4. Allowed sink under OOM -> fails closed with OutOfMemory, 0 outputs, bumps refused_sink + seq!
+            if eng.evaluate_sink(2, 20, 0x5678, None, &mut AllocBudget::fail_on(1))
+                != Err(LabelError::OutOfMemory)
+                || eng.sink_outputs_emitted() != 0
+            {
+                return Err("allowed sink did not fail closed under audit OOM".into());
+            }
+            let lost = eng.lost_audit_counts();
+            if lost.refused_propagation != 1
+                || lost.allowed_propagation != 1
+                || lost.refused_sink != 2
+                || lost.total() != 4
+                || eng.next_audit_seq() != 5
+            {
+                return Err(format!(
+                    "unexpected OOM lost counts {lost:?} / next_seq={}",
+                    eng.next_audit_seq()
+                ));
+            }
+            // 5. Restore budget -> allowed sink succeeds and its record seq == 5 exposes the 4-record gap!
+            eng.evaluate_sink(2, 20, 0x5678, None, &mut alloc)
+                .map_err(|e| format!("{e:?}"))?;
+            if eng.sink_outputs_emitted() != 1
+                || eng.audit_log().len() != 1
+                || eng.audit_log()[0].seq != 5
+            {
+                return Err(format!(
+                    "expected recovered seq==5 after 4 lost decisions, got {:?}",
+                    eng.audit_log()
+                ));
+            }
+            eng.verify_invariants().map_err(|e| format!("{e:?}"))?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.19\",\"case\":\"{case_id}\",\"refusals_preserved\":true,\"oom_allowed_sink_failed_closed\":true,\"lost_total\":{},\"recovered_seq\":{},\"next_seq\":{}}}",
+                lost.total(),
+                eng.audit_log()[0].seq,
+                eng.next_audit_seq()
+            );
+            Ok(())
+        }
         other => Err(format!("unknown sec04 case `{other}`")),
     }
 }
@@ -7907,7 +8052,9 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
                 return Err("pinned truncated frame was not fenced and quarantined".into());
             }
             // Even under reclaim pressure, pinned quarantined frame MUST NOT be reused!
-            let _ = pc.reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1));
+            let _reclaim_rep = pc
+                .reclaim_under_pressure_zero_alloc(8, &mut AllocBudget::fail_on(1))
+                .map_err(|e| format!("{e:?}"))?;
             if pc
                 .frame(pinned_fid)
                 .map_err(|e| format!("{e:?}"))?
@@ -12257,6 +12404,10 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             let fd_reused_exact = r2 == r1;
             // Write to OLD w1 (or close old w1) -> epoll MUST report ZERO events on reused fd r2!
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "writing to closed pipe write-end intentionally probes EPIPE / zero stale epoll wake"
+            )]
             let _ = rt.pipe_write(pid, w1, b"OLD_DATA");
             let ready = rt
                 .epoll_wait(pid, ep, &mut alloc)
@@ -14934,6 +15085,10 @@ fn fb_sha256_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for word in h {
         use std::fmt::Write as _;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write for String is infallible"
+        )]
         let _ = write!(out, "{word:08x}");
     }
     out
@@ -14951,6 +15106,10 @@ fn fb_json_escape(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
                 use std::fmt::Write as _;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "fmt::Write for String is infallible"
+                )]
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
