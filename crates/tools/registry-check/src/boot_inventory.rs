@@ -678,7 +678,7 @@ fn infer_suspected_owner_from_idents<'a>(
     name: &str,
     body_idents: impl Iterator<Item = &'a str>,
 ) -> Option<String> {
-    let check = |raw: &str| -> Option<&'static str> {
+    let check_specific = |raw: &str| -> Option<&'static str> {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("ext4")
             || lower.contains("fs_proto")
@@ -712,7 +712,7 @@ fn infer_suspected_owner_from_idents<'a>(
         if lower.contains("witness") || lower.contains("audit_area") {
             return Some("witnessd");
         }
-        if lower.contains("warden") || lower.contains("policy") {
+        if lower.contains("warden") {
             return Some("wardend");
         }
         if lower.contains("atlas") {
@@ -732,13 +732,20 @@ fn infer_suspected_owner_from_idents<'a>(
         None
     };
 
-    if let Some(o) = check(name) {
+    if let Some(o) = check_specific(name) {
         return Some(o.to_owned());
     }
+    let mut saw_generic_policy = name.to_ascii_lowercase().contains("policy");
     for ident in body_idents {
-        if let Some(o) = check(ident) {
+        if let Some(o) = check_specific(ident) {
             return Some(o.to_owned());
         }
+        if !saw_generic_policy && ident.to_ascii_lowercase().contains("policy") {
+            saw_generic_policy = true;
+        }
+    }
+    if saw_generic_policy {
+        return Some("wardend".to_owned());
     }
     None
 }
