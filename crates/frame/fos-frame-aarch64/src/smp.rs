@@ -12,8 +12,9 @@ pub use fos_frame_api::smp::{SmpReport, slot};
 
 /// Other processors one boot can start.
 pub const MAX_APS: usize = MAX_CPUS - 1;
-/// Each processor's stack is one page.
-pub const STACK_SHIFT: u32 = 12;
+/// Each processor's stack is two pages. A secondary takes its exceptions on it
+/// too, and enters EL0 from it (`fos-zpsb`).
+pub const STACK_SHIFT: u32 = 13;
 pub const STACK_BYTES: u64 = 1 << STACK_SHIFT;
 /// The early tables map RAM read-write within 1–2 GiB.
 pub const STACK_BASE: u64 = 1 << 30;
@@ -44,6 +45,30 @@ pub const fn own_affinity(mpidr_el1: u64) -> u32 {
 /// drops out: bits 31:24 by the mask, bits 63:40 by the truncation.
 const fn pack(mpidr: u64) -> u32 {
     (((mpidr >> 32) << 24) | (mpidr & 0xFF_FFFF)) as u32
+}
+
+/// The GICv3 redistributor of the processor with this packed affinity, in the
+/// run of them that starts at `first`: GICR_TYPER names each one's processor,
+/// and says which is the last. `read` reads a 32-bit register. The early
+/// tables map devices below 1 GiB only.
+pub fn redistributor(first: u64, affinity: u32, read: impl Fn(u64) -> u32) -> Option<u64> {
+    let mut frame = first;
+    for _ in 0..MAX_CPUS {
+        if frame == 0 || frame >= STACK_BASE {
+            break;
+        }
+        let kind = read(frame + 0x0008);
+        if read(frame + 0x000C) == affinity {
+            return Some(frame);
+        }
+        if kind & (1 << 4) != 0 {
+            break;
+        }
+        // GICv4 adds two 64 KiB frames for virtual interrupts.
+        let frames = if kind & (1 << 1) != 0 { 4 } else { 2 };
+        frame += frames << 16;
+    }
+    None
 }
 
 /// The MPIDR that `CPU_ON` names for a packed affinity.
@@ -155,7 +180,7 @@ impl ApPlan {
         self.stacks
     }
 
-    /// One page for each listed processor, the boot processor's included.
+    /// A stack for each listed processor, the boot processor's included.
     pub const fn stack_bytes(&self) -> u64 {
         self.cpus.listed() as u64 * STACK_BYTES
     }
@@ -171,7 +196,7 @@ impl ApPlan {
             return Ok(self);
         }
         let bytes = self.stack_bytes();
-        self.stacks = allocate(self.listed(), STACK_LIMIT)
+        self.stacks = allocate((bytes / PAGE) as usize, STACK_LIMIT)
             .filter(|&base| {
                 base.is_multiple_of(PAGE)
                     && base >= STACK_BASE

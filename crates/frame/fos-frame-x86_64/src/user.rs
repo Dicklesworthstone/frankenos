@@ -10,8 +10,10 @@
 //! use `SYSRET`. `X86UserContext::validate` chooses the transfer on the
 //! trusted kernel stack before either instruction runs.
 
+use crate::paging::LOADED;
+use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::trap::{
-    AddrWidth, BAD_HANDLE_RESULT, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
+    AddrWidth, BAD_HANDLE_RESULT, DebugRegs, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
     HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
     THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext, is_user_canonical,
     linux_exit_status, linux_is_yield, loaded_call_resumes,
@@ -116,13 +118,14 @@ pub const R10: usize = 10;
 pub const R11: usize = 11;
 
 /// What a loaded program keeps across its calls besides the integer registers
-/// (`fos-lsuqz`): the x87 and SSE state as `FXSAVE64` stores it, and FS base,
-/// the thread pointer of the System V ABI.
+/// (`fos-lsuqz`): the x87 and SSE state as `FXSAVE64` stores it, FS base, the
+/// thread pointer of the System V ABI, and its watchpoints (`fos-zpsb`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct ThreadState {
     fx: [u8; 512],
     fs_base: u64,
+    watch: DebugRegs,
 }
 
 impl ThreadState {
@@ -132,7 +135,11 @@ impl ThreadState {
         let mut fx = [0; 512];
         (fx[0], fx[1]) = (0x7F, 0x03);
         (fx[24], fx[25]) = (0x80, 0x1F);
-        Self { fx, fs_base: 0 }
+        Self {
+            fx,
+            fs_base: 0,
+            watch: DebugRegs::empty(false),
+        }
     };
 
     pub fn fx_area(&mut self) -> *mut u8 {
@@ -171,11 +178,195 @@ impl ThreadState {
         }
         taken
     }
+
+    pub const fn watch(&self) -> &DebugRegs {
+        &self.watch
+    }
+
+    /// Watch the eight bytes at `addr` in one of four slots, or return false
+    /// and change nothing. Only an aligned address of the loaded program's
+    /// window is taken: a watchpoint stops the kernel's accesses too, and the
+    /// kernel makes none there while a program runs.
+    pub fn set_watch(&mut self, slot: usize, addr: u64) -> bool {
+        addr.is_multiple_of(8)
+            && LOADED.range().contains(&addr)
+            && (self.watch)
+                .set_watchpoint(slot, addr, AddrWidth::Bits48)
+                .is_ok()
+    }
+
+    /// The x87 control word and MXCSR.
+    fn control(&self) -> [u8; 6] {
+        [0, 1, 24, 25, 26, 27].map(|at: usize| self.fx[at])
+    }
 }
 
 impl Default for ThreadState {
     fn default() -> Self {
         Self::FRESH
+    }
+}
+
+/// DR7 with every watchpoint off. Bit 10 is always one.
+pub const DR7_OFF: u64 = 1 << 10;
+
+/// DR7 for `watch`: each slot in use traps reads and writes of its eight bytes.
+pub fn dr7(watch: &DebugRegs) -> u64 {
+    (0..4)
+        .filter(|slot| watch.active_mask >> slot & 1 != 0)
+        .fold(DR7_OFF, |dr7, slot| {
+            dr7 | 1 << (2 * slot) | 0b1011 << (16 + 4 * slot)
+        })
+}
+
+/// One of the two tasks that move between processors (`fos-zpsb`). It has a
+/// page of code and no memory it can write, so what it knows is in registers.
+/// They hold one sequence of numbers, [`TaskState::STEP`] apart: RAX, the
+/// registers from RDX to R13, the eight x87 registers, then XMM1 to XMM15 with
+/// two numbers each. The task checks all of them against RAX, adds one to
+/// each, and starts again. R15 holds the word that its FS base leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskState {
+    pub regs: [u64; 16],
+    pub pc: u64,
+    pub flags: u64,
+    pub thread: ThreadState,
+}
+
+impl TaskState {
+    /// The task's page, and in it the entry that reads the watched word, the
+    /// loop, and the tasks' words: the one for R15, the watched one, and the
+    /// address of the other task's watched one.
+    pub const PAGE: u64 = LOADED.base;
+    pub const LOOP: u64 = 16;
+    pub const WORDS: u64 = 2048;
+    pub const WORDS_BYTES: u64 = 64;
+    pub const WATCHED: u64 = 8;
+    pub const STEP: u64 = 0x0101_0101;
+    /// The tasks' words for R15.
+    pub const WORD: [u64; 2] = [0x7A5C_0000_0000_0001, 0x7A5C_0000_0000_0002];
+    /// Where the two sequences start: RSP, which is one of the numbers, stays a
+    /// user address.
+    const FIRST: [u64; 2] = [0x1100_0000_0000, 0x2200_0000_0000];
+    /// Round to nearest is the ABI's. The tasks round up, and down.
+    const FCW: [[u8; 2]; 2] = [[0x7F, 0x0B], [0x7F, 0x07]];
+    const MXCSR: [[u8; 2]; 2] = [[0x80, 0x5F], [0x80, 0x3F]];
+
+    pub const EMPTY: Self = Self {
+        regs: [0; 16],
+        pc: 0,
+        flags: 0,
+        thread: ThreadState::FRESH,
+    };
+
+    /// Start `task`, 0 or 1, at its loop.
+    #[inline(never)]
+    pub fn reset(&mut self, task: usize) {
+        *self = Self::EMPTY;
+        let mut value = Self::FIRST[task];
+        self.regs[RAX] = value;
+        let mut next = || {
+            value += Self::STEP;
+            value.to_le_bytes()
+        };
+        for reg in &mut self.regs[RDX..=13] {
+            *reg = u64::from_le_bytes(next());
+        }
+        self.regs[15] = Self::WORD[task];
+        self.pc = Self::PAGE + Self::LOOP;
+        self.flags = USER_RFLAGS;
+        let fx = &mut self.thread.fx;
+        fx[..2].copy_from_slice(&Self::FCW[task]);
+        fx[24..26].copy_from_slice(&Self::MXCSR[task]);
+        // Every x87 register is in use. An MMX instruction leaves ones above
+        // its 64 bits.
+        fx[4] = 0xFF;
+        for x87 in fx[32..160].as_chunks_mut::<16>().0 {
+            x87[..8].copy_from_slice(&next());
+            x87[8..10].fill(0xFF);
+        }
+        // XMM0 is the task's scratch register, as RCX and R14 are.
+        for xmm in fx[176..416].as_chunks_mut::<16>().0 {
+            xmm[..8].copy_from_slice(&next());
+            xmm[8..].copy_from_slice(&next());
+        }
+        let words = Self::words(task);
+        // Both addresses are in the window: neither is refused.
+        self.thread.set_fs_base(words);
+        self.thread.set_watch(task, words + Self::WATCHED);
+    }
+
+    /// Where the words of `task` are.
+    pub const fn words(task: usize) -> u64 {
+        Self::PAGE + Self::WORDS + task as u64 * Self::WORDS_BYTES
+    }
+
+    /// Give `task` what the other task starts with, of one kind.
+    #[inline(never)]
+    pub fn damage(&mut self, task: usize, loss: TaskLoss) {
+        let mut other = Self::EMPTY;
+        other.reset(1 - task);
+        let (to, from) = (&mut self.thread, &other.thread);
+        match loss {
+            // One register: all of them would only be another task's.
+            TaskLoss::Integer => self.regs[13] = other.regs[13],
+            TaskLoss::Vector => to.fx[176..416].copy_from_slice(&from.fx[176..416]),
+            TaskLoss::X87 => to.fx[32..160].copy_from_slice(&from.fx[32..160]),
+            TaskLoss::Control => {
+                to.fx[..2].copy_from_slice(&from.fx[..2]);
+                to.fx[24..28].copy_from_slice(&from.fx[24..28]);
+            }
+            TaskLoss::ThreadPointer => to.fs_base = from.fs_base,
+            TaskLoss::Watchpoint => to.watch = from.watch,
+            TaskLoss::Stalled | TaskLoss::Trap => {}
+        }
+    }
+
+    /// How often the task checked its registers, from an arbitrary start.
+    pub const fn count(&self) -> u64 {
+        self.regs[RAX]
+    }
+
+    /// Go on where the task stopped.
+    pub fn plan(&self) -> Option<EntryPlan> {
+        iretq_plan(self.pc, self.regs[RSP], self.regs[RAX], self.flags)
+    }
+
+    /// Read the watched word instead, which must trap.
+    pub fn watch_plan(&self) -> Option<EntryPlan> {
+        iretq_plan(Self::PAGE, self.regs[RSP], self.regs[RAX], self.flags)
+    }
+
+    /// What the end of an entry of `task` says it lost. At the end of its turn
+    /// the task keeps its registers from `trap`. `failed` is where the four
+    /// `UD2` lie that it runs into when a check fails. It reads only through
+    /// its thread pointer, so a read that faults has lost that.
+    pub fn after(&mut self, task: usize, trap: &UserTrap, failed: u64) -> Option<TaskLoss> {
+        const WATCH: u64 = fault_syndrome(1, 0);
+        const UD: u64 = fault_syndrome(6, 0);
+        const UNMAPPED_READ: u64 = fault_syndrome(14, 0b100);
+        match trap.syndrome {
+            TICK_SYNDROME => {}
+            WATCH => return Some(TaskLoss::Watchpoint),
+            UNMAPPED_READ | USER_READ_PROTECTION => return Some(TaskLoss::ThreadPointer),
+            UD => {
+                return Some(match trap.pc.wrapping_sub(failed) {
+                    0 => TaskLoss::ThreadPointer,
+                    2 => TaskLoss::Integer,
+                    4 => TaskLoss::X87,
+                    6 => TaskLoss::Vector,
+                    _ => TaskLoss::Trap,
+                });
+            }
+            _ => return Some(TaskLoss::Trap),
+        }
+        self.regs = trap.regs;
+        self.regs[RSP] = trap.sp;
+        self.pc = trap.pc;
+        self.flags = trap.status;
+        let [a, b, c, d, rest @ ..] = self.thread.control();
+        let kept = [a, b] == Self::FCW[task] && [c, d] == Self::MXCSR[task] && rest == [0; 2];
+        (!kept).then_some(TaskLoss::Control)
     }
 }
 

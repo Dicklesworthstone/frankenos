@@ -11,7 +11,8 @@ use fos_frame_api::Provenance;
 use fos_frame_api::mmu::{
     AsidSpace, CpuLifecycle, Granule, KERNEL_ONLY_ROOT, MappingFrameKind, MmuError, PROBE_NEW,
     PROBE_OLD, PageTable, PcidSpace, Perm, ProbeCpu, ProbeGate, ProbeOwner, ProbePage, ProbeReport,
-    RootId, ShootdownDomain, SplitOutcome, SubpageRead, USER_VA_LIMIT_48,
+    RootId, ShootdownDomain, SplitOutcome, SubpageRead, TaskLoss, TaskReport, TaskTurn,
+    USER_VA_LIMIT_48,
 };
 use fos_frame_api::seam::{
     BackendKind, DIGEST_LEAF_DEVICE_MMIO_4K, DIGEST_LEAF_RO_EXEC_4K, DIGEST_LEAF_RO_EXEC_16K,
@@ -642,6 +643,10 @@ enum Omit {
     Publish,
     /// The processors run what they fetched before.
     Synchronize,
+    /// A task finds the vector register as the processor has it.
+    Restore,
+    /// A task that leaves a processor takes the integer register only.
+    Save,
 }
 
 /// The probe address on a machine whose processors keep stale copies until
@@ -656,6 +661,10 @@ struct Shared {
     cached: [Option<ProbePage>; 8],
     fetched: [Option<u32>; 8],
     faults: u32,
+    /// The integer and the vector register of each processor, and as each task
+    /// left them.
+    register: [[u32; 2]; 8],
+    saved: [[u32; 2]; 2],
 }
 
 /// `LIVE`: x86, where each processor drops its own translation. Otherwise
@@ -713,7 +722,55 @@ impl<const LIVE: bool> ProbeCpu for Model<'_, LIVE> {
         }
     }
 
+    const RESIDUES: &'static [TaskLoss] = &[TaskLoss::Integer, TaskLoss::Vector];
+
+    /// A task counts its turns in both registers, from numbers of its own.
+    fn task(&mut self, turn: TaskTurn) -> Option<TaskLoss> {
+        let task = turn.task()?;
+        let mut shared = self.shared.lock().unwrap();
+        if self.translate(&mut shared) != Some(ProbePage::Tasks) {
+            shared.faults += 1;
+            return Some(TaskLoss::Trap);
+        }
+        let new = |task: usize| [task as u32 * 1000 + 100, task as u32 * 1000 + 600];
+        let mut state = if turn.first() {
+            new(task)
+        } else {
+            shared.saved[task]
+        };
+        match turn.damage() {
+            None => {}
+            Some(TaskLoss::Integer) => state[0] = new(1 - task)[0],
+            Some(TaskLoss::Vector) => state[1] = new(1 - task)[1],
+            Some(other) => panic!("{other:?} is no residue here"),
+        }
+        let registers = &mut shared.register[self.cpu];
+        registers[0] = state[0];
+        if self.omit != Omit::Restore {
+            registers[1] = state[1];
+        }
+        if registers[0] / 1000 != task as u32 {
+            return Some(TaskLoss::Integer);
+        }
+        if registers[1] != registers[0] + 500 {
+            return Some(TaskLoss::Vector);
+        }
+        *registers = registers.map(|value| value + 1);
+        let left = *registers;
+        shared.saved[task] = [
+            left[0],
+            if self.omit == Omit::Save {
+                state[1]
+            } else {
+                left[1]
+            },
+        ];
+        None
+    }
+
     fn relax(&mut self) {
+        let dead = self.shared.is_poisoned();
+        assert!(!dead, "a processor panicked, so nobody answers for it");
         std::thread::yield_now();
     }
 }
@@ -781,6 +838,20 @@ fn fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count() {
             code_first: cpus,
             code_fresh: cpus,
             retired: true,
+            tasks: TaskReport {
+                cpus,
+                turns: TaskTurn::count(cpus),
+                expected: TaskTurn::count(cpus),
+                lost: None,
+                seeded: 2,
+                caught: 2,
+                retired: true,
+            },
+        };
+        // A probe that failed moves no task.
+        let failed = ProbeReport {
+            tasks: TaskReport::default(),
+            ..good
         };
         let arm = ProbeReport {
             cached: None,
@@ -796,7 +867,7 @@ fn fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count() {
             fresh: 1,
             code_first: 0,
             code_fresh: 0,
-            ..good
+            ..failed
         };
         let stale_arm = ProbeReport {
             cached: None,
@@ -813,11 +884,11 @@ fn fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count() {
         let unpublished = ProbeReport {
             code_first: 0,
             code_fresh: 0,
-            ..good
+            ..failed
         };
         let unsynchronized = ProbeReport {
             code_fresh: 0,
-            ..good
+            ..failed
         };
         assert!(!unpublished.passed() && !unsynchronized.passed());
         assert_eq!(probe::<true>(cpus, Omit::Publish), (unpublished, 0));
@@ -867,4 +938,121 @@ fn fos_zyju8_probe_line_says_what_failed() {
         stale.to_string(),
         "cpus=4 expected_cpus=4 first=4 cached=none fresh=1 code_first=0 code_fresh=0 retired=1 fail"
     );
+}
+
+#[test]
+fn fos_zpsb_two_tasks_visit_every_processor_and_never_meet() {
+    for cpus in 1..=128 {
+        let mut ran = vec![[0; 2]; cpus as usize];
+        for turn in 0..TaskTurn::count(cpus) {
+            let mut on = [0; 2];
+            for cpu in 0..cpus {
+                let turn = TaskTurn {
+                    turn,
+                    cpu,
+                    cpus,
+                    residue: None,
+                };
+                if let Some(task) = turn.task() {
+                    on[task] += 1;
+                    ran[cpu as usize][task] += 1;
+                }
+            }
+            // One processor holds one task at a time.
+            assert_eq!(on[0] + on[1], cpus.min(2), "cpus={cpus} turn={turn}");
+        }
+        assert!(ran.iter().all(|&both| both == [2, 2]), "cpus={cpus}");
+    }
+}
+
+#[test]
+fn fos_zpsb_a_register_that_is_not_moved_is_found() {
+    for cpus in [1, 2, 4, 8] {
+        let expected = TaskTurn::count(cpus);
+        // Never loaded shows at once, never saved when a task runs again.
+        for (omit, turns) in [
+            (Omit::Restore, 0),
+            (Omit::Save, if cpus == 1 { 2 } else { 1 }),
+        ] {
+            let (report, faults) = probe::<true>(cpus, omit);
+            // The probe of the mapping is not concerned.
+            assert!(report.passed() && !report.tasks.passed());
+            let (cpu, loss) = report.tasks.lost.unwrap();
+            assert_eq!((loss, faults), (TaskLoss::Vector, 0), "{omit:?}");
+            // The first of the two processors that ran a task in that turn.
+            let on = |cpu| TaskTurn {
+                turn: turns,
+                cpu,
+                cpus,
+                residue: None,
+            };
+            assert!(cpu < cpus && on(cpu).task().is_some());
+            let lost = TaskReport {
+                cpus,
+                turns,
+                expected,
+                lost: Some((cpu, TaskLoss::Vector)),
+                seeded: 2,
+                caught: 0,
+                retired: true,
+            };
+            assert_eq!(report.tasks, lost);
+            assert_eq!(
+                lost.to_string(),
+                format!(
+                    "tasks=2 cpus={cpus} turns={turns} expected_turns={expected} \
+                     lost=vector:cpu{cpu} seeded=2 caught=0 retired=1 fail"
+                )
+            );
+        }
+    }
+    let good = probe::<false>(4, Omit::Nothing).0.tasks;
+    assert!(good.passed());
+    assert_eq!(
+        good.to_string(),
+        "tasks=2 cpus=4 turns=8 expected_turns=8 lost=none seeded=2 caught=2 retired=1 ok"
+    );
+    // A task that would not notice a loss is no witness, and nothing that ran
+    // is no pass.
+    for no_pass in [
+        TaskReport { caught: 1, ..good },
+        TaskReport {
+            seeded: 0,
+            caught: 0,
+            ..good
+        },
+        TaskReport { turns: 7, ..good },
+        TaskReport {
+            retired: false,
+            ..good
+        },
+        TaskReport::default(),
+    ] {
+        assert!(!no_pass.passed(), "{no_pass}");
+        assert!(no_pass.to_string().ends_with(" fail"));
+    }
+}
+
+/// A run that takes something away does so in one turn only, from a task that
+/// ran before where there is a second processor.
+#[test]
+fn fos_zpsb_a_seeded_loss_reaches_one_turn() {
+    for cpus in [1, 2, 5] {
+        for turn in 0..4 {
+            let at = TaskTurn {
+                turn,
+                cpu: 0,
+                cpus,
+                residue: Some(TaskLoss::Control),
+            };
+            let now = (turn == 1).then_some(TaskLoss::Control);
+            assert_eq!(at.damage(), now);
+            assert_eq!(at.first(), turn == 0 || (cpus == 1 && turn == 1));
+            let none = TaskTurn {
+                residue: None,
+                ..at
+            };
+            assert_eq!(none.damage(), None);
+        }
+    }
 }

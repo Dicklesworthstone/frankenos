@@ -26,7 +26,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   * It comes from the `Topology` of [drivers.md](drivers.md): the x2APIC IDs of the enabled processors other than the reader, in MADT order, at most `MAX_APS` (127).
   * It also carries the ACPI PM timer, when the FADT names one in I/O space. A machine with no other processor needs no clock.
 * **Reserved memory (`ApPlan::reserve`):**
-  * The loader asks the firmware for `EfiLoaderData` pages below a limit. It takes one page wholly below 640 KiB and one 4 KiB stack page per listed processor below 3 GiB.
+  * The loader asks the firmware for `EfiLoaderData` pages below a limit. It takes one page wholly below 640 KiB and two pages per listed processor below 3 GiB. The upper one is the processor's stack. The lower one holds its two fault stacks (`fos-zpsb`).
   * Neither is ever in the frame pool, which takes only conventional memory above 1 MiB.
   * Before CR3 is switched, both must be mapped read-write and never-executable by the kernel's tables, like every other handoff span, or the `mmu` stage refuses with `handoff_mapping_invalid`.
 * **Startup page (`smp::fill_page`):**
@@ -54,7 +54,8 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   2. Protected mode on the page's GDT, with the empty IDT, so any exception shuts the machine down.
   3. The 32-bit entry in `.text` sets CR4 (PAE, OSFXSR, OSXMMEXCPT, SMEP, SMAP), the root, EFER (LME, NXE) and CR0 (PE, MP, ET, NE, WP, PG). It keeps executing from `.text`, which the tables map read-only and executable.
   4. The 64-bit entry finds its own x2APIC ID (CPUID leaf 0x0B, EDX) in the page's list. Slot *i* uses stack *i*. A processor whose ID is not listed parks without touching memory. The Rust entry gets the slot and the page's generation.
-  5. If word *i* is not `open` for its generation, the Rust entry returns at once. Otherwise it turns x2APIC mode on (disabled, then xAPIC, then x2APIC, as the architecture requires), reads the ID register and swaps `reported` into word *i*. Then it returns, and the processor parks (`cli; hlt`), joined or not.
+  5. If word *i* is not `open` for its generation, the Rust entry returns at once. Otherwise it turns x2APIC mode on (disabled, then xAPIC, then x2APIC, as the architecture requires), reads the ID register and swaps `reported` into word *i*. One that did not join returns and parks (`cli; hlt`).
+  6. One that joined loads what the BSP has: a GDT and TSS of its own, with its fault stacks, the common IDT, its SYSCALL registers and its local APIC's timer divider. So it can run ring 3 (`fos-zpsb`). It takes its part in Frame's checks, then parks too.
 * **Sequence (`smp::start`):**
   * For each listed processor in turn: open its word; INIT; wait 10 ms; a startup IPI; wait 200 µs; a second startup IPI if it has not reported; then wait up to 500 ms for its report. Without a report, close the word; if the close finds a report of this generation, that report counts.
   * Waits read the PM timer (3.579545 MHz, 24 or 32 bits), extended across its wrap.
@@ -73,7 +74,7 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   * The listed processors, the BSP among them. Slot *i* is listed processor *i*; the BSP's slot is never opened.
   * With both descriptions, their lists must be equal (`acpi_dtb_mismatch`). The early bring-up already takes the ACPI resources and requires the two to agree on the rest.
 * **Reserved memory (`ApPlan::reserve`):**
-  * One 4 KiB stack page per listed processor, the BSP's slot included, in one run of `EfiLoaderData` wholly within 1–2 GiB, the RAM that the early tables map. It is never in the frame pool.
+  * An 8 KiB stack per listed processor, the BSP's slot included, in one run of `EfiLoaderData` wholly within 1–2 GiB, the RAM that the early tables map. It is never in the frame pool.
   * A machine with only the BSP reserves nothing.
   * Before TTBR0 is switched, the stacks must be mapped read-write and never-executable, or the `mmu` stage refuses with `handoff_mapping_invalid`.
 * **Boot record (`smp::Boot`):**
@@ -84,7 +85,8 @@ This specification fixes the first `FRM.07` increment (`fos-w4qs`) under [the pl
   2. A slot at or beyond the count, or a record without a root, parks the processor having read nothing but the record.
   3. It points VBAR at a table whose every vector parks, loads MAIR, TCR and TTBR0 from the record, invalidates its own TLB and sets SCTLR from the record. It keeps executing from `.text`, which the tables map read-only and executable.
   4. Slot *i* uses stack *i*. The Rust entry gets the slot and the generation.
-  5. If word *i* is not `open` for its generation, the Rust entry returns at once. Otherwise it reads MPIDR and swaps `reported` with the packed affinity into word *i*. Then it returns, and the processor parks (`wfi`), joined or not.
+  5. If word *i* is not `open` for its generation, the Rust entry returns at once. Otherwise it reads MPIDR and swaps `reported` with the packed affinity into word *i*. One that did not join returns and parks (`wfi`).
+  6. One that joined points VBAR at the kernel's vectors, clears its breakpoints and watchpoints and has its own part of the interrupt controller deliver its timer. So it can run EL0 (`fos-zpsb`). On a GICv3 that part is the redistributor whose `GICR_TYPER` names its affinity. It takes its part in Frame's checks, then parks too.
 * **Sequence (`smp::start`):**
   * The BSP reads its own MPIDR. If its affinity is not listed, nothing is started (`reader_unlisted`).
   * For each other listed processor in turn: open its word; `CPU_ON` over HVC with that processor's MPIDR, the entry and the context. If PSCI refuses, the processor is missing at once. Otherwise wait up to 500 ms for its report. Then close the word as on x86_64.

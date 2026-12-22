@@ -13,8 +13,12 @@ Exercises:
    - Both ISAs `FOS_BOOT:ready` (`workers=2 turns=4 resumes=2 idle=1 user=1 isolated=1
      table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 guards=2`).
    - Teardown and fresh-attempt repeat boots on both architectures.
+   - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
+     live in registers alone visit every processor and lose nothing. Then the guest gives one
+     of them a single kind of the other's registers, kind by kind, and the task has to name it.
 3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
-   user, handle-table leak, insufficient worker switches, missing trap marker, missing EFI exit 2).
+   user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
+   not noticed, missing trap marker, missing EFI exit 2).
 
 Strict Doctrine C5 three-state exit contract:
   0 = passed
@@ -56,10 +60,16 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-10ij-vggb-aarch64-live-trap-and-user-lifecycle",
     "fos-91zi-x86-repeat-fresh-attempt",
     "fos-91zi-aarch64-repeat-fresh-attempt",
+    "fos-zpsb-x86-two-tasks-on-one-processor",
+    "fos-zpsb-aarch64-two-tasks-on-one-processor",
+    "fos-zpsb-x86-two-tasks-on-four-processors",
+    "fos-zpsb-aarch64-two-tasks-on-four-processors",
     "fos-10ij-neg-user-isolation-failed",
     "fos-10ij-neg-unretired-user",
     "fos-10ij-neg-handle-table-leak",
     "fos-zpsb-neg-insufficient-worker-switches",
+    "fos-zpsb-neg-register-left-behind",
+    "fos-zpsb-neg-seeded-loss-not-noticed",
     "fos-91zi-neg-missing-trap-marker",
     "fos-91zi-neg-missing-efi-did-not-run",
 )
@@ -216,6 +226,34 @@ def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple
     return True, "ok", obs
 
 
+# The kinds of register the guest seeds a loss of: AArch64 has no x87.
+SEEDED = {"x86_64": 6, "aarch64": 5}
+
+
+def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> tuple[str | None, dict[str, object]]:
+    """The first field of the guest's `FOS_TRAP:migrate` line that is not what two tasks give
+    that lose nothing on `cpus` processors, or None, and what the line says was lost where."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:migrate ")]
+    if len(lines) != 1:
+        return f"{len(lines)} FOS_TRAP:migrate lines", {}
+    turns = 4 if cpus == 1 else 2 * cpus
+    want = (
+        f"FOS_TRAP:migrate arch={arch} attempt={attempt} tasks=2 cpus={cpus} turns={turns} "
+        f"expected_turns={turns} lost=none seeded={SEEDED[arch]} caught={SEEDED[arch]} retired=1 ok"
+    ).split()
+    got = lines[0].split()
+    fields = dict(tok.split("=", 1) for tok in got if "=" in tok)
+    kind, _, place = fields.get("lost", "").partition(":")
+    obs: dict[str, object] = {"line": lines[0], "first_differing_step": None, "register_class": None}
+    if kind != "none":
+        obs.update(first_differing_step=fields.get("turns"), register_class=kind, processor=place)
+    for i, value in enumerate(want):
+        seen = got[i] if i < len(got) else "nothing"
+        if seen != value:
+            return f"{seen} instead of {value}", obs
+    return (None if len(got) == len(want) else f"{got[len(want)]} after the end"), obs
+
+
 def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
     counts = Counter(str(r["case"]) for r in rows)
     duplicates = sorted(name for name, c in counts.items() if c > 1)
@@ -249,6 +287,7 @@ def boot_qemu_capture_serial(
     attempt: str,
     *,
     timeout_sec: float = 45.0,
+    smp_cpus: int | None = None,
 ) -> tuple[int, str, str, str]:
     qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
     fw_path = lab06.find_edk2_firmware(arch)
@@ -261,7 +300,7 @@ def boot_qemu_capture_serial(
     img_path = work_dir / f"{attempt}.img"
     lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
     img_sha = sha256_file(img_path)
-    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()))
+    argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, image_path=str(img_path.resolve()), smp_cpus=smp_cpus)
     rc, raw = lab06.capture_qemu_serial(argv, timeout_sec)
     return rc if rc is not None else -1, lab06.serial_text(raw), img_sha, efi_sha
 
@@ -498,6 +537,84 @@ def main(argv: list[str] | None = None) -> int:
                         "first_mismatch": None if ok else reason,
                         "status": "passed" if ok else "failed",
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            # The two tasks (`fos-zpsb`), on the one processor of the runs above and on four.
+            four: dict[str, tuple[str, str]] = {}
+            for arch, efi_path, short in (("x86_64", args.x86_efi, "x86"), ("aarch64", args.arm_efi, "aarch64")):
+                for cpus, name in ((1, "one-processor"), (4, "four-processors")):
+                    t0 = time.monotonic()
+                    att, serial = captures[arch]
+                    rc = 0
+                    if cpus > 1:
+                        att = f"frm08-smp-{arch[:3]}-{secrets.token_hex(3)}"
+                        rc, serial, _, _ = boot_qemu_capture_serial(
+                            work_dir, arch, efi_path, att, timeout_sec=args.timeout, smp_cpus=cpus
+                        )
+                        four[arch] = (att, serial)
+                    divergence, obs = migrate_divergence(arch, att, serial, cpus)
+                    if divergence is None and cpus > 1:
+                        # The other processors ran user code, and the boot goes on as ever.
+                        fine, why, _ = validate_trap_user_trace(arch, att, serial)
+                        divergence = None if fine and rc == 0 else f"rc={rc} {why}"
+                    rows.append(
+                        {
+                            "run": run_id,
+                            "attempt": att,
+                            "case": f"fos-zpsb-{short}-two-tasks-on-{name}",
+                            "unit": "fos-zpsb",
+                            "step": step,
+                            "embedding": "Native",
+                            "isa": arch,
+                            "cpu_feature_mask": "default-qemu-profile",
+                            "granule": 4096,
+                            "boot_id": att,
+                            "fixture_digest": sha256_bytes(serial.encode("utf-8")),
+                            "efi_sha256": sha256_file(efi_path),
+                            "expected": {"cpus": cpus, "lost": "none", "seeded": SEEDED[arch], "caught": SEEDED[arch]},
+                            "observed": dict(obs, rc=rc),
+                            "first_mismatch": divergence,
+                            "status": "passed" if divergence is None else "failed",
+                            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                            "replay_cmd": replay_base,
+                            "tree": tree,
+                        }
+                    )
+                    step += 1
+
+            for case_name, arch, old, new in (
+                ("fos-zpsb-neg-register-left-behind", "x86_64", "lost=none", "lost=vector:cpu2"),
+                ("fos-zpsb-neg-seeded-loss-not-noticed", "aarch64", "caught=5", "caught=4"),
+            ):
+                att, serial = four[arch]
+                mutated = "\n".join(
+                    ln.replace(f" {old} ", f" {new} ", 1) if ln.startswith("FOS_TRAP:migrate ") else ln
+                    for ln in serial.split("\n")
+                )
+                found, obs = migrate_divergence(arch, att, mutated, 4)
+                matched = mutated != serial and found == f"{new} instead of {old}"
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-zpsb",
+                        "step": step,
+                        "embedding": "Static",
+                        "isa": arch,
+                        "cpu_feature_mask": f"seeded-fault:{new}",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": sha256_bytes(mutated.encode("utf-8")),
+                        "expected": {"valid": False, "reason": f"{new} instead of {old}"},
+                        "observed": dict(obs, reason=found),
+                        "first_mismatch": None if matched else f"{found}",
+                        "status": "passed" if matched else "failed",
+                        "elapsed_ms": 0,
                         "replay_cmd": replay_base,
                         "tree": tree,
                     }

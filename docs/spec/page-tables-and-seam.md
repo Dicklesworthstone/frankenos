@@ -47,9 +47,9 @@ This specification fixes the `FRM.05` page-table interface and TLB shootdown con
    * *Recovery path:* Any discrepancy records the exact first differing vector, both backend names, and both outcomes, failing the gate immediately.
 
 5. **Multi-CPU probe (`ProbeGate`).**
-   * *Owner:* the boot CPU, once, before Nucleus runs. The address is the first page of the loaded program's window, supervisor only, whose tables must be empty.
+   * *Owner:* the boot CPU, once, before Nucleus runs. The address is the first page of the loaded program's window, whose tables must be empty. It is supervisor only until the two tasks of `fos-zpsb` run there ([trap-and-user.md](trap-and-user.md)).
    * *Precondition:* a CPU takes part if it joined before the owner began. A later one does nothing.
-   * *Linearization point:* a step begins when every CPU has acknowledged the one before. No CPU uses the address while it leads nowhere, since the secondaries have no fault handler.
+   * *Linearization point:* a step begins when every CPU has acknowledged the one before. No CPU uses the address while it leads nowhere, since a fault in the kernel ends the boot.
    * *Terminal state:* the tables are empty again, or no loaded program can be mapped.
    * *Recovery path:* if a CPU stops acknowledging, the address stays mapped, because that CPU may still use it, and the line says `fail`.
 

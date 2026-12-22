@@ -7,7 +7,7 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
 use core::sync::atomic::{
-    AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence,
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence,
 };
 
 use crate::HandoffConfig;
@@ -55,7 +55,12 @@ static HANDOFF: BootCell<BootPages> = BootCell::new(BootPages::EMPTY);
 static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_PL011_BASE);
 static GIC_ACTIVE_VER: AtomicU8 = AtomicU8::new(0);
 static GICC_BASE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static GICD_BASE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+/// The first redistributor of a GICv3.
+static GICR_BASE_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static TIMER_PPI_ACTIVE: AtomicU32 = AtomicU32::new(0);
+/// The counter's ticks in one turn of a program, once the timer is checked.
+static EL0_TICK: AtomicU64 = AtomicU64::new(0);
 
 static BP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PF_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -170,6 +175,17 @@ extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64) -> u64 {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn fos_aarch64_irq_handler() {
+    if let Some(ctl) = acknowledge_irq() {
+        record_timer_irq(ctl);
+    }
+}
+
+/// Take this processor's pending interrupt from the controller and give it
+/// back finished. If it is the timer's, turn the timer off and return its
+/// control register as it was.
+#[allow(unsafe_code)]
+fn acknowledge_irq() -> Option<u64> {
+    let mut timer = None;
     let ppi = TIMER_PPI_ACTIVE.load(Ordering::Acquire);
     let ver = GIC_ACTIVE_VER.load(Ordering::Acquire);
     if ver == 3 {
@@ -186,7 +202,7 @@ extern "C" fn fos_aarch64_irq_handler() {
                 unsafe {
                     asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
                 }
-                record_timer_irq(ctl);
+                timer = Some(ctl);
             }
             // SAFETY: Only acknowledge real INTIDs via ICC_EOIR1_EL1.
             unsafe {
@@ -203,12 +219,13 @@ extern "C" fn fos_aarch64_irq_handler() {
             unsafe {
                 asm!("mrs {}, cntp_ctl_el0", "msr cntp_ctl_el0, xzr", "isb", out(reg) ctl);
             }
-            record_timer_irq(ctl);
+            timer = Some(ctl);
         }
         if intid < 1020 {
             mmio_write32(gicc + 0x0010, iar);
         }
     }
+    timer
 }
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
@@ -483,6 +500,7 @@ fn install_el1(
         (l1_phys, &*page)
     };
     install_vbar_el1();
+    prepare_el0();
 
     // Switch TTBR0_EL1 cleanly to our strict W^X 3-level 4 KiB tables and enforce SCTLR_EL1.WXN=1, SPAN=0.
     // ARMv8 Break-Before-Make: briefly clear SCTLR_EL1.M while running at 1:1 identity PC (zero memory
@@ -499,7 +517,7 @@ fn install_el1(
         sctlr &= !(1 << 23); // Clear SPAN so PAN is preserved on exception entry.
         let sctlr_mmu_off = sctlr & !1u64;
         asm!(
-            "msr cpacr_el1, {cpacr}; msr tpidrro_el0, xzr",
+            "msr cpacr_el1, {cpacr}",
             "dsb ishst",
             "msr sctlr_el1, {off}",
             "isb",
@@ -652,54 +670,15 @@ fn run_gic_and_generic_timer_check(
         // Enable GICv3 Distributor (ARE_NS | EnableGrp1NS).
         let ctlr = mmio_read32(res.gicd_base);
         mmio_write32(res.gicd_base, ctlr | (1 << 4) | (1 << 1));
-
-        // Wake Redistributor (clear ProcessorSleep, wait for ChildrenAsleep == 0).
-        let waker_addr = res.gicr_base + 0x0014;
-        let waker = mmio_read32(waker_addr) & !(1 << 1);
-        mmio_write32(waker_addr, waker);
-        for _ in 0..1_000_000 {
-            if (mmio_read32(waker_addr) & (1 << 2)) == 0 {
-                break;
-            }
-        }
-        if mmio_read32(waker_addr) & (1 << 2) != 0 {
-            return Err("redistributor_asleep");
-        }
-
-        // Configure PPI in Redistributor SGI_base (+0x10000); clear any stale pending/active state.
-        let sgi = res.gicr_base + 0x1_0000;
-        mmio_write32(sgi + 0x0280, 1u32 << ppi); // GICR_ICPENDR0
-        mmio_write32(sgi + 0x0380, 1u32 << ppi); // GICR_ICACTIVER0
-        let grp0 = mmio_read32(sgi + 0x0080);
-        mmio_write32(sgi + 0x0080, grp0 | (1u32 << ppi));
-        mmio_write8(sgi + 0x0400 + u64::from(ppi), 0x80);
-        mmio_write32(sgi + 0x0100, 1u32 << ppi);
-
-        // Enable GICv3 CPU system register interface.
-        // SAFETY: `features.gic_sysregs` verified `ID_AA64PFR0_EL1.GIC >= 1`.
-        unsafe {
-            let mut sre: u64;
-            asm!("mrs {}, s3_0_c12_c12_5", out(reg) sre, options(nomem, nostack));
-            sre |= 1;
-            asm!("msr s3_0_c12_c12_5, {s}; isb; mrs {s}, s3_0_c12_c12_4; bic {s}, {s}, #2; msr s3_0_c12_c12_4, {s}; isb", s = inout(reg) sre => _, options(nomem, nostack));
-            let pmr: u64 = 0xFF;
-            asm!("msr s3_0_c4_c6_0, {}", in(reg) pmr, options(nomem, nostack));
-            asm!("msr s3_0_c12_c12_3, xzr", options(nomem, nostack)); // ICC_BPR1_EL1 = 0
-            let en: u64 = 1;
-            asm!("msr s3_0_c12_c12_7, {}", "isb", in(reg) en, options(nomem, nostack));
-        }
+        GICR_BASE_ACTIVE.store(res.gicr_base, Ordering::Release);
+        route_timer_here()?;
         "gicv3_generic_timer"
     } else if res.gic_version == 2 && res.gicc_base != 0 {
         GIC_ACTIVE_VER.store(2, Ordering::Release);
-        let gicc = res.gicc_base;
-        GICC_BASE_ACTIVE.store(gicc, Ordering::Release);
-        mmio_write32(res.gicd_base + 0x0280, 1u32 << ppi); // GICD_ICPENDR0
-        mmio_write32(res.gicd_base + 0x0380, 1u32 << ppi); // GICD_ICACTIVER0
-        mmio_write8(res.gicd_base + 0x0400 + u64::from(ppi), 0x80);
+        GICC_BASE_ACTIVE.store(res.gicc_base, Ordering::Release);
+        GICD_BASE_ACTIVE.store(res.gicd_base, Ordering::Release);
         mmio_write32(res.gicd_base, 1);
-        mmio_write32(res.gicd_base + 0x0100, 1u32 << ppi);
-        mmio_write32(gicc + 0x0004, 0xFF);
-        mmio_write32(gicc, 1);
+        route_timer_here()?;
         "gicv2_generic_timer"
     } else {
         return Err("unsupported_gic_interface");
@@ -754,13 +733,78 @@ fn run_gic_and_generic_timer_check(
     }
 
     let fired = BootTimer::check_irq(0, TIMER_IRQ_COUNT.load(Ordering::Acquire))?;
+    EL0_TICK.store(crate::vectors::tick_count(freq), Ordering::Release);
     Ok((source_name, fired, timer))
+}
+
+/// Have the interrupt controller deliver the EL1 physical timer to this
+/// processor. The distributor, which all share, is on, and so says
+/// `GIC_ACTIVE_VER`. Everything here is this processor's own.
+#[allow(unsafe_code)]
+fn route_timer_here() -> Result<(), &'static str> {
+    let ppi = TIMER_PPI_ACTIVE.load(Ordering::Acquire);
+    if GIC_ACTIVE_VER.load(Ordering::Acquire) != 3 {
+        let gicd = GICD_BASE_ACTIVE.load(Ordering::Acquire);
+        let gicc = GICC_BASE_ACTIVE.load(Ordering::Acquire);
+        if gicd == 0 || gicc == 0 {
+            return Err("unsupported_gic_interface");
+        }
+        mmio_write32(gicd + 0x0280, 1u32 << ppi); // GICD_ICPENDR0
+        mmio_write32(gicd + 0x0380, 1u32 << ppi); // GICD_ICACTIVER0
+        mmio_write8(gicd + 0x0400 + u64::from(ppi), 0x80);
+        mmio_write32(gicd + 0x0100, 1u32 << ppi);
+        mmio_write32(gicc + 0x0004, 0xFF);
+        mmio_write32(gicc, 1);
+        return Ok(());
+    }
+    let first = GICR_BASE_ACTIVE.load(Ordering::Acquire);
+    let gicr = smp::redistributor(first, smp::own_affinity(mpidr_el1()), mmio_read32)
+        .ok_or("redistributor_missing")?;
+
+    // Wake Redistributor (clear ProcessorSleep, wait for ChildrenAsleep == 0).
+    let waker_addr = gicr + 0x0014;
+    let waker = mmio_read32(waker_addr) & !(1 << 1);
+    mmio_write32(waker_addr, waker);
+    for _ in 0..1_000_000 {
+        if (mmio_read32(waker_addr) & (1 << 2)) == 0 {
+            break;
+        }
+    }
+    if mmio_read32(waker_addr) & (1 << 2) != 0 {
+        return Err("redistributor_asleep");
+    }
+
+    // Configure PPI in Redistributor SGI_base (+0x10000); clear any stale pending/active state.
+    let sgi = gicr + 0x1_0000;
+    mmio_write32(sgi + 0x0280, 1u32 << ppi); // GICR_ICPENDR0
+    mmio_write32(sgi + 0x0380, 1u32 << ppi); // GICR_ICACTIVER0
+    let grp0 = mmio_read32(sgi + 0x0080);
+    mmio_write32(sgi + 0x0080, grp0 | (1u32 << ppi));
+    mmio_write8(sgi + 0x0400 + u64::from(ppi), 0x80);
+    mmio_write32(sgi + 0x0100, 1u32 << ppi);
+
+    // Enable GICv3 CPU system register interface.
+    // SAFETY: The boot processor's `features.gic_sysregs` verified
+    // `ID_AA64PFR0_EL1.GIC >= 1`, and a GICv3 has one such interface for each
+    // processor with a redistributor.
+    unsafe {
+        let mut sre: u64;
+        asm!("mrs {}, s3_0_c12_c12_5", out(reg) sre, options(nomem, nostack));
+        sre |= 1;
+        asm!("msr s3_0_c12_c12_5, {s}; isb; mrs {s}, s3_0_c12_c12_4; bic {s}, {s}, #2; msr s3_0_c12_c12_4, {s}; isb", s = inout(reg) sre => _, options(nomem, nostack));
+        let pmr: u64 = 0xFF;
+        asm!("msr s3_0_c4_c6_0, {}", in(reg) pmr, options(nomem, nostack));
+        asm!("msr s3_0_c12_c12_3, xzr", options(nomem, nostack)); // ICC_BPR1_EL1 = 0
+        let en: u64 = 1;
+        asm!("msr s3_0_c12_c12_7, {}", "isb", in(reg) en, options(nomem, nostack));
+    }
+    Ok(())
 }
 
 // After the masked reset the non-nesting BSP IRQ handler is the only writer.
 fn record_timer_irq(ctl: u64) {
-    record_timer_irq_impl(ctl);
-    // Implemented below the ledgered unsafe sites so line numbers stay fixed.
+    let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
+    TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
 }
 
 /// Complete `FRM.03` G0 bare-metal bring-up after UEFI `ExitBootServices`.
@@ -1622,6 +1666,11 @@ fn enter_el0(
         status: 0,
         regs: [0; 31],
     };
+    // Only a program with watchpoints pays for them, before and after.
+    let watched = thread.watch().active_mask != 0;
+    if watched {
+        set_watches(thread.watch());
+    }
     // SAFETY: Only a plan `Arm64UserContext::validate` accepted (a linked or
     // loaded entry, a sealed gateway resume, or a tick's) reaches ERET.
     // `fos_el0_enter` keeps the buffer's address in its EL1 frame; the lower
@@ -1641,6 +1690,9 @@ fn enter_el0(
             out("x8") trap.mask,
             clobber_abi("C"),
         );
+    }
+    if watched {
+        set_watches(&DebugRegs::empty(false));
     }
     trap.regs = regs;
     trap
@@ -1873,7 +1925,9 @@ impl LoadedRun {
 // across an entry, and goes on as the synchronous one does.
 #[allow(unsafe_code)]
 mod user_stubs {
+    use crate::vectors::TaskState;
     use core::arch::global_asm;
+    use fos_frame_api::mmu::TaskLoss;
     global_asm!(
         ".text",
         ".global fos_el0_enter",
@@ -2136,6 +2190,76 @@ mod user_stubs {
         "svc #0\nbrk #3\n.space 8, 0",
         "svc #0\nret\n.space 8, 0\n.space 48, 0",
         "svc #0\nret\n.space 8, 0\nsvc #0\nret\n.space 8, 0\nsvc #0\nret\n.balign 4096, 0",
+        // The page of the two tasks that move between processors (`fos-zpsb`).
+        // `vectors::TaskState` says what their registers hold and where the
+        // parts of the page are. X1, X2 and V0 are scratch.
+        ".global fos_el0_tasks",
+        "fos_el0_tasks:",
+        "mrs x1, tpidr_el0",
+        "ldr x2, [x1, #{watched}]", // the task's watchpoint stops it here
+        "brk #{watchpoint}",
+        ".balign {task_loop}, 0",
+        "3:",
+        "mrs x1, tpidr_el0",
+        "ldr x2, [x1]",
+        "cmp x2, x30",
+        "b.ne 4f",
+        "ldr x2, [x1, #{other_watched}]",
+        "ldr x2, [x2]", // the other task's watched word
+        "mov x1, x0",
+        ".irp r,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29",
+        "add x1, x1, #{step}, lsl #12",
+        "cmp \\r, x1",
+        "b.ne 5f",
+        ".endr",
+        "add x1, x1, #{step}, lsl #12",
+        "mov x2, sp",
+        "cmp x2, x1",
+        "b.ne 5f",
+        ".irp k,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "add x1, x1, #{step}, lsl #12",
+        "mov x2, v\\k\\().d[0]",
+        "cmp x2, x1",
+        "b.ne 6f",
+        "add x1, x1, #{step}, lsl #12",
+        "mov x2, v\\k\\().d[1]",
+        "cmp x2, x1",
+        "b.ne 6f",
+        ".endr",
+        ".irp r,x0,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,sp",
+        "add \\r, \\r, #1",
+        ".endr",
+        "mov x2, #1",
+        "dup v0.2d, x2",
+        ".irp k,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "add v\\k\\().2d, v\\k\\().2d, v0.2d",
+        ".endr",
+        "b 3b",
+        // Each check that fails names what the task lost.
+        "4: brk #{thread_pointer}",
+        "5: brk #{integer}",
+        "6: brk #{vector}",
+        ".balign {task_words}, 0",
+        ".global fos_el0_task_words",
+        "fos_el0_task_words:",
+        ".quad {word0}, 0, {watched1}",
+        ".balign {task_words_bytes}, 0",
+        ".quad {word1}, 0, {watched0}",
+        ".balign 4096, 0",
+        watched = const TaskState::WATCHED,
+        other_watched = const TaskState::WATCHED + 8,
+        task_loop = const TaskState::LOOP,
+        task_words = const TaskState::WORDS,
+        task_words_bytes = const TaskState::WORDS_BYTES,
+        step = const TaskState::STEP >> 12,
+        word0 = const TaskState::WORD[0],
+        word1 = const TaskState::WORD[1],
+        watched0 = const TaskState::words(0) + TaskState::WATCHED,
+        watched1 = const TaskState::words(1) + TaskState::WATCHED,
+        watchpoint = const TaskLoss::Watchpoint as u32,
+        thread_pointer = const TaskLoss::ThreadPointer as u32,
+        integer = const TaskLoss::Integer as u32,
+        vector = const TaskLoss::Vector as u32,
         tick = const crate::vectors::TICK_SYNDROME,
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
         // call gateway shares close_offset/duplicate_gap/replace_gap/exit_gap above.
@@ -3190,33 +3314,15 @@ impl LoadedRun {
     }
 }
 
-static EL0_IRQ_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static EL0_IRQ_WAS_TICK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-fn record_timer_irq_impl(ctl: u64) {
-    if EL0_IRQ_MODE.load(Ordering::Acquire) {
-        if BootTimer::pending(ctl) {
-            EL0_IRQ_WAS_TICK.store(true, Ordering::Release);
-        }
-        return;
-    }
-    let prior = TIMER_IRQ_COUNT.load(Ordering::Relaxed);
-    TIMER_IRQ_COUNT.store(BootTimer::next_irq_count(prior, ctl), Ordering::Release);
-}
-
 /// Acknowledge any GIC interrupt that ended an EL0 turn (`fos_el0_irq`):
 /// read IAR, verify the generic timer PPI was genuinely pending before
-/// disabling it, and write EOIR + `dsb sy; isb` via `fos_aarch64_irq_handler`.
+/// disabling it, and write EOIR + `dsb sy; isb` via `acknowledge_irq`.
 /// Clears `TICK_SYNDROME` if the IRQ was spurious or not the armed timer.
 fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
     if trap.syndrome != crate::vectors::TICK_SYNDROME {
         return trap;
     }
-    EL0_IRQ_WAS_TICK.store(false, Ordering::Release);
-    EL0_IRQ_MODE.store(true, Ordering::Release);
-    fos_aarch64_irq_handler();
-    EL0_IRQ_MODE.store(false, Ordering::Release);
-    if !EL0_IRQ_WAS_TICK.load(Ordering::Acquire) {
+    if !acknowledge_irq().is_some_and(BootTimer::pending) {
         trap.syndrome = 0;
     }
     trap
@@ -3382,8 +3488,11 @@ static SMP_CLOCK_HINT: core::sync::atomic::AtomicUsize =
 /// first `FRM.04` concurrent frame allocator exercise, then `FRM.06` (`fos-i1e28`)
 /// lock-serialized cross-CPU monotonic clock audit.
 fn ap_joined_work(cpu_id: usize) {
+    let mut side = ProbeSide {
+        timer: prepare_secondary(),
+    };
     fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(cpu_id);
-    run_ap_cross_cpu_clock();
+    run_ap_cross_cpu_clock(&mut side);
 }
 
 #[inline]
@@ -3468,7 +3577,7 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
     }
 }
 
-fn run_ap_cross_cpu_clock() {
+fn run_ap_cross_cpu_clock(side: &mut ProbeSide) {
     let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
     let mut spins = 0u64;
     loop {
@@ -3486,7 +3595,7 @@ fn run_ap_cross_cpu_clock() {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
-    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
+    PROBE_GATE.follow(side, PROBE_FOLLOW_TURNS);
 }
 
 #[inline(never)]
@@ -3611,6 +3720,9 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
         Ordering::Relaxed,
     )
     .ok()?;
+    let mut side = ProbeSide {
+        timer: prepare_secondary(),
+    };
     fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(slot as usize + 1);
     let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
     let mut spins = 0u64;
@@ -3629,7 +3741,7 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
         core::hint::spin_loop();
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
-    PROBE_GATE.follow(&mut ProbeSide, PROBE_FOLLOW_TURNS);
+    PROBE_GATE.follow(&mut side, PROBE_FOLLOW_TURNS);
     Some(my_cpu)
 }
 
@@ -3706,7 +3818,11 @@ impl LoadedRun {
     }
 }
 
-use fos_frame_api::mmu::{PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage};
+use crate::vectors::TaskState;
+use fos_frame_api::mmu::{
+    PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage, TaskLoss, TaskTurn,
+};
+use fos_frame_api::trap::DebugRegs;
 
 /// The multi-CPU probe's address (`FRM.05`): the first page of the loaded
 /// program's window, which leads nowhere until Nucleus stages a program.
@@ -3726,10 +3842,13 @@ struct ProbeFrame([u32; 1024]);
 static PROBE_DATA: [ProbeFrame; 2] = [ProbeFrame([PROBE_OLD; 1024]), ProbeFrame([PROBE_NEW; 1024])];
 static PROBE_CODE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 
-/// This processor in the multi-CPU probe. The secondaries' vectors only
-/// park, so [`ProbeGate`] never has them use an address that leads nowhere,
+/// This processor in the multi-CPU probe. A fault in the kernel ends the boot,
+/// so [`ProbeGate`] never has a processor use an address that leads nowhere,
 /// or run a page of data.
-struct ProbeSide;
+struct ProbeSide {
+    /// Whether the timer can end a turn at EL0 here.
+    timer: bool,
+}
 
 impl ProbeSide {
     /// End every processor's use of the address's old translation, once the
@@ -3785,6 +3904,24 @@ impl ProbeCpu for ProbeSide {
         // SAFETY: ISB only discards instructions already fetched.
         unsafe { asm!("isb", options(nostack, preserves_flags)) };
     }
+
+    const RESIDUES: &'static [TaskLoss] = &[
+        TaskLoss::Integer,
+        TaskLoss::Vector,
+        TaskLoss::Control,
+        TaskLoss::ThreadPointer,
+        TaskLoss::Watchpoint,
+    ];
+
+    fn task(&mut self, turn: TaskTurn) -> Option<TaskLoss> {
+        let task = turn.task()?;
+        if !self.timer {
+            return Some(TaskLoss::Trap);
+        }
+        let run = |state: &mut TaskState| run_task(turn, task, state);
+        // Nobody else has it: the turn before is over on every processor.
+        PROBE_TASKS[task].with(run).unwrap_or(Some(TaskLoss::Trap))
+    }
 }
 
 impl ProbeOwner for ProbeSide {
@@ -3796,10 +3933,11 @@ impl ProbeOwner for ProbeSide {
         let code = PROBE_CODE.get() as u64;
         let leaf = match page {
             ProbePage::Unmapped => None,
-            ProbePage::Old => Some((old.0.as_ptr() as u64, false, false)),
-            ProbePage::New => Some((new.0.as_ptr() as u64, false, false)),
-            ProbePage::CodeWrite => Some((code, true, false)),
-            ProbePage::CodeExecute => Some((code, false, true)),
+            ProbePage::Old => Some((old.0.as_ptr() as u64, false, false, false)),
+            ProbePage::New => Some((new.0.as_ptr() as u64, false, false, false)),
+            ProbePage::CodeWrite => Some((code, true, false, false)),
+            ProbePage::CodeExecute => Some((code, false, true, false)),
+            ProbePage::Tasks => Some((&raw const fos_el0_tasks as u64, false, true, true)),
         };
         let root = EARLY_TABLES.get() as u64;
         // SAFETY: Only the BSP changes the tables, here with interrupts
@@ -3846,7 +3984,8 @@ impl ProbeOwner for ProbeSide {
 /// translation or stale instructions, on one `FOS_MMU:probe` line.
 #[inline(never)]
 fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
-    let report = PROBE_GATE.run(&mut ProbeSide, others as u32, PROBE_LEAD_TURNS);
+    let mut side = ProbeSide { timer: true };
+    let report = PROBE_GATE.run(&mut side, others as u32, PROBE_LEAD_TURNS);
     let mut line = MarkerBuf::new();
     if crate::markers::is_valid_attempt(cfg.attempt)
         && writeln!(
@@ -3858,4 +3997,179 @@ fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
     {
         pl011_write_str(line.as_str());
     }
+    // `FRM.08` (`fos-zpsb`): whether two tasks kept their registers on every
+    // processor.
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:migrate arch=aarch64 attempt={} {}",
+            cfg.attempt, report.tasks
+        )
+        .is_ok()
+    {
+        pl011_write_str(line.as_str());
+    }
+}
+
+/// One of the two tasks, and whether a processor has it.
+struct ProbeTask {
+    taken: AtomicBool,
+    state: UnsafeCell<TaskState>,
+}
+
+// SAFETY: Only `ProbeTask::with` reaches the state, and `taken` admits one
+// processor at a time.
+#[allow(unsafe_code)]
+unsafe impl Sync for ProbeTask {}
+
+static PROBE_TASKS: [ProbeTask; 2] = [const {
+    ProbeTask {
+        taken: AtomicBool::new(false),
+        state: UnsafeCell::new(TaskState::EMPTY),
+    }
+}; 2];
+
+impl ProbeTask {
+    /// Have the task for as long as `op` runs, unless another processor has it.
+    #[allow(unsafe_code)]
+    fn with<R>(&self, op: impl FnOnce(&mut TaskState) -> R) -> Option<R> {
+        if self.taken.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: The swap found nobody at the state, and nobody else gets
+        // there before the store below, which comes after the last use.
+        let result = op(unsafe { &mut *self.state.get() });
+        self.taken.store(false, Ordering::Release);
+        Some(result)
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    static fos_el0_tasks: u8;
+    static fos_el0_task_words: u8;
+}
+
+/// Turns the timer may end before a task got through its checks: a slow host
+/// can spend the first of them on getting to EL0. Each is twice as long.
+const TASK_TURNS: u32 = 12;
+
+/// Run `task` here until its time is up, and return what it had lost. Its
+/// registers all come from `state` and go back there, for the processor that
+/// has it next.
+fn run_task(turn: TaskTurn, task: usize, state: &mut TaskState) -> Option<TaskLoss> {
+    let words = &raw const fos_el0_task_words as u64 - &raw const fos_el0_tasks as u64;
+    let mut ticks = EL0_TICK.load(Ordering::Acquire) / 8;
+    if words != TaskState::WORDS || ticks == 0 {
+        return Some(TaskLoss::Trap);
+    }
+    if turn.first() {
+        state.reset(task);
+    }
+    if let Some(loss) = turn.damage() {
+        state.damage(task, loss);
+    }
+    let start = state.count();
+    for _ in 0..TASK_TURNS {
+        let Some(plan) = state.plan() else {
+            return Some(TaskLoss::Trap);
+        };
+        set_tick(Some(ticks));
+        let trap = finish_el0_tick(enter_el0(plan, state.regs, &mut state.thread));
+        set_tick(None);
+        if let Some(loss) = state.after(task, &trap) {
+            return Some(loss);
+        }
+        // The second round began here, so it checked every register as this
+        // processor has it.
+        if state.count().wrapping_sub(start) >= 2 {
+            return watch_is_lost(task, state).then_some(TaskLoss::Watchpoint);
+        }
+        ticks = ticks.saturating_mul(2);
+    }
+    Some(TaskLoss::Stalled)
+}
+
+/// Whether `task` can read its watched word here without being stopped.
+fn watch_is_lost(task: usize, state: &mut TaskState) -> bool {
+    let Some(plan) = state.watch_plan() else {
+        return true;
+    };
+    !TaskState::watched(task, &enter_el0(plan, state.regs, &mut state.thread))
+}
+
+/// Install a program's watchpoints, or with none in use turn them off and
+/// forget their addresses.
+#[allow(unsafe_code)]
+fn set_watches(watch: &DebugRegs) {
+    let [first, second, ..] = watch.watch_addrs;
+    // SAFETY: At EL1, with the OS lock open (`prepare_el0`). Every processor
+    // has these two watchpoints, and they stop only EL0's accesses. In between,
+    // both are off.
+    unsafe {
+        asm!(
+            "msr dbgwcr0_el1, xzr",
+            "msr dbgwcr1_el1, xzr",
+            "isb",
+            "msr dbgwvr0_el1, {first}",
+            "msr dbgwvr1_el1, {second}",
+            "msr dbgwcr0_el1, {first_on}",
+            "msr dbgwcr1_el1, {second_on}",
+            "isb",
+            first = in(reg) first,
+            second = in(reg) second,
+            first_on = in(reg) crate::vectors::watch_control(watch, 0),
+            second_on = in(reg) crate::vectors::watch_control(watch, 1),
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Leave EL0 nothing of what ran on this processor before: no word in
+/// TPIDRRO_EL0, and no breakpoint or watchpoint. Then let the ones that
+/// `set_watches` installs trap.
+#[allow(unsafe_code)]
+fn prepare_el0() {
+    // SAFETY: At EL1. ID_AA64DFR0_EL1 says how many breakpoints and watchpoints
+    // there are, less one, and only those are written. MDSCR_EL1 gets MDE and
+    // nothing else, so debug exceptions come from EL0 only.
+    unsafe {
+        asm!(
+            "msr tpidrro_el0, xzr",
+            "msr oslar_el1, xzr",
+            "mrs {ids}, id_aa64dfr0_el1",
+            "ubfx {count}, {ids}, #12, #4",
+            ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+            "cmp {count}, #\\n",
+            "b.lo 2f",
+            "msr dbgbcr\\n\\()_el1, xzr",
+            ".endr",
+            "2:",
+            "ubfx {count}, {ids}, #20, #4",
+            ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
+            "cmp {count}, #\\n",
+            "b.lo 3f",
+            "msr dbgwcr\\n\\()_el1, xzr",
+            ".endr",
+            "3:",
+            "msr mdscr_el1, {mde}",
+            "isb",
+            ids = out(reg) _,
+            count = out(reg) _,
+            mde = in(reg) 1u64 << 15,
+            options(nomem, nostack),
+        );
+    }
+}
+
+/// Give a secondary what the boot processor has before it enters EL0
+/// (`fos-zpsb`): the kernel's vectors in place of those that park, its debug
+/// registers in a known state, and its timer's interrupt. Return whether the
+/// timer can end a turn here.
+fn prepare_secondary() -> bool {
+    install_vbar_el1();
+    prepare_el0();
+    set_tick(None);
+    route_timer_here().is_ok()
 }

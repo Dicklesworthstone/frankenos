@@ -1639,6 +1639,9 @@ pub enum ProbePage {
     CodeWrite,
     /// The code frame, executable and read-only.
     CodeExecute,
+    /// The page of the two tasks that move between processors (`fos-zpsb`),
+    /// for user mode, executable and read-only.
+    Tasks,
 }
 
 /// What one processor does to its own cached copies in the multi-CPU probe.
@@ -1653,6 +1656,12 @@ pub trait ProbeCpu {
     fn invalidate(&mut self);
     /// Forget instructions fetched before the code was published.
     fn synchronize(&mut self);
+    /// What a task can lose here. The migration probe takes each away once, to
+    /// see that the loss is found.
+    const RESIDUES: &'static [TaskLoss];
+    /// Run this processor's task of `turn`, if any, in user mode until its
+    /// time is up (`fos-zpsb`), and return what it had lost.
+    fn task(&mut self, turn: TaskTurn) -> Option<TaskLoss>;
     /// One turn of a wait.
     fn relax(&mut self) {
         core::hint::spin_loop();
@@ -1695,6 +1704,8 @@ pub struct ProbeReport {
     pub code_fresh: u32,
     /// Every processor answered every step and the address leads nowhere.
     pub retired: bool,
+    /// The migration probe, which only runs when this one passed.
+    pub tasks: TaskReport,
 }
 
 impl ProbeReport {
@@ -1731,6 +1742,168 @@ impl core::fmt::Display for ProbeReport {
     }
 }
 
+/// What a task that moves between processors found changed (`fos-zpsb`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TaskLoss {
+    Integer = 1,
+    Vector = 2,
+    X87 = 3,
+    /// The floating-point control words.
+    Control = 4,
+    ThreadPointer = 5,
+    Watchpoint = 6,
+    /// The task did not get on, however long its turn.
+    Stalled = 7,
+    /// Something other than the timer ended the turn, or it never began.
+    Trap = 8,
+}
+
+impl TaskLoss {
+    const ALL: [Self; 8] = [
+        Self::Integer,
+        Self::Vector,
+        Self::X87,
+        Self::Control,
+        Self::ThreadPointer,
+        Self::Watchpoint,
+        Self::Stalled,
+        Self::Trap,
+    ];
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|&loss| loss as u32 == code)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "integer",
+            Self::Vector => "vector",
+            Self::X87 => "x87",
+            Self::Control => "control",
+            Self::ThreadPointer => "thread_pointer",
+            Self::Watchpoint => "watchpoint",
+            Self::Stalled => "stalled",
+            Self::Trap => "trap",
+        }
+    }
+}
+
+/// One processor's part in one turn of the migration probe (`fos-zpsb`): two
+/// tasks run at the same time on two processors, and then each moves on to the
+/// next one, so every processor runs both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskTurn {
+    pub turn: u32,
+    /// This processor, from 0 in the order they joined, of `cpus`.
+    pub cpu: u32,
+    pub cpus: u32,
+    /// What this run takes away.
+    pub residue: Option<TaskLoss>,
+}
+
+impl TaskTurn {
+    /// Turns after which every processor has run both tasks twice.
+    pub const fn count(cpus: u32) -> u32 {
+        if cpus < 2 { 4 } else { cpus * 2 }
+    }
+
+    /// The task this processor runs, 0 or 1. A processor on its own takes them
+    /// in turn.
+    pub const fn task(self) -> Option<usize> {
+        if self.cpus < 2 {
+            return Some((self.turn % 2) as usize);
+        }
+        if self.turn % self.cpus == self.cpu {
+            Some(0)
+        } else if (self.turn + 1) % self.cpus == self.cpu {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the task has not run before.
+    pub const fn first(self) -> bool {
+        self.turn == 0 || (self.cpus < 2 && self.turn == 1)
+    }
+
+    /// What the task has to begin this turn with as the other task would have
+    /// it: in the second turn of a run that takes something away.
+    pub const fn damage(self) -> Option<TaskLoss> {
+        if self.turn == 1 { self.residue } else { None }
+    }
+
+    /// What the gate passes for a turn. No more than 128 processors start.
+    const fn word(turn: u32, cpus: u32, residue: Option<TaskLoss>) -> u32 {
+        let residue = match residue {
+            Some(loss) => loss as u32,
+            None => 0,
+        };
+        turn << 16 | residue << 8 | cpus
+    }
+
+    fn from_word(word: u32, cpu: u32) -> Self {
+        Self {
+            turn: word >> 16,
+            cpu,
+            cpus: word & 0xff,
+            residue: TaskLoss::from_code(word >> 8 & 0xff),
+        }
+    }
+}
+
+/// What the migration probe saw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskReport {
+    pub cpus: u32,
+    /// Turns that went well, and those there should be.
+    pub turns: u32,
+    pub expected: u32,
+    /// What a task lost in the turn after those, and on which processor.
+    pub lost: Option<(u32, TaskLoss)>,
+    /// Things taken away from the tasks afterwards, and those they named.
+    pub seeded: u32,
+    pub caught: u32,
+    /// Every processor answered every turn and the address leads nowhere.
+    pub retired: bool,
+}
+
+impl TaskReport {
+    /// Whether the tasks kept every register on every processor, and would
+    /// have noticed otherwise.
+    pub fn passed(&self) -> bool {
+        self.retired
+            && self.turns > 0
+            && self.turns == self.expected
+            && self.lost.is_none()
+            && self.seeded > 0
+            && self.caught == self.seeded
+    }
+}
+
+impl core::fmt::Display for TaskReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "tasks=2 cpus={} turns={} expected_turns={} lost=",
+            self.cpus, self.turns, self.expected
+        )?;
+        match self.lost {
+            Some((cpu, loss)) => write!(f, "{}:cpu{cpu}", loss.name())?,
+            None => f.write_str("none")?,
+        }
+        write!(
+            f,
+            " seeded={} caught={} retired={} {}",
+            self.seeded,
+            self.caught,
+            u8::from(self.retired),
+            if self.passed() { "ok" } else { "fail" }
+        )
+    }
+}
+
 /// One step of the probe, which every processor does before the next begins.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeStep {
@@ -1739,6 +1912,7 @@ enum ProbeStep {
     Invalidate = 3,
     Synchronize = 4,
     End = 5,
+    Task = 6,
 }
 
 /// The joined count's flag: the owner has begun, nobody joins any more.
@@ -1758,6 +1932,9 @@ pub struct ProbeGate {
     want: core::sync::atomic::AtomicU32,
     done: core::sync::atomic::AtomicU32,
     matched: core::sync::atomic::AtomicU32,
+    /// The first loss of a run of the tasks: the processor, then the
+    /// [`TaskLoss`] in the low byte. Zero for none.
+    lost: core::sync::atomic::AtomicU32,
 }
 
 impl Default for ProbeGate {
@@ -1776,11 +1953,13 @@ impl ProbeGate {
             want: AtomicU32::new(0),
             done: AtomicU32::new(0),
             matched: AtomicU32::new(0),
+            lost: AtomicU32::new(0),
         }
     }
 
-    /// Do `step` on this processor: whether it gave `want`.
-    fn perform<C: ProbeCpu>(cpu: &mut C, step: u32, want: u32) -> Option<bool> {
+    /// Do `step` on processor `id`: whether it gave `want`.
+    fn perform<C: ProbeCpu>(&self, cpu: &mut C, id: u32, step: u32, want: u32) -> Option<bool> {
+        use core::sync::atomic::Ordering;
         if step == ProbeStep::Load as u32 {
             Some(cpu.load() == want)
         } else if step == ProbeStep::Call as u32 {
@@ -1791,6 +1970,17 @@ impl ProbeGate {
         } else if step == ProbeStep::Synchronize as u32 {
             cpu.synchronize();
             Some(true)
+        } else if step == ProbeStep::Task as u32 {
+            let lost = cpu.task(TaskTurn::from_word(want, id));
+            if let Some(loss) = lost {
+                let word = id << 8 | loss as u32;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "only the first loss of a run is kept"
+                )]
+                let _ = (self.lost).compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            Some(lost.is_none())
         } else {
             None
         }
@@ -1801,7 +1991,8 @@ impl ProbeGate {
     /// nothing: nobody waits for it, and the address may lead nowhere.
     pub fn follow<C: ProbeCpu>(&self, cpu: &mut C, patience: u64) {
         use core::sync::atomic::Ordering;
-        if self.joined.fetch_add(1, Ordering::AcqRel) & PROBE_CLOSED != 0 {
+        let before = self.joined.fetch_add(1, Ordering::AcqRel);
+        if before & PROBE_CLOSED != 0 {
             return;
         }
         let mut last = 0;
@@ -1820,7 +2011,7 @@ impl ProbeGate {
             };
             last = word;
             let want = self.want.load(Ordering::Relaxed);
-            let Some(matched) = Self::perform(cpu, word % PROBE_STEPS, want) else {
+            let Some(matched) = self.perform(cpu, before + 1, word % PROBE_STEPS, want) else {
                 return;
             };
             self.matched
@@ -1853,6 +2044,9 @@ impl ProbeGate {
             number: 0,
         };
         report.retired = lead.probe(&mut report).is_some();
+        if report.passed() {
+            report.tasks.retired = lead.tasks(&mut report.tasks).is_some();
+        }
         lead.begin(ProbeStep::End, 0);
         report
     }
@@ -1885,7 +2079,7 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
     fn all(&mut self, step: ProbeStep, want: u32) -> Option<u32> {
         use core::sync::atomic::Ordering;
         self.begin(step, want);
-        let own = ProbeGate::perform(self.cpu, step as u32, want)?;
+        let own = self.gate.perform(self.cpu, 0, step as u32, want)?;
         let mut waited = 0;
         while self.gate.done.load(Ordering::Acquire) < self.joined {
             if waited >= self.patience {
@@ -1925,6 +2119,47 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
             report.code_fresh = self.code(2)?;
         }
         self.turn(ProbePage::Unmapped)
+    }
+
+    /// Move the two tasks around all processors, twice, then take one thing at
+    /// a time away from them. `None` where a processor gave no answer: it may
+    /// still run a task, so the page stays.
+    fn tasks(&mut self, report: &mut TaskReport) -> Option<()> {
+        report.cpus = self.joined + 1;
+        report.expected = TaskTurn::count(report.cpus);
+        report.seeded = C::RESIDUES.len() as u32;
+        self.turn(ProbePage::Tasks)?;
+        (report.turns, report.lost) = self.migrate(report.expected, None)?;
+        // Tasks that lose something by themselves say nothing about the rest.
+        if report.lost.is_none() {
+            for &residue in C::RESIDUES {
+                let (_, lost) = self.migrate(2, Some(residue))?;
+                report.caught += u32::from(lost.is_some_and(|(_, loss)| loss == residue));
+            }
+        }
+        self.turn(ProbePage::Unmapped)
+    }
+
+    /// Up to `turns` turns of two new tasks: those that went well, and the
+    /// loss that ended the run.
+    #[allow(clippy::type_complexity)]
+    fn migrate(
+        &mut self,
+        turns: u32,
+        residue: Option<TaskLoss>,
+    ) -> Option<(u32, Option<(u32, TaskLoss)>)> {
+        use core::sync::atomic::Ordering;
+        self.gate.lost.store(0, Ordering::Relaxed);
+        let cpus = self.joined + 1;
+        for turn in 0..turns {
+            let word = TaskTurn::word(turn, cpus, residue);
+            if self.all(ProbeStep::Task, word)? != cpus {
+                let lost = self.gate.lost.load(Ordering::Relaxed);
+                let loss = TaskLoss::from_code(lost & 0xff).unwrap_or(TaskLoss::Trap);
+                return Some((turn, Some((lost >> 8, loss))));
+            }
+        }
+        Some((turns, None))
     }
 
     /// Write a function that returns `value`, publish it, and have every

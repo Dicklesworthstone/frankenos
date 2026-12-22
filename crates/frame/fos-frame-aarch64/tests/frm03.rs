@@ -2558,7 +2558,7 @@ fn fos_w4qs_aarch64_smp_plans_reserves_and_records_what_a_secondary_reads() {
         Err(SmpRefusal::OverLimit(MAX_CPUS + 1))
     );
 
-    // One page per listed processor, the reader's included, in one run of
+    // Two pages per listed processor, the reader's included, in one run of
     // 1-2 GiB. Only the reader: nothing reserved and nothing to map.
     let asked = RefCell::new(Vec::new());
     let reserve = |plan: ApPlan, base: Option<u64>| {
@@ -2576,7 +2576,7 @@ fn fos_w4qs_aarch64_smp_plans_reserves_and_records_what_a_secondary_reads() {
 
     let base = 0x4800_0000;
     let reserved = reserve(plan, Some(base)).unwrap();
-    assert_eq!(*asked.borrow(), [(4, STACK_LIMIT)]);
+    assert_eq!(*asked.borrow(), [(8, STACK_LIMIT)]);
     assert_eq!(
         (reserved.stacks(), reserved.stack_bytes()),
         (base, 4 * STACK_BYTES)
@@ -5560,7 +5560,7 @@ fn fos_op9q_arm_dtb_acpi_and_pptt_parsers_are_fuzz_clean() {
 
 #[test]
 fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
-    use fos_frame_aarch64::mmu::{DESC_SH_INNER, LOADED};
+    use fos_frame_aarch64::mmu::{DESC_NG, DESC_SH_INNER, LOADED};
     let root = 0x4100_0000;
     let early = || {
         let mut tables = Box::new(EarlyArmTables::empty());
@@ -5592,15 +5592,24 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
         DESC_VALID | DESC_TABLE_OR_PAGE | DESC_AF | DESC_UXN | DESC_ATTR_NORMAL | DESC_SH_INNER;
     for (leaf, want) in [
         (
-            (frame, false, false),
+            (frame, false, false, false),
             frame | page | DESC_AP_RO_EL1 | DESC_PXN,
         ),
         (
-            (frame + PAGE_SIZE_4K, false, false),
+            (frame + PAGE_SIZE_4K, false, false, false),
             (frame + PAGE_SIZE_4K) | page | DESC_AP_RO_EL1 | DESC_PXN,
         ),
-        ((frame, true, false), frame | page | DESC_PXN),
-        ((frame, false, true), frame | page | DESC_AP_RO_EL1),
+        ((frame, true, false, false), frame | page | DESC_PXN),
+        ((frame, false, true, false), frame | page | DESC_AP_RO_EL1),
+        // A page that EL0 runs, EL1 does not.
+        (
+            (frame, false, true, true),
+            ((frame | page) & !DESC_UXN) | DESC_AP_RO_EL1 | DESC_AP_USER | DESC_NG | DESC_PXN,
+        ),
+        (
+            (frame, false, false, true),
+            frame | page | DESC_AP_RO_EL1 | DESC_AP_USER | DESC_NG | DESC_PXN,
+        ),
     ] {
         tables.set_probe_page(root, Some(leaf)).unwrap();
         assert_eq!(tables.l3_user[0].entries[0], want);
@@ -5610,7 +5619,7 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
         // A live page is not replaced: it must lead nowhere first.
         let live = copy_arm(&tables);
         assert_eq!(
-            tables.set_probe_page(root, Some((frame, false, false))),
+            tables.set_probe_page(root, Some((frame, false, false, false))),
             Err(MmuError::DeviceWindowInUse)
         );
         assert!(same_arm(&tables, &live));
@@ -5622,9 +5631,13 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
     assert!(tables.holds_run(root, run));
 
     for (leaf, want) in [
-        ((frame, true, true), MmuError::WritableAndExecutable),
-        ((frame + 8, false, false), MmuError::MisalignedAddress),
-        ((1 << 52, false, false), MmuError::MisalignedAddress),
+        ((frame, true, true, false), MmuError::WritableAndExecutable),
+        ((frame, true, true, true), MmuError::WritableAndExecutable),
+        (
+            (frame + 8, false, false, false),
+            MmuError::MisalignedAddress,
+        ),
+        ((1 << 52, false, false, false), MmuError::MisalignedAddress),
     ] {
         assert_eq!(tables.set_probe_page(root, Some(leaf)), Err(want));
         assert!(same_arm(&tables, &empty));
@@ -5643,7 +5656,7 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
         let mut used = early();
         *other(&mut used) = 0x4700_0000 | DESC_VALID;
         let before = copy_arm(&used);
-        for leaf in [None, Some((frame, false, false))] {
+        for leaf in [None, Some((frame, false, false, false))] {
             assert_eq!(
                 used.set_probe_page(root, leaf),
                 Err(MmuError::DeviceWindowInUse),
@@ -5651,5 +5664,228 @@ fn fos_zyju8_probe_page_breaks_before_it_makes_and_gives_the_window_back() {
             );
             assert!(same_arm(&used, &before), "{i}");
         }
+    }
+}
+
+/// `fos-zpsb`: a processor wakes its own redistributor, found by its affinity,
+/// or none at all. Another one's would leave its timer without an interrupt.
+#[test]
+fn fos_zpsb_arm_each_processor_finds_its_own_redistributor() {
+    use fos_frame_aarch64::discovery::MAX_CPUS;
+    use fos_frame_aarch64::smp::redistributor;
+    const FIRST: u64 = 0x080A_0000;
+    const VLPIS: u32 = 1 << 1;
+    const LAST: u32 = 1 << 4;
+    // Each frame's GICR_TYPER, low word then affinity, one stride apart.
+    let run = |stride: u64, kinds: &'static [(u32, u32)]| {
+        move |at: u64| {
+            let (frame, reg) = ((at - FIRST) / stride, (at - FIRST) % stride);
+            let (low, affinity) = kinds[frame as usize];
+            match reg {
+                0x8 => low,
+                0xC => affinity,
+                _ => panic!("{reg:#x}"),
+            }
+        }
+    };
+    let v3 = run(
+        0x2_0000,
+        &[(0, 0), (1 << 8, 1), (0, 0x0200_0105), (LAST, 3), (0, 4)],
+    );
+    for (affinity, frame) in [(0, 0), (1, 1), (0x0200_0105, 2), (3, 3)] {
+        let found = redistributor(FIRST, affinity, &v3);
+        assert_eq!(found, Some(FIRST + frame * 0x2_0000));
+    }
+    // The one after the last belongs to nobody here.
+    assert_eq!(redistributor(FIRST, 4, &v3), None);
+    let v4 = run(0x4_0000, &[(VLPIS, 7), (VLPIS | LAST, 8)]);
+    assert_eq!(redistributor(FIRST, 8, &v4), Some(FIRST + 0x4_0000));
+    assert_eq!(redistributor(FIRST, 9, &v4), None);
+
+    // No address, one that is not mapped, and a run that never ends.
+    let never = |_: u64| -> u32 { panic!("read") };
+    assert_eq!(redistributor(0, 0, never), None);
+    assert_eq!(redistributor(1 << 30, 0, never), None);
+    let reads = std::cell::Cell::new(0);
+    let endless = |at: u64| {
+        reads.set(reads.get() + 1);
+        assert!(at < 1 << 30);
+        0
+    };
+    assert_eq!(redistributor(FIRST, 1, endless), None);
+    assert_eq!(reads.replace(0), 2 * MAX_CPUS);
+    assert_eq!(redistributor((1 << 30) - 0x2_0000, 1, endless), None);
+    assert_eq!(reads.get(), 2);
+}
+
+/// `fos-zpsb`: a program gets a watchpoint only on its own memory, in a slot
+/// that every processor has, and it stops EL0 alone.
+#[test]
+fn fos_zpsb_arm_watchpoints_stay_in_the_program_window() {
+    use fos_frame_aarch64::mmu::LOADED;
+    use fos_frame_aarch64::vectors::{ThreadState, WATCH_SLOTS, watch_control};
+    let window = LOADED.range();
+    let mut thread = ThreadState::FRESH;
+    for (slot, addr) in [
+        (0, window.start - 8),
+        (0, window.end),
+        (0, window.start + 4),
+        (0, 0x4000_0000),
+        (0, 0),
+        (0, 0xFFFF_8000_0000_0000),
+        (WATCH_SLOTS, window.start),
+    ] {
+        assert!(!thread.set_watch(slot, addr), "{slot} {addr:#x}");
+        assert_eq!(thread, ThreadState::FRESH);
+    }
+    let controls = |thread: &ThreadState| [0, 1].map(|slot| watch_control(thread.watch(), slot));
+    assert_eq!(controls(&thread), [0, 0]);
+    assert!(thread.set_watch(1, window.end - 8));
+    assert_eq!(thread.watch().watch_addrs, [0, window.end - 8, 0, 0]);
+    // Enabled, for EL0 only, loads and stores, all eight bytes.
+    assert_eq!(controls(&thread), [0, 0x1FFD]);
+    assert!(thread.set_watch(0, window.start));
+    assert_eq!(controls(&thread), [0x1FFD, 0x1FFD]);
+}
+
+fn task_trap(syndrome: u64, far: u64) -> fos_frame_aarch64::vectors::UserTrap {
+    fos_frame_aarch64::vectors::UserTrap {
+        pc: fos_frame_aarch64::vectors::TaskState::PAGE + 100,
+        sp: 7,
+        status: 0x6000_0000 | 1 << 21,
+        syndrome,
+        far,
+        value: 0,
+        mask: 0,
+        regs: [9; 31],
+    }
+}
+
+/// `fos-zpsb`: the two tasks differ in every register they check, so one that
+/// finds what the other left finds something wrong. Each seeded loss changes
+/// its own kind of register and nothing else.
+#[test]
+fn fos_zpsb_arm_tasks_differ_in_every_register_they_check() {
+    use fos_frame_aarch64::mmu::LOADED;
+    use fos_frame_aarch64::vectors::{EntryPlan, TaskState, loaded_context};
+    use fos_frame_api::mmu::TaskLoss;
+    let saved = |task: &TaskState| loaded_context(&task_trap(0, 0), &task.thread).fp;
+    // Every number a task checks, in the order it does.
+    let numbers = |task: &TaskState| -> Vec<u64> {
+        let fp = saved(task);
+        let halves = fp[16..512].as_chunks::<8>().0;
+        let registers = std::iter::once(0).chain(3..30).map(|reg| task.regs[reg]);
+        let vectors = halves.iter().map(|half| u64::from_le_bytes(*half));
+        registers.chain([task.sp]).chain(vectors).collect()
+    };
+    let tasks = [0, 1].map(|task| {
+        let mut state = TaskState::EMPTY;
+        state.reset(task);
+        state
+    });
+    for (task, state) in tasks.iter().enumerate() {
+        let sequence = numbers(state);
+        assert_eq!(sequence.len(), 1 + 27 + 1 + 62);
+        assert!(
+            sequence
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == TaskState::STEP)
+        );
+        let words = LOADED.base + 2048 + 64 * task as u64;
+        assert_eq!(state.regs[30], TaskState::WORD[task]);
+        assert_eq!(state.thread.thread_pointer(), words);
+        assert_eq!(state.thread.watch().active_mask, 1 << task);
+        assert_eq!(state.thread.watch().watch_addrs[task], words + 8);
+        for (plan, pc) in [
+            (state.plan(), LOADED.base + 16),
+            (state.watch_plan(), LOADED.base),
+        ] {
+            let sp = state.sp;
+            assert_eq!(plan, Some(EntryPlan { pc, sp, flags: 0 }));
+        }
+    }
+    let (first, second) = (numbers(&tasks[0]), numbers(&tasks[1]));
+    assert!(first.iter().all(|number| !second.contains(number)));
+
+    let kinds = |a: &TaskState, b: &TaskState| {
+        let (fp, other) = (saved(a), saved(b));
+        let (thread, others) = (&a.thread, &b.thread);
+        [
+            (TaskLoss::Integer, (a.regs, a.sp) != (b.regs, b.sp)),
+            (TaskLoss::Vector, fp[..512] != other[..512]),
+            (TaskLoss::Control, fp[512..] != other[512..]),
+            (
+                TaskLoss::ThreadPointer,
+                thread.thread_pointer() != others.thread_pointer(),
+            ),
+            (TaskLoss::Watchpoint, thread.watch() != others.watch()),
+        ]
+        .into_iter()
+        .filter_map(|(loss, changed)| changed.then_some(loss))
+        .collect::<Vec<_>>()
+    };
+    let all = kinds(&tasks[0], &tasks[1]);
+    assert_eq!(all.len(), 5);
+    for (task, own) in tasks.iter().enumerate() {
+        for &loss in &all {
+            let mut state = *own;
+            state.damage(task, loss);
+            assert_eq!(kinds(&state, own), [loss]);
+        }
+        for none in [TaskLoss::X87, TaskLoss::Stalled, TaskLoss::Trap] {
+            let mut state = *own;
+            state.damage(task, none);
+            assert_eq!(state, *own);
+        }
+    }
+}
+
+/// `fos-zpsb`: only the end of its turn lets a task go on, with the registers
+/// it was stopped with. Everything else says what it lost.
+#[test]
+fn fos_zpsb_arm_a_task_says_what_it_lost() {
+    use fos_frame_aarch64::vectors::{SVC_SYNDROME, TICK_SYNDROME, TaskState};
+    use fos_frame_api::mmu::TaskLoss;
+    const WATCHPOINT: u64 = 0xD200_0022;
+    let brk = |code: u64| 0xF200_0000 | code;
+    for task in [0, 1] {
+        let mut start = TaskState::EMPTY;
+        start.reset(task);
+        for (syndrome, loss) in [
+            (brk(1), TaskLoss::Integer),
+            (brk(2), TaskLoss::Vector),
+            (brk(5), TaskLoss::ThreadPointer),
+            (brk(6), TaskLoss::Watchpoint),
+            (brk(0), TaskLoss::Trap),
+            (brk(9), TaskLoss::Trap),
+            (WATCHPOINT, TaskLoss::Watchpoint),
+            // A read that faults, and then a fetch.
+            (0x9200_0007, TaskLoss::ThreadPointer),
+            (0x8200_0007, TaskLoss::Trap),
+            (0x0200_0000, TaskLoss::Trap),
+            (SVC_SYNDROME, TaskLoss::Trap),
+            // An interrupt that was not the timer's.
+            (0, TaskLoss::Trap),
+        ] {
+            let mut state = start;
+            let lost = state.after(task, &task_trap(syndrome, 0));
+            assert_eq!((lost, state), (Some(loss), start), "{syndrome:#x}");
+        }
+        let own = TaskState::words(task) + TaskState::WATCHED;
+        let other = TaskState::words(1 - task) + TaskState::WATCHED;
+        assert!(TaskState::watched(task, &task_trap(WATCHPOINT, own)));
+        assert!(!TaskState::watched(task, &task_trap(WATCHPOINT, other)));
+        assert!(!TaskState::watched(task, &task_trap(brk(6), own)));
+
+        // The condition flags go on with the task, and nothing else of SPSR.
+        let tick = task_trap(TICK_SYNDROME, 0);
+        let mut state = start;
+        assert_eq!(state.after(task, &tick), None);
+        assert_eq!((state.regs, state.sp), ([9; 31], 7));
+        assert_eq!((state.pc, state.flags), (tick.pc, 0x6000_0000));
+        assert_eq!(state.count(), 9);
+        let mut state = start;
+        state.damage(task, TaskLoss::Control);
+        assert_eq!(state.after(task, &tick), Some(TaskLoss::Control));
     }
 }

@@ -2,12 +2,17 @@
 //! 100% safe Rust.
 
 pub const EC_SVC64: u8 = 0x15;
+pub const EC_DATA_ABORT_LOWER_EL: u8 = 0x24;
 pub const EC_DATA_ABORT_SAME_EL: u8 = 0x25;
 pub const EC_BRK64: u8 = 0x3C;
+pub const EC_WATCHPOINT_LOWER_EL: u8 = 0x34;
 
+use crate::mmu::LOADED;
+use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
-    TICK_NS, UserReturnPlan, UserStep, linux_exit_status, linux_is_yield, loaded_call_resumes,
+    AddrWidth, Arm64UserContext, DebugRegs, Isa, LoadedContext, LoadedImage, LoadedStop,
+    THREAD_YIELD_ID, TICK_NS, UserReturnPlan, UserStep, linux_exit_status, linux_is_yield,
+    loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -48,7 +53,8 @@ pub struct UserTrap {
 
 /// What a loaded program keeps across its calls besides the integer registers
 /// (`fos-lsuqz`), at the offsets `fos_el0_enter` and `fos_el0_sync` use: its
-/// thread pointer TPIDR_EL0, FPCR, FPSR and, from byte 32, Q0..Q31.
+/// thread pointer TPIDR_EL0, FPCR, FPSR and, from byte 32, Q0..Q31. Its
+/// watchpoints follow, which `enter_el0` installs (`fos-zpsb`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct ThreadState {
@@ -57,6 +63,7 @@ pub struct ThreadState {
     fpsr: u64,
     reserved: u64,
     q: [[u64; 2]; 32],
+    watch: DebugRegs,
 }
 
 impl ThreadState {
@@ -67,7 +74,41 @@ impl ThreadState {
         fpsr: 0,
         reserved: 0,
         q: [[0; 2]; 32],
+        watch: DebugRegs::empty(false),
     };
+
+    pub const fn thread_pointer(&self) -> u64 {
+        self.tpidr_el0
+    }
+
+    pub const fn watch(&self) -> &DebugRegs {
+        &self.watch
+    }
+
+    /// Watch the eight bytes at `addr` in one of [`WATCH_SLOTS`] slots, or
+    /// return false and change nothing. Only an aligned address of the loaded
+    /// program's window is taken, the only one where a program has memory.
+    pub fn set_watch(&mut self, slot: usize, addr: u64) -> bool {
+        slot < WATCH_SLOTS
+            && addr.is_multiple_of(8)
+            && LOADED.range().contains(&addr)
+            && (self.watch)
+                .set_watchpoint(slot, addr, AddrWidth::Bits48)
+                .is_ok()
+    }
+}
+
+/// The watchpoints that every processor has at least.
+pub const WATCH_SLOTS: usize = 2;
+
+/// `DBGWCR<slot>_EL1` for `watch`: a slot in use traps EL0's reads and writes
+/// of its eight bytes, and none of EL1's.
+pub fn watch_control(watch: &DebugRegs, slot: usize) -> u64 {
+    if watch.active_mask >> slot & 1 != 0 {
+        0xFF << 5 | 0b11 << 3 | 0b10 << 1 | 1
+    } else {
+        0
+    }
 }
 
 /// The bits of FPCR and FPSR that EL0 can set on this kernel, which lets it
@@ -106,8 +147,153 @@ impl ThreadState {
 const _: () = assert!(
     core::mem::offset_of!(ThreadState, fpsr) == 16
         && core::mem::offset_of!(ThreadState, q) == 32
-        && size_of::<ThreadState>() == 544
+        && core::mem::offset_of!(ThreadState, watch) == 544
 );
+
+/// One of the two tasks that move between processors (`fos-zpsb`). It has a
+/// page of code and no memory it can write, so what it knows is in registers.
+/// They hold one sequence of numbers, [`TaskState::STEP`] apart: X0, the
+/// registers from X3 to X29, SP, then V1 to V31 with two numbers each. The task
+/// checks all of them against X0, adds one to each, and starts again. X30 holds
+/// the word that its TPIDR_EL0 leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskState {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub flags: u64,
+    pub thread: ThreadState,
+}
+
+impl TaskState {
+    /// The task's page, and in it the entry that reads the watched word, the
+    /// loop, and the tasks' words: the one for X30, the watched one, and the
+    /// address of the other task's watched one.
+    pub const PAGE: u64 = LOADED.base;
+    pub const LOOP: u64 = 16;
+    pub const WORDS: u64 = 2048;
+    pub const WORDS_BYTES: u64 = 64;
+    pub const WATCHED: u64 = 8;
+    /// An immediate of `ADD`, shifted by 12.
+    pub const STEP: u64 = 0x101 << 12;
+    /// The tasks' words for X30.
+    pub const WORD: [u64; 2] = [0x7A5C_0000_0000_0001, 0x7A5C_0000_0000_0002];
+    /// Where the two sequences start.
+    const FIRST: [u64; 2] = [0x1100_0000_0000, 0x2200_0000_0000];
+    /// One task rounds up and the other down, and each has seen another
+    /// exception. Their instructions change neither register.
+    const FPCR: [u64; 2] = [0b01 << 22, 0b10 << 22];
+    const FPSR: [u64; 2] = [1, 1 << 4];
+
+    pub const EMPTY: Self = Self {
+        regs: [0; 31],
+        sp: 0,
+        pc: 0,
+        flags: 0,
+        thread: ThreadState::FRESH,
+    };
+
+    /// Start `task`, 0 or 1, at its loop.
+    #[inline(never)]
+    pub fn reset(&mut self, task: usize) {
+        *self = Self::EMPTY;
+        let mut value = Self::FIRST[task];
+        self.regs[0] = value;
+        let mut next = || {
+            value += Self::STEP;
+            value
+        };
+        self.regs[3..30].fill_with(&mut next);
+        self.sp = next();
+        self.regs[30] = Self::WORD[task];
+        self.pc = Self::PAGE + Self::LOOP;
+        // V0 is the task's scratch register, as X1 and X2 are.
+        self.thread.q.as_flattened_mut()[2..].fill_with(&mut next);
+        self.thread.fpcr = Self::FPCR[task];
+        self.thread.fpsr = Self::FPSR[task];
+        let words = Self::words(task);
+        self.thread.tpidr_el0 = words;
+        // The address is in the window: it is not refused.
+        self.thread.set_watch(task, words + Self::WATCHED);
+    }
+
+    /// Where the words of `task` are.
+    pub const fn words(task: usize) -> u64 {
+        Self::PAGE + Self::WORDS + task as u64 * Self::WORDS_BYTES
+    }
+
+    /// Give `task` what the other task starts with, of one kind.
+    #[inline(never)]
+    pub fn damage(&mut self, task: usize, loss: TaskLoss) {
+        let mut other = Self::EMPTY;
+        other.reset(1 - task);
+        let (to, from) = (&mut self.thread, &other.thread);
+        match loss {
+            // One register: all of them would only be another task's.
+            TaskLoss::Integer => self.regs[29] = other.regs[29],
+            TaskLoss::Vector => to.q[1..].copy_from_slice(&from.q[1..]),
+            TaskLoss::Control => (to.fpcr, to.fpsr) = (from.fpcr, from.fpsr),
+            TaskLoss::ThreadPointer => to.tpidr_el0 = from.tpidr_el0,
+            TaskLoss::Watchpoint => to.watch = from.watch,
+            TaskLoss::X87 | TaskLoss::Stalled | TaskLoss::Trap => {}
+        }
+    }
+
+    /// How often the task checked its registers, from an arbitrary start.
+    pub const fn count(&self) -> u64 {
+        self.regs[0]
+    }
+
+    /// Go on where the task stopped. As after any tick, its SP is no address.
+    pub fn plan(&self) -> Option<EntryPlan> {
+        Some(EntryPlan {
+            sp: self.sp,
+            flags: self.flags,
+            ..eret_plan(self.pc, 0, &self.regs)?
+        })
+    }
+
+    /// Read the watched word instead, which must trap.
+    pub fn watch_plan(&self) -> Option<EntryPlan> {
+        Some(EntryPlan {
+            sp: self.sp,
+            flags: self.flags,
+            ..eret_plan(Self::PAGE, 0, &self.regs)?
+        })
+    }
+
+    /// Whether `trap` is the watchpoint of `task`, at its own word.
+    pub fn watched(task: usize, trap: &UserTrap) -> bool {
+        exception_class(trap) == EC_WATCHPOINT_LOWER_EL
+            && trap.far == Self::words(task) + Self::WATCHED
+    }
+
+    /// What the end of an entry of `task` says it lost. At the end of its turn
+    /// the task keeps its registers from `trap`. A check that fails ends in a
+    /// `BRK` that names the loss. It reads only through its thread pointer, so
+    /// a read that faults has lost that.
+    pub fn after(&mut self, task: usize, trap: &UserTrap) -> Option<TaskLoss> {
+        if trap.syndrome != TICK_SYNDROME {
+            let named = TaskLoss::from_code((trap.syndrome & 0xFFFF) as u32);
+            return Some(match exception_class(trap) {
+                EC_WATCHPOINT_LOWER_EL => TaskLoss::Watchpoint,
+                EC_DATA_ABORT_LOWER_EL => TaskLoss::ThreadPointer,
+                EC_BRK64 => named.unwrap_or(TaskLoss::Trap),
+                _ => TaskLoss::Trap,
+            });
+        }
+        self.regs = trap.regs;
+        self.sp = trap.sp;
+        self.pc = trap.pc;
+        self.flags = trap.status & NZCV;
+        let control = (self.thread.fpcr, self.thread.fpsr);
+        (control != (Self::FPCR[task], Self::FPSR[task])).then_some(TaskLoss::Control)
+    }
+}
+
+const fn exception_class(trap: &UserTrap) -> u8 {
+    (trap.syndrome >> 26 & 0x3F) as u8
+}
 
 /// One checked `ERET` to EL0t: user PC, `SP_EL0` and `SPSR_EL1`, with X0..X30
 /// loaded from the registers handed with it.

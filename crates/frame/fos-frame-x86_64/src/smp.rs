@@ -10,10 +10,11 @@ use crate::markers::{MarkerBuf, is_valid_attempt};
 use crate::topology::Topology;
 pub use fos_frame_api::smp::{SmpReport, slot};
 
-/// Other processors one boot can start: one reserved stack page each.
+/// Other processors one boot can start.
 pub const MAX_APS: usize = 127;
-/// Each secondary's stack is one page.
-pub const STACK_SHIFT: u32 = 12;
+/// Each secondary's stack is the upper page of two, and its two fault stacks
+/// share the lower one (`fos-zpsb`).
+pub const STACK_SHIFT: u32 = 13;
 pub const STACK_BYTES: u64 = 1 << STACK_SHIFT;
 /// The ACPI PM timer's rate, in ticks per second.
 pub const PM_HZ: u64 = 3_579_545;
@@ -153,6 +154,13 @@ impl ApPlan {
         self.count as u64 * STACK_BYTES
     }
 
+    /// The tops of the two fault stacks of the processor in `slot`, for its
+    /// TSS's IST1 and IST2.
+    pub fn fault_stacks(stacks: u64, slot: usize) -> [u64; 2] {
+        let lower = stacks + slot as u64 * STACK_BYTES;
+        [lower + PAGE / 2, lower + PAGE]
+    }
+
     /// Reserve the startup page and the stacks with `allocate(pages, below)`,
     /// which returns the base of `pages` pages ending at or below `below`.
     /// Nothing is reserved when there is no other processor.
@@ -171,7 +179,7 @@ impl ApPlan {
         let page = allocate(1, PAGE_LIMIT)
             .filter(|&p| below(p, PAGE, PAGE_LIMIT))
             .ok_or(SmpRefusal::NoPage)?;
-        let stacks = allocate(self.count, STACK_LIMIT)
+        let stacks = allocate((self.stack_bytes() / PAGE) as usize, STACK_LIMIT)
             .filter(|&s| below(s, self.stack_bytes(), STACK_LIMIT))
             .ok_or(SmpRefusal::NoPage)?;
         self.page = page;

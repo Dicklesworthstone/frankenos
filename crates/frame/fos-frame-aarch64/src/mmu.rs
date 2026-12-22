@@ -621,19 +621,24 @@ impl EarlyArmTables {
     }
 
     /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
-    /// [`LOADED`], to `leaf`, a frame with its writable and executable bits,
-    /// or nowhere. EL1 only, through the loaded program's tables, which must
-    /// hold nothing else. A page that leads somewhere must lead nowhere
+    /// [`LOADED`], to `leaf`, a frame with its writable, executable and user
+    /// bits, or nowhere. It goes through the loaded program's tables, which
+    /// must hold nothing else. A page that leads somewhere must lead nowhere
     /// first, with the broadcast after it (break-before-make). Otherwise
     /// refused without a change.
     pub fn set_probe_page(
         &mut self,
         root: u64,
-        leaf: Option<(u64, bool, bool)>,
+        leaf: Option<(u64, bool, bool, bool)>,
     ) -> Result<(), MmuError> {
         let leaf = match leaf {
-            Some((frame, writable, executable)) => {
-                Some(make_el1_page_4k(frame, writable, executable, false, false)?)
+            Some((frame, writable, executable, user)) => {
+                let leaf = make_el1_page_4k(frame, writable, executable, false, user)?;
+                Some(match (user, executable) {
+                    (false, _) => leaf,
+                    (true, false) => leaf | DESC_AP_USER,
+                    (true, true) => (leaf & !DESC_UXN) | DESC_PXN | DESC_AP_USER,
+                })
             }
             None => None,
         };

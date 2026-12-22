@@ -938,19 +938,20 @@ impl EarlyPageTables {
     }
 
     /// Lead the multi-CPU probe's address (`FRM.05`), the first page of
-    /// [`LOADED`], to `leaf`, a frame with its writable and executable bits,
-    /// or nowhere. Supervisor only, through the loaded program's tables,
-    /// which must hold nothing else: otherwise refused without a change. The
-    /// caller has every CPU drop its old translation.
+    /// [`LOADED`], to `leaf`, a frame with its writable, executable and user
+    /// bits, or nowhere. It goes through the loaded program's tables, which
+    /// must hold nothing else: otherwise refused without a change. The caller
+    /// has every CPU drop its old translation.
     pub fn set_probe_page(
         &mut self,
         root: u64,
-        leaf: Option<(u64, bool, bool)>,
+        leaf: Option<(u64, bool, bool, bool)>,
     ) -> Result<(), PagingError> {
         let leaf = match leaf {
-            Some((frame, writable, executable)) => {
-                Some(make_leaf_4k(frame, writable, executable, false)?)
-            }
+            Some((frame, writable, executable, user)) => Some(
+                make_leaf_4k(frame, writable, executable, false)?
+                    | if user { PTE_USER } else { 0 },
+            ),
             None => None,
         };
         let links = [
