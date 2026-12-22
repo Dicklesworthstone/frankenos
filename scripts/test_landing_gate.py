@@ -3583,6 +3583,35 @@ class Landing(unittest.TestCase):
             suffix = tuple(f"fos-n2tl3-{arch}-{name}" for name in runner.REFUSALS)
             self.assertEqual(native[-len(suffix):], suffix)
 
+        # fos-twvy0: FRM.02/FRM.03 clean passed case/suite scratch and retain failing/unrun replay files.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            s_pass = base / "frm02-pass"
+            s_pass.mkdir()
+            img = s_pass / "case1.img"
+            for p in (img, test_frm02_e2e.console_path(img), img.with_suffix(".vars"), img.with_suffix(".writes")):
+                p.write_bytes(b"artifact")
+            ev = s_pass / "events.jsonl"
+            ev.write_text("{}\n", encoding="utf-8")
+            test_frm02_e2e.cleanup_case_artifacts(img)
+            self.assertEqual(sorted(p.name for p in s_pass.iterdir()), ["events.jsonl"])
+            (s_pass / "stray.tmp").write_bytes(b"x")
+            test_frm02_e2e.cleanup_suite_scratch(s_pass, ev, 0)
+            self.assertEqual(sorted(p.name for p in s_pass.iterdir()), ["events.jsonl"])
+            test_frm02_e2e.cleanup_suite_scratch(s_pass, ev, 0, remove_all=True)
+            self.assertFalse(s_pass.exists())
+
+            for rc in (1, 2):
+                s_fail = base / f"frm03-rc-{rc}"
+                s_fail.mkdir()
+                fimg = s_fail / "failed.img"
+                fimg.write_bytes(b"keep-for-replay")
+                fev = s_fail / "events.jsonl"
+                fev.write_text("{}\n", encoding="utf-8")
+                test_frm03_e2e.cleanup_suite_scratch(s_fail, fev, rc, remove_all=True)
+                self.assertTrue(fimg.is_file())
+                self.assertTrue(fev.is_file())
+
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, set())

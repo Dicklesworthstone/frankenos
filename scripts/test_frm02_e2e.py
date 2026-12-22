@@ -1891,9 +1891,51 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
     return counts
 
 
+def cleanup_case_artifacts(img_path: Path) -> None:
+    """Remove a passed case's spent disk, console log, and NVRAM copy (fos-twvy0)."""
+    for artifact in (
+        img_path,
+        console_path(img_path),
+        img_path.with_suffix(".vars"),
+        img_path.with_suffix(".writes"),
+    ):
+        try:
+            artifact.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def cleanup_suite_scratch(
+    scratch: Path,
+    events_path: Path,
+    code: int,
+    *,
+    remove_all: bool = False,
+) -> None:
+    """Clean scratch after a passing suite while retaining everything on failure/unrun (fos-twvy0)."""
+    if code != 0 or not scratch.exists():
+        return
+    resolved_scratch = scratch.resolve()
+    resolved_events = events_path.resolve()
+    if remove_all or not resolved_events.is_relative_to(resolved_scratch):
+        shutil.rmtree(scratch, ignore_errors=True)
+        return
+    for child in list(scratch.iterdir()):
+        if child.resolve() == resolved_events:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="FRM.02 live QEMU x86_64 E2E harness (fos-2u1kb).")
     parser.add_argument("--efi", type=Path, default=DEFAULT_EFI)
+    parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events output path")
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
@@ -1951,7 +1993,8 @@ def main() -> int:
         return 1
     scratch = safe_scratch_base() / f"frm02-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)
-    events_path = scratch / "events.jsonl"
+    events_path = args.events if args.events is not None else (scratch / "events.jsonl")
+    events_path.parent.mkdir(parents=True, exist_ok=True)
 
     cases = [
         (
@@ -2125,10 +2168,13 @@ def main() -> int:
                 "first_divergence": div,
             }
         )
+        if div is None and not res["unreached"]:
+            cleanup_case_artifacts(img)
 
     counts = finish_suite(events_path, events, EXPECTED, run_id, tree, "x86_64",
                           "frm02-clean-1-" + run_id, clean_markers_for_corrupt_check, "trap")
     status, code = suite_status(counts)
+    cleanup_suite_scratch(scratch, events_path, code, remove_all=bool(os.environ.get("FOS_FRAME_RUN")))
     summary = {
         "run": run_id,
         "tree": tree,
@@ -2141,7 +2187,7 @@ def main() -> int:
         "qualifies_frm02_qemu_x86_64": code == 0,
         **counts,
         **stack,
-        "events_path": str(events_path),
+        "events_path": str(events_path) if events_path.is_file() else None,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return code

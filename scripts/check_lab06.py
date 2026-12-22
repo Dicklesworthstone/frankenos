@@ -1594,6 +1594,50 @@ def record_qemu_tcg_capture(
 ) -> dict[str, object]:
     """Record a real file-backed QEMU TCG icount guest run, replay cold + checkpoint, and emit
     a complete v2 `QemuCaptureBundle` verifiable by `fos-lab verify-qemu-capture` (`fos-bh532`, `fos-dem2b`)."""
+    sockets_box: list[Path] = []
+    try:
+        return _record_qemu_tcg_capture_impl(
+            capture_dir,
+            arch,
+            efi_path,
+            attempt_id,
+            candidate_tree=candidate_tree,
+            run_id=run_id,
+            seed=seed,
+            fault_policy=fault_policy,
+            boot_cfg_extra=boot_cfg_extra,
+            workload_lines=workload_lines,
+            permitted_inputs=permitted_inputs,
+            clearance=clearance,
+            checkpoint_tag=checkpoint_tag,
+            checkpoint_stage=checkpoint_stage,
+            timeout_sec=timeout_sec,
+            _sockets_box=sockets_box,
+        )
+    finally:
+        for sock_dir in sockets_box:
+            shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def _record_qemu_tcg_capture_impl(
+    capture_dir: Path,
+    arch: str,
+    efi_path: Path,
+    attempt_id: str,
+    *,
+    candidate_tree: str,
+    run_id: str,
+    seed: int = 77,
+    fault_policy: str = "none",
+    boot_cfg_extra: str = "",
+    workload_lines: list[str] | None = None,
+    permitted_inputs: list[tuple[str, str]] | None = None,
+    clearance: str = "Operator",
+    checkpoint_tag: str = "ckpt_after_loader",
+    checkpoint_stage: str = "loader",
+    timeout_sec: float = 35.0,
+    _sockets_box: list[Path],
+) -> dict[str, object]:
     import os as _os
 
     stage_statuses: dict[str, str] = {
@@ -1732,8 +1776,10 @@ def record_qemu_tcg_capture(
             raw_context="choose a new capture directory to preserve the previous attempt",
         )
     # A deep export path can overflow sockaddr_un.sun_path on Darwin. Keep the
-    # control sockets outside the bundle so copies never inherit live endpoints.
+    # control sockets outside the bundle so copies never inherit live endpoints;
+    # the outer wrapper removes this transient directory on every exit path.
     sockets = Path(tempfile.mkdtemp(prefix="qmp-", dir=os.getenv("BIG_SCRATCH")))
+    _sockets_box.append(sockets)
     if len(os.fsencode(sockets / "qmp_load.sock")) >= 104 or "," in str(sockets):
         return _fail_record(
             status="did-not-run", exit_code=2, stage="prerequisites", error_code="InvalidQmpPath",

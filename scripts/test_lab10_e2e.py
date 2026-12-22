@@ -91,6 +91,33 @@ def make_scratch_dir() -> Path:
     return path
 
 
+def cleanup_scratch(
+    scratch: Path,
+    out_events: Path,
+    exit_code: int,
+    *,
+    remove_all: bool = False,
+) -> None:
+    """Clean scratch on passing runs; keep everything on failed or did-not-run runs (fos-twvy0)."""
+    if exit_code != 0 or not scratch.exists():
+        return
+    resolved_scratch = scratch.resolve()
+    resolved_events = out_events.resolve()
+    if remove_all or not resolved_events.is_relative_to(resolved_scratch):
+        shutil.rmtree(scratch, ignore_errors=True)
+        return
+    for child in list(scratch.iterdir()):
+        if child.resolve() == resolved_events:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def reconcile_events(
     events: list[dict[str, object]],
     expected_cases: list[str],
@@ -633,6 +660,8 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
         overall_status = "passed"
         exit_code = 0
 
+    cleanup_scratch(scratch, out_events, exit_code, remove_all=bool(landing_run))
+
     summary = {
         "run": run_id,
         "attempt": attempt,
@@ -648,7 +677,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
         "tlc_searches": searches,
         "genmc_publication": publication,
         "missing_lanes": missing_lanes,
-        "events_path": str(out_events),
+        "events_path": str(out_events) if out_events.is_file() else None,
     }
     if landing_run:
         for event in events:
@@ -659,6 +688,11 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
 
 
 class Lab10UnitTests(unittest.TestCase):
+    def _scratch(self) -> Path:
+        path = make_scratch_dir()
+        self.addCleanup(shutil.rmtree, path, ignore_errors=True)
+        return path
+
     def test_fos_9me_m1_clean_and_mutants(self) -> None:
         clean = lab10.check_m1("none")
         self.assertEqual(clean["status"], "passed")
@@ -733,7 +767,7 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertEqual((witness["r0_ready"], witness["r1_payload"]), (1, 0))
 
     def test_publication_checks_the_executed_program_and_forbidden_outcome(self) -> None:
-        scratch = make_scratch_dir()
+        scratch = self._scratch()
         raw = lab10.read_publication()
         clean = lab10.publication(raw, "release-acquire")
         weak = lab10.publication(raw, "release-relaxed")
@@ -783,9 +817,9 @@ class Lab10UnitTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FOS_GENMC"), "set FOS_GENMC for the live RC11 controls")
     def test_genmc_checks_real_graphs_loaded_ir_and_fresh_writer(self) -> None:
         with self.assertRaises(oracle.Invalid):
-            genmc.invoke(Path(os.environ["FOS_GENMC"]).resolve(), "0" * 64, ["--version"], make_scratch_dir())
+            genmc.invoke(Path(os.environ["FOS_GENMC"]).resolve(), "0" * 64, ["--version"], self._scratch())
         traces = {order: lab10.check_weak_memory("release-" + order) for order in WM_CASES.values()}
-        result = genmc.run_pair(make_scratch_dir(), traces)
+        result = genmc.run_pair(self._scratch(), traces)
         self.assertEqual((result["status"], result["matched"]), ("passed", 2), result)
         clean, weak = result["cases"]
         self.assertEqual(clean["outcomes"], [[0, None], [1, 42]])
@@ -807,7 +841,7 @@ class Lab10UnitTests(unittest.TestCase):
         with self.assertRaises(oracle.Invalid):
             genmc.judge("relaxed", writer, 0, stdout, stderr)
         traces["relaxed"]["effective_sha256"] = traces["acquire"]["effective_sha256"]
-        self.assertEqual(genmc.run_pair(make_scratch_dir(), traces)["status"], "failed")
+        self.assertEqual(genmc.run_pair(self._scratch(), traces)["status"], "failed")
 
     def test_fos_wa8_manifest_rejects_each_stale_dimension(self) -> None:
         m1 = lab10.check_m1("none")
@@ -840,13 +874,15 @@ class Lab10UnitTests(unittest.TestCase):
     def test_manifest_cannot_choose_its_own_required_subjects(self) -> None:
         base = lab10.build_valid_g0_receipts(lab10.check_m1(), lab10.check_m2())
         original = lab10.PROOF_MANIFEST_PATH.read_text()
-        scratch = make_scratch_dir()
+        scratch = self._scratch()
         missing = lab10.check_manifest(scratch / "missing", base)
         self.assertEqual((missing["status"], missing["due_models_checked"]), ("did-not-run", []))
-        last = original.rindex("[[models]]")
+        m2_start = original.index('[[models]]\nid = "M2"')
+        m2_end = original.index("\n[[models]]", m2_start + 1)
+        m2_block = original[m2_start:m2_end]
         for name, text, rows, code in (
-            ("removed-together", original[:last], base[:1], "ManifestInventory"),
-            ("duplicate-model", original + original[last:], base, "ManifestInventory"),
+            ("removed-together", original[:m2_start] + original[m2_end:], base[:1], "ManifestInventory"),
+            ("duplicate-model", original + "\n" + m2_block, base, "ManifestInventory"),
             ("unknown-schema", original.replace("schema = 1", "schema = true"), base, "InvalidSchema"),
             ("broken", "[[models", base, "InvalidSchema"),
             ("claimed", original.replace('receipt_status = "pending"', 'receipt_status = "passed"'), base, "ManifestBinding"),
@@ -945,7 +981,7 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertEqual((mixed["status"], mixed["failed"], mixed["unrun"]), ("failed", 1, 1))
         self.assertEqual(reconcile_events([dict(absent, leaked_canary=True), good[1]], expected, "r1")["status"],
                          "failed")
-        self.assertEqual(genmc.run_pair(make_scratch_dir(), {})["status"], "did-not-run")
+        self.assertEqual(genmc.run_pair(self._scratch(), {})["status"], "did-not-run")
 
     def test_trace_verdict_binds_first_mismatch_and_denominator(self) -> None:
         clean = dict(case="lt0-clean", expected_steps=9, steps=9, states=10, status="passed", exit=0)
@@ -974,7 +1010,7 @@ class Lab10UnitTests(unittest.TestCase):
         refine.check_tool((ROOT / "registries/deps.toml").read_text(), jar)
         java = shutil.which("java")
         self.assertIsNotNone(java)
-        scratch = make_scratch_dir().resolve()
+        scratch = self._scratch().resolve()
         # Exercise TLC's real completion path cheaply. Neither diagnostic
         # configuration is admissible as a standalone G0 result.
         for model, bound in (("M1", b"RootBudget = 6"), ("M2", b"MaxGen = 3")):
@@ -1036,10 +1072,16 @@ class Lab10UnitTests(unittest.TestCase):
         )
 
     def test_full_external_lane_exits_2_when_tlc_or_genmc_unrun(self) -> None:
+        child_scratch = self._scratch()
         proc = subprocess.run(
             [sys.executable, "-IB", str(Path(__file__).resolve()), "--lane", "full-external"],
             cwd=str(ROOT),
-            env=dict(os.environ, FOS_TLC_JAR="", FOS_GENMC=str(make_scratch_dir() / "missing")),
+            env=dict(
+                os.environ,
+                BIG_SCRATCH=str(child_scratch),
+                FOS_TLC_JAR="",
+                FOS_GENMC=str(child_scratch / "missing"),
+            ),
             capture_output=True,
             text=True,
             check=False,
@@ -1051,6 +1093,8 @@ class Lab10UnitTests(unittest.TestCase):
         except json.JSONDecodeError as exc:
             self.fail(f"non-JSON summary from --lane full-external: {exc}: {proc.stdout!r}")
         self.assertEqual(summary["status"], "did-not-run")
+        # Did-not-run MUST retain its scratch directory for diagnosis/replay (fos-twvy0).
+        self.assertTrue(Path(summary["events_path"]).is_file())
         self.assertFalse(summary["qualifies_external_tlc_genmc"])
         self.assertIn("external_tlc", summary["missing_lanes"])
         self.assertEqual(summary["tlc_searches"]["matched"], 0)
@@ -1059,6 +1103,47 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertEqual(summary["tlc_traces"]["matched"], 0)
         self.assertIn("external_genmc", summary["missing_lanes"])
         self.assertEqual(summary["genmc_publication"]["matched"], 0)
+
+    def test_fos_twvy0_scratch_cleanup_on_pass_and_retention_on_failure(self) -> None:
+        base = self._scratch()
+        # 1. Passing landing-run removes the entire scratch dir.
+        s1 = base / "landing"
+        (s1 / "tlc_states").mkdir(parents=True)
+        (s1 / "tlc_states" / "big.bin").write_bytes(b"x" * 1024)
+        ev1 = s1 / "events.jsonl"
+        ev1.write_text("{}\n", encoding="utf-8")
+        cleanup_scratch(s1, ev1, 0, remove_all=True)
+        self.assertFalse(s1.exists())
+
+        # 2. Passing run with external --events removes the entire scratch dir and keeps external events.
+        s2 = base / "external"
+        (s2 / "genmc").mkdir(parents=True)
+        (s2 / "genmc" / "pub.ll").write_text("ir", encoding="utf-8")
+        ev2 = base / "kept_events.jsonl"
+        ev2.write_text("{}\n", encoding="utf-8")
+        cleanup_scratch(s2, ev2, 0)
+        self.assertFalse(s2.exists())
+        self.assertTrue(ev2.is_file())
+
+        # 3. Passing standalone run prunes heavy subdirs and retains only events.jsonl.
+        s3 = base / "standalone"
+        (s3 / "states").mkdir(parents=True)
+        (s3 / "states" / "dump.bin").write_bytes(b"y" * 2048)
+        ev3 = s3 / "events.jsonl"
+        ev3.write_text("{}\n", encoding="utf-8")
+        cleanup_scratch(s3, ev3, 0)
+        self.assertEqual(sorted(p.name for p in s3.iterdir()), ["events.jsonl"])
+
+        # 4. Failed (1) and did-not-run (2) retain all replay artifacts untouched.
+        for rc in (1, 2):
+            sf = base / f"rc-{rc}"
+            (sf / "states").mkdir(parents=True)
+            (sf / "states" / "dump.bin").write_bytes(b"z" * 128)
+            evf = sf / "events.jsonl"
+            evf.write_text("{}\n", encoding="utf-8")
+            cleanup_scratch(sf, evf, rc)
+            self.assertTrue((sf / "states" / "dump.bin").is_file())
+            self.assertTrue(evf.is_file())
 
 
 def main(argv: list[str] | None = None) -> int:

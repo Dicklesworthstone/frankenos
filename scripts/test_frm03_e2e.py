@@ -32,7 +32,8 @@ import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
 import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
-    LOADED, PAIR_MODES, SUPERVISED_MODES, build_fat16_esp_image, case_divergence, current_git_tree, disk_facts, finish_suite,
+    LOADED, PAIR_MODES, SUPERVISED_MODES, build_fat16_esp_image, case_divergence, cleanup_case_artifacts,
+    cleanup_suite_scratch, current_git_tree, disk_facts, finish_suite,
     StillDisk, image_divergence, run_qemu_case, safe_scratch_base, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
     VIRTIO_RNG, case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
@@ -71,6 +72,7 @@ EXPECTED = (
 def main() -> int:
     parser = argparse.ArgumentParser(description="FRM.03 live QEMU aarch64 E2E harness (fos-whf6d).")
     parser.add_argument("--efi", type=Path, default=DEFAULT_EFI)
+    parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events output path")
     parser.add_argument("--timeout", type=float, default=20.0,
                         help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     args = parser.parse_args()
@@ -130,7 +132,8 @@ def main() -> int:
         return 1
     scratch = safe_scratch_base() / f"frm03-e2e-{uuid.uuid4().hex[:10]}"
     scratch.mkdir(parents=True, exist_ok=True)
-    events_path = scratch / "events.jsonl"
+    events_path = args.events if args.events is not None else (scratch / "events.jsonl")
+    events_path.parent.mkdir(parents=True, exist_ok=True)
 
     cases = [
         (
@@ -351,10 +354,13 @@ def main() -> int:
                 "first_divergence": div,
             }
         )
+        if div is None and not res["unreached"]:
+            cleanup_case_artifacts(img)
 
     counts = finish_suite(events_path, events, EXPECTED, run_id, tree, "aarch64",
                           "frm03-acpi-max-" + run_id, acpi_markers, "timer")
     status, code = suite_status(counts)
+    cleanup_suite_scratch(scratch, events_path, code, remove_all=bool(os.environ.get("FOS_FRAME_RUN")))
     summary = {
         "run": run_id,
         "tree": tree,
@@ -368,7 +374,7 @@ def main() -> int:
         "qualifies_apple_virtualization_framework": False,
         **stack,
         **counts,
-        "events_path": str(events_path),
+        "events_path": str(events_path) if events_path.is_file() else None,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return code

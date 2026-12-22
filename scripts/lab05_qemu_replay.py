@@ -242,6 +242,39 @@ def make_scratch_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="lab05-qemu-", dir=os.getenv("BIG_SCRATCH"))).resolve()
 
 
+def cleanup_scratch_on_pass(
+    scratch: Path,
+    events_path: Path | None,
+    rc: int,
+    *,
+    first_error_path: Path | None = None,
+) -> None:
+    """Prune heavy build/QEMU scratch on passing runs while retaining failures/unrun for replay (fos-twvy0)."""
+    if rc != 0 or not scratch.exists():
+        return
+    resolved_scratch = scratch.resolve()
+    keep: set[Path] = set()
+    for p in (events_path, first_error_path):
+        if p is not None and p.exists():
+            rp = p.resolve()
+            if rp.is_relative_to(resolved_scratch):
+                keep.add(rp)
+    if not keep:
+        shutil.rmtree(scratch, ignore_errors=True)
+        return
+    for child in list(scratch.iterdir()):
+        rc_path = child.resolve()
+        if rc_path in keep:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def redact_replay_cmd(cmd: str) -> str:
     """Produce a bounded redacted replay command without host absolute paths, QMP sockets, ESC bytes, or secrets."""
     out = lab06.ANSI_OSC_RE.sub("", str(cmd or ""))
@@ -2013,6 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
             missing.append(f"{label}:{p.name}")
 
     if missing:
+        if not args.build_export:
+            shutil.rmtree(scratch, ignore_errors=True)
         print(
             json.dumps(
                 {
@@ -2249,6 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
         and reconciled["promotion_eligible"]
         and reconciled["status"] == "passed"
     )
+    cleanup_scratch_on_pass(scratch, events_path, rc, first_error_path=first_error_path)
     summary = {
         "run": run_id,
         "tree": tree,
@@ -3076,7 +3112,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 "--expected-tree", "9" * 40,
             ]
 
-            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+            with mock.patch.dict(os.environ, {"BIG_SCRATCH": str(tmp)}), \
+                 mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
                  mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
                  mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
                  mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_missing:
@@ -3145,7 +3182,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                 json.dumps({"status": "passed", "cases_passed": 13, "cases_failed": 0}),
                 "",
             )
-            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+            with mock.patch.dict(os.environ, {"BIG_SCRATCH": str(tmp)}), \
+                 mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
                  mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
                  mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
                  mock.patch.object(subprocess, "run", return_value=fake_old_ok), \
@@ -3193,8 +3231,11 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             role_paths["x86_64-clean-efi"].write_bytes(orig_clean)
             role_paths["x86_64-fault-efi"].write_bytes(orig_fault)
 
-            # 2. Unavailable emulator -> exit 2 did-not-run!
-            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": False}), \
+            # 2. Unavailable emulator -> exit 2 did-not-run and empty scratch removed (fos-twvy0)!
+            scratch_base = tmp / "big_scratch"
+            scratch_base.mkdir()
+            with mock.patch.dict(os.environ, {"BIG_SCRATCH": str(scratch_base)}), \
+                 mock.patch.object(lab06, "probe_host_qemu", return_value={"available": False}), \
                  mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
                  mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
                  mock.patch("sys.stdout", new_callable=lambda: __import__("io").StringIO()) as buf_unavail:
@@ -3207,6 +3248,7 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                     "--expected-tree", "5" * 40,
                 ])
             self.assertEqual(rc_unavail, 2)
+            self.assertEqual(list(scratch_base.iterdir()), [])
             out_unavail = json.loads(buf_unavail.getvalue())
             self.assertEqual(out_unavail["status"], "did-not-run")
             self.assertFalse(out_unavail["promotion_eligible"])
@@ -3338,7 +3380,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                         journal.append({"arch": arch, "attempt": "diag", "case": cname, "status": "passed"})
                 return {"arch": arch, "actual_replay_count": 2, "failed_cases": [], "did_not_run_cases": []}
 
-            with mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
+            with mock.patch.dict(os.environ, {"BIG_SCRATCH": str(scratch_base)}), \
+                 mock.patch.object(lab06, "probe_host_qemu", return_value={"available": True, "version_line": "QEMU 11.1.3"}), \
                  mock.patch.object(lab06, "find_edk2_firmware", return_value="/fake/edk2.fd"), \
                  mock.patch.object(shutil, "which", return_value="/usr/bin/qemu-img"), \
                  mock.patch.object(subprocess, "run", return_value=fake_old_ok), \
@@ -3355,6 +3398,8 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
                     "--events", str(ev_diag),
                 ])
             self.assertEqual(rc_diag, 0)
+            # Passing run with external --events MUST leave zero lab05-qemu-* dirs in BIG_SCRATCH (fos-twvy0)!
+            self.assertEqual(list(scratch_base.iterdir()), [])
             out_diag = json.loads(buf_diag.getvalue())
             self.assertEqual(out_diag["exact_tree_admission"], "unverified_standalone_diagnostic")
             self.assertFalse(out_diag["promotion_eligible"])
@@ -3376,6 +3421,42 @@ class Lab05BindingAndRetentionTests(unittest.TestCase):
             rec_ver_diag = reconcile_events_jsonl(ev_ver, require_exact_tree=False, expected_run="r-ver", expected_tree="5" * 40)
             self.assertFalse(rec_ver_diag["promotion_eligible"])
             self.assertEqual(rec_ver_diag["status"], "passed")
+
+    def test_fos_twvy0_scratch_cleanup_prunes_heavy_artifacts_on_pass_and_keeps_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Passing run with default in-scratch events.jsonl prunes heavy target/arch dirs, keeping only events.jsonl.
+            s_pass = tmp / "lab05-qemu-pass"
+            (s_pass / "x86_64" / "clean_control").mkdir(parents=True)
+            (s_pass / "x86_64" / "clean_control" / "snapshot_disk.qcow2").write_bytes(b"q" * 2048)
+            (s_pass / "target-fos-lab").mkdir()
+            (s_pass / "target-fos-lab" / "fos-lab").write_bytes(b"b" * 2048)
+            (s_pass / "producer.json").write_text("{}", encoding="utf-8")
+            ev_pass = s_pass / "events.jsonl"
+            ev_pass.write_text("{}\n", encoding="utf-8")
+            cleanup_scratch_on_pass(s_pass, ev_pass, 0)
+            self.assertEqual(sorted(p.name for p in s_pass.iterdir()), ["events.jsonl"])
+
+            # 2. Passing run with external --events deletes the entire scratch directory.
+            s_ext = tmp / "lab05-qemu-ext"
+            (s_ext / "aarch64").mkdir(parents=True)
+            (s_ext / "aarch64" / "initial_disk.raw").write_bytes(b"r" * 1024)
+            ev_ext = tmp / "external_events.jsonl"
+            ev_ext.write_text("{}\n", encoding="utf-8")
+            cleanup_scratch_on_pass(s_ext, ev_ext, 0)
+            self.assertFalse(s_ext.exists())
+            self.assertTrue(ev_ext.is_file())
+
+            # 3. Failing (rc=1) and incomplete (rc=2) runs preserve all capture/replay artifacts intact.
+            for rc in (1, 2):
+                s_keep = tmp / f"lab05-qemu-rc{rc}"
+                (s_keep / "x86_64").mkdir(parents=True)
+                (s_keep / "x86_64" / "replay.bin").write_bytes(b"rr" * 512)
+                ev_keep = s_keep / "events.jsonl"
+                ev_keep.write_text("{}\n", encoding="utf-8")
+                cleanup_scratch_on_pass(s_keep, ev_keep, rc)
+                self.assertTrue((s_keep / "x86_64" / "replay.bin").is_file())
+                self.assertTrue(ev_keep.is_file())
 
 
 if __name__ == "__main__":
