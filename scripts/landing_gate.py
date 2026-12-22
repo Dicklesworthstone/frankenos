@@ -477,6 +477,7 @@ ISOLATED = {
                 "fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence",
                 "fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases",
                 "fos_gmu0o_19_oom_audit_and_evidence_gap_accounting",
+                "fos_b62dp_template_allow_egress_enforcement_all_seven_templates",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
@@ -1203,6 +1204,52 @@ ISOLATED = {
             "sto15": [
                 "fos_peeo_fos_k44g_dual_esp_fat_policy_and_readonly_secondary_formats",
                 "fos_50o0_python_e2e_harness_passes",
+            ],
+        },
+    ),
+    # The one crate here with dependencies outside the repository: FrankenSQLite
+    # at the revision that constellation.lock names, and what that needs.
+    "atlasd": dict(
+        root="services/atlasd",
+        network=True,
+        targets={
+            "src/lib.rs": ("lib", "atlasd", "atlasd"),
+            "src/main.rs": ("bin", "atlasd", None),
+        },
+        cases={
+            "atlasd": [
+                "hosted::tests::a_copy_of_the_whole_log_answers_for_every_prefix_as_the_plane_does",
+                "hosted::tests::a_gap_a_broken_chain_and_a_missing_field_stop_the_projector",
+                "hosted::tests::a_record_that_contradicts_the_log_changes_nothing",
+                "hosted::tests::batching_does_not_matter",
+                "hosted::tests::the_comparison_notices_one_changed_row",
+                "project::tests::a_missing_record_stops_the_projector",
+                "project::tests::an_unknown_kind_and_an_unusable_field_stop_the_projector",
+                "project::tests::the_chain_covers_every_byte_of_every_record",
+                "query::tests::a_limit_ends_the_answer_and_says_so",
+                "query::tests::a_log_that_the_plane_wrote_reads_the_same_in_sql",
+                "query::tests::a_log_that_was_changed_gets_no_answer_and_an_unfinished_line_does_not_count",
+                "query::tests::a_question_makes_no_profile",
+                "query::tests::a_question_without_an_end_is_stopped_in_time",
+                "query::tests::a_write_that_got_past_the_check_would_still_fail",
+                "query::tests::an_answer_has_its_columns_and_every_kind_of_value",
+                "query::tests::every_refusal_has_a_listed_code",
+                "query::tests::only_one_select_gets_through",
+                "query::tests::the_command_line_is_read_or_refused",
+                "replicas::tests::a_copy_that_is_interrupted_while_it_is_rebuilt_does_not_answer_for_the_head",
+                "replicas::tests::a_failing_query_is_told_from_a_missing_prefix",
+                "replicas::tests::a_read_gets_the_prefix_it_names_or_an_error",
+                "simdisk::tests::a_sector_arrives_with_all_that_was_written_to_it",
+                "simdisk::tests::a_torn_write_keeps_any_of_its_sectors",
+                "simdisk::tests::an_operation_fails_once_and_a_write_leaves_half",
+                "simdisk::tests::only_what_was_synced_is_certain_to_survive",
+                "store::tests::a_batch_applies_whole_and_batching_does_not_matter",
+                "store::tests::a_batch_must_start_where_the_copy_ends",
+                "store::tests::a_copy_that_is_ahead_or_holds_other_records_is_found_out",
+                "store::tests::a_statement_that_fails_takes_the_whole_batch_with_it",
+                "store::tests::cancelling_at_any_statement_leaves_the_copy_as_it_was",
+                "store::tests::every_setting_reads_back_and_an_unknown_one_is_refused",
+                "store::tests::the_digest_sees_one_changed_value",
             ],
         },
     ),
@@ -1980,12 +2027,39 @@ def isolated_commands(remote):
     commands = {}
     for crate, spec in ISOLATED.items():
         manifest = f"crates/{spec['root']}/Cargo.toml"
-        common = ["--manifest-path", manifest, "--locked", "--offline", "-j", "2",
+        offline = [] if spec.get("network") else ["--offline"]
+        common = ["--manifest-path", manifest, "--locked", *offline, "-j", "2",
                   "--config", "profile.dev.debug=0", "--config", "profile.test.debug=0"]
         commands[f"{crate}-clippy"] = remote + ["clippy", *common, "--all-targets",
                                                 "--", "-D", "warnings"]
         commands[f"{crate}-test"] = remote + ["test", *common, "--no-fail-fast"]
     return commands
+
+
+UNREACHABLE = re.compile(
+    r"Could not resolve host|failed to resolve address|[Ff]ailed to connect to|Couldn't connect to server|"
+    r"[Cc]onnection (?:refused|reset|timed out)|Timeout was reached|network failure seems to have happened")
+
+
+UNFETCHED = "row=dependencies unreachable"
+
+
+def networked(target):
+    crate, _, lane = target.rpartition("-")
+    return lane in ("clippy", "test") and ISOLATED.get(crate, {}).get("network") is True
+
+
+def fetch_failed(target, log):
+    """Cargo could not reach a dependency of a networked crate, so it compiled nothing: the lane did not run.
+
+    A dependency that was reached and is wrong, and any failure after the first
+    compile step, stay failures. This needs the whole log, so `record` asks and
+    leaves UNFETCHED for `judge`.
+    """
+    return (networked(target)
+            and not re.search(r"(?m)^\s*(?:Compiling|Checking|Finished|Running) ", log)
+            and re.search(r"(?m)^error: failed to ", log) is not None
+            and UNREACHABLE.search(log) is not None)
 
 
 # Empty harnesses are still required in Cargo's output. They cannot supply
@@ -4016,7 +4090,7 @@ def judge(expected, report, *, obligations=None, missing=None, verifiers=None):
         rc, log = receipt["exit"], receipt["log"]
         require((rc is None or type(rc) is int) and isinstance(log, str), "malformed output")
         require(receipt["binding"] == binding(expected, target, rc, log), "stale receipt")
-        if RCH_UNCONFIRMED.search(log):
+        if RCH_UNCONFIRMED.search(log) or (rc and networked(target) and log.endswith(UNFETCHED)):
             # Did not run; each branch still fails a counterexample the log already holds.
             rc = None
         if target in verifier_by_producer:
@@ -4247,8 +4321,10 @@ def record(manifest, target, rc, log):
             if (UNIT_RESULT.fullmatch(line) or line in ("OK", "runner timeout")
                     or re.fullmatch(r"Ran \d+ tests? in [\d.]+s", line)):
                 lines.append(line)
-        elif keep.match(line):
+        elif keep.match(line) and line != UNFETCHED:
             lines.append(line)
+    if rc and fetch_failed(target, log):
+        lines.append(UNFETCHED)
     safe = "\n".join(lines)
     return dict(target=target, binding=binding(manifest, target, rc, safe), log=safe, exit=rc)
 

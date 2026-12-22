@@ -708,7 +708,9 @@ def case_crashes() -> dict[str, Any]:
             "a_copy_with_other_rows": judge_crashes(statements, cuts, wrong) is not None,
         },
         "operations": report["operations"],
-        "crashes": {name: sum(times for _, _, times in run["copies"]) for name, run in report["runs"].items()},
+        # Every crash, so also those that left no copy to use.
+        "crashes": {name: sum(times for _, _, times in run["copies"]) + len(run["failures"])
+                    for name, run in report["runs"].items()},
         "prefixes_left": {name: len(run["copies"]) for name, run in report["runs"].items()},
         "failures": {name: len(run["failures"]) for name, run in report["runs"].items()},
         "first_failures_on_a_lying_disk": report["runs"]["lying"]["failures"][:2],

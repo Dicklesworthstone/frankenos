@@ -720,7 +720,7 @@ def run_e2e() -> int:
                     "readme-inclusive-threshold": ("below 30 ms", "<= 30 ms"),
                     "readme-measured-target": ("below 30 ms", "measured 30 ms"),
                     "readme-unledgered-ratio": ("## Status\n", "## Status\n\nMeasured speedup of 2x.\n"),
-                    "readme-wrong-gate": ("G3 comparison cells", "G4 comparison cells"),
+                    "readme-wrong-gate": ("G4 comparison cells", "G3 comparison cells"),
                     "readme-extra-measurement": ("TGT-01 and TGT-02.", "TGT-01 and TGT-02. Measured 2 ms."),
                     "readme-guest-scope": ("a fixed linked program", "any external program"),
                     "readme-plan-count": ("892 direct task dependencies", "847 direct task dependencies"),
@@ -738,6 +738,8 @@ def run_e2e() -> int:
                         "manual inspection",
                     ),
                 }[case]
+                if before not in text:
+                    raise ValueError(f"{case} plants nothing: README.md has no {before!r}")
                 text = text.replace(before, after, 1)
                 readme.write_text(text, encoding="utf-8")
                 cmd = [sys.executable, "-IB", str(TOOL), "--check", "--root", str(case_dir), "--commit", HEAD_COMMIT]

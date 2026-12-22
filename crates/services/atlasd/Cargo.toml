@@ -1,0 +1,35 @@
+[package]
+name = "atlasd"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+# One revision, the one that `constellation.lock` names. `scripts/check_sta02.py`
+# refuses a run in which the two differ.
+fsqlite = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0f117e377f13675c463ae1f0b894af3a1063d6fd", default-features = false, features = ["native"] }
+fsqlite-ast = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0f117e377f13675c463ae1f0b894af3a1063d6fd", default-features = false }
+fsqlite-parser = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0f117e377f13675c463ae1f0b894af3a1063d6fd", default-features = false }
+fsqlite-types = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0f117e377f13675c463ae1f0b894af3a1063d6fd", default-features = false, features = ["native"] }
+# Comes with FrankenSQLite. Named here only for `pure`, without which its build
+# script compiles C and assembly (UCR-42).
+blake3 = { version = "1.8.7", default-features = false, features = ["pure"] }
+fos-kernel-crypto = { path = "../../lab/fos-kernel-crypto" }
+hosted-plane = { path = "../hosted-plane" }
+
+# As in FrankenSQLite's own workspace. Without it the engine's frames are several times larger.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.asupersync]
+opt-level = 0
+debug = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

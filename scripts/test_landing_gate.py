@@ -2567,6 +2567,46 @@ class Landing(unittest.TestCase):
         self.assertEqual(no_doc[target], gate.MISSING)
         self.assertEqual(judged(None, "runner timeout")[target], gate.MISSING)
 
+    def test_only_a_networked_crate_may_download_and_an_unreachable_host_is_not_a_failure(self):
+        remote = ["rch", "exec", "--require-remote", "--", "cargo"]
+        commands = gate.isolated_commands(remote)
+        networked = {crate for crate, spec in gate.ISOLATED.items() if spec.get("network")}
+        self.assertEqual(networked, {"atlasd"})
+        for crate in gate.ISOLATED:
+            for lane in ("clippy", "test"):
+                command = commands[f"{crate}-{lane}"]
+                self.assertIn("--locked", command)
+                self.assertEqual("--offline" in command, crate not in networked, crate)
+
+        # What Cargo 1.100 says without a route to the host. The other two logs are failures: a
+        # revision the host does not have, and a build that began and even claims to be unreachable.
+        head = ("    Updating git repository `https://github.com/Dicklesworthstone/frankensqlite`\n"
+                "error: failed to get `fsqlite` as a dependency of package `atlasd v0.1.0 (/w/atlasd)`\n\n"
+                "Caused by:\n  failed to load source for dependency `fsqlite`\n\nCaused by:\n")
+        unreachable = ("    Updating git repository `https://github.com/Dicklesworthstone/frankensqlite`\n"
+                       "fatal: unable to access 'https://github.com/Dicklesworthstone/frankensqlite/': "
+                       "Could not resolve host: github.com\n" + head.partition("\n")[2]
+                       + "  unable to update https://github.com/Dicklesworthstone/frankensqlite\n")
+        wrong = head + "  revision 0f117e377f13675c463ae1f0b894af3a1063d6fd not found\n"
+        broken = ("   Compiling atlasd v0.1.0\nerror: failed to run custom build command\nConnection refused\n"
+                  f"{gate.UNFETCHED}\n")
+
+        def judged(crate, lane, log, rc=101):
+            target = f"{crate}-{lane}"
+            command = commands[target]
+            isolated = {crate: dict(fixtures=gate.freeze_isolated(crate),
+                                    harnesses=gate.expected_isolated_harnesses(crate))}
+            expected = dict(self.expected, commands={target: command}, isolated=isolated)
+            row = gate.record(expected, target, rc, signed(command, log))
+            return gate.judge(expected, dict(manifest=expected, receipts=[row]))[target]
+
+        for lane in ("clippy", "test"):
+            with self.subTest(lane=lane):
+                self.assertEqual(judged("atlasd", lane, unreachable), gate.MISSING)
+                self.assertEqual(judged("atlasd", lane, wrong), gate.FAIL)
+                self.assertEqual(judged("atlasd", lane, broken), gate.FAIL)
+                self.assertEqual(judged("fos-kernel-crypto", lane, unreachable), gate.FAIL)
+
     def lab02_sample(self):
         # Frozen from independent fos-lab CLI captures on x86_64 Linux. Do
         # not ask the receipt decoder for the values it is meant to check.

@@ -15,7 +15,7 @@ plan_sections = ["3.6", "28", "32.3", "32.4"]
 [convergence]
 target_asupersync_line = "0.7.0"
 target_raptorq_source = "asupersync-builtin"
-workspace_linked_suite_crates = []
+workspace_linked_suite_crates = ["fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"]
 ucr19_open = true
 observed_asupersync_lines = ["0.5.0", "0.6.2", "0.7.0"]
 observed_asupersync_source_identities = 7
@@ -156,9 +156,9 @@ first_gate = "G1 hosted, G2 native"
 owner = "STA.02"
 role = "Atlas engine; `sqld`"
 audited = true
-admitted_commit = ""
-observed_commit = "dea1854622cce9d295db4259ca993b527e009a93"
-observed_lock_sha256 = "4b0c4fa8553bcfeb89e87f9ad6ac8b5148ed6a683879d6a8e1b49680657ace0b"
+admitted_commit = "0f117e377f13675c463ae1f0b894af3a1063d6fd"
+observed_commit = "0f117e377f13675c463ae1f0b894af3a1063d6fd"
+observed_lock_sha256 = "01e7a8517096eed723fa5b7a2368f33b91fa0dc8dc970ace32ac645a00b89725"
 asupersync_line = "0.7.0"
 raptorq_source = "asupersync-builtin"
 distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split (UCR-07,31 producers verified; UCR-06,42 open)"
@@ -166,7 +166,7 @@ unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-06", "UCR-07", "UCR-31", "UCR-42"]
 aliases = []
-nested_crates = [{ crate = "fsqlite", role = "FrankenSQLite public facade crate", first_gate = "G1" }, { crate = "fsqlite-core", role = "FrankenSQLite MVCC pager and query core", first_gate = "G1" }]
+nested_crates = [{ crate = "fsqlite", role = "FrankenSQLite public facade crate", first_gate = "G1" }, { crate = "fsqlite-core", role = "FrankenSQLite MVCC pager and query core", first_gate = "G1" }, { crate = "fsqlite-ast", role = "FrankenSQLite statements as syntax trees", first_gate = "G1" }, { crate = "fsqlite-parser", role = "FrankenSQLite SQL parser", first_gate = "G1" }, { crate = "fsqlite-types", role = "FrankenSQLite values, contexts and cancellation", first_gate = "G1" }]
 
 [[project]]
 id = "frankenfs"

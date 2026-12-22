@@ -9,7 +9,7 @@
 
 The x86_64 and aarch64 QEMU tests exercise a fixed linked program on the boot CPU. The fixture key permits validation only. Running an external OS image needs separate authorization. Hosted and Simulated checks cannot establish Native execution.
 
-The plan lists 266 tasks and 892 direct task dependencies in §33.4. The suite inventory is `g0-inventory-unconverged`. No suite crate is linked into the trusted workspace.
+The plan lists 266 tasks and 892 direct task dependencies in §33.4. The suite inventory is `g0-inventory-unconverged`. The hosted service `atlasd` links `fsqlite` with its parser, syntax tree and types. No suite crate is linked into the trusted workspace.
 
 ## Capability Matrix
 

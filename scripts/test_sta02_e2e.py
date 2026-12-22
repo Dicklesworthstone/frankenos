@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""STA.02 G1 (`fos-j1wvk` / `fos-11ap`) unit + integrated E2E harness.
+"""STA.02 G1 (`fos-11ap`): the whole FrankenSQLite qualification of Atlas, twice from clean starts.
 
-Exercises all 5 STA.02 G1 work units (`fos-q8ii`, `fos-hjhv`, `fos-jg5o`,
-`fos-71rx`, `fos-mx60`) via fresh-process invocations of `scripts/check_sta02.py`,
-verifying deterministic two-attempt replay, canary non-leakage, honest exit-2
-on unknown cases, all six explicit §20.2 verdicts against `constellation.lock`,
-and strict refusal to admit durable FrankenSQLite while `UCR-06`/`UCR-07` remain
-open (selecting the tested memory-profile fallback instead).
+Runs the five cases of `scripts/check_sta02.py` in processes of their own, two attempts each, and
+prints one JSON line for each attempt and one for the run. Both attempts must agree on everything
+except what `sampled` holds, which depends on how threads were scheduled.
 
 Prerequisites:
-  - Python 3.11+ (with stdlib `sqlite3` CI oracle)
-  - `constellation.lock`
-  - `scripts/check_sta02.py`
+  - Python 3.11+ with its `sqlite3`, the oracle
+  - `atlasd`, linked with FrankenSQLite as `crates/services/atlasd/Cargo.toml` pins it:
+      rch exec -- cargo build --locked --manifest-path crates/services/atlasd/Cargo.toml
+Nothing is left behind: the cases keep their databases in memory.
 
 Invocation:
-  python3 -IB scripts/test_sta02_e2e.py --unit --e2e
+  python3 -IB scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH
+
+Exit 0: passed. Exit 1: failed. Exit 2: did not run, for example because there is no `atlasd`.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -38,203 +37,188 @@ CHECKER = ROOT / "scripts" / "check_sta02.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_sta02 as sta02  # noqa: E402
 
-FROZEN_CASES: tuple[tuple[str, str], ...] = (
-    ("fos-q8ii-pin-closure-and-pragma-readback", "fos-q8ii"),
-    ("fos-hjhv-sql-differential-and-corruption-detection", "fos-hjhv"),
-    ("fos-jg5o-lost-update-reproduced-vs-single-writer-fenced", "fos-jg5o"),
-    ("fos-71rx-pager-vfs-fault-and-ahead-of-witness-rebuild", "fos-71rx"),
-    ("fos-mx60-memory-profile-interrupted-restore-and-profile-selection", "fos-mx60"),
-)
+UNITS: dict[str, str] = {
+    "fos-q8ii-pin-closure-and-pragma-readback": "fos-q8ii",
+    "fos-hjhv-sql-differential-and-corruption-detection": "fos-hjhv",
+    "fos-jg5o-lost-update-reproduced-vs-single-writer-fenced": "fos-jg5o",
+    "fos-71rx-pager-vfs-fault-and-ahead-of-witness-rebuild": "fos-71rx",
+    "fos-mx60-memory-profile-interrupted-restore-and-profile-selection": "fos-mx60",
+}
+
+ALL_PASSED = {
+    "check_1_ucr07_lost_update": "passed",
+    "check_2_sql_differential": "passed",
+    "check_3_crash_campaign_ucr06": "passed",
+    "check_4_single_writer_concurrent_readers": "passed",
+    "check_5_rebuild_digest_equality": "passed",
+    "check_6_pl_atlas_thresholds": "passed",
+}
 
 
 class Sta02UnitTests(unittest.TestCase):
-    def test_constellation_pin_and_pragma_readback(self) -> None:
-        res = sta02.run_frozen_case("fos-q8ii-pin-closure-and-pragma-readback")
-        self.assertTrue(res["matched"])
-        self.assertEqual(
-            res["pin"]["observed_commit"],
-            "dea1854622cce9d295db4259ca993b527e009a93",
-        )
-        self.assertEqual(res["pin"]["ucr_states"]["UCR-07"], "verified")
-        self.assertEqual(res["pin"]["ucr_states"]["UCR-31"], "verified")
-        self.assertEqual(res["pin"]["ucr_states"]["UCR-06"], "open")
-        self.assertEqual(res["pin"]["ucr_states"]["UCR-42"], "open")
+    """What the checker decides without the engine. The cases themselves carry planted faults."""
+
+    def test_the_pin_must_be_one_revision_everywhere(self) -> None:
+        # Case fos-q8ii judges the evidence that the lock file holds. Here every request is verified.
+        pin = sta02.load_frankensqlite_pin()
+        commit = pin["observed_commit"]
+        verified = {"state": "verified", "producer_commit": commit, "producer_evidence": "ran",
+                    "producer_lock_sha256": pin["observed_lock_sha256"]}
+        pin["ucr_details"] = {uid: verified for uid in pin["ucr_details"]}
+        same = {"named": {commit}, "resolved": {commit}}
+        self.assertTrue(sta02.pin_agrees(pin, same))
+        other = "0" * 40
+        self.assertFalse(sta02.pin_agrees(pin, dict(same, named={other})))
+        self.assertFalse(sta02.pin_agrees(pin, dict(same, resolved={commit, other})))
+        self.assertFalse(sta02.pin_agrees(dict(pin, observed_commit=other), same))
+        # A request that was verified at another revision says nothing about this one.
+        for uid in pin["ucr_details"]:
+            for wrong in ({"producer_commit": other}, {"producer_lock_sha256": "0" * 64}, {"producer_evidence": " "}):
+                details = dict(pin["ucr_details"], **{uid: dict(verified, **wrong)})
+                self.assertFalse(sta02.pin_agrees(dict(pin, ucr_details=details), same), (uid, wrong))
+
+    def test_a_missing_engine_is_no_pass(self) -> None:
+        # Nothing given, no such file, a directory, and a file that is no program.
+        paths = ["", "/nonexistent/atlasd", str(CHECKER.parent), str(ROOT / "constellation.lock")]
+        for path, case in [*((path, next(iter(UNITS))) for path in paths), *(("", case) for case in UNITS)]:
+            done = subprocess.run(
+                [sys.executable, "-IB", str(CHECKER), "--case", case],
+                env=dict(os.environ, FOS_ATLASD=path),
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual((done.returncode, json.loads(done.stdout)["verdict"]), (2, "did_not_run"), (path, case))
 
     def test_verified_producer_never_grants_consumer_durable_pass(self) -> None:
         self.assertEqual(sta02.durable_ucr_check_verdict("open", False), "blocked_upstream_ucr")
         self.assertEqual(sta02.durable_ucr_check_verdict("verified", False), "did_not_run")
         self.assertEqual(sta02.durable_ucr_check_verdict("verified", True), "passed")
-        res_jg5o = sta02.run_frozen_case("fos-jg5o-lost-update-reproduced-vs-single-writer-fenced")
-        self.assertTrue(res_jg5o["matched"])
-        self.assertEqual(res_jg5o["durable_check1_verdict"], "did_not_run")
 
-    def test_sql_differential_matches_stock_sqlite_and_catches_corruption(self) -> None:
-        res = sta02.run_frozen_case("fos-hjhv-sql-differential-and-corruption-detection")
-        self.assertTrue(res["matched"])
-        self.assertTrue(res["corruption_caught"])
-        self.assertTrue(res["seeded_mismatch_caught"])
+    def test_durable_storage_needs_all_six_checks(self) -> None:
+        def selected(changes: dict[str, str], memory: bool = True) -> str:
+            chosen = sta02.select_storage_profile(dict(ALL_PASSED, **changes), memory_profile_passed=memory)
+            self.assertEqual(chosen["durable_file_admitted"], chosen["selected_profile"] == "durable_frankensqlite_file")
+            return chosen["selected_profile"]
 
-    def test_durable_file_refused_while_ucrs_open_and_memory_fallback_qualified(self) -> None:
-        res = sta02.run_frozen_case("fos-mx60-memory-profile-interrupted-restore-and-profile-selection")
-        self.assertTrue(res["matched"])
-        self.assertEqual(res["profile_selection"]["selected_profile"], "memory_fallback_checkpoint_replay")
-        self.assertFalse(res["profile_selection"]["durable_file_admitted"])
-        self.assertEqual(len(res["six_durable_verdicts"]), 6)
+        self.assertEqual(selected({}), "durable_frankensqlite_file")
+        self.assertEqual(selected({}, memory=False), "unqualified_refused")
+        for check in ALL_PASSED:
+            self.assertEqual(selected({check: "did_not_run"}), "memory_fallback_checkpoint_replay")
+            self.assertEqual(selected({check: "blocked_upstream_ucr"}), "memory_fallback_checkpoint_replay")
+            # Only the crash check is about the file alone.
+            alone = "memory_fallback_checkpoint_replay" if check.startswith("check_3") else "unqualified_refused"
+            self.assertEqual(selected({check: "failed"}), alone)
+            self.assertEqual(selected({check: "failed"}, memory=False), "unqualified_refused")
+            self.assertEqual(selected({check: "failed", "check_2_sql_differential": "failed"}), "unqualified_refused")
+            self.assertEqual(selected({check: "bogus"}), "unqualified_refused")
 
-    def test_profile_selection_refuses_durable_if_any_check_not_passed(self) -> None:
-        v = {
-            "check_1_ucr07_lost_update": "passed",
-            "check_2_sql_differential": "passed",
-            "check_3_crash_campaign_ucr06": "passed",
-            "check_4_single_writer_concurrent_readers": "passed",
-            "check_5_rebuild_digest_equality": "passed",
-            "check_6_pl_atlas_thresholds": "did_not_run",
-        }
-        sel = sta02.select_storage_profile(v, memory_profile_passed=True)
-        self.assertFalse(sel["durable_file_admitted"])
-        self.assertEqual(sel["selected_profile"], "memory_fallback_checkpoint_replay")
+    def test_the_model_replaces_a_principal_that_comes_back(self) -> None:
+        first = {"seq": 1, "kind": "principal.upsert", "id": "p", "pkind": "agent", "name": "a", "state": "active"}
+        again = dict(first, seq=2, name="b")
+        self.assertEqual(sta02.reference([first, again])["active_principals"], [("p", "agent", "b", "active")])
 
-        # Hard check failures, invalid verdicts, or failed memory profile must refuse fail-closed.
-        failed_v = dict(v, check_2_sql_differential="failed")
-        self.assertEqual(
-            sta02.select_storage_profile(failed_v, memory_profile_passed=True)["selected_profile"],
-            "unqualified_refused",
-        )
-        bogus_v = dict(v, check_6_pl_atlas_thresholds="bogus")
-        self.assertEqual(
-            sta02.select_storage_profile(bogus_v, memory_profile_passed=True)["selected_profile"],
-            "unqualified_refused",
-        )
-        all_passed = {k: "passed" for k in v}
-        self.assertEqual(
-            sta02.select_storage_profile(all_passed, memory_profile_passed=False)["selected_profile"],
-            "unqualified_refused",
-        )
+    def test_rows_are_compared_with_their_types(self) -> None:
+        conn = sta02.stock([])
+        try:
+            query = ["SELECT applied_seq FROM witness_meta"]
+            self.assertIsNone(sta02.first_difference(query, conn, [[[0]]]))
+            for wrong in ([[{"real": "0" * 16}]], [["0"]], [[None]], [], [[0], [0]], {"error": "no such table"}):
+                self.assertIsNotNone(sta02.first_difference(query, conn, [wrong]), wrong)
+        finally:
+            conn.close()
 
 
-def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
-    env = os.environ.copy()
-    env["FOS_STA02_CANARY"] = canary
-    t0 = time.monotonic()
-    proc = subprocess.run(
+def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, Any]:
+    started = time.monotonic()
+    done = subprocess.run(
         [sys.executable, "-IB", str(CHECKER), "--case", case_id],
         cwd=str(ROOT),
         capture_output=True,
-        env=env,
+        env=dict(os.environ, FOS_STA02_CANARY=canary),
         check=False,
-        timeout=30,
+        timeout=600,
     )
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
-    out = proc.stdout.decode("utf-8", errors="replace")
-    err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
-    return proc.returncode, out, err, elapsed_ms, leaked
+    out = done.stdout.decode("utf-8", errors="replace")
+    err = done.stderr.decode("utf-8", errors="replace")
+    try:
+        report = json.loads(out)
+    except json.JSONDecodeError:
+        report = {"problem": f"no report: {out[:200]!r} {err[-400:]!r}"}
+    leaked = canary in out + err
+    passed = done.returncode == 0 and report.get("matched") is True and not leaked
+    return {
+        "run": run_id,
+        "case": case_id,
+        "unit": UNITS.get(case_id),
+        "attempt": number,
+        "outcome": "passed" if passed else "did_not_run" if done.returncode == 2 else "failed",
+        "exit": done.returncode,
+        "leaked_canary": leaked,
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+        "report": report,
+        "replay_cmd": f"python3 -IB scripts/check_sta02.py --atlasd PATH --case {case_id}",
+    }
 
 
 def run_e2e() -> int:
-    if not CHECKER.is_file() or not sta02.CONSTELLATION_LOCK.is_file():
-        print(json.dumps({"verdict": "did_not_run", "reason": "missing checker or constellation.lock"}))
-        return 2
-
     run_id = f"sta02-{uuid.uuid4().hex[:10]}"
     canary = f"CANARY_STA02_{uuid.uuid4().hex[:10]}"
-    events: list[dict[str, Any]] = []
-    first_divergence: str | None = None
-    final_selection: dict[str, Any] = {}
-    final_verdicts: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(attempt, run_id, canary, case, n) for case in UNITS for n in (1, 2)]
+        unknown = pool.submit(attempt, run_id, canary, "unknown-foreign-sta02-case", 1)
+        events = [job.result() for job in jobs]
+    for event in events:
+        print(json.dumps(event, sort_keys=True))
 
-    for step, (case_id, unit) in enumerate(FROZEN_CASES, 1):
-        rc1, out1, err1, ms1, lk1 = run_case_subprocess(case_id, canary)
-        rc2, out2, _, ms2, lk2 = run_case_subprocess(case_id, canary)
-        leaked = lk1 or lk2
-        deterministic = out1 == out2 and rc1 == rc2
-        matched = False
-        detail = "ok"
-        try:
-            p1 = json.loads(out1)
-            matched = rc1 == 0 and deterministic and not leaked and p1.get("matched") is True
-            if case_id == "fos-mx60-memory-profile-interrupted-restore-and-profile-selection":
-                final_selection = p1.get("profile_selection", {})
-                final_verdicts = p1.get("six_durable_verdicts", {})
-            if not matched:
-                detail = f"rc1={rc1} det={deterministic} leaked={leaked} err={err1[:160]!r}"
-        except json.JSONDecodeError as exc:
-            detail = f"invalid_json:{exc}"
-        if not matched and first_divergence is None:
-            first_divergence = f"{case_id}:{detail}"
-        events.append({
-            "run": run_id,
-            "step": step,
-            "case": case_id,
-            "unit": unit,
-            "passed": matched,
-            "deterministic_two_attempts": deterministic,
-            "leaked_canary": leaked,
-            "elapsed_ms": ms1 + ms2,
-            "detail": detail,
-            "replay_cmd": f"python3 -IB scripts/check_sta02.py --case {case_id}",
-        })
-
-    rc_bad, _, _, _, _ = run_case_subprocess("unknown-foreign-sta02-case", canary)
-    unknown_exit2 = rc_bad == 2
-    if not unknown_exit2 and first_divergence is None:
-        first_divergence = f"unknown_case_rc={rc_bad}"
-
-    seen_counts = Counter(e["case"] for e in events)
-    expected_ids = {c for c, _ in FROZEN_CASES}
-    missing = sorted(expected_ids - set(seen_counts))
-    passed_count = sum(1 for e in events if e["passed"])
-    failed_count = len(events) - passed_count
-    fixture_digest = "sha256:" + hashlib.sha256(
-        json.dumps(
-            [(e["case"], e["passed"], e["deterministic_two_attempts"]) for e in events],
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-
-    all_ok = (
-        passed_count == len(FROZEN_CASES)
-        and failed_count == 0
-        and not missing
-        and unknown_exit2
-        and final_selection.get("selected_profile") == "memory_fallback_checkpoint_replay"
-    )
+    divergences = []
+    if unknown.result()["exit"] != 2:
+        divergences.append("an unknown case did not end with exit 2")
+    for first, second in zip(events[::2], events[1::2]):
+        steady = [{k: v for k, v in event["report"].items() if k != "sampled"} for event in (first, second)]
+        for event in (first, second):
+            if event["outcome"] != "passed":
+                why = event["report"].get("problem") or event["report"].get("reason") or event["report"].get("controls")
+                divergences.append(f"{event['case']}, attempt {event['attempt']}: {event['outcome']}: {why}")
+        if steady[0] != steady[1]:
+            divergences.append(f"{first['case']}: the two attempts differ")
+    memory = events[-1]["report"]
+    if memory.get("profile_selection", {}).get("selected_profile") != "memory_fallback_checkpoint_replay":
+        divergences.append("the memory profile was not selected")
+    outcomes = [event["outcome"] for event in events]
+    did_not_run = "did_not_run" in outcomes and "failed" not in outcomes
     summary = {
         "run": run_id,
         "target": "STA.02 G1 FrankenSQLite qualification",
-        "embedding": "Hosted",
         "oracle_version": sta02.ORACLE_VERSION,
         "frankensqlite_pin": sta02.load_frankensqlite_pin()["observed_commit"],
-        "six_durable_verdicts": final_verdicts,
-        "profile_selection": final_selection,
-        "fixture_digest": fixture_digest,
-        "expected": len(FROZEN_CASES),
-        "passed": passed_count,
-        "failed": failed_count,
-        "unrun": len(missing),
-        "unknown_case_exit2": unknown_exit2,
-        "first_divergence": first_divergence,
-        "verdict": "passed" if all_ok else "failed",
-        "replay_cmd": "python3 -IB scripts/test_sta02_e2e.py --unit --e2e",
+        "six_durable_verdicts": memory.get("six_durable_verdicts"),
+        "memory_profile": memory.get("memory_profile"),
+        "profile_selection": memory.get("profile_selection"),
+        "expected": len(events),
+        "passed": outcomes.count("passed"),
+        "failed": outcomes.count("failed"),
+        "did_not_run": outcomes.count("did_not_run"),
+        "first_divergence": next(iter(divergences), None),
+        "verdict": "passed" if not divergences else "did_not_run" if did_not_run else "failed",
+        "replay_cmd": "python3 -IB scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH",
     }
     print(json.dumps(summary, sort_keys=True))
-    return 0 if all_ok else 1
+    return {"passed": 0, "failed": 1, "did_not_run": 2}[summary["verdict"]]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="STA.02 G1 FrankenSQLite qualification unit + E2E harness")
     parser.add_argument("--unit", action="store_true", help="Run unit tests")
     parser.add_argument("--e2e", action="store_true", help="Run integrated fresh-process E2E")
+    parser.add_argument("--atlasd", help="The atlasd binary; the variable FOS_ATLASD does the same")
     args = parser.parse_args()
-    run_u = args.unit or not args.e2e
-    run_e = args.e2e or not args.unit
-
-    if run_u:
+    if args.atlasd:
+        os.environ["FOS_ATLASD"] = args.atlasd
+    if args.unit or not args.e2e:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Sta02UnitTests)
-        res = unittest.TextTestRunner(verbosity=2).run(suite)
-        if not res.wasSuccessful():
+        if not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
             return 1
-    if run_e:
+    if args.e2e or not args.unit:
         return run_e2e()
     return 0
 
