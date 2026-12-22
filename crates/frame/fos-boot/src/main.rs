@@ -3518,7 +3518,10 @@ mod gop_uefi {
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 extern "sysv64" fn x86_boot_ap_main(slot: u32, generation: u32) {
     if let Some(cpu_id) = fos_frame_x86_64::hw::ap_join_and_frame_work(slot, generation) {
-        nucleus::ap_smp_sched_worker(cpu_id, fos_frame_x86_64::hw::read_x86_clock_serialized);
+        fos_boot::nucleus::ap_smp_sched_worker(
+            cpu_id,
+            fos_frame_x86_64::hw::read_x86_clock_serialized,
+        );
     }
 }
 
@@ -3530,13 +3533,23 @@ fn x86_bsp_smp_sched(
     read_clock: fn() -> u64,
     write_line: fn(&str),
 ) {
-    nucleus::run_bsp_smp_sched("x86_64", online_aps, expected_aps, attempt, read_clock, write_line);
+    fos_boot::nucleus::run_bsp_smp_sched(
+        "x86_64",
+        online_aps,
+        expected_aps,
+        attempt,
+        read_clock,
+        write_line,
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
 extern "C" fn arm_boot_ap_main(slot: u64, generation: u64) {
     if let Some(cpu_id) = fos_frame_aarch64::hw::ap_join_and_frame_work(slot, generation) {
-        nucleus::ap_smp_sched_worker(cpu_id, fos_frame_aarch64::hw::read_arm_clock_serialized);
+        fos_boot::nucleus::ap_smp_sched_worker(
+            cpu_id,
+            fos_frame_aarch64::hw::read_arm_clock_serialized,
+        );
     }
 }
 
@@ -3548,7 +3561,14 @@ fn arm_bsp_smp_sched(
     read_clock: fn() -> u64,
     write_line: fn(&str),
 ) {
-    nucleus::run_bsp_smp_sched("aarch64", online_aps, expected_aps, attempt, read_clock, write_line);
+    fos_boot::nucleus::run_bsp_smp_sched(
+        "aarch64",
+        online_aps,
+        expected_aps,
+        attempt,
+        read_clock,
+        write_line,
+    );
 }
 
 #[cfg(target_os = "uefi")]

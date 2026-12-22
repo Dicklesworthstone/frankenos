@@ -276,7 +276,7 @@ def run_guest(
             *extra_args,
         ]
         rc, raw_out, _stop = lab06.watch_qemu_serial(
-            argv, cap_s=float(max(timeout * 3, 90)), timeout_s=float(timeout)
+            argv, cap_sec=float(max(timeout * 3, 90)), quiet_sec=float(timeout)
         )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     serial = lab06.serial_text(raw_out)
@@ -503,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
         (
             "fos-i1e28-neg-unlocked-read-detected",
             "x86_64",
-            lambda s: s.replace("unlocked=0", "unlocked=1", 1).replace("locked=1", "locked=0", 1),
+            lambda s: s.replace(" unlocked=0 ", " unlocked=1 ", 1).replace(" locked=1 ", " locked=0 ", 1),
             "unlocked_clock_read",
         ),
         (

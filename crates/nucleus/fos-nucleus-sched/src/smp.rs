@@ -278,17 +278,33 @@ impl LocalRunQueue {
         (tid != EMPTY_SLOT).then_some(tid)
     }
 
-    /// Pop from the tail for work stealing (preserves cache warmth of front entries).
-    fn pop_back_steal(&self) -> Option<u16> {
+    /// Pop from the tail the last stealable entry (`can_steal(tid) == true`),
+    /// preserving FIFO order and respecting `NUC.03` pinned/unstealable thread flags.
+    fn pop_back_steal_where<F: Fn(u16) -> bool>(&self, can_steal: F) -> Option<u16> {
         let len = self.len.load(Ordering::Relaxed);
         if len == 0 {
             return None;
         }
         let head = self.head.load(Ordering::Relaxed);
-        let tail = (head + len - 1) % SMP_QUEUE_CAP;
-        let tid = self.ring[tail].swap(EMPTY_SLOT, Ordering::Relaxed);
-        self.len.store(len - 1, Ordering::Relaxed);
-        (tid != EMPTY_SLOT).then_some(tid)
+        let mut offset = len;
+        while offset > 0 {
+            offset -= 1;
+            let idx = (head + offset) % SMP_QUEUE_CAP;
+            let tid = self.ring[idx].load(Ordering::Relaxed);
+            if tid != EMPTY_SLOT && can_steal(tid) {
+                for pos in offset..(len - 1) {
+                    let dst = (head + pos) % SMP_QUEUE_CAP;
+                    let src = (head + pos + 1) % SMP_QUEUE_CAP;
+                    let moved = self.ring[src].load(Ordering::Relaxed);
+                    self.ring[dst].store(moved, Ordering::Relaxed);
+                }
+                let tail = (head + len - 1) % SMP_QUEUE_CAP;
+                self.ring[tail].store(EMPTY_SLOT, Ordering::Relaxed);
+                self.len.store(len - 1, Ordering::Relaxed);
+                return Some(tid);
+            }
+        }
+        None
     }
 }
 
@@ -435,6 +451,7 @@ impl PerCpuSchedSlot {
 /// Thread slot carrying atomic membership state and 4-word migration register pattern.
 struct SmpThreadSlot {
     state: AtomicU8,
+    pinned: AtomicBool,
     enqueued_cpu: AtomicUsize,
     last_cpu: AtomicUsize,
     migrate_to: AtomicUsize,
@@ -450,6 +467,7 @@ impl SmpThreadSlot {
     const fn empty() -> Self {
         Self {
             state: AtomicU8::new(STATE_INACTIVE),
+            pinned: AtomicBool::new(false),
             enqueued_cpu: AtomicUsize::new(NO_CPU),
             last_cpu: AtomicUsize::new(NO_CPU),
             migrate_to: AtomicUsize::new(NO_CPU),
@@ -472,8 +490,16 @@ impl SmpThreadSlot {
         ]
     }
 
-    fn init(&self, tid: usize, initial_cpu: usize, migrate_to: usize, work_target: u32) {
+    fn init(
+        &self,
+        tid: usize,
+        initial_cpu: usize,
+        migrate_to: usize,
+        work_target: u32,
+        pinned: bool,
+    ) {
         self.state.store(STATE_INACTIVE, Ordering::Relaxed);
+        self.pinned.store(pinned, Ordering::Relaxed);
         self.enqueued_cpu.store(NO_CPU, Ordering::Relaxed);
         self.last_cpu.store(initial_cpu, Ordering::Relaxed);
         self.migrate_to.store(migrate_to, Ordering::Relaxed);
@@ -719,14 +745,16 @@ impl SmpScheduler {
         for (pos, &cpu) in online_list.iter().enumerate().take(online_len) {
             let next_cpu = online_list[(pos + 1) % online_len];
             for k in 0..threads_per_online_cpu {
-                // Place first thread directly on `cpu` (guarantees immediate local work),
-                // and second thread on CPU 0 when `online_len >= 2` so peers also steal!
+                // Place first thread pinned/unstealable directly on `cpu` (proves `cpu`
+                // genuinely runs scheduled threads and prevents eager theft under TCG),
+                // and second thread unpinned on CPU 0 when `online_len >= 2` so peers steal!
+                let pinned = k == 0;
                 let initial_cpu = if k % 2 == 1 && online_len >= 2 {
                     online_list[0]
                 } else {
                     cpu
                 };
-                self.threads[tid].init(tid, initial_cpu, next_cpu, units_per_thread);
+                self.threads[tid].init(tid, initial_cpu, next_cpu, units_per_thread, pinned);
                 self.enqueue_local_checked(initial_cpu, tid, 0)?;
                 submitted_work = submitted_work.saturating_add(u64::from(units_per_thread));
                 tid += 1;
@@ -846,7 +874,14 @@ impl SmpScheduler {
                 let Some(vq) = vslot.queue.try_lock(thief_cpu, &AlreadyMaskedIrq) else {
                     continue;
                 };
-                let stolen = if vq.len() > 0 { vq.pop_back_steal() } else { None };
+                let stolen = if vq.len() > 0 {
+                    vq.pop_back_steal_where(|tid| {
+                        let idx = tid as usize;
+                        idx < MAX_SMP_THREADS && !self.threads[idx].pinned.load(Ordering::Acquire)
+                    })
+                } else {
+                    None
+                };
                 // Drop victim lock IMMEDIATELY before touching thread/thief state (DEC-19).
                 drop(vq);
                 if let Some(tid_u16) = stolen {
@@ -975,6 +1010,7 @@ impl SmpScheduler {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
+            t.pinned.store(false, Ordering::Release);
             t.state.store(STATE_QUEUED, Ordering::Release);
             let _ = self.post_remote_wake(migrate_target, tid);
         } else {
