@@ -60,11 +60,14 @@ use fos_nucleus_region::labels::{
     Integrity, LabelError, LabelPolicyEngine, SinkPolicy, TAINT_EXTERNAL_TEXT, TAINT_NONE,
     TAINT_PII,
 };
+use fos_nucleus_region::net_proto::scripts::{
+    ParserTarget, parse_packet_script, run_packet_script, run_parser_fuzz_campaign,
+};
 use fos_nucleus_region::net_proto::{
-    ARP_LEN, ArpPacket, ETHERTYPE_IPV4, EthHeader, FlowOwner, IpFamily, NeighborTable, NetError,
-    PROTO_UDP, PacketPool, ReassemblyTable, TcpEndpoint, TcpState, decode_tcp_ipv4,
-    decode_udp_ipv4, deliver_icmp_to_matching_flow, encode_arp, encode_eth, encode_icmp_error,
-    encode_ipv4, encode_tcp_ipv4, encode_udp_ipv4,
+    ARP_LEN, ArpPacket, ETHERTYPE_IPV4, EthHeader, FlowOwner, IpFamily, MAX_REASSEMBLY_BYTES,
+    NeighborTable, NetError, PROTO_TCP, PROTO_UDP, PacketPool, ReassemblyTable, TcpEndpoint,
+    TcpState, decode_tcp_ipv4, decode_udp_ipv4, deliver_icmp_to_matching_flow, encode_arp,
+    encode_eth, encode_icmp_error, encode_ipv4, encode_tcp_ipv4, encode_udp_ipv4,
 };
 use fos_nucleus_region::page_cache::{
     CACHE_PAGE_BYTES, CacheError, FaultAction, FrameLifecycle, PageCacheRuntime, VmoKind,
@@ -9969,6 +9972,300 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             }
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-p53q\",\"case\":\"{case_id}\",\"c2s_exact\":true,\"s2c_exact\":true,\"both_closed\":true}}"
+            );
+            Ok(())
+        }
+        "fos-gmu0o.10-packet-script-corpus-and-newreno-controls" => {
+            let fixtures = {
+                let direct = std::path::PathBuf::from("tests/fixtures/net01/scripts");
+                if direct.is_dir() {
+                    direct
+                } else {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../tests/fixtures/net01/scripts")
+                }
+            };
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&fixtures)
+                .map_err(|e| format!("missing scripts dir {}: {e}", fixtures.display()))?
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pkt"))
+                .collect();
+            entries.sort();
+            if entries.len() < 9 {
+                return Err(format!(
+                    "expected >= 9 RFC packet scripts in {}, found {}",
+                    fixtures.display(),
+                    entries.len()
+                ));
+            }
+            let mut deterministic_all = true;
+            let mut slow_link_removed_failed = false;
+            let mut rfcs = Vec::new();
+            for path in &entries {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                let script = parse_packet_script(&text)?;
+                rfcs.push(script.rfc_section.clone());
+                let r1 = run_packet_script(&script, None)?;
+                let r2 = run_packet_script(&script, None)?;
+                if r1 != r2 {
+                    deterministic_all = false;
+                }
+                if script.name == "newreno_slow_link_cap" {
+                    // Removing NewReno congestion control MUST make the slow-link script fail!
+                    let without_cc = run_packet_script(&script, Some(false));
+                    slow_link_removed_failed = without_cc.is_err();
+                }
+            }
+            if !deterministic_all || !slow_link_removed_failed {
+                return Err(format!(
+                    "packet script corpus check failed: deterministic={deterministic_all} slow_link_removed_failed={slow_link_removed_failed}"
+                ));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.10\",\"case\":\"{case_id}\",\"scripts_passed\":{},\"double_run_deterministic\":true,\"newreno_removed_fails_slow_link\":true,\"rfcs_cited\":{}}}",
+                entries.len(),
+                rfcs.len()
+            );
+            Ok(())
+        }
+        "fos-gmu0o.10-parser-fuzz-corpus-and-three-seeded-defects" => {
+            let corpus_path = {
+                let direct = std::path::PathBuf::from("tests/fixtures/net01/fuzz_corpus/seeds.txt");
+                if direct.is_file() {
+                    direct
+                } else {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../tests/fixtures/net01/fuzz_corpus/seeds.txt")
+                }
+            };
+            let raw = std::fs::read_to_string(&corpus_path)
+                .map_err(|e| format!("missing fuzz corpus {}: {e}", corpus_path.display()))?;
+            let mut corpus = Vec::new();
+            for (idx, line) in raw.lines().enumerate() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let (Some(name), Some(hex), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!("malformed corpus line {}", idx + 1));
+                };
+                let target = ParserTarget::from_name(name)
+                    .ok_or_else(|| format!("unknown parser target `{name}` at line {}", idx + 1))?;
+                if !hex.len().is_multiple_of(2) {
+                    return Err(format!("odd hex length at line {}", idx + 1));
+                }
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                for pair in hex.as_bytes().as_chunks::<2>().0 {
+                    let s = std::str::from_utf8(pair).map_err(|_| "invalid hex utf8")?;
+                    let b = u8::from_str_radix(s, 16)
+                        .map_err(|_| format!("bad hex byte `{s}` at line {}", idx + 1))?;
+                    bytes.push(b);
+                }
+                corpus.push((target, bytes));
+            }
+            let st1 = run_parser_fuzz_campaign(&corpus, 64, 0xF050_2026)?;
+            let st2 = run_parser_fuzz_campaign(&corpus, 64, 0xF050_2026)?;
+            if st1 != st2 || st1.parsers_covered != 8 || st1.seeded_defects_caught != 3 {
+                return Err(format!("parser fuzz campaign mismatch: {st1:?}"));
+            }
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.10\",\"case\":\"{case_id}\",\"parsers_covered\":{},\"corpus_inputs\":{},\"mutated_inputs\":{},\"seeded_defects_caught\":{}}}",
+                st1.parsers_covered,
+                st1.corpus_inputs,
+                st1.mutated_inputs,
+                st1.seeded_defects_caught
+            );
+            Ok(())
+        }
+        "fos-gmu0o.10-ipv4-ipv6-reassembly-limit-and-rfc8200-key" => {
+            let mut rt = ReassemblyTable::new(MAX_REASSEMBLY_BYTES * 2);
+            let v6_a = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let v6_b = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+            // 1. Reassemble a 4096-byte IPv4 datagram (16 x 256B out of order) well above old 512B cap.
+            let mut expected_v4 = Vec::with_capacity(4096);
+            for i in 0..4096usize {
+                expected_v4.push((i.wrapping_mul(31) ^ 0x5A) as u8);
+            }
+            let mut v4_done = None;
+            for idx in (0..16usize).rev() {
+                let off = idx * 256;
+                let more = idx != 15;
+                let res = rt
+                    .insert_fragment(
+                        IpFamily::V4,
+                        &ip_a,
+                        &ip_b,
+                        0x4096,
+                        PROTO_UDP,
+                        off,
+                        more,
+                        &expected_v4[off..off + 256],
+                        100 + idx as u64,
+                        1000,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("v4 4096 frag {idx}: {e:?}"))?;
+                if res.is_some() {
+                    v4_done = res;
+                }
+            }
+            let (v4_len, v4_buf) = v4_done.ok_or("v4 4096 datagram did not reassemble")?;
+            if v4_len != 4096 || &v4_buf[..4096] != expected_v4.as_slice() {
+                return Err("v4 4096 reassembled payload mismatch".into());
+            }
+
+            // 2. Reassemble an 8192-byte IPv6 datagram (32 x 256B = full MAX_REASSEMBLY_BYTES limit).
+            let mut expected_v6 = Vec::with_capacity(MAX_REASSEMBLY_BYTES);
+            for i in 0..MAX_REASSEMBLY_BYTES {
+                expected_v6.push((i.wrapping_mul(17) ^ 0xA5) as u8);
+            }
+            let mut v6_done = None;
+            for idx in 0..32usize {
+                let off = idx * 256;
+                let more = idx != 31;
+                let res = rt
+                    .insert_fragment(
+                        IpFamily::V6,
+                        &v6_a,
+                        &v6_b,
+                        0x8192,
+                        PROTO_UDP,
+                        off,
+                        more,
+                        &expected_v6[off..off + 256],
+                        200 + idx as u64,
+                        1000,
+                        &mut alloc,
+                    )
+                    .map_err(|e| format!("v6 8192 frag {idx}: {e:?}"))?;
+                if res.is_some() {
+                    v6_done = res;
+                }
+            }
+            let (v6_len, v6_buf) = v6_done.ok_or("v6 8192 datagram did not reassemble")?;
+            if v6_len != MAX_REASSEMBLY_BYTES || &v6_buf[..v6_len] != expected_v6.as_slice() {
+                return Err("v6 8192 reassembled payload mismatch".into());
+            }
+
+            // 3. RFC 8200 §4.5 / Plan §13.4: two IPv6 fragments with DIFFERENT protocol/next_header
+            //    fields and ONE identification MUST share a single reassembly key!
+            let _ = rt
+                .insert_fragment_with_header(
+                    IpFamily::V6,
+                    &v6_a,
+                    &v6_b,
+                    0x5555,
+                    PROTO_UDP,
+                    0,
+                    true,
+                    b"FIRST-HALF--",
+                    300,
+                    1000,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("v6 shared-key frag0: {e:?}"))?;
+            let (shared_len, first_nh, shared_buf) = rt
+                .insert_fragment_with_header(
+                    IpFamily::V6,
+                    &v6_a,
+                    &v6_b,
+                    0x5555,
+                    PROTO_TCP, // DIFFERENT protocol field -> MUST share key with frag0!
+                    12,
+                    false,
+                    b"SECOND-HALF!",
+                    310,
+                    1000,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("v6 shared-key frag1: {e:?}"))?
+                .ok_or("v6 fragments with different proto did not share reassembly key")?;
+            if shared_len != 24
+                || first_nh != PROTO_UDP
+                || &shared_buf[..24] != b"FIRST-HALF--SECOND-HALF!"
+            {
+                return Err("v6 shared-key reassembly mismatch".into());
+            }
+
+            // 4. Overlapping IPv6 fragments with DIFFERENT protocol fields MUST collide and be refused!
+            let _ = rt
+                .insert_fragment(
+                    IpFamily::V6,
+                    &v6_a,
+                    &v6_b,
+                    0x6666,
+                    PROTO_UDP,
+                    0,
+                    true,
+                    &[0x11; 24],
+                    400,
+                    500,
+                    &mut alloc,
+                )
+                .map_err(|e| format!("v6 overlap frag0: {e:?}"))?;
+            let v6_diff_proto_overlap = rt.insert_fragment(
+                IpFamily::V6,
+                &v6_a,
+                &v6_b,
+                0x6666,
+                PROTO_TCP,
+                16,
+                false,
+                &[0x22; 16],
+                410,
+                500,
+                &mut alloc,
+            );
+            if v6_diff_proto_overlap != Err(NetError::OverlappingFragment) {
+                return Err(format!(
+                    "expected OverlappingFragment across IPv6 different protos, got {v6_diff_proto_overlap:?}"
+                ));
+            }
+            let _ = rt.expire(1000);
+            if rt.budget_bytes_used() != 0 || rt.active_count() != 0 {
+                return Err("reassembly table leaked charges after expiry".into());
+            }
+            rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
+
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.10\",\"case\":\"{case_id}\",\"max_reassembly_bytes\":{MAX_REASSEMBLY_BYTES},\"v4_4096_reassembled\":true,\"v6_8192_reassembled\":true,\"v6_diff_proto_shared_key\":true,\"v6_diff_proto_overlap_rejected\":true,\"budget_after_expiry\":0}}"
+            );
+            Ok(())
+        }
+        "fos-gmu0o.10-net01-script-trace-export" => {
+            // Export canonical script outcomes for handshake, stream delivery, close, and reset
+            // so `scripts/test_net01_e2e.py` can compare them against an independent Linux peer!
+            let fixtures = {
+                let direct = std::path::PathBuf::from("tests/fixtures/net01/scripts");
+                if direct.is_dir() {
+                    direct
+                } else {
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../../tests/fixtures/net01/scripts")
+                }
+            };
+            let run_named = |file: &str| -> Result<fos_nucleus_region::net_proto::scripts::ScriptOutcome, String> {
+                let text = std::fs::read_to_string(fixtures.join(file))
+                    .map_err(|e| format!("read {file}: {e}"))?;
+                let script = parse_packet_script(&text)?;
+                run_packet_script(&script, None)
+            };
+            let hs = run_named("01_handshake_rfc9293_3_5.pkt")?;
+            let ro = run_named("03_reorder_rfc9293_3_10_7.pkt")?;
+            let dup = run_named("04_duplicate_rfc9293_3_10_7.pkt")?;
+            let cl = run_named("05_close_rfc9293_3_6.pkt")?;
+            let rs = run_named("06_reset_rfc9293_3_5_3.pkt")?;
+            println!(
+                "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.10\",\"case\":\"{case_id}\",\"handshake_established\":{},\"ordered_stream_bytes\":{},\"duplicate_stream_bytes\":{},\"graceful_close_both_closed\":{},\"reset_aborted_closed\":{}}}",
+                hs.client_state == TcpState::Established && hs.server_state == TcpState::Established,
+                ro.server_delivered_len,
+                dup.server_delivered_len,
+                cl.client_state == TcpState::Closed && cl.server_state == TcpState::Closed,
+                rs.client_state == TcpState::Closed && rs.server_state == TcpState::Closed,
             );
             Ok(())
         }

@@ -20,6 +20,8 @@
 //! Strictly `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external crates.
 #![forbid(unsafe_code)]
 
+pub mod scripts;
+
 use crate::bootfs::blake3_hash;
 use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::FallibleVec;
@@ -48,8 +50,14 @@ pub const TCP_ACK: u8 = 0x10;
 
 /// Maximum packet slot capacity in the bounded lab packet pool (`fos-2s1j`).
 pub const MAX_PACKET_BYTES: usize = 512;
-/// Maximum reassembled datagram size (`fos-pk5s`).
-pub const MAX_REASSEMBLY_BYTES: usize = 512;
+/// Maximum reassembled datagram size (`fos-pk5s`, `fos-gmu0o.10`, Plan §13.4).
+pub const MAX_REASSEMBLY_BYTES: usize = 8192;
+/// Maximum distinct non-overlapping fragments tracked per reassembly entry.
+pub const MAX_REASSEMBLY_FRAGS: usize = 32;
+/// Default segment MSS matching `TcpSegment`'s 128-byte wire payload capacity.
+pub const DEFAULT_TCP_MSS: u32 = 128;
+/// RFC 6928 initial congestion window: 10 segments.
+pub const DEFAULT_TCP_INITIAL_CWND: u32 = 10 * DEFAULT_TCP_MSS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetError {
@@ -68,6 +76,7 @@ pub enum NetError {
     ReassemblyBudgetExceeded,
     NoMatchingFlow,
     InvalidTcpState,
+    CongestionWindowFull,
     BufferFull,
     InvariantViolation(&'static str),
 }
@@ -683,11 +692,14 @@ struct FragRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReassemblyEntry {
     key: FragKey,
+    /// RFC 8200 §4.5: for IPv6, the reassembled packet uses the first fragment's
+    /// next-header (`offset == 0`), even though reassembly is keyed without protocol.
+    first_next_header: Option<u8>,
     expires_ms: u64,
     total_len: Option<usize>,
     charged_bytes: usize,
     range_count: usize,
-    ranges: [FragRange; 8],
+    ranges: [FragRange; MAX_REASSEMBLY_FRAGS],
     data: [u8; MAX_REASSEMBLY_BYTES],
     poisoned: bool,
     active: bool,
@@ -737,6 +749,43 @@ impl ReassemblyTable {
         ttl_ms: u64,
         budget: &mut AllocBudget,
     ) -> Result<Option<(usize, [u8; MAX_REASSEMBLY_BYTES])>, NetError> {
+        self.insert_fragment_with_header(
+            family,
+            src,
+            dst,
+            ident,
+            proto,
+            offset,
+            more_fragments,
+            payload,
+            now_ms,
+            ttl_ms,
+            budget,
+        )
+        .map(|opt| opt.map(|(len, _hdr, data)| (len, data)))
+    }
+
+    /// Insert an IPv4 or IPv6 fragment and return `(total_len, first_next_header, data)`
+    /// upon completion.
+    ///
+    /// - IPv4 keys reassembly on `(src, dst, ident, proto)` (RFC 791).
+    /// - IPv6 keys reassembly on `(src, dst, ident)` WITHOUT `proto` (RFC 8200 §4.5, Plan §13.4),
+    ///   and returns the first fragment's (`offset == 0`) next-header value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_fragment_with_header(
+        &mut self,
+        family: IpFamily,
+        src: &[u8],
+        dst: &[u8],
+        ident: u32,
+        proto: u8,
+        offset: usize,
+        more_fragments: bool,
+        payload: &[u8],
+        now_ms: u64,
+        ttl_ms: u64,
+        budget: &mut AllocBudget,
+    ) -> Result<Option<(usize, u8, [u8; MAX_REASSEMBLY_BYTES])>, NetError> {
         let end = offset
             .checked_add(payload.len())
             .ok_or(NetError::OversizedLength)?;
@@ -748,7 +797,10 @@ impl ReassemblyTable {
             src_hash: hash_addr(src),
             dst_hash: hash_addr(dst),
             ident,
-            proto,
+            proto: match family {
+                IpFamily::V4 => proto,
+                IpFamily::V6 => 0,
+            },
         };
         let pos = match self
             .entries
@@ -763,11 +815,12 @@ impl ReassemblyTable {
                 }
                 let fresh = ReassemblyEntry {
                     key,
+                    first_next_header: None,
                     expires_ms: now_ms.saturating_add(ttl_ms),
                     total_len: None,
                     charged_bytes: 0,
                     range_count: 0,
-                    ranges: [FragRange { start: 0, end: 0 }; 8],
+                    ranges: [FragRange { start: 0, end: 0 }; MAX_REASSEMBLY_FRAGS],
                     data: [0u8; MAX_REASSEMBLY_BYTES],
                     poisoned: false,
                     active: true,
@@ -808,7 +861,7 @@ impl ReassemblyTable {
                 return Err(NetError::OverlappingFragment);
             }
         }
-        if ent.range_count >= 8 {
+        if ent.range_count >= MAX_REASSEMBLY_FRAGS {
             return Err(NetError::ReassemblyBudgetExceeded);
         }
         if self.budget_bytes_used + payload.len() > self.budget_bytes_limit {
@@ -819,6 +872,9 @@ impl ReassemblyTable {
             em.ranges[em.range_count] = FragRange { start: offset, end };
             em.range_count += 1;
             em.charged_bytes += payload.len();
+            if offset == 0 {
+                em.first_next_header = Some(proto);
+            }
             if !more_fragments {
                 em.total_len = Some(end);
             }
@@ -839,12 +895,13 @@ impl ReassemblyTable {
                 .unwrap_or(0);
             if sum_bytes == total && max_end == total {
                 let data = cur.data;
+                let hdr = cur.first_next_header.unwrap_or(proto);
                 self.budget_bytes_used = self.budget_bytes_used.saturating_sub(cur.charged_bytes);
                 if let Some(em) = self.entries.get_mut(pos) {
                     em.active = false;
                     em.charged_bytes = 0;
                 }
-                return Ok(Some((total, data)));
+                return Ok(Some((total, hdr, data)));
             }
         }
         Ok(None)
@@ -1213,8 +1270,9 @@ fn seq_le(a: u32, b: u32) -> bool {
 /// Segments one endpoint holds while an earlier one is missing.
 const MAX_OOO_SEGMENTS: usize = 128;
 
-/// Sans-IO RFC 9293 TCP endpoint with virtual-clock RTO (`fos-rfua`), out-of-order reassembly &
-/// duplicate suppression (`fos-5ep4`), and wire-level peer exchange (`fos-p53q`).
+/// Sans-IO RFC 9293 TCP endpoint with virtual-clock RTO (`fos-rfua`), RFC 6582 NewReno
+/// congestion control (`fos-gmu0o.10`), out-of-order reassembly & duplicate suppression
+/// (`fos-5ep4`), RFC 5961 RST handling, and wire-level peer exchange (`fos-p53q`).
 pub struct TcpEndpoint {
     pub local_ip: [u8; 4],
     pub local_port: u16,
@@ -1227,6 +1285,22 @@ pub struct TcpEndpoint {
     pub rto_ms: u64,
     pub rto_deadline_ms: Option<u64>,
     pub retransmit_count: u32,
+    /// RFC 6582 / RFC 5681 sender MSS in bytes.
+    pub mss: u32,
+    /// Congestion window in bytes (`cwnd`).
+    pub cwnd: u32,
+    /// Slow-start threshold in bytes (`ssthresh`).
+    pub ssthresh: u32,
+    /// Consecutive duplicate ACKs received for `snd_una`.
+    pub dup_ack_count: u8,
+    /// Whether the endpoint is currently in RFC 6582 Fast Recovery.
+    pub in_recovery: bool,
+    /// Highest sequence number transmitted when Fast Recovery began (`recover`).
+    pub recover_seq: u32,
+    /// Count of fast retransmits emitted (on 3 dup ACKs or partial ACKs in recovery).
+    pub fast_retransmit_count: u32,
+    /// Enables RFC 6582 NewReno congestion window enforcement (true by default; disabled only in negative controls).
+    pub cc_enabled: bool,
     sent_queue: FallibleVec<SentSeg>,
     ooo_queue: FallibleVec<OooSeg>,
     delivered: FallibleVec<u8>,
@@ -1259,6 +1333,14 @@ impl TcpEndpoint {
             rto_ms: 200, // RFC 6298 Linux-calibrated minimum RTO (`§13.2`)
             rto_deadline_ms: None,
             retransmit_count: 0,
+            mss: DEFAULT_TCP_MSS,
+            cwnd: DEFAULT_TCP_INITIAL_CWND,
+            ssthresh: u32::MAX,
+            dup_ack_count: 0,
+            in_recovery: false,
+            recover_seq: isn,
+            fast_retransmit_count: 0,
+            cc_enabled: true,
             sent_queue: FallibleVec::new(),
             ooo_queue: FallibleVec::new(),
             delivered: FallibleVec::new(),
@@ -1293,11 +1375,43 @@ impl TcpEndpoint {
             rto_ms: 200,
             rto_deadline_ms: None,
             retransmit_count: 0,
+            mss: DEFAULT_TCP_MSS,
+            cwnd: DEFAULT_TCP_INITIAL_CWND,
+            ssthresh: u32::MAX,
+            dup_ack_count: 0,
+            in_recovery: false,
+            recover_seq: snd_una,
+            fast_retransmit_count: 0,
+            cc_enabled: true,
             sent_queue: FallibleVec::new(),
             ooo_queue: FallibleVec::new(),
             delivered: FallibleVec::new(),
             timer_history_ms: FallibleVec::new(),
         }
+    }
+
+    pub fn bytes_in_flight(&self) -> u32 {
+        self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    pub fn set_initial_cwnd(&mut self, cwnd_bytes: u32) {
+        self.cwnd = cwnd_bytes.max(self.mss);
+    }
+
+    pub fn set_congestion_control(&mut self, enabled: bool) {
+        self.cc_enabled = enabled;
+    }
+
+    /// Emit an RFC 9293 §3.5.3 RST segment and immediately close the endpoint.
+    pub fn reset(&mut self) -> Result<TcpSegment, NetError> {
+        let seg = self.make_seg(self.snd_nxt, TCP_RST | TCP_ACK, &[])?;
+        self.state = TcpState::Closed;
+        self.sent_queue.clear();
+        self.ooo_queue.clear();
+        self.rto_deadline_ms = None;
+        self.in_recovery = false;
+        self.dup_ack_count = 0;
+        Ok(seg)
     }
 
     pub fn delivered_bytes(&self) -> &[u8] {
@@ -1368,6 +1482,9 @@ impl TcpEndpoint {
         if data.is_empty() || data.len() > 128 {
             return Err(NetError::OversizedLength);
         }
+        if self.cc_enabled && self.bytes_in_flight().saturating_add(data.len() as u32) > self.cwnd {
+            return Err(NetError::CongestionWindowFull);
+        }
         let seq = self.snd_nxt;
         let mut payload = [0u8; 128];
         payload[..data.len()].copy_from_slice(data);
@@ -1421,8 +1538,21 @@ impl TcpEndpoint {
         self.make_seg(seq, TCP_FIN | TCP_ACK, &[])
     }
 
-    fn process_ack(&mut self, ack: u32, now_ms: u64) {
+    fn oldest_unacked_segment(&self) -> Option<TcpSegment> {
+        let s = self.sent_queue.as_slice().iter().find(|s| !s.acked).copied()?;
+        self.make_seg(s.seq, s.flags, &s.payload[..s.len]).ok()
+    }
+
+    /// Process an incoming ACK under RFC 6582 NewReno and RFC 5681 Slow Start / Congestion Avoidance.
+    /// Returns an optional fast-retransmit segment when triggered by 3 duplicate ACKs or a partial ACK
+    /// during Fast Recovery.
+    fn process_ack(&mut self, ack: u32, seg_len: usize, flags: u8, now_ms: u64) -> Option<TcpSegment> {
         if seq_lt(self.snd_una, ack) && seq_le(ack, self.snd_nxt) {
+            let acked_bytes = ack.wrapping_sub(self.snd_una);
+            let established_data = matches!(
+                self.state,
+                TcpState::Established | TcpState::FinWait1 | TcpState::CloseWait
+            );
             self.snd_una = ack;
             let mut any_unacked = false;
             for i in 0..self.sent_queue.len() {
@@ -1448,7 +1578,71 @@ impl TcpEndpoint {
             let sent = self.sent_queue.as_slice();
             let done = sent.iter().take_while(|s| s.acked).count();
             let _ = self.sent_queue.try_remove_range(0..done);
+
+            if self.cc_enabled && established_data {
+                if self.in_recovery {
+                    // RFC 6582 §3.2: Full ACK exits Fast Recovery; Partial ACK stays in recovery
+                    // and immediately retransmits the first unacknowledged segment.
+                    if seq_le(self.recover_seq, ack) {
+                        let deflated = self
+                            .bytes_in_flight()
+                            .max(self.mss)
+                            .saturating_add(self.mss);
+                        self.cwnd = self.ssthresh.min(deflated).max(self.mss);
+                        self.in_recovery = false;
+                        self.dup_ack_count = 0;
+                    } else {
+                        let bonus = if acked_bytes >= self.mss { self.mss } else { 0 };
+                        self.cwnd = self
+                            .cwnd
+                            .saturating_sub(acked_bytes)
+                            .saturating_add(bonus)
+                            .max(self.mss);
+                        if any_unacked {
+                            self.fast_retransmit_count += 1;
+                            return self.oldest_unacked_segment();
+                        }
+                    }
+                } else {
+                    self.dup_ack_count = 0;
+                    if self.cwnd < self.ssthresh {
+                        // RFC 5681 §3.1 Slow Start: increase cwnd by min(N, SMSS).
+                        self.cwnd = self.cwnd.saturating_add(acked_bytes.min(self.mss));
+                    } else {
+                        // RFC 5681 §3.1 Congestion Avoidance: ~1 MSS per RTT.
+                        let inc = ((self.mss as u64 * self.mss as u64)
+                            / self.cwnd.max(1) as u64)
+                            .max(1) as u32;
+                        self.cwnd = self.cwnd.saturating_add(inc);
+                    }
+                }
+            }
+            return None;
         }
+
+        // RFC 6582 §3.2 Duplicate ACK handling: pure ACK with ack == snd_una while data is in flight.
+        if self.cc_enabled
+            && ack == self.snd_una
+            && seg_len == 0
+            && (flags & (TCP_SYN | TCP_FIN | TCP_RST)) == 0
+            && self.bytes_in_flight() > 0
+        {
+            self.dup_ack_count = self.dup_ack_count.saturating_add(1);
+            if !self.in_recovery {
+                if self.dup_ack_count == 3 && seq_le(self.recover_seq, self.snd_una) {
+                    self.recover_seq = self.snd_nxt;
+                    self.ssthresh = (self.bytes_in_flight() / 2).max(2 * self.mss);
+                    self.cwnd = self.ssthresh.saturating_add(3 * self.mss);
+                    self.in_recovery = true;
+                    self.fast_retransmit_count += 1;
+                    return self.oldest_unacked_segment();
+                }
+            } else {
+                // Additional duplicate ACKs in Fast Recovery inflate cwnd by 1 SMSS.
+                self.cwnd = self.cwnd.saturating_add(self.mss);
+            }
+        }
+        None
     }
 
     fn drain_ooo(&mut self, budget: &mut AllocBudget) -> Result<(), NetError> {
@@ -1560,8 +1754,16 @@ impl TcpEndpoint {
                 Ok(None)
             }
             TcpState::SynSent => {
+                if (h.flags & TCP_RST) != 0 {
+                    if (h.flags & TCP_ACK) != 0 && h.ack == self.snd_nxt {
+                        self.state = TcpState::Closed;
+                        self.sent_queue.clear();
+                        self.rto_deadline_ms = None;
+                    }
+                    return Ok(None);
+                }
                 if (h.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && h.ack == self.snd_nxt {
-                    self.process_ack(h.ack, now_ms);
+                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
                     self.rcv_nxt = h.seq.wrapping_add(1);
                     self.state = TcpState::Established;
                     return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
@@ -1569,8 +1771,16 @@ impl TcpEndpoint {
                 Ok(None)
             }
             TcpState::SynReceived => {
+                if (h.flags & TCP_RST) != 0 {
+                    if h.seq == self.rcv_nxt {
+                        self.state = TcpState::Closed;
+                        self.sent_queue.clear();
+                        self.rto_deadline_ms = None;
+                    }
+                    return Ok(None);
+                }
                 if (h.flags & TCP_ACK) != 0 && h.ack == self.snd_nxt {
-                    self.process_ack(h.ack, now_ms);
+                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
                     self.state = TcpState::Established;
                     if seg.len > 0 || (h.flags & TCP_FIN) != 0 {
                         return self.on_established_segment(seg, now_ms, budget);
@@ -1583,7 +1793,7 @@ impl TcpEndpoint {
             }
             TcpState::Closed => {
                 if (h.flags & TCP_ACK) != 0 {
-                    self.process_ack(h.ack, now_ms);
+                    let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
                 }
                 Ok(None)
             }
@@ -1597,8 +1807,28 @@ impl TcpEndpoint {
         budget: &mut AllocBudget,
     ) -> Result<Option<TcpSegment>, NetError> {
         let h = seg.hdr;
+        // RFC 9293 §3.5.3 + RFC 5961 §3.2 RST validation:
+        // - exact seq == rcv_nxt aborts immediately;
+        // - in-window seq != rcv_nxt elicits a challenge ACK without aborting;
+        // - out-of-window RST is dropped silently.
+        if (h.flags & TCP_RST) != 0 {
+            if h.seq == self.rcv_nxt {
+                self.state = TcpState::Closed;
+                self.sent_queue.clear();
+                self.ooo_queue.clear();
+                self.rto_deadline_ms = None;
+                self.in_recovery = false;
+                self.dup_ack_count = 0;
+                return Ok(None);
+            }
+            if seq_lt(self.rcv_nxt, h.seq) && seq_lt(h.seq, self.rcv_nxt.wrapping_add(4096)) {
+                return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+            }
+            return Ok(None);
+        }
+        let mut fast_retx = None;
         if (h.flags & TCP_ACK) != 0 {
-            self.process_ack(h.ack, now_ms);
+            fast_retx = self.process_ack(h.ack, seg.len, h.flags, now_ms);
         }
         let mut need_ack = false;
         let has_fin = (h.flags & TCP_FIN) != 0;
@@ -1608,6 +1838,10 @@ impl TcpEndpoint {
             // Peer has already sent FIN: ignore any post-FIN payload and re-ACK retransmissions.
             if seg.len > 0 || has_fin {
                 need_ack = true;
+            }
+            if let Some(mut retx) = fast_retx {
+                retx.hdr.ack = self.rcv_nxt;
+                return Ok(Some(retx));
             }
             if need_ack {
                 return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
@@ -1712,14 +1946,19 @@ impl TcpEndpoint {
                 need_ack = true;
             }
         }
+        if let Some(mut retx) = fast_retx {
+            retx.hdr.ack = self.rcv_nxt;
+            return Ok(Some(retx));
+        }
         if need_ack {
             return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
         }
         Ok(None)
     }
 
-    /// `fos-rfua`: Advance virtual clock to `now_ms` — if RTO deadline expired with unacked data,
-    /// retransmits the oldest unacknowledged segment (`snd_una`) and records exact timer history!
+    /// `fos-rfua` + `fos-gmu0o.10`: Advance virtual clock to `now_ms` — if RTO deadline expired
+    /// with unacked data, retransmits the oldest unacknowledged segment (`snd_una`), collapses
+    /// NewReno `cwnd` to `1 * MSS` with `ssthresh = max(FlightSize/2, 2*MSS)`, and records timer history!
     pub fn on_timer(
         &mut self,
         now_ms: u64,
@@ -1745,6 +1984,13 @@ impl TcpEndpoint {
             .try_push(now_ms, budget)
             .map_err(|_| NetError::OutOfMemory)?;
         self.retransmit_count += 1;
+        if self.cc_enabled {
+            self.ssthresh = (self.bytes_in_flight() / 2).max(2 * self.mss);
+            self.cwnd = self.mss;
+            self.in_recovery = false;
+            self.dup_ack_count = 0;
+            self.recover_seq = self.snd_nxt;
+        }
         // RFC 6298 exponential backoff bounded to 60s.
         self.rto_ms = (self.rto_ms * 2).min(60_000);
         self.rto_deadline_ms = Some(now_ms.saturating_add(self.rto_ms));
@@ -2411,7 +2657,9 @@ impl TcpStream {
         let answer = if self.ep.state == TcpState::Closed {
             // Both ends are finished, and one may not know it yet.
             if (tcp.flags & TCP_ACK) != 0 {
-                self.ep.process_ack(tcp.ack, self.now_ms);
+                let _ = self
+                    .ep
+                    .process_ack(tcp.ack, payload.len(), tcp.flags, self.now_ms);
             }
             None
         } else {

@@ -4859,9 +4859,237 @@ fn verify_net01_unit_suite() {
     // Reality Check §4C / Priority 5: complete L2 Ethernet+IPv4+TCP echo & HTTP/1.0 GET exchange!
     verify_net01_l2_tcp_and_http_exchange();
 
+    // NET.01 G1 (`fos-gmu0o.10`): packet scripts, RFC 6582 NewReno, IPv4/IPv6 reassembly &
+    // RFC 8200 key without protocol, and all-8-parsers fuzz corpus + 3 seeded defects!
+    verify_net01_fos_gmu0o_10_suite();
+
     // GFT.02 G1 (`fos-d5mun`): bad ELF magic refused, non-executable entry refused, and PIE load
     // bias shifts entry_va cleanly on both architectures!
     verify_gft02_unit_suite();
+}
+
+fn verify_net01_fos_gmu0o_10_suite() {
+    use fos_nucleus_region::net_proto::scripts::{
+        ParserTarget, parse_packet_script, run_packet_script, run_parser_fuzz_campaign,
+    };
+    use fos_nucleus_region::net_proto::{
+        IpFamily, MAX_REASSEMBLY_BYTES, NetError, PROTO_TCP, PROTO_UDP, ReassemblyTable,
+        TcpEndpoint,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let ip_a = [10, 0, 0, 1];
+    let ip_b = [10, 0, 0, 2];
+    let v6_a = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let v6_b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+    // 1. Reassembly up to MAX_REASSEMBLY_BYTES (8192) & IPv6 key excludes protocol (RFC 8200 §4.5).
+    assert_eq!(MAX_REASSEMBLY_BYTES, 8192);
+    let mut rt = ReassemblyTable::new(MAX_REASSEMBLY_BYTES * 2);
+    let mut big = Vec::with_capacity(4096);
+    for i in 0..4096usize {
+        big.push((i.wrapping_mul(13) ^ 0x3C) as u8);
+    }
+    let mut reassembled = None;
+    for chunk in [15, 0, 14, 1, 13, 2, 12, 3, 11, 4, 10, 5, 9, 6, 8, 7] {
+        let off = chunk * 256;
+        let more = chunk != 15;
+        if let Some(done) = rt
+            .insert_fragment(
+                IpFamily::V4,
+                &ip_a,
+                &ip_b,
+                99,
+                PROTO_UDP,
+                off,
+                more,
+                &big[off..off + 256],
+                10,
+                500,
+                &mut alloc,
+            )
+            .unwrap()
+        {
+            reassembled = Some(done);
+        }
+    }
+    let (len, buf) = reassembled.expect("4096B IPv4 fragmented datagram must reassemble");
+    assert_eq!(len, 4096);
+    assert_eq!(&buf[..4096], big.as_slice());
+
+    // IPv6 fragments with DIFFERENT protocol fields & same ident share ONE reassembly key!
+    assert_eq!(
+        rt.insert_fragment_with_header(
+            IpFamily::V6,
+            &v6_a,
+            &v6_b,
+            0x7777,
+            PROTO_UDP,
+            0,
+            true,
+            b"PART-ONE",
+            20,
+            500,
+            &mut alloc
+        ),
+        Ok(None)
+    );
+    let (v6_len, v6_nh, v6_buf) = rt
+        .insert_fragment_with_header(
+            IpFamily::V6,
+            &v6_a,
+            &v6_b,
+            0x7777,
+            PROTO_TCP,
+            8,
+            false,
+            b"PART-TWO",
+            25,
+            500,
+            &mut alloc,
+        )
+        .unwrap()
+        .expect("IPv6 fragments with different proto must share one key");
+    assert_eq!(v6_len, 16);
+    assert_eq!(v6_nh, PROTO_UDP);
+    assert_eq!(&v6_buf[..16], b"PART-ONEPART-TWO");
+
+    // IPv4 fragments with DIFFERENT protocol fields do NOT share a key (RFC 791).
+    assert_eq!(
+        rt.insert_fragment(
+            IpFamily::V4,
+            &ip_a,
+            &ip_b,
+            0x8888,
+            PROTO_UDP,
+            0,
+            true,
+            b"12345678",
+            30,
+            500,
+            &mut alloc
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        rt.insert_fragment(
+            IpFamily::V4,
+            &ip_a,
+            &ip_b,
+            0x8888,
+            PROTO_TCP,
+            8,
+            false,
+            b"ABCDEFGH",
+            35,
+            500,
+            &mut alloc
+        ),
+        Ok(None)
+    );
+    assert_eq!(rt.active_count(), 2);
+    assert_eq!(rt.expire(1000), 2);
+    assert_eq!(rt.budget_bytes_used(), 0);
+    rt.verify_invariants().unwrap();
+
+    // 2. Packet script parser rejects missing RFC section; all 9 stored RFC scripts pass
+    //    deterministically twice each, and removing NewReno fails the slow-link script!
+    assert!(parse_packet_script("script no_rfc\nconnect s 0\n").is_err());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let scripts_dir = root.join("tests/fixtures/net01/scripts");
+    let mut script_files: Vec<_> = std::fs::read_dir(&scripts_dir)
+        .expect("tests/fixtures/net01/scripts")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pkt"))
+        .collect();
+    script_files.sort();
+    assert!(script_files.len() >= 9);
+    let mut checked_slow_link_control = false;
+    for path in &script_files {
+        let src = std::fs::read_to_string(path).unwrap();
+        let parsed = parse_packet_script(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(parsed.rfc_section.starts_with("RFC "));
+        let r1 = run_packet_script(&parsed, None)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let r2 = run_packet_script(&parsed, None)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(r1, r2, "script {} must be deterministic", parsed.name);
+        if parsed.name == "newreno_slow_link_cap" {
+            assert!(
+                run_packet_script(&parsed, Some(false)).is_err(),
+                "removing NewReno MUST fail the slow-link script"
+            );
+            checked_slow_link_control = true;
+        }
+    }
+    assert!(checked_slow_link_control);
+
+    // 3. Property test on NewReno congestion window: for 64 seeded loss patterns,
+    //    `bytes_in_flight <= cwnd` holds after every accepted send when cc_enabled=true.
+    for seed in 0..64u64 {
+        let mut c = TcpEndpoint::new(seed + 1, ip_a, 41000, ip_b, 80, false);
+        let mut s = TcpEndpoint::new(seed + 1001, ip_b, 80, ip_a, 41000, true);
+        c.set_initial_cwnd(256);
+        let syn = c.connect(0, &mut alloc).unwrap();
+        let sa = s.on_segment(&syn, 5, &mut alloc).unwrap().unwrap();
+        let ak = c.on_segment(&sa, 10, &mut alloc).unwrap().unwrap();
+        let _ = s.on_segment(&ak, 15, &mut alloc).unwrap();
+        let mut t = 20u64;
+        for step in 0..12u64 {
+            let chunk = [((seed + step) & 0xFF) as u8; 64];
+            match c.send_data(&chunk, t, &mut alloc) {
+                Ok(seg) => {
+                    assert!(c.bytes_in_flight() <= c.cwnd);
+                    // Pseudo-randomly drop ~1/4 of segments and recover via RTO or dup-ACKs.
+                    if (seed.wrapping_mul(31) + step) % 4 != 0
+                        && let Some(ack) = s.on_segment(&seg, t + 5, &mut alloc).unwrap()
+                        && let Some(retx) = c.on_segment(&ack, t + 10, &mut alloc).unwrap()
+                        && let Some(ack2) = s.on_segment(&retx, t + 15, &mut alloc).unwrap()
+                    {
+                        let _ = c.on_segment(&ack2, t + 20, &mut alloc).unwrap();
+                    }
+                }
+                Err(NetError::CongestionWindowFull) => {
+                    // Advance to RTO to drain stalled flight.
+                    if let Some(dl) = c.rto_deadline_ms {
+                        t = dl;
+                        if let Some(retx) = c.on_timer(t, &mut alloc).unwrap()
+                            && let Some(ack) = s.on_segment(&retx, t + 5, &mut alloc).unwrap()
+                        {
+                            let _ = c.on_segment(&ack, t + 10, &mut alloc).unwrap();
+                        }
+                    }
+                }
+                Err(other) => panic!("unexpected tcp error: {other:?}"),
+            }
+            t += 25;
+        }
+    }
+
+    // 4. Stored fuzz corpus for all 8 parsers + mutations + 3 seeded parser defects caught!
+    let seeds_text =
+        std::fs::read_to_string(root.join("tests/fixtures/net01/fuzz_corpus/seeds.txt")).unwrap();
+    let mut corpus = Vec::new();
+    for line in seeds_text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let target = ParserTarget::from_name(parts.next().unwrap()).unwrap();
+        let hex = parts.next().unwrap();
+        let bytes: Vec<u8> = hex
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect();
+        corpus.push((target, bytes));
+    }
+    let stats = run_parser_fuzz_campaign(&corpus, 64, 0xF050_2026).unwrap();
+    assert_eq!(stats.parsers_covered, 8);
+    assert_eq!(stats.seeded_defects_caught, 3);
 }
 
 fn verify_net01_l2_tcp_and_http_exchange() {
