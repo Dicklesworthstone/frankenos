@@ -7,6 +7,9 @@
 //! Modules:
 //! - [`acpi`]: `FRM.10` tables both architectures read alike: the SRAT and SLIT that place
 //!   processors and memory in NUMA nodes (`FRM.07`), and the refusal every table parser reports.
+//! - [`granule16k`]: `FRM.15` 16 KiB page tables with 32 MiB L2 blocks (no L1 blocks), 4 KiB ELF
+//!   permission separation, versioned firmware handoff retries, subpage BAR/locality mediation,
+//!   heterogeneous P/E topology with delayed CPUs, Apple DART isolation, and G5 cell reconciliation.
 //! - [`iommu`]: `FRM.09` Intel VT-d EIM, AMD-Vi 128-bit GA/XT, and Arm SMMUv3 isolation/reset
 //!   groups, firmware reserved windows (`RMRR`/`IVMD`), rights- and cache-coherent `DmaRegion`,
 //!   synchronous host+ATC invalidation, interrupt remapping, and persistent charged quarantine.
@@ -43,6 +46,7 @@
 #![deny(clippy::let_underscore_must_use)]
 
 pub mod acpi;
+pub mod granule16k;
 pub mod iommu;
 pub mod mm;
 pub mod mmu;

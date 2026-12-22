@@ -901,6 +901,7 @@ ISOLATED = {
             "tests/frm09_iommu.rs": ("test", "frm09_iommu", "frm09_iommu"),
             "tests/frm12_virt.rs": ("test", "frm12_virt", "frm12_virt"),
             "tests/frm14_power.rs": ("test", "frm14_power", "frm14_power"),
+            "tests/frm15_granule16k.rs": ("test", "frm15_granule16k", "frm15_granule16k"),
             "tests/frm16_unwind.rs": ("test", "frm16_unwind", "frm16_unwind"),
         },
         doctests=(
@@ -968,6 +969,15 @@ ISOLATED = {
             ],
             "frm14_power": [
                 "fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions",
+            ],
+            "frm15_granule16k": [
+                "fos_zshh_16k_tables_32m_l2_blocks_forbid_l1_and_split_boundary",
+                "fos_ypox_separate_4k_elf_permissions_sharing_16k_host_granule",
+                "fos_eaj1_firmware_handoff_retries_preserve_accepted_gen_and_16k_extents",
+                "fos_iwm4_mediate_subpage_bar_and_tpm_locality_refuse_crossings",
+                "fos_33nn_heterogeneous_topology_and_clock_exclude_delayed_cpu",
+                "fos_zjfz_apple_dart_16k_isolation_preserves_neighbor_sentinel",
+                "fos_844r_g5_matrix_detects_missing_g3_workload_distinct_from_app_and_recovery",
             ],
             "frm16_unwind": [
                 "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change",
