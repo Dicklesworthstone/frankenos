@@ -2971,6 +2971,27 @@ class Landing(unittest.TestCase):
         with self.assertRaises(ValueError):
             rel.run_guests(x86, {"x86_64": x86}, "mismatch", "test", programs={"aarch64": arm})
 
+        # A passed case removes its scratch; a failed or unrun case keeps it for replay.
+        with tempfile.TemporaryDirectory() as scratch:
+            outcomes = {"clean-1": "passed", "clean-2": ValueError("diverged"),
+                        "journal-mac": FileNotFoundError("no firmware")}
+
+            def boot(_bin, _efi, event, *_rest):
+                root = Path(scratch) / event["case"]
+                root.mkdir()
+                (root / "guest.img").write_bytes(b"disk")
+                event["root"] = str(root)
+                outcome = outcomes[event["case"]]
+                if isinstance(outcome, Exception):
+                    raise outcome
+                event["status"] = outcome
+
+            with (mock.patch.object(rel, "planned_cases", return_value=tuple(outcomes)),
+                  mock.patch.object(rel, "boot_generated", side_effect=boot)):
+                native = rel.run_guests(x86, {"x86_64": x86}, "scratch", "test")
+            self.assertEqual([row["status"] for row in native["events"]], ["passed", "failed", "did-not-run"])
+            self.assertEqual(sorted(p.name for p in Path(scratch).iterdir()), ["clean-2", "journal-mac"])
+
         for arches, status in (
             ((), "did-not-run"), (("arm",), "failed"), (("aarch64", "aarch64"), "failed"),
             (("x86_64",), "passed"), (("aarch64",), "passed"), (("x86_64", "aarch64"), "passed"),

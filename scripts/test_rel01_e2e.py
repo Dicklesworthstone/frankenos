@@ -1020,6 +1020,10 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 event.update(status="failed", detail=str(exc))
             event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+            # A passed case's disks are spent (~75 MB each, ~15 per run on $BIG_SCRATCH). Keep the
+            # scratch of a case that failed or did not run, for its replay_argv.
+            if event["status"] == "passed" and event.get("root"):
+                shutil.rmtree(event["root"], ignore_errors=True)
     return {"evidence_class": "Native", "scope": "fixed QEMU validation guests",
             "builder_sha256": hashlib.sha256(bin_path.read_bytes()).hexdigest(),
             **guest_verdict(events, arches), "events": events}
