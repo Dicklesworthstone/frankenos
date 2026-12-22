@@ -1604,15 +1604,30 @@ fn pct_priorities_demotions_single_participant_and_early_exit() {
     };
 
     // 1. Validate depth & K bounds: only d=1 and d=2 admitted; K >= 1 required.
-    assert_eq!(ScheduleMode::pct(0, 10), Err(ChooserError::UnsupportedDepth(0)));
-    assert_eq!(ScheduleMode::pct(3, 10), Err(ChooserError::UnsupportedDepth(3)));
+    assert_eq!(
+        ScheduleMode::pct(0, 10),
+        Err(ChooserError::UnsupportedDepth(0))
+    );
+    assert_eq!(
+        ScheduleMode::pct(3, 10),
+        Err(ChooserError::UnsupportedDepth(3))
+    );
     assert_eq!(ScheduleMode::pct(2, 0), Err(ChooserError::ZeroMaxSteps));
     assert_eq!(required_pct_runs(2, 32, 2), Some(192));
     assert_eq!(required_pct_runs(4, 32, 2), Some(384));
     assert_eq!(required_pct_runs(4, 32, 3), None);
     assert_eq!(required_pct_runs(0, 32, 2), None);
     assert_eq!(
-        explore_with_mode(2, ScheduleMode::Pct { depth: 3, max_steps: 8 }, 0, 16, |_| Ok(())),
+        explore_with_mode(
+            2,
+            ScheduleMode::Pct {
+                depth: 3,
+                max_steps: 8
+            },
+            0,
+            16,
+            |_| Ok(())
+        ),
         Err(Stop::InvalidScheduleMode)
     );
 
@@ -1651,16 +1666,30 @@ fn pct_priorities_demotions_single_participant_and_early_exit() {
             assert_eq!(picked, top);
             chooser.finish_step(picked, false);
             if step < d_step {
-                assert_eq!(chooser.priority_of(top).unwrap().tier, Priority::TIER_INITIAL);
+                assert_eq!(
+                    chooser.priority_of(top).unwrap().tier,
+                    Priority::TIER_INITIAL
+                );
             } else {
-                assert_eq!(chooser.priority_of(top).unwrap().tier, Priority::TIER_DEMOTED);
+                assert_eq!(
+                    chooser.priority_of(top).unwrap().tier,
+                    Priority::TIER_DEMOTED
+                );
             }
         }
         let after = chooser.choose(&[0, 1, 2, 3]).unwrap();
         assert_ne!(after, top, "demoted participant must yield to tier-2 peers");
     }
-    assert_eq!(first_winners.len(), 4, "every participant must lead under some seed");
-    assert_eq!(demotion_steps_seen.len(), 12, "demotion steps must span 1..=K");
+    assert_eq!(
+        first_winners.len(),
+        4,
+        "every participant must lead under some seed"
+    );
+    assert_eq!(
+        demotion_steps_seen.len(),
+        12,
+        "demotion steps must span 1..=K"
+    );
 
     // 3. Single participant (n = 1): runs to completion in both modes even when demoted.
     for mode in [ScheduleMode::Uniform, ScheduleMode::pct(2, 4).unwrap()] {
@@ -1733,10 +1762,16 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
         if run.turns[0].cpu == 0 {
             cpu0_started_first += 1;
             assert_eq!(run.turns[0].boundary, Boundary::SpinYield);
-            assert_eq!(run.turns[1].cpu, 1, "spin_yield must immediately yield to CPU 1");
+            assert_eq!(
+                run.turns[1].cpu, 1,
+                "spin_yield must immediately yield to CPU 1"
+            );
         }
     }
-    assert!(cpu0_started_first > 0, "must exercise seeds where spinner leads");
+    assert!(
+        cpu0_started_first > 0,
+        "must exercise seeds where spinner leads"
+    );
 
     // 2. Same spin-wait program through the unified scheduler (`UnifiedCpu::spin_yield`).
     for seed in 0..16u64 {
@@ -1793,8 +1828,10 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
 
     // 4. True livelock hits Stop::TurnLimit => inconclusive, NEVER a pass, and
     //    invalidates any depth claim.
-    let livelock = explore_with_mode(2, mode, 0, 12, |cpu| loop {
-        cpu.spin_yield()?;
+    let livelock = explore_with_mode(2, mode, 0, 12, |cpu| {
+        loop {
+            cpu.spin_yield()?;
+        }
     });
     assert_eq!(livelock, Err(Stop::TurnLimit));
 
@@ -1820,7 +1857,11 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
     };
     assert_eq!(base.claimed_depth(), Some(2));
     assert_eq!(
-        PctCampaignReport { inconclusive_runs: 1, ..base.clone() }.claimed_depth(),
+        PctCampaignReport {
+            inconclusive_runs: 1,
+            ..base.clone()
+        }
+        .claimed_depth(),
         None
     );
     assert_eq!(
@@ -1834,11 +1875,19 @@ fn pct_spin_wait_finishes_and_turn_limit_is_inconclusive() {
         None
     );
     assert_eq!(
-        PctCampaignReport { pct_runs: 59, ..base.clone() }.claimed_depth(),
+        PctCampaignReport {
+            pct_runs: 59,
+            ..base.clone()
+        }
+        .claimed_depth(),
         None
     );
     assert_eq!(
-        PctCampaignReport { planted_defect_pct_hits: 0, ..base }.claimed_depth(),
+        PctCampaignReport {
+            planted_defect_pct_hits: 0,
+            ..base
+        }
+        .claimed_depth(),
         None
     );
 }
@@ -1873,7 +1922,11 @@ fn pct_small_two_cpu_exhaustive_schedules_and_bound_holds() {
         }
     }
     assert_eq!(exact_counts.len(), 3, "must enumerate all 3 schedules");
-    assert_eq!(exact_counts[&vec![0, 1, 0]], 1, "exact probability 1/6 = 1/(n*K)");
+    assert_eq!(
+        exact_counts[&vec![0, 1, 0]],
+        1,
+        "exact probability 1/6 = 1/(n*K)"
+    );
     assert_eq!(exact_counts[&vec![0, 0, 1]], 2);
     assert_eq!(exact_counts[&vec![1, 0, 0]], 3);
 
@@ -1969,7 +2022,11 @@ fn pct_unified_scheduler_counts_all_participants_and_replays_mode() {
     // 1 CPU + 1 timer + 1 io + 1 dynamic task wake = 4 participants in `n`.
     assert_eq!(pct_run.participants, 4);
     assert!(!pct_run.exceeded_max_steps);
-    assert!(pct_run.replay_cmd().contains("--mode pct --depth 2 --max-steps 8 --seed 11"));
+    assert!(
+        pct_run
+            .replay_cmd()
+            .contains("--mode pct --depth 2 --max-steps 8 --seed 11")
+    );
 
     // Exact replay with matching mode & seed succeeds.
     assert_eq!(

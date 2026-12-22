@@ -773,7 +773,10 @@ fn deadline_cancels_only_due_work_and_preserves_first_causes() {
     assert_eq!(m.state().accounts[4].phase, Phase::Draining);
     // Plan §7.7: Deadline (severity 1) strengthens earlier User (severity 0) without restarting drain,
     // while ParentCancelled (severity 4) on child 5 outranks Deadline (severity 1).
-    assert_eq!(m.state().accounts[4].first_cancel, Some(CancelKind::Deadline));
+    assert_eq!(
+        m.state().accounts[4].first_cancel,
+        Some(CancelKind::Deadline)
+    );
     assert_eq!(
         m.state().accounts[5].first_cancel,
         Some(CancelKind::ParentCancelled)
@@ -1372,7 +1375,10 @@ fn fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace() {
                 ..Budget::cost(4)
             };
             let mut m = Model::with_funded_close(root).unwrap();
-            assert_eq!(m.step(CarveWithGrace(ROOT, child, grace)), Ok(Reply::Child(1)));
+            assert_eq!(
+                m.step(CarveWithGrace(ROOT, child, grace)),
+                Ok(Reply::Child(1))
+            );
             let reserve = m.state().accounts[1].cpu_protected;
             for &r in seq {
                 assert_eq!(
@@ -1387,7 +1393,12 @@ fn fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace() {
                 kp_invariants(m.state(), "fos_gmu0o_9");
             }
             let a = &m.state().accounts[1];
-            (a.first_cancel, a.cancel_sub_reason, a.cpu_grace, a.cpu_protected)
+            (
+                a.first_cancel,
+                a.cancel_sub_reason,
+                a.cpu_grace,
+                a.cpu_protected,
+            )
         };
         let fwd = run(&set);
         let mut rev = set.clone();

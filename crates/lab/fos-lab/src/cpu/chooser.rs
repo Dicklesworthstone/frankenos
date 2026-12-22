@@ -238,14 +238,11 @@ impl<P: Ord + Copy> Chooser<P> {
                 let idx = (draw(&mut self.rng) % eligible.len() as u64) as usize;
                 Some(eligible[idx])
             }
-            ScheduleMode::Pct { .. } => eligible
-                .iter()
-                .copied()
-                .max_by(|a, b| {
-                    let pa = self.priorities[a];
-                    let pb = self.priorities[b];
-                    pa.cmp(&pb).then_with(|| a.cmp(b))
-                }),
+            ScheduleMode::Pct { .. } => eligible.iter().copied().max_by(|a, b| {
+                let pa = self.priorities[a];
+                let pb = self.priorities[b];
+                pa.cmp(&pb).then_with(|| a.cmp(b))
+            }),
         }
     }
 
@@ -666,7 +663,11 @@ fn pct_corpus(tree: &str, record: Option<&str>) -> Result<String, String> {
             },
         )
         .map_err(|e| format!("unified pct seed={seed}: {e:?}"))?;
-        let chosen: Vec<String> = u_run.decisions.iter().map(|d| d.chosen.to_string()).collect();
+        let chosen: Vec<String> = u_run
+            .decisions
+            .iter()
+            .map(|d| d.chosen.to_string())
+            .collect();
         trace.emit(format!(
             "unified-sample mode={u_mode} seed={seed} n={} K=6 d=2 steps={} chosen={}",
             u_run.participants,

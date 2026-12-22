@@ -2058,7 +2058,11 @@ fn fos_gmu0o_9_oracle_catches_first_wins_grace_lengthening_and_reserve_cut() {
         ..Budget::cost(4)
     };
     let mut m = Model::with_funded_close(root).unwrap();
-    observed(&mut m, Op::CarveWithGrace(0, child, 20), Ok(Reply::Child(1)));
+    observed(
+        &mut m,
+        Op::CarveWithGrace(0, child, 20),
+        Ok(Reply::Child(1)),
+    );
     observed(
         &mut m,
         Op::CancelWith {

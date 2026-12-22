@@ -774,11 +774,8 @@ impl RefCxModel {
                 (None, None) => None,
             };
             if let Some(k) = incoming {
-                self.contexts[i].cancel = Some(
-                    self.contexts[i]
-                        .cancel
-                        .map_or(k, |prev| prev.strengthen(k)),
-                );
+                self.contexts[i].cancel =
+                    Some(self.contexts[i].cancel.map_or(k, |prev| prev.strengthen(k)));
             }
         }
         Ok(())

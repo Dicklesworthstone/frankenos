@@ -855,7 +855,8 @@ pub fn check(
             };
             if a.cleanup != cleanup
                 || (reply.is_ok()
-                    && (a.phase, a.first_cancel, a.cancel_sub_reason) != next_phase(before, id, op)?)
+                    && (a.phase, a.first_cancel, a.cancel_sub_reason)
+                        != next_phase(before, id, op)?)
             {
                 return Err(Fault::Phase);
             }

@@ -12,8 +12,8 @@ pub mod scheduler;
 
 pub use chooser::{
     Chooser, ChooserError, MAX_CLAIMED_DEPTH, PctCampaignReport, Priority, ScheduleMode,
-    depth_probability_bound, estimate_k_from_trials, required_pct_runs,
-    run_planted_depth2_probe, run_planted_holdback_probe,
+    depth_probability_bound, estimate_k_from_trials, required_pct_runs, run_planted_depth2_probe,
+    run_planted_holdback_probe,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
