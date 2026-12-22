@@ -4655,6 +4655,23 @@ class Landing(unittest.TestCase):
         self.assertEqual(audit_stub["overall_verdict"], gate.MISSING, audit_stub["summary"])
         self.assertFalse(audit_stub["summary"]["promotion_credit"])
 
+        # 3c. fos-gmu0o.11: a lane that rch refused has a log and an exit code, and did not run either.
+        # One that ran and lost its rows still fails.
+        refused = "[RCH] remote required; refusing local fallback ([RCH-I003] no_free_slots)\n"
+        for rc, log, verdict in ((103, refused, gate.MISSING), (120, refused, gate.MISSING),
+                                 (101, signed(commands[gate.lab04.OBLIGATION], "test result: FAILED.\n"), gate.FAIL)):
+            with self.subTest(rc=rc):
+                rep_refused = dict(manifest=m_comm, receipts=build_receipts(
+                    m_comm, overrides={gate.lab04.OBLIGATION: (rc, log), gate.nuc_diff.OBLIGATION: (rc, log)}))
+                res_refused = make_results(m_comm, rep_refused)
+                self.assertEqual(res_refused[gate.lab04.OBLIGATION], verdict)
+                audit_refused = gate.invariant_execution_audit(m_comm, res_refused, report=rep_refused)
+                self.assertEqual(audit_refused["overall_verdict"], verdict, audit_refused["summary"])
+                for r in audit_refused["rows"]:
+                    seeds = {r["observed_seed_outcomes"][ctrl] for ctrl in r["expected_seed_outcomes"]
+                             if ctrl.startswith(("fos-", "nuc-diff:"))}
+                    self.assertLessEqual(seeds, {verdict}, r["invariant"])
+
         # 4. Ignored test with same name in raw terminal output -> FAIL with ignored_count=1!
         ign_log = signed(
             commands["fos-oracle-readiness-test"],

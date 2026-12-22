@@ -3555,8 +3555,11 @@ def invariant_execution_audit(expected, results, report=None):
         # Compute per-control expected vs observed seed outcomes independently of upstream
         # summaries when raw product receipts actually executed.
         observed_seeds = {}
-        has_lab04_rcpt = _receipt_executed(receipt_by_target.get(lab04.OBLIGATION))
-        has_nuc_rcpt = _receipt_executed(receipt_by_target.get(nuc_diff.OBLIGATION))
+        # fos-gmu0o.11: a lane that rch refused has a log too. If its own verdict is did-not-run, so are its
+        # controls. That verdict is already among this invariant's, so this never makes a pass.
+        has_lab04_rcpt, has_nuc_rcpt = (
+            lane_verdicts.get(lane) != MISSING and _receipt_executed(receipt_by_target.get(lane))
+            for lane in (lab04.OBLIGATION, nuc_diff.OBLIGATION))
         nuc_4k = nuc_diff_rows.get("objects-v1-4k-16384-seeds")
         nuc_16k = nuc_diff_rows.get("objects-v1-16k-16384-seeds")
         nuc_campaigns_ok = (
