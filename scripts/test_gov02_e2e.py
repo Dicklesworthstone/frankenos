@@ -110,7 +110,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=116",
+            "row=118",
             "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1550",
             "reason=UnledgeredUnsafeSite",
         ),
@@ -120,7 +120,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=135",
+            "row=138",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
         ),
