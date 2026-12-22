@@ -166,18 +166,33 @@ general loader path in place of the program linked into the loader. A
 granted slot without that file is refused (`reason=raw_init`). Without a
 grant, read nothing more from the bootfs and run only the linked program.
 
+A granted slot may also seal a console service, `/sbin/consoled`, that its
+init is a client of (`fos-nfxov`). Check the file as `/sbin/init` is
+checked, and its descriptor `/boot/manifests/consoled.toml` as the init's.
+Refuse one without the other, and a service without an init
+(`reason=raw_init`), or beside a pinned program (`reason=raw_program`).
+Then run the two as [the pair](init.md) that `service=console` runs, from
+the sealed bytes. No BOOT.CFG key adds a service to a sealed program or
+replaces one.
+
 The `FOS_SLOT:verified` line ends with `authority=validate init=withheld`,
-`authority=execute init=sealed` or, for a [pinned
+`authority=execute init=sealed`, that and `service=sealed` for a slot with a
+service or, for a [pinned
 program](#a-pinned-linux-program-on-the-data-volume),
 `authority=execute init=pinned` before `ok`. REL.01 refuses a
 certificate signed by the fixture key and one signed by any other key on
-every machine. While the loader embeds a root, two more cases are due:
+every machine. While the loader embeds a root, four more cases are due:
 - a granted disk whose sealed init exits 0;
 - one whose sealed init has its first data byte inverted, so ready fails
   with `reason=loaded_status` and the program reports `status=6`. This
-  proves the sealed copy ran.
+  proves the sealed copy ran;
+- a granted disk whose sealed service serves each request of its sealed
+  client once;
+- one whose sealed service has its first data byte inverted. The console
+  refuses its request, so the client exits 6. The loader's own service
+  would have served it.
 
-Both cases need the owner's key on the machine; without it they did not
+These cases need the owner's key on the machine; without it they did not
 run.
 
 ### A pinned Linux program on the data volume
@@ -339,6 +354,7 @@ This path never executes an ESP payload or grants the public G0 key authority.
    - Only an absent optional BOOT.CFG selects defaults. Reject unreadable, oversized and duplicate settings. Reject an x86 granule other than 4096. Reject incomplete Arm interrupt resources before configuring the GIC and never substitute a different controller or guess the CPU interface.
    - `probe_loaded=wx|entry|trap|status` makes the loader run a defective copy of its loaded program instead of the program itself (`fos-bx7y4`, [trap-and-user.md](trap-and-user.md)). Nucleus and Frame get only the bytes. x86_64 also takes `divide`, a division by zero (`fos-yyv4z`). Every value fails the boot at `ready`, and any other value is refused like a malformed setting.
    - `supervise=restart` makes Nucleus kill the loaded program at its first yield, check that its authority died with its region, and then run a fresh load of it to its exit (`fos-lbmwn`, [trap-and-user.md](trap-and-user.md)). Any other value is refused like a malformed setting.
+   - `service=console|crash-received|crash-dispatched|suspend-received` runs the loader's linked client in place of its loaded program, beside a linked console service that `init` supervises (`fos-nfxov`, [trap-and-user.md](trap-and-user.md), [init.md](init.md)). The crash values stop the service's first run at a planned point, and `suspend-received` suspends it at one and later resumes it. The key is refused alongside `supervise`, `personality=linux` or `probe_loaded`, and with a sealed program the boot fails at `ready` with `reason=loaded_pair`, since a setting on the ESP never stands in for a verified executable. Any other value is refused like a malformed setting.
    - On Arm, ACPI may omit MCFG. If supplied, require a single table and validate the complete ECAM allocation list with FRM.10. Translate each bus-zero base to the first mapped bus before checking physical overlap. Reject empty, wrapping or ambiguous windows before publishing any. Discovery gives Frame addresses only. It grants no configuration access, bus mastering or DMA authority.
    - The early identity tables represent one contiguous executable interval in the loader's own PE image. Require the executable sections to occupy adjacent, ordered, page-aligned ranges outside the header. Reject gaps, overlaps and any non-executable section sharing one of those pages. Inspect only the first header page in both EFI and the host inspector.
    - Resolve Arm ACPI and DT descriptions before exiting boot services. Each header and full table must fit inside one readable descriptor in the live EFI map. ACPI roots and children require ACPI reclaim or NVS memory. Only the installed DT blob at its exact configuration-table address may also use boot-services data. QEMU EDK2 reported type 4 there and type 9 for the ACPI root in the separate ACPI boot. A checksum cannot establish that an address is mapped. Bound the XSDT traversal and reject a malformed supplied description even if another source parses. Pass decoded resources to Frame and discard all borrowed table slices before the next firmware call. Check PL011 and GIC register spans against the sizes advertised by firmware before enabling interrupts.

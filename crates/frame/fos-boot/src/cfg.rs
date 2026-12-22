@@ -1,7 +1,7 @@
 //! Pure safe `BOOT.CFG` parser for `fos-boot` (shared between UEFI and host tests).
 #![forbid(unsafe_code)]
 
-use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect};
+use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect, PairFault};
 
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
@@ -34,6 +34,11 @@ pub struct BootCfg {
     pub net_http_port: Option<u16>,
     /// Optional native `FOS-INV-33` audit-degraded probe (`enforce` or seeded `ignore`, `fos-edx4x`).
     pub probe_audit_degraded: Option<AuditDegradedProbe>,
+    /// `service=console`, `crash-received`, `crash-dispatched` or
+    /// `suspend-received` (`fos-nfxov`): the loaded program is the linked
+    /// client of a console service that `init` supervises, whose first run
+    /// stops, or is suspended, where the value says.
+    pub service: Option<PairFault>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +77,7 @@ impl BootCfg {
             net_tcp_port: None,
             net_http_port: None,
             probe_audit_degraded: None,
+            service: None,
         }
     }
 
@@ -190,12 +196,28 @@ impl BootCfg {
                     });
                     1 << 12
                 }
+                "service" => {
+                    cfg.service = Some(match val {
+                        "console" => PairFault::None,
+                        "crash-received" => PairFault::Received,
+                        "crash-dispatched" => PairFault::Dispatched,
+                        "suspend-received" => PairFault::Suspended,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    });
+                    1 << 13
+                }
                 _ => return Err(BootCfgError::UnknownKey),
             };
             if seen & flag != 0 {
                 return Err(BootCfgError::DuplicateKey);
             }
             seen |= flag;
+        }
+        // The pair's client is a program of its own, native and unsupervised.
+        if cfg.service.is_some()
+            && (cfg.supervise_restart || cfg.linux_personality || cfg.probe_loaded.is_some())
+        {
+            return Err(BootCfgError::InvalidFlag);
         }
         Ok(cfg)
     }
@@ -471,6 +493,36 @@ mod tests {
         }
         assert_eq!(
             BootCfg::parse(b"supervise=restart\nsupervise=restart", false),
+            Err(BootCfgError::DuplicateKey)
+        );
+        assert_eq!(BootCfg::parse(b"", false).unwrap().service, None);
+        for (value, fault) in [
+            ("console", PairFault::None),
+            ("crash-received", PairFault::Received),
+            ("crash-dispatched", PairFault::Dispatched),
+            ("suspend-received", PairFault::Suspended),
+        ] {
+            let input = format!("service = {value}\npersonality=native\n");
+            let parsed = BootCfg::parse(input.as_bytes(), true).unwrap();
+            assert_eq!(parsed.service, Some(fault));
+        }
+        for input in [
+            "service=",
+            "service=Console",
+            "service=crash",
+            "service=suspend",
+            "service=console\nsupervise=restart",
+            "personality=linux\nservice=console",
+            "service=console\nprobe_loaded=wx",
+        ] {
+            assert_eq!(
+                BootCfg::parse(input.as_bytes(), false),
+                Err(BootCfgError::InvalidFlag),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            BootCfg::parse(b"service=console\nservice=console", false),
             Err(BootCfgError::DuplicateKey)
         );
         assert!(!BootCfg::parse(b"", false).unwrap().linux_personality);

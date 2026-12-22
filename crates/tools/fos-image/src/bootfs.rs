@@ -13,6 +13,9 @@ const RECORD: usize = 60;
 const PAGE: usize = 4096;
 const HASH: usize = 32;
 pub const INIT_PATH: &str = "sbin/init";
+/// The console service whose client the sealed init is (`fos-nfxov`).
+pub const SERVICE_PATH: &str = "sbin/consoled";
+pub const SERVICE_MANIFEST_PATH: &str = "boot/manifests/consoled.toml";
 // The default archive occupies ten pages. The gap before the sidecar
 // holds fifteen, including the length fields and validation kernel.
 pub const MAX_INIT_BYTES: usize = 4 * PAGE;
@@ -204,20 +207,47 @@ impl InitArtifact {
 }
 
 pub(crate) fn init_manifest(arch: &str, init: Option<InitArtifact>) -> BootfsEntry {
-    let mut text = format!("service = \"init\"\narch = \"{arch}\"\nsealed = true\n");
-    if let Some(init) = init {
+    manifest("init", "boot/manifests/init.toml", INIT_PATH, arch, init)
+}
+
+/// The descriptor of [`SERVICE_PATH`], which is never without its executable.
+pub(crate) fn service_manifest(arch: &str, service: InitArtifact) -> BootfsEntry {
+    manifest("consoled", SERVICE_MANIFEST_PATH, SERVICE_PATH, arch, Some(service))
+}
+
+fn manifest(
+    service: &str,
+    path: &str,
+    elf_path: &str,
+    arch: &str,
+    elf: Option<InitArtifact>,
+) -> BootfsEntry {
+    let mut text = format!("service = \"{service}\"\narch = \"{arch}\"\nsealed = true\n");
+    if let Some(elf) = elf {
         text.push_str(&format!(
-            "path = \"/{INIT_PATH}\"\nsize = {}\nsha256 = \"{}\"\nartifact_digest = \"{}\"\n",
-            init.byte_len,
-            hex_encode(&init.sha256),
-            hex_encode(&init.artifact_digest),
+            "path = \"/{elf_path}\"\nsize = {}\nsha256 = \"{}\"\nartifact_digest = \"{}\"\n",
+            elf.byte_len,
+            hex_encode(&elf.sha256),
+            hex_encode(&elf.artifact_digest),
         ));
     }
     BootfsEntry {
-        path: "boot/manifests/init.toml".into(),
+        path: path.into(),
         mode: 0o444,
         bytes: text.into_bytes(),
     }
+}
+
+/// The sealed service and its descriptor.
+pub(crate) fn service_entries(arch: &str, elf: &[u8]) -> Result<[BootfsEntry; 2], BootfsError> {
+    Ok([
+        service_manifest(arch, InitArtifact::from_bytes(elf)?),
+        BootfsEntry {
+            path: SERVICE_PATH.into(),
+            mode: 0o555,
+            bytes: elf.to_vec(),
+        },
+    ])
 }
 
 /// Encode the STO.02 table, flat page hash list and aligned, zero-padded bodies.

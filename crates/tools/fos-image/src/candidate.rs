@@ -6,8 +6,9 @@ use fos_kernel_crypto::ed25519;
 use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 
 use crate::bootfs::{
-    BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, PROGRAM_PATH, ProgramPin, decode_bootfs,
-    default_bootfs_entries, encode_bootfs, init_manifest, metadata_root,
+    BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, PROGRAM_PATH, ProgramPin,
+    SERVICE_MANIFEST_PATH, SERVICE_PATH, decode_bootfs, default_bootfs_entries, encode_bootfs,
+    init_manifest, metadata_root, service_entries, service_manifest,
 };
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
@@ -26,6 +27,8 @@ pub const ENVELOPE_TOTAL_BYTES: usize = 368; // 304 body + 64 Ed25519 signature
 pub const ENVELOPE_RESERVED_BYTES: usize = 512;
 pub const DEFAULT_PAYLOAD_OFFSET: u64 = 4096;
 pub const DEFAULT_SIDECAR_OFFSET: u64 = 65536;
+/// How much of a slot the guest reads.
+pub const GUEST_SLOT_BYTES: usize = 128 * 1024;
 pub const SIDECAR_MAGIC: [u8; 8] = *b"FOSSIDE2";
 pub const SIDECAR_VERSION: u32 = 2;
 pub const WITNESS_GENESIS_MAGIC: [u8; 8] = *b"FOSWITG1";
@@ -75,6 +78,8 @@ impl Arch {
 pub struct ImageBuildSpec {
     pub arch: Arch,
     pub init_elf: Option<Vec<u8>>,
+    /// The console service that `init_elf` is a client of. Never without it.
+    pub service_elf: Option<Vec<u8>>,
     /// The program the slot runs from the data volume. Never with `init_elf`.
     pub program: Option<ProgramPin>,
     pub version: String,
@@ -135,6 +140,7 @@ pub struct VerifiedCandidate {
     pub signer_public_key: [u8; 32],
     pub bootfs_entry_count: usize,
     pub init: Option<InitArtifact>,
+    pub service: Option<InitArtifact>,
     pub program: Option<ProgramPin>,
     pub qemu_esp_sha256: Option<[u8; 32]>,
     pub sidecar: DetachedSidecar,
@@ -519,6 +525,30 @@ fn verify_init(entries: &[BootfsEntry], arch: Arch) -> Result<Option<InitArtifac
     Ok(init)
 }
 
+/// A sealed service sits beside the init that is its client, and has a
+/// descriptor. An archive holds the executable and the descriptor, or neither.
+fn verify_service(
+    entries: &[BootfsEntry],
+    arch: Arch,
+    init: Option<InitArtifact>,
+) -> Result<Option<InitArtifact>, VerifyError> {
+    let find = |path| entries.iter().find(|entry| entry.path == path);
+    let (entry, descriptor) = match (find(SERVICE_PATH), find(SERVICE_MANIFEST_PATH)) {
+        (None, None) => return Ok(None),
+        (Some(entry), Some(descriptor)) if init.is_some() && entry.mode == 0o555 => {
+            (entry, descriptor)
+        }
+        _ => return Err(VerifyError::InitMismatch),
+    };
+    validate_static_pie(&entry.bytes, arch, ElfRole::Init)?;
+    let service = InitArtifact::from_bytes(&entry.bytes)
+        .map_err(|e| VerifyError::BadBootfs(e.to_string()))?;
+    if *descriptor != service_manifest(arch.as_str(), service) {
+        return Err(VerifyError::InitMismatch);
+    }
+    Ok(Some(service))
+}
+
 /// A slot runs one thing: the pin must parse, and no init may sit beside it.
 fn verify_program(
     entries: &[BootfsEntry],
@@ -788,6 +818,12 @@ fn assemble_guest_image(
             return Err(VerifyError::ProgramMismatch);
         }
     }
+    if let Some(service) = &spec.service_elf {
+        validate_static_pie(service, spec.arch, ElfRole::Init)?;
+        if spec.init_elf.is_none() {
+            return Err(VerifyError::InitMismatch);
+        }
+    }
     let mut bootfs_entries = default_bootfs_entries(
         spec.arch.as_str(),
         &spec.version,
@@ -797,6 +833,12 @@ fn assemble_guest_image(
     )
     .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     bootfs_entries.extend(spec.program.as_ref().map(ProgramPin::entry));
+    if let Some(service) = &spec.service_elf {
+        bootfs_entries.extend(
+            service_entries(spec.arch.as_str(), service)
+                .map_err(|e| VerifyError::BuildError(e.to_string()))?,
+        );
+    }
     if qemu_esp.is_some() {
         bootfs_entries.push(BootfsEntry {
             path: ESP_BINDING.into(),
@@ -850,7 +892,9 @@ fn assemble_guest_image(
     // 4. Construct and Ed25519-sign outer slot envelope binding all offsets, digests & layout_identity.
     let payload_offset = DEFAULT_PAYLOAD_OFFSET;
     let payload_len = payload.len() as u64;
-    let sidecar_offset = DEFAULT_SIDECAR_OFFSET;
+    // A payload that would run into the usual place moves the sidecar along.
+    let sidecar_offset =
+        DEFAULT_SIDECAR_OFFSET.max((payload_offset + payload_len).next_multiple_of(4096));
     let sidecar_len = sidecar_bytes.len() as u64;
 
     let mut env_buf = [0u8; ENVELOPE_TOTAL_BYTES];
@@ -882,9 +926,7 @@ fn assemble_guest_image(
         .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition("SLOT-A")))?;
     let slot_off = slot_a.byte_offset();
     let slot_len = slot_a.byte_len();
-    if (payload_offset + payload_len) as usize > sidecar_offset as usize
-        || (sidecar_offset + sidecar_len) as usize > slot_len
-    {
+    if (sidecar_offset + sidecar_len) as usize > slot_len.min(GUEST_SLOT_BYTES) {
         return Err(VerifyError::BuildError("payload or sidecar exceeds SLOT-A capacity".into()));
     }
     image[slot_off..slot_off + ENVELOPE_TOTAL_BYTES].copy_from_slice(&env_buf);
@@ -1290,6 +1332,7 @@ fn verify_signed_slot(
         return Err(VerifyError::SidecarFieldMismatch("bootfs_root_blake3"));
     }
     let init = verify_init(&bootfs_entries, expected_arch)?;
+    let service = verify_service(&bootfs_entries, expected_arch, init)?;
     let program = verify_program(&bootfs_entries, init)?;
     let binding = bootfs_entries
         .iter()
@@ -1338,6 +1381,7 @@ fn verify_signed_slot(
         signer_public_key: pub_key,
         bootfs_entry_count: bootfs_entries.len(),
         init,
+        service,
         program,
         qemu_esp_sha256,
         sidecar,

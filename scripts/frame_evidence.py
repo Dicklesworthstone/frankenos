@@ -27,6 +27,8 @@ SIGNED_REFUSALS = (
 # fos-bx7y4: BOOT.CFG probe_loaded, and the reason ready fails with.
 LOADED_DEFECTS = (("wx", "loaded_elf"), ("entry", "loaded_elf"), ("trap", "loaded_refused"),
                   ("status", "loaded_status"))
+# fos-nfxov: the modes of the scripts' `service=` cases; its replacement needs no back-off.
+PAIR_MODES = ("service", "service-received", "service-dispatched", "service-suspended")
 # Case, attempt suffix, machine, CPU, expected terminal refusal (otherwise ready).
 CASES = {
     "x86_64": (
@@ -52,6 +54,8 @@ CASES = {
         ("fos-lsuqz-x86_64-linux-restart", "linux", "q35", Q35, None),
         # fos-w6o81: the host holds the disk still for eight seconds.
         ("fos-w6o81-x86_64-disk-stands-still", "still", "q35", Q35, None),
+        # fos-nfxov: BOOT.CFG service=, a linked client of a supervised console service.
+        *((f"fos-nfxov-x86_64-{mode}", mode, "q35", Q35, None) for mode in PAIR_MODES),
         *((f"fos-n2tl3-x86_64-{key}", key, "q35", Q35, ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -75,6 +79,7 @@ CASES = {
         ("fos-lbmwn-aarch64-kill-restart", "restart", VIRT, "max", None),
         ("fos-lsuqz-aarch64-linux-restart", "linux", VIRT, "max", None),
         ("fos-w6o81-aarch64-disk-stands-still", "still", VIRT, "max", None),
+        *((f"fos-nfxov-aarch64-{mode}", mode, VIRT, "max", None) for mode in PAIR_MODES),
         *((f"fos-n2tl3-aarch64-{key}", key, VIRT, "max", ("loader", "reason=" + reason))
           for key, reason in SIGNED_REFUSALS),
     ),
@@ -247,15 +252,20 @@ REL_CASES = (
 )
 # Planned only while the loader embeds the owner's dev root: its certificate grants execution, the
 # sealed init runs and exits 0, and a sealed init with its first data byte inverted exits 6.
+# fos-nfxov: the next two seal a console service beside its client, intact and with its first data byte
+# inverted, which the client hears as a refused request.
 # fos-a5chj: the last four slots pin a Linux program on the unsigned data volume in place of an init.
 # Intact it runs; with one code byte inverted, or cut in half, it is refused; ungranted, it is left alone.
 REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")),
+                 ("dev-served", None), ("dev-served-bad", ("ready", "reason=loaded_status")),
                  ("dev-linux", None), ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")), ("linux-withheld", None))
 REL_PROGRAM = {"dev-linux", "dev-linux-code", "dev-linux-short", "linux-withheld"}
+REL_SERVED = {"dev-served", "dev-served-bad"}
 REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "init_sha256")
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
             "dev-root": "pages=335 yields=2 status=0 ok", "dev-root-init": "pages=335 yields=0 status=6 ok",
+            "dev-served": "pages=35 yields=4 status=0 ok", "dev-served-bad": "pages=35 yields=2 status=6 ok",
             # The harness derives the exact count from the file's segments.
             "dev-linux": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "linux-withheld": "pages=335 yields=2 status=0 ok"}
@@ -295,7 +305,7 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
     expected = dict(run=run, tree=manifest["tree"], arch=arch, case=case, step=step, attempt=attempt,
                     embedding="Native", status="passed", machine=machine, cpu=cpu,
                     first_stage="loader", stop="exit", returncode=0)
-    measured = {*REL_DIGESTS, "program_sha256", "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines",
+    measured = {*REL_DIGESTS, "service_sha256", "program_sha256", "vars_template_sha256", "stack_depth", "marker_lines", "slot_lines",
                 "proc_lines"}
     if set(row) != expected.keys() | measured:
         raise ValueError("row schema")
@@ -311,7 +321,10 @@ def rel_observation(row, manifest, arch, step, cases=REL_CASES):
                        else ("program_sha256", "init_sha256"))
     if row[absent] is not None:
         raise ValueError(absent)
-    for key in (*(digest for digest in REL_DIGESTS if digest != absent), present, *stores):
+    service = ("service_sha256",) if case in REL_SERVED else ()
+    if not service and row["service_sha256"] is not None:
+        raise ValueError("service_sha256")
+    for key in (*(digest for digest in REL_DIGESTS if digest != absent), present, *service, *stores):
         digest = row[key]
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
@@ -339,7 +352,8 @@ def rel_slot_lines(case, arch, attempt, program):
         return []
     start = f"arch={arch} attempt={attempt}"
     grant = ("authority=validate init=withheld" if not case.startswith("dev-") else
-             "authority=execute init=pinned" if case in REL_PROGRAM else "authority=execute init=sealed")
+             "authority=execute init=pinned" if case in REL_PROGRAM else
+             "authority=execute init=sealed" + (" service=sealed" if case in REL_SERVED else ""))
     lines = [f"FOS_SLOT:verified {start} slot=1 generation=1 bootfs=1 file=1 {grant} ok"]
     if case in REL_PROGRAM and case.startswith("dev-"):
         lines.append(f"FOS_SLOT:program {start} path=bin/hello sha256={program} ok")

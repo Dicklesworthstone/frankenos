@@ -138,7 +138,11 @@ GUEST_CASES = ("clean-1", "clean-2", "journal-mac", *RAW_REFUSALS, *AUTHORITY_RE
 # read, copy or move it. Its cases are due only while the loader embeds its public half: the sealed
 # init runs and exits 0, and a sealed init with its first data byte inverted exits 6 at check 6.
 DEV_ROOT_KEY = Path.home() / ".config" / "frankenos" / "qemu-dev-root.pem"
-DEV_ROOT_CASES = ("dev-root", "dev-root-init")
+# fos-nfxov: two more slots seal the loader's console service beside the client that calls it. Intact,
+# every request is served. With the service's first data byte inverted the console refuses its request,
+# so the client exits 6: the loader's own copy would have served it.
+SERVED_CASES = ("dev-served", "dev-served-bad")
+DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # fos-a5chj: these slots seal no init. They pin a Linux program, built for *-unknown-linux-musl and
 # otherwise unchanged, that the guest reads from its own ext4 volume. Under the grant it runs and
 # exits 0; with one code byte inverted, or cut in half, it is refused before it starts; without the
@@ -630,7 +634,8 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
     with volume.open("xb") as out:
         out.write(esp)
     # The slot's bootfs seals the loader's own program at /sbin/init (fos-n2tl3).
-    init = check_frm01.init_elf_from_efi(efi, arch)
+    linked = check_frm01.linked_elfs_from_efi(efi, arch)
+    init = linked["client" if case in SERVED_CASES else "init"]
     if case == "dev-root-init":
         init = status_defect(init)
     init_path = root / "init.elf"
@@ -649,6 +654,15 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         sealing = ["--program", f"{path}={program}",
                    *(word for arg in arguments for word in ("--program-arg", arg))]
         sealed = []
+    event["service_sha256"] = None
+    if case in SERVED_CASES:
+        service = status_defect(linked["service"]) if case == "dev-served-bad" else linked["service"]
+        service_path = root / "service.elf"
+        with service_path.open("xb") as out:
+            out.write(service)
+        event["service_sha256"] = hashlib.sha256(service).hexdigest()
+        sealing += ["--service", str(service_path)]
+        sealed += ["--expected-service", event["service_sha256"]]
     trust = []
     if case in GRANTED_CASES and not DEV_ROOT_KEY.is_file():
         raise FileNotFoundError("the owner's dev root key is not on this machine")
@@ -682,8 +696,9 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
               for target in (guest, repeat)]
     pinned = (dict(path=path, sha256=event["program_sha256"], args=list(arguments))
               if case in PROGRAM_CASES else None)
-    if builds[0]["init_sha256"] != event["init_sha256"] or builds[0]["program"] != pinned:
-        raise ValueError("generated image sealed a different init or program")
+    if (any(builds[0][key] != event[key] for key in ("init_sha256", "service_sha256"))
+            or builds[0]["program"] != pinned):
+        raise ValueError("generated image sealed a different init, service or program")
     before = guest.read_bytes()
     digest = hashlib.sha256(before).hexdigest()
     if (builds[0] != builds[1] or repeat.read_bytes() != before
@@ -811,9 +826,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
     grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
-             "authority=execute init=pinned" if case in PROGRAM_CASES else "authority=execute init=sealed")
+             "authority=execute init=pinned" if case in PROGRAM_CASES else
+             "authority=execute init=sealed" + (" service=sealed" if case in SERVED_CASES else ""))
     expected_slot = ([f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
-                      f"{grant} ok"] if event["mode"] in ("pass", "loaded", "program") else [])
+                      f"{grant} ok"] if event["mode"] in ("pass", "loaded", "program", "service") else [])
     if case in PROGRAM_CASES and case in GRANTED_CASES:
         expected_slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path={PROGRAM_PATH} "
                              f"sha256={event['program_sha256']} ok")
@@ -840,6 +856,13 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         # Only the sealed copy fails its own check 6: the loader's embedded program exits 0.
         problem = frame.case_divergence(result, arch, attempt, "loaded",
                                         ("reason=loaded_status", frame.LOADED["status"][1]))
+    elif case == "dev-served-bad":
+        problem = (frame.pair_divergence(result.pop("svc_lines"), result.pop("route_lines"), arch, attempt,
+                                         "service", refused=True)
+                   or frame.case_divergence(result, arch, attempt, "loaded",
+                                            ("reason=loaded_status", "pages=35 yields=2 status=6 ok")))
+        if b"pair " in (result.get("console") or b""):
+            raise ValueError("a refused request reached the user console")
     elif case in PROGRAM_REFUSALS:
         problem = frame.case_divergence(result, arch, attempt, "loaded", (f"reason={PROGRAM_REFUSALS[case]}", None))
     elif case in RAW_REFUSALS:
@@ -891,7 +914,8 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
             event = {"run": run, "arch": arch, "case": case, "step": len(events) + 1,
                      "attempt": f"{run}-{arch}-{case}", "status": "did-not-run",
                      "mode": "refuse" if case in (*RAW_REFUSALS, *AUTHORITY_REFUSALS, "journal-mac")
-                     else "loaded" if case == "dev-root-init" or case in PROGRAM_REFUSALS
+                     else "loaded" if case in ("dev-root-init", "dev-served-bad") or case in PROGRAM_REFUSALS
+                     else "service" if case == "dev-served"
                      else "program" if case == "dev-linux" else "pass"}
             events.append(event)
             try:
@@ -910,7 +934,8 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
 # The landing gate judges these fields of each guest case (frame_evidence.rel_observation).
 ROW_KEYS = ("run", "tree", "arch", "case", "step", "attempt", "status", "machine", "cpu",
             "efi_sha256", "loader_sha256", "stack_depth", "firmware_sha256", "vars_template_sha256",
-            "image_sha256", "init_sha256", "program_sha256", "first_stage", "stop", "returncode", "slot_lines", "proc_lines")
+            "image_sha256", "init_sha256", "service_sha256", "program_sha256", "first_stage", "stop", "returncode",
+            "slot_lines", "proc_lines")
 
 
 def gate_rows(native: dict[str, Any], tree: str) -> list[str]:

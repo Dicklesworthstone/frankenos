@@ -2990,7 +2990,8 @@ class Landing(unittest.TestCase):
             impostors = [test_rel01_e2e.authority_signer("impostor-root", scratch / name) for name in "ab"]
             self.assertEqual(fixture[1], pinned)
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
-            for case in ("dev-root", "dev-root-init", "dev-linux", "dev-linux-code", "dev-linux-short"):
+            for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-code",
+                         "dev-linux-short"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
             for case in ("clean-1", "journal-mac", "raw-selector", "linux-withheld"):
@@ -3140,13 +3141,16 @@ class Landing(unittest.TestCase):
                     markers.append(prefix + fields + " ok")
                 pinned_program = case in dict(linux)
                 grant = ("validate init=withheld" if not case.startswith("dev-") else
-                         "execute init=pinned" if pinned_program else "execute init=sealed")
+                         "execute init=pinned" if pinned_program else "execute init=sealed service=sealed"
+                         if case.startswith("dev-served") else "execute init=sealed")
                 slot = [f"FOS_SLOT:verified arch={arch} attempt={attempt} slot=1 generation=1 bootfs=1 file=1 "
                         f"authority={grant} ok"] if pinned_program or case in gate.frame.REL_PROC else []
                 if "pinned" in grant:
                     slot.append(f"FOS_SLOT:program arch={arch} attempt={attempt} path=bin/hello "
                                 f"sha256={program_sha} ok")
                 exits = {"dev-root-init": "pages=335 yields=0 status=6 ok",
+                         "dev-served": "pages=35 yields=4 status=0 ok",
+                         "dev-served-bad": "pages=35 yields=2 status=6 ok",
                          "dev-linux": "pages=465 yields=0 status=0 personality=linux ok"}.get(
                     case, "pages=335 yields=2 status=0 ok")
                 proc = [f"FOS_PROC:exit arch={arch} attempt={attempt} {exits}"] if case in gate.frame.REL_PROC else []
@@ -3155,6 +3159,7 @@ class Landing(unittest.TestCase):
                     status="passed", machine=machine, cpu=cpu, first_stage="loader", stop="exit", returncode=0,
                     efi_sha256=efi_sha, loader_sha256=efi_sha, image_sha256="b" * 64, builder_sha256=builder,
                     firmware_sha256="f" * 64, init_sha256=None if pinned_program else "9" * 64,
+                    service_sha256="8" * 64 if case.startswith("dev-served") else None,
                     program_sha256=program_sha if pinned_program else None, stack_depth=91232, marker_lines=markers,
                     slot_lines=slot, proc_lines=proc,
                     vars_template_sha256=None if (arch, case) == ("aarch64", "raw-missing") else "d" * 64))
@@ -3255,7 +3260,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 15)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 17)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -3269,9 +3274,11 @@ class Landing(unittest.TestCase):
         self.assertEqual(test_rel01_e2e.planned_cases(),
                          tuple(case for case, _ in gate.frame.rel_cases(gate.ROOT)))
         base_plan.start()
-        dev_plan = (*cases, ("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")), *linux)
+        dev_plan = (*cases, ("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")),
+                    ("dev-served", None), ("dev-served-bad", ("ready", "reason=loaded_status")), *linux)
         self.assertEqual(gate.frame.REL_CASES + gate.frame.REL_DEV_CASES, dev_plan)
-        self.assertEqual(test_rel01_e2e.DEV_ROOT_CASES, ("dev-root", "dev-root-init"))
+        self.assertEqual(test_rel01_e2e.DEV_ROOT_CASES, ("dev-root", "dev-root-init", "dev-served", "dev-served-bad"))
+        self.assertEqual(gate.frame.REL_SERVED, set(test_rel01_e2e.SERVED_CASES))
         with mock.patch.object(gate.frame, "dev_root", return_value=bytes(range(32))):
             for name, arch in gate.frame.REL_LANES.items():
                 rows = rows_for(arch, dev_plan)
@@ -3280,7 +3287,7 @@ class Landing(unittest.TestCase):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
                                                       built), verdict)
                 # Without the dev cases, or with either one validated instead of executed, it fails.
-                for kept in (9, 11, 14):
+                for kept in (9, 11, 13, 16):
                     self.assertEqual(gate.rel_verdict(log_of(rows[:kept]), 0, manifest, arch, efi_sha, builder,
                                                       gate.PASS, program_sha), gate.FAIL)
                 for step, damaged in (
@@ -3290,20 +3297,29 @@ class Landing(unittest.TestCase):
                     (11, rows[10] | dict(proc_lines=[])),
                     (11, rows[10] | dict(slot_lines=[])),
                     (11, rows[10] | dict(marker_lines=rows[9]["marker_lines"])),
+                    # The service: none, the slot line of an init alone, another client's exit, the exit
+                    # of a request that was served, and a service in a slot that seals none.
+                    (12, rows[11] | dict(service_sha256=None)),
+                    (12, rows[11] | dict(slot_lines=rows[9]["slot_lines"])),
+                    (12, rows[11] | dict(proc_lines=rows[12]["proc_lines"])),
+                    (13, rows[12] | dict(proc_lines=rows[11]["proc_lines"])),
+                    (13, rows[12] | dict(marker_lines=rows[11]["marker_lines"])),
+                    (10, rows[9] | dict(service_sha256="8" * 64)),
+                    (10, rows[9] | dict(slot_lines=rows[11]["slot_lines"])),
                     # The program: another digest than its slot pins, a nonzero exit, no Linux calls,
                     # an init beside it, a refused copy that ran, and a run without the grant.
-                    (12, rows[11] | dict(program_sha256="7" * 64)),
-                    (12, rows[11] | dict(program_sha256=None)),
-                    (12, rows[11] | dict(init_sha256="9" * 64)),
-                    (12, rows[11] | dict(slot_lines=rows[11]["slot_lines"][:1])),
-                    (12, rows[11] | dict(proc_lines=[rows[11]["proc_lines"][0].replace("status=0", "status=1")])),
-                    (12, rows[11] | dict(proc_lines=[rows[11]["proc_lines"][0].replace(" personality=linux", "")])),
-                    (12, rows[11] | dict(proc_lines=[])),
-                    (13, rows[12] | dict(proc_lines=[rows[11]["proc_lines"][0] + "-code"])),
-                    (13, rows[12] | dict(marker_lines=rows[13]["marker_lines"])),
-                    (14, rows[13] | dict(slot_lines=[])),
-                    (15, rows[14] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(slot_lines=[rows[14]["slot_lines"][0].replace(
+                    (14, rows[13] | dict(program_sha256="7" * 64)),
+                    (14, rows[13] | dict(program_sha256=None)),
+                    (14, rows[13] | dict(init_sha256="9" * 64)),
+                    (14, rows[13] | dict(slot_lines=rows[13]["slot_lines"][:1])),
+                    (14, rows[13] | dict(proc_lines=[rows[13]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (14, rows[13] | dict(proc_lines=[rows[13]["proc_lines"][0].replace(" personality=linux", "")])),
+                    (14, rows[13] | dict(proc_lines=[])),
+                    (15, rows[14] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
+                    (15, rows[14] | dict(marker_lines=rows[15]["marker_lines"])),
+                    (16, rows[15] | dict(slot_lines=[])),
+                    (17, rows[16] | dict(proc_lines=[])),
+                    (17, rows[16] | dict(slot_lines=[rows[16]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)
@@ -3352,7 +3368,7 @@ class Landing(unittest.TestCase):
     def test_product_rejects_smaller_or_self_approved_inventory(self):
         lanes = gate.subjects(False)
         self.assertEqual({k for k in lanes if lanes[k]["checker"] is None}, set())
-        for name, count in (("FRM.02 QEMU x86_64", 38), ("FRM.03 QEMU aarch64", 41)):
+        for name, count in (("FRM.02 QEMU x86_64", 42), ("FRM.03 QEMU aarch64", 45)):
             self.assertEqual(lanes[name]["checker"], "frame")
             self.assertEqual(lanes[name]["embedding"], "Native")
             self.assertEqual(len(set(lanes[name]["cases"])), count)

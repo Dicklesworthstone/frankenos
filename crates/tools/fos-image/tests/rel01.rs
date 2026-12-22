@@ -73,6 +73,7 @@ fn sample_spec(arch: Arch, disk_tag: u8) -> ImageBuildSpec {
     ImageBuildSpec {
         arch,
         init_elf: None,
+        service_elf: None,
         program: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
@@ -3200,7 +3201,9 @@ sys.stdout.buffer.write(files['COLD    BIN'])"#,
 #[test]
 fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archives_both_isas() {
     use fos_boot::cold::{Authority, QemuSelection, dev_certificate_message};
-    use fos_boot::nucleus::{LoadedDefect, SealedProgram, boot_volumes, select_loaded_source};
+    use fos_boot::nucleus::{
+        LoadedDefect, PairFault, SealedProgram, boot_volumes, select_loaded_source, select_pair,
+    };
     use fos_kernel_crypto::blake3;
     use fos_nucleus_region::block_ring::{BlockBackend, SimDisk};
 
@@ -3280,16 +3283,19 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
             img[sc_start + 184..sc_start + 216].copy_from_slice(&bootfs_root);
             let sidecar_sha = sha256(&img[sc_start..sc_start + sidecar_len]);
 
-            // Update SignedSlotEnvelope and re-sign with `release_seed`.
+            // Update SignedSlotEnvelope, which names its signer, and re-sign with the
+            // key the selector trusts: `FOSRAW01` knows only the public fixture key.
+            let signer = match authority {
+                Authority::Validate => TEST_SEED,
+                Authority::Execute => release_seed,
+            };
+            img[slot_off + 264..slot_off + 296].copy_from_slice(&public_key_from_seed(&signer));
             img[slot_off + 48..slot_off + 56]
                 .copy_from_slice(&(new_payload.len() as u64).to_le_bytes());
             img[slot_off + 104..slot_off + 136].copy_from_slice(&payload_sha);
             img[slot_off + 136..slot_off + 168].copy_from_slice(&sidecar_sha);
             img[slot_off + 168..slot_off + 200].copy_from_slice(&bootfs_sha);
-            let sig = sign(
-                &release_seed,
-                &img[slot_off..slot_off + ENVELOPE_BODY_BYTES],
-            );
+            let sig = sign(&signer, &img[slot_off..slot_off + ENVELOPE_BODY_BYTES]);
             img[slot_off + ENVELOPE_BODY_BYTES..slot_off + ENVELOPE_TOTAL_BYTES]
                 .copy_from_slice(&sig);
             let env_sha = sha256(&img[slot_off..slot_off + ENVELOPE_TOTAL_BYTES]);
@@ -3689,6 +3695,185 @@ fn fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archi
         assert_eq!(
             select_loaded_source(Some(&granted_pin), &init_elf, None, false),
             Ok((None, true))
+        );
+
+        // 14. `fos-nfxov`: a console service sealed beside its init runs only as its own
+        // descriptor describes it. Two programs of four pages also move the sidecar along.
+        let service_elf = build_minimal_elf64(arch, "nfxov-service");
+        let mut large = service_elf.clone();
+        large.resize(4 * 4096, 0);
+        let mut long_init = init_elf.clone();
+        long_init.resize(4 * 4096, 0);
+        for (init, service, moved) in [(&init_elf, &service_elf, false), (&long_init, &large, true)]
+        {
+            let mut spec = base_spec.clone();
+            spec.init_elf = Some(init.clone());
+            spec.service_elf = Some(service.clone());
+            let built = build_guest_image(&spec).unwrap();
+            let verified = verify_candidate_image(
+                &built.image_bytes,
+                arch,
+                Some(built.layout_identity),
+                &[release_pub],
+                1,
+                &spec.journal_key,
+            )
+            .unwrap();
+            assert_eq!(verified.sidecar_offset > 65536, moved);
+            assert_eq!(verified.service.unwrap().sha256, sha256(service));
+            let entries = extract_entries(&built.image_bytes);
+            assert_eq!(
+                reseal_and_boot(&built.image_bytes, &entries, Authority::Execute),
+                Ok(Some(SealedProgram::Served {
+                    init: init.clone(),
+                    service: service.clone()
+                })),
+                "{arch_str}: a sealed service must be read beside its init"
+            );
+            assert_eq!(
+                reseal_and_boot(&built.image_bytes, &entries, Authority::Validate),
+                Ok(None),
+                "{arch_str}: a validation-only slot must withhold both programs"
+            );
+        }
+        let mut spec = base_spec.clone();
+        spec.service_elf = Some(service_elf.clone());
+        let served = build_guest_image(&spec).unwrap().image_bytes;
+        let good = extract_entries(&served);
+        let (service_path, descriptor) = ("sbin/consoled", "boot/manifests/consoled.toml");
+        let without = |entries: &[BootfsEntry], path: &str| -> Vec<BootfsEntry> {
+            let kept: Vec<_> = entries.iter().filter(|e| e.path != path).cloned().collect();
+            assert_eq!(kept.len() + 1, entries.len());
+            kept
+        };
+        let altered = |path: &str, f: &dyn Fn(&mut BootfsEntry)| -> Vec<BootfsEntry> {
+            let mut entries = good.clone();
+            let entry = entries.iter_mut().find(|e| e.path == path).unwrap();
+            let before = entry.clone();
+            f(entry);
+            assert_ne!(*entry, before);
+            entries
+        };
+        let text = |from: &str, to: &str| {
+            altered(descriptor, &|e| {
+                let old = String::from_utf8(e.bytes.clone()).unwrap();
+                e.bytes = old.replace(from, to).into_bytes();
+            })
+        };
+        // The init's descriptor as the service's, which names another path.
+        let init_text = |e: &BootfsEntry| e.path == "boot/manifests/init.toml";
+        let init_descriptor = good.iter().find(|e| init_text(e)).unwrap().bytes.clone();
+        let no_init = {
+            let mut entries = without(&good, "sbin/init");
+            let init = entries.iter_mut().find(|e| init_text(e)).unwrap();
+            init.bytes = good_pin_entries
+                .iter()
+                .find(|e| init_text(e))
+                .unwrap()
+                .bytes
+                .clone();
+            entries
+        };
+        let size = service_elf.len();
+        for (why, entries, reason) in [
+            ("no descriptor", without(&good, descriptor), "raw_init"),
+            ("no executable", without(&good, service_path), "raw_init"),
+            ("no init", no_init.clone(), "raw_init"),
+            (
+                "beside a pinned program",
+                {
+                    let mut entries = no_init;
+                    entries.push(pin_entry.clone());
+                    entries
+                },
+                "raw_program",
+            ),
+            (
+                "another size",
+                text(
+                    &format!("size = {size}\n"),
+                    &format!("size = {}\n", size + 1),
+                ),
+                "raw_init",
+            ),
+            ("another ISA", text(arch_str, other_arch_str), "raw_init"),
+            ("another name", text("\"consoled\"", "\"init\""), "raw_init"),
+            (
+                "the init's descriptor",
+                altered(descriptor, &|e| e.bytes = init_descriptor.clone()),
+                "raw_init",
+            ),
+            (
+                "an executable descriptor",
+                altered(descriptor, &|e| e.mode = 0o555),
+                "raw_init",
+            ),
+            (
+                "a service that cannot be read",
+                altered(service_path, &|e| e.mode = 0o111),
+                "raw_init",
+            ),
+            (
+                "another program of the same size",
+                altered(service_path, &|e| *e.bytes.last_mut().unwrap() ^= 1),
+                "raw_init",
+            ),
+        ] {
+            assert_eq!(
+                reseal_and_boot(&served, &entries, Authority::Execute),
+                Err(reason),
+                "{arch_str}: {why}"
+            );
+        }
+        // The image tool refuses a service without its init.
+        spec.init_elf = None;
+        assert_eq!(build_guest_image(&spec), Err(VerifyError::InitMismatch));
+
+        // Beside a sealed program nothing on the ESP adds a service or the restart
+        // fixture. Without one, BOOT.CFG picks the linked service.
+        let linked = b"linked".as_slice();
+        let both = SealedProgram::Served {
+            init: init_elf.clone(),
+            service: service_elf.clone(),
+        };
+        let refused = Err("reason=loaded_pair");
+        for (sealed, service, restart, expected) in [
+            (None, None, false, Ok(None)),
+            (None, None, true, Ok(None)),
+            (
+                None,
+                Some(PairFault::Suspended),
+                false,
+                Ok(Some((linked, PairFault::Suspended))),
+            ),
+            (None, Some(PairFault::None), true, refused),
+            (
+                Some(&both),
+                None,
+                false,
+                Ok(Some((&service_elf[..], PairFault::None))),
+            ),
+            (Some(&both), None, true, refused),
+            (Some(&both), Some(PairFault::None), false, refused),
+            (Some(&granted_init), None, false, Ok(None)),
+            (Some(&granted_init), None, true, Ok(None)),
+            (Some(&granted_init), Some(PairFault::None), false, refused),
+            (
+                Some(&granted_pin),
+                Some(PairFault::Received),
+                false,
+                refused,
+            ),
+        ] {
+            assert_eq!(select_pair(sealed, linked, service, restart), expected);
+        }
+        assert_eq!(
+            select_loaded_source(Some(&both), &init_elf, None, true),
+            Ok((None, false))
+        );
+        assert_eq!(
+            select_loaded_source(Some(&both), &init_elf, Some(LoadedDefect::Trap), false),
+            Err("reason=loaded_probe")
         );
     }
 }

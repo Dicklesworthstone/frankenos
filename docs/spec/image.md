@@ -84,7 +84,9 @@ also carries the sealed init's digest and the loaded program's exit line.
 The planned disks are the seven above, plus one certified by the fixture
 key and one certified by a stranger key; both are refused at the loader.
 While the loader embeds the owner's dev root, the two dev-root disks and
-the four Linux program disks (`fos-a5chj`) are planned as well. The run's
+the four Linux program disks (`fos-a5chj`) are planned as well, and so are
+two that seal a console service beside its client (`fos-nfxov`), whose rows
+also carry the service's digest. The run's
 `linux-program-<isa>` lane builds that program from the same tree, and each of
 those rows carries its digest in place of the sealed init's. The harness
 writes the ext4 volume itself and works out the expected page count from the
@@ -188,7 +190,19 @@ exact length, SHA-256 of the unpadded bytes and STO.02 BLAKE3
 and descriptor together. A missing executable, wrong mode or disagreement
 with the descriptor must fail when the descriptor names a binary.
 
-Without this input the nine-file image retains its declarative manifest
+`fos-image build --init PATH --service PATH` also seals a console service,
+the one that the init is a client of (`fos-nfxov`). It is `/sbin/consoled`
+with mode 0555 and the read-only descriptor
+`/boot/manifests/consoled.toml`, under the same limits and checks as the
+init and its descriptor. An archive holds both or neither, and never
+without `/sbin/init`; otherwise verification fails. The commands report
+`service_sha256`, and `verify --expected-service SHA256` requires a
+specific binary. A payload that would reach the detached sidecar's usual
+offset of 64 KiB moves the sidecar to the next whole page after it. The
+build refuses a slot whose sidecar would end past the 128 KiB that the
+guest reads. Every other image keeps its bytes.
+
+Without `--init` the nine-file image retains its declarative manifest
 and has no executable init. Both CLI commands report `init_sha256` as
 hex or null. Use `verify --expected-init SHA256` to require a specific
 binary. The digest covers exact bytes, including any trailing zeroes.

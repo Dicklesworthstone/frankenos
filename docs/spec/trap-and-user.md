@@ -423,6 +423,26 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   supervised boot prints start, ready, fault, closed, grant, restart, ready
   and stop, in that order. No Witness drains these records yet, so they do
   not survive a reboot (`audit-volatile`).
+* Under `service=` (`fos-nfxov`) the loaded program is a linked client, and
+  a linked console service runs beside it as service 3, each in its own
+  region with its own table, grant and thread. Frame holds one in the window
+  and parks the other; each `thread_yield` swaps them, and a stopped run is
+  reaped while the client stays parked. A suspended run stays parked in its
+  call however often the client yields, and is answered once it is resumed.
+  The client's one handle is an endpoint whose other end Nucleus holds, so
+  all it can reach is the service's route ([init.md](init.md)): Nucleus
+  passes a request to the ready run's request endpoint or answers
+  `ERR:NOT_READY` itself. The service's run gets that endpoint and a console
+  endpoint. Only a run holding a received request may write to the console,
+  and only its answer goes back.
+  The supervisor starts each run with no back-off, so the boot keeps its
+  four ticks; a run is ready when it sends `READY`. The client's exit line
+  reads `pages=35`, and the service prints no `FOS_PROC` line. Whatever
+  ends the pair, a status or a fault of either program, both are unmapped
+  and scrubbed before the boot says so. Each route
+  event is printed when it is made, as `FOS_ROUTE:<event> arch=<isa>
+  attempt=<attempt> seq=<n> generation=<n> region=<n|none>
+  request=<n|none> ok`.
 
 1. **Validated user execution context (`UserContext`, `UserReturnPlan`).**
    * *Owner:* Active thread record (entered by Frame `UserContext::enter()`).

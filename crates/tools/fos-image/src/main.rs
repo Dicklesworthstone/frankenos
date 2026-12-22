@@ -1,10 +1,10 @@
 //! CLI entrypoint for `fos-image` (`REL.01` G1 + G2).
 //!
 //! Commands:
-//!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path>]
+//!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path> [--service <path>]]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --program <path on the data volume>=<static ELF file> [--program-arg <text>]...
-//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-esp <hex>]
+//!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-service <hex>] [--expected-esp <hex>]
 //!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
 //!   fos-image rel01 <case-id>
@@ -59,6 +59,7 @@ fn default_spec(arch: Arch, lock_sha: [u8; 32], disk_tag: u8) -> ImageBuildSpec 
     ImageBuildSpec {
         arch,
         init_elf: None,
+        service_elf: None,
         program: None,
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
@@ -186,6 +187,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut init_path: Option<PathBuf> = None;
+    let mut service_path: Option<PathBuf> = None;
     let mut program = None;
     let mut program_args = Vec::new();
     let mut esp_path = None;
@@ -218,6 +220,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--init" => return Err("provide --init once with an ELF path".into()),
+            "--service" if i + 1 < args.len() && service_path.is_none() => {
+                service_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--service" => return Err("provide --service once with an ELF path".into()),
             "--program" if i + 1 < args.len() && program.is_none() => {
                 program = Some(args[i + 1].as_str());
                 i += 2;
@@ -262,6 +269,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         .as_deref()
         .map(|path| read_artifact(path, "--init", MAX_INIT_BYTES))
         .transpose()?;
+    spec.service_elf = service_path
+        .as_deref()
+        .map(|path| read_artifact(path, "--service", MAX_INIT_BYTES))
+        .transpose()?;
     spec.program = program
         .map(|arg| pin_program(arg, &program_args, arch))
         .transpose()?;
@@ -278,7 +289,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         .and_then(|mut file| file.write_all(&built.image_bytes))
         .map_err(|e| format!("write {}: {e}", out.display()))?;
     println!(
-        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"program\":{}}}",
+        "{{\"status\":\"passed\",\"command\":\"build\",\"arch\":\"{}\",\"bytes\":{},\"release_public_key\":\"{}\",\"image_sha256\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"envelope_sha256\":\"{}\",\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"service_sha256\":{},\"program\":{}}}",
         arch.as_str(),
         built.image_bytes.len(),
         hex_encode(&built.public_key),
@@ -289,6 +300,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         hex_encode(&built.envelope_sha256),
         hex_encode(&built.bootfs_root_blake3),
         init_json(spec.init_elf.as_deref().map(sha256)),
+        init_json(spec.service_elf.as_deref().map(sha256)),
         program_json(spec.program.as_ref()),
     );
     Ok(())
@@ -299,6 +311,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut arch_s: Option<String> = None;
     let mut expected_layout: Option<[u8; 32]> = None;
     let mut expected_init = None;
+    let mut expected_service = None;
     let mut expected_esp = None;
     let mut min_floor = 1u64;
     let mut release_key = None;
@@ -327,6 +340,13 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--expected-init" => return Err("provide --expected-init once with a SHA-256".into()),
+            "--expected-service" if i + 1 < args.len() && expected_service.is_none() => {
+                expected_service = Some(parse_hex32(&args[i + 1])?);
+                i += 2;
+            }
+            "--expected-service" => {
+                return Err("provide --expected-service once with a SHA-256".into());
+            }
             "--expected-esp" if i + 1 < args.len() && expected_esp.is_none() => {
                 expected_esp = Some(parse_hex32(&args[i + 1])?);
                 i += 2;
@@ -358,6 +378,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         if expected_init.is_some_and(|d| v.init.map(|init| init.sha256) != Some(d)) {
             return Err(VerifyError::InitMismatch);
         }
+        if expected_service.is_some_and(|d| v.service.map(|service| service.sha256) != Some(d)) {
+            return Err(VerifyError::InitMismatch);
+        }
         if expected_esp.is_some_and(|pin| v.qemu_esp_sha256 != Some(pin)) {
             return Err(VerifyError::EspMismatch);
         }
@@ -366,7 +389,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     match verified {
         Ok(v) => {
             println!(
-                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"program\":{}}}",
+                "{{\"status\":\"passed\",\"command\":\"verify\",\"arch\":\"{}\",\"layout_identity\":\"{}\",\"payload_sha256\":\"{}\",\"sidecar_sha256\":\"{}\",\"rollback_counter\":{},\"bootfs_entries\":{},\"bootfs_root_blake3\":\"{}\",\"init_sha256\":{},\"service_sha256\":{},\"program\":{}}}",
                 v.arch.as_str(),
                 hex_encode(&v.layout_identity),
                 hex_encode(&v.payload_sha256),
@@ -375,6 +398,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 v.bootfs_entry_count,
                 hex_encode(&v.sidecar.bootfs_root_blake3),
                 init_json(v.init.map(|init| init.sha256)),
+                init_json(v.service.map(|service| service.sha256)),
                 program_json(v.program.as_ref()),
             );
             Ok(())

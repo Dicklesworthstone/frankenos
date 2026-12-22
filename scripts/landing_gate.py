@@ -418,6 +418,10 @@ ISOLATED = {
                 "fos_8s40_5f7m_cooperative_close_cancellation_and_resurrection_refusal",
                 "fos_vn5h_two_granule_hand_worked_12_unit_cost_trace",
                 "fos_75pq_tcp_stream_survives_loss_windows_and_calls",
+                "nuc08_fos_9qmnm_1_bad_entry_mid_batch_and_link_chains_never_wedge",
+                "nuc08_fos_9qmnm_1_pilot_defects_stale_op_gen_and_buf_gen_advance",
+                "nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once",
+                "nuc08_fos_9qmnm_1_ten_million_ops_constant_memory_and_oom_completion",
             ],
             "nuc02_e2e": [
                 "nuc02_e2e_harness_passes_controls",
@@ -769,6 +773,11 @@ ISOLATED = {
                 "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
                 "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",
                 "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
+                "nucleus::pair::tests::a_client_is_served_through_the_route_by_the_ready_run",
+                "nucleus::pair::tests::a_run_stopped_before_the_console_is_told_as_not_performed_and_the_next_serves",
+                "nucleus::pair::tests::a_run_stopped_after_the_console_is_told_as_uncertain_and_never_repeated",
+                "nucleus::pair::tests::a_suspended_run_reaches_the_console_only_once_it_is_resumed",
+                "nucleus::pair::tests::both_programs_are_scrubbed_whatever_ends_the_pair",
             ],
             "fos-boot": [
                 "cfg::tests::parses_valid_boot_cfg_and_rejects_malformed_inputs",

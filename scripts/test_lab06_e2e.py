@@ -798,7 +798,7 @@ class Lab06UnitTests(unittest.TestCase):
         import test_frm02_e2e as x86
         import test_frm03_e2e as arm
 
-        for arch, inventory, count in (("x86_64", x86.EXPECTED, 41), ("aarch64", arm.EXPECTED, 44)):
+        for arch, inventory, count in (("x86_64", x86.EXPECTED, 45), ("aarch64", arm.EXPECTED, 48)):
             self.assertEqual(len(inventory), count)
             events = [dict(case=cid, step=i, run="current", tree="t", attempt=f"{i}-current",
                            mode="pass", judged_verdict="passed", first_divergence=None)
@@ -818,6 +818,14 @@ class Lab06UnitTests(unittest.TestCase):
             failed = [dict(ev, judged_verdict="failed") if ev["case"] == restart else ev for ev in supervised]
             self.assertEqual(x86.reconcile(inventory, failed, "current", "t")["failures"],
                              [f"unexpected terminal verdict for {restart}"])
+            # fos-nfxov: so does each boot of the client and its supervised service.
+            for mode in x86.PAIR_MODES:
+                pair = f"fos-nfxov-{arch}-{mode}"
+                served = [dict(ev, mode=mode) if ev["case"] == pair else ev for ev in events]
+                self.assertFalse(x86.reconcile(inventory, served, "current", "t")["failures"])
+                failed = [dict(ev, judged_verdict="failed") if ev["case"] == pair else ev for ev in served]
+                self.assertEqual(x86.reconcile(inventory, failed, "current", "t")["failures"],
+                                 [f"unexpected terminal verdict for {pair}"])
 
             required = ("FOS_BOOT:handoff", "reason=no_entropy_source", "fail")
             loader = (f"FOS_BOOT:loader arch={arch} attempt=one slot=0 trial=0 exit_boot_services=1 "
@@ -1018,9 +1026,11 @@ class Lab06UnitTests(unittest.TestCase):
                   disk: tuple | None = (sector, volume, part), qemu: list[str] | None = None,
                   console: bytes | None = console_file, acpi: list[str] | None = None,
                   topo: list[str] | None = None, smp: list[tuple[str, str]] | None = None,
-                  proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None) -> str | None:
+                  proc: list[str] | None = None, mode: str = "pass", svc: list[str] | None = None,
+                  route: list[str] | None = None) -> str | None:
             result = dict(timed_out=False, returncode=0, marker_lines=[], pci_lines=lines,
                           svc_lines=(svc_good if mode in x86.SUPERVISED_MODES else []) if svc is None else svc,
+                          route_lines=[] if route is None else route,
                           acpi_lines=acpi_good if acpi is None else acpi,
                           topology_lines=topo_good if topo is None else topo,
                           proc_lines=proc_good if proc is None else proc,
@@ -1245,6 +1255,81 @@ class Lab06UnitTests(unittest.TestCase):
             self.assertEqual(supervised(svc), f"supervision record {first} missing or different")
         self.assertEqual(supervised([*svc_good, svc_good[-1]]), "extra supervision record")
         self.assertEqual(judge(good, svc=svc_good[:1]), "supervision record in an unsupervised boot")
+        # fos-nfxov: a client beside its supervised console service. Both streams, in order and numbered
+        # from 1, name the same region for each run, and a replacement has one of its own. Each request
+        # reaches the console once, and the client's exit says how often it gave way.
+        def pair_lines(mode: str) -> tuple[list[str], list[str], list[str]]:
+            restarted = mode in x86.PAIR_RESTARTS
+            events = x86.SUPERVISION if restarted else ("start", "ready", "stop")
+            svc = [f"FOS_SVC:{event} arch=x86_64 attempt=one seq={n} tick=16000000 service=3 "
+                   f"region={3 if restarted and n > 4 else 2} pool=ordinary ok" for n, event in enumerate(events, 1)]
+            route = [f"FOS_ROUTE:{event} arch=x86_64 attempt=one seq={n} generation={generation} "
+                     f"region={generation + 1} request={request} ok"
+                     for n, (event, generation, request) in enumerate(x86.pair_route(mode), 1)]
+            yields = x86.PAIR_MODES[mode][1]
+            return svc, route, [f"FOS_PROC:exit arch=x86_64 attempt=one pages=35 yields={yields} status=0 ok"]
+
+        def paired(mode: str, svc: list[str] | None = None, route: list[str] | None = None,
+                   proc: list[str] | None = None, console: bytes = console_file + x86.REQUESTS) -> str | None:
+            want = pair_lines(mode)
+            return judge(good, mode=mode, svc=want[0] if svc is None else svc,
+                         route=want[1] if route is None else route, proc=want[2] if proc is None else proc,
+                         console=console)
+
+        for mode in x86.PAIR_MODES:
+            self.assertIsNone(paired(mode), mode)
+        svc, route, proc = pair_lines("service-dispatched")
+        self.assertEqual([line.split()[0].removeprefix("FOS_ROUTE:") for line in route], [
+            "start", "ready", "submit", "receive", "dispatch", "stop", "uncertain", "closed", "start", "ready",
+            *("submit", "receive", "dispatch", "replied") * 2, "stop", "closed"])
+        requests = "console does not end with each of the client's requests once"
+        for changes, want in (
+            # The uncertain request told as nothing done, never told, or made again by the replacement.
+            (dict(route=[line.replace("uncertain", "not_performed") for line in route]),
+             "route event 7 (uncertain) missing or different"),
+            (dict(route=[*route[:6], *route[7:]]), "route event 7 (uncertain) missing or different"),
+            (dict(route=[*route[:10], *(line.replace("request=2", "request=1") for line in route[10:14]),
+                         *route[14:]]),
+             "route event 11 (submit) missing or different"),
+            # The replacement before the close, or in a region its supervisor did not name.
+            (dict(route=[*route[:7], route[8], route[7], *route[9:]]),
+             "route event 8 (closed) missing or different"),
+            (dict(route=[line.replace("region=3", "region=4") for line in route]),
+             "route event 9 (start) missing or different"),
+            (dict(svc=[line.replace("region=3", "region=2") for line in svc]),
+             "replacement ran in its predecessor's region"),
+            # A gap in the numbering, an event too many, and a supervisor that never saw the close.
+            (dict(route=[line.replace("seq=5 ", "seq=6 ") for line in route]),
+             "route event 5 (dispatch) missing or different"),
+            (dict(route=[*route, route[-1]]), "extra route event"),
+            (dict(svc=svc[:3]), "supervision record 4 (closed) missing or different"),
+            # The client gave way another number of times, or a request reached the console twice or never.
+            (dict(proc=[proc[0].replace("yields=5", "yields=4")]), "loaded program line missing, repeated or different"),
+            (dict(console=console_file + b"pair 1\n" + x86.REQUESTS), requests),
+            (dict(console=console_file + x86.REQUESTS[7:]), requests),
+        ):
+            self.assertEqual(paired("service-dispatched", **changes), want, changes)
+        self.assertEqual(paired("service", route=pair_lines("service-received")[1]),
+                         "route event 5 (dispatch) missing or different")
+        # A suspended run's request reaches the console after the resume, not before, and the client
+        # waits meanwhile.
+        _, route_held, proc = pair_lines("service-suspended")
+        self.assertEqual([line.split()[0].removeprefix("FOS_ROUTE:") for line in route_held], [
+            "start", "ready", "submit", "receive", "pause", "resume", "dispatch", "replied",
+            *("submit", "receive", "dispatch", "replied") * 2, "stop", "closed"])
+
+        def reordered(*order: int) -> list[str]:
+            return [re.sub(r"seq=\d+", f"seq={n}", route_held[at]) for n, at in enumerate(order, 1)]
+
+        for changes, want in (
+            (dict(route=reordered(0, 1, 2, 3, 4, 6, 5, *range(7, 18))),
+             "route event 6 (resume) missing or different"),
+            (dict(route=reordered(*range(5), *range(6, 18))), "route event 6 (resume) missing or different"),
+            (dict(route=reordered(*range(4), *range(6, 18))), "route event 5 (pause) missing or different"),
+            (dict(proc=[proc[0].replace("yields=7", "yields=4")]), "loaded program line missing, repeated or different"),
+        ):
+            self.assertEqual(paired("service-suspended", **changes), want, changes)
+        self.assertEqual(judge(good, route=route), "route event in a boot without a service")
         # A boot that stops itself is reported with its own reason, not only a line number.
         refusal = "FOS_BOOT:ready arch=x86_64 attempt=one reason=loaded_supervise fail"
         stopped = dict(timed_out=False, returncode=0, marker_lines=[refusal], judged=dict(

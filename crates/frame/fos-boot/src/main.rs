@@ -1847,6 +1847,236 @@ mod init_program {
         ".ascii \"rand=00000000000000000000000000000000 at=0000000000000000\\n\"",
         ".global fos_x86_init_end",
         "fos_x86_init_end:",
+        // fos-nfxov: the client of `service=`. It gives way once, so the
+        // service can get ready, then asks it three times to print
+        // "pair <n>\n" and exits with 0. An OK answer, or ERR:UNCERTAIN,
+        // ends a round: a request that may have been done is never sent
+        // again. ERR:NOT_READY and ERR:NOT_PERFORMED say nothing was done,
+        // and the client asks again after giving way. Its endpoint is in RSI.
+        ".balign 4096",
+        ".global fos_x86_client_elf",
+        "fos_x86_client_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0",
+        ".quad 0",
+        ".short 3, 62",
+        ".long 1",
+        ".quad fos_x86_client_entry - fos_x86_client_elf",
+        ".quad 64, 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_x86_client_rodata_end - fos_x86_client_elf",
+        ".quad fos_x86_client_rodata_end - fos_x86_client_elf",
+        ".quad 4096",
+        ".long 1, 5",
+        ".quad fos_x86_client_entry - fos_x86_client_elf",
+        ".quad fos_x86_client_entry - fos_x86_client_elf",
+        ".quad fos_x86_client_entry - fos_x86_client_elf",
+        ".quad fos_x86_client_text_end - fos_x86_client_entry",
+        ".quad fos_x86_client_text_end - fos_x86_client_entry",
+        ".quad 4096",
+        ".long 1, 6",
+        ".quad fos_x86_client_data - fos_x86_client_elf",
+        ".quad fos_x86_client_data - fos_x86_client_elf",
+        ".quad fos_x86_client_data - fos_x86_client_elf",
+        ".quad fos_x86_client_end - fos_x86_client_data",
+        ".quad 4096, 4096",
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        "fos_x86_client_rodata_end:",
+        ".balign 4096, 0",
+        "fos_x86_client_entry:",
+        "mov r12, rdi", // the gateway
+        "mov r13, rsi", // the endpoint
+        "xor r14d, r14d", // the round
+        "lea rcx, [r12 + 160]", // thread_yield
+        "call rcx",
+        "2:",
+        "lea rdi, [rip + fos_x86_client_data]",
+        "lea eax, [r14 + 0x31]",
+        "mov [rdi + 5], al",
+        "mov rax, r13",
+        "xor edx, edx",
+        "mov esi, 7",
+        "xor r8d, r8d",
+        "lea rcx, [r12 + 240]", // channel_send
+        "call rcx",
+        "mov eax, 4",
+        "test rdx, rdx",
+        "jnz fos_x86_client_exit",
+        // Wait for the answer, giving way while there is none.
+        "3:",
+        "mov rax, r13",
+        "lea rdx, [rip + fos_x86_client_answer]",
+        "mov edi, 64",
+        "lea rcx, [r12 + 256]", // channel_receive
+        "call rcx",
+        "mov rcx, rax",
+        "shr rcx, 32",
+        "jz 4f",
+        "movabs rcx, 0x100000034", // WouldBlock
+        "cmp rax, rcx",
+        "mov eax, 5",
+        "jne fos_x86_client_exit",
+        "lea rcx, [r12 + 160]",
+        "call rcx",
+        "jmp 3b",
+        "4:",
+        "lea rsi, [rip + fos_x86_client_answer]",
+        "cmp rax, 3",
+        "jb 6f",
+        "cmp word ptr [rsi], 0x4b4f", // "OK"
+        "jne 5f",
+        "cmp byte ptr [rsi + 2], 0x3a", // ":"
+        "je 7f",
+        "5:",
+        "cmp rax, 8",
+        "jb 6f",
+        "mov rdx, [rsi]",
+        "movabs rcx, 0x5f544f4e3a525245", // "ERR:NOT_"
+        "cmp rdx, rcx",
+        "je 8f",
+        "movabs rcx, 0x45434e553a525245", // "ERR:UNCE"
+        "cmp rdx, rcx",
+        "jne 6f",
+        "cmp rax, 13", // "ERR:UNCERTAIN"
+        "je 7f",
+        "6:",
+        "mov eax, 6",
+        "jmp fos_x86_client_exit",
+        "7:",
+        "inc r14d",
+        "cmp r14d, 3",
+        "jb 2b",
+        "xor eax, eax",
+        "jmp fos_x86_client_exit",
+        "8:",
+        "lea rcx, [r12 + 160]",
+        "call rcx",
+        "jmp 2b",
+        "fos_x86_client_exit:",
+        "lea rcx, [r12 + 144]", // thread_exit, status in RAX
+        "call rcx",
+        "ud2",
+        "fos_x86_client_text_end:",
+        ".balign 4096, 0",
+        "fos_x86_client_data:",
+        ".ascii \"pair 1\\n\"",
+        ".balign 8, 0",
+        "fos_x86_client_answer:",
+        ".space 64",
+        ".global fos_x86_client_end",
+        "fos_x86_client_end:",
+        // The service of `service=`: it says READY on its request endpoint
+        // (RSI), then writes each request it takes to its console endpoint
+        // (R8) and passes the console's answer back. It never exits unless
+        // a call fails.
+        ".balign 4096",
+        ".global fos_x86_service_elf",
+        "fos_x86_service_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0",
+        ".quad 0",
+        ".short 3, 62",
+        ".long 1",
+        ".quad fos_x86_service_entry - fos_x86_service_elf",
+        ".quad 64, 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_x86_service_rodata_end - fos_x86_service_elf",
+        ".quad fos_x86_service_rodata_end - fos_x86_service_elf",
+        ".quad 4096",
+        ".long 1, 5",
+        ".quad fos_x86_service_entry - fos_x86_service_elf",
+        ".quad fos_x86_service_entry - fos_x86_service_elf",
+        ".quad fos_x86_service_entry - fos_x86_service_elf",
+        ".quad fos_x86_service_text_end - fos_x86_service_entry",
+        ".quad fos_x86_service_text_end - fos_x86_service_entry",
+        ".quad 4096",
+        ".long 1, 6",
+        ".quad fos_x86_service_data - fos_x86_service_elf",
+        ".quad fos_x86_service_data - fos_x86_service_elf",
+        ".quad fos_x86_service_data - fos_x86_service_elf",
+        ".quad fos_x86_service_end - fos_x86_service_data",
+        ".quad 4096, 4096",
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        "fos_x86_service_ready:",
+        ".ascii \"READY\"",
+        "fos_x86_service_rodata_end:",
+        ".balign 4096, 0",
+        "fos_x86_service_entry:",
+        "mov r12, rdi", // the gateway
+        "mov r13, rsi", // the request endpoint
+        "mov r14, r8", // the console endpoint
+        "mov rax, r13",
+        "xor edx, edx",
+        "lea rdi, [rip + fos_x86_service_ready]",
+        "mov esi, 5",
+        "xor r8d, r8d",
+        "lea rcx, [r12 + 240]", // channel_send
+        "call rcx",
+        "test rdx, rdx",
+        "jnz fos_x86_service_exit",
+        // Take a request, after "CON:WRITE:", giving way while there is none.
+        "2:",
+        "mov rax, r13",
+        "lea rdx, [rip + fos_x86_service_data + 10]",
+        "mov edi, 200",
+        "lea rcx, [r12 + 256]", // channel_receive
+        "call rcx",
+        "mov rcx, rax",
+        "shr rcx, 32",
+        "jz 3f",
+        "movabs rcx, 0x100000034", // WouldBlock
+        "cmp rax, rcx",
+        "jne fos_x86_service_exit",
+        "lea rcx, [r12 + 160]", // thread_yield
+        "call rcx",
+        "jmp 2b",
+        "3:",
+        "lea rsi, [rax + 10]",
+        "mov rax, r14",
+        "xor edx, edx",
+        "lea rdi, [rip + fos_x86_service_data]",
+        "xor r8d, r8d",
+        "lea rcx, [r12 + 240]",
+        "call rcx",
+        "test rdx, rdx",
+        "jnz fos_x86_service_exit",
+        "mov rax, r14",
+        "lea rdx, [rip + fos_x86_service_heard]",
+        "mov edi, 64",
+        "lea rcx, [r12 + 256]",
+        "call rcx",
+        "mov rcx, rax",
+        "shr rcx, 32",
+        "jnz fos_x86_service_exit",
+        "mov rsi, rax",
+        "mov rax, r13",
+        "xor edx, edx",
+        "lea rdi, [rip + fos_x86_service_heard]",
+        "xor r8d, r8d",
+        "lea rcx, [r12 + 240]",
+        "call rcx",
+        "test rdx, rdx",
+        "jz 2b",
+        "fos_x86_service_exit:",
+        "mov eax, 1",
+        "lea rcx, [r12 + 144]", // thread_exit
+        "call rcx",
+        "ud2",
+        "fos_x86_service_text_end:",
+        ".balign 4096, 0",
+        "fos_x86_service_data:",
+        ".ascii \"CON:WRITE:\"",
+        ".space 200",
+        "fos_x86_service_heard:",
+        ".space 64",
+        ".global fos_x86_service_end",
+        "fos_x86_service_end:",
         ".text",
     );
 }
@@ -2264,31 +2494,279 @@ mod init_program {
         ".ascii \"rand=00000000000000000000000000000000 at=0000000000000000\\n\"",
         ".global fos_arm_init_end",
         "fos_arm_init_end:",
+        // fos-nfxov: the client of `service=`, as on x86_64. Its endpoint is
+        // in X1.
+        ".balign 4096",
+        ".global fos_arm_client_elf",
+        "fos_arm_client_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0",
+        ".quad 0",
+        ".short 3, 183",
+        ".long 1",
+        ".quad fos_arm_client_entry - fos_arm_client_elf",
+        ".quad 64, 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_arm_client_rodata_end - fos_arm_client_elf",
+        ".quad fos_arm_client_rodata_end - fos_arm_client_elf",
+        ".quad 4096",
+        ".long 1, 5",
+        ".quad fos_arm_client_entry - fos_arm_client_elf",
+        ".quad fos_arm_client_entry - fos_arm_client_elf",
+        ".quad fos_arm_client_entry - fos_arm_client_elf",
+        ".quad fos_arm_client_text_end - fos_arm_client_entry",
+        ".quad fos_arm_client_text_end - fos_arm_client_entry",
+        ".quad 4096",
+        ".long 1, 6",
+        ".quad fos_arm_client_data - fos_arm_client_elf",
+        ".quad fos_arm_client_data - fos_arm_client_elf",
+        ".quad fos_arm_client_data - fos_arm_client_elf",
+        ".quad fos_arm_client_end - fos_arm_client_data",
+        ".quad 4096, 4096",
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        ".balign 8, 0",
+        "fos_arm_client_not:",
+        ".ascii \"ERR:NOT_\"",
+        "fos_arm_client_unce:",
+        ".ascii \"ERR:UNCE\"",
+        "fos_arm_client_rodata_end:",
+        ".balign 4096, 0",
+        "fos_arm_client_entry:",
+        "mov x19, x0", // the gateway
+        "mov x20, x1", // the endpoint
+        "mov x21, #0", // the round
+        "add x9, x19, #160", // thread_yield
+        "blr x9",
+        "2:",
+        "adr x2, fos_arm_client_data",
+        "add w10, w21, #0x31",
+        "strb w10, [x2, #5]",
+        "mov x0, x20",
+        "mov x1, #0",
+        "mov x3, #7",
+        "mov x4, #0",
+        "add x9, x19, #240", // channel_send
+        "blr x9",
+        "mov x10, #4",
+        "cbnz x1, fos_arm_client_exit",
+        // Wait for the answer, giving way while there is none.
+        "3:",
+        "mov x0, x20",
+        "adr x1, fos_arm_client_answer",
+        "mov x2, #64",
+        "add x9, x19, #256", // channel_receive
+        "blr x9",
+        "lsr x10, x0, #32",
+        "cbz x10, 4f",
+        "mov x11, #52", // WouldBlock
+        "movk x11, #1, lsl #32",
+        "mov x10, #5",
+        "cmp x0, x11",
+        "b.ne fos_arm_client_exit",
+        "add x9, x19, #160",
+        "blr x9",
+        "b 3b",
+        "4:",
+        "adr x12, fos_arm_client_answer",
+        "cmp x0, #3",
+        "b.lo 6f",
+        "ldrh w13, [x12]",
+        "mov w14, #0x4b4f", // "OK"
+        "cmp w13, w14",
+        "b.ne 5f",
+        "ldrb w13, [x12, #2]",
+        "cmp w13, #0x3a", // ":"
+        "b.eq 7f",
+        "5:",
+        "cmp x0, #8",
+        "b.lo 6f",
+        "ldr x13, [x12]",
+        "ldr x14, fos_arm_client_not",
+        "cmp x13, x14",
+        "b.eq 8f",
+        "ldr x14, fos_arm_client_unce",
+        "cmp x13, x14",
+        "b.ne 6f",
+        "cmp x0, #13", // "ERR:UNCERTAIN"
+        "b.eq 7f",
+        "6:",
+        "mov x10, #6",
+        "b fos_arm_client_exit",
+        "7:",
+        "add w21, w21, #1",
+        "cmp w21, #3",
+        "b.lo 2b",
+        "mov x10, #0",
+        "b fos_arm_client_exit",
+        "8:",
+        "add x9, x19, #160",
+        "blr x9",
+        "b 2b",
+        "fos_arm_client_exit:",
+        "mov x0, x10", // thread_exit, status in X0
+        "add x9, x19, #144",
+        "blr x9",
+        "udf #0",
+        "fos_arm_client_text_end:",
+        ".balign 4096, 0",
+        "fos_arm_client_data:",
+        ".ascii \"pair 1\\n\"",
+        ".balign 8, 0",
+        "fos_arm_client_answer:",
+        ".space 64",
+        ".global fos_arm_client_end",
+        "fos_arm_client_end:",
+        // The service of `service=`, as on x86_64: its request endpoint is in
+        // X1 and its console endpoint in X2.
+        ".balign 4096",
+        ".global fos_arm_service_elf",
+        "fos_arm_service_elf:",
+        ".byte 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0",
+        ".quad 0",
+        ".short 3, 183",
+        ".long 1",
+        ".quad fos_arm_service_entry - fos_arm_service_elf",
+        ".quad 64, 0",
+        ".long 0",
+        ".short 64, 56, 4, 0, 0, 0",
+        ".long 1, 4",
+        ".quad 0, 0, 0",
+        ".quad fos_arm_service_rodata_end - fos_arm_service_elf",
+        ".quad fos_arm_service_rodata_end - fos_arm_service_elf",
+        ".quad 4096",
+        ".long 1, 5",
+        ".quad fos_arm_service_entry - fos_arm_service_elf",
+        ".quad fos_arm_service_entry - fos_arm_service_elf",
+        ".quad fos_arm_service_entry - fos_arm_service_elf",
+        ".quad fos_arm_service_text_end - fos_arm_service_entry",
+        ".quad fos_arm_service_text_end - fos_arm_service_entry",
+        ".quad 4096",
+        ".long 1, 6",
+        ".quad fos_arm_service_data - fos_arm_service_elf",
+        ".quad fos_arm_service_data - fos_arm_service_elf",
+        ".quad fos_arm_service_data - fos_arm_service_elf",
+        ".quad fos_arm_service_end - fos_arm_service_data",
+        ".quad 4096, 4096",
+        ".long 0x6474e551, 6",
+        ".quad 0, 0, 0, 0, 0, 16",
+        "fos_arm_service_ready:",
+        ".ascii \"READY\"",
+        "fos_arm_service_rodata_end:",
+        ".balign 4096, 0",
+        "fos_arm_service_entry:",
+        "mov x19, x0", // the gateway
+        "mov x20, x1", // the request endpoint
+        "mov x21, x2", // the console endpoint
+        "mov x0, x20",
+        "mov x1, #0",
+        "adr x2, fos_arm_service_ready",
+        "mov x3, #5",
+        "mov x4, #0",
+        "add x9, x19, #240", // channel_send
+        "blr x9",
+        "cbnz x1, fos_arm_service_exit",
+        // Take a request, after "CON:WRITE:", giving way while there is none.
+        "2:",
+        "mov x0, x20",
+        "adr x1, fos_arm_service_data",
+        "add x1, x1, #10",
+        "mov x2, #200",
+        "add x9, x19, #256", // channel_receive
+        "blr x9",
+        "lsr x10, x0, #32",
+        "cbz x10, 3f",
+        "mov x11, #52", // WouldBlock
+        "movk x11, #1, lsl #32",
+        "cmp x0, x11",
+        "b.ne fos_arm_service_exit",
+        "add x9, x19, #160", // thread_yield
+        "blr x9",
+        "b 2b",
+        "3:",
+        "add x3, x0, #10",
+        "mov x0, x21",
+        "mov x1, #0",
+        "adr x2, fos_arm_service_data",
+        "mov x4, #0",
+        "add x9, x19, #240",
+        "blr x9",
+        "cbnz x1, fos_arm_service_exit",
+        "mov x0, x21",
+        "adr x1, fos_arm_service_heard",
+        "mov x2, #64",
+        "add x9, x19, #256",
+        "blr x9",
+        "lsr x10, x0, #32",
+        "cbnz x10, fos_arm_service_exit",
+        "mov x3, x0",
+        "mov x0, x20",
+        "mov x1, #0",
+        "adr x2, fos_arm_service_heard",
+        "mov x4, #0",
+        "add x9, x19, #240",
+        "blr x9",
+        "cbz x1, 2b",
+        "fos_arm_service_exit:",
+        "mov x0, #1",
+        "add x9, x19, #144", // thread_exit
+        "blr x9",
+        "udf #0",
+        "fos_arm_service_text_end:",
+        ".balign 4096, 0",
+        "fos_arm_service_data:",
+        ".ascii \"CON:WRITE:\"",
+        ".space 200",
+        "fos_arm_service_heard:",
+        ".space 64",
+        ".global fos_arm_service_end",
+        "fos_arm_service_end:",
         ".text",
     );
 }
 
-/// The loaded program's bytes, as assembled.
+/// The assembled programs' bytes: the loaded program, then the client and
+/// the service of `service=` (`fos-nfxov`).
 #[cfg(target_os = "uefi")]
 #[allow(unsafe_code)]
-fn init_elf() -> &'static [u8] {
+fn programs() -> [&'static [u8]; 3] {
     #[cfg(target_arch = "x86_64")]
     unsafe extern "C" {
         static fos_x86_init_elf: u8;
         static fos_x86_init_end: u8;
+        static fos_x86_client_elf: u8;
+        static fos_x86_client_end: u8;
+        static fos_x86_service_elf: u8;
+        static fos_x86_service_end: u8;
     }
     #[cfg(target_arch = "x86_64")]
-    let (start, end) = (&raw const fos_x86_init_elf, &raw const fos_x86_init_end);
+    let bounds = [
+        (&raw const fos_x86_init_elf, &raw const fos_x86_init_end),
+        (&raw const fos_x86_client_elf, &raw const fos_x86_client_end),
+        (&raw const fos_x86_service_elf, &raw const fos_x86_service_end),
+    ];
     #[cfg(target_arch = "aarch64")]
     unsafe extern "C" {
         static fos_arm_init_elf: u8;
         static fos_arm_init_end: u8;
+        static fos_arm_client_elf: u8;
+        static fos_arm_client_end: u8;
+        static fos_arm_service_elf: u8;
+        static fos_arm_service_end: u8;
     }
     #[cfg(target_arch = "aarch64")]
-    let (start, end) = (&raw const fos_arm_init_elf, &raw const fos_arm_init_end);
-    // SAFETY: Both labels bound one assembled blob in the loader's read-only
-    // data, start before end; nothing writes it.
-    unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) }
+    let bounds = [
+        (&raw const fos_arm_init_elf, &raw const fos_arm_init_end),
+        (&raw const fos_arm_client_elf, &raw const fos_arm_client_end),
+        (&raw const fos_arm_service_elf, &raw const fos_arm_service_end),
+    ];
+    bounds.map(|(start, end)| {
+        // SAFETY: Each pair of labels bounds one assembled blob in the
+        // loader's read-only data, start before end; nothing writes them.
+        unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) }
+    })
 }
 
 #[cfg(target_os = "uefi")]
@@ -2500,12 +2978,25 @@ fn enter_nucleus(
         // the linked control. `BOOT.CFG` `probe_loaded` (`fos-bx7y4`) applies
         // only to the linked control; granted personality is fixed by the slot.
         let defect = loaded.as_ref().and_then(|&(_, _, defect)| defect);
-        let selected = fos_boot::nucleus::select_loaded_source(
+        // `service=` (`fos-nfxov`) runs the linked client of a linked
+        // service, and like a probe never stands in for a sealed program.
+        let [init, client, service] = programs();
+        let linked = if cfg.service.is_some() { client } else { init };
+        let pair = fos_boot::nucleus::select_pair(
             sealed.as_ref(),
-            init_elf(),
-            defect,
-            cfg.linux_personality,
+            service,
+            cfg.service,
+            cfg.supervise_restart,
         );
+        let selected = pair.and_then(|_| {
+            fos_boot::nucleus::select_loaded_source(
+                sealed.as_ref(),
+                linked,
+                defect,
+                cfg.linux_personality,
+            )
+        });
+        let pair = pair.ok().flatten();
         let (defective, linux_personality) = match selected {
             Ok((copy, linux)) => (Ok(copy), linux),
             Err(reason) => (Err(reason), false),
@@ -2514,12 +3005,15 @@ fn enter_nucleus(
             Ok(Some(copy)) => Ok(fos_boot::nucleus::ProgramSource::Memory(copy)),
             Ok(None) => Ok(fos_boot::nucleus::source_from_sealed(
                 sealed.as_ref(),
-                init_elf(),
+                linked,
             )),
             Err(reason) => Err(*reason),
         };
         let result = {
-            let mut native_io = if slot_os_release.is_some() || linux_personality {
+            let mut native_io = if slot_os_release.is_some()
+                || linux_personality
+                || pair.is_some()
+            {
                 Some(fos_boot::nucleus::NativeLoadedIo {
                     os_release: slot_os_release.as_deref(),
                     slot: slot_summary,
@@ -2535,7 +3029,20 @@ fn enter_nucleus(
                 None
             };
             let mut audit = |line: &_, region| report_supervision(cfg.attempt(), line, region);
+            let mut pair_audit =
+                |line: &_, region| report_supervision(cfg.attempt(), line, region);
+            let mut route = |event: &_| report_route(cfg.attempt(), event);
             source.and_then(|source| {
+                let sinks: (
+                    &mut fos_boot::nucleus::SupervisionSink<'_>,
+                    &mut fos_boot::nucleus::RouteSink<'_>,
+                ) = (&mut pair_audit, &mut route);
+                let pair = pair.map(move |(elf, fault)| fos_boot::nucleus::PairService {
+                    elf,
+                    fault,
+                    supervision: sinks.0,
+                    route: sinks.1,
+                });
                 let loaded = loaded.map(|(enter, window, _)| fos_boot::nucleus::LoadedProgram {
                     enter,
                     window,
@@ -2551,6 +3058,7 @@ fn enter_nucleus(
                     linux_personality,
                     services: native_io.as_mut(),
                     boot_entropy: Some(boot_seed),
+                    pair,
                 });
                 fos_boot::nucleus::run_programs_with_audit_probe(
                     pages,
@@ -2582,6 +3090,29 @@ fn enter_nucleus(
     // Check heap frame reclamation first, then propagate result before slab check.
     write!(marker, " heap={HEAP_PAGES} slab=1 reclaimed={reclaimed}")
         .map_err(|_| "reason=heap_marker")
+}
+
+/// Print one of the pair's route events (`fos-nfxov`).
+#[cfg(target_os = "uefi")]
+#[inline(never)]
+fn report_route(
+    attempt: &str,
+    event: &fos_nucleus_region::service_route::RouteEvent,
+) -> Result<(), &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
+    #[cfg(target_arch = "x86_64")]
+    use fos_frame_x86_64::{hw::com1_write_str as print, markers::MarkerBuf};
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let mut line = MarkerBuf::new();
+    fos_boot::nucleus::write_route_line(&mut line, arch, attempt, event)?;
+    print(line.as_str());
+    Ok(())
 }
 
 /// Print one of the supervisor's audit records (`fos-u1uu5`).
@@ -2632,6 +3163,9 @@ fn report_raw_slot(
         (fos_boot::cold::Authority::Validate, None) => "authority=validate init=withheld",
         (fos_boot::cold::Authority::Execute, Some(SealedProgram::Init(_))) => {
             "authority=execute init=sealed"
+        }
+        (fos_boot::cold::Authority::Execute, Some(SealedProgram::Served { .. })) => {
+            "authority=execute init=sealed service=sealed"
         }
         (fos_boot::cold::Authority::Execute, Some(SealedProgram::Pinned(_))) => {
             "authority=execute init=pinned"

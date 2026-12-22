@@ -208,10 +208,15 @@ def build_bootfs(files: dict[str, tuple[int, bytes]]) -> tuple[bytes, bytes]:
     return meta + bodies, blake3(meta)
 
 
-def init_elf_from_efi(efi: bytes, arch: str) -> bytes:
-    """The loaded program that `fos-boot` assembles into its read-only data, copied out of the
-    loader image under test: the one ELF64 ET_DYN for the ISA, ending where its last PT_LOAD's
-    file bytes end."""
+# What `fos-boot` assembles into its read-only data, in this order (`programs()` in its main.rs): the
+# loaded program, and the client and the service of `service=` (fos-nfxov).
+LINKED_PROGRAMS = ("init", "client", "service")
+
+
+def linked_elfs_from_efi(efi: bytes, arch: str) -> dict[str, bytes]:
+    """The programs that `fos-boot` links, copied out of the loader image under test: every ELF64
+    ET_DYN for the ISA, each ending where its last PT_LOAD's file bytes end. Any other number of
+    them than `LINKED_PROGRAMS` is refused."""
     machine = {"x86_64": 62, "aarch64": 183}[arch]
     found = []
     at = efi.find(b"\x7fELF\x02\x01\x01")
@@ -220,16 +225,22 @@ def init_elf_from_efi(efi: bytes, arch: str) -> bytes:
             phoff, = struct.unpack_from("<Q", efi, at + 32)
             phentsize, phnum = struct.unpack_from("<HH", efi, at + 54)
             if phentsize < 56 or phoff < 64 or at + phoff + phnum * phentsize > len(efi):
-                raise ValueError(f"malformed or truncated {arch} init ELF program headers in loader image")
+                raise ValueError(f"malformed or truncated {arch} ELF program headers in loader image")
             loads = [struct.unpack_from("<IIQQQQQQ", efi, at + phoff + i * phentsize) for i in range(phnum)]
             end = max((offset + filesz for kind, _, offset, _, _, filesz, _, _ in loads if kind == 1), default=0)
             if end < 64 or at + end > len(efi):
-                raise ValueError(f"truncated {arch} init ELF PT_LOAD payload in loader image")
+                raise ValueError(f"truncated {arch} ELF PT_LOAD payload in loader image")
             found.append(efi[at:at + end])
         at = efi.find(b"\x7fELF\x02\x01\x01", at + 1)
-    if len(found) != 1 or not found[0]:
-        raise ValueError(f"expected one embedded {arch} init ELF, found {len(found)}")
-    return found[0]
+    if len(found) != len(LINKED_PROGRAMS):
+        raise ValueError(f"expected {len(LINKED_PROGRAMS)} embedded {arch} ELFs "
+                         f"({', '.join(LINKED_PROGRAMS)}), found {len(found)}")
+    return dict(zip(LINKED_PROGRAMS, found))
+
+
+def init_elf_from_efi(efi: bytes, arch: str) -> bytes:
+    """The loaded program that `fos-boot` links."""
+    return linked_elfs_from_efi(efi, arch)["init"]
 
 
 def encode_boot_info(info: BootInfo) -> bytes:

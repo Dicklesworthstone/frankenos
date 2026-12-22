@@ -513,19 +513,25 @@ class Frm01UnitTests(unittest.TestCase):
         self.assertEqual(root, frm01.blake3(image[:4096]))
         self.assertEqual(frm01.build_bootfs({"/etc/os-release": (1, release), "/sbin/init": (3, init)}),
                          (image, root))
-        # The loaded program is copied out of the loader image: exactly one ELF64 ET_DYN for the
-        # ISA, cut at its last PT_LOAD's file end. None, two or another ISA's is refused.
-        def elf(machine: int) -> bytes:
+        # The linked programs are copied out of the loader image: exactly three ELF64 ET_DYN for the
+        # ISA, in link order, each cut at its last PT_LOAD's file end. Any other number is refused,
+        # and so are another ISA's.
+        def elf(machine: int, fill: bytes = b"\xcc") -> bytes:
             header = struct.pack("<4sBBBB8xHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 3, machine, 1, 0x1000,
                                  64, 0, 0, 64, 56, 2, 0, 0, 0)
             loads = struct.pack("<IIQQQQQQ", 1, 6, 0x1000, 0x1000, 0x1000, 0x20, 0x2000, 4096)
             loads += struct.pack("<IIQQQQQQ", 0x6474E551, 6, 0, 0, 0, 0, 0, 16)
-            return (header + loads).ljust(0x1020, b"\xcc")
-        x86 = elf(62)
-        loader = b"MZ" + bytes(4094) + x86 + b"tail"
-        self.assertEqual(frm01.init_elf_from_efi(loader, "x86_64"), x86)
-        for image, arch in ((loader, "aarch64"), (loader + x86, "x86_64"), (b"MZ" + bytes(64), "x86_64")):
-            with self.assertRaises(ValueError):
+            return (header + loads).ljust(0x1020, fill)
+        linked = [elf(62, fill) for fill in (b"\xcc", b"\xcd", b"\xce")]
+        head = b"MZ" + bytes(4094)
+        loader = head + bytes(12).join(linked) + b"tail"
+        self.assertEqual(frm01.linked_elfs_from_efi(loader, "x86_64"),
+                         dict(zip(("init", "client", "service"), linked)))
+        self.assertEqual(frm01.init_elf_from_efi(loader, "x86_64"), linked[0])
+        for image, arch, found in ((loader, "aarch64", 0), (loader + linked[0], "x86_64", 4),
+                                   (head + linked[0], "x86_64", 1), (head + linked[0] + linked[1], "x86_64", 2),
+                                   (head + linked[0] + linked[1] + elf(183), "x86_64", 2), (head, "x86_64", 0)):
+            with self.assertRaisesRegex(ValueError, f"found {found}$"):
                 frm01.init_elf_from_efi(image, arch)
 
     def test_fos_5qk_full_qemu_lane_exits_2_did_not_run(self) -> None:

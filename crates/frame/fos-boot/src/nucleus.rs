@@ -662,6 +662,9 @@ pub type SealedInit = Option<SealedProgram>;
 pub enum SealedProgram {
     /// The bytes of `/sbin/init`, a native program.
     Init(Vec<u8>),
+    /// The same as the client of the console service `/sbin/consoled`, sealed
+    /// beside it (`fos-nfxov`). `init` supervises the service.
+    Served { init: Vec<u8>, service: Vec<u8> },
     /// `/etc/program`: a Linux program on the data volume (`fos-a5chj`).
     Pinned(ProgramPin),
 }
@@ -791,42 +794,43 @@ fn read_os_release_from_bootfs(
     Ok(Some(out))
 }
 
-type ReadInitResult = Option<(Vec<u8>, [u8; 32], [u8; 32])>;
+type ReadElfResult = Option<(Vec<u8>, [u8; 32], [u8; 32])>;
 
 #[inline(never)]
-fn read_init_from_bootfs(
+fn read_sealed_elf(
     archive: &mut BootfsArchive,
+    path: &str,
     bootfs: &[u8],
     arch: crate::kernel::Architecture,
     budget: &mut AllocBudget,
-) -> Result<ReadInitResult, &'static str> {
+) -> Result<ReadElfResult, &'static str> {
     use fos_kernel_crypto::blake3;
     use fos_kernel_crypto::sha256::{ct_eq, sha256};
     use fos_nucleus_region::bootfs::{BootfsError, MODE_EXEC, MODE_READ};
 
-    let init = match archive.open_sealed("/sbin/init", budget) {
+    let file = match archive.open_sealed(path, budget) {
         Ok(file) => file,
         Err(BootfsError::FileNotFound) => return Ok(None),
         Err(_) => return Err("raw_init"),
     };
-    let len = usize::try_from(init.body_len).map_err(|_| "raw_init")?;
-    if init.mode != MODE_READ | MODE_EXEC
+    let len = usize::try_from(file.body_len).map_err(|_| "raw_init")?;
+    if file.mode != MODE_READ | MODE_EXEC
         || len == 0
-        || init.page_count == 0
-        || init.page_count > SEALED_INIT_PAGES
-        || len.div_ceil(BOOTFS_PAGE_SIZE) != init.page_count as usize
+        || file.page_count == 0
+        || file.page_count > SEALED_INIT_PAGES
+        || len.div_ceil(BOOTFS_PAGE_SIZE) != file.page_count as usize
     {
         return Err("raw_init");
     }
     budget.charge().map_err(|_| "raw_budget")?;
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(init.page_count as usize * BOOTFS_PAGE_SIZE)
+        .try_reserve_exact(file.page_count as usize * BOOTFS_PAGE_SIZE)
         .map_err(|_| "raw_budget")?;
     let mut page_hashes = [0u8; SEALED_INIT_PAGES as usize * 32];
-    for index in 0..init.page_count {
+    for index in 0..file.page_count {
         let page = archive
-            .fault_page_from_image(&init, index, bootfs, budget)
+            .fault_page_from_image(&file, index, bootfs, budget)
             .map_err(|_| "raw_init")?;
         let hash = blake3::hash(&page);
         let off = index as usize * 32;
@@ -836,14 +840,14 @@ fn read_init_from_bootfs(
     if bytes[len..].iter().any(|&b| b != 0) {
         return Err("raw_init");
     }
-    let artifact_digest = if init.page_count == 1 {
+    let artifact_digest = if file.page_count == 1 {
         let mut single = [0u8; 32];
         single.copy_from_slice(&page_hashes[..32]);
         single
     } else {
-        blake3::hash(&page_hashes[..init.page_count as usize * 32])
+        blake3::hash(&page_hashes[..file.page_count as usize * 32])
     };
-    if !ct_eq(&artifact_digest, &init.file_hash) {
+    if !ct_eq(&artifact_digest, &file.file_hash) {
         return Err("raw_init");
     }
     bytes.truncate(len);
@@ -878,14 +882,35 @@ impl core::fmt::Write for ManifestBuf {
     }
 }
 
-/// Enforce the sealed `/boot/manifests/init.toml` descriptor against the
-/// running architecture and the verified `/sbin/init` object (`fos-axctx`).
+/// A sealed executable, by the name in its descriptor: its path, and the path
+/// of the descriptor.
+struct SealedName {
+    service: &'static str,
+    path: &'static str,
+    manifest: &'static str,
+}
+
+const SEALED_INIT: SealedName = SealedName {
+    service: "init",
+    path: "/sbin/init",
+    manifest: "/boot/manifests/init.toml",
+};
+/// The console service of [`SealedProgram::Served`].
+const SEALED_SERVICE: SealedName = SealedName {
+    service: "consoled",
+    path: "/sbin/consoled",
+    manifest: "/boot/manifests/consoled.toml",
+};
+
+/// Enforce the sealed descriptor of `name` against the running architecture
+/// and the verified object at its path (`fos-axctx`).
 #[inline(never)]
-fn verify_init_manifest(
+fn verify_sealed_manifest(
     archive: &mut BootfsArchive,
+    name: &SealedName,
     bootfs: &[u8],
     arch: crate::kernel::Architecture,
-    init_meta: Option<(usize, [u8; 32], [u8; 32])>,
+    meta: Option<(usize, [u8; 32], [u8; 32])>,
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
     use core::fmt::Write as _;
@@ -901,13 +926,15 @@ fn verify_init_manifest(
     };
     write!(
         expected,
-        "service = \"init\"\narch = \"{arch_name}\"\nsealed = true\n"
+        "service = \"{}\"\narch = \"{arch_name}\"\nsealed = true\n",
+        name.service
     )
     .map_err(|_| "raw_init")?;
-    if let Some((byte_len, sha, artifact)) = init_meta {
+    if let Some((byte_len, sha, artifact)) = meta {
         write!(
             expected,
-            "path = \"/sbin/init\"\nsize = {byte_len}\nsha256 = \""
+            "path = \"{}\"\nsize = {byte_len}\nsha256 = \"",
+            name.path
         )
         .map_err(|_| "raw_init")?;
         for b in sha {
@@ -920,7 +947,7 @@ fn verify_init_manifest(
         writeln!(expected, "\"").map_err(|_| "raw_init")?;
     }
     let manifest = archive
-        .open_sealed("/boot/manifests/init.toml", budget)
+        .open_sealed(name.manifest, budget)
         .map_err(|_| "raw_init")?;
     if manifest.mode != MODE_READ
         || manifest.page_count != 1
@@ -963,22 +990,63 @@ fn verify_slot_bootfs_and_init(
         return Ok((None, None));
     }
     let pin = read_program_pin(&mut archive, selected.bootfs, budget)?;
-    let init = read_init_from_bootfs(&mut archive, selected.bootfs, arch, budget)?;
+    let init = read_sealed_elf(
+        &mut archive,
+        SEALED_INIT.path,
+        selected.bootfs,
+        arch,
+        budget,
+    )?;
     // A granted slot never seals both `/etc/program` and `/sbin/init` (`fos-axctx`).
     if pin.is_some() && init.is_some() {
         return Err("raw_program");
     }
-    let init_meta = init
-        .as_ref()
-        .map(|(bytes, sha, artifact)| (bytes.len(), *sha, *artifact));
-    verify_init_manifest(&mut archive, selected.bootfs, arch, init_meta, budget)?;
-    let program = match (pin, init) {
-        (Some(pin), None) => SealedProgram::Pinned(pin),
-        (None, Some((bytes, _, _))) => SealedProgram::Init(bytes),
-        (None, None) => return Err("raw_init"),
-        (Some(_), Some(_)) => return Err("raw_program"),
+    let meta = |elf: &ReadElfResult| {
+        elf.as_ref()
+            .map(|(bytes, sha, artifact)| (bytes.len(), *sha, *artifact))
+    };
+    verify_sealed_manifest(
+        &mut archive,
+        &SEALED_INIT,
+        selected.bootfs,
+        arch,
+        meta(&init),
+        budget,
+    )?;
+    let service = read_sealed_service(&mut archive, selected.bootfs, arch, budget)?;
+    let program = match (pin, init, service) {
+        (Some(pin), None, None) => SealedProgram::Pinned(pin),
+        (None, Some((bytes, _, _)), None) => SealedProgram::Init(bytes),
+        (None, Some((init, _, _)), Some(service)) => SealedProgram::Served { init, service },
+        (Some(_), _, _) => return Err("raw_program"),
+        // A service has no client without the init beside it.
+        (None, None, _) => return Err("raw_init"),
     };
     Ok((Some(program), os_release))
+}
+
+/// The sealed `/sbin/consoled`, checked against its descriptor. An archive
+/// has both of them or neither.
+#[inline(never)]
+fn read_sealed_service(
+    archive: &mut BootfsArchive,
+    bootfs: &[u8],
+    arch: crate::kernel::Architecture,
+    budget: &mut AllocBudget,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    use fos_nucleus_region::bootfs::BootfsError;
+
+    let Some((bytes, sha, artifact)) =
+        read_sealed_elf(archive, SEALED_SERVICE.path, bootfs, arch, budget)?
+    else {
+        return match archive.open_sealed(SEALED_SERVICE.manifest, budget) {
+            Err(BootfsError::FileNotFound) => Ok(None),
+            _ => Err("raw_init"),
+        };
+    };
+    let meta = Some((bytes.len(), sha, artifact));
+    verify_sealed_manifest(archive, &SEALED_SERVICE, bootfs, arch, meta, budget)?;
+    Ok(Some(bytes))
 }
 
 /// The sealed `/etc/program`, if this bootfs has one. One that is there but
@@ -7252,7 +7320,7 @@ pub fn select_loaded_source(
             };
             Ok((copy, cfg_linux_personality))
         }
-        Some(SealedProgram::Init(_)) => {
+        Some(SealedProgram::Init(_) | SealedProgram::Served { .. }) => {
             if defect.is_some() {
                 return Err("reason=loaded_probe");
             }
@@ -7267,6 +7335,30 @@ pub fn select_loaded_source(
     }
 }
 
+/// The service to run beside the loaded program, and what befalls its first
+/// run (`fos-nfxov`): the slot's own, or `linked` when BOOT.CFG asks for it.
+/// A setting on the ESP never stands in for a sealed program or adds to one,
+/// and a pair is never the restart fixture as well.
+pub fn select_pair<'a>(
+    sealed: Option<&'a SealedProgram>,
+    linked: &'a [u8],
+    cfg_service: Option<PairFault>,
+    cfg_restart: bool,
+) -> Result<Option<(&'a [u8], PairFault)>, &'static str> {
+    let pair = match (sealed, cfg_service) {
+        (Some(_), Some(_)) => return Err("reason=loaded_pair"),
+        (Some(SealedProgram::Served { service, .. }), None) => {
+            Some((&service[..], PairFault::None))
+        }
+        (Some(_), None) => None,
+        (None, fault) => fault.map(|fault| (linked, fault)),
+    };
+    if pair.is_some() && cfg_restart {
+        return Err("reason=loaded_pair");
+    }
+    Ok(pair)
+}
+
 /// Borrow the unmodified [`ProgramSource`] for the chosen slot or linked control.
 pub fn source_from_sealed<'a>(
     sealed: Option<&'a SealedProgram>,
@@ -7274,7 +7366,9 @@ pub fn source_from_sealed<'a>(
 ) -> ProgramSource<'a> {
     match sealed {
         None => ProgramSource::Memory(linked_elf),
-        Some(SealedProgram::Init(elf)) => ProgramSource::Memory(elf),
+        Some(SealedProgram::Init(elf) | SealedProgram::Served { init: elf, .. }) => {
+            ProgramSource::Memory(elf)
+        }
         Some(SealedProgram::Pinned(pin)) => ProgramSource::Volume(pin),
     }
 }
@@ -7433,6 +7527,10 @@ pub struct LoadedProgram<'a, I: LoadedIo = NoLoadedIo> {
     /// consumes and wipes the slot before expanding a per-boot `BootCsprng`;
     /// `None` means no seed exists and `getrandom(2)` fails closed.
     pub boot_entropy: Option<&'a mut Option<[u8; 32]>>,
+    /// `service=` (`fos-nfxov`): the program is the client of a service that
+    /// `init` supervises beside it. Neither `restart` nor
+    /// `linux_personality`.
+    pub pair: Option<PairService<'a>>,
 }
 
 /// A defect the loader puts into its own copy of the loaded program's ELF
@@ -7909,8 +8007,10 @@ struct LoadedRun {
     spent: u64,
     refund: u64,
     subregions_closed: u64,
-    /// The `(spent, refund)` of the instance the supervisor killed first, if any.
-    killed: Option<(u64, u64)>,
+    /// The `(spent, refund)` of each other region the program's boot used:
+    /// the instance the supervisor killed first, or the runs of the service
+    /// beside it.
+    others: [Option<(u64, u64)>; 2],
 }
 
 /// Prints one supervisor audit record, with the region its instance ran in.
@@ -7978,12 +8078,13 @@ impl<'a> LoadedSupervisor<'a> {
     const REASON: &'static str = "reason=loaded_supervise";
 
     /// Register the program under a manifest bound to the digest of `tag`,
-    /// its ELF or its pin. On the heap: the stack below holds both
-    /// instances' runs.
+    /// its ELF or its pin, restarted no sooner than `backoff` after a fault.
+    /// On the heap: the stack below holds both instances' runs.
     #[inline(never)]
     fn boxed(
         tag: &[u8],
         sink: &'a mut SupervisionSink<'a>,
+        backoff: u64,
         budget: &mut AllocBudget,
     ) -> Result<Vec<Self>, &'static str> {
         // The root's own rights over the object it grants. No Witness drains
@@ -7999,8 +8100,8 @@ impl<'a> LoadedSupervisor<'a> {
             RestartPolicy::Transient,
             LOADED_RESTARTS,
             u64::MAX,
-            DEFAULT_TIMESLICE_NS,
-            2 * DEFAULT_TIMESLICE_NS,
+            backoff,
+            2 * backoff,
             true,
             true,
         )
@@ -8207,10 +8308,25 @@ fn run_loaded<I: LoadedIo>(
         linux_personality,
         mut services,
         boot_entropy,
+        pair,
     } = program;
     let mut boot_csprng = consume_boot_csprng(boot_entropy);
+    if let Some(pair) = pair {
+        let services = services.filter(|_| restart.is_none() && !linux_personality);
+        let services = services.ok_or("reason=loaded_pair")?;
+        let file = source.open(Some(&mut *services), budget)?;
+        let ran = pair::run_pair(
+            sched, evidence, enter, window, file, isa, pair, services, idle, budget,
+        )?;
+        return Ok(LoadedRun {
+            spent: ran.client.0,
+            refund: ran.client.1,
+            subregions_closed: 0,
+            others: ran.runs,
+        });
+    }
     let mut supervisor = match restart {
-        Some(sink) => LoadedSupervisor::boxed(source.tag(), sink, budget)?,
+        Some(sink) => LoadedSupervisor::boxed(source.tag(), sink, DEFAULT_TIMESLICE_NS, budget)?,
         None => Vec::new(),
     };
     let killed = if let Some(supervisor) = supervisor.first_mut() {
@@ -8306,7 +8422,10 @@ fn run_loaded<I: LoadedIo>(
         refund: ran.refund,
         subregions_closed: ran.subregions_closed
             + killed.map_or(0, |instance| instance.subregions_closed),
-        killed: killed.map(|instance| (instance.spent, instance.refund)),
+        others: [
+            killed.map(|instance| (instance.spent, instance.refund)),
+            None,
+        ],
     })
 }
 
@@ -9772,6 +9891,73 @@ fn teardown_loaded_ipc(
     Ok((ipc.subregions_closed, issued))
 }
 
+/// A native program's address space as the gateway knows it, made at its
+/// first call: every call after must come from the same root.
+fn bind_space(
+    space: &mut Option<ProcessSpace>,
+    root: u64,
+    gateway: u64,
+) -> Option<&mut ProcessSpace> {
+    if space.is_none() {
+        if root == 0 || !root.is_multiple_of(4096) || root == gateway {
+            return None;
+        }
+        let mapping = GatewayMapping {
+            base_va: gateway,
+            mapping_id: gateway,
+            sealed: true,
+            pinned: true,
+        };
+        *space = Some(ProcessSpace::new(root, Personality::Native, Some(mapping)).ok()?);
+    }
+    space.as_mut().filter(|bound| bound.as_id == root)
+}
+
+/// The gateway's name for the native call `id`, if a loaded program may
+/// make it.
+const fn native_call_name(id: u16) -> Option<&'static str> {
+    Some(match id {
+        ABI_QUERY_ID => "abi_query",
+        HANDLE_CLOSE_ID => "handle_close",
+        HANDLE_DUPLICATE_ID => "handle_duplicate",
+        HANDLE_REPLACE_ID => "handle_replace",
+        HANDLE_REVOKE_ID => "handle_revoke",
+        REGION_OPEN_ID => "region_open",
+        REGION_CLOSE_ID => "region_close",
+        THREAD_EXIT_ID => "thread_exit",
+        THREAD_YIELD_ID => "thread_yield",
+        CHANNEL_CREATE_ID => "channel_create",
+        CHANNEL_SEND_ID => "channel_send",
+        CHANNEL_RECEIVE_ID => "channel_receive",
+        _ => return None,
+    })
+}
+
+/// The gateway's view of the call `id` made at `instruction`.
+fn native_request(
+    id: u16,
+    argument: u64,
+    instruction: u64,
+    gateway: u64,
+    audit_degraded: bool,
+) -> TrapRequest {
+    TrapRequest {
+        trap_pc: instruction,
+        observed_mapping_id: gateway,
+        observed_as_gen: 1,
+        abi_version: NATIVE_ABI_VERSION,
+        call_number: u32::from(id),
+        handle: argument,
+        arg_size_bytes: NATIVE_CALL_TABLE[id as usize].expected_arg_bytes,
+        unknown_tail_nonzero: false,
+        reserved_flags: 0,
+        call_deadline_expired: false,
+        cx_deadline_expired: false,
+        audit_degraded,
+        ring_gen_operand: None,
+    }
+}
+
 /// Run one composed instance in its own process region, from its entry to
 /// `thread_exit`, then unmap it and close the region. Each call is checked
 /// through the `NUC.17` `GatewayDispatcher` and charged before taking effect;
@@ -9895,46 +10081,11 @@ fn run_instance<I: LoadedIo>(
         if instruction != image.gateway + 16 * u64::from(id) {
             break Err("reason=loaded_gateway");
         }
-        let bound_space = match space.as_mut() {
-            Some(s) => {
-                if s.as_id != root {
-                    break Err("reason=loaded_gateway");
-                }
-                s
-            }
-            None => {
-                if root == 0 || !root.is_multiple_of(4096) || root == image.gateway {
-                    break Err("reason=loaded_gateway");
-                }
-                let Ok(created) = ProcessSpace::new(
-                    root,
-                    Personality::Native,
-                    Some(GatewayMapping {
-                        base_va: image.gateway,
-                        mapping_id: image.gateway,
-                        sealed: true,
-                        pinned: true,
-                    }),
-                ) else {
-                    break Err("reason=loaded_gateway");
-                };
-                space.insert(created)
-            }
+        let Some(bound_space) = bind_space(&mut space, root, image.gateway) else {
+            break Err("reason=loaded_gateway");
         };
-        let expected_name = match id {
-            ABI_QUERY_ID => "abi_query",
-            HANDLE_CLOSE_ID => "handle_close",
-            HANDLE_DUPLICATE_ID => "handle_duplicate",
-            HANDLE_REPLACE_ID => "handle_replace",
-            HANDLE_REVOKE_ID => "handle_revoke",
-            REGION_OPEN_ID => "region_open",
-            REGION_CLOSE_ID => "region_close",
-            THREAD_EXIT_ID => "thread_exit",
-            THREAD_YIELD_ID => "thread_yield",
-            CHANNEL_CREATE_ID => "channel_create",
-            CHANNEL_SEND_ID => "channel_send",
-            CHANNEL_RECEIVE_ID => "channel_receive",
-            _ => break Err("reason=loaded_call"),
+        let Some(expected_name) = native_call_name(id) else {
+            break Err("reason=loaded_call");
         };
         if calls >= LOADED_CALL_COUNT
             || sched
@@ -9944,21 +10095,8 @@ fn run_instance<I: LoadedIo>(
             break Err("reason=loaded_accounting");
         }
         calls += 1;
-        let request = TrapRequest {
-            trap_pc: instruction,
-            observed_mapping_id: image.gateway,
-            observed_as_gen: 1,
-            abi_version: NATIVE_ABI_VERSION,
-            call_number: u32::from(id),
-            handle: argument,
-            arg_size_bytes: NATIVE_CALL_TABLE[id as usize].expected_arg_bytes,
-            unknown_tail_nonzero: false,
-            reserved_flags: 0,
-            call_deadline_expired: false,
-            cx_deadline_expired: false,
-            audit_degraded: evidence.audit_degraded(),
-            ring_gen_operand: None,
-        };
+        let degraded = evidence.audit_degraded();
+        let request = native_request(id, argument, instruction, image.gateway, degraded);
         let mut admitted = false;
         let mut killed_now = false;
         let mut sched_err: Option<&'static str> = None;
@@ -10293,6 +10431,7 @@ fn run_instance<I: LoadedIo>(
     })
 }
 
+mod pair;
 mod signal;
 
 use fos_nucleus_region::graft_tier0::linux_abi::{
@@ -10398,6 +10537,7 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         },
     },
 };
+pub use pair::{PairFault, PairService, RouteSink, write_route_line};
 
 const BOOT_MAX_FDS: usize = 16;
 const BOOT_MAX_PIPES: usize = 8;
@@ -21248,9 +21388,11 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
         Some(program) if program.linux_personality => GUEST_GRANT,
         _ => LOADED_GRANT,
     };
-    // `fos-lbmwn`: a supervised restart funds a second loaded instance.
-    let loaded_regions =
-        u64::from(has_loaded) + u64::from(loaded.as_ref().is_some_and(|p| p.restart.is_some()));
+    // `fos-lbmwn`: a supervised restart funds a second loaded instance, and
+    // `fos-nfxov` each run of the service beside it.
+    let loaded_regions = loaded.as_ref().map_or(0, |p| {
+        1 + u64::from(p.restart.is_some()) + p.pair.as_ref().map_or(0, |pair| pair.fault.runs())
+    });
     if has_loaded && !has_user {
         return Err("reason=loaded_alone");
     }
@@ -21450,7 +21592,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
     }
     let workers = sched.threads_slice().len();
     let mut loaded_acct: Option<(u64, u64)> = None;
-    let mut killed_acct: Option<(u64, u64)> = None;
+    let mut other_accts: [Option<(u64, u64)>; 2] = [None; 2];
     let mut loaded_subregions = 0u64;
     if let Some(UserProgram { enter, .. }) = user {
         let handles = grant_mailbox(
@@ -21637,7 +21779,7 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
             };
             let run = run_loaded(&mut sched, evidence, program, &mut idle, &mut budget)?;
             loaded_acct = Some((run.spent, run.refund));
-            killed_acct = run.killed;
+            other_accts = run.others;
             loaded_subregions = run.subregions_closed;
         }
     } else if sched.region_step(RegionOp::Release(mailbox), &mut budget) != Ok(RegionReply::Done) {
@@ -21661,13 +21803,15 @@ pub fn run_programs_with_audit_probe<I: LoadedIo>(
     let child_spend = if has_user { USER_CALLS + 1 } else { 0 };
     // Each loaded instance spends one unit per call plus its region and
     // surviving-entry teardown units; the unused grant returns to the root.
-    let (loaded_spend, loaded_refund) = [loaded_acct, killed_acct]
+    let (loaded_spend, loaded_refund) = [loaded_acct]
         .into_iter()
+        .chain(other_accts)
         .flatten()
         .fold((0, 0), |(spend, refund), (s, r)| (spend + s, refund + r));
+    let accounted = [loaded_acct].iter().chain(&other_accts).flatten().count() as u64;
     if parent.phase != RegionPhase::Open
         || loaded_acct.is_some() != has_loaded
-        || u64::from(loaded_acct.is_some()) + u64::from(killed_acct.is_some()) != loaded_regions
+        || accounted != loaded_regions
         || parent.cpu_spent != CPU + child_spend + loaded_spend
         || parent.cpu_free
             != 1 + USER_ENTRIES * u64::from(has_user) + loaded_refund + loaded_regions
@@ -21861,7 +22005,7 @@ mod tests {
         );
     }
 
-    const WINDOW: LoadedWindow = LoadedWindow {
+    pub(super) const WINDOW: LoadedWindow = LoadedWindow {
         base: 0x4020_0000,
         gateway: 0x4010_0000,
     };
@@ -21869,7 +22013,7 @@ mod tests {
     /// A static PIE laid out like the loader's own: page 0 the headers (R),
     /// page 1 code (RX), page 2 data (RW) with one more page of zeros past
     /// its file bytes, and a non-executable stack.
-    fn three_segment_elf(machine: u16, stack_flags: u32) -> std::vec::Vec<u8> {
+    pub(super) fn three_segment_elf(machine: u16, stack_flags: u32) -> std::vec::Vec<u8> {
         let mut elf = std::vec![0u8; 0x2000 + 24];
         let put = |elf: &mut std::vec::Vec<u8>, at: usize, bytes: &[u8]| {
             elf[at..at + bytes.len()].copy_from_slice(bytes);
@@ -22807,7 +22951,7 @@ mod tests {
     }
 
     /// The fixed program's Frame stand-in, as in LAB.09.
-    fn fixed_stop(step: UserStep) -> Result<UserStop, &'static str> {
+    pub(super) fn fixed_stop(step: UserStep) -> Result<UserStop, &'static str> {
         let gateway = 0x4100_1000;
         let instruction = match step {
             UserStep::Isolation => 0x4100_0000,
@@ -23071,12 +23215,12 @@ mod tests {
         }
     }
 
-    struct SimLoadedIo {
+    pub(super) struct SimLoadedIo {
         os_release: Option<&'static [u8]>,
         slot: Option<VerifiedSlotSummary>,
         trial_active: bool,
         has_console: bool,
-        console_writes: Vec<Vec<u8>>,
+        pub(super) console_writes: Vec<Vec<u8>>,
         console_rx: Vec<Vec<u8>>,
         has_net: bool,
         tcp_seen: Vec<(u16, Vec<u8>)>,
@@ -23101,7 +23245,7 @@ mod tests {
             }
         }
 
-        fn new(os_release: &'static [u8]) -> Self {
+        pub(super) fn new(os_release: &'static [u8]) -> Self {
             let ext4_first_lba = 2048;
             let ext4_data_blocks = 1311;
             Self {
@@ -23731,6 +23875,7 @@ mod tests {
                 linux_personality: false,
                 services,
                 boot_entropy: Some(&mut boot_seed),
+                pair: None,
             }),
         );
         drop(loaded);
@@ -24416,6 +24561,7 @@ mod tests {
                     linux_personality: true,
                     services,
                     boot_entropy: Some(&mut boot_seed),
+                    pair: None,
                 }),
             );
             assert!(result.is_err() || boot_seed.is_none());
@@ -29124,6 +29270,7 @@ mod tests {
                     linux_personality: true,
                     services: None,
                     boot_entropy: seed_opt,
+                    pair: None,
                 }),
             );
             (res, seen, at_randoms, getrandoms)
@@ -29662,7 +29809,9 @@ mod tests {
                 waits += 1;
                 Ok(())
             };
-            let mut boxed = LoadedSupervisor::boxed(b"elf", &mut sink, &mut budget).unwrap();
+            let backoff = DEFAULT_TIMESLICE_NS;
+            let mut boxed =
+                LoadedSupervisor::boxed(b"elf", &mut sink, backoff, &mut budget).unwrap();
             let supervisor = &mut boxed[0];
             assert_eq!(
                 supervisor.start(&mut sched, &mut idle, &mut budget),

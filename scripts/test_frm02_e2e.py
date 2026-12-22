@@ -52,6 +52,8 @@ EXPECTED = (
     "fos-bx7y4-x86_64-loaded-wx", "fos-bx7y4-x86_64-loaded-entry", "fos-bx7y4-x86_64-loaded-trap",
     "fos-bx7y4-x86_64-loaded-status", "fos-yyv4z-x86_64-loaded-divide", "fos-lbmwn-x86_64-kill-restart",
     "fos-lsuqz-x86_64-linux-restart", "fos-w6o81-x86_64-disk-stands-still",
+    "fos-nfxov-x86_64-service", "fos-nfxov-x86_64-service-received", "fos-nfxov-x86_64-service-dispatched",
+    "fos-nfxov-x86_64-service-suspended",
     "fos-n2tl3-x86_64-kernel", "fos-n2tl3-x86_64-bootfs",
     "fos-n2tl3-x86_64-manifest", "fos-n2tl3-x86_64-signature", "fos-n2tl3-x86_64-handoff",
     "fos-n2tl3-x86_64-unsigned",
@@ -894,6 +896,8 @@ def run_qemu_case(
         "proc_lines": proc_lines,
         "svc_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
                       if ln.lstrip(" \t").startswith("FOS_SVC:")],
+        "route_lines": [ln.removesuffix("\r").strip(" \t") for ln in clean_out.split("\n")
+                        if ln.lstrip(" \t").startswith("FOS_ROUTE:")],
         "smp": smp_observations(raw_out),
         "console": printed,
         "judged": judged,
@@ -1045,7 +1049,7 @@ def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     handed over (fos-zzfwd), whatever it was meant to show."""
     if mode == "unreached":
         return None if after == before else "disk changed before the firmware handed over"
-    if mode in ("pass", "program", *SUPERVISED_MODES, "loaded"):
+    if mode in ("pass", "program", *SUPERVISED_MODES, *PAIR_MODES, "loaded"):
         return None if after == written_image(before) else "disk image after the guest differs from its write"
     return None if after == before else "refused boot changed its disk"
 
@@ -1349,6 +1353,8 @@ def loaded_divergence(lines: list[str], arch: str, attempt: str, mode: str = "pa
     caller says what the file it supplied must give (fos-a5chj)."""
     facts = ({event: fact.format(pages=LINUX_PAGES.get(arch)) for event, fact in LINUX_FACTS.items()}
              if mode == "linux" else {"exit": program if mode == "program" else LOADED_FACTS})
+    if mode in PAIR_MODES:
+        facts = {"exit": PAIR_FACTS.format(yields=PAIR_MODES[mode][1])}
     if mode == "restart":
         facts = {"kill": KILLED_FACTS, **facts}
     if lines != [f"FOS_PROC:{event} arch={arch} attempt={attempt} {fact}" for event, fact in facts.items()]:
@@ -1382,6 +1388,84 @@ def supervision_divergence(lines: list[str], arch: str, attempt: str, restarted:
                 or rows[n].groups() != (event, arch, attempt, str(n + 1), str(tick), region)):
             return f"supervision record {n + 1} ({event}) missing or different"
     return None if len(rows) == len(SUPERVISION) else "extra supervision record"
+
+
+# fos-nfxov: a `service=` case runs the loader's linked client beside a linked console service that
+# init supervises, and every request goes through the service's route. The client gives way once,
+# then asks three times for "pair <n>\n" on the console, giving way while it waits for each answer.
+# ERR:NOT_READY and ERR:NOT_PERFORMED say nothing was done, and it asks again after giving way;
+# ERR:UNCERTAIN ends the round, since the request may have been done. In `service-received` the first
+# run is stopped holding the first request, before the console; in `service-dispatched`, at its next
+# call after the console took it. The replacement starts with no back-off, so the boot's ticks and every
+# record's tick stay at the end of the fourth slice. In `service-suspended` the one run is suspended
+# where `service-received` stops it, and resumed once the client has given way three more times: the
+# console has nothing until then. Each mode: its BOOT.CFG value, the client's yields.
+PAIR_MODES = {"service": ("console", 4), "service-received": ("crash-received", 6),
+              "service-dispatched": ("crash-dispatched", 5), "service-suspended": ("suspend-received", 7)}
+PAIR_RESTARTS = ("service-received", "service-dispatched")
+PAIR_FACTS = "pages=35 yields={yields} status=0 ok"
+REQUESTS = b"pair 1\npair 2\npair 3\n"
+ROUTE_LINE = re.compile(r"FOS_ROUTE:([a-z_]+) arch=(\S+) attempt=(\S+) seq=(\d+) generation=(\d+) "
+                        r"region=(\d+) request=(\d+|none) ok")
+
+
+def served(generation: int, request: int) -> list[tuple[str, int, str]]:
+    return [(event, generation, str(request)) for event in ("submit", "receive", "dispatch", "replied")]
+
+
+def pair_route(mode: str) -> list[tuple[str, int, str]]:
+    """Every route event of the mode, `(event, generation, request)`. A stopped run ends its one open
+    request after the stop and before the close, and no request is made again."""
+    if mode not in PAIR_RESTARTS:
+        first = served(1, 1)
+        if mode == "service-suspended":
+            first[2:2] = [("pause", 1, "none"), ("resume", 1, "none")]
+        middle = [*first, *served(1, 2), *served(1, 3)]
+        return [("start", 1, "none"), ("ready", 1, "none"), *middle, ("stop", 1, "none"), ("closed", 1, "none")]
+    if mode == "service-received":
+        first, outcome, later = [("submit", 1, "1"), ("receive", 1, "1")], "not_performed", (2, 3, 4)
+    else:
+        first, outcome, later = served(1, 1)[:3], "uncertain", (2, 3)
+    return [("start", 1, "none"), ("ready", 1, "none"), *first, ("stop", 1, "none"), (outcome, 1, "1"),
+            ("closed", 1, "none"), ("start", 2, "none"), ("ready", 2, "none"),
+            *(event for request in later for event in served(2, request)), ("stop", 2, "none"),
+            ("closed", 2, "none")]
+
+
+def without_requests(console: bytes) -> tuple[bytes, str | None]:
+    """The console before the client's requests, and whether each of them is there exactly once."""
+    if not console.endswith(REQUESTS) or b"pair " in console[:-len(REQUESTS)]:
+        return console, "console does not end with each of the client's requests once"
+    return console[:-len(REQUESTS)], None
+
+
+def pair_divergence(svc: list[str], route: list[str], arch: str, attempt: str, mode: str,
+                    refused: bool = False) -> str | None:
+    """The supervisor's records and the route's events, each consecutive from 1, agree on the region
+    of each run, and a replacement runs in a region of its own. Any other boot prints no route event.
+    With `refused`, the client exits on its first answer, so the boot fails before either stops.
+    Names the first line that differs."""
+    if mode not in PAIR_MODES:
+        return "route event in a boot without a service" if route else None
+    tick, restarted = str(4 * SLICE_NS), mode in PAIR_RESTARTS
+    events = SUPERVISION if restarted else ("start", "ready", "stop")[:2 if refused else 3]
+    rows = [SVC_LINE.fullmatch(line) for line in svc]
+    regions = [rows[n][6] if len(rows) > n and rows[n] else None for n in (0, 4 if restarted else 0)]
+    if restarted and regions[0] is not None and regions[0] == regions[1]:
+        return "replacement ran in its predecessor's region"
+    for n, event in enumerate(events):
+        region = regions[0] if n < 4 else regions[1]
+        if n >= len(rows) or rows[n] is None or rows[n].groups() != (event, arch, attempt, str(n + 1), tick, region):
+            return f"supervision record {n + 1} ({event}) missing or different"
+    if len(rows) != len(events):
+        return "extra supervision record"
+    expected = pair_route(mode)[:6 if refused else None]
+    for n, (event, generation, request) in enumerate(expected):
+        row = ROUTE_LINE.fullmatch(route[n]) if n < len(route) else None
+        want = (event, arch, attempt, str(n + 1), str(generation), regions[generation - 1], request)
+        if row is None or row.groups() != want:
+            return f"route event {n + 1} ({event}) missing or different"
+    return None if len(route) == len(expected) else "extra route event"
 
 
 def acpi_divergence(lines: list[str], arch: str, attempt: str, argv: list[str]) -> str | None:
@@ -1503,7 +1587,7 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
         return "loader did not validate the signed BootInfo fixture"
     if "mmu" in judged["stages_passed"] and "bootinfo_bytes=296" not in lines[2].split(" "):
         return "expected all 296 BootInfo fixture bytes preserved at mmu"
-    if mode in ("pass", "program", *SUPERVISED_MODES):
+    if mode in ("pass", "program", *SUPERVISED_MODES, *PAIR_MODES):
         if mode != "pass" and inventory is None:
             return "invalid expectation"
         if judged["verdict"] != "passed":
@@ -1526,18 +1610,25 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
             console, problem = res.get("console"), None
             if mode == "linux" and console is not None:
                 console, problem = without_random(console, len(LINUX_FACTS))
+            if mode in PAIR_MODES and console is not None:
+                console, problem = without_requests(console)
             problem = (problem
                        or inventory_divergence(res.get("pci_lines", []), arch, attempt, inventory, disk_read,
                                                argv_mac(argv), console, argv_vectors(argv))
                        or acpi_divergence(res.get("acpi_lines", []), arch, attempt, argv)
                        or topology_divergence(res.get("topology_lines", []), arch, attempt, argv)
                        or loaded_divergence(res.get("proc_lines", []), arch, attempt, mode, res.get("program_facts"))
-                       or supervision_divergence(res.get("svc_lines", []), arch, attempt, mode in SUPERVISED_MODES))
+                       or (pair_divergence(res.get("svc_lines", []), res.get("route_lines", []), arch, attempt, mode)
+                           if mode in PAIR_MODES else
+                           supervision_divergence(res.get("svc_lines", []), arch, attempt, mode in SUPERVISED_MODES)
+                           or pair_divergence([], res.get("route_lines", []), arch, attempt, mode)))
             if problem:
                 return problem
         return smp_divergence(res.get("smp", []), arch, attempt, argv)
     if res.get("svc_lines"):
         return "supervision record in an unsupervised boot"
+    if res.get("route_lines"):
+        return "route event in a boot without a service"
     if mode == "loaded":
         if len(required) != 2:
             return "invalid expectation"
@@ -1593,7 +1684,8 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             unreached.append(cid)  # fos-zzfwd: stopped before the firmware handed over; did not run
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
-        elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", *SUPERVISED_MODES) else "failed"):
+        elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", *SUPERVISED_MODES, *PAIR_MODES)
+                                      else "failed"):
             errors.append(f"unexpected terminal verdict for {cid}")
         elif "mode" not in ev and ev["error_code"] != ev["expected"]:
             errors.append(f"wrong negative control for {cid}")
@@ -1811,6 +1903,9 @@ def main() -> int:
                   "attempt=frm02-linux\nsupervise=restart\npersonality=linux\n", "linux", ("bp_count=1",)))
     cases.append(("fos-w6o81-x86_64-disk-stands-still", "frm02-still", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
                   "attempt=frm02-still\n", "pass", ("bp_count=1",)))
+    for mode, (value, _) in PAIR_MODES.items():
+        cases.append((f"fos-nfxov-x86_64-{mode}", f"frm02-{mode}", "qemu64,+smep,+smap,+x2apic,+rdrand", [],
+                      f"attempt=frm02-{mode}\nservice={value}\n", mode, ("bp_count=1",)))
     for name, reason in REFUSALS.items():
         cases.append((f"fos-n2tl3-x86_64-{name}", f"frm02-{name}", "qemu64,+smep,+smap,+x2apic,+rdrand",
                       [], f"attempt=frm02-{name}\n", "refuse", ("FOS_BOOT:loader", f"reason={reason}", "fail")))
@@ -1846,7 +1941,8 @@ def main() -> int:
         )
         markers: list[str] = res["marker_lines"]  # type: ignore[assignment]
         judged: dict[str, object] = res["judged"]  # type: ignore[assignment]
-        inventory = case_inventory(Q35_INVENTORY, extra_args) if mode in ("pass", *SUPERVISED_MODES) else None
+        inventory = (case_inventory(Q35_INVENTORY, extra_args) if mode in ("pass", *SUPERVISED_MODES, *PAIR_MODES)
+                     else None)
         div = (image_divergence(before, img.read_bytes(), "unreached") if res["unreached"] else
                case_divergence(res, "x86_64", attempt, mode, req_tokens, inventory, disk_facts(img))
                or image_divergence(before, img.read_bytes(), mode))
@@ -1875,6 +1971,7 @@ def main() -> int:
                 "topology_lines": res["topology_lines"] if div is None else [],
                 "proc_lines": res["proc_lines"] if div is None else [],
                 "svc_lines": res["svc_lines"] if div is None else [],
+                "route_lines": res["route_lines"] if div is None else [],
                 "smp_lines": [line for _, line in res["smp"]] if div is None else [],
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
