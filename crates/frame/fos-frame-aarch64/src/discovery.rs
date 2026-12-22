@@ -342,17 +342,21 @@ pub fn discover_acpi<'a>(
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Result<PlatformResources, DiscoveryError> {
     use DiscoveryError::{InvalidTableRange, Truncated, UnsupportedStructure};
-    let table = |addr| {
-        let header = read(addr, 36).ok_or(InvalidTableRange)?;
+    let fetch = |addr: u64, len: usize| {
+        addr.checked_add(len as u64)
+            .and_then(|_| read(addr, len))
+            .filter(|bytes| bytes.len() == len)
+            .ok_or(InvalidTableRange)
+    };
+    let table = |addr: u64| {
+        let header = fetch(addr, 36)?;
         let len = read_u32_le(header, 4).ok_or(Truncated)? as usize;
         if !(36..=1024 * 1024).contains(&len) {
             return Err(UnsupportedStructure);
         }
-        read(addr, len)
-            .filter(|bytes| bytes.len() == len)
-            .ok_or(InvalidTableRange)
+        fetch(addr, len)
     };
-    let xsdt = table(parse_acpi_rsdp(read(rsdp, 36).ok_or(InvalidTableRange)?)?)?;
+    let xsdt = table(parse_acpi_rsdp(fetch(rsdp, 36)?)?)?;
     let (tag, len) = validate_acpi_sdt(xsdt)?;
     let (entries, rest) = xsdt[36..len].as_chunks::<8>();
     if &tag != b"XSDT" || entries.is_empty() || entries.len() > 256 || !rest.is_empty() {
@@ -405,7 +409,14 @@ pub fn read_dtb<'a>(
     address: u64,
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Result<&'a [u8], DiscoveryError> {
-    let hdr = read(address, 40).ok_or(DiscoveryError::InvalidTableRange)?;
+    let fetch = |len: usize| {
+        address
+            .checked_add(len as u64)
+            .and_then(|_| read(address, len))
+            .filter(|bytes| bytes.len() == len)
+            .ok_or(DiscoveryError::InvalidTableRange)
+    };
+    let hdr = fetch(40)?;
     if read_u32_be(hdr, 0) != Some(FDT_MAGIC) {
         return Err(DiscoveryError::BadMagic);
     }
@@ -413,7 +424,7 @@ pub fn read_dtb<'a>(
     if !(40..=2 * 1024 * 1024).contains(&len) {
         return Err(DiscoveryError::UnsupportedStructure);
     }
-    read(address, len).ok_or(DiscoveryError::InvalidTableRange)
+    fetch(len)
 }
 
 /// Validate an ACPI 2.0 RSDP slice (36 bytes) and return the XSDT physical address.

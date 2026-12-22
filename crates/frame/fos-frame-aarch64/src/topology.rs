@@ -818,14 +818,19 @@ fn table<'a>(
         Named::At(address) => address,
     };
     let whole = || {
-        let header = read(address, PPTT_HEADER).ok_or(TableError::Unreadable(address))?;
+        let fetch = |len: usize| {
+            address
+                .checked_add(len as u64)
+                .and_then(|_| read(address, len))
+                .filter(|t| t.len() == len)
+                .ok_or(TableError::Unreadable(address))
+        };
+        let header = fetch(PPTT_HEADER)?;
         let len = u32_at(header, 4).ok_or(TableError::Unreadable(address))? as usize;
         if !(PPTT_HEADER..=1 << 20).contains(&len) {
             return Err(TableError::Length);
         }
-        let t = read(address, len)
-            .filter(|t| t.len() == len)
-            .ok_or(TableError::Unreadable(address))?;
+        let t = fetch(len)?;
         if !discovery::acpi_checksum_valid(t) {
             return Err(TableError::Checksum);
         }

@@ -5322,3 +5322,238 @@ fn fos_bezq_arm_seam_vectors_and_16k_granule_classification() {
         }
     }
 }
+
+#[test]
+fn fos_op9q_arm_dtb_acpi_and_pptt_parsers_are_fuzz_clean() {
+    use fos_frame_aarch64::discovery;
+    use fos_frame_aarch64::topology::{self, Topology};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn mutate_bytes(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
+        let mut buf = seed.to_vec();
+        let edits = 1 + rng.below(3);
+        for _ in 0..edits {
+            match rng.below(6) {
+                0 if !buf.is_empty() => {
+                    let i = rng.below(buf.len());
+                    buf[i] ^= 1u8 << rng.below(8);
+                }
+                1 if !buf.is_empty() => {
+                    let i = rng.below(buf.len());
+                    const INTERESTING: [u8; 6] = [0x00, 0x01, 0x04, 0x7F, 0x80, 0xFF];
+                    buf[i] = INTERESTING[rng.below(INTERESTING.len())];
+                }
+                2 if buf.len() >= 4 => {
+                    let i = rng.below(buf.len() - 3);
+                    let v: u32 = match rng.below(5) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 4,
+                        3 => u32::MAX,
+                        _ => 0xFFFF_FFF0,
+                    };
+                    buf[i..i + 4].copy_from_slice(&v.to_be_bytes());
+                }
+                3 if !buf.is_empty() => {
+                    let new_len = rng.below(buf.len());
+                    buf.truncate(new_len);
+                }
+                4 => {
+                    let extra = 1 + rng.below(16);
+                    let byte = rng.next() as u8;
+                    buf.resize(buf.len() + extra, byte);
+                }
+                _ if buf.len() >= 2 => {
+                    let a = rng.below(buf.len());
+                    let b = rng.below(buf.len());
+                    buf.swap(a, b);
+                }
+                _ => {}
+            }
+        }
+        buf
+    }
+
+    const ROUNDS: usize = 4_000;
+    let mut rng = Rng(0x0F05_A64F_0000_0001);
+
+    // 0. Reject wrapping physical ranges BEFORE asking the firmware reader on
+    //    both ACPI (`discover_acpi`, `AcpiTables::read`) and DTB (`discover_dtb`).
+    assert_eq!(
+        discovery::discover_acpi(u64::MAX - 15, |at, len| {
+            panic!("discover_acpi asked reader for wrapping range {at:#x}+{len}");
+        }),
+        Err(DiscoveryError::InvalidTableRange)
+    );
+    assert_eq!(
+        discovery::discover_dtb(u64::MAX - 15, |at, len| {
+            panic!("discover_dtb asked reader for wrapping range {at:#x}+{len}");
+        }),
+        Err(DiscoveryError::InvalidTableRange)
+    );
+    let wrap_res = PlatformResources {
+        pptt: discovery::Named::At(u64::MAX - 15),
+        ..PlatformResources::default()
+    };
+    let wrap_tables = topology::AcpiTables::read(&wrap_res, |at, len| {
+        panic!("AcpiTables::read asked reader for wrapping range {at:#x}+{len}");
+    });
+    assert_eq!(
+        wrap_tables.pptt,
+        Some(Err(fos_frame_api::acpi::TableError::Unreadable(
+            u64::MAX - 15
+        )))
+    );
+
+    // 1. Fuzz DTB discovery (`parse_dtb`) over QEMU virt DTB seed + cpu-map tree.
+    let dtb_seed = build_synthetic_dtb();
+    let baseline_dtb = discovery::parse_dtb(&dtb_seed).expect("baseline virt DTB parses");
+    assert_eq!(baseline_dtb.pl011_base, 0x0900_0000);
+    let mut dtb_ok = 0usize;
+    let mut dtb_err = 0usize;
+    for _ in 0..ROUNDS {
+        let mut cand = mutate_bytes(&mut rng, &dtb_seed);
+        if rng.below(4) == 0 && cand.len() >= 8 {
+            // Keep FDT magic + exact totalsize intact on 25% of inputs so mutations
+            // reach deep into the structure/strings blocks and property decoders.
+            let len = cand.len() as u32;
+            cand[0..4].copy_from_slice(&discovery::FDT_MAGIC.to_be_bytes());
+            cand[4..8].copy_from_slice(&len.to_be_bytes());
+        }
+        match discovery::parse_dtb(&cand) {
+            Ok(res) => {
+                assert!(res.timer_ppi != 0);
+                assert!(matches!(res.gic_version, 0 | 2 | 3));
+                assert!(fos_frame_pci::distinct(&res.ecam).is_ok());
+                if res.supports_early_mmio() {
+                    assert!(res.pl011_base != 0 && res.gicd_base != 0);
+                }
+                for win in res.ecam.iter().flatten() {
+                    assert!(win.start_bus <= win.end_bus);
+                    assert!(win.base != 0);
+                }
+                dtb_ok += 1;
+            }
+            Err(_) => dtb_err += 1,
+        }
+    }
+    assert!(
+        dtb_ok >= 50 && dtb_err >= 50,
+        "dtb fuzz coverage ok={dtb_ok} err={dtb_err}"
+    );
+
+    // 2. Fuzz DTB `/cpus/cpu-map` topology parser (`Topology::from_cpu_map`).
+    let tree8 = virt_tree_8();
+    let res8 = discovery::parse_dtb(&tree8).expect("virt_tree_8 parses");
+    let topo8 = Topology::from_cpu_map(&tree8, &res8.cpus, &res8.cpu_names, 0)
+        .expect("virt_tree_8 topology parses");
+    assert_eq!((topo8.packages(), topo8.cores()), (2, 4));
+    let mut cm_ok = 0usize;
+    let mut cm_err = 0usize;
+    for _ in 0..ROUNDS {
+        let cand = mutate_bytes(&mut rng, &tree8);
+        match Topology::from_cpu_map(&cand, &res8.cpus, &res8.cpu_names, 0) {
+            Ok(t) => {
+                assert!(t.packages() >= 1 && t.cores() >= 1);
+                assert!(t.place(res8.cpus.ids().len() - 1).is_some());
+                cm_ok += 1;
+            }
+            Err(_) => cm_err += 1,
+        }
+    }
+    assert!(
+        cm_ok >= 50 && cm_err >= 50,
+        "cpu-map fuzz coverage ok={cm_ok} err={cm_err}"
+    );
+
+    // 3. Fuzz Arm ACPI PPTT parser (`Topology::from_pptt` + `fos_frame_api::acpi::parse_pptt`).
+    let pptt8 = virt_pptt_8();
+    let giccs: Vec<_> = (0..8).map(|i| (1u32, i as u64)).collect();
+    let acpi_mem = virt_acpi(&giccs, core::slice::from_ref(&pptt8));
+    let acpi_res = discover(&acpi_mem).expect("virt_acpi 8 parses");
+    assert!(Topology::from_pptt(&pptt8, &acpi_res.cpus, &acpi_res.cpu_names, 0).is_ok());
+    let mut pptt_ok = 0usize;
+    let mut pptt_err = 0usize;
+    for _ in 0..ROUNDS {
+        let mut cand = mutate_bytes(&mut rng, &pptt8);
+        if rng.below(3) == 0 && cand.len() >= 36 {
+            cand[0..4].copy_from_slice(b"PPTT");
+            let len = cand.len() as u32;
+            cand[4..8].copy_from_slice(&len.to_le_bytes());
+            finalize_acpi_checksum(&mut cand);
+        }
+        let _ = fos_frame_api::acpi::parse_pptt(&cand);
+        match Topology::from_pptt(&cand, &acpi_res.cpus, &acpi_res.cpu_names, 0) {
+            Ok(t) => {
+                assert!(t.packages() >= 1 && t.cores() >= 1);
+                pptt_ok += 1;
+            }
+            Err(topology::TopologyError::Table(e)) => {
+                if let Some(off) = e.offset() {
+                    assert!(off < cand.len(), "offset {off} outside len {}", cand.len());
+                }
+                pptt_err += 1;
+            }
+            Err(_) => pptt_err += 1,
+        }
+    }
+    assert!(
+        pptt_ok >= 50 && pptt_err >= 50,
+        "pptt fuzz coverage ok={pptt_ok} err={pptt_err}"
+    );
+
+    // 4. Fuzz Arm ACPI root/table discovery (`discover_acpi`) with strict non-wrapping reader check.
+    let mut acpi_ok = 0usize;
+    let mut acpi_err = 0usize;
+    for _ in 0..ROUNDS {
+        let mut mem = acpi_mem.clone();
+        let keys: Vec<u64> = mem.keys().copied().collect();
+        let pick = keys[rng.below(keys.len())];
+        if let Some(tbl) = mem.get_mut(&pick) {
+            *tbl = mutate_bytes(&mut rng, tbl);
+            if rng.below(2) == 0 && tbl.len() >= 36 && pick != 0x6000 {
+                let len = tbl.len() as u32;
+                tbl[4..8].copy_from_slice(&len.to_le_bytes());
+                finalize_acpi_checksum(tbl);
+            }
+        }
+        let res = discovery::discover_acpi(0x6000, |at, len| {
+            assert!(
+                at.checked_add(len as u64).is_some(),
+                "Arm ACPI walk must never ask for a wrapping range"
+            );
+            mem.iter().find_map(|(&base, bytes)| {
+                let off = usize::try_from(at.checked_sub(base)?).ok()?;
+                bytes.get(off..off.checked_add(len)?)
+            })
+        });
+        match res {
+            Ok(r) => {
+                assert!(matches!(r.gic_version, 0 | 2 | 3));
+                assert!(fos_frame_pci::distinct(&r.ecam).is_ok());
+                if r.supports_early_mmio() {
+                    assert!(r.pl011_base != 0 && r.gicd_base != 0);
+                }
+                acpi_ok += 1;
+            }
+            Err(_) => acpi_err += 1,
+        }
+    }
+    assert!(
+        acpi_ok >= 50 && acpi_err >= 50,
+        "arm acpi fuzz coverage ok={acpi_ok} err={acpi_err}"
+    );
+}

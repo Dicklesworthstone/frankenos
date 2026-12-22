@@ -111,6 +111,8 @@ EXPECTED_X86_FRM10_TESTS: tuple[str, ...] = (
     "fos_op9q_x86_acpi_fuzzed_tables_never_panic_and_keep_their_invariants",
     "fos_op9q_x86_acpi_fuzzed_roots_never_ask_a_wrapping_range_and_always_print",
     "fos_op9q_x86_acpi_msi_needs_a_fadt_that_allows_it",
+    "fos_op9q_x86_acpi_dmar_ivrs_tpm2_and_pptt_parse_and_refuse_hostile_tables",
+    "fos_op9q_x86_acpi_fuzzed_dmar_ivrs_tpm2_and_pptt_never_panic_and_keep_invariants",
     "fos_qjph_msix_table_page_alone_becomes_uncached_in_its_block",
     "fos_rl8q_msi_and_msix_vectors_allocate_through_irq_line_and_deliver",
 )
@@ -118,6 +120,7 @@ EXPECTED_X86_FRM10_TESTS: tuple[str, ...] = (
 EXPECTED_ARM_FRM10_TESTS: tuple[str, ...] = (
     "fos_op9q_arm_ecam_windows_map_device_list_and_quiesce_virt",
     "fos_op9q_arm_claim_maps_virtio_blk_bars_and_decodes_memory",
+    "fos_op9q_arm_dtb_acpi_and_pptt_parsers_are_fuzz_clean",
 )
 
 UNIT_CASES: tuple[str, ...] = (

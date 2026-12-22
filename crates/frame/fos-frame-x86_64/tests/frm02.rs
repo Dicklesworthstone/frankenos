@@ -6731,3 +6731,441 @@ fn fos_bezq_x86_seam_vectors_and_unsupported_classification() {
         }
     }
 }
+
+fn dmar_scope(kind: u8, enum_id: u8, start_bus: u8, path: &[(u8, u8)]) -> Vec<u8> {
+    let mut s = vec![kind, (6 + path.len() * 2) as u8, 0, 0, enum_id, start_bus];
+    for &(dev, func) in path {
+        s.push(dev);
+        s.push(func);
+    }
+    s
+}
+
+fn dmar_drhd(flags: u8, segment: u16, reg_base: u64, scopes: &[Vec<u8>]) -> Vec<u8> {
+    let mut e = Vec::new();
+    let total = 16 + scopes.iter().map(Vec::len).sum::<usize>();
+    e.extend(0u16.to_le_bytes());
+    e.extend((total as u16).to_le_bytes());
+    e.push(flags);
+    e.push(0);
+    e.extend(segment.to_le_bytes());
+    e.extend(reg_base.to_le_bytes());
+    for sc in scopes {
+        e.extend(sc);
+    }
+    e
+}
+
+fn dmar_rmrr(segment: u16, base: u64, limit: u64, scopes: &[Vec<u8>]) -> Vec<u8> {
+    let mut e = Vec::new();
+    let total = 24 + scopes.iter().map(Vec::len).sum::<usize>();
+    e.extend(1u16.to_le_bytes());
+    e.extend((total as u16).to_le_bytes());
+    e.extend(0u16.to_le_bytes());
+    e.extend(segment.to_le_bytes());
+    e.extend(base.to_le_bytes());
+    e.extend(limit.to_le_bytes());
+    for sc in scopes {
+        e.extend(sc);
+    }
+    e
+}
+
+fn dmar_table(haw: u8, flags: u8, entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = vec![haw, flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for e in entries {
+        body.extend(e);
+    }
+    acpi_table(b"DMAR", 1, &body)
+}
+
+fn ivrs_ivhd(kind: u8, flags: u8, dev_id: u16, cap: u16, base: u64, dev_entries: &[u8]) -> Vec<u8> {
+    let hdr_len = if kind == 0x10 { 24 } else { 40 };
+    let total = hdr_len + dev_entries.len();
+    let mut e = vec![0u8; hdr_len];
+    e[0] = kind;
+    e[1] = flags;
+    e[2..4].copy_from_slice(&(total as u16).to_le_bytes());
+    e[4..6].copy_from_slice(&dev_id.to_le_bytes());
+    e[6..8].copy_from_slice(&cap.to_le_bytes());
+    e[8..16].copy_from_slice(&base.to_le_bytes());
+    e.extend(dev_entries);
+    e
+}
+
+fn ivrs_ivmd(kind: u8, flags: u8, dev_id: u16, aux: u16, start: u64, len: u64) -> Vec<u8> {
+    let mut e = vec![0u8; 32];
+    e[0] = kind;
+    e[1] = flags;
+    e[2..4].copy_from_slice(&32u16.to_le_bytes());
+    e[4..6].copy_from_slice(&dev_id.to_le_bytes());
+    e[6..8].copy_from_slice(&aux.to_le_bytes());
+    e[16..24].copy_from_slice(&start.to_le_bytes());
+    e[24..32].copy_from_slice(&len.to_le_bytes());
+    e
+}
+
+fn ivrs_table(pa_size: u8, va_size: u8, gva_size: u8, blocks: &[Vec<u8>]) -> Vec<u8> {
+    let iv_info = (u32::from(pa_size) << 15) | (u32::from(va_size) << 8) | (u32::from(gva_size) << 5);
+    let mut body = Vec::new();
+    body.extend(iv_info.to_le_bytes());
+    body.extend([0u8; 8]);
+    for b in blocks {
+        body.extend(b);
+    }
+    acpi_table(b"IVRS", 2, &body)
+}
+
+fn tpm2_table(
+    platform_class: u16,
+    control_area: u64,
+    start_method: u32,
+    log: Option<(u32, u64)>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend(platform_class.to_le_bytes());
+    body.extend(0u16.to_le_bytes());
+    body.extend(control_area.to_le_bytes());
+    body.extend(start_method.to_le_bytes());
+    if let Some((laml, lasa)) = log {
+        body.extend([0u8; 12]);
+        body.extend(laml.to_le_bytes());
+        body.extend(lasa.to_le_bytes());
+    }
+    acpi_table(b"TPM2", 4, &body)
+}
+
+fn x86_pptt_node(flags: u32, parent: u32, uid: u32, private: &[u32]) -> Vec<u8> {
+    let mut e = Vec::new();
+    e.push(0);
+    e.push((20 + private.len() * 4) as u8);
+    e.extend(0u16.to_le_bytes());
+    e.extend(flags.to_le_bytes());
+    e.extend(parent.to_le_bytes());
+    e.extend(uid.to_le_bytes());
+    e.extend((private.len() as u32).to_le_bytes());
+    for r in private {
+        e.extend(r.to_le_bytes());
+    }
+    e
+}
+
+fn x86_pptt_table(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for e in entries {
+        body.extend(e);
+    }
+    acpi_table(b"PPTT", 2, &body)
+}
+
+#[test]
+fn fos_op9q_x86_acpi_dmar_ivrs_tpm2_and_pptt_parse_and_refuse_hostile_tables() {
+    use acpi::{DmarScopeType, IvmdScope, TableError};
+
+    // 1. Valid DMAR with DRHD (include-all + IOAPIC scope) + RMRR (USB endpoint).
+    let valid_dmar = dmar_table(
+        38,
+        0b101,
+        &[
+            dmar_drhd(
+                1,
+                0,
+                0xFED9_0000,
+                &[dmar_scope(3, 2, 0, &[(31, 0)])],
+            ),
+            dmar_rmrr(
+                0,
+                0x000E_0000,
+                0x000E_FFFF,
+                &[dmar_scope(1, 0, 0, &[(29, 0)])],
+            ),
+        ],
+    );
+    let dmar = acpi::parse_dmar(&valid_dmar).expect("valid DMAR parses");
+    assert_eq!(dmar.host_address_width, 39);
+    assert!(dmar.intr_remap && !dmar.x2apic_opt_out && dmar.dma_ctrl_platform_opt_in);
+    assert_eq!(dmar.drhds().len(), 1);
+    assert_eq!(dmar.drhds()[0].register_base, 0xFED9_0000);
+    assert!(dmar.drhds()[0].include_pci_all);
+    assert_eq!(dmar.rmrrs().len(), 1);
+    assert_eq!((dmar.rmrrs()[0].base, dmar.rmrrs()[0].limit), (0xE_0000, 0xE_FFFF));
+    let rmrr_scopes = dmar.scopes_of(dmar.rmrrs()[0].scope_start, dmar.rmrrs()[0].scope_count);
+    assert_eq!(rmrr_scopes.len(), 1);
+    assert_eq!(rmrr_scopes[0].scope_type, DmarScopeType::PciEndpoint);
+    assert_eq!(rmrr_scopes[0].path(), &[(29, 0)]);
+
+    // Hostile DMAR refusals: bad HAW, wrapping/inverted RMRR, duplicate DRHD base,
+    // overlapping RMRRs, missing scope on non-include-all DRHD, invalid PCI dev >= 32.
+    assert_eq!(
+        acpi::parse_dmar(&dmar_table(64, 0, &[])),
+        Err(TableError::Value(36))
+    );
+    let wrap_rmrr = dmar_table(
+        38,
+        0,
+        &[dmar_rmrr(0, u64::MAX - 0xFFF, u64::MAX, &[dmar_scope(1, 0, 0, &[(1, 0)])])],
+    );
+    assert_eq!(acpi::parse_dmar(&wrap_rmrr), Err(TableError::Value(48 + 16)));
+    let inv_rmrr = dmar_table(
+        38,
+        0,
+        &[dmar_rmrr(0, 0x20000, 0x1FFFF, &[dmar_scope(1, 0, 0, &[(1, 0)])])],
+    );
+    assert_eq!(acpi::parse_dmar(&inv_rmrr), Err(TableError::Value(48 + 16)));
+    let dup_drhd = dmar_table(
+        38,
+        0,
+        &[
+            dmar_drhd(0, 0, 0xFED9_0000, &[dmar_scope(1, 0, 0, &[(1, 0)])]),
+            dmar_drhd(0, 0, 0xFED9_0000, &[dmar_scope(1, 0, 0, &[(2, 0)])]),
+        ],
+    );
+    assert!(matches!(acpi::parse_dmar(&dup_drhd), Err(TableError::Duplicate(_))));
+    let empty_non_all = dmar_table(38, 0, &[dmar_drhd(0, 0, 0xFED9_0000, &[])]);
+    assert_eq!(acpi::parse_dmar(&empty_non_all), Err(TableError::Value(48 + 4)));
+    let bad_dev = dmar_table(
+        38,
+        0,
+        &[dmar_drhd(0, 0, 0xFED9_0000, &[dmar_scope(1, 0, 0, &[(32, 0)])])],
+    );
+    assert!(matches!(acpi::parse_dmar(&bad_dev), Err(TableError::Value(_))));
+
+    // 2. Valid IVRS with IVHD (0x11) + IVMD (0x21 single device unity-mapped R/W).
+    let dev_entries = [
+        0x02, 0x08, 0x00, 0x00, // 4-byte Select entry (bus 0 dev 1 fn 0)
+        0x42, 0x10, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // 8-byte Alias Select entry
+    ];
+    let valid_ivrs = ivrs_table(
+        48,
+        48,
+        3,
+        &[
+            ivrs_ivhd(0x11, 0x30, 0x0002, 0x40, 0xFEB0_0000, &dev_entries),
+            ivrs_ivmd(0x21, 0b0111, 0x0008, 0, 0x0010_0000, 0x2000),
+        ],
+    );
+    let ivrs = acpi::parse_ivrs(&valid_ivrs).expect("valid IVRS parses");
+    assert_eq!((ivrs.pa_size, ivrs.va_size, ivrs.gva_size), (48, 48, 3));
+    assert_eq!(ivrs.ivhds().len(), 1);
+    assert_eq!(ivrs.ivhds()[0].iommu_base, 0xFEB0_0000);
+    assert_eq!(ivrs.ivhds()[0].device_entries, 2);
+    assert_eq!(ivrs.ivmds().len(), 1);
+    assert_eq!(ivrs.ivmds()[0].scope, IvmdScope::SingleDevice);
+    assert!(ivrs.ivmds()[0].unity_mapped && ivrs.ivmds()[0].readable && ivrs.ivmds()[0].writable);
+
+    // Hostile IVRS refusals: wrapping IVMD, unaligned IOMMU base, bad cap_offset, inverted range.
+    let wrap_ivmd = ivrs_table(
+        48,
+        48,
+        3,
+        &[ivrs_ivmd(0x20, 1, 0, 0, u64::MAX - 0xFFF, 0x2000)],
+    );
+    assert_eq!(acpi::parse_ivrs(&wrap_ivmd), Err(TableError::Value(48 + 24)));
+    let bad_base = ivrs_table(
+        48,
+        48,
+        3,
+        &[ivrs_ivhd(0x10, 0, 2, 0x40, 0xFEB0_1000, &[])],
+    );
+    assert_eq!(acpi::parse_ivrs(&bad_base), Err(TableError::Value(48 + 8)));
+    let bad_range = ivrs_table(
+        48,
+        48,
+        3,
+        &[ivrs_ivmd(0x22, 1, 0x0020, 0x0010, 0x10000, 0x1000)],
+    );
+    assert_eq!(acpi::parse_ivrs(&bad_range), Err(TableError::Value(48 + 6)));
+
+    // 3. Valid TPM2 (CRB start method 7 + event log area) & hostile refusals.
+    let valid_tpm2 = tpm2_table(0, 0xFED4_0040, 7, Some((0x1_0000, 0x7FD0_0000)));
+    let tpm2 = acpi::parse_tpm2(&valid_tpm2).expect("valid TPM2 parses");
+    assert_eq!(tpm2.platform_class, 0);
+    assert_eq!(tpm2.control_area, 0xFED4_0040);
+    assert_eq!(tpm2.start_method, 7);
+    assert_eq!(tpm2.log_area_min_len, Some(0x1_0000));
+    assert_eq!(tpm2.log_area_start, Some(0x7FD0_0000));
+
+    assert_eq!(
+        acpi::parse_tpm2(&tpm2_table(2, 0xFED4_0040, 7, None)),
+        Err(TableError::Value(36))
+    );
+    assert_eq!(
+        acpi::parse_tpm2(&tpm2_table(0, 0, 7, None)),
+        Err(TableError::Value(40))
+    );
+    assert_eq!(
+        acpi::parse_tpm2(&tpm2_table(0, 0xFED4_0040, 99, None)),
+        Err(TableError::Value(48))
+    );
+    assert_eq!(
+        acpi::parse_tpm2(&tpm2_table(0, 0xFED4_0040, 7, Some((0x2000, u64::MAX - 0xFFF)))),
+        Err(TableError::Value(68))
+    );
+
+    // 4. Valid PPTT (1 package -> 2 leaf cores + 1 cache) & cycle refusal.
+    let pkg_off = 36u32;
+    let valid_pptt = x86_pptt_table(&[
+        x86_pptt_node(0x01, 0, 0, &[]),           // package at offset 36
+        x86_pptt_node(0x0A, pkg_off, 0, &[]),     // leaf core 0 at offset 56
+        x86_pptt_node(0x0A, pkg_off, 1, &[]),     // leaf core 1 at offset 76
+        vec![1, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ]);
+    let pptt = acpi::parse_pptt(&valid_pptt).expect("valid PPTT parses");
+    assert_eq!(
+        (pptt.processor_nodes, pptt.packages, pptt.leaves, pptt.caches),
+        (3, 1, 2, 1)
+    );
+    let cyclic_pptt = x86_pptt_table(&[
+        x86_pptt_node(0x01, 56, 0, &[]),
+        x86_pptt_node(0x00, 36, 1, &[]),
+    ]);
+    assert!(matches!(acpi::parse_pptt(&cyclic_pptt), Err(TableError::Value(_))));
+
+    // 5. Full RSDP/XSDT `discover_security` walk: valid set, isolated refusal (§6.14),
+    //    repeated table refusal, and wrapping table range refusal before reader call.
+    let mem = AcpiMemory::new(vec![
+        (0x7FE6_0000, valid_dmar.clone()),
+        (0x7FE7_0000, valid_ivrs.clone()),
+        (0x7FE8_0000, valid_tpm2.clone()),
+        (0x7FE9_0000, valid_pptt.clone()),
+    ]);
+    let sec = acpi::discover_security(ACPI_RSDP_AT, |at, len| mem.read(at, len))
+        .expect("discover_security succeeds");
+    assert_eq!(sec.dmar, Some(Ok(dmar)));
+    assert_eq!(sec.ivrs, Some(Ok(ivrs)));
+    assert_eq!(sec.tpm2, Some(Ok(tpm2)));
+    assert_eq!(sec.pptt, Some(Ok(pptt)));
+
+    // Corrupt TPM2 checksum alone: DMAR, IVRS, PPTT still stand (§6.14).
+    let mut bad_tpm2 = valid_tpm2.clone();
+    bad_tpm2[51] ^= 0xFF;
+    let isolated = AcpiMemory::new(vec![
+        (0x7FE6_0000, valid_dmar.clone()),
+        (0x7FE8_0000, bad_tpm2),
+        (0x7FE9_0000, valid_pptt.clone()),
+    ]);
+    let iso_sec = acpi::discover_security(ACPI_RSDP_AT, |at, len| isolated.read(at, len)).unwrap();
+    assert_eq!(iso_sec.dmar, Some(Ok(dmar)));
+    assert_eq!(iso_sec.tpm2, Some(Err(TableError::Checksum)));
+    assert_eq!(iso_sec.pptt, Some(Ok(pptt)));
+
+    // Repeated DMAR disables DMAR without affecting TPM2.
+    let repeated = AcpiMemory::new(vec![
+        (0x7FE6_0000, valid_dmar.clone()),
+        (0x7FE6_4000, valid_dmar),
+        (0x7FE8_0000, valid_tpm2),
+    ]);
+    let rep_sec = acpi::discover_security(ACPI_RSDP_AT, |at, len| repeated.read(at, len)).unwrap();
+    assert_eq!(rep_sec.dmar, Some(Err(TableError::Repeated)));
+    assert_eq!(rep_sec.tpm2, Some(Ok(tpm2)));
+
+    // Wrapping XSDT table pointer refused BEFORE asking the reader.
+    let wrap_at = u64::MAX - 15;
+    let wrap_mem = AcpiMemory::new(vec![(wrap_at, vec![0u8; 36])]);
+    let err = acpi::discover_security(ACPI_RSDP_AT, |at, len| {
+        assert!(at.checked_add(len as u64).is_some(), "reader must never see wrapping range");
+        wrap_mem.read(at, len)
+    });
+    assert_eq!(err, Err(acpi::AcpiError::Unreadable(wrap_at)));
+}
+
+#[test]
+fn fos_op9q_x86_acpi_fuzzed_dmar_ivrs_tpm2_and_pptt_never_panic_and_keep_invariants() {
+    let mut rng = Splitmix(0x0F05_D1A2_2026_1222);
+
+    let dmar_seed = dmar_table(
+        38,
+        0b001,
+        &[
+            dmar_drhd(1, 0, 0xFED9_0000, &[dmar_scope(3, 2, 0, &[(31, 0)])]),
+            dmar_rmrr(0, 0x000E_0000, 0x000E_FFFF, &[dmar_scope(1, 0, 0, &[(29, 0)])]),
+        ],
+    );
+    let ivrs_seed = ivrs_table(
+        48,
+        48,
+        3,
+        &[
+            ivrs_ivhd(0x11, 0x30, 0x0002, 0x40, 0xFEB0_0000, &[0x02, 0x08, 0x00, 0x00]),
+            ivrs_ivmd(0x21, 0b0111, 0x0008, 0, 0x0010_0000, 0x2000),
+        ],
+    );
+    let tpm2_seed = tpm2_table(0, 0xFED4_0040, 7, Some((0x1_0000, 0x7FD0_0000)));
+    let pptt_seed = x86_pptt_table(&[
+        x86_pptt_node(0x01, 0, 0, &[]),
+        x86_pptt_node(0x0A, 36, 0, &[]),
+        x86_pptt_node(0x0A, 36, 1, &[]),
+    ]);
+
+    fuzz("dmar", &dmar_seed, &mut rng, |t| match acpi::parse_dmar(t) {
+        Ok(d) => {
+            assert_eq!(t.get(..4), Some(b"DMAR".as_slice()));
+            assert!((1..=64).contains(&d.host_address_width));
+            for drhd in d.drhds() {
+                assert!(drhd.register_base != 0 && drhd.register_base.is_multiple_of(4096));
+                assert!(drhd.register_base.checked_add(4096).is_some());
+            }
+            for rmrr in d.rmrrs() {
+                assert!(rmrr.base.is_multiple_of(4096));
+                assert!(rmrr.limit >= rmrr.base && rmrr.limit.checked_add(1).is_some());
+                assert!(rmrr.scope_count >= 1);
+            }
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    });
+
+    fuzz("ivrs", &ivrs_seed, &mut rng, |t| match acpi::parse_ivrs(t) {
+        Ok(v) => {
+            assert_eq!(t.get(..4), Some(b"IVRS".as_slice()));
+            assert!((1..=64).contains(&v.pa_size) && (1..=64).contains(&v.va_size));
+            for h in v.ivhds() {
+                assert!(h.iommu_base != 0 && h.iommu_base.is_multiple_of(16384));
+                assert!(h.iommu_base.checked_add(16384).is_some());
+                assert!((0x40..256).contains(&h.cap_offset) && h.cap_offset.is_multiple_of(4));
+            }
+            for m in v.ivmds() {
+                assert!(m.start_addr.is_multiple_of(4096));
+                assert!(m.mem_length != 0 && m.mem_length.is_multiple_of(4096));
+                assert!(m.start_addr.checked_add(m.mem_length).is_some());
+            }
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    });
+
+    fuzz("tpm2", &tpm2_seed, &mut rng, |t| match acpi::parse_tpm2(t) {
+        Ok(m) => {
+            assert_eq!(t.get(..4), Some(b"TPM2".as_slice()));
+            assert!(m.platform_class <= 1);
+            assert!((1..=13).contains(&m.start_method));
+            if let (Some(laml), Some(lasa)) = (m.log_area_min_len, m.log_area_start) {
+                assert!(laml > 0 && lasa != 0 && lasa.checked_add(u64::from(laml)).is_some());
+            }
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    });
+
+    fuzz("pptt", &pptt_seed, &mut rng, |t| match acpi::parse_pptt(t) {
+        Ok(p) => {
+            assert_eq!(t.get(..4), Some(b"PPTT".as_slice()));
+            assert!(p.processor_nodes <= 1024);
+            assert!(p.packages <= p.processor_nodes && p.leaves <= p.processor_nodes);
+            true
+        }
+        Err(e) => {
+            assert!(names_inside(e, t.len()), "{e:?}");
+            false
+        }
+    });
+}

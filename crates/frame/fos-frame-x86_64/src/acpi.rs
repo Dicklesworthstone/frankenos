@@ -11,8 +11,12 @@ use core::fmt::{self, Write};
 
 use crate::markers::{MarkerBuf, is_valid_attempt};
 pub use fos_frame_api::acpi::{
-    CpuAffinity, LISTED_NODES, MAX_DOMAINS, MAX_MEMORY_RANGES, MemoryAffinity, Nodes, Slit, Srat,
-    TableError, nodes_line, parse_slit, parse_slit_into, parse_srat, parse_srat_into,
+    CpuAffinity, Dmar, DmarDeviceScope, DmarDrhd, DmarRmrr, DmarScopeType, IvmdScope, Ivrs,
+    IvrsIvhd, IvrsIvmd, LISTED_NODES, MAX_DMAR_DRHDS, MAX_DMAR_PATH, MAX_DMAR_RMRRS,
+    MAX_DMAR_SCOPES, MAX_DOMAINS, MAX_IVRS_IVHDS, MAX_IVRS_IVMDS, MAX_MEMORY_RANGES,
+    MemoryAffinity, Nodes, PpttSummary, Slit, Srat, TableError, Tpm2, nodes_line, parse_dmar,
+    parse_dmar_into, parse_ivrs, parse_ivrs_into, parse_pptt, parse_slit, parse_slit_into,
+    parse_srat, parse_srat_into, parse_tpm2,
 };
 
 /// Logical processors listed at most: more than the 256 threads of the
@@ -374,6 +378,58 @@ pub fn discover_topology<'a>(
         _ => {}
     })?;
     Ok(topology)
+}
+
+/// IOMMU, TPM 2.0, and PPTT static tables named by the XSDT (§6.12):
+/// `None` when absent; a damaged table disables only its own facility (§6.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformSecurity {
+    pub dmar: Option<Result<Dmar, TableError>>,
+    pub ivrs: Option<Result<Ivrs, TableError>>,
+    pub tpm2: Option<Result<Tpm2, TableError>>,
+    pub pptt: Option<Result<PpttSummary, TableError>>,
+}
+
+/// Walk the RSDP and XSDT, then parse any DMAR, IVRS, TPM2, and PPTT static
+/// tables the XSDT names (§6.12). Uses the same checked walk as [`discover`],
+/// refusing wrapping physical ranges before asking the reader and isolating
+/// per-table failures (§6.14).
+pub fn discover_security<'a>(
+    rsdp: u64,
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<PlatformSecurity, AcpiError> {
+    let mut out = PlatformSecurity {
+        dmar: None,
+        ivrs: None,
+        tpm2: None,
+        pptt: None,
+    };
+    walk(rsdp, read, |signature, body| match signature {
+        b"DMAR" => match &mut out.dmar {
+            Some(slot) => *slot = Err(TableError::Repeated),
+            None => {
+                if let Ok(dmar) = out.dmar.insert(Ok(Dmar::EMPTY))
+                    && let Err(e) = body().and_then(|t| parse_dmar_into(t, dmar))
+                {
+                    out.dmar = Some(Err(e));
+                }
+            }
+        },
+        b"IVRS" => match &mut out.ivrs {
+            Some(slot) => *slot = Err(TableError::Repeated),
+            None => {
+                if let Ok(ivrs) = out.ivrs.insert(Ok(Ivrs::EMPTY))
+                    && let Err(e) = body().and_then(|t| parse_ivrs_into(t, ivrs))
+                {
+                    out.ivrs = Some(Err(e));
+                }
+            }
+        },
+        b"TPM2" => fill(&mut out.tpm2, || body().and_then(parse_tpm2)),
+        b"PPTT" => fill(&mut out.pptt, || body().and_then(parse_pptt)),
+        _ => {}
+    })?;
+    Ok(out)
 }
 
 /// The first table of a kind is parsed; a second makes the facility
