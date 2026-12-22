@@ -175,15 +175,20 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     assert_eq!(rebuilt.cut_digest, live_cut);
     assert_eq!(rebuilt.depot_roots.len(), 1);
 
-    // 4. Negative controls: unterminated trailing witness line AND single-byte tamper MUST fail closed!
+    // 4. A last line without its newline was never acknowledged. A rebuild ignores
+    // it and leaves the log as it is (`fos-zckc7.8`).
     let wpath = jail.resolve_rel("witness.log").expect("witness path");
     let raw = fs::read_to_string(&wpath).expect("read witness");
     let unterminated = raw.trim_end_matches('\n');
     fs::write(&wpath, unterminated).expect("write unterminated witness");
-    assert!(matches!(
-        HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view"),
-        Err(PlaneError::ChainTampered(_))
-    ));
+    let shorter = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")
+        .expect("rebuild without the unfinished line");
+    assert_eq!(shorter.applied_seq, live_seq - 1);
+    assert_eq!(
+        fs::read_to_string(&wpath).expect("read again"),
+        unterminated
+    );
+    // Negative controls: single-byte tamper MUST fail closed!
     let bad = raw.replacen("root-1", "root-9", 1);
     let mut f = OpenOptions::new()
         .write(true)
@@ -5255,8 +5260,10 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
         let mut run = |command: &[&str], flags: &[&str]| {
             let reply = shared.cli(command, flags);
             assert_eq!(verdict(&reply), "ok", "{command:?} {flags:?}: {reply:?}");
-            let seq = reply.get("data").unwrap().get("witness_seq").unwrap();
-            from_commands.push(seq.as_u64().unwrap());
+            let data = reply.get("data").unwrap();
+            // An undo can write several records and names the last one.
+            let seq = data.get("witness_seq").or(data.get("witness_head_seq"));
+            from_commands.push(seq.unwrap().as_u64().unwrap());
         };
         let bob = ["--agent", "bob", "--path", "b"];
         let path = format!("{round}.txt");
