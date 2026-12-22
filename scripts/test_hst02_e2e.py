@@ -935,7 +935,7 @@ def certificates_across_kills(binary, root, seed, steps):
         path = plane.workspace / name
         return path.read_text() if path.exists() else None
 
-    def edit(n, who, name):
+    def edit(n, who, name, payload, target_withheld=False):
         """Change a file, and kill the server in turn when the log says that this began, when the disk shows the
         change, and after the reply. The first server is stopped before it can read the request, so one kill
         surely comes before a change. The others race with it."""
@@ -943,20 +943,31 @@ def certificates_across_kills(binary, root, seed, steps):
 
         def send():
             try:
-                answer.append(plane.raw(who, f"c{n}", "workspace.edit", path=name, content=f"{n}"))
+                answer.append(plane.raw(who, f"c{n}", "workspace.edit", path=name, content=payload))
             except OSError:
                 pass
+
+        def intent_logged(offset):
+            if log.stat().st_size <= offset:
+                return False
+            with open(log, "rb") as stream:
+                stream.seek(offset)
+                return b'"OpIntent"' in stream.read()
 
         if n == 0:
             plane.servers[-1].send_signal(signal.SIGSTOP)
         size = log.stat().st_size
-        came = (lambda: log.stat().st_size > size, lambda: content(name) == f"{n}", lambda: bool(answer))[n % 3]
+        came = (
+            lambda: intent_logged(size),
+            lambda: content(name) == payload,
+            lambda: bool(answer),
+        )[n % 3]
         client = threading.Thread(target=send)
         client.start()
         deadline = time.monotonic() + 30
         while n and not came() and client.is_alive() and time.monotonic() < deadline:
             pass
-        if n % 3 == 0:
+        if n % 3 == 0 and not target_withheld:
             time.sleep(rng.choice((0, 0, 0.001, 0.005)))
         plane.kill()
         client.join(60)
@@ -974,16 +985,19 @@ def certificates_across_kills(binary, root, seed, steps):
         token = plane.request("op", "service", "service.start", name="svc")["data"]["active_token"]
         wrong = []
         for n in range(3 * CERTIFICATES):
-            if n >= CERTIFICATES and seen["on the disk without a reply"]:
+            if n >= CERTIFICATES and seen["on the disk without a reply"] and seen["Withheld"]:
                 break
-            who, name = rng.choice(files)
+            target_withheld = n > 0 and n % 3 == 0 and not seen["Withheld"]
+            pool = [f for f in files if f not in acknowledged] if target_withheld else files
+            who, name = rng.choice(pool or files)
+            payload = f"{n}\n" + ("x" * 262_144) if target_withheld else f"{n}"
             seen["edits"] += 1
             tried.add((who, name))
-            done = edit(n, who, name)
-            written = content(name) == f"{n}"
+            done = edit(n, who, name, payload, target_withheld=target_withheld)
+            written = content(name) == payload
             if not check(f"starts again {n}", plane.serve().get("ok")):
                 return
-            if written or content(name) == f"{n}":
+            if written or content(name) == payload:
                 on_disk.add((who, name))
                 seen["on the disk without a reply"] += not done
             if done:
@@ -1578,7 +1592,11 @@ def full_volume(binary, volume, workspace, steps):
         recorded = {op.split(":")[1] for op in ops if op.startswith("log.cut:")}
         check("the cuts are recorded", recorded >= set(torn), sorted(recorded))
 
-        # Without room for one more name there are no sockets.
+        # Without room for one more name there are no sockets. Remove stale sockets
+        # left by SIGKILL before exhausting inodes, otherwise unlinking them on
+        # startup frees the exact two tmpfs inodes needed to bind fresh sockets.
+        for stale in ("nerve.sock", "mcp.sock", ".s/s"):
+            (profile / stale).unlink(missing_ok=True)
         fill(volume)
         names = []
         try:
