@@ -16,7 +16,7 @@
 #![forbid(unsafe_code)]
 
 use crate::agent_plane::{BudgetError, BudgetLedger};
-use crate::atlas::HostedAtlas;
+use crate::atlas::{HostedAtlas, LeaseTable, workspace_path};
 use crate::bus::host_os_name;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::json::JsonValue;
@@ -250,88 +250,32 @@ impl WorkspaceJail {
     /// Normalize and confine a workspace-relative path, rejecting absolute paths,
     /// `..` traversal, NUL/backslash bytes, and any symlink escape (including dangling symlinks).
     pub fn resolve_rel(&self, rel: &str) -> Result<(String, PathBuf), WorkflowError> {
-        if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
-            return Err(WorkflowError::new(
+        let refused = |why: String| {
+            WorkflowError::new(
                 "WORKSPACE_ESCAPE_REFUSED",
-                format!("invalid workspace path `{rel}`"),
+                why,
                 JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-            ));
-        }
-        let p = Path::new(rel);
-        if p.is_absolute() {
-            return Err(WorkflowError::new(
-                "WORKSPACE_ESCAPE_REFUSED",
-                format!("absolute path refused inside workspace: `{rel}`"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-            ));
-        }
-        let mut norm_parts: Vec<String> = Vec::new();
+            )
+        };
+        let norm_path = workspace_path(rel).map_err(|why| refused(format!("{why}: `{rel}`")))?;
         let mut cur = self.root.clone();
-        for comp in p.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    let seg_str = seg.to_str().ok_or_else(|| {
-                        WorkflowError::new(
-                            "WORKSPACE_ESCAPE_REFUSED",
-                            "non-utf8 path segment refused",
-                            JsonValue::Null,
-                        )
-                    })?;
-                    if seg_str.starts_with(".fos-tmp-") {
-                        return Err(WorkflowError::new(
-                            "WORKSPACE_ESCAPE_REFUSED",
-                            "reserved temporary staging prefix refused",
-                            JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-                        ));
-                    }
-                    cur.push(seg_str);
-                    if let Ok(meta) = fs::symlink_metadata(&cur)
-                        && meta.file_type().is_symlink()
-                    {
-                        let target = fs::canonicalize(&cur).map_err(|_| {
-                            WorkflowError::new(
-                                "WORKSPACE_ESCAPE_REFUSED",
-                                format!("dangling symlink refused: {}", cur.display()),
-                                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-                            )
-                        })?;
-                        if !target.starts_with(&self.root) {
-                            return Err(WorkflowError::new(
-                                "WORKSPACE_ESCAPE_REFUSED",
-                                format!(
-                                    "symlink escape refused: {} -> {}",
-                                    cur.display(),
-                                    target.display()
-                                ),
-                                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-                            ));
-                        }
-                        return Err(WorkflowError::new(
-                            "WORKSPACE_ESCAPE_REFUSED",
-                            format!("symlink target mutation refused: {}", cur.display()),
-                            JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-                        ));
-                    }
-                    norm_parts.push(seg_str.to_string());
-                }
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(WorkflowError::new(
-                        "WORKSPACE_ESCAPE_REFUSED",
-                        format!("workspace escape component refused: `{rel}`"),
-                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-                    ));
-                }
+        for part in norm_path.split('/') {
+            cur.push(part);
+            if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                let target = fs::canonicalize(&cur)
+                    .map_err(|_| refused(format!("dangling symlink refused: {}", cur.display())))?;
+                return Err(refused(if target.starts_with(&self.root) {
+                    format!("symlink target mutation refused: {}", cur.display())
+                } else {
+                    format!(
+                        "symlink escape refused: {} -> {}",
+                        cur.display(),
+                        target.display()
+                    )
+                }));
             }
         }
-        if norm_parts.is_empty() || !cur.starts_with(&self.root) {
-            return Err(WorkflowError::new(
-                "WORKSPACE_ESCAPE_REFUSED",
-                format!("workspace path resolved outside root: `{rel}`"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-            ));
-        }
-        Ok((norm_parts.join("/"), cur))
+        Ok((norm_path, cur))
     }
 
     /// Return deterministic `rel_path -> blake3_hex(bytes)` for every regular file under root.
@@ -409,16 +353,6 @@ impl WorkspaceJail {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveLease {
-    pub path: String,
-    pub lease_id: String,
-    pub holder: String,
-    pub fence_token: u64,
-    pub reason: String,
-    pub acquired_seq: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -596,9 +530,7 @@ pub struct WorkspaceProjection {
     pub root_budget: Option<BudgetLedger>,
     pub child_budgets: BTreeMap<String, BudgetLedger>,
     pub registered_agents: BTreeSet<String>,
-    pub active_leases: BTreeMap<String, ActiveLease>,
-    pub next_lease_seq: u64,
-    pub next_fence_token: u64,
+    pub active_leases: LeaseTable,
     pub lease_conflicts: u64,
     pub edits: Vec<CommittedEdit>,
     edit_decisions: BTreeMap<String, EditDecision>,
@@ -620,9 +552,7 @@ impl WorkspaceProjection {
             root_budget: None,
             child_budgets: BTreeMap::new(),
             registered_agents: BTreeSet::new(),
-            active_leases: BTreeMap::new(),
-            next_lease_seq: 1,
-            next_fence_token: 1,
+            active_leases: LeaseTable::default(),
             lease_conflicts: 0,
             edits: Vec::new(),
             edit_decisions: BTreeMap::new(),
@@ -637,6 +567,8 @@ impl WorkspaceProjection {
 
         let mut intents = BTreeMap::new();
         for rec in records {
+            let leases = proj.active_leases.apply(rec);
+            leases.map_err(WorkflowError::from_plane)?;
             match rec.kind {
                 WitnessKind::OpIntent
                     if rec.payload.get("method").and_then(JsonValue::as_str)
@@ -656,30 +588,6 @@ impl WorkspaceProjection {
                 WitnessKind::SessionRegister => {
                     proj.registered_agents.insert(rec.principal.clone());
                 }
-                WitnessKind::LeaseAcquire => {
-                    let path = req_field_str(&rec.payload, "path")?;
-                    let lease_id = req_field_str(&rec.payload, "lease_id")?;
-                    let fence_token = req_field_u64(&rec.payload, "fence_token")?;
-                    let reason = rec
-                        .payload
-                        .get("reason")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    proj.next_lease_seq = proj.next_lease_seq.saturating_add(1);
-                    proj.next_fence_token = proj.next_fence_token.max(fence_token.saturating_add(1));
-                    proj.active_leases.insert(
-                        path.clone(),
-                        ActiveLease {
-                            path,
-                            lease_id,
-                            holder: rec.principal.clone(),
-                            fence_token,
-                            reason,
-                            acquired_seq: rec.seq,
-                        },
-                    );
-                }
                 WitnessKind::LeaseConflict => {
                     proj.lease_conflicts = proj.lease_conflicts.saturating_add(1);
                 }
@@ -690,10 +598,6 @@ impl WorkspaceProjection {
                         .and_then(JsonValue::as_str)
                         .unwrap_or("");
                     match event {
-                        "lease.release" => {
-                            let path = req_field_str(&rec.payload, "path")?;
-                            proj.active_leases.remove(&path);
-                        }
                         "edit.refused"
                             if rec.payload.get("reason").and_then(JsonValue::as_str)
                                 == Some("EXFIL_REFUSED") =>
@@ -1860,8 +1764,8 @@ fn acquire_in(
         ));
     }
 
-    let lease_id = format!("lease-{}", proj.next_lease_seq);
-    let fence_token = proj.next_fence_token;
+    let numbers = proj.active_leases.next_numbers();
+    let (lease_id, fence_token) = numbers.map_err(WorkflowError::from_plane)?;
     let op_id = format!("op-lease-acq-{}", witness.head_seq() + 1);
     witness
         .append(
