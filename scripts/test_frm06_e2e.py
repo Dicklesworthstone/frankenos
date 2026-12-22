@@ -72,6 +72,9 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-dan-neg-duplicate-masked-irq",
     "fos-dan-neg-not-deferred-while-masked",
     "fos-qhr-neg-missing-timer-marker",
+    "fos-5530c-x86-deadlines-live",
+    "fos-5530c-aarch64-deadlines-live",
+    "fos-5530c-neg-altered-deadlines",
     "fos-qhr-neg-missing-efi-did-not-run",
 )
 
@@ -197,6 +200,61 @@ def validate_timer_trace(
         return False, "InsufficientWorkerTicks", obs
 
     return True, "ok", obs
+
+
+# What Frame arms at boot (`BOOT_DELAYS_NS`), and how early in ppm an interrupt
+# may come (`OQ-TIME-01`). An early interrupt must not wake anybody.
+DEADLINES_NS = (6_000_000, 2_000_000, 4_000_000)
+MAX_EARLY_PPM = 5_000
+DEADLINE_LINE = re.compile(
+    r"FOS_TIMER:deadlines arch=(\S+) attempt=(\S+) source=(\w+) "
+    r"wakes=(\d+:\d+:\d+(?:,\d+:\d+:\d+)*) irqs=(\d+) early_ppm=(\d+) ok"
+)
+
+
+def judge_deadlines(arch: str, attempt: str, serial_text: str) -> tuple[str, dict[str, object]]:
+    """Judge the times at which a guest's real timer woke its three deadlines."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.lstrip().startswith("FOS_TIMER:")]
+    obs: dict[str, object] = {"line": lines}
+    if len(lines) != 1:
+        return "DeadlineLineCount", obs
+    match = DEADLINE_LINE.fullmatch(lines[0])
+    if match is None:
+        return "DeadlinesRefused", obs
+    source = {"x86_64": "X86CalibratedLapicAcpiPm", "aarch64": "Arm64GenericTimer"}.get(arch)
+    if match.group(1, 2, 3) != (arch, attempt, source):
+        return "ForeignDeadlines", obs
+    wakes = [tuple(int(n) for n in wake.split(":")) for wake in match[4].split(",")]
+    if sorted((ident, due) for ident, due, _ in wakes) != list(enumerate(DEADLINES_NS)):
+        return "WrongDeadlines", obs
+    if any(at < due for _, due, at in wakes):
+        return "EarlyWake", obs
+    if wakes != sorted(wakes, key=lambda wake: wake[1]) or wakes != sorted(wakes, key=lambda wake: wake[2]):
+        return "WakesOutOfOrder", obs
+    if int(match[5]) < 1 or int(match[6]) > MAX_EARLY_PPM:
+        return "EarlyInterrupt", obs
+    obs["late_ns"] = {ident: at - due for ident, due, at in wakes}
+    return "ok", obs
+
+
+def altered_deadlines(serial_text: str) -> dict[str, str]:
+    """The same capture with one thing wrong, by the reason that must refuse it."""
+    line = next((ln for ln in serial_text.splitlines() if ln.startswith("FOS_TIMER:")), "")
+    match = DEADLINE_LINE.fullmatch(line.strip())
+    if match is None:
+        return {}
+    first, second, third = match[4].split(",")
+    ident, due, _ = second.split(":")
+    altered = {
+        "EarlyWake": line.replace(second, f"{ident}:{due}:{int(due) - 1}"),
+        "WakesOutOfOrder": line.replace(match[4], ",".join((second, first, third))),
+        "WrongDeadlines": line.replace(f",{third}", ""),
+        "EarlyInterrupt": line.replace(f"early_ppm={match[6]} ", f"early_ppm={MAX_EARLY_PPM + 1} "),
+        "DeadlinesRefused": line.replace(" ok", " fail"),
+        "ForeignDeadlines": line.replace(f"attempt={match[2]} ", "attempt=another "),
+        "DeadlineLineCount": "",
+    }
+    return {reason: serial_text.replace(line, new, 1) for reason, new in altered.items()}
 
 
 def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
@@ -864,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
             step += 1
 
             # 4 & 5. Fresh teardown + repeat runs on BOTH ISAs (`fos-qhr`)
+            boots = {"x86_64": [(att_x86_masked, serial_x86_masked)], "aarch64": [(att_arm, serial_arm)]}
             for arch, efi_path, case_name, cpu_ovr, exp_td, reg_cls in (
                 (
                     "x86_64",
@@ -887,6 +946,7 @@ def main(argv: list[str] | None = None) -> int:
                 rc, serial_rep, img_sha, efi_sha, _ = boot_qemu_capture_serial(
                     work_dir, arch, efi_path, att_rep, cpu_override=cpu_ovr, timeout_sec=args.timeout
                 )
+                boots[arch].append((att_rep, serial_rep))
                 ok, reason, obs = validate_timer_trace(
                     arch, att_rep, serial_rep, expected_tsc_deadline=exp_td
                 )
@@ -990,6 +1050,61 @@ def main(argv: list[str] | None = None) -> int:
                         "first_mismatch": None if matched else f"expected {expected_reason}, got valid={ok_trace} reason={reason}",
                         "status": "passed" if matched else "failed",
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            # Every boot above armed three deadlines out of order on its real timer (`fos-5530c`).
+            deadline_cases: list[tuple[str, str, str, dict[str, object], dict[str, object]]] = []
+            for case_name, arch in (
+                ("fos-5530c-x86-deadlines-live", "x86_64"),
+                ("fos-5530c-aarch64-deadlines-live", "aarch64"),
+            ):
+                verdicts = {att: judge_deadlines(arch, att, text) for att, text in boots[arch]}
+                deadline_cases.append(
+                    (
+                        case_name, arch, "Native",
+                        {att: "ok" for att in verdicts},
+                        {att: reason for att, (reason, _) in verdicts.items()},
+                    )
+                )
+                for att, (_, obs) in verdicts.items():
+                    print(f"{case_name} {att}: {obs}", file=sys.stderr)
+            wrong = {
+                f"{arch}:{expected}": (expected, judge_deadlines(arch, boots[arch][0][0], text)[0])
+                for arch in boots
+                for expected, text in altered_deadlines(boots[arch][0][1]).items()
+            }
+            deadline_cases.append(
+                (
+                    "fos-5530c-neg-altered-deadlines", "x86_64+aarch64", "Static",
+                    {"altered": 14, **{name: expected for name, (expected, _) in wrong.items()}},
+                    {"altered": len(wrong), **{name: got for name, (_, got) in wrong.items()}},
+                )
+            )
+            for case_name, arch, embedding, expected, observed in deadline_cases:
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": f"{run_id}-deadlines",
+                        "case": case_name,
+                        "unit": "fos-5530c",
+                        "step": step,
+                        "embedding": embedding,
+                        "isa": arch,
+                        "cpu_feature_mask": "one-shot-deadlines",
+                        "granule": 4096,
+                        "boot_id": ",".join(att for att, _ in boots.get(arch, [])) or "none",
+                        "fixture_digest": sha256_bytes(
+                            "".join(text for att_text in boots.values() for _, text in att_text).encode("utf-8")
+                        ),
+                        "expected": expected,
+                        "observed": observed,
+                        "first_mismatch": None if expected == observed else f"expected {expected}, got {observed}",
+                        "status": "passed" if expected == observed else "failed",
+                        "elapsed_ms": 0,
                         "replay_cmd": replay_base,
                         "tree": tree,
                     }

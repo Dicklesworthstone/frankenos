@@ -12,6 +12,7 @@ Embedding: Hosted (never claims Simulated or Native kernel enforcement).
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -36,6 +38,8 @@ NEGATIVE_FAULTS = (
     "foreign-replay",
 )
 SHARED_OPS = 8  # operations of each client on the shared profile
+CRASHES = 10  # kills of the served plane, two for each log
+LOGS = ("witness.log", "secrets-witness.log", "identity-witness.log", "depot/pin_wal.log", "depot/roots.log")
 
 
 def host_os():
@@ -59,6 +63,55 @@ def run_cmd(cmd, timeout=60):
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip(), elapsed_ms
 
 
+def code(reply):
+    return "ok" if reply.get("ok") else reply["error"]["code"]
+
+
+class Plane:
+    """One profile and workspace, with the servers started for them."""
+
+    def __init__(self, binary, profile, workspace):
+        self.binary, self.profile, self.servers = str(binary), profile, []
+        self.bound = ["--profile", str(profile), "--workspace", str(workspace)]
+
+    def command(self, *words):
+        out = subprocess.run([self.binary, *words[:1], *words[1], *self.bound, *words[2:]],
+                             capture_output=True, text=True, timeout=60, check=False).stdout
+        return json.loads(out)
+
+    def serve(self):
+        proc = subprocess.Popen([self.binary, "workspace-serve", *self.bound, "--timeout-secs", "120"],
+                                stdout=subprocess.PIPE, text=True)
+        self.servers.append(proc)
+        return json.loads(proc.stdout.readline())
+
+    def request(self, who, op, method, **fields):
+        frame = {"request_id": op, "surface": "fos", "principal": who, "tool_participating": True,
+                 "op_id": op, "method": method, "args": fields}
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(60)
+            conn.connect(str(self.profile / "nerve.sock"))
+            conn.sendall(json.dumps(frame).encode() + b"\n")
+            with conn.makefile("rb") as stream:
+                return json.loads(stream.readline())
+
+    def kill(self):
+        for proc in self.servers:
+            proc.kill()
+            proc.wait()
+
+    def close(self):
+        self.kill()
+        for proc in self.servers:
+            proc.stdout.close()
+
+    def chain(self, log="witness.log"):
+        """The records of a log, and the places where its chain is broken."""
+        records = [json.loads(line) for line in (self.profile / log).read_text().splitlines()]
+        return records, [n for n, r in enumerate(records) if r["seq"] != n + 1
+                         or (n and r["prev_hash"] != records[n - 1]["record_hash"])]
+
+
 def shared_profile(binary, root, seed, steps):
     """One server, three clients that run commands and two that use its socket (fos-zckc7.10).
 
@@ -68,36 +121,12 @@ def shared_profile(binary, root, seed, steps):
     workspace.mkdir()
     for name in ("ann", "eve", "bob"):
         (workspace / name).write_text("initial")
-    bound = ["--profile", str(profile), "--workspace", str(workspace)]
-    servers = []
+    plane = Plane(binary, profile, workspace)
+    bound, command, serve, request = plane.bound, plane.command, plane.serve, plane.request
 
     def check(step, passed, detail=None):
         steps.append((step, bool(passed), detail))
         return bool(passed)
-
-    def command(*words):
-        out = subprocess.run([str(binary), *words[:1], *words[1], *bound, *words[2:]],
-                             capture_output=True, text=True, timeout=60, check=False).stdout
-        return json.loads(out)
-
-    def serve():
-        proc = subprocess.Popen([str(binary), "workspace-serve", *bound, "--timeout-secs", "120"],
-                                stdout=subprocess.PIPE, text=True)
-        servers.append(proc)
-        return json.loads(proc.stdout.readline())
-
-    def request(who, op, method, **fields):
-        frame = {"request_id": op, "surface": "fos", "principal": who, "tool_participating": True,
-                 "op_id": op, "method": method, "args": fields}
-        with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(60)
-            conn.connect(str(profile / "nerve.sock"))
-            conn.sendall(json.dumps(frame).encode() + b"\n")
-            with conn.makefile("rb") as stream:
-                return json.loads(stream.readline())
-
-    def code(reply):
-        return "ok" if reply.get("ok") else reply["error"]["code"]
 
     def commands(who, words_for):
         for n in range(SHARED_OPS):
@@ -166,9 +195,7 @@ def shared_profile(binary, root, seed, steps):
 
         second = command("workspace-serve", [], "--timeout-secs", "1")
         check("second server refused", code(second) == "SERVER_RUNNING", second)
-        records = [json.loads(line) for line in (profile / "witness.log").read_text().splitlines()]
-        broken = [n for n, r in enumerate(records) if r["seq"] != n + 1
-                  or (n and r["prev_hash"] != records[n - 1]["record_hash"])]
+        records, broken = plane.chain()
         check("one unbroken log", not broken, broken[:1])
         lies, numbers = [], []
         for who, expected, reply in replies:
@@ -181,11 +208,10 @@ def shared_profile(binary, root, seed, steps):
                 right = 0 < seq <= len(records) and who in (None, records[seq - 1]["principal"])
                 lies += [] if right else [(who, seq)]
         check("every reply is in the log", not lies and len(set(numbers)) == len(numbers), lies[:3])
-        edits = [r for r in records if r["principal"] == "ann" and r["kind"] == "OpCommit"]
+        edits = [r for r in records if r["principal"] == "ann" and r["kind"] == "OpCommit"
+                 and r["payload"]["method"] == "workspace.edit"]
         check("no edit without a reply", len(edits) == SHARED_OPS, len(edits))
-        for proc in servers:
-            proc.kill()
-            proc.wait()
+        plane.kill()
         reply = serve()
         check("starts again", reply.get("ok"), reply)
         check("answers again", code(request("dan", "last", "atlas.query")) == "ok")
@@ -193,10 +219,220 @@ def shared_profile(binary, root, seed, steps):
             "records": len(records), "busy": [busy for _, busy in results],
             "edits_acknowledged": finished, "edits_started": SHARED_OPS}))
     finally:
-        for proc in servers:
-            proc.kill()
-            proc.wait()
-            proc.stdout.close()
+        plane.close()
+
+
+def crashed_profile(binary, root, seed, steps):
+    """Kill the served plane during appends, and leave a line unfinished in each log (fos-zckc7.8)."""
+    rng = random.Random(f"{seed}-crash")
+    (root / "cw").mkdir()
+    plane = Plane(binary, root / "cp", root / "cw")
+    request, profile = plane.request, plane.profile
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        kept, planted, reported, answered = {}, [], [], 0
+        for n in range(CRASHES + 1):
+            reply = plane.serve()
+            if not check(f"start {n}", reply.get("ok"), reply):
+                return
+            logs = request("op", f"status-{n}", "plane.doctor")["data"]["logs"]
+            cuts = [(c["log"], c["offset"], c["bytes"], c["copied"]) for c in logs["cut_lines"]]
+            reported += cuts
+            missing = [p for p in planted[-1:] if p not in cuts]
+            check(f"cut reported {n}", not missing and not logs["not_writable"], (missing, logs))
+            if n == CRASHES:
+                break
+            if n == 0:
+                answers = [request("op", "unlock", "secret.unlock", passphrase="frankenos-operator-unlock"),
+                           request("op", "add", "secret.add", secret_id="key", value=f"value-{seed}"),
+                           request("op", "enroll", "identity.enroll", enrollment_id="e", login_key_id="l",
+                                   login_fp="f1", approval_key_id="a", approval_fp="f2",
+                                   recovery_key_id="r", recovery_fp="f3")]
+                check("private logs written", all(a.get("ok") for a in answers), answers)
+            timer = threading.Timer(rng.uniform(0.02, 0.3), plane.servers[-1].kill)
+            timer.start()
+            for i in range(100_000):
+                op = f"c{n}-{i}"
+                method, fields = (("depot.publish", {"root_name": op, "content": op}) if i % 3 == 0
+                                  else ("session.register", {}))
+                try:
+                    reply = request("dan", op, method, **fields)
+                except (OSError, ValueError):
+                    break  # Killed. Nobody knows whether this one is recorded.
+                answered += 1
+                kept[op] = code(reply)
+            timer.join()
+            plane.kill()
+            # Kills hit a write call too seldom, so finish what one would leave behind.
+            log = LOGS[n % len(LOGS)]
+            whole = (profile / log).read_bytes()
+            whole = whole[:whole.rindex(b"\n") + 1]
+            line = whole[whole.rindex(b"\n", 0, -1) + 1:]
+            torn = line[:rng.randrange(1, len(line))]
+            (profile / log).write_bytes(whole + torn)
+            planted.append((log, len(whole), len(torn), True))
+            (profile / f".s{n + 1}").mkdir(exist_ok=True)
+        refused = {op: c for op, c in kept.items() if c != "ok"}
+        check("requests answered", not refused and answered >= CRASHES, (answered, refused))
+
+        # A command dies in the middle of its line while the server waits for the profile.
+        script = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY); "
+                  "fcntl.flock(fd, fcntl.LOCK_EX); log = open(sys.argv[1] + '/witness.log', 'ab', 0); "
+                  "log.write(b'{\"half'); print('writing', flush=True); time.sleep(60)")
+        writer = subprocess.Popen([sys.executable, "-IBc", script, str(profile)], stdout=subprocess.PIPE)
+        writer.stdout.readline()
+        busy = code(request("dan", "during", "session.register"))
+        writer.kill()
+        writer.wait()
+        writer.stdout.close()
+        after = code(request("dan", "after", "session.register"))
+        check("goes on after a dead writer", (busy, after) == ("WORKSPACE_BUSY", "ok"), (busy, after))
+        kept["after"] = after
+        plane.kill()
+
+        found, broken = {}, {}
+        for log in LOGS[:3]:
+            found[log], broken[log] = plane.chain(log)
+        check("unbroken logs", not any(broken.values()) and all(found.values()), broken)
+        ops = {r["op_id"] for r in found["witness.log"]}
+        roots = (profile / "depot/roots.log").read_text()
+        lost = [op for op in kept if op not in ops or (op[0] == "c" and int(op.split("-")[1]) % 3 == 0
+                                                         and f"\t{op}\t" not in roots)]
+        check("every answered change is there", not lost, lost[:3])
+        silent = [p for p in planted if not any(op.startswith(f"log.cut:{p[0]}:{p[1]}:") for op in ops)]
+        check("every cut is recorded", not silent, silent[:3])
+        steps.append(("counts", True, {"kills": CRASHES, "answered": answered, "records": len(ops),
+                                       "cut": len(reported), "planted": len(planted)}))
+    finally:
+        plane.close()
+
+
+def fill(directory, name="fill"):
+    """Take all free space in `directory`, to the last byte."""
+    with open(directory / name, "ab", buffering=0) as stream:
+        for size in (1 << 16, 1 << 12, 1 << 8, 1):
+            while True:
+                try:
+                    stream.write(bytes(size))
+                except OSError as e:
+                    if e.errno != errno.ENOSPC:
+                        raise
+                    break
+
+
+def full_volume(binary, volume, workspace, steps):
+    """The plane on a small volume that is full, and on which space is made again (fos-zckc7.8)."""
+    plane = Plane(binary, volume / "p", workspace)
+    request, profile = plane.request, plane.profile
+    replies = {}
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def change(op, method="session.register"):
+        replies[op] = reply = request("dan", op, method, root_name=op, content=op)
+        return code(reply)
+
+    def logs():
+        return request("op", "status", "plane.doctor")["data"]["logs"]
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        plane.serve()
+        before = [change("s1"), change("d1", "depot.publish")]
+        check("works with space", before == ["ok", "ok"], before)
+        plane.kill()
+        torn = {"witness.log": b'{"half', "depot/pin_wal.log": b"TRANS"}
+        for log, unfinished in torn.items():
+            with open(profile / log, "ab") as stream:
+                stream.write(unfinished)
+        fill(volume)
+        reply = plane.serve()
+        if not check("starts on a full volume", reply.get("ok"), reply):
+            return
+        status = logs()
+        check("status shows the cuts and what is refused",
+              {c["log"] for c in status["cut_lines"]} == set(torn) and status["not_writable"], status)
+        check("reads", code(request("dan", "q", "atlas.query")) == "ok")
+        codes = [change(f"f{n}", ("session.register", "depot.publish")[n % 2]) for n in range(60)]
+        check("refuses changes", set(codes[-10:]).isdisjoint({"ok", "RECORDED_VIEW_NOT_UPDATED"}), codes)
+        check("still reads", code(request("dan", "q", "atlas.query")) == "ok")
+        os.truncate(volume / "fill", 0)
+        codes = [change("s2"), change("d2", "depot.publish")]
+        check("changes work again without a restart", codes == ["ok", "ok"], codes)
+        status = logs()
+        check("nothing is refused any more", not status["not_writable"], status)
+        plane.kill()
+        records, broken = plane.chain()
+        ops = [r["op_id"] for r in records]
+        wrong = [op for op, reply in replies.items()
+                 if (code(reply) in ("ok", "RECORDED_VIEW_NOT_UPDATED")) != (op in ops)]
+        check("every reply is true", not wrong and not broken, (wrong[:3], broken[:3]))
+        recorded = {op.split(":")[1] for op in ops if op.startswith("log.cut:")}
+        check("the cuts are recorded", recorded >= set(torn), sorted(recorded))
+
+        # Without room for one more name there are no sockets.
+        fill(volume)
+        names = []
+        try:
+            for n in range(100_000):
+                names.append(volume / f"name{n}")
+                names[-1].touch(exist_ok=False)
+        except OSError as e:
+            names.pop()
+            check("no room for a name", e.errno == errno.ENOSPC, repr(e))
+        reply = plane.serve()
+        message = reply.get("error", {}).get("message", "")
+        check("says that it cannot create its sockets", not reply.get("ok") and "sock" in message, reply)
+        plane.kill()
+        for name in names:
+            name.unlink()
+        os.truncate(volume / "fill", 0)
+        reply = plane.serve()
+        check("starts once there is space", reply.get("ok") and change("s3") == "ok", reply)
+        steps.append(("counts", True, {"replies": len(replies), "records": len(records),
+                                       "names": len(names)}))
+    finally:
+        plane.close()
+
+
+def on_small_volume(binary, root, seed, steps):
+    """Run full_volume on a volume of 4 MiB that only this run uses. Nobody needs to be root."""
+    volume, workspace = root / "v", root / "vw"
+    volume.mkdir()
+    workspace.mkdir()
+    script = [sys.executable, "-B", str(Path(__file__).resolve()), "--bin", str(binary),
+              "--seed", str(seed), "--full-volume", str(volume), "--full-workspace", str(workspace)]
+    image = root / "v.dmg"
+    if host_os() == "macos":
+        mount = [["hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "fos-e2e", str(image)],
+                 ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(volume), str(image)]]
+        inside, after = script, [["hdiutil", "detach", "-quiet", str(volume)]]
+    else:
+        # The mount is private to this command and ends with it.
+        own = ["unshare", "--mount"] if os.geteuid() == 0 else ["unshare", "--user", "--map-root-user", "--mount"]
+        inside = [*own, "sh", "-ec", 'mount -t tmpfs -o size=4m,nr_inodes=400 fos-e2e "$0"; exec "$@"',
+                  str(volume), *script]
+        mount, after = [], []
+    try:
+        for command in mount:
+            subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+        run = subprocess.run(inside, check=False, capture_output=True, text=True, timeout=120)
+        found = [json.loads(line) for line in run.stdout.splitlines()]
+        if not found:
+            raise OSError(f"no small volume: {run.returncode} {run.stderr[-300:]}")
+        steps += [tuple(row) for row in found]
+    except (OSError, subprocess.CalledProcessError) as e:
+        steps.append(("small volume", None, f"{e} {getattr(e, 'stderr', '')}"))
+    finally:
+        for command in after:
+            subprocess.run(command, check=False, capture_output=True, timeout=60)
 
 
 def main():
@@ -204,12 +440,23 @@ def main():
     parser.add_argument("--bin", required=True, help="Path to compiled hosted-plane binary")
     parser.add_argument("--seed", type=int, default=time.time_ns() % 1_000_000,
                         help="Seed of the shared-profile clients")
+    parser.add_argument("--full-volume", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--full-workspace", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     binary = Path(args.bin).resolve()
     if not binary.is_file():
         print(json.dumps({"result": "did_not_run", "reason": f"missing binary: {binary}"}))
         return 2
+    if args.full_volume:
+        steps = []
+        try:
+            full_volume(binary, args.full_volume, args.full_workspace, steps)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            steps.append(("full volume stopped", False, repr(e)))
+        for step in steps:
+            print(json.dumps(step))
+        return 0
 
     run_id = str(uuid.uuid4())
     os_name = host_os()
@@ -366,20 +613,25 @@ def main():
                 )
                 stream.write(json.dumps(neg_ev) + "\n")
 
-            shared_steps = []
-            try:
-                shared_profile(binary, root, args.seed, shared_steps)
-            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
-                shared_steps.append(("shared profile stopped", False, repr(e)))
-            for step, passed, detail in shared_steps:
-                expected_total += 1
-                passed_total += passed
-                failed_total += not passed
-                if not passed:
-                    all_ok = False
-                    first_divergence = first_divergence or f"fos-zckc7.10:{step}: {detail}"[:600]
-                stream.write(json.dumps({"case": "fos-zckc7.10", "step_name": step, "passed": passed,
-                                         "observed": detail, "replay_cmd": replay_cmd}) + "\n")
+            counts = {}
+            for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.8", crashed_profile),
+                                   ("fos-zckc7.8", on_small_volume)):
+                steps = []
+                try:
+                    scenario(binary, root, args.seed, steps)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+                    steps.append((f"{scenario.__name__} stopped", False, repr(e)))
+                counts[scenario.__name__] = steps[-1][2] if steps else None
+                for step, passed, detail in steps:
+                    expected_total += 1
+                    passed_total += passed is True
+                    failed_total += passed is False
+                    unrun_total += passed is None
+                    if not passed:
+                        all_ok = False
+                        first_divergence = first_divergence or f"{case}:{step}: {detail}"[:600]
+                    stream.write(json.dumps({"case": case, "step_name": step, "passed": passed,
+                                             "observed": detail, "replay_cmd": replay_cmd}) + "\n")
 
             verdict = "passed" if (all_ok and expected_total > 0 and failed_total == 0 and unrun_total == 0) else (
                 "failed" if failed_total > 0 else "did_not_run"
@@ -390,7 +642,7 @@ def main():
                 "source_tree": os.getenv("FOS_SOURCE_TREE", "unbound"),
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "seed": args.seed,
-                "shared_profile": shared_steps[-1][2] if shared_steps else None,
+                **counts,
                 "os": os_name,
                 "embedding": "Hosted",
                 "adapter": "unix-domain-socket",
