@@ -5693,14 +5693,14 @@ fn fos_zpsb_arm_each_processor_finds_its_own_redistributor() {
         &[(0, 0), (1 << 8, 1), (0, 0x0200_0105), (LAST, 3), (0, 4)],
     );
     for (affinity, frame) in [(0, 0), (1, 1), (0x0200_0105, 2), (3, 3)] {
-        let found = redistributor(FIRST, affinity, &v3);
+        let found = redistributor(FIRST, affinity, v3);
         assert_eq!(found, Some(FIRST + frame * 0x2_0000));
     }
     // The one after the last belongs to nobody here.
-    assert_eq!(redistributor(FIRST, 4, &v3), None);
+    assert_eq!(redistributor(FIRST, 4, v3), None);
     let v4 = run(0x4_0000, &[(VLPIS, 7), (VLPIS | LAST, 8)]);
-    assert_eq!(redistributor(FIRST, 8, &v4), Some(FIRST + 0x4_0000));
-    assert_eq!(redistributor(FIRST, 9, &v4), None);
+    assert_eq!(redistributor(FIRST, 8, v4), Some(FIRST + 0x4_0000));
+    assert_eq!(redistributor(FIRST, 9, v4), None);
 
     // No address, one that is not mapped, and a run that never ends.
     let never = |_: u64| -> u32 { panic!("read") };
@@ -5919,5 +5919,7 @@ fn fos_10ij_arm_broken_returns_are_illegal_and_never_pass_the_check() {
             Err(TrapError::InvalidExceptionLevel(status))
         );
     }
-    assert!(REFUSED_RETURN != TICK_SYNDROME && REFUSED_RETURN >> 26 != SVC_SYNDROME >> 26);
+    const {
+        assert!(REFUSED_RETURN != TICK_SYNDROME && REFUSED_RETURN >> 26 != SVC_SYNDROME >> 26);
+    }
 }
