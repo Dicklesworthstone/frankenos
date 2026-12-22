@@ -2264,7 +2264,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
     };
     use fos_nucleus_region::gateway::Personality;
     use fos_nucleus_region::zone::{
-        ChildZoneSpec, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
+        ChildZoneSpec, NetworkCapKind, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
     };
 
     let mut alloc = AllocBudget::unlimited();
@@ -2524,6 +2524,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
         rights: Rights::READ,
         path_hash: 0xAA,
         standing_grant: true,
+        network: NetworkCapKind::None,
     }];
     let root_b = Budget {
         cost: 100,
@@ -2557,6 +2558,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
         clearance: clr,
         initial_label: init,
         allow_zone_create: false,
+        allow_egress: true,
         mediation_level: 1,
     };
     assert_eq!(
@@ -2618,6 +2620,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
         rights: Rights::READ.union(Rights::WRITE),
         path_hash: 0xBB,
         standing_grant: false,
+        network: NetworkCapKind::None,
     }];
     let mut zm2 = ZoneManager::try_new_root(
         0,
@@ -2643,6 +2646,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
                 clearance: clr,
                 initial_label: init,
                 allow_zone_create: true,
+                allow_egress: true,
                 mediation_level: 1,
                 name_hash: 2,
                 template_hash: 2,
@@ -2665,6 +2669,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
                 clearance: clr,
                 initial_label: init,
                 allow_zone_create: false,
+                allow_egress: true,
                 mediation_level: 0,
                 name_hash: 3,
                 template_hash: 2,
@@ -2704,12 +2709,14 @@ fn verify_nuc12_and_sec02_unit_suite() {
                 rights: Rights::READ.union(Rights::WRITE),
                 path_hash: 0x1000,
                 standing_grant: true,
+                network: NetworkCapKind::None,
             },
             ZoneCapGrant {
                 object_id: 200,
                 rights: Rights::READ,
                 path_hash: 0x2000,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             },
         ];
         let root_budget_s = Budget {
@@ -2764,12 +2771,14 @@ fn verify_nuc12_and_sec02_unit_suite() {
                         rights: Rights::READ,
                         path_hash: 0x1000,
                         standing_grant: false,
+                        network: NetworkCapKind::None,
                     }];
                     let child_caps_bad = [ZoneCapGrant {
                         object_id: 200,
                         rights: Rights::READ,
                         path_hash: 0x2000,
                         standing_grant: true, // escalates non-standing parent cap 200!
+                        network: NetworkCapKind::None,
                     }];
                     let req_caps: &[ZoneCapGrant] = if hostile {
                         &child_caps_bad
@@ -2806,6 +2815,7 @@ fn verify_nuc12_and_sec02_unit_suite() {
                         },
                         initial_label: root_init_s,
                         allow_zone_create: (step % 2) == 0,
+                        allow_egress: true,
                         mediation_level: p_med,
                     };
                     let res = m.create_child_zone(target_id, &spec, &mut s_alloc);
@@ -2888,9 +2898,9 @@ fn verify_sec02_g2_unit_and_race_suite() {
     use fos_nucleus_region::gateway::Personality;
     use fos_nucleus_region::zone::{
         AutonomyGrades, ChildZoneSpec, DescriptorTransferRequest, DomainIsolationMask,
-        ExecutablePolicy, NativeZonePlane, PendingTransferId, RaceOrder, ReservationState,
-        ZoneCapGrant, ZoneError, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneRole, ZoneTemplate,
-        ZoneTemplateKind,
+        ExecutablePolicy, NativeZonePlane, NetworkCapKind, PendingTransferId, RaceOrder,
+        ReservationState, ZoneCapGrant, ZoneError, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneRole,
+        ZoneTemplate, ZoneTemplateKind,
     };
 
     let mut alloc = AllocBudget::unlimited();
@@ -2900,12 +2910,14 @@ fn verify_sec02_g2_unit_and_race_suite() {
             rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
             path_hash: 0x1111,
             standing_grant: false,
+            network: NetworkCapKind::None,
         },
         ZoneCapGrant {
             object_id: 20,
             rights: Rights::READ.union(Rights::TRANSFER),
             path_hash: 0x2222,
             standing_grant: true,
+            network: NetworkCapKind::None,
         },
     ];
     let root_budget = Budget {
@@ -2985,6 +2997,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                 clearance: clr,
                 initial_label: init,
                 allow_zone_create: false,
+                allow_egress: true,
                 mediation_level: 1,
             },
             ZoneLimits {
@@ -3012,6 +3025,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                 clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                 initial_label: init,
                 allow_zone_create: false,
+                allow_egress: true,
                 mediation_level: 1,
             },
             ZoneLimits {
@@ -3089,6 +3103,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
         rights: Rights::READ,
         path_hash: 0x1111,
         standing_grant: false,
+        network: NetworkCapKind::None,
     }];
     plane
         .apply_limit_update(
@@ -3103,6 +3118,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                 executable_policy: None,
                 autonomy_grades: None,
                 domain_split: None,
+                allow_egress: None,
             },
             &mut alloc,
         )
@@ -3157,6 +3173,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                 executable_policy: None,
                 autonomy_grades: None,
                 domain_split: None,
+                allow_egress: None,
             },
             RaceOrder::TransferCommitsBeforeLimitChange,
             &mut alloc,
@@ -3240,6 +3257,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
             rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
             path_hash: 0x1111,
             standing_grant: false,
+            network: NetworkCapKind::None,
         }];
         let mut p = NativeZonePlane::try_new_root(
             0,
@@ -3275,6 +3293,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                     clearance: clr,
                     initial_label: init,
                     allow_zone_create: false,
+                    allow_egress: true,
                     mediation_level: 1,
                 },
                 ZoneLimits {
@@ -3310,6 +3329,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                     clearance: clr,
                     initial_label: init,
                     allow_zone_create: false,
+                    allow_egress: true,
                     mediation_level: 1,
                 },
                 ZoneLimits {
@@ -3463,6 +3483,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                                     executable_policy: None,
                                     autonomy_grades: None,
                                     domain_split: None,
+                                    allow_egress: None,
                                 },
                                 &mut s_alloc,
                             );
@@ -3478,6 +3499,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                                 rights: Rights::READ,
                                 path_hash: 0x1111,
                                 standing_grant: false,
+                                network: NetworkCapKind::None,
                             }];
                             let any_b_write =
                                 live_b.iter().any(|(_, r, _)| r.contains(Rights::WRITE));
@@ -3494,6 +3516,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                                     executable_policy: None,
                                     autonomy_grades: None,
                                     domain_split: None,
+                                    allow_egress: None,
                                 },
                                 &mut s_alloc,
                             );
@@ -3517,6 +3540,7 @@ fn verify_sec02_g2_unit_and_race_suite() {
                                     executable_policy: None,
                                     autonomy_grades: None,
                                     domain_split: None,
+                                    allow_egress: None,
                                 },
                                 &mut s_alloc,
                             );
@@ -5206,12 +5230,13 @@ fn verify_net01_fos_gmu0o_10_suite() {
     let mut checked_slow_link_control = false;
     for path in &script_files {
         let src = std::fs::read_to_string(path).unwrap();
-        let parsed = parse_packet_script(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let parsed =
+            parse_packet_script(&src).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert!(parsed.rfc_section.starts_with("RFC "));
-        let r1 = run_packet_script(&parsed, None)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let r2 = run_packet_script(&parsed, None)
-            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let r1 =
+            run_packet_script(&parsed, None).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let r2 =
+            run_packet_script(&parsed, None).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(r1, r2, "script {} must be deterministic", parsed.name);
         if parsed.name == "newreno_slow_link_cap" {
             assert!(
@@ -7113,7 +7138,11 @@ fn verify_agt06_unit_suite() {
         rt.send_mail(1, 1, 3, 1, 0, 0x1, &mut alloc),
         Err(MailLeaseError::AdmissionConflict)
     );
-    assert_eq!(rt.event_count(), 1, "conflict must enqueue zero second events");
+    assert_eq!(
+        rt.event_count(),
+        1,
+        "conflict must enqueue zero second events"
+    );
 
     // Appendix D.2 full admission boundary (`fos-3a9uy` AC #4):
     // 1. Simulated mode NEVER populates live mailbox or collides with Live key!
@@ -7142,7 +7171,11 @@ fn verify_agt06_unit_suite() {
             exit_code: 0
         })
     );
-    assert_eq!(rt.event_count(), 1, "simulated mode must not write live mailbox");
+    assert_eq!(
+        rt.event_count(),
+        1,
+        "simulated mode must not write live mailbox"
+    );
 
     // 2. Live DB commit with deferred archive publication -> Pending (12), idempotent retry
     //    stays Pending (12) with zero duplicate enqueue; different recipient -> Conflict (4)!
@@ -7420,7 +7453,9 @@ fn verify_agt05_unit_suite() {
         .unwrap();
     // `self_reported` must affect `entry_hash` (two parallel sessions differing only in self_reported).
     let mut rt_cmp = SessionRuntime::new();
-    let p_cmp = rt_cmp.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
+    let p_cmp = rt_cmp
+        .register_session(1, 0x99, 1, 1, 10, &mut alloc)
+        .unwrap();
     let pid_cmp = rt_cmp
         .store_labelled_prompt(2, b"secret-prompt", &mut alloc)
         .unwrap();
@@ -8723,9 +8758,7 @@ fn nuc08_fos_9qmnm_1_bad_entry_mid_batch_and_link_chains_never_wedge() {
 #[test]
 fn nuc08_fos_9qmnm_1_ten_million_ops_constant_memory_and_oom_completion() {
     use fos_nucleus_region::cx::LabelSet;
-    use fos_nucleus_region::ring::{
-        CompletionRing, OpId, RingError, RingPageLayout, Sqe, SqeOp,
-    };
+    use fos_nucleus_region::ring::{CompletionRing, OpId, RingError, RingPageLayout, Sqe, SqeOp};
 
     const TOTAL_OPS: u64 = 10_000_000;
     const BATCH: u64 = 32;
@@ -8798,10 +8831,7 @@ fn nuc08_fos_9qmnm_1_ten_million_ops_constant_memory_and_oom_completion() {
         Err(RingError::RingFull)
     );
     // Terminal completion succeeds with 0 free ordinary slots AND failing allocator!
-    assert_eq!(
-        ring.close_and_drain(2, &mut fail_alloc),
-        Ok(1)
-    );
+    assert_eq!(ring.close_and_drain(2, &mut fail_alloc), Ok(1));
     assert_eq!(ring.allocated_bytes(), bytes_initial);
     assert_eq!(ring.op_table_capacity(), op_cap_initial);
     assert_eq!(fail_alloc.allocations, 0);
@@ -8845,8 +8875,14 @@ fn nuc08_fos_9qmnm_1_pilot_defects_stale_op_gen_and_buf_gen_advance() {
     ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
         .unwrap();
     let g0 = ring.op_generation(OpId(0)).unwrap();
-    assert_eq!(ring.add_credits(OpId(0), g0 + 1, 5), Err(RingError::StaleOperation));
-    assert_eq!(ring.add_credits(OpId(0), 0, 5), Err(RingError::StaleOperation));
+    assert_eq!(
+        ring.add_credits(OpId(0), g0 + 1, 5),
+        Err(RingError::StaleOperation)
+    );
+    assert_eq!(
+        ring.add_credits(OpId(0), 0, 5),
+        Err(RingError::StaleOperation)
+    );
     assert_eq!(ring.op_credits_remaining(OpId(0)), Ok(2));
 
     let _ = ring
@@ -8897,7 +8933,10 @@ fn nuc08_fos_9qmnm_1_pilot_defects_stale_op_gen_and_buf_gen_advance() {
         .unwrap();
     let g_reused = ring.op_generation(OpId(4)).unwrap();
     assert!(g_reused > g0);
-    assert_eq!(ring.add_credits(OpId(4), g0, 3), Err(RingError::StaleOperation));
+    assert_eq!(
+        ring.add_credits(OpId(4), g0, 3),
+        Err(RingError::StaleOperation)
+    );
     assert_eq!(ring.add_credits(OpId(4), g_reused, 3), Ok(4));
     ring.complete_op(OpId(4), 0, CqeStatus::Cancelled, 0, &mut alloc)
         .unwrap();
@@ -9010,7 +9049,10 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
                     );
                     let next = self.progress_seen.entry(op_id).or_insert(0);
                     *next += 1;
-                    assert_eq!(cqe.progress_seq, *next, "out-of-order progress for op {op_id}");
+                    assert_eq!(
+                        cqe.progress_seq, *next,
+                        "out-of-order progress for op {op_id}"
+                    );
                 } else {
                     assert!(
                         self.terminal_seen.insert(op_id, cqe).is_none(),
@@ -9193,7 +9235,15 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
         }
 
         let before_admitted = ring.total_ops_admitted() as usize;
-        match ring.ring_enter(10, 1, 1, Rights::READ, lbl, (round % 4) as u32, &mut no_alloc) {
+        match ring.ring_enter(
+            10,
+            1,
+            1,
+            Rights::READ,
+            lbl,
+            (round % 4) as u32,
+            &mut no_alloc,
+        ) {
             Ok(out) => {
                 let after_admitted = ring.total_ops_admitted() as usize;
                 assert_eq!(after_admitted - before_admitted, out.admitted);
@@ -9212,7 +9262,9 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
             Err(RingError::RingFull) => {
                 saw_ring_full += 1;
             }
-            Err(other) => panic!("unexpected whole-call ring_enter error at round {round}: {other:?}"),
+            Err(other) => {
+                panic!("unexpected whole-call ring_enter error at round {round}: {other:?}")
+            }
         }
 
         // Occasionally emit multishot progress or complete/deliver buffers or advance clock.
@@ -9280,7 +9332,10 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
 
     // Every single admitted op MUST have appeared in ExternalRecorder with EXACTLY ONE terminal CQE!
     let total_ops = ring.total_ops_admitted() as usize;
-    assert!(total_ops > 500, "expected rich batch coverage, got {total_ops}");
+    assert!(
+        total_ops > 500,
+        "expected rich batch coverage, got {total_ops}"
+    );
     assert_eq!(rec.terminal_seen.len(), total_ops);
     for id in 0..total_ops {
         assert!(
@@ -9288,9 +9343,18 @@ fn nuc08_fos_9qmnm_1_seeded_property_external_cqe_recorder_exactly_once() {
             "missing terminal CQE for admitted op {id}"
         );
     }
-    assert!(saw_entry_errors > 20, "expected diverse per-entry errors, got {saw_entry_errors}");
-    assert!(saw_linked_exits > 5, "expected linked exit cascades, got {saw_linked_exits}");
-    assert!(saw_ring_full > 0, "expected RING_FULL pressure during property run");
+    assert!(
+        saw_entry_errors > 20,
+        "expected diverse per-entry errors, got {saw_entry_errors}"
+    );
+    assert!(
+        saw_linked_exits > 5,
+        "expected linked exit cascades, got {saw_linked_exits}"
+    );
+    assert!(
+        saw_ring_full > 0,
+        "expected RING_FULL pressure during property run"
+    );
     assert_eq!(ring.allocated_bytes(), fixed_bytes);
     assert_eq!(no_alloc.allocations, 0);
 }
@@ -9323,7 +9387,10 @@ fn an_allowed_sink_leaves_an_audit_record() {
     assert_eq!(eng.sink_outputs_emitted(), 1);
     assert_eq!(eng.audit_log().len(), before + 1);
     let last = eng.audit_log()[before];
-    assert_eq!((last.node_id, last.sink_id, last.allowed, last.error), (7, 9, true, None));
+    assert_eq!(
+        (last.node_id, last.sink_id, last.allowed, last.error),
+        (7, 9, true, None)
+    );
 }
 
 /// A path may pass through as many links as the limit says, and not one more (`fos-gmu0o.7`).
@@ -9334,20 +9401,47 @@ fn a_path_follows_the_allowed_number_of_links_and_no_more() {
     let mut vfs = VfsRuntime::new();
     let root = vfs.mount_zone_root(1, 1, &mut alloc).unwrap();
     let file = vfs
-        .create_entry(root, "link0", 100, NodeKind::File, None, 0, 0, 0o644, 0, &mut alloc)
+        .create_entry(
+            root,
+            "link0",
+            100,
+            NodeKind::File,
+            None,
+            0,
+            0,
+            0o644,
+            0,
+            &mut alloc,
+        )
         .unwrap();
     // link1 names the file, and each further link names the one before it.
     for n in 1..=MAX_SYMLINK_HOPS + 1 {
         let (name, target) = (format!("link{n}"), format!("link{}", n - 1));
         let (inode, link) = (100 + n as u64, NodeKind::Symlink);
-        vfs.create_entry(root, &name, inode, link, Some(&target), 0, 0, 0o777, 0, &mut alloc)
-            .unwrap();
+        vfs.create_entry(
+            root,
+            &name,
+            inode,
+            link,
+            Some(&target),
+            0,
+            0,
+            0o777,
+            0,
+            &mut alloc,
+        )
+        .unwrap();
     }
-    let dir = vfs.open_node(1, 1, root, Rights::READ, 0, None, &mut alloc).unwrap();
+    let dir = vfs
+        .open_node(1, 1, root, Rights::READ, 0, None, &mut alloc)
+        .unwrap();
     let longest = format!("link{MAX_SYMLINK_HOPS}");
     assert_eq!(vfs.resolve_beneath(dir, &longest), Ok(file));
     let too_long = format!("link{}", MAX_SYMLINK_HOPS + 1);
-    assert_eq!(vfs.resolve_beneath(dir, &too_long), Err(VfsError::SymlinkLoop));
+    assert_eq!(
+        vfs.resolve_beneath(dir, &too_long),
+        Err(VfsError::SymlinkLoop)
+    );
 }
 
 /// A page that a device still holds when its file is cut short is fenced until the device lets
@@ -9359,10 +9453,15 @@ fn a_pinned_page_is_fenced_when_its_file_is_truncated() {
     let mut pc = PageCacheRuntime::try_new(8, 2, &mut alloc).unwrap();
     pc.register_zone(1, 8, 8, &mut alloc).unwrap();
     let mount_gen = pc.register_mount(1, 8, &mut alloc).unwrap();
-    let kind = VmoKind::PagerBacked { mount_id: 1, mount_gen, inode_id: 90 };
+    let kind = VmoKind::PagerBacked {
+        mount_id: 1,
+        mount_gen,
+        inode_id: 90,
+    };
     let vmo = pc.create_vmo(kind, 90, 2, 1, 1, true, &mut alloc).unwrap();
     let file = pc.open_handle(vmo, true, true, false, &mut alloc).unwrap();
-    pc.write_via_handle(file, 1, 0, b"held", &mut alloc).unwrap();
+    pc.write_via_handle(file, 1, 0, b"held", &mut alloc)
+        .unwrap();
     let held = pc.pin_frame(vmo, 1).unwrap();
     assert_eq!(pc.pin_frame(vmo, 1), Ok(held));
     assert!(!pc.frame(held).unwrap().fenced);
@@ -9398,8 +9497,15 @@ fn a_finished_transfer_releases_its_own_bytes() {
     let mut alloc = AllocBudget::unlimited();
     let mut rt = SocketRuntime::new();
     rt.register_region(1, &mut alloc).unwrap();
-    let kind = SocketKind::StreamNativePeer { remote: SocketAddr { ip: [10, 0, 0, 5], port: 443 } };
-    let socket = rt.create_socket(1, kind, SOCK_RIGHT_SEND, &[], &mut alloc).unwrap();
+    let kind = SocketKind::StreamNativePeer {
+        remote: SocketAddr {
+            ip: [10, 0, 0, 5],
+            port: 443,
+        },
+    };
+    let socket = rt
+        .create_socket(1, kind, SOCK_RIGHT_SEND, &[], &mut alloc)
+        .unwrap();
     let _held = rt.begin_pinned_dma_send(socket, 100, &mut alloc).unwrap();
     let done = rt.begin_pinned_dma_send(socket, 7, &mut alloc).unwrap();
     rt.retire_dma_transfer(done).unwrap();
@@ -9416,20 +9522,46 @@ fn a_long_input_has_its_published_digest() {
     use fos_nucleus_region::bootfs::{Blake3Hasher, blake3_hash};
     let input: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
     for (len, want) in [
-        (1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"),
-        (1023, "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11"),
-        (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
-        (1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
-        (2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
-        (2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"),
-        (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
-        (5000, "ee78d92070de3df1c57c37002abf0a6b1a6589acdeef4d8ffac7cf3d9e8f2836"),
+        (
+            1,
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+        ),
+        (
+            1023,
+            "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+        ),
+        (
+            1024,
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+        ),
+        (
+            1025,
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+        ),
+        (
+            2048,
+            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+        ),
+        (
+            2049,
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+        ),
+        (
+            3073,
+            "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+        ),
+        (
+            5000,
+            "ee78d92070de3df1c57c37002abf0a6b1a6589acdeef4d8ffac7cf3d9e8f2836",
+        ),
     ] {
         let hex = |digest: [u8; 32]| digest.map(|byte| format!("{byte:02x}")).concat();
         assert_eq!(hex(blake3_hash(&input[..len])), want, "{len}");
         for part in [1, 63, 700, 1024] {
             let mut hasher = Blake3Hasher::new();
-            input[..len].chunks(part).for_each(|bytes| hasher.update(bytes));
+            input[..len]
+                .chunks(part)
+                .for_each(|bytes| hasher.update(bytes));
             assert_eq!(hex(hasher.finalize()), want, "{len} in parts of {part}");
         }
     }
@@ -9458,12 +9590,14 @@ fn a_parked_poller_asks_to_be_called() {
     assert!(!ring.poller_try_park());
     assert!(!ring.header().need_enter);
     let label = LabelSet::new(1, 8, 0, 1);
-    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc).unwrap();
+    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc)
+        .unwrap();
     assert!(ring.poller_try_park());
     assert!(ring.header().need_enter);
     // The call it asked for answers the question.
     ring.user_publish_sqe(Sqe::nop(2, 0)).unwrap();
-    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc).unwrap();
+    ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc)
+        .unwrap();
     assert!(!ring.header().need_enter);
     // A closed ring takes no more work, and nobody sleeps on it.
     ring.close_and_drain(0, &mut alloc).unwrap();
@@ -9472,7 +9606,10 @@ fn a_parked_poller_asks_to_be_called() {
         ring.ring_enter(1, 1, 1, Rights::READ, label, 0, &mut alloc),
         Err(RingError::RingClosed)
     );
-    assert_eq!(ring.poller_consume(0, &mut alloc), Err(RingError::RingClosed));
+    assert_eq!(
+        ring.poller_consume(0, &mut alloc),
+        Err(RingError::RingClosed)
+    );
     assert!(!ring.poller_try_park());
 }
 
@@ -9528,7 +9665,10 @@ fn a_standing_grant_pays_for_each_effect() {
                 expected_old_oid: 1,
                 target_new_oid: 2,
             },
-            commitment: EffectCommitment::FrozenEffect { payload_digest: [2; 32], payload_size: 5 },
+            commitment: EffectCommitment::FrozenEffect {
+                payload_digest: [2; 32],
+                payload_size: 5,
+            },
             broker_id: 9,
             contract_version: 1,
         },
@@ -9561,7 +9701,10 @@ fn a_standing_grant_pays_for_each_effect() {
         };
         eng.register_standing_grant(grant, &mut alloc).unwrap();
         let first = eng.reserve_permit_and_intent(&effect(1), 100, &mut alloc);
-        assert!(matches!(first, Ok(RetryResolution::FreshReservation { .. })));
+        assert!(matches!(
+            first,
+            Ok(RetryResolution::FreshReservation { .. })
+        ));
         assert_eq!(
             eng.reserve_permit_and_intent(&effect(2), 100, &mut alloc),
             Err(WardenError::GrantAllowanceExhausted),
@@ -9577,13 +9720,30 @@ fn a_full_log_refuses_an_ordinary_record() {
     let mut alloc = AllocBudget::unlimited();
     let mut log = WitnessStore::new(42, 2, 1);
     let mut append = |kind| {
-        log.append_framed(42, 42, 1, 1, 0, DurabilityClass::Async, kind, b"x", false, &mut alloc)
+        log.append_framed(
+            42,
+            42,
+            1,
+            1,
+            0,
+            DurabilityClass::Async,
+            kind,
+            b"x",
+            false,
+            &mut alloc,
+        )
     };
     let first = append(WitnessKind::Ordinary).unwrap();
     assert_eq!(append(WitnessKind::Ordinary), Ok(first + 1));
-    assert_eq!(append(WitnessKind::Ordinary), Err(WitnessError::RegionBudgetExhausted));
+    assert_eq!(
+        append(WitnessKind::Ordinary),
+        Err(WitnessError::RegionBudgetExhausted)
+    );
     assert_eq!(append(WitnessKind::Containment), Ok(first + 2));
-    assert_eq!(append(WitnessKind::Containment), Err(WitnessError::ReserveExhausted));
+    assert_eq!(
+        append(WitnessKind::Containment),
+        Err(WitnessError::ReserveExhausted)
+    );
 }
 
 /// A session that takes over has a number, a principal and a zone of its own, and so has the
@@ -9594,7 +9754,9 @@ fn a_session_that_takes_over_shares_no_number() {
     let mut alloc = AllocBudget::unlimited();
     let mut rt = SessionRuntime::new();
     let first = rt.register_session(1, 0x99, 1, 1, 10, &mut alloc).unwrap();
-    let second = rt.handoff_session(first.session_id, 10, &mut alloc).unwrap();
+    let second = rt
+        .handoff_session(first.session_id, 10, &mut alloc)
+        .unwrap();
     let third = rt.register_session(1, 0x98, 1, 1, 10, &mut alloc).unwrap();
     for (a, b) in [(first, second), (second, third), (first, third)] {
         assert_ne!(a.session_id, b.session_id);
@@ -9611,7 +9773,8 @@ fn a_device_is_quiet_after_its_bus_changed() {
     use fos_nucleus_region::drv_framework::{DmaDir, DriverFramework, DrvError};
     let mut alloc = AllocBudget::unlimited();
     let mut fw = DriverFramework::new();
-    fw.discover_function(1, 1, 1, 1, true, 3, &mut alloc).unwrap();
+    fw.discover_function(1, 1, 1, 1, true, 3, &mut alloc)
+        .unwrap();
     fw.admit_isolation_group(&[1], fw.topology_gen()).unwrap();
     fw.alloc_dma_slot(1, 1, 0x100, &mut alloc).unwrap();
     fw.cpu_write_slot(1, 1, *b"outgoing").unwrap();
@@ -9626,7 +9789,10 @@ fn a_device_is_quiet_after_its_bus_changed() {
     fw.interrupt_arm(5, 1).unwrap();
     fw.on_topology_change();
     assert!(fw.irq(5).unwrap().masked);
-    assert_eq!(fw.device_dma_transfer(1, 1, None), Err(DrvError::SlotOwnershipViolation));
+    assert_eq!(
+        fw.device_dma_transfer(1, 1, None),
+        Err(DrvError::SlotOwnershipViolation)
+    );
 }
 
 /// A process that starts a Linux program is a Linux process: it may install a filter, and the
@@ -9667,7 +9833,10 @@ fn a_process_that_starts_a_linux_program_obeys_its_filter() {
         };
         assert_eq!(
             GatewayDispatcher::new().dispatch_trap(&mut space, &trap),
-            TrapDisposition::RouteToGraft { raw_registers_preserved: true, seccomp_pre_lookup: true }
+            TrapDisposition::RouteToGraft {
+                raw_registers_preserved: true,
+                seccomp_pre_lookup: true
+            }
         );
     }
 }
@@ -9688,8 +9857,12 @@ fn memory_behind_a_display_resource_stays() {
     let class = VirtioDeviceClass::Gpu2d;
     let mut guard =
         VirtqueueGuard::negotiate(class, false, VIRTIO_F_VERSION_1, true, false, msix, 1).unwrap();
-    guard.register_buffer(4, 0x200, 4096, Rights::READ, false, false, &mut alloc).unwrap();
-    guard.gpu_attach_backing(7, 0, 4, 0, 4096, 1, false, &mut alloc).unwrap();
+    guard
+        .register_buffer(4, 0x200, 4096, Rights::READ, false, false, &mut alloc)
+        .unwrap();
+    guard
+        .gpu_attach_backing(7, 0, 4, 0, 4096, 1, false, &mut alloc)
+        .unwrap();
     guard.verify_invariants().unwrap();
     assert_eq!(
         guard.release_buffer(4, &mut alloc),
@@ -9704,11 +9877,18 @@ fn memory_behind_a_display_resource_stays() {
 #[test]
 fn a_chain_of_callers_ends_at_its_limit() {
     use fos_nucleus_region::cx::{CxError, MAX_CHAIN_DEPTH, PrincipalChain, PrincipalRef};
-    let caller = |n: usize| PrincipalRef { slot: n as u32, generation: 1, stable_id: n as u64 };
+    let caller = |n: usize| PrincipalRef {
+        slot: n as u32,
+        generation: 1,
+        stable_id: n as u64,
+    };
     let mut chain = PrincipalChain::from_root(caller(0));
     for n in 1..MAX_CHAIN_DEPTH {
         chain = chain.with_appended(caller(n)).unwrap();
-        assert_eq!((chain.root(), chain.leaf()), (Some(caller(0)), Some(caller(n))));
+        assert_eq!(
+            (chain.root(), chain.leaf()),
+            (Some(caller(0)), Some(caller(n)))
+        );
     }
     let more = chain.with_appended(caller(MAX_CHAIN_DEPTH));
     assert_eq!(more, Err(CxError::DelegationDepthExceeded));

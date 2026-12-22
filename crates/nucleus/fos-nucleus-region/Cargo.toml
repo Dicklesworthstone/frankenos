@@ -18,6 +18,9 @@ page-16k = ["fos-frame-sync/page-16k"]
 # Test-only negative control (fos-gmu0o.13): seeds a hardcoded 4 KiB page multiplier
 # in ContainmentRuntime memory charging so the 16 KiB Nucleus suite proves it fails.
 lab-seed-4096-charge = []
+# Test-only negative control (fos-b62dp): disables NetworkCapKind::sends_outside_machine
+# so fos_b62dp_template_allow_egress_enforcement_all_seven_templates proves it fails when the check is omitted.
+lab-seed-ignore-egress = []
 
 [lints.rust]
 unsafe_code = "forbid"

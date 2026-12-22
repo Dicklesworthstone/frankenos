@@ -108,9 +108,9 @@ use fos_nucleus_region::warden::{
 };
 use fos_nucleus_region::zone::{
     AutonomyGrades, ChildZoneSpec, DescriptorTransferRequest, DomainIsolationMask,
-    ExecutablePolicy, NativeZonePlane, RaceOrder, ReservationState, ZoneCapGrant, ZoneError,
-    ZoneEventKind, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneManager, ZoneRole, ZoneTemplate,
-    ZoneTemplateKind,
+    ExecutablePolicy, NativeZonePlane, NetworkCapKind, RaceOrder, ReservationState, ZoneCapGrant,
+    ZoneError, ZoneEventKind, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneManager, ZoneRole,
+    ZoneTemplate, ZoneTemplateKind,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, CleanupState, ObligationDecision, Payer, ROOT_REGION, RegionError,
@@ -1065,7 +1065,14 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_ep, s_ep) = ipc
-                .create_channel(client, server_diff_tag, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
+                .create_channel(
+                    client,
+                    server_diff_tag,
+                    8,
+                    SCENARIO_CHANNEL_MAX_BYTES,
+                    8,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             ipc.park_receive(server_diff_tag, ReceiveScope::Endpoint(s_ep))
                 .map_err(|e| format!("{e:?}"))?;
@@ -1137,7 +1144,14 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_fast, s_fast) = ipc
-                .create_channel(client, server_same_tag, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
+                .create_channel(
+                    client,
+                    server_same_tag,
+                    8,
+                    SCENARIO_CHANNEL_MAX_BYTES,
+                    8,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let port = PortKey(77);
             ipc.bind_endpoint_to_port(s_fast, port)
@@ -1365,13 +1379,34 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
 
             let (a_ep, b_ep) = ipc
-                .create_channel(client_a, server_b, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
+                .create_channel(
+                    client_a,
+                    server_b,
+                    8,
+                    SCENARIO_CHANNEL_MAX_BYTES,
+                    8,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (b_to_c, c_ep) = ipc
-                .create_channel(server_b, server_c, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
+                .create_channel(
+                    server_b,
+                    server_c,
+                    8,
+                    SCENARIO_CHANNEL_MAX_BYTES,
+                    8,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             let (d_ep, b_from_d) = ipc
-                .create_channel(sibling_d, server_b, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
+                .create_channel(
+                    sibling_d,
+                    server_b,
+                    8,
+                    SCENARIO_CHANNEL_MAX_BYTES,
+                    8,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
 
             // Nested adoption chain: A -> B (deadline=200) -> C (deadline=900)!
@@ -1654,9 +1689,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-ks0q-wrapped-link-chain-ring-full-no-prefix" => {
             // SQ cap=4, CQ cap=4, start at seq=3 so a 3-op LINK chain wraps slots 3 -> 0 -> 1!
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 4, 4, 1, 10, 1, 3, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                4,
+                4,
+                1,
+                10,
+                1,
+                3,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             // Occupy 2 CQE slots with 2 unread NOPs so only 2 terminal CQE slots remain free!
             let _ = ring
                 .user_publish_sqe(Sqe::nop(1, 0))
@@ -1873,9 +1916,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-71r7-stale-buf-gen-and-retired-credits-fenced" => {
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, old_gen) = ring
                 .register_buffer(0x400, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -1887,9 +1938,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
             // Linked chain referencing the same registered buffer twice MUST fail closed via CQE
             // without wedging the ring or double-claiming the buffer (`fos-9qmnm.1`)!
-            let mut dup_ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut dup_ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let (dup_slot, dup_gen) = dup_ring
                 .register_buffer(0x400, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -1919,7 +1978,10 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             if dup_out.admitted != 2
-                || dup_ring.buffer_slot(dup_slot).map_err(|e| format!("{e:?}"))?.state
+                || dup_ring
+                    .buffer_slot(dup_slot)
+                    .map_err(|e| format!("{e:?}"))?
+                    .state
                     != RegBufState::InFlight(OpId(0))
             {
                 return Err(format!(
@@ -1929,11 +1991,15 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Complete OpId(0) Ok -> duplicate successor OpId(1) MUST receive FaultDenied(BufferInUseByReader)
             // without dispatching or re-claiming the buffer!
             dup_ring
-                .complete_op(OpId(0), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
+                .complete_op(
+                    OpId(0),
+                    0,
+                    CqeStatus::Ok,
+                    u64::from(SCENARIO_BUF_BYTES),
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            let dup_c0 = dup_ring
-                .peek_unread_cqe(0)
-                .ok_or("missing dup head CQE")?;
+            let dup_c0 = dup_ring.peek_unread_cqe(0).ok_or("missing dup head CQE")?;
             let dup_c1 = dup_ring
                 .peek_unread_cqe(1)
                 .ok_or("missing dup successor CQE")?;
@@ -2078,8 +2144,14 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                     "stale buffer gen after return was not rejected: {stale_cqe:?}"
                 ));
             }
-            ring.complete_op(OpId(0), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            ring.complete_op(
+                OpId(0),
+                0,
+                CqeStatus::Ok,
+                u64::from(SCENARIO_BUF_BYTES),
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-71r7\",\"case\":\"{case_id}\",\"stale_buf_rejected\":true,\"reader_preserved\":true,\"retired_credits_rejected\":true}}"
@@ -2087,9 +2159,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-r83j-revoked-delegation-and-mismatched-upgrade-nonce" => {
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             // Polling on non-private multi-client heap MUST fail!
             let bad_poll = PollingBinding {
                 binding_gen: 1,
@@ -2165,9 +2245,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 || rev_c0.user_data != 800
                 || rev_c0.status != CqeStatus::FaultDenied
                 || rev_c0.error != Some(CqeError::RevokedDelegationSlot)
-                || ring
-                    .op_dispatched(OpId(0))
-                    .map_err(|e| format!("{e:?}"))?
+                || ring.op_dispatched(OpId(0)).map_err(|e| format!("{e:?}"))?
                 || rev_c1.user_data != 801
                 || rev_c1.status != CqeStatus::Ok
             {
@@ -2178,9 +2256,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
 
             // Prove slot delegation on entry 0 NEVER leaks onto entry 1 in the same batch!
-            let mut ring_batch =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 2, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring_batch = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                2,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             ring_batch
                 .enable_kernel_polling(good_poll)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2257,9 +2343,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // CQ cap=8! Submit 1 multishot timer (initial_credits=3), fire all 3 progress CQEs on CPUs 0,1,2,
             // stall owner (never advance cq_head!), saturate all remaining 4 ordinary CQE slots on CPU 3,
             // then cancel the credit-exhausted timer -> MUST emit 1 terminal Cancelled CQE into its reserved slot!
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let _ = ring
                 .user_publish_sqe(Sqe {
                     user_data: 900,
@@ -2407,9 +2501,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
 
             // Regression: cancelling a waiting middle op in a LINK chain BEFORE head fails/closes
             // must NOT fail `advance_clock` or `close_and_drain` with `AlreadyCompleted`!
-            let mut link_ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 3, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut link_ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                3,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let _ = link_ring
                 .user_publish_sqe(Sqe {
                     user_data: 10,
@@ -2453,9 +2555,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-9qmnm-1-bad-entry-mid-batch-completes-neighbors" => {
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 16, 16, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                16,
+                16,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, buf_gen) = ring
                 .register_buffer(0x500, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2552,7 +2662,11 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
             let expected: [(u64, CqeStatus, Option<CqeError>); 11] = [
                 (1, CqeStatus::Ok, None),
-                (2, CqeStatus::FaultDenied, Some(CqeError::RightsExceedBinding)),
+                (
+                    2,
+                    CqeStatus::FaultDenied,
+                    Some(CqeError::RightsExceedBinding),
+                ),
                 (3, CqeStatus::Ok, None),
                 (
                     4,
@@ -2611,9 +2725,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-9qmnm-1-bad-entry-in-link-chain-and-incomplete-link" => {
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 16, 16, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                16,
+                16,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, _buf_gen) = ring
                 .register_buffer(0x600, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2737,9 +2859,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         "fos-9qmnm-1-ten-million-ops-constant-memory-oom-complete" => {
             const TOTAL_NOPS: u64 = 10_000_000;
             const BATCH: u64 = 32;
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 64, 64, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                64,
+                64,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let bytes_after_new = ring.allocated_bytes();
             let op_cap_before = ring.op_table_capacity();
 
@@ -2815,9 +2945,17 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             Ok(())
         }
         "fos-9qmnm-1-pilot-defects-stale-op-gen-and-buf-gen-advance" => {
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 4, 4, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                4,
+                4,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
 
             // Defect 1: live multishot op MUST reject stale/wrong op generation (direct + SQE),
             // AND a reused op slot MUST advance its generation and reject the prior occupant's gen!
@@ -2861,7 +2999,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let bad_cred_cqe = ring.peek_unread_cqe(0).ok_or("missing stale add_credits CQE")?;
+            let bad_cred_cqe = ring
+                .peek_unread_cqe(0)
+                .ok_or("missing stale add_credits CQE")?;
             if bad_cred_cqe.status != CqeStatus::InvalidOperand
                 || bad_cred_cqe.error != Some(CqeError::StaleOperation)
                 || ring
@@ -2880,7 +3020,9 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             ring.reconcile_user_cq_head()
                 .map_err(|e| format!("{e:?}"))?;
             for ud in [3u64, 4] {
-                let _ = ring.user_publish_sqe(Sqe::nop(ud, 0)).map_err(|e| format!("{e:?}"))?;
+                let _ = ring
+                    .user_publish_sqe(Sqe::nop(ud, 0))
+                    .map_err(|e| format!("{e:?}"))?;
             }
             ring.ring_enter(10, 1, 1, Rights::READ, lbl, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
@@ -2945,16 +3087,29 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 || ring.return_buffer_from_reader(bslot, g1)
                     != Err(RingError::StaleBufferGeneration)
             {
-                return Err(format!("deliver did not advance buffer gen: g1={g1} g2={g2}"));
+                return Err(format!(
+                    "deliver did not advance buffer gen: g1={g1} g2={g2}"
+                ));
             }
             ring.return_buffer_from_reader(bslot, g2)
                 .map_err(|e| format!("{e:?}"))?;
-            let g3 = ring.buffer_slot(bslot).map_err(|e| format!("{e:?}"))?.generation;
+            let g3 = ring
+                .buffer_slot(bslot)
+                .map_err(|e| format!("{e:?}"))?
+                .generation;
             if g3 <= g2 {
-                return Err(format!("return did not advance buffer gen: g2={g2} g3={g3}"));
+                return Err(format!(
+                    "return did not advance buffer gen: g2={g2} g3={g3}"
+                ));
             }
-            ring.complete_op(OpId(5), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            ring.complete_op(
+                OpId(5),
+                0,
+                CqeStatus::Ok,
+                u64::from(SCENARIO_BUF_BYTES),
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             ring.user_index.cq_head.value = ring.header().cq_tail;
             ring.reconcile_user_cq_head()
                 .map_err(|e| format!("{e:?}"))?;
@@ -2997,9 +3152,14 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Cancelling in-flight OpId(8) MUST advance gen g3 -> g4 and reject g3!
             ring.complete_op(OpId(8), 0, CqeStatus::Cancelled, 0, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let g4 = ring.buffer_slot(bslot).map_err(|e| format!("{e:?}"))?.generation;
+            let g4 = ring
+                .buffer_slot(bslot)
+                .map_err(|e| format!("{e:?}"))?
+                .generation;
             if g4 <= g3 {
-                return Err(format!("cancel did not advance buffer gen: g3={g3} g4={g4}"));
+                return Err(format!(
+                    "cancel did not advance buffer gen: g3={g3} g4={g4}"
+                ));
             }
             ring.user_index.cq_head.value = ring.header().cq_tail;
             ring.reconcile_user_cq_head()
@@ -3192,9 +3352,17 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
         "fos-0wgt-sync-refusal-vs-consumed-invalid-ring-entry" => {
             let mut space = ProcessSpace::new(4, Personality::Native, Some(gw))
                 .map_err(|e| format!("{e:?}"))?;
-            let mut ring =
-                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
-                    .map_err(|e| format!("{e:?}"))?;
+            let mut ring = CompletionRing::try_new(
+                default_ring_layout(PAGE_SIZE as u32),
+                8,
+                8,
+                1,
+                10,
+                1,
+                0,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
             let lbl = LabelSet::new(1, 8, 0, 1);
 
             // Compare synchronous refusal (immediate BadHandle, 0 CQEs) vs consumed invalid ring entry
@@ -4874,12 +5042,14 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
             rights: Rights::READ.union(Rights::WRITE),
             path_hash: 0x1111,
             standing_grant: false,
+            network: NetworkCapKind::None,
         },
         ZoneCapGrant {
             object_id: 20,
             rights: Rights::READ,
             path_hash: 0x2222,
             standing_grant: true,
+            network: NetworkCapKind::None,
         },
     ];
     let root_budget = Budget {
@@ -4911,12 +5081,14 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x9999,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let wider_rights_caps = [ZoneCapGrant {
                 object_id: 20,
                 rights: Rights::READ.union(Rights::WRITE), // parent only has READ!
                 path_hash: 0x2222,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let child_budget = Budget {
                 cost: 300,
@@ -4939,6 +5111,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 clearance: LabelSet::new(0x0003, 0x00FF, 0x0003, 0x0003),
                 initial_label: root_init,
                 allow_zone_create: true,
+                allow_egress: true,
                 mediation_level: 1,
             };
             let before_cost = zm.zone(ZoneId(0)).map_err(|e| format!("{e:?}"))?.free_cost;
@@ -4973,6 +5146,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ, // strictly attenuated from READ|WRITE!
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let child_id = zm
                 .create_child_zone(
@@ -5005,6 +5179,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let sib_budget = Budget {
                 cost: 250,
@@ -5028,6 +5203,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 clearance: LabelSet::new(0x001F, 0x00FF, 0x000F, 0x000F),
                 initial_label: root_init,
                 allow_zone_create: false,
+                allow_egress: true,
                 mediation_level: 1,
             };
             if zm.create_child_zone(ZoneId(0), &elev_spec, &mut alloc)
@@ -5105,12 +5281,14 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x1111,
                 standing_grant: true,
+                network: NetworkCapKind::None,
             }];
             let ok_caps = [ZoneCapGrant {
                 object_id: 10,
                 rights: Rights::READ.union(Rights::WRITE),
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let sub_budget = Budget {
                 cost: 200,
@@ -5133,6 +5311,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                 initial_label: root_init,
                 allow_zone_create: true,
+                allow_egress: true,
                 mediation_level: 2,
             };
             if zm.create_child_zone(ZoneId(0), &base, &mut alloc)
@@ -5156,6 +5335,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let exec_spec = ChildZoneSpec {
                 name_hash: 0xC002,
@@ -5259,12 +5439,14 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
                     path_hash: 0x1111,
                     standing_grant: false,
+                    network: NetworkCapKind::None,
                 },
                 ZoneCapGrant {
                     object_id: 20,
                     rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
                     path_hash: 0x2222,
                     standing_grant: false,
+                    network: NetworkCapKind::None,
                 },
             ];
             let mut plane = NativeZonePlane::try_new_root(
@@ -5303,6 +5485,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: root_clear,
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5332,6 +5515,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5388,6 +5572,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 executable_policy: None,
                 autonomy_grades: None,
                 domain_split: None,
+                allow_egress: None,
             };
             let race1 = plane
                 .race_transfer_and_limit_change(
@@ -5443,6 +5628,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5460,6 +5646,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let race2 = plane
                 .race_transfer_and_limit_change(
@@ -5474,6 +5661,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     RaceOrder::LimitChangeBeforeTransferCommit,
                     &mut alloc,
@@ -5549,6 +5737,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5583,6 +5772,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     RaceOrder::LimitChangeBeforeTransferCommit,
                     &mut alloc,
@@ -5610,6 +5800,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     RaceOrder::LimitChangeBeforeTransferCommit,
                     &mut alloc,
@@ -5636,6 +5827,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: LabelSet::new(0x0007, 0x00FF, 0x0007, 0x0007),
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5669,6 +5861,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     RaceOrder::LimitChangeBeforeTransferCommit,
                     &mut alloc,
@@ -5737,6 +5930,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let mut plane = NativeZonePlane::try_new_root(
                 ROOT_REGION,
@@ -5773,6 +5967,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: root_clear,
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits::default_root(),
@@ -5794,6 +5989,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: root_clear,
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -5840,6 +6036,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     RaceOrder::TransferCommitsBeforeLimitChange,
                     &mut alloc,
@@ -5861,6 +6058,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ,
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             if plane.apply_limit_update(
                 dst,
@@ -5874,6 +6072,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     executable_policy: None,
                     autonomy_grades: None,
                     domain_split: None,
+                    allow_egress: None,
                 },
                 &mut alloc,
             ) != Err(ZoneError::ActiveDescriptorsExceedLimit)
@@ -5905,6 +6104,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         executable_policy: None,
                         autonomy_grades: None,
                         domain_split: None,
+                        allow_egress: None,
                     },
                     &mut alloc,
                 )
@@ -5926,12 +6126,14 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
                     path_hash: 0x5C8A_0001, // private scratch
                     standing_grant: false,
+                    network: NetworkCapKind::None,
                 },
                 ZoneCapGrant {
                     object_id: 20,
                     rights: Rights::READ.union(Rights::TRANSFER),
                     path_hash: 0xBA5E_0001, // shared read-only base
                     standing_grant: true,
+                    network: NetworkCapKind::None,
                 },
             ];
             let mut plane = NativeZonePlane::try_new_root(
@@ -6014,6 +6216,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ.union(Rights::WRITE),
                 path_hash: 0x5C8A_0001,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             // Standing grant into exec MUST fail atomically without leaving an orphan harness!
             let zones_before_pair = plane.zones().zone_count();
@@ -6182,6 +6385,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                     executable_policy: None,
                     autonomy_grades: None,
                     domain_split: None,
+                    allow_egress: None,
                 },
                 &mut alloc,
             );
@@ -6256,6 +6460,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                 rights: Rights::READ.union(Rights::WRITE).union(Rights::TRANSFER),
                 path_hash: 0x1111,
                 standing_grant: false,
+                network: NetworkCapKind::None,
             }];
             let mut plane = NativeZonePlane::try_new_root(
                 ROOT_REGION,
@@ -6292,6 +6497,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: root_clear,
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits::default_root(),
@@ -6313,6 +6519,7 @@ fn cmd_sec02(case_id: &str) -> Result<(), String> {
                         clearance: root_clear,
                         initial_label: root_init,
                         allow_zone_create: false,
+                        allow_egress: true,
                         mediation_level: 1,
                     },
                     ZoneLimits {
@@ -6723,8 +6930,12 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
             g.check_register_window(0xFEB0_0000, SCENARIO_MSIX_REG_LEN, PAGE_SIZE_4K, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if g.check_register_window(0xFEB0_0000, SCENARIO_MSIX_REG_LEN, PAGE_SIZE_16K, &mut alloc)
-                != Err(GuardError::MsixAliasOrWriteDenied)
+            if g.check_register_window(
+                0xFEB0_0000,
+                SCENARIO_MSIX_REG_LEN,
+                PAGE_SIZE_16K,
+                &mut alloc,
+            ) != Err(GuardError::MsixAliasOrWriteDenied)
                 || g.driver_write_msix_table(0xFEB0_2000, &mut alloc)
                     != Err(GuardError::MsixAliasOrWriteDenied)
             {
@@ -6765,8 +6976,16 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             for (n, queue) in [0u16, 2, 8].into_iter().enumerate() {
                 let h = 10 + 3 * n as u64;
                 for i in h..h + 3 {
-                    g.register_buffer(i, 0x300 + i, SCENARIO_DMA_BYTES, rw, false, false, &mut alloc)
-                        .map_err(err)?;
+                    g.register_buffer(
+                        i,
+                        0x300 + i,
+                        SCENARIO_DMA_BYTES,
+                        rw,
+                        false,
+                        false,
+                        &mut alloc,
+                    )
+                    .map_err(err)?;
                 }
                 g.create_guarded_queue(queue, 16, h, h + 1, h + 2, &mut alloc)
                     .map_err(err)?;
@@ -6908,8 +7127,16 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             let rw = Rights::READ.union(Rights::WRITE);
             g.register_buffer(20, 0x300, 8192, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            g.register_buffer(21, 0x310, SCENARIO_DMA_BYTES, Rights::READ, true, false, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            g.register_buffer(
+                21,
+                0x310,
+                SCENARIO_DMA_BYTES,
+                Rights::READ,
+                true,
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
 
             // Publish valid live range [0, 4096) on handle 20!
             let (didx, dgen) = g
@@ -7026,8 +7253,16 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             // 32 MiB backing buffer (8,192 discontiguous 4 KiB pages!) + read-only sealed target!
             g.register_buffer(40, 0x500, 32 * 1024 * 1024, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            g.register_buffer(41, 0x600, SCENARIO_DMA_BYTES, Rights::READ, true, false, &mut alloc)
-                .map_err(|e| format!("{e:?}"))?;
+            g.register_buffer(
+                41,
+                0x600,
+                SCENARIO_DMA_BYTES,
+                Rights::READ,
+                true,
+                false,
+                &mut alloc,
+            )
+            .map_err(|e| format!("{e:?}"))?;
 
             // Attach 8,192-page discontiguous backing to resource 1 on queue 0!
             let sg_count = g
@@ -10430,7 +10665,10 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                         .join("../../../tests/fixtures/net01/scripts")
                 }
             };
-            let run_named = |file: &str| -> Result<fos_nucleus_region::net_proto::scripts::ScriptOutcome, String> {
+            let run_named = |file: &str| -> Result<
+                fos_nucleus_region::net_proto::scripts::ScriptOutcome,
+                String,
+            > {
                 let text = std::fs::read_to_string(fixtures.join(file))
                     .map_err(|e| format!("read {file}: {e}"))?;
                 let script = parse_packet_script(&text)?;
@@ -10443,7 +10681,8 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             let rs = run_named("06_reset_rfc9293_3_5_3.pkt")?;
             println!(
                 "{{\"status\":\"passed\",\"unit\":\"fos-gmu0o.10\",\"case\":\"{case_id}\",\"handshake_established\":{},\"ordered_stream_bytes\":{},\"duplicate_stream_bytes\":{},\"graceful_close_both_closed\":{},\"reset_aborted_closed\":{}}}",
-                hs.client_state == TcpState::Established && hs.server_state == TcpState::Established,
+                hs.client_state == TcpState::Established
+                    && hs.server_state == TcpState::Established,
                 ro.server_delivered_len,
                 dup.server_delivered_len,
                 cl.client_state == TcpState::Closed && cl.server_state == TcpState::Closed,

@@ -57,6 +57,7 @@ pub enum ZoneError {
     DescriptorInFlight,
     InvalidDescriptor,
     InvalidTemplate,
+    EgressForbidden,
     ActiveDescriptorsRemain,
     ObjectLayer(ObjectError),
     InvariantViolation(&'static str),
@@ -480,7 +481,7 @@ impl ZoneTemplate {
     }
 }
 
-/// Monotonic zone limit & descriptor transition request (`SEC.02 G2`, `fos-qiva4`).
+/// Monotonic zone limit & descriptor transition request (`SEC.02 G2`, `fos-qiva4`, `fos-b62dp`).
 #[derive(Clone, Debug)]
 pub struct ZoneLimitUpdate<'a> {
     pub new_epoch: u64,
@@ -492,6 +493,43 @@ pub struct ZoneLimitUpdate<'a> {
     pub executable_policy: Option<ExecutablePolicy>,
     pub autonomy_grades: Option<AutonomyGrades>,
     pub domain_split: Option<DomainIsolationMask>,
+    pub allow_egress: Option<bool>,
+}
+
+/// Network capability classification per plan §13.7 (`fos-b62dp`).
+///
+/// A zone with `allow_egress = false` retains zone-local loopback only (`None` or `Loopback`).
+/// Every capability that sends traffic outside the machine (`Listen`, `Broker`, `Connect`, `Raw`)
+/// is refused on creation, capability/limit updates, descriptor creation, cross-zone descriptor
+/// transfer, and child-zone creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NetworkCapKind {
+    #[default]
+    None = 0,
+    Loopback = 1,
+    Listen = 2,
+    Broker = 3,
+    Connect = 4,
+    Raw = 5,
+}
+
+impl NetworkCapKind {
+    /// True iff this capability authorizes sending traffic outside the machine (§13.7).
+    pub const fn sends_outside_machine(self) -> bool {
+        #[cfg(feature = "lab-seed-ignore-egress")]
+        {
+            let _ = self;
+            false
+        }
+        #[cfg(not(feature = "lab-seed-ignore-egress"))]
+        {
+            matches!(
+                self,
+                Self::Listen | Self::Broker | Self::Connect | Self::Raw
+            )
+        }
+    }
 }
 
 /// Typed capability grant inside a `ZoneDescriptor`.
@@ -501,6 +539,14 @@ pub struct ZoneCapGrant {
     pub rights: Rights,
     pub path_hash: u64,
     pub standing_grant: bool,
+    pub network: NetworkCapKind,
+}
+
+impl ZoneCapGrant {
+    /// True iff this grant authorizes sending traffic outside the machine (§13.7).
+    pub const fn sends_outside_machine(&self) -> bool {
+        self.network.sends_outside_machine()
+    }
 }
 
 /// Witness hash-chained record emitted on every zone creation, descriptor update, limit
@@ -527,9 +573,10 @@ pub enum ZoneEventKind {
     DescriptorTransferred = 6,
     TransferRefused = 7,
     DescriptorReleased = 8,
+    EgressRefused = 9,
 }
 
-/// Specification to create a child zone under an open parent zone (`fos-gu1g`, `fos-4gf0`).
+/// Specification to create a child zone under an open parent zone (`fos-gu1g`, `fos-4gf0`, `fos-b62dp`).
 #[derive(Clone, Debug)]
 pub struct ChildZoneSpec<'a> {
     pub name_hash: u64,
@@ -543,6 +590,7 @@ pub struct ChildZoneSpec<'a> {
     pub clearance: LabelSet,
     pub initial_label: LabelSet,
     pub allow_zone_create: bool,
+    pub allow_egress: bool,
     pub mediation_level: u8,
 }
 
@@ -560,6 +608,7 @@ pub struct ZoneDescriptor {
     pub depot_image_digest: u64,
     pub phase: RegionPhase,
     pub allow_zone_create: bool,
+    pub allow_egress: bool,
     pub policy_epoch: u64,
     pub mediation_level: u8,
     pub capabilities: FallibleVec<ZoneCapGrant>,
@@ -590,6 +639,7 @@ impl ZoneDescriptor {
         grants.iter().any(|p| {
             p.object_id == req.object_id
                 && p.path_hash == req.path_hash
+                && p.network == req.network
                 && req.rights.is_subset_of(p.rights)
                 && (!req.standing_grant || p.standing_grant)
         })
@@ -622,17 +672,25 @@ fn ct_eq_u64(a: u64, b: u64) -> bool {
 }
 
 /// Count of zone Witness records lost under memory exhaustion on non-fatal refusal/abort paths
-/// (`fos-gmu0o.19`, plan §7.10).
+/// (`fos-gmu0o.19`, `fos-b62dp`, plan §7.10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ZoneWitnessLostCounts {
     pub transfer_refused: u64,
     pub transfer_aborted: u64,
+    pub egress_refused: u64,
 }
 
 impl ZoneWitnessLostCounts {
     pub const fn total(&self) -> u64 {
-        self.transfer_refused + self.transfer_aborted
+        self.transfer_refused + self.transfer_aborted + self.egress_refused
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LostWitnessReason {
+    TransferRefused,
+    TransferAborted,
+    EgressRefused,
 }
 
 /// `SEC.02 G1→G2` Zone Hierarchy, Capability-Monotonicity, Limit Enforcement, Budget Carving,
@@ -710,6 +768,7 @@ impl ZoneManager {
                     depot_image_digest: 0x0001_0001,
                     phase: RegionPhase::Open,
                     allow_zone_create: true,
+                    allow_egress: true,
                     policy_epoch: 1,
                     mediation_level: 1,
                     capabilities: caps,
@@ -946,7 +1005,7 @@ impl ZoneManager {
     }
 
     /// Record a refusal/abort Witness entry, advancing `next_witness_seq` and raising the
-    /// matching lost-record counter if `alloc` is exhausted (`fos-gmu0o.19`, plan §7.10).
+    /// matching lost-record counter if `alloc` is exhausted (`fos-gmu0o.19`, `fos-b62dp`, plan §7.10).
     #[allow(clippy::too_many_arguments)]
     fn record_witness_or_count(
         &mut self,
@@ -955,7 +1014,7 @@ impl ZoneManager {
         policy_epoch: u64,
         event_kind: ZoneEventKind,
         detail_hash: u64,
-        is_abort: bool,
+        reason: LostWitnessReason,
         alloc: &mut AllocBudget,
     ) {
         if self
@@ -970,14 +1029,40 @@ impl ZoneManager {
             .is_err()
         {
             self.next_witness_seq = self.next_witness_seq.saturating_add(1);
-            if is_abort {
-                self.lost_witness_records.transfer_aborted =
-                    self.lost_witness_records.transfer_aborted.saturating_add(1);
-            } else {
-                self.lost_witness_records.transfer_refused =
-                    self.lost_witness_records.transfer_refused.saturating_add(1);
+            match reason {
+                LostWitnessReason::TransferRefused => {
+                    self.lost_witness_records.transfer_refused =
+                        self.lost_witness_records.transfer_refused.saturating_add(1);
+                }
+                LostWitnessReason::TransferAborted => {
+                    self.lost_witness_records.transfer_aborted =
+                        self.lost_witness_records.transfer_aborted.saturating_add(1);
+                }
+                LostWitnessReason::EgressRefused => {
+                    self.lost_witness_records.egress_refused =
+                        self.lost_witness_records.egress_refused.saturating_add(1);
+                }
             }
         }
+    }
+
+    fn record_egress_refusal(
+        &mut self,
+        zone_id: ZoneId,
+        parent_zone: Option<ZoneId>,
+        policy_epoch: u64,
+        detail_hash: u64,
+        alloc: &mut AllocBudget,
+    ) {
+        self.record_witness_or_count(
+            zone_id,
+            parent_zone,
+            policy_epoch,
+            ZoneEventKind::EgressRefused,
+            detail_hash,
+            LostWitnessReason::EgressRefused,
+            alloc,
+        );
     }
 
     fn validate_child_zone(
@@ -989,6 +1074,14 @@ impl ZoneManager {
         let p = self.zone(parent_id)?;
         if p.phase != RegionPhase::Open {
             return Err(ZoneError::ZoneNotOpen);
+        }
+        // §13.7 / fos-b62dp: a zone whose template/policy forbids egress cannot receive an
+        // outbound network capability at creation and cannot enable egress through a child zone.
+        if (!p.allow_egress && spec.allow_egress)
+            || ((!p.allow_egress || !spec.allow_egress)
+                && spec.capabilities.iter().any(|c| c.sends_outside_machine()))
+        {
+            return Err(ZoneError::EgressForbidden);
         }
         if !p.allow_zone_create {
             return Err(ZoneError::MissingZoneCreateRight);
@@ -1081,7 +1174,24 @@ impl ZoneManager {
         alloc: &mut AllocBudget,
     ) -> Result<ZoneId, ZoneError> {
         let (parent_epoch, parent_free_cost, parent_free_cpu, parent_free_mem) =
-            self.validate_child_zone(parent_id, spec, limits)?;
+            match self.validate_child_zone(parent_id, spec, limits) {
+                Ok(v) => v,
+                Err(ZoneError::EgressForbidden) => {
+                    if let Ok((p_parent, p_epoch)) =
+                        self.zone(parent_id).map(|p| (p.parent, p.policy_epoch))
+                    {
+                        self.record_egress_refusal(
+                            parent_id,
+                            p_parent,
+                            p_epoch,
+                            spec.name_hash ^ spec.template_hash ^ 0xE601,
+                            alloc,
+                        );
+                    }
+                    return Err(ZoneError::EgressForbidden);
+                }
+                Err(e) => return Err(e),
+            };
 
         let next_region_id = self
             .next_region_id
@@ -1110,6 +1220,7 @@ impl ZoneManager {
             depot_image_digest: spec.depot_image_digest,
             phase: RegionPhase::Open,
             allow_zone_create: spec.allow_zone_create,
+            allow_egress: spec.allow_egress,
             policy_epoch: parent_epoch,
             mediation_level: spec.mediation_level,
             capabilities: caps,
@@ -1207,8 +1318,9 @@ impl ZoneManager {
     }
 
     /// Monotonically attenuate a live zone's capability descriptor and record the change in Witness (`§22.4`).
-    /// Refuses any widening beyond the zone's existing capabilities, any standing grant on `AgentExec`/`Connector`,
-    /// or any removal that would leave an open child zone holding authority its parent no longer covers.
+    /// Refuses any widening beyond the zone's existing capabilities, any outbound network capability
+    /// when `allow_egress = false`, any standing grant on `AgentExec`/`Connector`, or any removal
+    /// that would leave an open child zone holding authority its parent no longer covers.
     pub fn attenuate_zone_capabilities(
         &mut self,
         id: ZoneId,
@@ -1216,7 +1328,7 @@ impl ZoneManager {
         new_epoch: u64,
         alloc: &mut AllocBudget,
     ) -> Result<(), ZoneError> {
-        let parent = {
+        let (parent, cur_epoch, egress_denied) = {
             let z = self.zone(id)?;
             if z.phase != RegionPhase::Open {
                 return Err(ZoneError::ZoneNotOpen);
@@ -1224,6 +1336,18 @@ impl ZoneManager {
             if new_epoch <= z.policy_epoch {
                 return Err(ZoneError::InvariantViolation("policy epoch must advance"));
             }
+            (
+                z.parent,
+                z.policy_epoch,
+                !z.allow_egress && new_capabilities.iter().any(|c| c.sends_outside_machine()),
+            )
+        };
+        if egress_denied {
+            self.record_egress_refusal(id, parent, cur_epoch, new_epoch ^ 0xE602, alloc);
+            return Err(ZoneError::EgressForbidden);
+        }
+        {
+            let z = self.zone(id)?;
             if z.role.forbids_standing_grants() && new_capabilities.iter().any(|c| c.standing_grant)
             {
                 return Err(ZoneError::SessionSplitViolated);
@@ -1243,8 +1367,7 @@ impl ZoneManager {
                     }
                 }
             }
-            z.parent
-        };
+        }
 
         let mut caps = FallibleVec::try_with_capacity(new_capabilities.len(), alloc)
             .map_err(|_| ZoneError::OutOfMemory)?;
@@ -1278,7 +1401,7 @@ impl ZoneManager {
     ) -> Result<(), ZoneError> {
         let subtree_mem = self.subtree_memory_local(id)?;
         let live_children = self.live_child_count(id);
-        let (parent, next_limits, next_mem_limit, next_clearance) = {
+        let (parent, cur_epoch, next_allow_egress, egress_refusal_detail) = {
             let z = self.zone(id)?;
             if z.phase != RegionPhase::Open {
                 return Err(ZoneError::ZoneNotOpen);
@@ -1286,6 +1409,40 @@ impl ZoneManager {
             if update.new_epoch <= z.policy_epoch {
                 return Err(ZoneError::InvariantViolation("policy epoch must advance"));
             }
+            let next_allow_egress = update.allow_egress.unwrap_or(z.allow_egress);
+            let mut refusal: Option<u64> = None;
+            if !z.allow_egress && next_allow_egress {
+                refusal = Some(update.new_epoch ^ 0xE603);
+            } else if !next_allow_egress {
+                let effective_caps = update.capabilities.unwrap_or(z.capabilities.as_slice());
+                if effective_caps.iter().any(|c| c.sends_outside_machine()) {
+                    refusal = Some(update.new_epoch ^ 0xE604);
+                } else {
+                    for child in self.zones.as_slice() {
+                        if child.parent == Some(id)
+                            && child.phase != RegionPhase::Closed
+                            && (child.allow_egress
+                                || child
+                                    .capabilities
+                                    .as_slice()
+                                    .iter()
+                                    .any(|c| c.sends_outside_machine()))
+                        {
+                            refusal = Some((child.id.0 as u64) ^ 0xE605);
+                            break;
+                        }
+                    }
+                }
+            }
+            (z.parent, z.policy_epoch, next_allow_egress, refusal)
+        };
+        if let Some(detail) = egress_refusal_detail {
+            self.record_egress_refusal(id, parent, cur_epoch, detail, alloc);
+            return Err(ZoneError::EgressForbidden);
+        }
+
+        let (next_limits, next_mem_limit, next_clearance) = {
+            let z = self.zone(id)?;
 
             let mut next_limits = z.limits;
             if let Some(md) = update.max_descriptors {
@@ -1379,7 +1536,7 @@ impl ZoneManager {
                 }
             }
 
-            (z.parent, next_limits, next_mem_limit, next_clearance)
+            (next_limits, next_mem_limit, next_clearance)
         };
 
         let new_caps_vec = if let Some(req_caps) = update.capabilities {
@@ -1394,7 +1551,14 @@ impl ZoneManager {
             None
         };
 
-        let detail = next_limits.digest() ^ next_mem_limit ^ label_tag(next_clearance);
+        let detail = next_limits.digest()
+            ^ next_mem_limit
+            ^ label_tag(next_clearance)
+            ^ if update.allow_egress.is_some() {
+                u64::from(next_allow_egress) ^ 0xE600
+            } else {
+                0
+            };
         self.record_witness(
             id,
             parent,
@@ -1405,6 +1569,7 @@ impl ZoneManager {
         )?;
         if let Some(z) = self.zones.get_mut(id.0) {
             z.limits = next_limits;
+            z.allow_egress = next_allow_egress;
             z.granted_budget.memory_limit = next_mem_limit;
             z.clearance = next_clearance;
             if let Some(caps) = new_caps_vec {
@@ -1545,6 +1710,18 @@ impl ZoneManager {
         Ok(())
     }
 
+    /// Seeded fault control (`fos-b62dp`): deliberately flip a zone's `allow_egress` flag without
+    /// policy checks to verify `verify_invariants()` and `observe_zone_sink()` catch any bypass!
+    pub fn corrupt_zone_egress_for_test(
+        &mut self,
+        id: ZoneId,
+        allow_egress: bool,
+    ) -> Result<(), ZoneError> {
+        let z = self.zones.get_mut(id.0).ok_or(ZoneError::InvalidZone)?;
+        z.allow_egress = allow_egress;
+        Ok(())
+    }
+
     /// Independent capability-monotonicity, quiescence, budget-conservation, limit-monotonicity,
     /// and Witness hash-chain oracle (`fos-b9wwz`, `fos-qiva4`)!
     pub fn verify_invariants(&self) -> Result<(), ZoneError> {
@@ -1615,9 +1792,25 @@ impl ZoneManager {
                     "AgentExec zone holds standing grant",
                 ));
             }
+            if z.phase != RegionPhase::Closed
+                && !z.allow_egress
+                && z.capabilities
+                    .as_slice()
+                    .iter()
+                    .any(|c| c.sends_outside_machine())
+            {
+                return Err(ZoneError::InvariantViolation(
+                    "zone with allow_egress=false holds egress capability",
+                ));
+            }
             if let Some(pid) = z.parent {
                 let p = self.zone(pid)?;
                 if z.phase != RegionPhase::Closed {
+                    if !p.allow_egress && z.allow_egress {
+                        return Err(ZoneError::InvariantViolation(
+                            "child zone allows egress under parent with allow_egress=false",
+                        ));
+                    }
                     if !p.clearance.dominates(z.clearance) {
                         return Err(ZoneError::InvariantViolation(
                             "child clearance exceeds parent ceiling",
@@ -1883,6 +2076,7 @@ pub struct ZoneDescriptorMeta {
     pub path_hash: u64,
     pub label: LabelSet,
     pub standing_grant: bool,
+    pub network: NetworkCapKind,
     pub in_flight: bool,
 }
 
@@ -1919,6 +2113,7 @@ pub struct PendingDescriptorTransfer {
     pub label: LabelSet,
     pub requested_rights: Rights,
     pub standing_grant: bool,
+    pub network: NetworkCapKind,
     pub transfer_cost: u64,
     pub transfer_cpu: u64,
     pub src_snapshot_epoch: u64,
@@ -2077,7 +2272,26 @@ impl NativeZonePlane {
         alloc: &mut AllocBudget,
     ) -> Result<ZoneId, ZoneError> {
         let (parent_epoch, parent_free_cost, parent_free_cpu, parent_free_mem) =
-            self.zones.validate_child_zone(parent_id, spec, limits)?;
+            match self.zones.validate_child_zone(parent_id, spec, limits) {
+                Ok(v) => v,
+                Err(ZoneError::EgressForbidden) => {
+                    if let Ok((p_parent, p_epoch)) = self
+                        .zones
+                        .zone(parent_id)
+                        .map(|p| (p.parent, p.policy_epoch))
+                    {
+                        self.zones.record_egress_refusal(
+                            parent_id,
+                            p_parent,
+                            p_epoch,
+                            spec.name_hash ^ spec.template_hash ^ 0xE601,
+                            alloc,
+                        );
+                    }
+                    return Err(ZoneError::EgressForbidden);
+                }
+                Err(e) => return Err(e),
+            };
         let next_region_id = self
             .zones
             .next_region_id
@@ -2127,6 +2341,7 @@ impl NativeZonePlane {
             depot_image_digest: spec.depot_image_digest,
             phase: RegionPhase::Open,
             allow_zone_create: spec.allow_zone_create,
+            allow_egress: spec.allow_egress,
             policy_epoch: parent_epoch,
             mediation_level: spec.mediation_level,
             capabilities: caps,
@@ -2186,6 +2401,23 @@ impl NativeZonePlane {
         alloc: &mut AllocBudget,
     ) -> Result<ZoneId, ZoneError> {
         template.verify()?;
+        if !template.allow_egress && capabilities.iter().any(|c| c.sends_outside_machine()) {
+            let (p_parent, p_epoch) = {
+                let p = self.zones.zone(parent_id)?;
+                if p.phase != RegionPhase::Open {
+                    return Err(ZoneError::ZoneNotOpen);
+                }
+                (p.parent, p.policy_epoch)
+            };
+            self.zones.record_egress_refusal(
+                parent_id,
+                p_parent,
+                p_epoch,
+                name_hash ^ template.template_hash ^ 0xE601,
+                alloc,
+            );
+            return Err(ZoneError::EgressForbidden);
+        }
         if !template.allow_standing_grants && capabilities.iter().any(|c| c.standing_grant) {
             return Err(ZoneError::SessionSplitViolated);
         }
@@ -2209,6 +2441,7 @@ impl NativeZonePlane {
             clearance: template.max_clearance,
             initial_label: template.min_initial_label,
             allow_zone_create: template.allow_zone_create,
+            allow_egress: template.allow_egress,
             mediation_level: template.mediation_level,
         };
         self.create_child_zone(parent_id, &spec, template.limits, alloc)
@@ -2268,6 +2501,7 @@ impl NativeZonePlane {
             clearance: harness_template.max_clearance,
             initial_label: harness_template.min_initial_label,
             allow_zone_create: harness_template.allow_zone_create,
+            allow_egress: harness_template.allow_egress,
             mediation_level: harness_template.mediation_level,
         };
         let exec_spec = ChildZoneSpec {
@@ -2282,17 +2516,35 @@ impl NativeZonePlane {
             clearance: exec_template.max_clearance,
             initial_label: exec_template.min_initial_label,
             allow_zone_create: exec_template.allow_zone_create,
+            allow_egress: exec_template.allow_egress,
             mediation_level: exec_template.mediation_level,
         };
         // Pre-validate BOTH zones AND their combined budget/child-slot carve before mutating anything!
-        let _ = self.zones.validate_child_zone(
-            supervisor_id,
-            &harness_spec,
-            harness_template.limits,
-        )?;
-        let _ = self
-            .zones
-            .validate_child_zone(supervisor_id, &exec_spec, exec_template.limits)?;
+        for (spec_ref, limits_ref) in [
+            (&harness_spec, harness_template.limits),
+            (&exec_spec, exec_template.limits),
+        ] {
+            if let Err(err) = self
+                .zones
+                .validate_child_zone(supervisor_id, spec_ref, limits_ref)
+            {
+                if err == ZoneError::EgressForbidden
+                    && let Ok((s_parent, s_epoch)) = self
+                        .zones
+                        .zone(supervisor_id)
+                        .map(|p| (p.parent, p.policy_epoch))
+                {
+                    self.zones.record_egress_refusal(
+                        supervisor_id,
+                        s_parent,
+                        s_epoch,
+                        spec_ref.name_hash ^ spec_ref.template_hash ^ 0xE601,
+                        alloc,
+                    );
+                }
+                return Err(err);
+            }
+        }
         {
             let sup = self.zones.zone(supervisor_id)?;
             let total_cost = harness_budget
@@ -2398,6 +2650,7 @@ impl NativeZonePlane {
                     depot_image_digest: harness_spec.depot_image_digest,
                     phase: RegionPhase::Open,
                     allow_zone_create: harness_spec.allow_zone_create,
+                    allow_egress: harness_spec.allow_egress,
                     policy_epoch: sup_epoch,
                     mediation_level: harness_spec.mediation_level,
                     capabilities: h_caps,
@@ -2436,6 +2689,7 @@ impl NativeZonePlane {
                     depot_image_digest: exec_spec.depot_image_digest,
                     phase: RegionPhase::Open,
                     allow_zone_create: exec_spec.allow_zone_create,
+                    allow_egress: exec_spec.allow_egress,
                     policy_epoch: sup_epoch,
                     mediation_level: exec_spec.mediation_level,
                     capabilities: e_caps,
@@ -2508,40 +2762,90 @@ impl NativeZonePlane {
         initial_value: u64,
         alloc: &mut AllocBudget,
     ) -> Result<HandleValue, ZoneError> {
-        let (table_id, home_region, parent, epoch) = {
+        self.create_zone_descriptor_with_network(
+            zone_id,
+            cap_object_id,
+            path_hash,
+            rights,
+            label,
+            standing_grant,
+            NetworkCapKind::None,
+            initial_value,
+            alloc,
+        )
+    }
+
+    /// Create a real native kernel object & handle with an explicit §13.7 `NetworkCapKind`,
+    /// refusing outbound network capabilities when `zone.allow_egress == false` (`fos-b62dp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_zone_descriptor_with_network(
+        &mut self,
+        zone_id: ZoneId,
+        cap_object_id: u64,
+        path_hash: u64,
+        rights: Rights,
+        label: LabelSet,
+        standing_grant: bool,
+        network: NetworkCapKind,
+        initial_value: u64,
+        alloc: &mut AllocBudget,
+    ) -> Result<HandleValue, ZoneError> {
+        let (table_id, home_region, parent, epoch, egress_denied) = {
             let z = self.zones.zone(zone_id)?;
             if z.phase != RegionPhase::Open {
                 return Err(ZoneError::ZoneNotOpen);
             }
-            if z.role.forbids_standing_grants() && standing_grant {
-                return Err(ZoneError::SessionSplitViolated);
+            if !z.allow_egress && network.sends_outside_machine() {
+                (
+                    self.table_id(zone_id)?,
+                    z.root_region,
+                    z.parent,
+                    z.policy_epoch,
+                    true,
+                )
+            } else {
+                if z.role.forbids_standing_grants() && standing_grant {
+                    return Err(ZoneError::SessionSplitViolated);
+                }
+                let used = z
+                    .active_descriptors
+                    .checked_add(z.reserved_descriptors)
+                    .ok_or(ZoneError::DescriptorLimitExceeded)?;
+                if used >= z.limits.max_descriptors {
+                    return Err(ZoneError::DescriptorLimitExceeded);
+                }
+                let req_cap = ZoneCapGrant {
+                    object_id: cap_object_id,
+                    rights,
+                    path_hash,
+                    standing_grant,
+                    network,
+                };
+                if !z.covers_capability(&req_cap) {
+                    return Err(ZoneError::CapabilityExceedsParent);
+                }
+                if !z.clearance.dominates(label) {
+                    return Err(ZoneError::ClearanceExceedsParent);
+                }
+                (
+                    self.table_id(zone_id)?,
+                    z.root_region,
+                    z.parent,
+                    z.policy_epoch,
+                    false,
+                )
             }
-            let used = z
-                .active_descriptors
-                .checked_add(z.reserved_descriptors)
-                .ok_or(ZoneError::DescriptorLimitExceeded)?;
-            if used >= z.limits.max_descriptors {
-                return Err(ZoneError::DescriptorLimitExceeded);
-            }
-            let req_cap = ZoneCapGrant {
-                object_id: cap_object_id,
-                rights,
-                path_hash,
-                standing_grant,
-            };
-            if !z.covers_capability(&req_cap) {
-                return Err(ZoneError::CapabilityExceedsParent);
-            }
-            if !z.clearance.dominates(label) {
-                return Err(ZoneError::ClearanceExceedsParent);
-            }
-            (
-                self.table_id(zone_id)?,
-                z.root_region,
-                z.parent,
-                z.policy_epoch,
-            )
         };
+        if egress_denied {
+            self.zones.record_egress_refusal(
+                zone_id,
+                parent,
+                epoch,
+                cap_object_id ^ rights.bits() ^ 0xE607,
+                alloc,
+            );
+            return Err(ZoneError::EgressForbidden);
+        }
 
         // Pre-reserve metadata & Witness slots BEFORE calling ObjectManager so OOM leaves zero drift!
         self.descriptors
@@ -2590,6 +2894,7 @@ impl NativeZonePlane {
                     path_hash,
                     label,
                     standing_grant,
+                    network,
                     in_flight: false,
                 },
                 alloc,
@@ -2688,29 +2993,71 @@ impl NativeZonePlane {
         update: &ZoneLimitUpdate<'_>,
         alloc: &mut AllocBudget,
     ) -> Result<(), ZoneError> {
-        let table_id = self.table_id(zone_id)?;
-        let tbl = self.objects.table(table_id).map_err(map_object_error)?;
-        // Check EVERY live committed handle in `zone_id` against tightened capabilities & clearance!
-        for meta in self.descriptors.as_slice() {
-            if meta.zone_id != zone_id {
-                continue;
+        let (z_parent, z_epoch, z_allow_egress, next_allow_egress) = {
+            let z = self.zones.zone(zone_id)?;
+            if z.phase != RegionPhase::Open {
+                return Err(ZoneError::ZoneNotOpen);
             }
-            let entry = tbl.lookup_raw(meta.handle).map_err(map_object_error)?;
-            if let Some(new_caps) = update.capabilities {
-                let live_grant = ZoneCapGrant {
-                    object_id: meta.cap_object_id,
-                    rights: entry.rights,
-                    path_hash: meta.path_hash,
-                    standing_grant: meta.standing_grant,
-                };
-                if !ZoneDescriptor::slice_covers_capability(new_caps, &live_grant) {
+            if update.new_epoch <= z.policy_epoch {
+                return Err(ZoneError::InvariantViolation("policy epoch must advance"));
+            }
+            (
+                z.parent,
+                z.policy_epoch,
+                z.allow_egress,
+                update.allow_egress.unwrap_or(z.allow_egress),
+            )
+        };
+        if !z_allow_egress && next_allow_egress {
+            self.zones.record_egress_refusal(
+                zone_id,
+                z_parent,
+                z_epoch,
+                update.new_epoch ^ 0xE603,
+                alloc,
+            );
+            return Err(ZoneError::EgressForbidden);
+        }
+        let table_id = self.table_id(zone_id)?;
+        let live_egress_cap = if !next_allow_egress {
+            self.descriptors
+                .as_slice()
+                .iter()
+                .find(|m| m.zone_id == zone_id && m.network.sends_outside_machine())
+                .map(|m| m.cap_object_id)
+        } else {
+            None
+        };
+        if let Some(cap_id) = live_egress_cap {
+            self.zones
+                .record_egress_refusal(zone_id, z_parent, z_epoch, cap_id ^ 0xE606, alloc);
+            return Err(ZoneError::EgressForbidden);
+        }
+        {
+            let tbl = self.objects.table(table_id).map_err(map_object_error)?;
+            // Check EVERY live committed handle in `zone_id` against tightened capabilities & clearance!
+            for meta in self.descriptors.as_slice() {
+                if meta.zone_id != zone_id {
+                    continue;
+                }
+                let entry = tbl.lookup_raw(meta.handle).map_err(map_object_error)?;
+                if let Some(new_caps) = update.capabilities {
+                    let live_grant = ZoneCapGrant {
+                        object_id: meta.cap_object_id,
+                        rights: entry.rights,
+                        path_hash: meta.path_hash,
+                        standing_grant: meta.standing_grant,
+                        network: meta.network,
+                    };
+                    if !ZoneDescriptor::slice_covers_capability(new_caps, &live_grant) {
+                        return Err(ZoneError::ActiveDescriptorsExceedLimit);
+                    }
+                }
+                if let Some(new_clr) = update.clearance
+                    && !new_clr.dominates(meta.label)
+                {
                     return Err(ZoneError::ActiveDescriptorsExceedLimit);
                 }
-            }
-            if let Some(new_clr) = update.clearance
-                && !new_clr.dominates(meta.label)
-            {
-                return Err(ZoneError::ActiveDescriptorsExceedLimit);
             }
         }
         self.zones.apply_limit_update(zone_id, update, alloc)
@@ -2737,7 +3084,16 @@ impl NativeZonePlane {
             }
             (s.policy_epoch, s.free_cost, s.free_cpu)
         };
-        let (dst_parent, dst_epoch, dst_role, dst_active, dst_reserved, dst_max, dst_clear) = {
+        let (
+            dst_parent,
+            dst_epoch,
+            dst_role,
+            dst_allow_egress,
+            dst_active,
+            dst_reserved,
+            dst_max,
+            dst_clear,
+        ) = {
             let d = self.zones.zone(req.dst)?;
             if d.phase != RegionPhase::Open {
                 return Err(ZoneError::ZoneNotOpen);
@@ -2746,6 +3102,7 @@ impl NativeZonePlane {
                 d.parent,
                 d.policy_epoch,
                 d.role,
+                d.allow_egress,
                 d.active_descriptors,
                 d.reserved_descriptors,
                 d.limits.max_descriptors,
@@ -2772,7 +3129,7 @@ impl NativeZonePlane {
                 dst_epoch,
                 ZoneEventKind::TransferRefused,
                 meta.cap_object_id ^ req.requested_rights.bits() ^ code,
-                false,
+                LostWitnessReason::TransferRefused,
                 alloc,
             );
         };
@@ -2804,12 +3161,24 @@ impl NativeZonePlane {
             record_refusal(&mut self.zones, 3, alloc);
             return Err(ZoneError::SessionSplitViolated);
         }
+        // 2b. §13.7 / fos-b62dp: destination with `allow_egress = false` cannot receive outbound network handles!
+        if !dst_allow_egress && meta.network.sends_outside_machine() {
+            self.zones.record_egress_refusal(
+                req.dst,
+                dst_parent,
+                dst_epoch,
+                meta.cap_object_id ^ req.requested_rights.bits() ^ 0xE608,
+                alloc,
+            );
+            return Err(ZoneError::EgressForbidden);
+        }
         // 3. Destination zone capability cover!
         let dst_req_cap = ZoneCapGrant {
             object_id: meta.cap_object_id,
             rights: req.requested_rights,
             path_hash: meta.path_hash,
             standing_grant: req.standing_grant,
+            network: meta.network,
         };
         if !self.zones.zone(req.dst)?.covers_capability(&dst_req_cap) {
             record_refusal(&mut self.zones, 4, alloc);
@@ -2888,6 +3257,7 @@ impl NativeZonePlane {
                     label: meta.label,
                     requested_rights: req.requested_rights,
                     standing_grant: req.standing_grant,
+                    network: meta.network,
                     transfer_cost: req.transfer_cost,
                     transfer_cpu: req.transfer_cpu,
                     src_snapshot_epoch: src_epoch,
@@ -2990,11 +3360,15 @@ impl NativeZonePlane {
             if d.role.forbids_standing_grants() && rec.standing_grant {
                 return Err(ZoneError::SessionSplitViolated);
             }
+            if !d.allow_egress && rec.network.sends_outside_machine() {
+                return Err(ZoneError::EgressForbidden);
+            }
             let dst_cap = ZoneCapGrant {
                 object_id: rec.cap_object_id,
                 rights: rec.requested_rights,
                 path_hash: rec.path_hash,
                 standing_grant: rec.standing_grant,
+                network: rec.network,
             };
             if !d.covers_capability(&dst_cap) {
                 return Err(ZoneError::CapabilityExceedsParent);
@@ -3029,15 +3403,25 @@ impl NativeZonePlane {
             let _released = self
                 .release_pending_reservation(id)
                 .expect("verified pending transfer reservation can be released");
-            self.zones.record_witness_or_count(
-                rec.dst,
-                dst_parent,
-                dst_epoch,
-                ZoneEventKind::TransferRefused,
-                rec.cap_object_id ^ rec.requested_rights.bits() ^ dst_epoch,
-                false,
-                alloc,
-            );
+            if err == ZoneError::EgressForbidden {
+                self.zones.record_egress_refusal(
+                    rec.dst,
+                    dst_parent,
+                    dst_epoch,
+                    rec.cap_object_id ^ rec.requested_rights.bits() ^ dst_epoch ^ 0xE609,
+                    alloc,
+                );
+            } else {
+                self.zones.record_witness_or_count(
+                    rec.dst,
+                    dst_parent,
+                    dst_epoch,
+                    ZoneEventKind::TransferRefused,
+                    rec.cap_object_id ^ rec.requested_rights.bits() ^ dst_epoch,
+                    LostWitnessReason::TransferRefused,
+                    alloc,
+                );
+            }
             return Err(err);
         }
 
@@ -3076,7 +3460,7 @@ impl NativeZonePlane {
                         dst_epoch,
                         ZoneEventKind::TransferRefused,
                         rec.cap_object_id ^ dst_epoch,
-                        false,
+                        LostWitnessReason::TransferRefused,
                         alloc,
                     );
                 }
@@ -3106,6 +3490,7 @@ impl NativeZonePlane {
                     path_hash: rec.path_hash,
                     label: rec.label,
                     standing_grant: rec.standing_grant,
+                    network: rec.network,
                     in_flight: false,
                 },
                 alloc,
@@ -3164,7 +3549,7 @@ impl NativeZonePlane {
             dst_epoch,
             ZoneEventKind::TransferRefused,
             rec.cap_object_id ^ 0xAB07,
-            true,
+            LostWitnessReason::TransferAborted,
             alloc,
         );
         Ok(())
@@ -3302,10 +3687,12 @@ impl NativeZonePlane {
                             rights: entry.rights,
                             path_hash: meta.path_hash,
                             standing_grant: meta.standing_grant,
+                            network: meta.network,
                         };
                         if !z.covers_capability(&req)
                             || !z.clearance.dominates(meta.label)
                             || (z.role.forbids_standing_grants() && meta.standing_grant)
+                            || (!z.allow_egress && meta.network.sends_outside_machine())
                         {
                             any_handle_exceeds_policy = true;
                         }
@@ -3436,5 +3823,16 @@ impl NativeZonePlane {
             .ok_or(ZoneError::InvalidZone)?;
         z.capabilities.clear();
         Ok(())
+    }
+
+    /// Seeded negative control (`fos-b62dp`): flip `allow_egress` without policy checks to prove
+    /// `observe_zone_sink()` and `verify_invariants()` catch any live egress handle violation!
+    pub fn corrupt_zone_egress_for_test(
+        &mut self,
+        zone_id: ZoneId,
+        allow_egress: bool,
+    ) -> Result<(), ZoneError> {
+        self.zones
+            .corrupt_zone_egress_for_test(zone_id, allow_egress)
     }
 }

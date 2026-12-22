@@ -54,6 +54,47 @@ Executed via `fos-nucleus-region sta03` and orchestrated by `scripts/test_sta03_
 * **`fos-nwc7`:** Vary hidden rows (including poisoned trap rows) under a fixed caller budget; verify identical visible rows, counts, and budget cost, plus refusal of non-`SELECT` statements.
 * **`fos-fmnk`:** Integrated E2E reconciliation joining all seven unit rows and clean-fixture replay.
 
+## Engine and qualification (`STA.02`)
+
+`crates/services/atlasd` links FrankenSQLite at the revision that `constellation.lock` admits. It is a workspace of its own, so the kernel crates never see that closure. `scripts/check_constellation.py --check` reads its `Cargo.lock` and refuses a second asupersync line, a second RaptorQ source or another FrankenSQLite revision.
+
+* **Copy:** `Store` keeps one copy in memory. `Store::apply` runs a batch as one transaction that also writes `witness_meta` (`applied_seq`, `chain_hash`, `schema_version`). A batch that fails or is cancelled is rolled back, and the copy must then still hold the prefix it had before. If it does not, it answers nothing any more.
+* **Settings:** Strict `PRAGMA`s, foreign keys and temporary tables in memory are on, and FrankenSQLite's concurrent writers are off. Each is read back when a copy opens.
+* **Readers:** `Replicas` runs every copy on a thread of its own. A reader names the prefix it wants and gets the answer at exactly that prefix, or the error `NotHeld`.
+
+`scripts/test_sta02_e2e.py --unit --e2e --atlasd PATH` runs the qualification against a built `atlasd`. The binary reports what the engine did, and Python judges the report against stock SQLite, a model without SQL and hashes of its own. Without a binary the result is `did_not_run`.
+
+| Case | What runs on FrankenSQLite | What must be noticed |
+|---|---|---|
+| `fos-q8ii` | Settings read back, an unknown `PRAGMA` | A different revision in the manifest or the lock file, a `PRAGMA` that is ignored |
+| `fos-hjhv` | The frozen records, 600 generated records, 400 generated queries | A changed row, a lost statement |
+| `fos-jg5o` | Three writers that start from the same prefix | A second writer that takes effect |
+| `fos-71rx` | A power cut after every operation of a simulated disk, and operations that fail | A disk that ignores syncs, a copy with other rows |
+| `fos-mx60` | Cancellation at every statement, readers beside the projector, rebuilds with other batches | Half a batch, a cancelled batch that stays |
+
+These runs qualify the memory profile. The six verdicts of plan §20.2 are about a durable file on its intended storage, so passing here does not grant any of them. The crash runs use one connection on a simulated disk (`Simulated`). They say nothing about a real disk or about locks between processes. The reader run uses real threads, so it samples schedules and does not cover all of them.
+
+**Check 3 fails at `0f117e37`, so Atlas has no durable file.** `select_storage_profile` then selects the memory profile. Only this check may fail without refusing both profiles, because no crash can leave a copy in memory behind. `fos-71rx` stays red until the engine is repaired.
+
+* **Disk model:** A sync makes everything written before it durable. After a cut, each later write is there, is missing or has any of its 512-byte sectors, independently of the others. FrankenSQLite's README assumes the same (reordered writes, torn at sectors).
+* **What holds:** If the cut loses every unsynced write, keeps every one or comes after a failed operation, each copy opens and equals the prefix that it names. The projector then gets to the end.
+* **What does not:** If the cut tears the unsynced writes, 14 of 178 copies fail. Of these, 13 do not open, because recovery refuses a certificate file (`-wal-cert`) with a missing sector before its end. The other one opens, and then a read finds a later prefix than the one the projector had got to.
+* **Checkpoints:** The engine starts one by itself only under wall-clock write pressure. The campaign asks for one after every fourth batch, so that crashes also hit checkpoints.
+
+## Queries over a hosted log (`STA.03`, `Hosted`)
+
+`atlasd query --profile DIR [--at SEQ] [--rows N] [--seconds N] "SELECT ..."` answers one statement over the `witness.log` of a hosted profile.
+
+* **Copy:** Each question verifies the log, projects it into an empty copy and drops the copy after the answer. `--at SEQ` projects only the records up to `SEQ`. The question changes nothing in the profile and makes none.
+* **Tables:** `events` holds every record. `sessions`, `leases`, `mail`, `depot_roots` and `operations` hold one row for each state that a record made, with `valid_from_seq` and `valid_to_seq` (plan §20.5). The current row has no `valid_to_seq`, and a unique index allows only one for each key. `sqlite_schema` lists the columns.
+* **Contradictions:** A record that ends a lease nobody holds, or commits another principal's operation, stops the projector. Then there is no answer, because `hosted_plane` refuses the same log.
+* **Statement:** It must parse as exactly one `SELECT`. `EXPLAIN`, `PRAGMA` and `ATTACH` are refused like any write. The copy is also read-only while the statement runs.
+* **Limits:** At most 1,000 rows, 1 MiB of values and 10 seconds. `truncated_by` names the limit that shortened an answer. A statement that takes too long gets `BUDGET_EXCEEDED` and no rows. Memory that a statement uses inside the engine has no limit of its own.
+* **Reply:** The envelope of plan Appendix D.1. `meta.anchor` holds the sequence number and the chain hash of the prefix that was read. The rows are named `untrusted_rows`, because other agents wrote most of the texts in them (`FOS-INV-38`).
+* **Rights:** Whoever may read the profile directory may read all of it. This path compiles no visibility, so it does not count for `FOS-INV-32` and must not serve a caller with fewer rights.
+
+The tests compare every prefix of generated logs, and of a log that the plane's own server wrote, with `hosted_plane::atlas`, which reads the same records without SQL.
+
 ## Open questions
 
 * **Owner (`STA.02` / `UCR-06`):** Until FrankenSQLite's durable multi-process VFS qualification completes, `STA.03` uses the plan-sanctioned in-memory replica pool (§20.2) with deterministic Witness replay and canonical digest verification.

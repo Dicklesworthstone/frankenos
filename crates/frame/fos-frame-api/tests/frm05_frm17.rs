@@ -16,8 +16,9 @@ use fos_frame_api::mmu::{
 };
 use fos_frame_api::seam::{
     BackendKind, DIGEST_LEAF_DEVICE_MMIO_4K, DIGEST_LEAF_RO_EXEC_4K, DIGEST_LEAF_RO_EXEC_16K,
-    DIGEST_LEAF_RW_NX_4K, FrameSeamBackend, SEAM_VECTORS, SeamOutcome, SeamRefusal, SeamVector,
-    SeededDefect, SimulatedFrameBackend, UnsupportedVector,
+    DIGEST_LEAF_RW_NX_4K, DivergenceReason, FrameSeamBackend, SEAM_VECTORS, SeamOutcome,
+    SeamRefusal, SeamVector, SeededDefect, SimulatedFrameBackend, UnsupportedVector,
+    compare_backends, expected_common_outcome,
 };
 use std::sync::Mutex;
 
@@ -618,19 +619,129 @@ fn fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace() {
     assert_eq!(expected.len(), SEAM_VECTORS.len());
     for (vec, want) in expected {
         assert_eq!(sim.run_vector(vec), want, "vector {}", vec.name());
+        if let Some(common_want) = expected_common_outcome(vec) {
+            assert_eq!(common_want, want, "expected_common_outcome {}", vec.name());
+        }
     }
 
-    // Seeded defects must produce visibly distinct wrong outcomes.
-    let mut bad_wx = SimulatedFrameBackend::with_seeded_defect(SeededDefect::AllowWx4K);
-    assert_ne!(
-        bad_wx.run_vector(SeamVector::RefuseWx4K),
-        SeamOutcome::Refused(SeamRefusal::WritableAndExecutable)
+    // Every seeded defect on SimulatedFrameBackend must produce a visibly wrong outcome at its target vector.
+    for (defect, target_vec, good) in [
+        (
+            SeededDefect::AllowWx4K,
+            SeamVector::RefuseWx4K,
+            SeamOutcome::Refused(SeamRefusal::WritableAndExecutable),
+        ),
+        (
+            SeededDefect::MutateOwnershipOnRefusal,
+            SeamVector::RefuseForbiddenFrameKind,
+            SeamOutcome::Refused(SeamRefusal::ForbiddenFrameKind),
+        ),
+        (
+            SeededDefect::ClaimMteSupported,
+            SeamVector::HardwareMteTagCheck,
+            SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck),
+        ),
+        (
+            SeededDefect::Misclassify16K,
+            SeamVector::Granule16KLeafRoExec,
+            SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_16K),
+        ),
+        (
+            SeededDefect::AllowOffGatewaySyscall,
+            SeamVector::RefuseOffGatewaySyscall,
+            SeamOutcome::Refused(SeamRefusal::OffGatewayTrap),
+        ),
+    ] {
+        let mut buggy = SimulatedFrameBackend::with_seeded_defect(defect);
+        assert_ne!(buggy.run_vector(target_vec), good, "defect {defect:?}");
+    }
+
+    // Adapter helper to verify compare_backends catches invalid identity, unexpected Unsupported,
+    // and simultaneous shared contract violations across all three backends.
+    struct StubBackend {
+        kind: BackendKind,
+        inner: SimulatedFrameBackend,
+        override_vec: Option<(SeamVector, SeamOutcome)>,
+    }
+    impl FrameSeamBackend for StubBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn provenance(&self) -> Provenance {
+            Provenance::Simulated
+        }
+        fn run_vector(&mut self, vector: SeamVector) -> SeamOutcome {
+            if let Some((v, out)) = self.override_vec
+                && v == vector
+            {
+                return out;
+            }
+            if self.kind == BackendKind::X86_64 && vector == SeamVector::Granule16KLeafRoExec {
+                return SeamOutcome::Unsupported(UnsupportedVector::Granule16K);
+            }
+            self.inner.run_vector(vector)
+        }
+    }
+
+    // Invalid backend identity (passing Simulated in the X86_64 slot) fails closed.
+    let bad_id = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut SimulatedFrameBackend::new(),
+        &mut StubBackend {
+            kind: BackendKind::Aarch64,
+            inner: SimulatedFrameBackend::new(),
+            override_vec: None,
+        },
     );
-    let mut bad_mte = SimulatedFrameBackend::with_seeded_defect(SeededDefect::ClaimMteSupported);
-    assert_ne!(
-        bad_mte.run_vector(SeamVector::HardwareMteTagCheck),
-        SeamOutcome::Unsupported(UnsupportedVector::HardwareMteTagCheck)
+    assert!(!bad_id.is_conformant());
+    assert_eq!(
+        bad_id.first_divergence.unwrap().reason,
+        DivergenceReason::InvalidBackendIdentity
     );
+
+    // Unexpected Unsupported on a required 4 KiB vector fails closed.
+    let bad_unsup = compare_backends(
+        &mut SimulatedFrameBackend::new(),
+        &mut StubBackend {
+            kind: BackendKind::X86_64,
+            inner: SimulatedFrameBackend::new(),
+            override_vec: Some((
+                SeamVector::LeafRoExec4K,
+                SeamOutcome::Unsupported(UnsupportedVector::Granule16K),
+            )),
+        },
+        &mut StubBackend {
+            kind: BackendKind::Aarch64,
+            inner: SimulatedFrameBackend::new(),
+            override_vec: None,
+        },
+    );
+    assert!(!bad_unsup.is_conformant());
+    assert_eq!(
+        bad_unsup.first_divergence.unwrap().reason,
+        DivergenceReason::UnexpectedUnsupportedOnRequiredBackend
+    );
+
+    // Shared contract violation: even if ALL THREE backends simultaneously agree on the SAME
+    // wrong outcome (e.g., all return SupportedOk(0xDEAD) on RefuseWx4K), compare_backends
+    // MUST reject it as SharedContractViolation instead of calling it conformant!
+    let shared_bad = compare_backends(
+        &mut SimulatedFrameBackend::with_seeded_defect(SeededDefect::AllowWx4K),
+        &mut StubBackend {
+            kind: BackendKind::X86_64,
+            inner: SimulatedFrameBackend::with_seeded_defect(SeededDefect::AllowWx4K),
+            override_vec: None,
+        },
+        &mut StubBackend {
+            kind: BackendKind::Aarch64,
+            inner: SimulatedFrameBackend::with_seeded_defect(SeededDefect::AllowWx4K),
+            override_vec: None,
+        },
+    );
+    assert!(!shared_bad.is_conformant());
+    let sdiv = shared_bad.first_divergence.unwrap();
+    assert_eq!(sdiv.vector, SeamVector::RefuseWx4K);
+    assert_eq!(sdiv.reason, DivergenceReason::SharedContractViolation);
 }
 
 /// The step a model processor leaves out.

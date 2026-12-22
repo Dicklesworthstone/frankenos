@@ -559,13 +559,15 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
         use fos_nucleus_region::cx::LabelSet;
         use fos_nucleus_region::gateway::Personality;
         use fos_nucleus_region::zone::{
-            ChildZoneSpec, ZoneCapGrant, ZoneId, ZoneLimitUpdate, ZoneManager, ZoneRole,
+            ChildZoneSpec, NetworkCapKind, ZoneCapGrant, ZoneId, ZoneLimitUpdate, ZoneManager,
+            ZoneRole,
         };
         let parent_caps = [ZoneCapGrant {
             object_id: 10,
             rights: Rights::READ.union(Rights::WRITE),
             path_hash: 0x1111,
             standing_grant: false,
+            network: NetworkCapKind::None,
         }];
         let mut zm = ZoneManager::try_new_root(
             ROOT_REGION,
@@ -608,6 +610,7 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
                     clearance: LabelSet::new(0xFF, 0x00, 0xFF, 0xFF),
                     initial_label: LabelSet::new(0x01, 0x10, 0x01, 0x01),
                     allow_zone_create: false,
+                    allow_egress: true,
                     mediation_level: 1,
                 },
                 &mut b,
@@ -619,6 +622,7 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
             rights: Rights::READ,
             path_hash: 0x1111,
             standing_grant: false,
+            network: NetworkCapKind::None,
         }];
         zm.apply_limit_update(
             ZoneId(0),
@@ -632,6 +636,7 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
                 executable_policy: None,
                 autonomy_grades: None,
                 domain_split: None,
+                allow_egress: None,
             },
             &mut b,
         )
@@ -672,14 +677,19 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
         );
         let (polled_seq, count) = cl.poll_shard_rx(0).unwrap();
         assert_eq!((polled_seq, count), (seq, 1));
-        assert_eq!(cl.arm_shard_interrupt(0, polled_seq).unwrap(), ArmOutcome::Armed);
+        assert_eq!(
+            cl.arm_shard_interrupt(0, polled_seq).unwrap(),
+            ArmOutcome::Armed
+        );
     }
 
     // Regression: ContainmentRuntime::lock_acquire_or_wait MUST reject threads already blocked on a lock!
     {
         use fos_nucleus_region::containment::{ContainmentError, ContainmentRuntime};
         let mut ct = ContainmentRuntime::new(64);
-        let inst = ct.create_instance(1, 1, 0x1000_0000, 8, 1000, &mut b).unwrap();
+        let inst = ct
+            .create_instance(1, 1, 0x1000_0000, 8, 1000, &mut b)
+            .unwrap();
         ct.register_thread(1, inst, 0xA001, &mut b).unwrap();
         ct.register_thread(2, inst, 0xA002, &mut b).unwrap();
         ct.create_lock(10, inst, &mut b).unwrap();
@@ -774,7 +784,12 @@ fn fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence() {
     // restoring first-request-wins MUST fail the property!
     let check_order_independence =
         |reqs: &[CancelRequest], initial_grace: u64, first_wins_bug: bool| -> Result<(), String> {
-            let run_seq = |seq: &[CancelRequest]| -> (Option<CancelKind>, Option<CancelSubReason>, Option<u64>, Option<u64>) {
+            let run_seq = |seq: &[CancelRequest]| -> (
+                Option<CancelKind>,
+                Option<CancelSubReason>,
+                Option<u64>,
+                Option<u64>,
+            ) {
                 if first_wins_bug {
                     let first = seq[0];
                     return (
@@ -795,7 +810,10 @@ fn fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence() {
                 };
                 let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut b).unwrap();
                 let RegionReply::Child(c) = rt
-                    .step(RegionOp::CarveWithGrace(ROOT_REGION, child, initial_grace), &mut b)
+                    .step(
+                        RegionOp::CarveWithGrace(ROOT_REGION, child, initial_grace),
+                        &mut b,
+                    )
                     .unwrap()
                 else {
                     panic!()
@@ -814,7 +832,12 @@ fn fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence() {
                     assert_eq!(rt.accounts()[c].cpu_protected, reserve_before);
                 }
                 let a = &rt.accounts()[c];
-                (a.first_cancel, a.cancel_sub_reason, a.cpu_grace, a.cpu_protected)
+                (
+                    a.first_cancel,
+                    a.cancel_sub_reason,
+                    a.cpu_grace,
+                    a.cpu_protected,
+                )
             };
             let forward = run_seq(reqs);
             let mut rev = reqs.to_vec();
@@ -1013,7 +1036,9 @@ fn fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases() {
     let inst_def = ct_default
         .create_instance(1, 1, 0x1000_0000, 4, 1000, &mut b)
         .unwrap();
-    ct_default.acquire_hold(inst_def, 1, 6, true, &mut b).unwrap();
+    ct_default
+        .acquire_hold(inst_def, 1, 6, true, &mut b)
+        .unwrap();
     assert_eq!(
         ct_default.instance(inst_def).unwrap().heap_bytes_allocated,
         6 * expected_default,
@@ -1068,8 +1093,16 @@ fn fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases() {
     .with_page_size(PAGE_SIZE_4K)
     .unwrap();
     assert!(
-        vg4.register_buffer(1, 0xFEB0_0000 / PAGE_SIZE_4K, PAGE_SIZE_4K, rw, false, false, &mut b)
-            .is_ok()
+        vg4.register_buffer(
+            1,
+            0xFEB0_0000 / PAGE_SIZE_4K,
+            PAGE_SIZE_4K,
+            rw,
+            false,
+            false,
+            &mut b
+        )
+        .is_ok()
     );
     let mut vg16 = VirtqueueGuard::negotiate(
         VirtioDeviceClass::Block,
@@ -1336,4 +1369,836 @@ fn fos_gmu0o_19_oom_audit_and_evidence_gap_accounting() {
     assert_eq!(sup.mode(), SupervisorMode::RecoveryMode);
     assert_eq!(sup.lost_audit_records(), 1);
     assert_eq!(sup.next_audit_seq(), seq_before + 1);
+}
+
+#[test]
+fn fos_b62dp_template_allow_egress_enforcement_all_seven_templates() {
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::cx::LabelSet;
+    use fos_nucleus_region::gateway::Personality;
+    use fos_nucleus_region::zone::{
+        AutonomyGrades, ChildZoneSpec, DescriptorTransferRequest, DomainIsolationMask,
+        ExecutablePolicy, NativeZonePlane, NetworkCapKind, RaceOrder, ZoneCapGrant, ZoneError,
+        ZoneEventKind, ZoneId, ZoneLimitUpdate, ZoneLimits, ZoneManager, ZoneRole, ZoneTemplate,
+        ZoneTemplateKind,
+    };
+
+    let mut alloc = AllocBudget::unlimited();
+    let rw_transfer = Rights::READ.union(Rights::TRANSFER);
+    let non_net_cap = ZoneCapGrant {
+        object_id: 1,
+        rights: rw_transfer,
+        path_hash: 0x1001,
+        standing_grant: false,
+        network: NetworkCapKind::None,
+    };
+    let loopback_cap = ZoneCapGrant {
+        object_id: 2,
+        rights: rw_transfer,
+        path_hash: 0x1002,
+        standing_grant: false,
+        network: NetworkCapKind::Loopback,
+    };
+    let listen_cap = ZoneCapGrant {
+        object_id: 3,
+        rights: rw_transfer,
+        path_hash: 0x1003,
+        standing_grant: false,
+        network: NetworkCapKind::Listen,
+    };
+    let broker_cap = ZoneCapGrant {
+        object_id: 4,
+        rights: rw_transfer,
+        path_hash: 0x1004,
+        standing_grant: false,
+        network: NetworkCapKind::Broker,
+    };
+    let connect_cap = ZoneCapGrant {
+        object_id: 5,
+        rights: rw_transfer,
+        path_hash: 0x1005,
+        standing_grant: false,
+        network: NetworkCapKind::Connect,
+    };
+    let raw_cap = ZoneCapGrant {
+        object_id: 6,
+        rights: rw_transfer,
+        path_hash: 0x1006,
+        standing_grant: false,
+        network: NetworkCapKind::Raw,
+    };
+    let root_caps = [
+        non_net_cap,
+        loopback_cap,
+        listen_cap,
+        broker_cap,
+        connect_cap,
+        raw_cap,
+    ];
+    let egress_caps = [listen_cap, broker_cap, connect_cap, raw_cap];
+    let root_budget = Budget {
+        cost: 20_000,
+        cpu: 40_000,
+        traffic: traffic(1000, 100),
+        memory_guarantee: 128,
+        memory_limit: 512,
+        priority_ceiling: 1,
+        deadline: 50_000,
+    };
+    let zone_budget = Budget {
+        cost: 100,
+        cpu: 200,
+        traffic: traffic(50, 10),
+        memory_guarantee: 2,
+        memory_limit: 16,
+        priority_ceiling: 2,
+        deadline: 20_000,
+    };
+    let clr = LabelSet::new(0x000F, 0x00FF, 0x000F, 0x000F);
+    let init = LabelSet::new(0x0001, 0x00FF, 0x0001, 0x0001);
+
+    let mut plane = NativeZonePlane::try_new_root(
+        ROOT_REGION,
+        1,
+        &root_caps,
+        root_budget,
+        clr,
+        init,
+        ZoneLimits::default_root(),
+        &mut alloc,
+    )
+    .unwrap();
+
+    // Helper: verify a refusal returned EgressForbidden AND appended an EgressRefused Witness event.
+    let assert_egress_refused =
+        |plane: &NativeZonePlane, witness_before: usize, expected_zone: ZoneId| {
+            let log = plane.zones().witness_log();
+            assert_eq!(
+                log.len(),
+                witness_before + 1,
+                "every egress refusal must emit a Witness record"
+            );
+            let ev = log.last().unwrap();
+            assert_eq!(ev.event_kind, ZoneEventKind::EgressRefused);
+            assert_eq!(ev.zone_id, expected_zone);
+            plane.verify_invariants().unwrap();
+        };
+
+    // 1. ALL SEVEN standard templates (`AgentDefault`, `AgentReadonly`, `DevDefault`,
+    //    `BuildHermetic`, `ConnectorStrict`, `AgentExec`, `NetFacing`):
+    //    - Tampering `allow_egress` without re-signing MUST fail `template.verify()`.
+    //    - `None` and `Loopback` succeed on ALL 7 templates.
+    //    - Every off-machine capability (`Listen`, `Broker`, `Connect`, `Raw`) is refused on
+    //      `AgentReadonly` and `BuildHermetic` (`allow_egress = false`) with `EgressForbidden`
+    //      + Witness `EgressRefused`, and SUCCEEDS on all 5 `allow_egress = true` templates!
+    let all_templates = [
+        (ZoneTemplateKind::AgentDefault, true),
+        (ZoneTemplateKind::AgentReadonly, false),
+        (ZoneTemplateKind::DevDefault, true),
+        (ZoneTemplateKind::BuildHermetic, false),
+        (ZoneTemplateKind::ConnectorStrict, true),
+        (ZoneTemplateKind::AgentExec, true),
+        (ZoneTemplateKind::NetFacing, true),
+    ];
+    for (idx, (kind, expected_allow_egress)) in all_templates.iter().enumerate() {
+        let tpl = ZoneTemplate::standard(*kind, 1);
+        assert_eq!(tpl.allow_egress, *expected_allow_egress);
+        tpl.verify().unwrap();
+
+        let mut tampered_egress = tpl;
+        tampered_egress.allow_egress = !tpl.allow_egress;
+        assert_eq!(tampered_egress.verify(), Err(ZoneError::InvalidTemplate));
+
+        // Loopback + non-network capability MUST succeed on EVERY standard template.
+        let z_local = plane
+            .create_zone_from_template(
+                ZoneId(0),
+                &tpl,
+                0x1000 + idx as u64,
+                100 + idx as u64,
+                &[non_net_cap, loopback_cap],
+                zone_budget,
+                &mut alloc,
+            )
+            .unwrap();
+        assert_eq!(
+            plane.zones().zone(z_local).unwrap().allow_egress,
+            *expected_allow_egress
+        );
+        let h_lo = plane
+            .create_zone_descriptor_with_network(
+                z_local,
+                loopback_cap.object_id,
+                loopback_cap.path_hash,
+                Rights::READ,
+                init,
+                false,
+                NetworkCapKind::Loopback,
+                0x100B,
+                &mut alloc,
+            )
+            .unwrap();
+        plane
+            .release_zone_descriptor(z_local, h_lo, &mut alloc)
+            .unwrap();
+        plane.close_zone(z_local, &mut alloc).unwrap();
+
+        // Off-machine capabilities (`Listen`, `Broker`, `Connect`, `Raw`) at creation:
+        for (c_idx, cap) in egress_caps.iter().enumerate() {
+            let zones_before = plane.zones().zone_count();
+            let root_cost_before = plane.zones().zone(ZoneId(0)).unwrap().free_cost;
+            let witness_before = plane.zones().witness_log().len();
+            let res = plane.create_zone_from_template(
+                ZoneId(0),
+                &tpl,
+                0x2000 + (idx as u64) * 16 + c_idx as u64,
+                200 + (idx as u64) * 16 + c_idx as u64,
+                &[*cap],
+                zone_budget,
+                &mut alloc,
+            );
+            if *expected_allow_egress {
+                let zid = res.unwrap();
+                let h = plane
+                    .create_zone_descriptor_with_network(
+                        zid,
+                        cap.object_id,
+                        cap.path_hash,
+                        Rights::READ,
+                        init,
+                        false,
+                        cap.network,
+                        0xE600 + c_idx as u64,
+                        &mut alloc,
+                    )
+                    .unwrap();
+                let obs = plane.observe_zone_sink(zid).unwrap();
+                assert_eq!(obs.occupied_handles, 1);
+                assert!(!obs.any_handle_exceeds_policy);
+                plane.release_zone_descriptor(zid, h, &mut alloc).unwrap();
+                plane.close_zone(zid, &mut alloc).unwrap();
+                plane.verify_invariants().unwrap();
+            } else {
+                assert_eq!(res, Err(ZoneError::EgressForbidden));
+                assert_eq!(plane.zones().zone_count(), zones_before);
+                assert_eq!(
+                    plane.zones().zone(ZoneId(0)).unwrap().free_cost,
+                    root_cost_before
+                );
+                assert_egress_refused(&plane, witness_before, ZoneId(0));
+            }
+        }
+    }
+
+    // 2. NOT FROM ITS PARENT LATER + NOT VIA CAPABILITY/LIMIT UPDATE + NOT THROUGH A CHILD ZONE:
+    //    Create live parent handles for Loopback and all 4 off-machine NetworkCapKinds.
+    let parent_lo = plane
+        .create_zone_descriptor_with_network(
+            ZoneId(0),
+            loopback_cap.object_id,
+            loopback_cap.path_hash,
+            rw_transfer,
+            init,
+            false,
+            NetworkCapKind::Loopback,
+            0x2001,
+            &mut alloc,
+        )
+        .unwrap();
+    let parent_egress_handles: [(ZoneCapGrant, _); 4] = [
+        (listen_cap, 0x3001u64),
+        (broker_cap, 0x3002u64),
+        (connect_cap, 0x3003u64),
+        (raw_cap, 0x3004u64),
+    ]
+    .map(|(cap, val)| {
+        let h = plane
+            .create_zone_descriptor_with_network(
+                ZoneId(0),
+                cap.object_id,
+                cap.path_hash,
+                rw_transfer,
+                init,
+                false,
+                cap.network,
+                val,
+                &mut alloc,
+            )
+            .unwrap();
+        (cap, h)
+    });
+
+    for (idx, kind) in [
+        ZoneTemplateKind::AgentReadonly,
+        ZoneTemplateKind::BuildHermetic,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tpl = ZoneTemplate::standard(*kind, 1);
+        let z = plane
+            .create_zone_from_template(
+                ZoneId(0),
+                &tpl,
+                0x4000 + idx as u64,
+                400 + idx as u64,
+                &[non_net_cap, loopback_cap],
+                zone_budget,
+                &mut alloc,
+            )
+            .unwrap();
+
+        // 2a. Smuggling attempt: parent holds `broker_cap` (object_id=4, network=Broker);
+        //     trying to request object_id=4 as `NetworkCapKind::None` MUST fail!
+        let smuggled_cap = ZoneCapGrant {
+            network: NetworkCapKind::None,
+            ..broker_cap
+        };
+        assert_eq!(
+            plane.create_zone_from_template(
+                ZoneId(0),
+                &tpl,
+                0x4050 + idx as u64,
+                450 + idx as u64,
+                &[smuggled_cap],
+                zone_budget,
+                &mut alloc,
+            ),
+            Err(ZoneError::CapabilityExceedsParent)
+        );
+
+        // 2b. Direct egress descriptor creation inside `z` -> EgressForbidden + Witness!
+        for (cap, _) in &parent_egress_handles {
+            let wb = plane.zones().witness_log().len();
+            assert_eq!(
+                plane.create_zone_descriptor_with_network(
+                    z,
+                    cap.object_id,
+                    cap.path_hash,
+                    Rights::READ,
+                    init,
+                    false,
+                    cap.network,
+                    0x4100,
+                    &mut alloc,
+                ),
+                Err(ZoneError::EgressForbidden)
+            );
+            assert_egress_refused(&plane, wb, z);
+        }
+
+        // 2c. Parent later attempts to transfer live egress handles into `z` -> EgressForbidden + Witness!
+        for (_, h_parent) in &parent_egress_handles {
+            let wb = plane.zones().witness_log().len();
+            assert_eq!(
+                plane.begin_descriptor_transfer(
+                    &DescriptorTransferRequest {
+                        src: ZoneId(0),
+                        dst: z,
+                        src_handle: *h_parent,
+                        requested_rights: Rights::READ,
+                        standing_grant: false,
+                        transfer_cost: 5,
+                        transfer_cpu: 5,
+                    },
+                    &mut alloc,
+                ),
+                Err(ZoneError::EgressForbidden)
+            );
+            assert_egress_refused(&plane, wb, z);
+            assert_eq!(plane.observe_zone_sink(z).unwrap().occupied_handles, 0);
+            assert_eq!(plane.pending_transfer_count(), 0);
+        }
+
+        // 2d. Limit update trying to widen `allow_egress: false -> true` OR inject an egress cap -> EgressForbidden + Witness!
+        let wb = plane.zones().witness_log().len();
+        assert_eq!(
+            plane.apply_limit_update(
+                z,
+                &ZoneLimitUpdate {
+                    new_epoch: 2,
+                    max_descriptors: None,
+                    max_children: None,
+                    memory_limit: None,
+                    clearance: None,
+                    capabilities: None,
+                    executable_policy: None,
+                    autonomy_grades: None,
+                    domain_split: None,
+                    allow_egress: Some(true),
+                },
+                &mut alloc,
+            ),
+            Err(ZoneError::EgressForbidden)
+        );
+        assert_egress_refused(&plane, wb, z);
+
+        let wb2 = plane.zones().witness_log().len();
+        assert_eq!(
+            plane.apply_limit_update(
+                z,
+                &ZoneLimitUpdate {
+                    new_epoch: 2,
+                    max_descriptors: None,
+                    max_children: None,
+                    memory_limit: None,
+                    clearance: None,
+                    capabilities: Some(&[broker_cap]),
+                    executable_policy: None,
+                    autonomy_grades: None,
+                    domain_split: None,
+                    allow_egress: None,
+                },
+                &mut alloc,
+            ),
+            Err(ZoneError::EgressForbidden)
+        );
+        assert_egress_refused(&plane, wb2, z);
+
+        // 2e. Attempting to spawn a child with `allow_egress = true` or egress cap from `z` -> EgressForbidden + Witness!
+        let wb3 = plane.zones().witness_log().len();
+        assert_eq!(
+            plane.create_child_zone(
+                z,
+                &ChildZoneSpec {
+                    name_hash: 0x4200 + idx as u64,
+                    template_hash: 0x7200,
+                    owner_principal: 420 + idx as u64,
+                    personality: Personality::Native,
+                    role: ZoneRole::Helper,
+                    depot_image_digest: 1,
+                    capabilities: &[non_net_cap],
+                    budget: Budget {
+                        cost: 10,
+                        cpu: 20,
+                        traffic: traffic(5, 1),
+                        memory_guarantee: 0,
+                        memory_limit: 8,
+                        priority_ceiling: 3,
+                        deadline: 10_000,
+                    },
+                    clearance: init,
+                    initial_label: init,
+                    allow_zone_create: false,
+                    allow_egress: true,
+                    mediation_level: 1,
+                },
+                ZoneLimits {
+                    max_descriptors: 2,
+                    max_children: 0,
+                    executable_policy: ExecutablePolicy::SealedOnly,
+                    autonomy_grades: AutonomyGrades::READONLY,
+                    domain_split: DomainIsolationMask::ALL,
+                },
+                &mut alloc,
+            ),
+            Err(ZoneError::EgressForbidden)
+        );
+        assert_egress_refused(&plane, wb3, z);
+
+        plane.close_zone(z, &mut alloc).unwrap();
+    }
+
+    // 3. Matched permitted controls:
+    //    - Parent transfers Loopback handle into `AgentReadonly` -> SUCCEEDS!
+    //    - Parent transfers Broker handle into `AgentDefault` (`allow_egress = true`) -> SUCCEEDS!
+    let z_ro = plane
+        .create_zone_from_template(
+            ZoneId(0),
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentReadonly, 1),
+            0x5001,
+            501,
+            &[loopback_cap],
+            zone_budget,
+            &mut alloc,
+        )
+        .unwrap();
+    let rid_lo = plane
+        .begin_descriptor_transfer(
+            &DescriptorTransferRequest {
+                src: ZoneId(0),
+                dst: z_ro,
+                src_handle: parent_lo,
+                requested_rights: Rights::READ,
+                standing_grant: false,
+                transfer_cost: 5,
+                transfer_cpu: 5,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let h_ro_lo = plane
+        .commit_descriptor_transfer(rid_lo, &mut alloc)
+        .unwrap();
+    assert_eq!(plane.observe_zone_sink(z_ro).unwrap().occupied_handles, 1);
+    plane
+        .release_zone_descriptor(z_ro, h_ro_lo, &mut alloc)
+        .unwrap();
+    plane.close_zone(z_ro, &mut alloc).unwrap();
+
+    let z_agent = plane
+        .create_zone_from_template(
+            ZoneId(0),
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1),
+            0x5002,
+            502,
+            &[non_net_cap, loopback_cap, broker_cap],
+            Budget {
+                cost: 400,
+                cpu: 800,
+                ..zone_budget
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let broker_parent_h = parent_egress_handles[1].1;
+    let rid_brk = plane
+        .begin_descriptor_transfer(
+            &DescriptorTransferRequest {
+                src: ZoneId(0),
+                dst: z_agent,
+                src_handle: broker_parent_h,
+                requested_rights: rw_transfer,
+                standing_grant: false,
+                transfer_cost: 5,
+                transfer_cpu: 5,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let h_agent_brk = plane
+        .commit_descriptor_transfer(rid_brk, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        plane.observe_zone_sink(z_agent).unwrap().occupied_handles,
+        1
+    );
+
+    // 4. Cannot tighten `allow_egress: true -> false` while holding a live egress handle OR an
+    //    open `allow_egress = true` child zone!
+    let wb_live = plane.zones().witness_log().len();
+    assert_eq!(
+        plane.apply_limit_update(
+            z_agent,
+            &ZoneLimitUpdate {
+                new_epoch: 2,
+                max_descriptors: None,
+                max_children: None,
+                memory_limit: None,
+                clearance: None,
+                capabilities: Some(&[non_net_cap, loopback_cap]),
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+                allow_egress: Some(false),
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::EgressForbidden)
+    );
+    assert_egress_refused(&plane, wb_live, z_agent);
+
+    // Spawn an `allow_egress = true` child under `z_agent` (`AgentDefault` has `allow_zone_create = true`),
+    // release `h_agent_brk`, then verify `z_agent` STILL cannot set `allow_egress = false` while child allows egress!
+    let z_grandchild = plane
+        .create_zone_from_template(
+            z_agent,
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentExec, 1),
+            0x5003,
+            503,
+            &[non_net_cap, broker_cap],
+            zone_budget,
+            &mut alloc,
+        )
+        .unwrap();
+    plane
+        .release_zone_descriptor(z_agent, h_agent_brk, &mut alloc)
+        .unwrap();
+    let wb_child = plane.zones().witness_log().len();
+    assert_eq!(
+        plane.apply_limit_update(
+            z_agent,
+            &ZoneLimitUpdate {
+                new_epoch: 2,
+                max_descriptors: None,
+                max_children: None,
+                memory_limit: None,
+                clearance: None,
+                capabilities: Some(&[non_net_cap, loopback_cap]),
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+                allow_egress: Some(false),
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::EgressForbidden)
+    );
+    assert_egress_refused(&plane, wb_child, z_agent);
+    plane.close_zone(z_grandchild, &mut alloc).unwrap();
+
+    // 5. Race: parent begins transferring a `Connect` handle into `z_agent` while `z_agent` is still
+    //    `allow_egress = true` (give `z_agent` `connect_cap` via fresh child), then limit update
+    //    tightens `allow_egress -> false` BEFORE transfer commit -> commit MUST fail with
+    //    `EgressForbidden` + Witness `EgressRefused` + 0 handles + 100% reservation release!
+    let z_race = plane
+        .create_zone_from_template(
+            ZoneId(0),
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1),
+            0x5004,
+            504,
+            &[non_net_cap, loopback_cap, connect_cap],
+            zone_budget,
+            &mut alloc,
+        )
+        .unwrap();
+    let connect_parent_h = parent_egress_handles[2].1;
+    let wb_race = plane.zones().witness_log().len();
+    let race = plane
+        .race_transfer_and_limit_change(
+            &DescriptorTransferRequest {
+                src: ZoneId(0),
+                dst: z_race,
+                src_handle: connect_parent_h,
+                requested_rights: Rights::READ,
+                standing_grant: false,
+                transfer_cost: 10,
+                transfer_cpu: 10,
+            },
+            &ZoneLimitUpdate {
+                new_epoch: 2,
+                max_descriptors: None,
+                max_children: None,
+                memory_limit: None,
+                clearance: None,
+                capabilities: Some(&[non_net_cap, loopback_cap]),
+                executable_policy: None,
+                autonomy_grades: None,
+                domain_split: None,
+                allow_egress: Some(false),
+            },
+            RaceOrder::LimitChangeBeforeTransferCommit,
+            &mut alloc,
+        )
+        .unwrap();
+    assert_eq!(race.limit_result, Ok(()));
+    assert_eq!(race.transfer_result, Err(ZoneError::EgressForbidden));
+    assert_eq!(race.sink_after.occupied_handles, 0);
+    assert_eq!(race.sink_after.reserved_descriptors, 0);
+    assert!(!plane.zones().zone(z_race).unwrap().allow_egress);
+    assert!(
+        plane.zones().witness_log()[wb_race..]
+            .iter()
+            .any(|ev| ev.event_kind == ZoneEventKind::EgressRefused && ev.zone_id == z_race)
+    );
+    plane.verify_invariants().unwrap();
+
+    // 6. Now `z_race` has `allow_zone_create = true` AND `allow_egress = false`:
+    //    - Spawning a child from `AgentDefault` (`allow_egress = true`) MUST fail with EgressForbidden + Witness!
+    //    - Spawning a session pair where harness/exec allows egress MUST fail with EgressForbidden + Witness!
+    //    - Spawning a child from `BuildHermetic` (`allow_egress = false`, loopback only) MUST SUCCEED!
+    let wb_sub1 = plane.zones().witness_log().len();
+    assert_eq!(
+        plane.create_zone_from_template(
+            z_race,
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1),
+            0x5010,
+            510,
+            &[non_net_cap],
+            Budget {
+                cost: 20,
+                cpu: 40,
+                memory_guarantee: 1,
+                ..zone_budget
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::EgressForbidden)
+    );
+    assert_egress_refused(&plane, wb_sub1, z_race);
+
+    let wb_pair = plane.zones().witness_log().len();
+    let zones_before_pair = plane.zones().zone_count();
+    assert_eq!(
+        plane.create_session_pair(
+            z_race,
+            &ZoneTemplate::standard(ZoneTemplateKind::AgentDefault, 1),
+            &ZoneTemplate::standard(ZoneTemplateKind::BuildHermetic, 1),
+            0x5011,
+            0x5012,
+            511,
+            512,
+            &[non_net_cap],
+            &[non_net_cap],
+            Budget {
+                cost: 20,
+                cpu: 40,
+                memory_guarantee: 1,
+                ..zone_budget
+            },
+            Budget {
+                cost: 20,
+                cpu: 40,
+                memory_guarantee: 1,
+                ..zone_budget
+            },
+            &mut alloc,
+        ),
+        Err(ZoneError::EgressForbidden)
+    );
+    assert_eq!(plane.zones().zone_count(), zones_before_pair);
+    assert_egress_refused(&plane, wb_pair, z_race);
+
+    let z_sub_hermetic = plane
+        .create_zone_from_template(
+            z_race,
+            &ZoneTemplate::standard(ZoneTemplateKind::BuildHermetic, 1),
+            0x5013,
+            513,
+            &[loopback_cap],
+            Budget {
+                cost: 20,
+                cpu: 40,
+                memory_guarantee: 1,
+                ..zone_budget
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    assert!(!plane.zones().zone(z_sub_hermetic).unwrap().allow_egress);
+
+    // 7. ZoneManager::attenuate_zone_capabilities refuses egress cap on allow_egress = false zone with Witness!
+    let mut zm = ZoneManager::try_new_root(
+        ROOT_REGION,
+        1,
+        &root_caps,
+        root_budget,
+        clr,
+        init,
+        &mut alloc,
+    )
+    .unwrap();
+    let zm_no_egress = zm
+        .create_child_zone(
+            ZoneId(0),
+            &ChildZoneSpec {
+                name_hash: 0x6001,
+                template_hash: 0x7001,
+                owner_principal: 601,
+                personality: Personality::Native,
+                role: ZoneRole::Helper,
+                depot_image_digest: 1,
+                capabilities: &[non_net_cap, loopback_cap],
+                budget: zone_budget,
+                clearance: init,
+                initial_label: init,
+                allow_zone_create: true,
+                allow_egress: false,
+                mediation_level: 1,
+            },
+            &mut alloc,
+        )
+        .unwrap();
+    let zm_wb = zm.witness_log().len();
+    assert_eq!(
+        zm.attenuate_zone_capabilities(zm_no_egress, &[broker_cap], 2, &mut alloc),
+        Err(ZoneError::EgressForbidden)
+    );
+    assert_eq!(zm.witness_log().len(), zm_wb + 1);
+    assert_eq!(
+        zm.witness_log().last().unwrap().event_kind,
+        ZoneEventKind::EgressRefused
+    );
+    // OOM during egress refusal still refuses AND accounts for the dropped Witness record!
+    // `zm.witness_log` (`FallibleVec`) may already hold spare capacity from earlier pushes,
+    // so iterate bounded pushes under `AllocBudget::fail_on(1)` until the next capacity
+    // growth trips OOM and records an explicit `egress_refused` lost-witness gap.
+    let mut oom_recorded = false;
+    for _ in 0..64 {
+        let seq_pre_oom = zm.next_witness_seq();
+        assert_eq!(
+            zm.attenuate_zone_capabilities(
+                zm_no_egress,
+                &[connect_cap],
+                2,
+                &mut AllocBudget::fail_on(1),
+            ),
+            Err(ZoneError::EgressForbidden)
+        );
+        assert_eq!(zm.next_witness_seq(), seq_pre_oom + 1);
+        if zm.lost_witness_counts().egress_refused == 1 {
+            oom_recorded = true;
+            break;
+        }
+    }
+    assert!(
+        oom_recorded,
+        "expected Witness FallibleVec growth to hit AllocBudget::fail_on(1) within 64 pushes"
+    );
+    assert_eq!(zm.lost_witness_counts().egress_refused, 1);
+    zm.verify_invariants().unwrap();
+
+    // 8. Seeded negative controls: bypassing `allow_egress` MUST be caught by BOTH
+    //    `observe_zone_sink()` and `verify_invariants()`!
+    // 8a. Parent with `allow_egress = false` cannot have a child with `allow_egress = true`:
+    plane
+        .corrupt_zone_egress_for_test(z_sub_hermetic, true)
+        .unwrap();
+    assert_eq!(
+        plane.verify_invariants(),
+        Err(ZoneError::InvariantViolation(
+            "child zone allows egress under parent with allow_egress=false",
+        ))
+    );
+    plane
+        .corrupt_zone_egress_for_test(z_sub_hermetic, false)
+        .unwrap();
+    plane.verify_invariants().unwrap();
+
+    // 8b. Open zone holding a live `Broker` handle whose `allow_egress` flips to `false`:
+    let h_live_brk = plane
+        .create_zone_descriptor_with_network(
+            z_agent,
+            broker_cap.object_id,
+            broker_cap.path_hash,
+            Rights::READ,
+            init,
+            false,
+            NetworkCapKind::Broker,
+            0x7777,
+            &mut alloc,
+        )
+        .unwrap();
+    plane.corrupt_zone_egress_for_test(z_agent, false).unwrap();
+    assert!(
+        plane
+            .observe_zone_sink(z_agent)
+            .unwrap()
+            .any_handle_exceeds_policy
+    );
+    assert_eq!(
+        plane.verify_invariants(),
+        Err(ZoneError::InvariantViolation(
+            "zone with allow_egress=false holds egress capability",
+        ))
+    );
+    plane.corrupt_zone_egress_for_test(z_agent, true).unwrap();
+
+    // Clean teardown verifies 100% conservation after all tests!
+    plane
+        .release_zone_descriptor(z_agent, h_live_brk, &mut alloc)
+        .unwrap();
+    for &(_, h) in &[
+        parent_egress_handles[0],
+        parent_egress_handles[2],
+        parent_egress_handles[3],
+    ] {
+        plane
+            .release_zone_descriptor(ZoneId(0), h, &mut alloc)
+            .unwrap();
+    }
+    plane.close_zone(z_sub_hermetic, &mut alloc).unwrap();
+    plane.close_zone(z_race, &mut alloc).unwrap();
+    plane.close_zone(z_agent, &mut alloc).unwrap();
+    plane.verify_invariants().unwrap();
 }

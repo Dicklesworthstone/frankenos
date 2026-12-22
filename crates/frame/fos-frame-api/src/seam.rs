@@ -464,6 +464,41 @@ pub enum DivergenceReason {
     UnimplementedVectorNotClassifiedUnsupported,
     UnexpectedUnsupportedOnRequiredBackend,
     InvalidBackendIdentity,
+    SharedContractViolation,
+}
+
+/// Authoritative expected outcome for every required common vector across all three
+/// Frame backends (`fos-2b2f`, `fos-bezq`, `fos-bufr8`).
+///
+/// Returns `None` only for vectors whose support varies by architecture or is deliberately
+/// unimplemented (`Granule16KLeafRoExec`, `HardwareMteTagCheck`), which are classified
+/// explicitly in [`compare_backends`].
+pub const fn expected_common_outcome(vector: SeamVector) -> Option<SeamOutcome> {
+    match vector {
+        SeamVector::LeafRoExec4K => Some(SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_4K)),
+        SeamVector::LeafRwNx4K => Some(SeamOutcome::SupportedOk(DIGEST_LEAF_RW_NX_4K)),
+        SeamVector::LeafDeviceMmio4K => Some(SeamOutcome::SupportedOk(DIGEST_LEAF_DEVICE_MMIO_4K)),
+        SeamVector::RefuseWx4K => Some(SeamOutcome::Refused(SeamRefusal::WritableAndExecutable)),
+        SeamVector::RefuseMisaligned4K => {
+            Some(SeamOutcome::Refused(SeamRefusal::MisalignedAddress))
+        }
+        SeamVector::RefuseForbiddenFrameKind => {
+            Some(SeamOutcome::Refused(SeamRefusal::ForbiddenFrameKind))
+        }
+        SeamVector::RefuseUserNonCanonicalPc => Some(SeamOutcome::Refused(
+            SeamRefusal::NonCanonicalOrPrivilegedPc,
+        )),
+        SeamVector::RefuseOffGatewaySyscall => {
+            Some(SeamOutcome::Refused(SeamRefusal::OffGatewayTrap))
+        }
+        SeamVector::RefuseBreakBeforeMakeOverwrite => {
+            Some(SeamOutcome::Refused(SeamRefusal::BreakBeforeMakeRequired))
+        }
+        SeamVector::RefuseStaleRetirementToken => {
+            Some(SeamOutcome::Refused(SeamRefusal::StaleRetirementToken))
+        }
+        SeamVector::Granule16KLeafRoExec | SeamVector::HardwareMteTagCheck => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,7 +615,8 @@ where
                     });
                     return report;
                 }
-                if s_out != a_out || !matches!(s_out, SeamOutcome::SupportedOk(_)) {
+                let expected_16k = SeamOutcome::SupportedOk(DIGEST_LEAF_RO_EXEC_16K);
+                if s_out != a_out {
                     report.first_divergence = Some(SeamDivergence {
                         vector,
                         left: BackendKind::Simulated,
@@ -593,6 +629,21 @@ where
                             DivergenceReason::UnexpectedUnsupportedOnRequiredBackend
                         } else {
                             DivergenceReason::BackendOutcomeMismatch
+                        },
+                    });
+                    return report;
+                }
+                if s_out != expected_16k {
+                    report.first_divergence = Some(SeamDivergence {
+                        vector,
+                        left: BackendKind::Simulated,
+                        left_outcome: s_out,
+                        right: BackendKind::Aarch64,
+                        right_outcome: expected_16k,
+                        reason: if matches!(s_out, SeamOutcome::Unsupported(_)) {
+                            DivergenceReason::UnexpectedUnsupportedOnRequiredBackend
+                        } else {
+                            DivergenceReason::SharedContractViolation
                         },
                     });
                     return report;
@@ -641,6 +692,19 @@ where
                         right: BackendKind::Aarch64,
                         right_outcome: a_out,
                         reason: DivergenceReason::BackendOutcomeMismatch,
+                    });
+                    return report;
+                }
+                if let Some(expected) = expected_common_outcome(vector)
+                    && s_out != expected
+                {
+                    report.first_divergence = Some(SeamDivergence {
+                        vector,
+                        left: BackendKind::Simulated,
+                        left_outcome: s_out,
+                        right: BackendKind::Simulated,
+                        right_outcome: expected,
+                        reason: DivergenceReason::SharedContractViolation,
                     });
                     return report;
                 }
