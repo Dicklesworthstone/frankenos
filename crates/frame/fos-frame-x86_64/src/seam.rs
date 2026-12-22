@@ -157,11 +157,8 @@ impl FrameSeamBackend for X86FrameBackend {
             | SeamVector::RefuseOffGatewaySyscall
             | SeamVector::RefuseBreakBeforeMakeOverwrite
             | SeamVector::RefuseStaleRetirementToken => {
-                if let Some(outcome) = eval_common_vector(vector) {
-                    outcome
-                } else {
-                    SeamOutcome::Refused(SeamRefusal::OwnershipMutatedOnRefusal)
-                }
+                // Reached only if the common run above could not set the vector up.
+                SeamOutcome::Refused(SeamRefusal::OwnershipMutatedOnRefusal)
             }
         }
     }
