@@ -271,6 +271,14 @@ impl SecretsVault {
         }
     }
 
+    pub(crate) fn witness(&self) -> &HostedWitness {
+        &self.witness
+    }
+
+    pub(crate) fn witness_mut(&mut self) -> &mut HostedWitness {
+        &mut self.witness
+    }
+
     fn record_audit_raw(
         &mut self,
         actor: &str,
@@ -863,8 +871,8 @@ impl SecretsVault {
         live: Option<&Self>,
         jail: &ProfileJail,
     ) -> Result<bool, PlaneError> {
-        let audit = HostedWitness::open(jail, "secrets-witness.log")?;
-        let Ok((expected, salt_digest, expected_zones)) = witness_custody(audit.records()) else {
+        let audit = HostedWitness::verify_and_read_all(jail, "secrets-witness.log")?;
+        let Ok((expected, salt_digest, expected_zones)) = witness_custody(&audit) else {
             return Ok(false);
         };
         let custody_path = jail.resolve_rel(CUSTODY_FILE)?;
@@ -886,8 +894,8 @@ impl SecretsVault {
         let Some(vault) = live else {
             return Ok(!has_history && !custody_exists);
         };
-        if vault.witness.log_path() != audit.log_path()
-            || vault.witness.head_hash() != audit.head_hash()
+        if vault.witness.log_path() != jail.resolve_rel("secrets-witness.log")?
+            || vault.witness.records() != audit
         {
             return Ok(false);
         }
