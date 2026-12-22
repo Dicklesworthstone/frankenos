@@ -18,7 +18,7 @@ use fos_frame_api::trap::{
     ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
     CpuContextEngine, DebugRegs, ExtendedState, GatewayDescriptor, GatewayStub, InterruptedFrame,
     Isa, MAX_ABANDONED_STACKS, NmiCpuState, NmiEntryReport, OriginClass, PacKeys, Personality,
-    RFLAGS_AC, RFLAGS_IF, RFLAGS_IOPL_MASK, RFLAGS_RESERVED_UPPER, SavedThreadState,
+    RFLAGS_AC, RFLAGS_IF, RFLAGS_IOPL_MASK, RFLAGS_RESERVED_UPPER, ReturnReport, SavedThreadState,
     SwapgsWindowTable, SyscallRoute, TrapError, TrapOracle, TrapOracleFault, UserContext,
     UserReturnPlan, UserStep, X86UserContext, route_syscall,
 };
@@ -3267,4 +3267,85 @@ fn fos_i1e28_the_clock_probe_sees_every_pair_whatever_the_pace() {
         }
     }
     assert!(unfinished > 0, "the model does not show the defect");
+}
+
+/// `fos-10ij`: one wrong value is enough for the check to refuse a return, and
+/// the boot probe tries every flag that has only one right value.
+#[test]
+fn fos_10ij_one_wrong_value_is_enough_to_refuse_a_return() {
+    let width = AddrWidth::Bits48;
+    let x86: Vec<_> = (0..).map_while(X86UserContext::spoiled).collect();
+    let good = X86UserContext { cs: 0x23, ..x86[7] };
+    assert_eq!(good.validate(width), Ok(UserReturnPlan::Sysret));
+    for (n, bad) in x86.iter().enumerate() {
+        assert!(bad.validate(width).is_err(), "{n}: {bad:x?}");
+        assert!(!x86[..n].contains(bad), "{n} is there twice");
+    }
+    let tried = x86
+        .iter()
+        .fold(0, |all, bad| all | bad.rflags ^ good.rflags);
+    for bit in 0..64 {
+        let rflags = good.rflags ^ 1 << bit;
+        let refused = X86UserContext { rflags, ..good }.validate(width).is_err();
+        assert_eq!(refused, tried >> bit & 1 == 1, "RFLAGS bit {bit}");
+    }
+
+    let arm: Vec<_> = (0..).map_while(Arm64UserContext::spoiled).collect();
+    let good = Arm64UserContext {
+        elr_el1: 0x40_0000,
+        ..arm[0]
+    };
+    assert_eq!(good.validate(width), Ok(UserReturnPlan::Eret));
+    for (n, bad) in arm.iter().enumerate() {
+        assert!(bad.validate(width).is_err(), "{n}: {bad:x?}");
+        assert!(!arm[..n].contains(bad), "{n} is there twice");
+    }
+    let tried = arm.iter().fold(0, |all, bad| all | bad.spsr_el1);
+    for bit in 0..64 {
+        let refused = Arm64UserContext {
+            spsr_el1: 1 << bit,
+            ..good
+        }
+        .validate(width)
+        .is_err();
+        assert_eq!(refused, tried >> bit & 1 == 1, "SPSR_EL1 bit {bit}");
+    }
+}
+
+/// `fos-10ij`: the boot line names the first miss, and a run that tried
+/// nothing is no pass.
+#[test]
+fn fos_10ij_return_line_names_the_first_miss() {
+    let line = |contexts: &[bool], returns: &[bool]| {
+        ReturnReport::new(contexts.iter().copied(), returns.iter().copied()).to_string()
+    };
+    for (contexts, returns, want) in [
+        (
+            &[true; 3][..],
+            &[true; 2][..],
+            "checked=3 refused=3 tried=2 caught=2 first=none ok",
+        ),
+        (
+            &[true, false, false],
+            &[false],
+            "checked=3 refused=1 tried=1 caught=0 first=context:1 fail",
+        ),
+        (
+            &[true],
+            &[true, true, false],
+            "checked=1 refused=1 tried=3 caught=2 first=return:2 fail",
+        ),
+        (
+            &[],
+            &[true],
+            "checked=0 refused=0 tried=1 caught=1 first=none fail",
+        ),
+        (
+            &[true],
+            &[],
+            "checked=1 refused=1 tried=0 caught=0 first=none fail",
+        ),
+    ] {
+        assert_eq!(line(contexts, returns), want);
+    }
 }

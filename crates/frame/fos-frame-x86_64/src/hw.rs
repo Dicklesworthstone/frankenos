@@ -222,12 +222,17 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
             regs: [0; 16],
         };
     }
-    f.rip = fos_x86_user_resume as *const () as usize as u64;
+    end_entry(f, fos_x86_user_resume as *const () as u64, kernel);
+    true
+}
+
+/// Let the handler's IRETQ go on at `resume` with the entry's kernel stack.
+fn end_entry(f: &mut PfFrame, resume: u64, kernel: u64) {
+    f.rip = resume;
     f.cs = u64::from(user::KERNEL_CODE);
     f.rflags = 0x2;
     f.rsp = kernel;
     f.ss = u64::from(user::KERNEL_DATA);
-    true
 }
 
 /// `#UD`, `#GP` and the other faults ring 3 can raise end the program with a
@@ -238,7 +243,7 @@ fn retire_user(f: &mut PfFrame, vector: u8, far: u64) -> bool {
 extern "sysv64" fn fos_x86_fault_handler(frame: *mut PfFrame, vector: u64) {
     // SAFETY: Every fault stub passes the live exception frame on the kernel stack.
     let f = unsafe { &mut *frame };
-    if !retire_user(f, vector as u8, 0) {
+    if !retire_user(f, vector as u8, 0) && !refuse_return(f, vector as u8) {
         let mut line = MarkerBuf::<128>::sized();
         let _ = writeln!(
             line,
@@ -535,6 +540,8 @@ mod user_stubs {
         "mov r14, [rdi + 112]",
         "mov r15, [rdi + 120]",
         "mov rdi, [rdi + 56]",
+        ".global fos_x86_user_iretq",
+        "fos_x86_user_iretq:", // a refusal here ends the entry (`refuse_return`)
         "iretq",
         "2:",
         "mov rcx, rsi",
@@ -1018,6 +1025,7 @@ unsafe extern "C" {
     fn fos_x86_user_enter();
     fn fos_x86_syscall_entry();
     fn fos_x86_user_resume();
+    fn fos_x86_user_iretq();
     static fos_x86_user_program: u8;
     static fos_x86_user_gateway: u8;
     static fos_x86_call_gateway: u8;
@@ -4925,6 +4933,7 @@ impl ProbeOwner for ProbeSide {
 /// translation or stale instructions, on one `FOS_MMU:probe` line.
 #[inline(never)]
 fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+    emit_return_probe(cfg);
     NMI_COUNT.store(cfg.probe_nmi, Ordering::Relaxed);
     let report = PROBE_GATE.run(&mut ProbeSide, others as u32, PROBE_LEAD_TURNS);
     let mut line = MarkerBuf::new();
@@ -5728,5 +5737,140 @@ fn emit_nmi_probe(cfg: &HandoffConfig<'_>) {
         {
             com1_write_str(line.as_str());
         }
+    }
+}
+
+use crate::idt::{FaultFixup, lookup_fixup};
+use fos_frame_api::trap::{AddrWidth, ReturnReport, X86UserContext};
+
+/// The processor refused the IRETQ of `fos_x86_user_enter` (`fos-10ij`).
+/// `X86UserContext::validate` is there so that this never happens. If it
+/// does, the entry ends with a typed trap and the machine goes on. False,
+/// changing nothing, for any other fault.
+#[allow(unsafe_code)]
+fn refuse_return(f: &mut PfFrame, vector: u8) -> bool {
+    let entry = FaultFixup {
+        fault_ip: fos_x86_user_iretq as *const () as u64,
+        recover_ip: fos_x86_user_resume as *const () as u64,
+    };
+    let (Some(resume), Some(cpu)) = (lookup_fixup(&[entry], f.rip), user_cpu()) else {
+        return false;
+    };
+    let kernel = cpu.kernel_rsp.load(Ordering::Acquire);
+    // IRETQ left RSP at its five words, the last that the entry pushed.
+    if f.cs & 3 != 0 || kernel == 0 || f.rsp.wrapping_add(40) != kernel {
+        return false;
+    }
+    // SAFETY: The five words are on this processor's kernel stack, just below
+    // `kernel`, and the CPU pushed this exception's frame below them. Only this
+    // processor touches its block's trap, and no reference to it is live.
+    unsafe {
+        let [pc, _, status, sp, _] = *(f.rsp as *const [u64; 5]);
+        *cpu.trap.get() = UserTrap {
+            pc,
+            sp,
+            status,
+            syndrome: user::refused_return(vector, f.err_code as u32),
+            ..UserTrap::default()
+        };
+    }
+    end_entry(f, resume, kernel);
+    true
+}
+
+// SAFETY: Called only by `refuses`, with RDI naming five words and RSI this
+// processor's block. It saves the callee-saved registers and notes the stack
+// as `fos_x86_user_enter` does, and pushes the words where that entry pushes
+// its frame. The IRETQ it ends with is the entry's own. The processor refuses
+// it, and the fault handler goes on at `fos_x86_user_resume`, which takes the
+// registers off the stack and returns.
+#[allow(unsafe_code)]
+mod return_stub {
+    use super::UserCpu;
+    use crate::user;
+    use core::arch::global_asm;
+    use core::mem::offset_of;
+
+    global_asm!(
+        ".text",
+        ".global fos_x86_return_broken",
+        "fos_x86_return_broken:",
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "mov [rsi + {kernel_rsp}], rsp",
+        "mov [rsi + {tss} + {rsp0}], rsp",
+        "push qword ptr [rdi + 32]",
+        "push qword ptr [rdi + 24]",
+        "push qword ptr [rdi + 16]",
+        "push qword ptr [rdi + 8]",
+        "push qword ptr [rdi]",
+        "jmp fos_x86_user_iretq",
+        kernel_rsp = const offset_of!(UserCpu, kernel_rsp),
+        tss = const offset_of!(UserCpu, tss),
+        rsp0 = const user::TSS_RSP0,
+    );
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn fos_x86_return_broken();
+}
+
+/// Whether the processor refuses to return through this frame, one of
+/// [`user::BROKEN_RETURNS`], and the entry ends with a trap that says so.
+#[allow(unsafe_code)]
+fn refuses(cpu: &'static UserCpu, (pc, cs, ss, error): (u64, u16, u16, u32)) -> bool {
+    const SP: u64 = 0x40_0000;
+    let frame = [pc, u64::from(cs), 0x2, SP, u64::from(ss)];
+    // SAFETY: `cpu` is this processor's block, and no reference into it
+    // survives the call. The stub comes back with the callee-saved registers
+    // and the stack as they were. No frame of the table gives an instruction
+    // to run: the page at 0x400000 is not ring 3's, and the last RIP is no
+    // address at all.
+    let trap = unsafe {
+        *cpu.trap.get() = UserTrap::default();
+        asm!(
+            "call {stub}",
+            stub = sym fos_x86_return_broken,
+            in("rdi") frame.as_ptr(),
+            in("rsi") core::ptr::from_ref(cpu),
+            clobber_abi("sysv64"),
+        );
+        *cpu.trap.get()
+    };
+    cpu.kernel_rsp.store(0, Ordering::Release);
+    let refused = trap.syndrome == user::refused_return(VECTOR_GP as u8, error);
+    // A processor may also take that last RIP and fault in ring 3.
+    let faulted = pc != SP && trap.syndrome == user::fault_syndrome(VECTOR_GP as u8, error);
+    (trap.pc, trap.sp) == (pc, SP) && (refused || faulted)
+}
+
+/// `FRM.08` (`fos-10ij`): whether the check refuses every spoiled context, and
+/// whether a return that the processor refuses ends as a typed trap, on one
+/// `FOS_TRAP:return` line. The tasks that run next show that the way to ring 3
+/// still works.
+#[inline(never)]
+fn emit_return_probe(cfg: &HandoffConfig<'_>) {
+    let contexts = (0..)
+        .map_while(X86UserContext::spoiled)
+        .map(|context| context.validate(AddrWidth::Bits48).is_err());
+    let returns = user_cpu()
+        .into_iter()
+        .flat_map(|cpu| user::BROKEN_RETURNS.map(|frame| refuses(cpu, frame)));
+    let report = ReturnReport::new(contexts, returns);
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:return arch=x86_64 attempt={} {report}",
+            cfg.attempt
+        )
+        .is_ok()
+    {
+        com1_write_str(line.as_str());
     }
 }

@@ -5889,3 +5889,35 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
         assert_eq!(state.after(task, &tick), Some(TaskLoss::Control));
     }
 }
+
+/// `fos-10ij`: each status that the boot probe hands to `ERET` is illegal by
+/// the manual's rules, and the check refuses it before it could get there.
+#[test]
+fn fos_10ij_arm_broken_returns_are_illegal_and_never_pass_the_check() {
+    use fos_frame_aarch64::vectors::{BROKEN_RETURNS, REFUSED_RETURN, SVC_SYNDROME, TICK_SYNDROME};
+    use fos_frame_api::trap::{AddrWidth, Arm64UserContext, TrapError};
+    // Arm ARM, illegal exception returns from AArch64 at EL1: a mode with bit 1
+    // set, EL0 with an SP of its own, or a higher level.
+    let illegal = |status: u64| {
+        let mode = status & 0x1f;
+        mode & 0x10 == 0 && (mode & 2 != 0 || mode == 1 || mode >> 2 > 1)
+    };
+    // EL0t, EL1t and EL1h are the modes that ERET does take there.
+    assert!([0b0000, 0b0100, 0b0101].iter().all(|&mode| !illegal(mode)));
+    for status in BROKEN_RETURNS {
+        assert!(illegal(status), "{status:#x}");
+        assert_eq!(status & !0x1f, 0xf << 6, "interrupts stay masked");
+        let context = Arm64UserContext {
+            elr_el1: 0x40_0000,
+            sp_el0: 0x40_0000,
+            spsr_el1: status,
+            tpidr_el0: 0,
+            x: [0; 31],
+        };
+        assert_eq!(
+            context.validate(AddrWidth::Bits48),
+            Err(TrapError::InvalidExceptionLevel(status))
+        );
+    }
+    assert!(REFUSED_RETURN != TICK_SYNDROME && REFUSED_RETURN >> 26 != SVC_SYNDROME >> 26);
+}

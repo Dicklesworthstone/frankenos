@@ -20,6 +20,15 @@ pub const SVC_SYNDROME: u64 = 0x5600_0000;
 /// What `fos_el0_irq` puts in `ESR_EL1` at the end of a Linux program's turn
 /// (`fos-3k4gv`): EC 0x3F, which no exception to EL1 has.
 pub const TICK_SYNDROME: u64 = 0x3f << 26;
+/// What `fos_el0_refused` puts there when the processor refused the way back
+/// to the program itself (`fos-10ij`): EC 0x3E, which no exception has
+/// either. Nothing of the program ran, and no step accepts it.
+pub const REFUSED_RETURN: u64 = 0x3e << 26;
+/// `SPSR_EL1` values with which `ERET` at EL1 is illegal, interrupts masked:
+/// EL0 with an SP of its own, a mode with bit 1 set, EL2 and EL3. The
+/// processor stays at EL1 and sets `PSTATE.IL`.
+/// `Arm64UserContext::validate` lets none of them through.
+pub const BROKEN_RETURNS: [u64; 6] = [0x3c1, 0x3c2, 0x3c6, 0x3c8, 0x3c9, 0x3cd];
 /// The only `SPSR_EL1` bits EL0 code may change: the condition flags.
 const NZCV: u64 = 0xf000_0000;
 /// `PSTATE.BTYPE`: an indirect branch to a gateway stub (`BLR`) leaves its

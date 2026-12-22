@@ -70,6 +70,29 @@ pub const fn fault_syndrome(vector: u8, error: u32) -> u64 {
 }
 pub const SYSCALL_SYNDROME: u64 = 0x100 << 32;
 pub const TICK_SYNDROME: u64 = 0x101 << 32;
+/// The processor refused the way back to the program itself, with this fault
+/// at `IRETQ` (`fos-10ij`): nothing of the program ran. No step accepts it.
+pub const fn refused_return(vector: u8, error: u32) -> u64 {
+    0x200 << 32 | fault_syndrome(vector, error)
+}
+/// Frames that `IRETQ` refuses with `#GP`: RIP, CS, SS and the error code,
+/// which names the selector at fault, or is 0. `X86UserContext::validate`
+/// lets none of them through.
+pub const BROKEN_RETURNS: [(u64, u16, u16, u32); 10] = {
+    const PC: u64 = 0x40_0000;
+    [
+        (PC, 0, USER_DATA, 0),                  // no code segment
+        (PC, 0x38 | 3, USER_DATA, 0x38),        // past the end of the GDT
+        (PC, USER_DATA, USER_DATA, 0x18),       // data as code
+        (PC, 0x20, KERNEL_DATA, 0x20),          // the program's code at ring 0
+        (PC, KERNEL_CODE | 3, USER_DATA, 0x08), // the kernel's code at ring 3
+        (PC, USER_CODE, 0, 0),                  // no stack segment
+        (PC, USER_CODE, 0x18, 0x18),            // SS at ring 0 (`fos-dvffv`)
+        (PC, USER_CODE, KERNEL_DATA | 3, 0x10), // the kernel's data at ring 3
+        (PC, USER_CODE, USER_CODE, 0x20),       // code as stack
+        (1 << 47, USER_CODE, USER_DATA, 0),     // RIP past the program's half
+    ]
+};
 /// A ring-3 read of a present supervisor page: `#PF` with P=1, W=0, U=1.
 pub const USER_READ_PROTECTION: u64 = fault_syndrome(14, 0b101);
 pub const USER_WRITE_PROTECTION: u64 = fault_syndrome(14, 0b111);

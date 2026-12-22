@@ -12,6 +12,9 @@ Exercises:
    - Both ISAs `FOS_BOOT:ready` (`workers=2 turns=4 resumes=2 idle=1 user=1 isolated=1
      table=1 calls=8 dup=1 replace=1 closed=2 stale=2 returned=1 exited=1 retired=1 guards=2`).
    - Teardown and fresh-attempt repeat boots on both architectures.
+   - Both ISAs `FOS_TRAP:return` (`fos-10ij`): the check refuses each of some sixty contexts with
+     one wrong value, and a return that the processor itself refuses, made without the check, ends
+     as a typed trap. `FOS_TRAP:migrate` comes after it, so programs still run.
    - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
      live in registers alone visit every processor and lose nothing. Then the guest gives one
      of them a single kind of the other's registers, kind by kind, and the task has to name it.
@@ -27,7 +30,7 @@ Exercises:
      (`lab-nmi-forget-last`). Without these images their cases do not run, and the exit is 2.
 3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
    user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
-   not noticed, a place without an NMI, an NMI not taken, a hung component not ended, missing
+   not noticed, a return not caught, a place without an NMI, an NMI not taken, a hung component not ended, missing
    trap marker, missing EFI exit 2).
 
 Strict Doctrine C5 three-state exit contract:
@@ -70,6 +73,10 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-10ij-vggb-aarch64-live-trap-and-user-lifecycle",
     "fos-91zi-x86-repeat-fresh-attempt",
     "fos-91zi-aarch64-repeat-fresh-attempt",
+    "fos-10ij-x86-refused-returns",
+    "fos-10ij-aarch64-refused-returns",
+    "fos-10ij-neg-spoiled-context-let-through",
+    "fos-10ij-neg-refused-return-not-caught",
     "fos-zpsb-x86-two-tasks-on-one-processor",
     "fos-zpsb-aarch64-two-tasks-on-one-processor",
     "fos-zpsb-x86-two-tasks-on-four-processors",
@@ -257,6 +264,35 @@ def validate_trap_user_trace(arch: str, attempt: str, serial_text: str) -> tuple
 SEEDED = {"x86_64": 6, "aarch64": 5}
 
 
+# How many contexts with one wrong value the guest gives the check, and how many broken returns the
+# processor (`spoiled` and `BROKEN_RETURNS` in the Frame crates).
+RETURNS = {"x86_64": (67, 10), "aarch64": (66, 12)}
+
+
+def first_difference(want: str, got: str) -> str | None:
+    """The first word of `got` that is not the one in `want`, or None."""
+    expected, seen = want.split(), got.split()
+    for i, value in enumerate(expected):
+        word = seen[i] if i < len(seen) else "nothing"
+        if word != value:
+            return f"{word} instead of {value}"
+    return None if len(seen) == len(expected) else f"{seen[len(expected)]} after the end"
+
+
+def return_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
+    """The first field of the guest's `FOS_TRAP:return` line that is not what it prints if
+    nothing got through, or None. The line comes before the two tasks run."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:")]
+    if [ln.split()[0] for ln in lines[:2]] != ["FOS_TRAP:return", "FOS_TRAP:migrate"]:
+        return f"the FOS_TRAP lines are {[ln.split()[0] for ln in lines]}"
+    checked, tried = RETURNS[arch]
+    return first_difference(
+        f"FOS_TRAP:return arch={arch} attempt={attempt} checked={checked} refused={checked} "
+        f"tried={tried} caught={tried} first=none ok",
+        lines[0],
+    )
+
+
 def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> tuple[str | None, dict[str, object]]:
     """The first field of the guest's `FOS_TRAP:migrate` line that is not what two tasks give
     that lose nothing on `cpus` processors, or None, and what the line says was lost where."""
@@ -267,18 +303,13 @@ def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> 
     want = (
         f"FOS_TRAP:migrate arch={arch} attempt={attempt} tasks=2 cpus={cpus} turns={turns} "
         f"expected_turns={turns} lost=none seeded={SEEDED[arch]} caught={SEEDED[arch]} retired=1 ok"
-    ).split()
-    got = lines[0].split()
-    fields = dict(tok.split("=", 1) for tok in got if "=" in tok)
+    )
+    fields = dict(tok.split("=", 1) for tok in lines[0].split() if "=" in tok)
     kind, _, place = fields.get("lost", "").partition(":")
     obs: dict[str, object] = {"line": lines[0], "first_differing_step": None, "register_class": None}
     if kind != "none":
         obs.update(first_differing_step=fields.get("turns"), register_class=kind, processor=place)
-    for i, value in enumerate(want):
-        seen = got[i] if i < len(got) else "nothing"
-        if seen != value:
-            return f"{seen} instead of {value}", obs
-    return (None if len(got) == len(want) else f"{got[len(want)]} after the end"), obs
+    return first_difference(want, lines[0]), obs
 
 
 def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "none") -> tuple[str | None, list[str]]:
@@ -578,6 +609,49 @@ def main(argv: list[str] | None = None) -> int:
                         "first_mismatch": None if ok else reason,
                         "status": "passed" if ok else "failed",
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            # Returns that must not happen (`fos-10ij`), in the runs above, and the same lines
+            # with one that did.
+            for case_name, arch, efi_path, old, new in (
+                ("fos-10ij-x86-refused-returns", "x86_64", args.x86_efi, "", ""),
+                ("fos-10ij-aarch64-refused-returns", "aarch64", args.arm_efi, "", ""),
+                ("fos-10ij-neg-spoiled-context-let-through", "x86_64", args.x86_efi, "refused=67", "refused=66"),
+                ("fos-10ij-neg-refused-return-not-caught", "aarch64", args.arm_efi, "caught=12", "caught=11"),
+            ):
+                att, serial = captures[arch]
+                judged = "\n".join(
+                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith("FOS_TRAP:return ") else ln
+                    for ln in serial.split("\n")
+                )
+                found = return_divergence(arch, att, judged)
+                want = f"{new} instead of {old}" if old else None
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-10ij",
+                        "step": step,
+                        "embedding": "Static" if old else "Native",
+                        "isa": arch,
+                        "cpu_feature_mask": f"seeded-fault:{new}" if old else "default-qemu-profile",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": sha256_bytes(judged.encode("utf-8")),
+                        "efi_sha256": sha256_file(efi_path),
+                        "expected": {"divergence": want, "checked_and_tried": RETURNS[arch]},
+                        "observed": {
+                            "divergence": found,
+                            "line": next((ln.strip() for ln in judged.splitlines() if "FOS_TRAP:return " in ln), None),
+                        },
+                        "first_mismatch": None if found == want else f"{found}",
+                        "status": "passed" if found == want else "failed",
+                        "elapsed_ms": 0,
                         "replay_cmd": replay_base,
                         "tree": tree,
                     }

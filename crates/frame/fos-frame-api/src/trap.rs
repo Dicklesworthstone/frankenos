@@ -187,6 +187,41 @@ impl X86UserContext {
         }
         Ok(UserReturnPlan::Sysret)
     }
+
+    /// A good context with its `n`th single change that `validate` has to
+    /// refuse, or none after the last (`fos-10ij`).
+    pub fn spoiled(n: usize) -> Option<Self> {
+        let mut bad = Self {
+            rip: 0x40_0000,
+            rcx: 0x40_0000,
+            rsp: 0x40_0000,
+            rflags: RFLAGS_IF | 2,
+            cs: 0x23,
+            ss: 0x1b,
+            fs_base: 0,
+            gs_base: 0,
+            modified_by_kernel: false,
+            gprs: [0; 16],
+        };
+        match n {
+            0 | 1 => {
+                bad.rip = PAST_USER_48[n];
+                bad.rcx = bad.rip;
+            }
+            2 | 3 => bad.rsp = PAST_USER_48[n - 2],
+            4 | 5 => bad.fs_base = PAST_USER_48[n - 4],
+            // The kernel's half is allowed there: no handler reads GS.
+            6 => bad.gs_base = PAST_USER_48[0],
+            // The kernel's selectors, and the program's without privilege 3.
+            7 => bad.cs = 0x08,
+            8 => bad.cs = 0x20,
+            9 => bad.ss = 0x10,
+            10 => bad.ss = 0x18,
+            // Every flag but CF, PF, AF, ZF, SF, DF, OF and ID has one value.
+            _ => bad.rflags ^= nth_bit(!0x20_0CD5, n - 11)?,
+        }
+        Some(bad)
+    }
 }
 
 /// aarch64 unprivileged user execution context (`§6.6`, `fos-10ij`).
@@ -227,6 +262,95 @@ impl Arm64UserContext {
             return Err(TrapError::InvalidFlags(self.spsr_el1));
         }
         Ok(UserReturnPlan::Eret)
+    }
+
+    /// A good context with its `n`th single change that `validate` has to
+    /// refuse, or none after the last (`fos-10ij`).
+    pub fn spoiled(n: usize) -> Option<Self> {
+        let mut bad = Self {
+            elr_el1: 0x40_0000,
+            sp_el0: 0x40_0000,
+            spsr_el1: ARM64_SPSR_EL0T,
+            tpidr_el0: 0,
+            x: [0; 31],
+        };
+        match n {
+            0 | 1 => bad.elr_el1 = PAST_USER_48[n],
+            2 => bad.elr_el1 += 2,
+            3 | 4 => bad.sp_el0 = PAST_USER_48[n - 3],
+            5 => bad.sp_el0 += 8,
+            // Every bit but N, Z, C and V.
+            _ => bad.spsr_el1 = nth_bit(!0xF000_0000, n - 6)?,
+        }
+        Some(bad)
+    }
+}
+
+/// The first address after a program's half of 48 bits, and the first of the
+/// kernel's.
+const PAST_USER_48: [u64; 2] = [1 << 47, !0 << 47];
+
+/// The `n`th bit of `mask` that is set.
+fn nth_bit(mask: u64, n: usize) -> Option<u64> {
+    (0..64)
+        .map(|bit| 1 << bit)
+        .filter(|bit| mask & bit != 0)
+        .nth(n)
+}
+
+/// What the probe of the way back to a program found (`fos-10ij`): how many
+/// spoiled contexts the check refused, and how many returns that the
+/// processor itself refused came back to the kernel as a typed trap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReturnReport {
+    checked: u32,
+    refused: u32,
+    tried: u32,
+    caught: u32,
+    /// The first miss, a context if true and a return if not, and its number.
+    first: Option<(bool, u32)>,
+}
+
+impl ReturnReport {
+    /// `contexts` says of each whether it was refused, `returns` whether it
+    /// was caught.
+    pub fn new(contexts: impl Iterator<Item = bool>, returns: impl Iterator<Item = bool>) -> Self {
+        let mut report = Self::default();
+        for refused in contexts {
+            if !refused {
+                report.first = report.first.or(Some((true, report.checked)));
+            }
+            report.checked += 1;
+            report.refused += u32::from(refused);
+        }
+        for caught in returns {
+            if !caught {
+                report.first = report.first.or(Some((false, report.tried)));
+            }
+            report.tried += 1;
+            report.caught += u32::from(caught);
+        }
+        report
+    }
+
+    pub fn passed(&self) -> bool {
+        self.checked > 0 && self.tried > 0 && self.first.is_none()
+    }
+}
+
+impl core::fmt::Display for ReturnReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "checked={} refused={} tried={} caught={} first=",
+            self.checked, self.refused, self.tried, self.caught
+        )?;
+        match self.first {
+            None => f.write_str("none")?,
+            Some((true, n)) => write!(f, "context:{n}")?,
+            Some((false, n)) => write!(f, "return:{n}")?,
+        }
+        f.write_str(if self.passed() { " ok" } else { " fail" })
     }
 }
 

@@ -143,7 +143,10 @@ pub fn psci_system_off() -> ! {
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64) -> u64 {
+extern "C" fn fos_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64) -> u64 {
+    if return_refused(elr, sp + 704) {
+        return fos_el0_refused as *const () as u64;
+    }
     match decode_esr_el1(esr) {
         ExceptionClass::Brk64 { .. } => {
             BP_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -297,6 +300,7 @@ mod asm_stubs {
         "mrs x0, esr_el1",
         "mrs x1, elr_el1",
         "mrs x2, far_el1",
+        "mov x3, sp",
         "bl {sync_handler}",
         "msr elr_el1, x0",
         "ldp q30, q31, [sp, #672]; ldp q28, q29, [sp, #640]; ldp q26, q27, [sp, #608]",
@@ -1515,6 +1519,7 @@ unsafe extern "C" {
     static fos_el0_program: u8;
     static fos_el0_gateway: u8;
     static fos_arm_call_gateway: u8;
+    fn fos_el0_refused();
 }
 
 fn user_image(boot_file: bool) -> crate::vectors::UserImage {
@@ -1672,7 +1677,8 @@ fn enter_el0(
         set_watches(thread.watch());
     }
     // SAFETY: Only a plan `Arm64UserContext::validate` accepted (a linked or
-    // loaded entry, a sealed gateway resume, or a tick's) reaches ERET.
+    // loaded entry, a sealed gateway resume, or a tick's) reaches ERET, or the
+    // probe's, whose SPSR_EL1 makes ERET stay at EL1 and run nothing.
     // `fos_el0_enter` keeps the buffer's address in its EL1 frame; the lower
     // vector that ends the entry stores X0..X30 there and returns through it,
     // never an EL0 LR. It keeps `thread`'s address the same way and stores
@@ -1922,7 +1928,9 @@ impl LoadedRun {
 // separately aligned and padded, containing no privileged instructions or data.
 // SPSR_EL1 for the entry comes from a checked `EntryPlan`. The IRQ vector
 // changes nothing but ESR_EL1 and FAR_EL1, which no other code expects to keep
-// across an entry, and goes on as the synchronous one does.
+// across an entry, and goes on as the synchronous one does. So does
+// `fos_el0_refused`, which only the handler of an ERET that did not leave EL1
+// returns to, with SP and X0..X30 as they were at that ERET.
 #[allow(unsafe_code)]
 mod user_stubs {
     use crate::vectors::TaskState;
@@ -1934,7 +1942,7 @@ mod user_stubs {
         ".global fos_el0_sync",
         ".global fos_el0_irq",
         "fos_el0_enter:",
-        "sub sp, sp, #144",
+        "sub sp, sp, #160",
         "stp x18, x19, [sp]",
         "stp x20, x21, [sp, #16]",
         "stp x22, x23, [sp, #32]",
@@ -1949,6 +1957,7 @@ mod user_stubs {
         // (`fos-lsuqz`): TPIDR_EL0, FPCR, FPSR, then Q0..Q31 from byte 32.
         "mrs x5, fpcr",
         "stp x5, x3, [sp, #128]",
+        "str x1, [sp, #144]", // where the program goes on, for `return_refused`
         "ldp x5, x6, [x3]",
         "msr tpidr_el0, x5",
         "msr fpcr, x6",
@@ -1990,10 +1999,20 @@ mod user_stubs {
         "ldp x29, x30, [x0, #232]",
         "ldr x0, [x0]",
         "eret",
+        // ERET refused to leave EL1 (`fos-10ij`). The handler comes here with
+        // the entry's frame on the stack and X0..X30 as they were.
+        ".global fos_el0_refused",
+        "fos_el0_refused:",
+        "stp x0, x1, [sp, #-16]!",
+        "ldr x0, [sp, #160]",
+        "msr elr_el1, x0",
+        "mov x0, #{refused}",
+        "b 1f",
         // The end of a Linux program's turn (`fos-3k4gv`).
         "fos_el0_irq:",
         "stp x0, x1, [sp, #-16]!",
         "mov x0, #{tick}",
+        "1:",
         "msr esr_el1, x0",
         "msr far_el1, xzr",
         "ldp x0, x1, [sp], #16",
@@ -2057,7 +2076,7 @@ mod user_stubs {
         "ldp x28, x29, [sp, #80]",
         "ldp x30, x6, [sp, #96]",
         "ldr x7, [sp, #112]",
-        "add sp, sp, #144",
+        "add sp, sp, #160",
         "msr sp_el0, x6",
         "msr tpidr_el0, x7",
         "msr elr_el1, x30",
@@ -2261,6 +2280,7 @@ mod user_stubs {
         integer = const TaskLoss::Integer as u32,
         vector = const TaskLoss::Vector as u32,
         tick = const crate::vectors::TICK_SYNDROME,
+        refused = const crate::vectors::REFUSED_RETURN,
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
         // call gateway shares close_offset/duplicate_gap/replace_gap/exit_gap above.
         read_mask = const fos_frame_api::trap::MAILBOX_READ_MASK,
@@ -3984,6 +4004,7 @@ impl ProbeOwner for ProbeSide {
 /// translation or stale instructions, on one `FOS_MMU:probe` line.
 #[inline(never)]
 fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+    emit_return_probe(cfg);
     let mut side = ProbeSide { timer: true };
     let report = PROBE_GATE.run(&mut side, others as u32, PROBE_LEAD_TURNS);
     let mut line = MarkerBuf::new();
@@ -4172,4 +4193,71 @@ fn prepare_secondary() -> bool {
     prepare_el0();
     set_tick(None);
     route_timer_here().is_ok()
+}
+
+/// Whether the processor refused the ERET of `fos_el0_enter` (`fos-10ij`),
+/// whose frame is at `frame`. `Arm64UserContext::validate` is there so that
+/// this never happens. If it does, the entry ends with a typed trap and the
+/// machine goes on: this sets SPSR_EL1 for `fos_el0_refused`. False, changing
+/// nothing, for any other exception.
+#[allow(unsafe_code)]
+fn return_refused(elr: u64, frame: u64) -> bool {
+    /// Only an illegal ERET sets `PSTATE.IL`. The exception clears it.
+    const IL: u64 = 1 << 20;
+    /// EL1h, DAIF masked, PAN set.
+    const STATUS: u64 = 0x0040_03c5;
+    // SAFETY: The vector's code still has interrupts masked, so SPSR_EL1 is
+    // this exception's. The word is the last of the entry's frame on this
+    // processor's stack, just above the vector's own frame. If no entry made
+    // it, it belongs to a caller of the code that faulted, and is only read.
+    unsafe {
+        let status: u64;
+        asm!("mrs {}, spsr_el1", out(reg) status, options(nomem, nostack, preserves_flags));
+        if status & IL == 0 || *((frame + 144) as *const u64) != elr {
+            return false;
+        }
+        asm!("msr spsr_el1, {}", in(reg) STATUS, options(nomem, nostack, preserves_flags));
+    }
+    true
+}
+
+/// Whether the processor refuses to return to `pc` with this SPSR_EL1, one of
+/// [`crate::vectors::BROKEN_RETURNS`], and the entry ends with a trap that
+/// says so.
+fn refuses(pc: u64, flags: u64) -> bool {
+    const SP: u64 = 0x40_0000;
+    let mut thread = crate::vectors::ThreadState::FRESH.clone();
+    let trap = enter_el0(EntryPlan { pc, sp: SP, flags }, [0; 31], &mut thread);
+    (trap.pc, trap.sp, trap.syndrome) == (pc, SP, crate::vectors::REFUSED_RETURN)
+}
+
+/// `FRM.08` (`fos-10ij`): whether the check refuses every spoiled context, and
+/// whether a return that the processor refuses ends as a typed trap, on one
+/// `FOS_TRAP:return` line. Each status goes with an address that is not the
+/// kernel's to run and with one that is, because EL1 fetches from the first
+/// before it looks at `PSTATE.IL`. The tasks that run next show that the way to
+/// EL0 still works.
+#[inline(never)]
+fn emit_return_probe(cfg: &HandoffConfig<'_>) {
+    use fos_frame_api::trap::{AddrWidth, Arm64UserContext, ReturnReport};
+    let contexts = (0..)
+        .map_while(Arm64UserContext::spoiled)
+        .map(|context| context.validate(AddrWidth::Bits48).is_err());
+    let returns = crate::vectors::BROKEN_RETURNS
+        .into_iter()
+        .flat_map(|flags| {
+            [0x40_0000, fos_el0_refused as *const () as u64].map(|pc| refuses(pc, flags))
+        });
+    let report = ReturnReport::new(contexts, returns);
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:return arch=aarch64 attempt={} {report}",
+            cfg.attempt
+        )
+        .is_ok()
+    {
+        pl011_write_str(line.as_str());
+    }
 }

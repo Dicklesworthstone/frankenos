@@ -7731,3 +7731,54 @@ fn fos_n1sn_pauses_reach_both_a_window_and_a_whole_round() {
         );
     }
 }
+
+/// `fos-10ij`: the frames that the boot probe hands to `IRETQ` are broken by
+/// the manual's rules, with the error code the probe expects, and the check
+/// refuses each before it could get there.
+#[test]
+fn fos_10ij_x86_broken_returns_break_a_rule_of_iretq_and_never_pass_the_check() {
+    use fos_frame_api::trap::X86UserContext;
+    let gdt = user::gdt(0x1000);
+    // Intel SDM volume 2, IRET, a 64-bit return from ring 0: the error code of
+    // the `#GP`, or none if the program gets the processor.
+    let iretq = |rip: u64, cs: u16, ss: u16| {
+        let fits = |selector: u16, code: u64| {
+            let entry = gdt.get(usize::from(selector >> 3)).copied().unwrap_or(0);
+            let field = |bit: u32, mask: u64| entry >> bit & mask;
+            // Present, not a system segment, code or writable data, and as
+            // privileged as the selector asks.
+            (field(47, 1), field(44, 1), field(43, 1)) == (1, 1, code)
+                && (code == 1 || field(41, 1) == 1)
+                && field(45, 3) == u64::from(selector & 3)
+        };
+        let name = |selector: u16| Some(u32::from(selector & !3));
+        if cs & !3 == 0 || !fits(cs, 1) {
+            name(cs)
+        } else if ss & 3 != cs & 3 || ss & !3 == 0 || !fits(ss, 0) {
+            name(ss)
+        } else {
+            (rip >= 1 << 47).then_some(0)
+        }
+    };
+    assert_eq!(iretq(0x40_0000, user::USER_CODE, user::USER_DATA), None);
+    for (rip, cs, ss, error) in user::BROKEN_RETURNS {
+        assert_eq!(iretq(rip, cs, ss), Some(error), "{rip:#x} {cs:#x} {ss:#x}");
+        let context = X86UserContext {
+            rip,
+            rcx: rip,
+            rsp: 0x40_0000,
+            rflags: user::USER_RFLAGS,
+            cs,
+            ss,
+            fs_base: 0,
+            gs_base: 0,
+            modified_by_kernel: true,
+            gprs: [0; 16],
+        };
+        assert!(context.validate(AddrWidth::Bits48).is_err(), "{context:x?}");
+        // No fault of a program's own looks like it, nor a call or a turn's end.
+        let refused = user::refused_return(13, error);
+        assert_ne!(refused, user::fault_syndrome(13, error));
+        assert!(![user::SYSCALL_SYNDROME, user::TICK_SYNDROME].contains(&refused));
+    }
+}
