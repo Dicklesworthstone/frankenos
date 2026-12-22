@@ -1477,7 +1477,10 @@ fn check_region_timer_retirement() {
                     .on_timer_tick(0, expected, &mut budget, &NoopYield)
                     .unwrap();
                 if expected == 20 {
-                    for (id, cause) in [(2, CancelKind::ParentCancelled), (1, CancelKind::User)] {
+                    // Under Plan §7.7 severity ordering, Deadline (severity 1) strengthens earlier
+                    // User (severity 0) on region 1, while ParentCancelled (severity 4) on child 2
+                    // outranks Deadline (severity 1).
+                    for (id, cause) in [(2, CancelKind::ParentCancelled), (1, CancelKind::Deadline)] {
                         let tree = sched.regions().unwrap();
                         let expected_cause = if explicit {
                             cause

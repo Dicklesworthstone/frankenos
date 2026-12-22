@@ -100,13 +100,7 @@ pub enum RefMode {
     Hardened,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefCancel {
-    User,
-    Deadline,
-    CostBudget,
-    ParentCancelled,
-}
+pub type RefCancel = crate::CancelKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefCxId {
@@ -752,11 +746,9 @@ impl RefCxModel {
         if !entry.live || entry.generation != id.generation {
             return Err(RefCxErr::InvalidCx);
         }
-        if entry.cancel.is_none() {
-            entry.cancel = Some(kind);
-        }
+        entry.cancel = Some(entry.cancel.map_or(kind, |prev| prev.strengthen(kind)));
         for i in 0..self.contexts.len() {
-            if !self.contexts[i].live || self.contexts[i].cancel.is_some() {
+            if !self.contexts[i].live {
                 continue;
             }
             let from_adopted = self.contexts[i].adopted_from.and_then(|a| {
@@ -775,8 +767,18 @@ impl RefCxModel {
                         .flatten()
                 })
             });
-            if let Some(k) = from_adopted.or(from_parent) {
-                self.contexts[i].cancel = Some(k);
+            let incoming = match (from_adopted, from_parent) {
+                (Some(a), Some(b)) => Some(a.strengthen(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(k) = incoming {
+                self.contexts[i].cancel = Some(
+                    self.contexts[i]
+                        .cancel
+                        .map_or(k, |prev| prev.strengthen(k)),
+                );
             }
         }
         Ok(())

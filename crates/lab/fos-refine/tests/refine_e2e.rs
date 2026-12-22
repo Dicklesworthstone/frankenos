@@ -116,5 +116,41 @@ fn refine_e2e_harness_passes_controls() {
                 && n13_stdout.contains("\"status\": \"passed\""),
             "NUC.13 differential E2E summary did not report 5/5 passed:\n{n13_stdout}"
         );
+
+        let cancel_out = Command::new(bin)
+            .args(["cancel-severity", "256"])
+            .current_dir(&root)
+            .output()
+            .expect("launch fos-refine cancel-severity");
+        let cancel_stdout = String::from_utf8_lossy(&cancel_out.stdout);
+        let cancel_stderr = String::from_utf8_lossy(&cancel_out.stderr);
+        assert!(
+            cancel_out.status.success(),
+            "fos-refine cancel-severity failed ({:?}):\nstdout:\n{cancel_stdout}\nstderr:\n{cancel_stderr}",
+            cancel_out.status.code()
+        );
+        assert!(
+            cancel_stdout.contains("\"status\":\"passed\"")
+                && cancel_stdout.contains("\"source_tree\":")
+                && cancel_stdout.contains("\"embedding\":\"Simulated\"")
+                && cancel_stdout.contains("\"table_kinds_verified\":11")
+                && cancel_stdout.contains("\"shutdown_during_user_cancel_verified\":true")
+                && cancel_stdout.contains("\"first_wins_control_rejected\":true"),
+            "unexpected cancel-severity output:\n{cancel_stdout}"
+        );
+        let cancel_zero = Command::new(bin)
+            .args(["cancel-severity", "0"])
+            .current_dir(&root)
+            .output()
+            .expect("launch fos-refine cancel-severity 0");
+        assert_eq!(
+            cancel_zero.status.code(),
+            Some(2),
+            "zero-case cancel-severity must exit 2 (did-not-run)"
+        );
+        assert!(
+            String::from_utf8_lossy(&cancel_zero.stdout).contains("\"status\":\"did-not-run\""),
+            "zero-case cancel-severity must report did-not-run"
+        );
     }
 }

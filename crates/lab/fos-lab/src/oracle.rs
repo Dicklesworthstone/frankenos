@@ -1,7 +1,8 @@
 //! Observational checks. Never call a model transition to compute an expectation.
 use fos_reference::{
-    CancelKind, Cleanup, Decision, Guest, GuestId, Holder, ObligationKind, Op, Payer, Phase, ROOT,
-    Refusal, Region, Reply, State, Ticket, Traffic,
+    CancelKind, CancelRequest, CancelSubReason, Cleanup, Decision, Guest, GuestId, Holder,
+    ObligationKind, Op, Payer, Phase, ROOT, Refusal, Region, Reply, State, Ticket, Traffic,
+    grace_cap,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +281,18 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
         }
         Op::Cancel(ROOT) => return Err(Denied),
         Op::Cancel(id) => open(id)?,
+        Op::CancelWith {
+            region,
+            kind,
+            sub_reason: _,
+        } => {
+            if region == ROOT && kind == CancelKind::User {
+                return Err(Denied);
+            }
+            if account(region)?.phase == Phase::Closed {
+                return Err(WrongPhase);
+            }
+        }
         Op::Create(id, _) => {
             open(id)?;
             at_home(id)?;
@@ -400,41 +413,87 @@ fn admission(s: &State, op: Op) -> Result<(), Refusal> {
     Ok(())
 }
 
-// Walk the parent chain independently of the model's topological propagation.
-fn next_phase(s: &State, id: usize, op: Op) -> Result<(Phase, Option<CancelKind>), Fault> {
+fn is_descendant(s: &State, mut id: usize, ancestor: usize) -> Result<bool, Fault> {
+    while id > ancestor {
+        let parent = s
+            .accounts
+            .get(id)
+            .and_then(|a| a.parent)
+            .filter(|&p| p < id)
+            .ok_or(Fault::Ownership)?;
+        if parent == ancestor {
+            return Ok(true);
+        }
+        id = parent;
+    }
+    Ok(false)
+}
+
+fn incoming_cancel(s: &State, id: usize, op: Op) -> Result<Option<CancelRequest>, Fault> {
     let old = s.accounts.get(id).ok_or(Fault::Ownership)?;
+    if old.phase == Phase::Closed {
+        return Ok(None);
+    }
     match op {
-        Op::AdvanceTo(tick) if old.phase == Phase::Open && tick >= old.grant.deadline => {
-            return Ok((Phase::Closing, Some(CancelKind::Deadline)));
+        Op::AdvanceTo(tick) if tick >= old.grant.deadline => {
+            Ok(Some(CancelRequest::of(CancelKind::Deadline)))
         }
-        Op::Cancel(root) if old.phase == Phase::Open => {
-            let mut cursor = id;
-            while cursor > root {
-                let parent = s
-                    .accounts
-                    .get(cursor)
-                    .and_then(|a| a.parent)
-                    .filter(|&p| p < cursor)
-                    .ok_or(Fault::Ownership)?;
-                cursor = parent;
-            }
-            if cursor == root {
-                let cause = if id == root {
-                    CancelKind::User
-                } else {
-                    CancelKind::ParentCancelled
-                };
-                return Ok((Phase::Closing, Some(cause)));
+        Op::Cancel(root) => {
+            if id == root {
+                Ok(Some(CancelRequest::of(CancelKind::User)))
+            } else if is_descendant(s, id, root)? {
+                Ok(Some(CancelRequest::of(CancelKind::ParentCancelled)))
+            } else {
+                Ok(None)
             }
         }
+        Op::CancelWith {
+            region: root,
+            kind,
+            sub_reason,
+        } => {
+            let req = CancelRequest::new(kind, sub_reason);
+            if id == root {
+                Ok(Some(req))
+            } else if is_descendant(s, id, root)? {
+                Ok(Some(req.for_descendant()))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+// Walk the parent chain independently of the model's topological propagation.
+fn next_phase(
+    s: &State,
+    id: usize,
+    op: Op,
+) -> Result<(Phase, Option<CancelKind>, Option<CancelSubReason>), Fault> {
+    let old = s.accounts.get(id).ok_or(Fault::Ownership)?;
+    if let Some(req) = incoming_cancel(s, id, op)? {
+        let phase = if old.phase == Phase::Open {
+            Phase::Closing
+        } else {
+            old.phase
+        };
+        let merged = old.active_cancel().map_or(req, |prev| prev.strengthen(req));
+        return Ok((phase, Some(merged.kind), merged.sub_reason));
+    }
+    match op {
         Op::Drain(target) | Op::DrainUntil(target, _) if id == target => {
-            return Ok((Phase::Draining, old.first_cancel));
+            return Ok((Phase::Draining, old.first_cancel, old.cancel_sub_reason));
         }
-        Op::Finalize(target) if id == target => return Ok((Phase::Finalizing, old.first_cancel)),
-        Op::Close(target) if id == target => return Ok((Phase::Closed, old.first_cancel)),
+        Op::Finalize(target) if id == target => {
+            return Ok((Phase::Finalizing, old.first_cancel, old.cancel_sub_reason));
+        }
+        Op::Close(target) if id == target => {
+            return Ok((Phase::Closed, old.first_cancel, old.cancel_sub_reason));
+        }
         _ => {}
     }
-    Ok((old.phase, old.first_cancel))
+    Ok((old.phase, old.first_cancel, old.cancel_sub_reason))
 }
 
 // Rebuild the protected balance from the census, including revoked objects
@@ -658,6 +717,7 @@ pub fn check(
             || child.parent != Some(parent)
             || child.phase != Phase::Open
             || child.first_cancel.is_some()
+            || child.cancel_sub_reason.is_some()
             || child.cleanup != Cleanup::Untimed
         {
             return Err(Fault::Ownership);
@@ -680,6 +740,7 @@ pub fn check(
             || child.traffic_spent != Traffic::ZERO
             || child.grant.memory_guarantee != guarantee
             || child.grant.memory_limit != requested_limit.min(limit.memory_limit)
+            || child.initial_cpu_grace != grace
             || child.cpu_grace != grace
             || u128::from(child.cpu_free) + u128::from(grace.unwrap_or(0)) + u128::from(funded)
                 != u128::from(cpu)
@@ -718,14 +779,23 @@ pub fn check(
             return Err(Fault::Quiescence);
         }
         if let Some(old) = before.accounts.get(id) {
-            if old.parent != a.parent || old.grant != a.grant {
+            if old.parent != a.parent
+                || old.grant != a.grant
+                || old.initial_cpu_grace != a.initial_cpu_grace
+            {
                 return Err(Fault::Ownership);
             }
             if old.phase == Phase::Closed && old != a {
                 return Err(Fault::Quiescence);
             }
             // A balanced total alone cannot distinguish ordinary CPU from
-            // encumbered grace. Only cleanup and retirement may reduce grace.
+            // encumbered grace. Cleanup, severity-shortening cancellation, and
+            // retirement may reduce grace; nothing may ever lengthen it.
+            let incoming_req = if reply.is_ok() {
+                incoming_cancel(before, id, op)?
+            } else {
+                None
+            };
             let expected_grace = match (op, reply) {
                 (Op::SpendCleanup(target, n), Ok(_)) if id == target => Some(
                     old.cpu_grace
@@ -733,7 +803,10 @@ pub fn check(
                         .ok_or(Fault::Budget)?,
                 ),
                 (Op::Close(target), Ok(_)) if id == target => None,
-                _ => old.cpu_grace,
+                _ => match (incoming_req, old.initial_cpu_grace, old.cpu_grace) {
+                    (Some(req), Some(initial), Some(rem)) => Some(rem.min(grace_cap(initial, req))),
+                    _ => old.cpu_grace,
+                },
             };
             if a.cpu_grace != expected_grace {
                 return Err(Fault::Budget);
@@ -741,7 +814,12 @@ pub fn check(
             // check_guests already verified every departure against the old
             // frames. Derive the deadline from the old account alone.
             let visiting = || after.guests.iter().any(|g| g.active && g.region == id);
+            let expired_by_severity = incoming_req.is_some()
+                && expected_grace == Some(0)
+                && old.phase == Phase::Draining
+                && matches!(old.cleanup, Cleanup::PendingUntil(_));
             let cleanup = match (op, reply) {
+                _ if expired_by_severity => Cleanup::Expired,
                 (Op::SpendCleanup(target, _), Ok(_))
                     if id == target && expected_grace == Some(0) =>
                 {
@@ -776,7 +854,8 @@ pub fn check(
                 _ => old.cleanup,
             };
             if a.cleanup != cleanup
-                || (reply.is_ok() && (a.phase, a.first_cancel) != next_phase(before, id, op)?)
+                || (reply.is_ok()
+                    && (a.phase, a.first_cancel, a.cancel_sub_reason) != next_phase(before, id, op)?)
             {
                 return Err(Fault::Phase);
             }
@@ -977,6 +1056,7 @@ fn check_access(before: &State, op: Op, reply: Reply, after: &State) -> Result<(
             | Op::LeaveGuest(_)
             | Op::SpendCleanup(..)
             | Op::Cancel(_)
+            | Op::CancelWith { .. }
             | Op::Drain(_)
             | Op::DrainUntil(..)
             | Op::FinishCleanup(_)

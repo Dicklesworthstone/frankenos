@@ -271,6 +271,13 @@ fn encode_cancel(c: Option<CancelKind>) -> u8 {
         Some(CancelKind::Deadline) => 2,
         Some(CancelKind::CostBudget) => 3,
         Some(CancelKind::ParentCancelled) => 4,
+        Some(CancelKind::Timeout) => 5,
+        Some(CancelKind::PollQuota) => 6,
+        Some(CancelKind::FailFast) => 7,
+        Some(CancelKind::RaceLost) => 8,
+        Some(CancelKind::LinkedExit) => 9,
+        Some(CancelKind::ResourceUnavailable) => 10,
+        Some(CancelKind::Shutdown) => 11,
     }
 }
 
@@ -281,6 +288,13 @@ fn decode_cancel(v: u8) -> Result<Option<CancelKind>, CxError> {
         2 => Ok(Some(CancelKind::Deadline)),
         3 => Ok(Some(CancelKind::CostBudget)),
         4 => Ok(Some(CancelKind::ParentCancelled)),
+        5 => Ok(Some(CancelKind::Timeout)),
+        6 => Ok(Some(CancelKind::PollQuota)),
+        7 => Ok(Some(CancelKind::FailFast)),
+        8 => Ok(Some(CancelKind::RaceLost)),
+        9 => Ok(Some(CancelKind::LinkedExit)),
+        10 => Ok(Some(CancelKind::ResourceUnavailable)),
+        11 => Ok(Some(CancelKind::Shutdown)),
         _ => Err(CxError::MalformedWire),
     }
 }
@@ -1131,18 +1145,16 @@ impl CxManager {
         if !rec.live || rec.generation != id.generation {
             return Err(CxError::InvalidCx);
         }
-        if rec.cancel.is_none() {
-            rec.cancel = Some(kind);
-        }
-        // Propagate cancellation transitively to all derived descendants and adopted delegations.
-        // Contexts are append-only in creation order, so one forward scan covers arbitrary depth.
+        rec.cancel = Some(rec.cancel.map_or(kind, |prev| prev.strengthen(kind)));
+        // Propagate cancellation transitively to all derived descendants and adopted delegations,
+        // strengthening by Plan §7.7 severity order.
         for i in 0..self.contexts.len() {
             let propagate_kind = {
                 let slice = self.contexts.as_slice();
                 let Some(cx) = slice.get(i) else {
                     continue;
                 };
-                if !cx.live || cx.cancel.is_some() {
+                if !cx.live {
                     None
                 } else {
                     let from_adopted = cx.adopted_from.and_then(|a| {
@@ -1159,7 +1171,13 @@ impl CxManager {
                                 .flatten()
                         })
                     });
-                    from_adopted.or(from_parent)
+                    let incoming = match (from_adopted, from_parent) {
+                        (Some(a), Some(b)) => Some(a.strengthen(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    incoming.map(|inc| cx.cancel.map_or(inc, |prev| prev.strengthen(inc)))
                 }
             };
             if let Some(k) = propagate_kind

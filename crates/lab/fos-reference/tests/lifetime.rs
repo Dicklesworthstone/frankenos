@@ -596,9 +596,12 @@ fn cleanup_cpu_is_reserved_before_publication_and_returned_once() {
     rejected(&mut m, SpendCleanup(1, 1), WrongPhase);
     rejected(&mut m, Finalize(1), Refusal::Busy);
     rejected(&mut m, ExpireDrain(2), WrongPhase);
-    rejected(&mut m, SpendCleanup(2, 4), Exhausted);
+    // Plan §7.7: ParentCancelled (severity 4) shortened child 2's grace from 3 to 1,
+    // returning the trimmed 2 units to cpu_free (conserving CPU).
+    assert_eq!(m.state().accounts[2].cpu_grace, Some(1));
+    assert_eq!(m.state().accounts[2].cpu_free, 2);
+    rejected(&mut m, SpendCleanup(2, 2), Exhausted);
     for op in [
-        SpendCleanup(2, 2),
         Abort(0),
         Release(h),
         FinishCleanup(2),
@@ -608,13 +611,13 @@ fn cleanup_cpu_is_reserved_before_publication_and_returned_once() {
         assert_eq!(m.step(op), Ok(Reply::Done));
     }
     let a = &m.state().accounts[1];
-    assert_eq!((a.cpu_free, a.cpu_grace, a.cpu_spent), (1, Some(1), 4));
+    assert_eq!((a.cpu_free, a.cpu_grace, a.cpu_spent), (3, Some(1), 2));
     for op in [AdvanceTo(10), Finalize(1), Close(1)] {
         assert_eq!(m.step(op), Ok(Reply::Done));
     }
     rejected(&mut m, Close(1), WrongPhase);
     let root = &m.state().accounts[ROOT];
-    assert_eq!((root.free, root.cpu_free, root.cpu_spent), (5, 2, 4));
+    assert_eq!((root.free, root.cpu_free, root.cpu_spent), (5, 4, 2));
     for child in &m.state().accounts[1..] {
         assert_eq!((child.cpu_free, child.cpu_grace), (0, None));
     }
@@ -691,9 +694,14 @@ fn timed_cleanup_fences_at_the_cutoff_without_a_second_signal() {
         }
         let a = &m.state().accounts[1];
         assert_eq!((a.phase, a.cleanup), (Phase::Draining, Cleanup::Expired));
+        let expected_cancel = if sample >= a.grant.deadline {
+            CancelKind::Deadline
+        } else {
+            CancelKind::User
+        };
         assert_eq!(
             (a.first_cancel, a.escrow, a.free),
-            (Some(CancelKind::User), 1, 2)
+            (Some(expected_cancel), 1, 2)
         );
         for op in [Read(h), Release(h), Abort(0)] {
             rejected(&mut m, op, Refusal::Closing);
@@ -763,7 +771,9 @@ fn deadline_cancels_only_due_work_and_preserves_first_causes() {
         );
     }
     assert_eq!(m.state().accounts[4].phase, Phase::Draining);
-    assert_eq!(m.state().accounts[4].first_cancel, Some(CancelKind::User));
+    // Plan §7.7: Deadline (severity 1) strengthens earlier User (severity 0) without restarting drain,
+    // while ParentCancelled (severity 4) on child 5 outranks Deadline (severity 1).
+    assert_eq!(m.state().accounts[4].first_cancel, Some(CancelKind::Deadline));
     assert_eq!(
         m.state().accounts[5].first_cancel,
         Some(CancelKind::ParentCancelled)
@@ -1310,4 +1320,89 @@ fn kp_invariants(state: &fos_reference::State, at: &str) {
             );
         }
     }
+}
+
+#[test]
+fn fos_gmu0o_9_reference_eleven_kinds_severity_commutativity_and_grace() {
+    use fos_reference::{CancelRequest, CancelSubReason, PLAN_7_7_CANCEL_TABLE, grace_cap};
+
+    assert_eq!(CancelKind::ALL.len(), 11);
+    assert_eq!(PLAN_7_7_CANCEL_TABLE.len(), 11);
+
+    let all_subs = [
+        None,
+        Some(CancelSubReason::Revoked),
+        Some(CancelSubReason::OutOfMemory),
+        Some(CancelSubReason::ComponentFault),
+    ];
+    let mut pool = Vec::new();
+    for k in CancelKind::ALL {
+        for s in all_subs {
+            pool.push(CancelRequest::new(k, s));
+        }
+    }
+    for &a in &pool {
+        assert_eq!(a.strengthen(a), a);
+        for &b in &pool {
+            assert_eq!(a.strengthen(b), b.strengthen(a));
+        }
+    }
+
+    let mut rng = 0xF059_0009_ABCD_EF01u64;
+    for _ in 0..128 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let grace = 8 + (rng % 49);
+        let len = 2 + (rng as usize % 4);
+        let mut set = Vec::with_capacity(len);
+        for _ in 0..len {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            set.push(pool[(rng as usize) % pool.len()]);
+        }
+        let run = |seq: &[CancelRequest]| {
+            let root = Budget {
+                cpu: grace + 16,
+                ..Budget::cost(8)
+            };
+            let child = Budget {
+                cpu: grace + 4,
+                ..Budget::cost(4)
+            };
+            let mut m = Model::with_funded_close(root).unwrap();
+            assert_eq!(m.step(CarveWithGrace(ROOT, child, grace)), Ok(Reply::Child(1)));
+            let reserve = m.state().accounts[1].cpu_protected;
+            for &r in seq {
+                assert_eq!(
+                    m.step(CancelWith {
+                        region: 1,
+                        kind: r.kind,
+                        sub_reason: r.sub_reason,
+                    }),
+                    Ok(Reply::Done)
+                );
+                assert_eq!(m.state().accounts[1].cpu_protected, reserve);
+                kp_invariants(m.state(), "fos_gmu0o_9");
+            }
+            let a = &m.state().accounts[1];
+            (a.first_cancel, a.cancel_sub_reason, a.cpu_grace, a.cpu_protected)
+        };
+        let fwd = run(&set);
+        let mut rev = set.clone();
+        rev.reverse();
+        let bwd = run(&rev);
+        let mut dup = set.clone();
+        dup.push(set[0]);
+        let rep = run(&dup);
+        assert_eq!(fwd, bwd);
+        assert_eq!(fwd, rep);
+    }
+
+    // Negative control: first-request-wins diverges on [User, Shutdown] vs [Shutdown, User].
+    let u = CancelRequest::of(CancelKind::User);
+    let s = CancelRequest::new(CancelKind::Shutdown, Some(CancelSubReason::OutOfMemory));
+    assert_eq!(u.strengthen(s), s.strengthen(u));
+    assert_ne!(grace_cap(16, u), grace_cap(16, s));
 }

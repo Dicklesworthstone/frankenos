@@ -484,9 +484,7 @@ impl FinalizerRuntime {
         if r.phase == RegionPhase::Closed {
             return Err(FinalizerError::RegionNotOpen);
         }
-        if r.cancel_kind.is_none() {
-            r.cancel_kind = Some(kind);
-        }
+        r.cancel_kind = Some(r.cancel_kind.map_or(kind, |prev| prev.strengthen(kind)));
         if r.phase == RegionPhase::Open {
             r.phase = RegionPhase::Draining;
         }

@@ -1593,7 +1593,7 @@ impl<'r> Scheduler<'r> {
         budget: &mut AllocBudget,
     ) -> Result<RegionReply, SchedError> {
         let may_cancel = match op {
-            RegionOp::Cancel(_) => true,
+            RegionOp::Cancel(_) | RegionOp::CancelWith { .. } => true,
             RegionOp::AdvanceTo(now) => {
                 PreparedTime::new(now, self.regions.as_deref()).grant_expires
             }

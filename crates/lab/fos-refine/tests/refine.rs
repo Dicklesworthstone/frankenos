@@ -7,7 +7,7 @@ use fos_refine::sha256::{digest as sha256_digest, hex_encode};
 use fos_refine::{
     Divergence, DivergenceKind, TransitionSample, aggregate_seed_records, hash_transition_trace,
     minimal_objects_v1_divergence, minimize, minimize_divergence_preserving_cause,
-    objects_v1_schedule, run_close_with_held_guest_differential,
+    objects_v1_schedule, run_cancel_severity_differential, run_close_with_held_guest_differential,
     run_funded_guests_grace_differential, run_guest_transitions_differential,
     run_hand_worked_and_seeded_faults, run_objects_v1_differential, run_objects_v1_seed,
     run_objects_v1_seed_records, verify_reduced_or_retain_unminimized,
@@ -67,6 +67,15 @@ fn nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_an
 #[test]
 fn nuc01_nuc02_funded_guests_grace_and_leak_oracle_agree_with_reference_and_lab04() {
     run_funded_guests_grace_differential().unwrap();
+}
+
+#[test]
+fn fos_gmu0o_9_cancel_severity_eleven_kinds_and_shutdown_during_user_cancel() {
+    let stats = run_cancel_severity_differential(256).unwrap();
+    assert_eq!(stats.table_kinds_verified, 11);
+    assert!(stats.shutdown_during_user_cancel_verified);
+    assert!(stats.first_wins_control_rejected);
+    assert_eq!(stats.permutation_checks, 256 * 3);
 }
 
 #[test]

@@ -95,9 +95,16 @@ fn to_ref_mode(m: EnforcementMode) -> RefMode {
 fn to_ref_cancel(c: NucCancel) -> RefCancel {
     match c {
         NucCancel::User => RefCancel::User,
+        NucCancel::Timeout => RefCancel::Timeout,
         NucCancel::Deadline => RefCancel::Deadline,
+        NucCancel::PollQuota => RefCancel::PollQuota,
         NucCancel::CostBudget => RefCancel::CostBudget,
+        NucCancel::FailFast => RefCancel::FailFast,
+        NucCancel::RaceLost => RefCancel::RaceLost,
+        NucCancel::LinkedExit => RefCancel::LinkedExit,
         NucCancel::ParentCancelled => RefCancel::ParentCancelled,
+        NucCancel::ResourceUnavailable => RefCancel::ResourceUnavailable,
+        NucCancel::Shutdown => RefCancel::Shutdown,
     }
 }
 
@@ -1372,12 +1379,7 @@ pub fn run_fos_2sxk_integrated_lab_campaign(seeds: u64) -> Result<CampaignStats,
                     // Cancel a Cx (transitively propagating to derived children & adopted delegations!).
                     op_name = "cancel_cx";
                     let cid = cxs_n[((r >> 8) as usize) % cxs_n.len()];
-                    let nk = match (r >> 16) % 4 {
-                        0 => NucCancel::User,
-                        1 => NucCancel::Deadline,
-                        2 => NucCancel::CostBudget,
-                        _ => NucCancel::ParentCancelled,
-                    };
+                    let nk = NucCancel::ALL[((r >> 16) as usize) % NucCancel::ALL.len()];
                     let rk = to_ref_cancel(nk);
                     let ro = rm.cancel_cx(to_ref_cx_id(cid), rk);
                     let no = nm.cancel_cx(cid, nk);

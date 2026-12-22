@@ -694,3 +694,292 @@ fn fos_we21_closing_refuses_new_guests_and_keeps_each_way_out() {
         assert_eq!(ct.thread(2).unwrap().waiting_on_lock, Some(10));
     }
 }
+
+#[test]
+fn fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence() {
+    use fos_nucleus_region::{
+        CancelKind, CancelRequest, CancelSubReason, CleanupState, PLAN_7_7_CANCEL_TABLE,
+        RegionOutcome, grace_cap,
+    };
+
+    // 1. All 11 kinds exist in Plan §7.7 order and match PLAN_7_7_CANCEL_TABLE.
+    assert_eq!(CancelKind::ALL.len(), 11);
+    assert_eq!(PLAN_7_7_CANCEL_TABLE.len(), 11);
+    let expected_tiers: [(CancelKind, u8); 11] = [
+        (CancelKind::User, 0),
+        (CancelKind::Timeout, 1),
+        (CancelKind::Deadline, 1),
+        (CancelKind::PollQuota, 2),
+        (CancelKind::CostBudget, 2),
+        (CancelKind::FailFast, 3),
+        (CancelKind::RaceLost, 3),
+        (CancelKind::LinkedExit, 3),
+        (CancelKind::ParentCancelled, 4),
+        (CancelKind::ResourceUnavailable, 4),
+        (CancelKind::Shutdown, 5),
+    ];
+    for (idx, (kind, tier)) in expected_tiers.into_iter().enumerate() {
+        assert_eq!(CancelKind::ALL[idx], kind);
+        assert_eq!(PLAN_7_7_CANCEL_TABLE[idx], (kind, tier, idx as u8));
+        assert_eq!(kind.severity(), tier);
+    }
+
+    // Strictly decreasing grace across all 6 tiers for initial_grace = 20, and 0 for ComponentFault.
+    let tier_caps: [u64; 6] = [
+        grace_cap(20, CancelRequest::of(CancelKind::User)),
+        grace_cap(20, CancelRequest::of(CancelKind::Deadline)),
+        grace_cap(20, CancelRequest::of(CancelKind::CostBudget)),
+        grace_cap(20, CancelRequest::of(CancelKind::LinkedExit)),
+        grace_cap(20, CancelRequest::of(CancelKind::ParentCancelled)),
+        grace_cap(20, CancelRequest::of(CancelKind::Shutdown)),
+    ];
+    assert_eq!(tier_caps, [20, 16, 12, 8, 4, 0]);
+    assert_eq!(
+        grace_cap(
+            20,
+            CancelRequest::new(CancelKind::User, Some(CancelSubReason::ComponentFault))
+        ),
+        0
+    );
+
+    // 2. Exhaustive pair commutativity, idempotence, and associativity across all 11 kinds & sub-reasons!
+    let all_subs = [
+        None,
+        Some(CancelSubReason::Revoked),
+        Some(CancelSubReason::OutOfMemory),
+        Some(CancelSubReason::ComponentFault),
+    ];
+    let mut all_reqs = Vec::new();
+    for k in CancelKind::ALL {
+        for s in all_subs {
+            all_reqs.push(CancelRequest::new(k, s));
+        }
+    }
+    for &a in &all_reqs {
+        assert_eq!(a.strengthen(a), a, "idempotence failed for {a:?}");
+        for &b in &all_reqs {
+            assert_eq!(
+                a.strengthen(b),
+                b.strengthen(a),
+                "commutativity failed for ({a:?}, {b:?})"
+            );
+            if a.kind.severity() < b.kind.severity() {
+                assert_eq!(a.strengthen(b), b);
+            }
+        }
+    }
+
+    // 3. Property test on live RegionRuntime: for any set of requests, every order and repetition
+    // produces identical winning (kind, sub_reason, cpu_grace, cpu_free, cpu_protected), and
+    // restoring first-request-wins MUST fail the property!
+    let check_order_independence =
+        |reqs: &[CancelRequest], initial_grace: u64, first_wins_bug: bool| -> Result<(), String> {
+            let run_seq = |seq: &[CancelRequest]| -> (Option<CancelKind>, Option<CancelSubReason>, Option<u64>, Option<u64>) {
+                if first_wins_bug {
+                    let first = seq[0];
+                    return (
+                        Some(first.kind),
+                        first.sub_reason,
+                        Some(grace_cap(initial_grace, first)),
+                        Some(1),
+                    );
+                }
+                let mut b = AllocBudget::unlimited();
+                let root = Budget {
+                    cpu: initial_grace + 16,
+                    ..Budget::cost(10)
+                };
+                let child = Budget {
+                    cpu: initial_grace + 4,
+                    ..Budget::cost(4)
+                };
+                let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut b).unwrap();
+                let RegionReply::Child(c) = rt
+                    .step(RegionOp::CarveWithGrace(ROOT_REGION, child, initial_grace), &mut b)
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                let reserve_before = rt.accounts()[c].cpu_protected;
+                for &r in seq {
+                    rt.step(
+                        RegionOp::CancelWith {
+                            region: c,
+                            kind: r.kind,
+                            sub_reason: r.sub_reason,
+                        },
+                        &mut b,
+                    )
+                    .unwrap();
+                    assert_eq!(rt.accounts()[c].cpu_protected, reserve_before);
+                }
+                let a = &rt.accounts()[c];
+                (a.first_cancel, a.cancel_sub_reason, a.cpu_grace, a.cpu_protected)
+            };
+            let forward = run_seq(reqs);
+            let mut rev = reqs.to_vec();
+            rev.reverse();
+            let backward = run_seq(&rev);
+            let mut dup = reqs.to_vec();
+            dup.push(reqs[0]);
+            dup.push(reqs[reqs.len() - 1]);
+            let repeated = run_seq(&dup);
+            if forward != backward || forward != repeated {
+                return Err(format!(
+                    "order/repetition diverged: fwd={forward:?} bwd={backward:?} dup={repeated:?}"
+                ));
+            }
+            Ok(())
+        };
+
+    // Seeded 128-set property campaign across all 11 kinds & 3 sub-reasons!
+    let mut rng = 0x51A7_7709_1234_5678u64;
+    for _ in 0..128 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let len = 2 + (rng as usize % 4);
+        let grace = 8 + (rng % 49);
+        let mut set = Vec::with_capacity(len);
+        for _ in 0..len {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            set.push(all_reqs[(rng as usize) % all_reqs.len()]);
+        }
+        check_order_independence(&set, grace, false).unwrap();
+    }
+
+    // Negative control: restoring first-request-wins MUST fail the exact property!
+    let pair_control = [
+        CancelRequest::of(CancelKind::User),
+        CancelRequest::new(CancelKind::Shutdown, Some(CancelSubReason::OutOfMemory)),
+    ];
+    assert!(check_order_independence(&pair_control, 16, false).is_ok());
+    assert!(
+        check_order_independence(&pair_control, 16, true).is_err(),
+        "first-request-wins control must fail the commutativity/severity property"
+    );
+
+    // 4. More severe shortens grace; milder changes nothing; finalizer reserve intact;
+    // kind + sub-reason survive on closed RegionTombstone and RegionCancelEvidence!
+    let mut b = AllocBudget::unlimited();
+    let root = Budget {
+        cpu: 40,
+        ..Budget::cost(10)
+    };
+    let child = Budget {
+        cpu: 26,
+        ..Budget::cost(4)
+    };
+    let mut rt = RegionRuntime::with_budget(root, true, 4096, &mut b).unwrap();
+    let RegionReply::Child(c) = rt
+        .step(RegionOp::CarveWithGrace(ROOT_REGION, child, 20), &mut b)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let reserve = rt.accounts()[c].cpu_protected;
+    assert_eq!(reserve, Some(1));
+    rt.step(
+        RegionOp::CancelWith {
+            region: c,
+            kind: CancelKind::User,
+            sub_reason: None,
+        },
+        &mut b,
+    )
+    .unwrap();
+    assert_eq!(rt.accounts()[c].cpu_grace, Some(20));
+    rt.step(RegionOp::DrainUntil(c, 50), &mut b).unwrap();
+    rt.step(RegionOp::SpendCleanup(c, 2), &mut b).unwrap();
+    assert_eq!(rt.accounts()[c].cpu_grace, Some(18));
+    // Escalate to ResourceUnavailable(Revoked) -> grace cap = 20 / 5 = 4 (< 18)!
+    rt.step(
+        RegionOp::CancelWith {
+            region: c,
+            kind: CancelKind::ResourceUnavailable,
+            sub_reason: Some(CancelSubReason::Revoked),
+        },
+        &mut b,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.accounts()[c].first_cancel,
+        Some(CancelKind::ResourceUnavailable)
+    );
+    assert_eq!(
+        rt.accounts()[c].cancel_sub_reason,
+        Some(CancelSubReason::Revoked)
+    );
+    assert_eq!(rt.accounts()[c].cpu_grace, Some(4));
+    assert_eq!(rt.accounts()[c].cpu_protected, reserve);
+    // Milder Deadline request changes NOTHING (never lengthens grace, never weakens kind)!
+    rt.step(
+        RegionOp::CancelWith {
+            region: c,
+            kind: CancelKind::Deadline,
+            sub_reason: None,
+        },
+        &mut b,
+    )
+    .unwrap();
+    assert_eq!(
+        rt.accounts()[c].first_cancel,
+        Some(CancelKind::ResourceUnavailable)
+    );
+    assert_eq!(
+        rt.accounts()[c].cancel_sub_reason,
+        Some(CancelSubReason::Revoked)
+    );
+    assert_eq!(rt.accounts()[c].cpu_grace, Some(4));
+    assert_eq!(rt.accounts()[c].cpu_protected, reserve);
+    // Close cleanly and verify BOTH kind and sub-reason survive on tombstone AND evidence log!
+    rt.step(RegionOp::SpendCleanup(c, 1), &mut b).unwrap();
+    rt.step(RegionOp::FinishCleanup(c), &mut b).unwrap();
+    rt.step(RegionOp::Finalize(c), &mut b).unwrap();
+    rt.step(RegionOp::Close(c), &mut b).unwrap();
+    let tomb = rt.accounts()[c].tombstone.expect("closed tombstone");
+    assert_eq!(
+        tomb.outcome,
+        RegionOutcome::Cancelled(CancelKind::ResourceUnavailable)
+    );
+    assert_eq!(tomb.first_cancel, Some(CancelKind::ResourceUnavailable));
+    assert_eq!(tomb.cancel_sub_reason, Some(CancelSubReason::Revoked));
+    let ev = rt.cancel_evidence().last().expect("cancel evidence record");
+    assert_eq!(ev.region, c);
+    assert_eq!(
+        ev.outcome,
+        RegionOutcome::Cancelled(CancelKind::ResourceUnavailable)
+    );
+    assert_eq!(ev.cancel_kind, Some(CancelKind::ResourceUnavailable));
+    assert_eq!(ev.cancel_sub_reason, Some(CancelSubReason::Revoked));
+
+    // Separate child: Shutdown during active User drain expires cleanup immediately while keeping reserve intact!
+    let RegionReply::Child(c2) = rt
+        .step(RegionOp::CarveWithGrace(ROOT_REGION, child, 16), &mut b)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let r2_reserve = rt.accounts()[c2].cpu_protected;
+    rt.step(RegionOp::Cancel(c2), &mut b).unwrap();
+    rt.step(RegionOp::DrainUntil(c2, 50), &mut b).unwrap();
+    rt.step(
+        RegionOp::CancelWith {
+            region: c2,
+            kind: CancelKind::Shutdown,
+            sub_reason: Some(CancelSubReason::OutOfMemory),
+        },
+        &mut b,
+    )
+    .unwrap();
+    assert_eq!(rt.accounts()[c2].first_cancel, Some(CancelKind::Shutdown));
+    assert_eq!(
+        rt.accounts()[c2].cancel_sub_reason,
+        Some(CancelSubReason::OutOfMemory)
+    );
+    assert_eq!(rt.accounts()[c2].cpu_grace, Some(0));
+    assert_eq!(rt.accounts()[c2].cleanup, CleanupState::Expired);
+    assert_eq!(rt.accounts()[c2].cpu_protected, r2_reserve);
+}

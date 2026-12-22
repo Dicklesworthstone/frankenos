@@ -90,13 +90,199 @@ pub struct GuestFrame {
     pub active: bool,
 }
 
-/// First recorded cancellation cause for a region (§7.3, §7.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// All eleven asupersync cancellation kinds in Plan §7.7 severity order:
+/// `User < Timeout | Deadline < PollQuota | CostBudget < FailFast | RaceLost | LinkedExit < ParentCancelled | ResourceUnavailable < Shutdown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CancelKind {
     User,
-    ParentCancelled,
+    Timeout,
     Deadline,
+    PollQuota,
     CostBudget,
+    FailFast,
+    RaceLost,
+    LinkedExit,
+    ParentCancelled,
+    ResourceUnavailable,
+    Shutdown,
+}
+
+/// Kernel-originated cancellation sub-reasons (`§7.7`, `§7.9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CancelSubReason {
+    Revoked,
+    OutOfMemory,
+    ComponentFault,
+}
+
+/// Cancellation request pairing a Plan §7.7 kind with an optional kernel sub-reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CancelRequest {
+    pub kind: CancelKind,
+    pub sub_reason: Option<CancelSubReason>,
+}
+
+/// Canonical Plan §7.7 table: `(kind, severity_tier, canonical_rank)`.
+pub const PLAN_7_7_CANCEL_TABLE: [(CancelKind, u8, u8); 11] = [
+    (CancelKind::User, 0, 0),
+    (CancelKind::Timeout, 1, 1),
+    (CancelKind::Deadline, 1, 2),
+    (CancelKind::PollQuota, 2, 3),
+    (CancelKind::CostBudget, 2, 4),
+    (CancelKind::FailFast, 3, 5),
+    (CancelKind::RaceLost, 3, 6),
+    (CancelKind::LinkedExit, 3, 7),
+    (CancelKind::ParentCancelled, 4, 8),
+    (CancelKind::ResourceUnavailable, 4, 9),
+    (CancelKind::Shutdown, 5, 10),
+];
+
+impl CancelKind {
+    pub const ALL: [Self; 11] = [
+        Self::User,
+        Self::Timeout,
+        Self::Deadline,
+        Self::PollQuota,
+        Self::CostBudget,
+        Self::FailFast,
+        Self::RaceLost,
+        Self::LinkedExit,
+        Self::ParentCancelled,
+        Self::ResourceUnavailable,
+        Self::Shutdown,
+    ];
+
+    /// Plan §7.7 severity tier (`0` = mildest `User`, `5` = severest `Shutdown`).
+    pub const fn severity(self) -> u8 {
+        match self {
+            Self::User => 0,
+            Self::Timeout | Self::Deadline => 1,
+            Self::PollQuota | Self::CostBudget => 2,
+            Self::FailFast | Self::RaceLost | Self::LinkedExit => 3,
+            Self::ParentCancelled | Self::ResourceUnavailable => 4,
+            Self::Shutdown => 5,
+        }
+    }
+
+    /// Canonical order within the Plan §7.7 listing so merging equal-severity ties is
+    /// strictly associative, commutative, and idempotent.
+    pub const fn canonical_rank(self) -> u8 {
+        match self {
+            Self::User => 0,
+            Self::Timeout => 1,
+            Self::Deadline => 2,
+            Self::PollQuota => 3,
+            Self::CostBudget => 4,
+            Self::FailFast => 5,
+            Self::RaceLost => 6,
+            Self::LinkedExit => 7,
+            Self::ParentCancelled => 8,
+            Self::ResourceUnavailable => 9,
+            Self::Shutdown => 10,
+        }
+    }
+
+    /// Commutative, associative, idempotent join by Plan §7.7 severity (with canonical tie-break).
+    pub const fn strengthen(self, other: Self) -> Self {
+        let sa = self.severity();
+        let sb = other.severity();
+        if sb > sa || (sb == sa && other.canonical_rank() > self.canonical_rank()) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+impl CancelSubReason {
+    pub const ALL: [Self; 3] = [Self::Revoked, Self::OutOfMemory, Self::ComponentFault];
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Revoked => 1,
+            Self::OutOfMemory => 2,
+            Self::ComponentFault => 3,
+        }
+    }
+}
+
+impl CancelRequest {
+    pub const fn new(kind: CancelKind, sub_reason: Option<CancelSubReason>) -> Self {
+        Self { kind, sub_reason }
+    }
+
+    pub const fn of(kind: CancelKind) -> Self {
+        Self {
+            kind,
+            sub_reason: None,
+        }
+    }
+
+    /// Total-order join key `(severity, canonical_rank, sub_reason_rank)`.
+    pub const fn join_key(self) -> (u8, u8, u8) {
+        let sub = match self.sub_reason {
+            None => 0,
+            Some(r) => r.rank(),
+        };
+        (self.kind.severity(), self.kind.canonical_rank(), sub)
+    }
+
+    /// Keep the strictly more severe request (commutative, associative, idempotent).
+    pub const fn strengthen(self, other: Self) -> Self {
+        let a = self.join_key();
+        let b = other.join_key();
+        if b.0 > a.0 || (b.0 == a.0 && (b.1 > a.1 || (b.1 == a.1 && b.2 > a.2))) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Cancellation propagated to a descendant region (`§7.7`): at least `ParentCancelled`,
+    /// escalating to `ResourceUnavailable`/`Shutdown`, and preserving zero-grace `ComponentFault`.
+    pub const fn for_descendant(self) -> Self {
+        let base = Self::of(CancelKind::ParentCancelled).strengthen(self);
+        if matches!(self.sub_reason, Some(CancelSubReason::ComponentFault))
+            && base.sub_reason.is_none()
+        {
+            Self {
+                kind: base.kind,
+                sub_reason: Some(CancelSubReason::ComponentFault),
+            }
+        } else {
+            base
+        }
+    }
+
+    /// Pack `(kind, sub_reason)` into a stable evidence detail code (`§7.7`, `§7.10`).
+    pub const fn encode_detail_code(self) -> u64 {
+        let sub = match self.sub_reason {
+            None => 0u64,
+            Some(r) => r.rank() as u64,
+        };
+        ((self.kind.canonical_rank() as u64 + 1) << 8) | sub
+    }
+}
+
+/// Plan §7.7 user cleanup grace cap for `(initial_grace, req)`:
+/// linearly non-increasing across the 6 severity tiers (`5/5 -> 4/5 -> 3/5 -> 2/5 -> 1/5 -> 0/5`
+/// with ceiling division so positive grants below `Shutdown` keep at least 1 unit and small
+/// G0 2-unit deadline budgets stay intact), never lengthens `initial_grace`, never reduces the
+/// finalizer reserve (`cpu_protected`), and gives zero user grace on `Shutdown` or
+/// `CancelSubReason::ComponentFault` (`§7.9`).
+pub const fn grace_cap(initial_grace: u64, req: CancelRequest) -> u64 {
+    if initial_grace == 0 {
+        return 0;
+    }
+    if matches!(req.sub_reason, Some(CancelSubReason::ComponentFault)) {
+        return 0;
+    }
+    let sev = req.kind.severity();
+    if sev >= 5 {
+        return 0;
+    }
+    let weight = (5 - sev) as u128;
+    ((initial_grace as u128) * weight).div_ceil(5) as u64
 }
 
 /// Four-valued outcome preserved on a closed region's tombstone (§7.3, `fos-5f7m`).
@@ -272,13 +458,14 @@ pub struct ObligationLeakRecord {
     pub amount: u64,
 }
 
-/// Tombstone retained separately from active region counts after `Closed` (`fos-5f7m`, §7.3).
+/// Tombstone retained separately from active region counts after `Closed` (`fos-5f7m`, §7.3, §7.7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionTombstone {
     pub region: RegionId,
     pub parent: Option<RegionId>,
     pub outcome: RegionOutcome,
     pub first_cancel: Option<CancelKind>,
+    pub cancel_sub_reason: Option<CancelSubReason>,
     pub historical_grant: Budget,
     pub final_cost_spent: u64,
     pub final_cpu_spent: u64,
@@ -299,13 +486,27 @@ pub struct RegionClosedEvent {
     pub outcome: RegionOutcome,
 }
 
+/// Cancellation evidence record emitted on region closure so both kind and kernel sub-reason
+/// survive in the evidence log (`§7.7`, `fos-gmu0o.9`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionCancelEvidence {
+    pub region: RegionId,
+    pub parent: RegionId,
+    pub outcome: RegionOutcome,
+    pub cancel_kind: Option<CancelKind>,
+    pub cancel_sub_reason: Option<CancelSubReason>,
+}
+
 /// Per-region accounting record (live or tombstoned).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionAccount {
     pub parent: Option<RegionId>,
     pub process_id: u64,
     pub phase: RegionPhase,
+    /// Winning (most severe) cancellation kind under Plan §7.7 severity ordering.
     pub first_cancel: Option<CancelKind>,
+    /// Kernel-originated cancellation sub-reason attached to the winning request (`§7.7`).
+    pub cancel_sub_reason: Option<CancelSubReason>,
     pub cleanup: CleanupState,
     pub grant: Budget,
     pub free: u64,
@@ -314,6 +515,7 @@ pub struct RegionAccount {
     pub memory_unassigned: u64,
     pub memory_local: u64,
     pub cpu_free: u64,
+    pub initial_cpu_grace: Option<u64>,
     pub cpu_grace: Option<u64>,
     pub cpu_protected: Option<u64>,
     pub cpu_spent: u64,
@@ -329,6 +531,7 @@ impl RegionAccount {
             process_id,
             phase: RegionPhase::Open,
             first_cancel: None,
+            cancel_sub_reason: None,
             cleanup: CleanupState::Untimed,
             grant,
             free: grant.cost,
@@ -337,6 +540,7 @@ impl RegionAccount {
             memory_unassigned: grant.memory_guarantee,
             memory_local: 0,
             cpu_free: grant.cpu,
+            initial_cpu_grace: None,
             cpu_grace: None,
             cpu_protected: None,
             cpu_spent: 0,
@@ -346,10 +550,49 @@ impl RegionAccount {
         }
     }
 
-    fn request_cancel(&mut self, kind: CancelKind) {
+    pub const fn active_cancel(&self) -> Option<CancelRequest> {
+        match self.first_cancel {
+            None => None,
+            Some(kind) => Some(CancelRequest {
+                kind,
+                sub_reason: self.cancel_sub_reason,
+            }),
+        }
+    }
+
+    fn request_cancel(&mut self, req: CancelRequest) {
+        if self.phase == RegionPhase::Closed {
+            return;
+        }
         if self.phase == RegionPhase::Open {
             self.phase = RegionPhase::Closing;
-            self.first_cancel = Some(kind);
+        }
+        let merged = match self.first_cancel {
+            None => req,
+            Some(existing) => CancelRequest {
+                kind: existing,
+                sub_reason: self.cancel_sub_reason,
+            }
+            .strengthen(req),
+        };
+        self.first_cancel = Some(merged.kind);
+        self.cancel_sub_reason = merged.sub_reason;
+
+        // Shorten remaining user cleanup grace to match severity; never lengthen it,
+        // never reduce `cpu_protected` (finalizer reserve), and conserve trimmed CPU in `cpu_free`.
+        if let (Some(initial), Some(rem)) = (self.initial_cpu_grace, self.cpu_grace) {
+            let cap = grace_cap(initial, req);
+            if cap < rem {
+                let trimmed = rem - cap;
+                self.cpu_grace = Some(cap);
+                self.cpu_free = self.cpu_free.saturating_add(trimmed);
+                if cap == 0
+                    && self.phase == RegionPhase::Draining
+                    && matches!(self.cleanup, CleanupState::PendingUntil(_))
+                {
+                    self.cleanup = CleanupState::Expired;
+                }
+            }
         }
     }
 
@@ -503,6 +746,11 @@ pub enum RegionOp {
     Revoke(HandleValue),
     Release(HandleValue),
     Cancel(RegionId),
+    CancelWith {
+        region: RegionId,
+        kind: CancelKind,
+        sub_reason: Option<CancelSubReason>,
+    },
     Drain(RegionId),
     DrainUntil(RegionId, u64),
     FinishCleanup(RegionId),
@@ -585,7 +833,7 @@ impl RegionCore {
         }
         let mut root = RegionAccount::new(None, 0, grant);
         if grant.deadline == 0 {
-            root.request_cancel(CancelKind::Deadline);
+            root.request_cancel(CancelRequest::of(CancelKind::Deadline));
         }
         if funded_close {
             root.cpu_protected = Some(0);
@@ -624,6 +872,24 @@ impl RegionCore {
             return Err(RegionError::Closing);
         }
         Ok(())
+    }
+
+    fn is_descendant(&self, mut candidate: RegionId, ancestor: RegionId) -> bool {
+        while candidate > ancestor {
+            let Some(parent) = self
+                .accounts
+                .as_slice()
+                .get(candidate)
+                .and_then(|a| a.parent)
+            else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            candidate = parent;
+        }
+        false
     }
 
     fn top_guest(&self, home: RegionId) -> Option<usize> {
@@ -916,6 +1182,7 @@ pub struct RegionRuntime {
     obligations: FallibleVec<ObligationRecord>,
     leak_faults: FallibleVec<ObligationLeakRecord>,
     closed_events: FallibleVec<RegionClosedEvent>,
+    cancel_evidence: FallibleVec<RegionCancelEvidence>,
 }
 
 /// A short borrow for process setup and handle calls. The scheduler keeps
@@ -1068,6 +1335,7 @@ impl RegionRuntime {
             obligations: FallibleVec::new(),
             leak_faults: FallibleVec::new(),
             closed_events: FallibleVec::new(),
+            cancel_evidence: FallibleVec::new(),
         })
     }
 
@@ -1081,6 +1349,10 @@ impl RegionRuntime {
 
     pub fn closed_events(&self) -> &[RegionClosedEvent] {
         self.closed_events.as_slice()
+    }
+
+    pub fn cancel_evidence(&self) -> &[RegionCancelEvidence] {
+        self.cancel_evidence.as_slice()
     }
 
     pub fn accounts(&self) -> &[RegionAccount] {
@@ -1181,6 +1453,7 @@ impl RegionRuntime {
         }
         if let Some(units) = grace {
             child.debit(0, units)?;
+            child.initial_cpu_grace = grace;
             child.cpu_grace = grace;
         }
         let traffic = payer.traffic_free.checked_sub(grant.traffic)?;
@@ -1426,18 +1699,40 @@ impl RegionRuntime {
 
     fn cancel_subtree(&mut self, id: RegionId) -> Result<(), RegionError> {
         self.core.open(id)?;
+        self.apply_cancel_subtree(id, CancelRequest::of(CancelKind::User))
+    }
+
+    fn cancel_with_subtree(
+        &mut self,
+        id: RegionId,
+        req: CancelRequest,
+    ) -> Result<(), RegionError> {
+        if id == ROOT_REGION && req.kind == CancelKind::User {
+            return Err(RegionError::Denied);
+        }
+        if self.core.account(id)?.phase == RegionPhase::Closed {
+            return Err(RegionError::WrongPhase);
+        }
+        self.apply_cancel_subtree(id, req)
+    }
+
+    fn apply_cancel_subtree(
+        &mut self,
+        id: RegionId,
+        req: CancelRequest,
+    ) -> Result<(), RegionError> {
         self.core
             .accounts
             .get_mut(id)
-            .expect("region checked")
-            .request_cancel(CancelKind::User);
+            .ok_or(RegionError::NoRegion)?
+            .request_cancel(req);
+        let desc_req = req.for_descendant();
         let count = self.core.accounts.len();
         for child in id + 1..count {
-            let parent_closing = self.core.accounts.as_slice()[child]
-                .parent
-                .is_some_and(|p| self.core.accounts.as_slice()[p].phase != RegionPhase::Open);
-            if parent_closing && let Some(acc) = self.core.accounts.get_mut(child) {
-                acc.request_cancel(CancelKind::ParentCancelled);
+            if self.core.is_descendant(child, id)
+                && let Some(acc) = self.core.accounts.get_mut(child)
+            {
+                acc.request_cancel(desc_req);
             }
         }
         Ok(())
@@ -1588,8 +1883,9 @@ impl RegionRuntime {
                     None => RegionOutcome::Ok,
                 };
 
-                // Pre-reserve the closed event slot BEFORE retiring objects or mutating balances
-                // so OOM rolls back atomically, then populate final balances from LIVE post-teardown state!
+                // Pre-reserve the closed event & cancel-evidence slots BEFORE retiring objects or
+                // mutating balances so OOM rolls back atomically, then populate final balances
+                // from LIVE post-teardown state!
                 let event_idx = self.closed_events.len();
                 self.closed_events.try_push(
                     RegionClosedEvent {
@@ -1604,6 +1900,19 @@ impl RegionRuntime {
                     },
                     budget,
                 )?;
+                if let Err(err) = self.cancel_evidence.try_push(
+                    RegionCancelEvidence {
+                        region: id,
+                        parent,
+                        outcome,
+                        cancel_kind: acc.first_cancel,
+                        cancel_sub_reason: acc.cancel_sub_reason,
+                    },
+                    budget,
+                ) {
+                    let _ = self.closed_events.pop();
+                    return Err(err.into());
+                }
 
                 // Retire all handles owned by `id` and whole-object-revoke all home objects via NUC.01!
                 let retire_outcome =
@@ -1613,11 +1922,13 @@ impl RegionRuntime {
                     {
                         Ok(out) => out,
                         Err(err) => {
+                            let _ = self.cancel_evidence.pop();
                             let _ = self.closed_events.pop();
                             return Err(err.into());
                         }
                     };
                 if retire_outcome != RevokeOutcome::Retired {
+                    let _ = self.cancel_evidence.pop();
                     let _ = self.closed_events.pop();
                     return Err(RegionError::Busy);
                 }
@@ -1644,6 +1955,7 @@ impl RegionRuntime {
                         parent: Some(parent),
                         outcome,
                         first_cancel: retiring.first_cancel,
+                        cancel_sub_reason: retiring.cancel_sub_reason,
                         historical_grant: retiring.grant,
                         final_cost_spent: spent,
                         final_cpu_spent: cs,
@@ -1697,7 +2009,7 @@ impl RegionRuntime {
                 for id in 0..count {
                     if let Some(acc) = self.core.accounts.get_mut(id) {
                         if acc.grant.deadline <= now {
-                            acc.request_cancel(CancelKind::Deadline);
+                            acc.request_cancel(CancelRequest::of(CancelKind::Deadline));
                         }
                         acc.cleanup.sample(now);
                     }
@@ -1871,6 +2183,14 @@ impl RegionRuntime {
                     return Err(RegionError::Denied);
                 }
                 self.cancel_subtree(id)?;
+                Ok(RegionReply::Done)
+            }
+            RegionOp::CancelWith {
+                region,
+                kind,
+                sub_reason,
+            } => {
+                self.cancel_with_subtree(region, CancelRequest::new(kind, sub_reason))?;
                 Ok(RegionReply::Done)
             }
             RegionOp::Drain(id) => {

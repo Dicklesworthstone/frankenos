@@ -2,7 +2,19 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+
+fn source_tree_id() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 use fos_refine::nuc13::{
     DEFAULT_CAMPAIGN_SEEDS, DEFAULT_DERIVE_SEEDS, run_fos_2sxk_integrated_lab_campaign,
@@ -11,8 +23,8 @@ use fos_refine::nuc13::{
 };
 use fos_refine::{
     OBJECTS_V1_SEEDS, OBJECTS_V1_STEPS, TARGET_IDENTITY, minimal_objects_v1_divergence,
-    run_funded_guests_grace_differential, run_hand_worked_and_seeded_faults,
-    run_objects_v1_differential, run_objects_v1_seed_records,
+    run_cancel_severity_differential, run_funded_guests_grace_differential,
+    run_hand_worked_and_seeded_faults, run_objects_v1_differential, run_objects_v1_seed_records,
 };
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -28,6 +40,45 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{{\"check\":\"funded-guests-grace-diff\",\"status\":\"passed\",\"oracle_obligation_leaked_verified\":true}}"
             );
         }),
+        Some("cancel-severity") if args.len() <= 3 => {
+            let source_tree = source_tree_id();
+            let seeds = args
+                .get(2)
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|_| "expected an unsigned integer seed count")?
+                .unwrap_or(256);
+            if seeds == 0 {
+                println!(
+                    "{{\"check\":\"cancel-severity-diff\",\"status\":\"did-not-run\",\"source_tree\":{source_tree:?},\"embedding\":\"Simulated\",\"target\":\"{TARGET_IDENTITY}\",\"inputs_or_seed\":\"seeds=0\",\"expected\":\"seeds >= 1\",\"observed\":\"zero cases\",\"cases_total\":0,\"cases_passed\":0,\"cases_failed\":0,\"first_divergence\":\"zero seeds configured\",\"replay_cmd\":\"fos-refine cancel-severity 256\"}}"
+                );
+                return Err("__DID_NOT_RUN__".into());
+            }
+            match run_cancel_severity_differential(seeds) {
+                Ok(st) => {
+                    println!(
+                        "{{\"check\":\"cancel-severity-diff\",\"status\":\"passed\",\"source_tree\":{source_tree:?},\"embedding\":\"Simulated\",\"target\":\"{TARGET_IDENTITY}\",\"inputs_or_seed\":\"seeds=0..{}\",\"expected\":\"11 Plan 7.7 kinds aligned, shutdown-during-user-cancel + permutations zero divergences\",\"observed\":\"{}/{} cases passed, {} permutation checks\",\"cases_total\":{},\"cases_passed\":{},\"cases_failed\":0,\"table_kinds_verified\":{},\"shutdown_during_user_cancel_verified\":{},\"first_wins_control_rejected\":{},\"first_divergence\":null,\"replay_cmd\":\"fos-refine cancel-severity {}\"}}",
+                        st.seeds,
+                        st.total_cases,
+                        st.total_cases,
+                        st.permutation_checks,
+                        st.total_cases,
+                        st.total_cases,
+                        st.table_kinds_verified,
+                        st.shutdown_during_user_cancel_verified,
+                        st.first_wins_control_rejected,
+                        st.seeds
+                    );
+                    Ok(())
+                }
+                Err(msg) => {
+                    println!(
+                        "{{\"check\":\"cancel-severity-diff\",\"status\":\"failed\",\"source_tree\":{source_tree:?},\"embedding\":\"Simulated\",\"target\":\"{TARGET_IDENTITY}\",\"inputs_or_seed\":\"seeds=0..{seeds}\",\"expected\":\"11 Plan 7.7 kinds aligned, shutdown-during-user-cancel + permutations zero divergences\",\"observed\":{msg:?},\"cases_total\":1,\"cases_passed\":0,\"cases_failed\":1,\"first_divergence\":{msg:?},\"replay_cmd\":\"fos-refine cancel-severity {seeds}\"}}"
+                    );
+                    Err(msg)
+                }
+            }
+        }
         Some("objects-v1") if args.len() <= 4 => {
             let seeds = args
                 .get(2)
@@ -183,7 +234,7 @@ fn run(args: &[String]) -> Result<(), String> {
             ),
         },
         _ => Err(
-            "usage: fos-refine <hand-worked|funded-guests-grace|objects-v1 [seeds] [page_size]|seed-records <seeds> <page_size>|nuc13 ...>"
+            "usage: fos-refine <hand-worked|funded-guests-grace|cancel-severity [seeds]|objects-v1 [seeds] [page_size]|seed-records <seeds> <page_size>|nuc13 ...>"
                 .into(),
         ),
     }
@@ -192,6 +243,7 @@ fn run(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     match run(&env::args().collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(msg) if msg == "__DID_NOT_RUN__" => ExitCode::from(2),
         Err(msg) => {
             eprintln!("{{\"status\":\"failed\",\"error\":{msg:?}}}");
             ExitCode::FAILURE

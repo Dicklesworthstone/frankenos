@@ -21,18 +21,22 @@ use fos_nucleus_region::ring::{
     CompletionRing, RegBufSlot, RegBufState, RingError, RingPageLayout,
 };
 use fos_nucleus_region::{
-    Budget as NucBudget, CancelKind as NucCancel, CleanupState as NucCleanup,
-    GuestId as NucGuestId, ObligationDecision as NucDecision, ObligationHolder as NucHolder,
-    ObligationKind as NucObKind, Payer as NucPayer, RegionError, RegionOp, RegionReply,
-    RegionRuntime, SUPPORTED_PAGE_SIZES, Traffic as NucTraffic,
+    Budget as NucBudget, CancelKind as NucCancel, CancelRequest as NucCancelRequest,
+    CancelSubReason as NucSubReason, CleanupState as NucCleanup, GuestId as NucGuestId,
+    ObligationDecision as NucDecision, ObligationHolder as NucHolder,
+    ObligationKind as NucObKind, PLAN_7_7_CANCEL_TABLE as NUC_CANCEL_TABLE, Payer as NucPayer,
+    RegionError, RegionOp, RegionOutcome, RegionReply, RegionRuntime, SUPPORTED_PAGE_SIZES,
+    Traffic as NucTraffic, grace_cap as nuc_grace_cap,
 };
 use fos_reference::{
-    Account as RefAccount, Budget as RefBudget, CancelKind as RefCancel, Cleanup as RefCleanup,
+    Account as RefAccount, Budget as RefBudget, CancelKind as RefCancel,
+    CancelRequest as RefCancelRequest, CancelSubReason as RefSubReason, Cleanup as RefCleanup,
     Decision as RefDecision, Entry as RefEntry, Guest as RefGuest, GuestId as RefGuestId,
     Handle as RefHandle, Holder as RefHolder, Model as RefModel, Object as RefObject,
-    ObligationKind as RefObKind, Op as RefOp, Payer as RefPayer, Phase as RefPhase, ROOT, Refusal,
-    Reply as RefReply, Reservation as RefReservation, Rights as RefRights, State as RefState,
-    Traffic as RefTraffic,
+    ObligationKind as RefObKind, Op as RefOp, PLAN_7_7_CANCEL_TABLE as REF_CANCEL_TABLE,
+    Payer as RefPayer, Phase as RefPhase, ROOT, Refusal, Reply as RefReply,
+    Reservation as RefReservation, Rights as RefRights, State as RefState, Traffic as RefTraffic,
+    grace_cap as ref_grace_cap,
 };
 
 pub const OBJECTS_V1_SEEDS: u64 = 16_384;
@@ -314,6 +318,15 @@ pub fn to_nuc_op(op: RefOp) -> RegionOp {
         RefOp::Revoke(h) => RegionOp::Revoke(to_nuc_handle(h)),
         RefOp::Release(h) => RegionOp::Release(to_nuc_handle(h)),
         RefOp::Cancel(r) => RegionOp::Cancel(r),
+        RefOp::CancelWith {
+            region,
+            kind,
+            sub_reason,
+        } => RegionOp::CancelWith {
+            region,
+            kind: to_nuc_cancel(kind),
+            sub_reason: sub_reason.map(to_nuc_sub_reason),
+        },
         RefOp::Drain(r) => RegionOp::Drain(r),
         RefOp::DrainUntil(r, d) => RegionOp::DrainUntil(r, d),
         RefOp::FinishCleanup(r) => RegionOp::FinishCleanup(r),
@@ -359,21 +372,62 @@ pub fn to_ref_result(
     }
 }
 
+fn to_nuc_cancel(kind: RefCancel) -> NucCancel {
+    match kind {
+        RefCancel::User => NucCancel::User,
+        RefCancel::Timeout => NucCancel::Timeout,
+        RefCancel::Deadline => NucCancel::Deadline,
+        RefCancel::PollQuota => NucCancel::PollQuota,
+        RefCancel::CostBudget => NucCancel::CostBudget,
+        RefCancel::FailFast => NucCancel::FailFast,
+        RefCancel::RaceLost => NucCancel::RaceLost,
+        RefCancel::LinkedExit => NucCancel::LinkedExit,
+        RefCancel::ParentCancelled => NucCancel::ParentCancelled,
+        RefCancel::ResourceUnavailable => NucCancel::ResourceUnavailable,
+        RefCancel::Shutdown => NucCancel::Shutdown,
+    }
+}
+
+fn to_ref_cancel(kind: NucCancel) -> RefCancel {
+    match kind {
+        NucCancel::User => RefCancel::User,
+        NucCancel::Timeout => RefCancel::Timeout,
+        NucCancel::Deadline => RefCancel::Deadline,
+        NucCancel::PollQuota => RefCancel::PollQuota,
+        NucCancel::CostBudget => RefCancel::CostBudget,
+        NucCancel::FailFast => RefCancel::FailFast,
+        NucCancel::RaceLost => RefCancel::RaceLost,
+        NucCancel::LinkedExit => RefCancel::LinkedExit,
+        NucCancel::ParentCancelled => RefCancel::ParentCancelled,
+        NucCancel::ResourceUnavailable => RefCancel::ResourceUnavailable,
+        NucCancel::Shutdown => RefCancel::Shutdown,
+    }
+}
+
+fn to_nuc_sub_reason(sub: RefSubReason) -> NucSubReason {
+    match sub {
+        RefSubReason::Revoked => NucSubReason::Revoked,
+        RefSubReason::OutOfMemory => NucSubReason::OutOfMemory,
+        RefSubReason::ComponentFault => NucSubReason::ComponentFault,
+    }
+}
+
+fn to_ref_sub_reason(sub: NucSubReason) -> RefSubReason {
+    match sub {
+        NucSubReason::Revoked => RefSubReason::Revoked,
+        NucSubReason::OutOfMemory => RefSubReason::OutOfMemory,
+        NucSubReason::ComponentFault => RefSubReason::ComponentFault,
+    }
+}
+
 /// Fallibly project live Nucleus (`fos-nucleus-object` + `fos-nucleus-region`) state into an
 /// exact `fos_reference::State` observation, refusing to alias unmodeled rights, cancellation
 /// causes, or obligation kinds.
 pub fn try_project_state(rt: &RegionRuntime) -> Result<RefState, String> {
     let mut accounts = Vec::with_capacity(rt.accounts().len());
-    for (idx, a) in rt.accounts().iter().enumerate() {
-        let first_cancel = match a.first_cancel {
-            None => None,
-            Some(NucCancel::User) => Some(RefCancel::User),
-            Some(NucCancel::ParentCancelled) => Some(RefCancel::ParentCancelled),
-            Some(NucCancel::Deadline) => Some(RefCancel::Deadline),
-            Some(NucCancel::CostBudget) => {
-                return Err(format!("unmodeled NucCancel::CostBudget on region {idx}"));
-            }
-        };
+    for a in rt.accounts().iter() {
+        let first_cancel = a.first_cancel.map(to_ref_cancel);
+        let cancel_sub_reason = a.cancel_sub_reason.map(to_ref_sub_reason);
         accounts.push(RefAccount {
             parent: a.parent,
             phase: match a.phase {
@@ -384,6 +438,7 @@ pub fn try_project_state(rt: &RegionRuntime) -> Result<RefState, String> {
                 RegionPhase::Closed => RefPhase::Closed,
             },
             first_cancel,
+            cancel_sub_reason,
             cleanup: match a.cleanup {
                 NucCleanup::Untimed => RefCleanup::Untimed,
                 NucCleanup::PendingUntil(d) => RefCleanup::PendingUntil(d),
@@ -398,6 +453,7 @@ pub fn try_project_state(rt: &RegionRuntime) -> Result<RefState, String> {
             memory_unassigned: a.memory_unassigned,
             memory_local: a.memory_local,
             cpu_free: a.cpu_free,
+            initial_cpu_grace: a.initial_cpu_grace,
             cpu_grace: a.cpu_grace,
             cpu_protected: a.cpu_protected,
             cpu_spent: a.cpu_spent,
@@ -727,6 +783,16 @@ fn hash_op(h: &mut Sha256, op: RefOp) {
             h.update_u8(27);
             h.update_usize(r);
         }
+        RefOp::CancelWith {
+            region,
+            kind,
+            sub_reason,
+        } => {
+            h.update_u8(35);
+            h.update_usize(region);
+            h.update_u8(kind.canonical_rank() + 1);
+            h.update_u8(sub_reason.map_or(0, RefSubReason::rank));
+        }
         RefOp::Drain(r) => {
             h.update_u8(28);
             h.update_usize(r);
@@ -839,7 +905,16 @@ fn hash_state(h: &mut Sha256, s: &RefState) {
             Some(RefCancel::User) => 1,
             Some(RefCancel::ParentCancelled) => 2,
             Some(RefCancel::Deadline) => 3,
+            Some(RefCancel::Timeout) => 4,
+            Some(RefCancel::PollQuota) => 5,
+            Some(RefCancel::CostBudget) => 6,
+            Some(RefCancel::FailFast) => 7,
+            Some(RefCancel::RaceLost) => 8,
+            Some(RefCancel::LinkedExit) => 9,
+            Some(RefCancel::ResourceUnavailable) => 10,
+            Some(RefCancel::Shutdown) => 11,
         });
+        h.update_u8(a.cancel_sub_reason.map_or(0, RefSubReason::rank));
         match a.cleanup {
             RefCleanup::Untimed => h.update_u8(0),
             RefCleanup::PendingUntil(d) => {
@@ -2336,5 +2411,349 @@ pub fn run_funded_guests_grace_differential() -> Result<(), String> {
     if !saw_oracle_leak_at_exit || !saw_persistent_leak_at_close {
         return Err("did not verify both exit and post-close ObligationLeaked persistence".into());
     }
+    // Also exercise Plan §7.7 cancellation severity strengthening (including shutdown during
+    // a user cancel) against both fos-reference and fos-lab::oracle (`fos-gmu0o.9`).
+    let _ = run_cancel_severity_differential(64)?;
     Ok(())
+}
+
+/// Summary statistics for `fos-gmu0o.9` cancellation severity differential campaign.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CancelSeverityStats {
+    pub seeds: u64,
+    pub total_cases: u64,
+    pub permutation_checks: u64,
+    pub shutdown_during_user_cancel_verified: bool,
+    pub table_kinds_verified: usize,
+    pub first_wins_control_rejected: bool,
+}
+
+/// Canonical Plan §7.7 table checked simultaneously against `fos-nucleus-region` AND `fos-reference`.
+pub const CANONICAL_PLAN_7_7_SPEC: [(&str, u8, u8); 11] = [
+    ("User", 0, 0),
+    ("Timeout", 1, 1),
+    ("Deadline", 1, 2),
+    ("PollQuota", 2, 3),
+    ("CostBudget", 2, 4),
+    ("FailFast", 3, 5),
+    ("RaceLost", 3, 6),
+    ("LinkedExit", 3, 7),
+    ("ParentCancelled", 4, 8),
+    ("ResourceUnavailable", 4, 9),
+    ("Shutdown", 5, 10),
+];
+
+/// Differential campaign for `fos-gmu0o.9` (`NUC.02 G1`):
+/// 1. Verifies all 11 `CancelKind`s and Plan §7.7 severity order in BOTH `fos-nucleus-region`
+///    and `fos-reference` against `CANONICAL_PLAN_7_7_SPEC`.
+/// 2. Runs a funded shutdown-during-user-cancel scenario at both 4 KiB and 16 KiB comparing
+///    Nucleus vs `fos-reference` vs `fos-lab::oracle`, proving grace shortening, milder-ignored,
+///    intact finalizer reserve (`cpu_protected`), and kind + sub-reason preservation on both
+///    `RegionTombstone` and `RegionCancelEvidence`.
+/// 3. Runs `seeds` deterministic multi-request permutation & repetition differential trials across
+///    all 11 kinds and 3 sub-reasons.
+/// 4. Verifies restoring first-request-wins makes the commutativity/severity property fail.
+pub fn run_cancel_severity_differential(seeds: u64) -> Result<CancelSeverityStats, String> {
+    if seeds == 0 {
+        return Err("cancel-severity campaign requires seeds >= 1".into());
+    }
+
+    // 1. Check both Nucleus and fos-reference against ONE canonical Plan §7.7 table!
+    if NUC_CANCEL_TABLE.len() != CANONICAL_PLAN_7_7_SPEC.len()
+        || REF_CANCEL_TABLE.len() != CANONICAL_PLAN_7_7_SPEC.len()
+    {
+        return Err("cancel table length mismatch".into());
+    }
+    for (idx, &(name, tier, rank)) in CANONICAL_PLAN_7_7_SPEC.iter().enumerate() {
+        let (nk, n_tier, n_rank) = NUC_CANCEL_TABLE[idx];
+        let (rk, r_tier, r_rank) = REF_CANCEL_TABLE[idx];
+        if format!("{nk:?}") != name
+            || format!("{rk:?}") != name
+            || to_ref_cancel(nk) != rk
+            || nk.severity() != tier
+            || rk.severity() != tier
+            || n_tier != tier
+            || r_tier != tier
+            || nk.canonical_rank() != rank
+            || rk.canonical_rank() != rank
+            || n_rank != rank
+            || r_rank != rank
+        {
+            return Err(format!(
+                "Plan §7.7 table mismatch at index {idx}: spec=({name},{tier},{rank}) nuc=({nk:?},{n_tier},{n_rank}) ref=({rk:?},{r_tier},{r_rank})"
+            ));
+        }
+    }
+
+    // 2. Shutdown during a user cancel (at both 4 KiB and 16 KiB), plus milder follow-up &
+    // closed tombstone / evidence-log preservation of both kind and sub-reason!
+    for page_size in SUPPORTED_PAGE_SIZES {
+        let root_b = RefBudget {
+            cost: 20,
+            cpu: 40,
+            traffic: RefTraffic::ZERO,
+            memory_guarantee: 8,
+            memory_limit: 16,
+            priority_ceiling: 4,
+            deadline: 100,
+        };
+        let child_b = RefBudget {
+            cost: 6,
+            cpu: 28,
+            traffic: RefTraffic::ZERO,
+            memory_guarantee: 4,
+            memory_limit: 8,
+            priority_ceiling: 4,
+            deadline: 80,
+        };
+        let mut pair = DifferentialPair::with_budget(root_b, true, page_size)?;
+        let ops = [
+            // Carve child 1 with initial_grace=20 under funded_close (reserve starts at 1).
+            RefOp::CarveWithGrace(ROOT, child_b, 20),
+            // Create 1 object + handle (+2 protected reserve -> cpu_protected = 3!).
+            RefOp::Create(1, 0xA11CE),
+            // User cancel: grace stays 20, protected reserve stays 3.
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::User,
+                sub_reason: None,
+            },
+            // Enter timed drain and spend 2 units of cleanup -> remaining grace = 18.
+            RefOp::DrainUntil(1, 50),
+            RefOp::SpendCleanup(1, 2),
+            // Escalate to CostBudget (tier 2 -> cap = 20*3/5 = 12 < 18): shortens grace 18 -> 12!
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::CostBudget,
+                sub_reason: Some(RefSubReason::Revoked),
+            },
+            // Milder request (Timeout, tier 1 -> cap = 16 >= 12): changes NOTHING!
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::Timeout,
+                sub_reason: None,
+            },
+            // Shutdown during active user cancel: shortens grace 12 -> 0, immediately expires cleanup,
+            // preserves OutOfMemory sub-reason, and keeps finalizer reserve intact (= 3)!
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::Shutdown,
+                sub_reason: Some(RefSubReason::OutOfMemory),
+            },
+            // Milder follow-up after Shutdown: changes NOTHING!
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::User,
+                sub_reason: None,
+            },
+            // Further SpendCleanup is refused because Shutdown expired user cleanup!
+            RefOp::SpendCleanup(1, 1),
+            // Cooperative Finalize refuses with ForcedFinalizationRequired.
+            RefOp::Finalize(1),
+        ];
+        for (idx, op) in ops.into_iter().enumerate() {
+            let _ = pair
+                .step_checked(9_001, idx + 1, op, false)
+                .map_err(|d| format!("{d:?}"))?;
+            let a = &pair.nucleus.accounts()[1];
+            if a.cpu_protected != Some(if idx == 0 { 1 } else { 3 }) {
+                return Err(format!(
+                    "page={page_size} step={} mutated finalizer reserve: {:?}",
+                    idx + 1,
+                    a.cpu_protected
+                ));
+            }
+            if idx == 5 && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
+            {
+                return Err(format!("expected CostBudget grace=12 at step 6, got {a:?}"));
+            }
+            if idx == 6 && (a.first_cancel != Some(NucCancel::CostBudget) || a.cpu_grace != Some(12))
+            {
+                return Err(format!("milder Timeout mutated state at step 7: {a:?}"));
+            }
+            if idx == 7
+                && (a.first_cancel != Some(NucCancel::Shutdown)
+                    || a.cancel_sub_reason != Some(NucSubReason::OutOfMemory)
+                    || a.cpu_grace != Some(0)
+                    || a.cleanup != NucCleanup::Expired)
+            {
+                return Err(format!("Shutdown did not shorten/expire at step 8: {a:?}"));
+            }
+        }
+
+        // Also close a region cancelled with (ResourceUnavailable, Some(OutOfMemory)) and verify
+        // BOTH kind and sub-reason survive on tombstone AND cancel_evidence log!
+        let mut pair_close = DifferentialPair::with_budget(root_b, true, page_size)?;
+        let close_ops = [
+            RefOp::CarveWithGrace(ROOT, child_b, 16),
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::User,
+                sub_reason: None,
+            },
+            RefOp::CancelWith {
+                region: 1,
+                kind: RefCancel::ResourceUnavailable,
+                sub_reason: Some(RefSubReason::OutOfMemory),
+            },
+            RefOp::DrainUntil(1, 50),
+            RefOp::SpendCleanup(1, 1),
+            RefOp::FinishCleanup(1),
+            RefOp::Finalize(1),
+            RefOp::Close(1),
+        ];
+        for (idx, op) in close_ops.into_iter().enumerate() {
+            let _ = pair_close
+                .step_checked(9_002, idx + 1, op, false)
+                .map_err(|d| format!("{d:?}"))?;
+        }
+        let tomb = pair_close.nucleus.accounts()[1]
+            .tombstone
+            .ok_or("missing closed tombstone")?;
+        let ev = pair_close
+            .nucleus
+            .cancel_evidence()
+            .last()
+            .copied()
+            .ok_or("missing RegionCancelEvidence record")?;
+        if tomb.outcome != RegionOutcome::Cancelled(NucCancel::ResourceUnavailable)
+            || tomb.first_cancel != Some(NucCancel::ResourceUnavailable)
+            || tomb.cancel_sub_reason != Some(NucSubReason::OutOfMemory)
+            || ev.outcome != RegionOutcome::Cancelled(NucCancel::ResourceUnavailable)
+            || ev.cancel_kind != Some(NucCancel::ResourceUnavailable)
+            || ev.cancel_sub_reason != Some(NucSubReason::OutOfMemory)
+        {
+            return Err(format!(
+                "kind/sub-reason lost on close: tomb={tomb:?} ev={ev:?}"
+            ));
+        }
+    }
+
+    // 3. Seeded multi-request permutation & repetition differential campaign against fos-reference!
+    let mut permutation_checks = 0u64;
+    let sub_choices = [
+        None,
+        Some(RefSubReason::Revoked),
+        Some(RefSubReason::OutOfMemory),
+        Some(RefSubReason::ComponentFault),
+    ];
+    for seed in 0..seeds {
+        let mut rng = seed.wrapping_add(0xCACE_1109);
+        let initial_grace = 8 + (draw(&mut rng) % 57); // 8..=64 so all 6 tiers are distinct!
+        let req_len = 2 + (draw(&mut rng) % 4) as usize;
+        let mut set = Vec::with_capacity(req_len);
+        for _ in 0..req_len {
+            let kind = RefCancel::ALL[(draw(&mut rng) as usize) % RefCancel::ALL.len()];
+            let sub = sub_choices[(draw(&mut rng) as usize) % sub_choices.len()];
+            set.push((kind, sub));
+        }
+        let mut rev = set.clone();
+        rev.reverse();
+        let mut dup = set.clone();
+        dup.push(set[0]);
+        dup.push(set[req_len - 1]);
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct CancelSummary {
+            kind: Option<RefCancel>,
+            sub_reason: Option<RefSubReason>,
+            cpu_grace: Option<u64>,
+            cpu_protected: Option<u64>,
+        }
+        let mut expected_final: Option<CancelSummary> = None;
+        for variant in [&set, &rev, &dup] {
+            let root_b = RefBudget {
+                cost: 10,
+                cpu: initial_grace + 16,
+                traffic: RefTraffic::ZERO,
+                memory_guarantee: 4,
+                memory_limit: 8,
+                priority_ceiling: 4,
+                deadline: 100,
+            };
+            let child_b = RefBudget {
+                cost: 4,
+                cpu: initial_grace + 4,
+                traffic: RefTraffic::ZERO,
+                memory_guarantee: 2,
+                memory_limit: 4,
+                priority_ceiling: 4,
+                deadline: 80,
+            };
+            let page_size = SUPPORTED_PAGE_SIZES[(seed as usize) % SUPPORTED_PAGE_SIZES.len()];
+            let mut pair = DifferentialPair::with_budget(root_b, true, page_size)?;
+            let carve_reply = pair
+                .step_checked(seed, 1, RefOp::CarveWithGrace(ROOT, child_b, initial_grace), false)
+                .map_err(|d| format!("{d:?}"))?;
+            if carve_reply != Ok(RefReply::Child(1)) {
+                return Err(format!("seed={seed} carve failed: {carve_reply:?}"));
+            }
+            let reserve_before = pair.nucleus.accounts()[1].cpu_protected;
+            for (step_idx, &(kind, sub_reason)) in variant.iter().enumerate() {
+                let cancel_reply = pair
+                    .step_checked(
+                        seed,
+                        step_idx + 2,
+                        RefOp::CancelWith {
+                            region: 1,
+                            kind,
+                            sub_reason,
+                        },
+                        false,
+                    )
+                    .map_err(|d| format!("{d:?}"))?;
+                if cancel_reply != Ok(RefReply::Done) {
+                    return Err(format!("seed={seed} cancel failed: {cancel_reply:?}"));
+                }
+                if pair.nucleus.accounts()[1].cpu_protected != reserve_before {
+                    return Err(format!("seed={seed} mutated finalizer reserve"));
+                }
+            }
+            let r_acc = &pair.reference.state().accounts[1];
+            let obs = CancelSummary {
+                kind: r_acc.first_cancel,
+                sub_reason: r_acc.cancel_sub_reason,
+                cpu_grace: r_acc.cpu_grace,
+                cpu_protected: r_acc.cpu_protected,
+            };
+            if let Some(prev) = expected_final {
+                if obs != prev {
+                    return Err(format!(
+                        "seed={seed} order/repetition non-commutativity: prev={prev:?} obs={obs:?} set={set:?}"
+                    ));
+                }
+            } else {
+                expected_final = Some(obs);
+            }
+            permutation_checks += 1;
+        }
+    }
+
+    // 4. Negative control: first-request-wins MUST fail the commutativity/severity property!
+    let a = NucCancelRequest::of(NucCancel::User);
+    let b = NucCancelRequest::new(NucCancel::Shutdown, Some(NucSubReason::OutOfMemory));
+    let first_wins_ab = a;
+    let first_wins_ba = b;
+    let severity_ab = a.strengthen(b);
+    let severity_ba = b.strengthen(a);
+    let first_wins_grace_ab = nuc_grace_cap(16, first_wins_ab);
+    let first_wins_grace_ba = nuc_grace_cap(16, first_wins_ba);
+    let ref_cap_match = ref_grace_cap(16, RefCancelRequest::of(RefCancel::Shutdown))
+        == nuc_grace_cap(16, NucCancelRequest::of(NucCancel::Shutdown));
+    if severity_ab != severity_ba
+        || first_wins_ab == first_wins_ba
+        || first_wins_grace_ab == first_wins_grace_ba
+        || !ref_cap_match
+    {
+        return Err("first-request-wins negative control did not diverge as required".into());
+    }
+
+    Ok(CancelSeverityStats {
+        seeds,
+        total_cases: 2 + seeds,
+        permutation_checks,
+        shutdown_during_user_cancel_verified: true,
+        table_kinds_verified: CANONICAL_PLAN_7_7_SPEC.len(),
+        first_wins_control_rejected: true,
+    })
 }

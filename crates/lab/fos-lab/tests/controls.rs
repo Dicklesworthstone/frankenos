@@ -2045,3 +2045,81 @@ fn catch_restored_rights_and_a_mutating_refusal() {
         Err(Fault::Authority)
     );
 }
+
+#[test]
+fn fos_gmu0o_9_oracle_catches_first_wins_grace_lengthening_and_reserve_cut() {
+    use fos_reference::{CancelKind, CancelSubReason, Cleanup};
+    let root = Budget {
+        cpu: 40,
+        ..Budget::cost(10)
+    };
+    let child = Budget {
+        cpu: 28,
+        ..Budget::cost(4)
+    };
+    let mut m = Model::with_funded_close(root).unwrap();
+    observed(&mut m, Op::CarveWithGrace(0, child, 20), Ok(Reply::Child(1)));
+    observed(
+        &mut m,
+        Op::CancelWith {
+            region: 1,
+            kind: CancelKind::User,
+            sub_reason: None,
+        },
+        Ok(Reply::Done),
+    );
+    observed(&mut m, Op::DrainUntil(1, 50), Ok(Reply::Done));
+    observed(&mut m, Op::SpendCleanup(1, 2), Ok(Reply::Done));
+
+    let escalate = Op::CancelWith {
+        region: 1,
+        kind: CancelKind::CostBudget,
+        sub_reason: Some(CancelSubReason::Revoked),
+    };
+    // Corrupt: restoring first-request-wins (keeping User) fails oracle with Fault::Phase!
+    control(&mut m, escalate, Fault::Phase, |s| {
+        s.accounts[1].first_cancel = Some(CancelKind::User);
+    });
+    // Corrupt: dropping the sub-reason fails oracle with Fault::Phase!
+    control(&mut m, escalate, Fault::Phase, |s| {
+        s.accounts[1].cancel_sub_reason = None;
+    });
+    // Corrupt: failing to shorten grace (keeping 18 instead of 12) fails oracle with Fault::Budget!
+    control(&mut m, escalate, Fault::Budget, |s| {
+        s.accounts[1].cpu_grace = Some(18);
+        s.accounts[1].cpu_free -= 6;
+    });
+    // Corrupt: reducing finalizer reserve (cpu_protected) fails oracle with Fault::Budget!
+    control(&mut m, escalate, Fault::Budget, |s| {
+        s.accounts[1].cpu_protected = Some(0);
+        s.accounts[1].cpu_free += 1;
+    });
+    observed(&mut m, escalate, Ok(Reply::Done));
+    assert_eq!(m.state().accounts[1].cpu_grace, Some(12));
+
+    // Milder request changes nothing; lengthening grace back to 16 fails oracle!
+    let milder = Op::CancelWith {
+        region: 1,
+        kind: CancelKind::Deadline,
+        sub_reason: None,
+    };
+    control(&mut m, milder, Fault::Budget, |s| {
+        s.accounts[1].cpu_grace = Some(16);
+        s.accounts[1].cpu_free -= 4;
+    });
+    observed(&mut m, milder, Ok(Reply::Done));
+
+    // Shutdown during active user cancel drops grace to 0, expires cleanup, preserves reserve!
+    let shutdown = Op::CancelWith {
+        region: 1,
+        kind: CancelKind::Shutdown,
+        sub_reason: Some(CancelSubReason::OutOfMemory),
+    };
+    control(&mut m, shutdown, Fault::Phase, |s| {
+        s.accounts[1].cleanup = Cleanup::PendingUntil(50);
+    });
+    observed(&mut m, shutdown, Ok(Reply::Done));
+    assert_eq!(m.state().accounts[1].cpu_grace, Some(0));
+    assert_eq!(m.state().accounts[1].cleanup, Cleanup::Expired);
+    assert_eq!(m.state().accounts[1].cpu_protected, Some(1));
+}
