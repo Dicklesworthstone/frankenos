@@ -1,7 +1,7 @@
 //! GENERATED FILE — DO NOT HAND-EDIT (GOV.07 / plan §32.7).
 //! Regenerate: `python3 scripts/gen_linux_abi.py --registry registries/linux_abi.toml
 //! --consumer crates/nucleus/fos-nucleus-region/src/graft_tier0/linux_abi.rs`.
-//! Registry SHA-256: 796f29be05e6d7df25c763fc9abf0018e0a8dca375f61cbeda76496ab9f7c055
+//! Registry SHA-256: cd1a0195eb48bbe59d34ba352eb4fbaee2d6f8fb0bfd2df136a7c6225ea5a878
 //! Each value is a row of `registries/linux_abi.toml`, which names its permitted source.
 
 /// A system call with a registry row.
@@ -1287,6 +1287,13 @@ pub mod x86_64 {
 
     pub mod open {
         pub const O_DIRECTORY: u64 = 65536;
+        pub const O_NOFOLLOW: u64 = 131072;
+        pub const O_DIRECT: u64 = 16384;
+        pub const O_LARGEFILE: u64 = 32768;
+    }
+
+    pub mod open_whole {
+        pub const O_TMPFILE: u64 = 4259840;
     }
 
     pub mod audit {
@@ -1711,6 +1718,13 @@ pub mod aarch64 {
 
     pub mod open {
         pub const O_DIRECTORY: u64 = 16384;
+        pub const O_NOFOLLOW: u64 = 32768;
+        pub const O_DIRECT: u64 = 65536;
+        pub const O_LARGEFILE: u64 = 131072;
+    }
+
+    pub mod open_whole {
+        pub const O_TMPFILE: u64 = 4210688;
     }
 
     pub mod audit {
@@ -1817,6 +1831,10 @@ pub mod common {
         pub const O_NONBLOCK: u64 = 2048;
         pub const O_CLOEXEC: u64 = 524288;
         pub const O_EXCL: u64 = 128;
+        pub const O_NOATIME: u64 = 262144;
+        pub const O_NOCTTY: u64 = 256;
+        pub const O_PATH: u64 = 2097152;
+        pub const O_DSYNC: u64 = 4096;
     }
 
     pub mod errno {
@@ -1861,6 +1879,13 @@ pub mod common {
         pub const ETIMEDOUT: i64 = 110;
         pub const ECONNREFUSED: i64 = 111;
         pub const ENXIO: i64 = 6;
+        pub const ELOOP: i64 = 40;
+        pub const ENOPROTOOPT: i64 = 92;
+        pub const EXDEV: i64 = 18;
+    }
+
+    pub mod open_whole {
+        pub const O_SYNC: u64 = 1052672;
     }
 
     pub mod dirfd {
@@ -1900,6 +1925,21 @@ pub mod common {
         pub const SOCK_STREAM: u64 = 1;
         pub const SOCK_DGRAM: u64 = 2;
         pub const SOCK_SEQPACKET: u64 = 5;
+    }
+
+    pub mod sockopt_level {
+        pub const SOL_SOCKET: u64 = 1;
+        pub const IPPROTO_TCP: u64 = 6;
+    }
+
+    pub mod sockopt {
+        pub const SO_REUSEADDR: u64 = 2;
+        pub const SO_TYPE: u64 = 3;
+        pub const SO_ERROR: u64 = 4;
+    }
+
+    pub mod tcpopt {
+        pub const TCP_NODELAY: u64 = 1;
     }
 
     pub mod epoll {

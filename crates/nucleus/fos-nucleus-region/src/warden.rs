@@ -895,12 +895,15 @@ pub struct ObservedDispatch {
 /// Independent observing sink outside Warden & the broker (`fos-pcbw`, `fos-vnws`).
 pub struct IndependentReceiver {
     dispatches: FallibleVec<ObservedDispatch>,
+    /// How many it has seen that `WardenEngine::retire_settled` dropped.
+    retired: u64,
 }
 
 impl IndependentReceiver {
     pub const fn new() -> Self {
         Self {
             dispatches: FallibleVec::new(),
+            retired: 0,
         }
     }
 
@@ -917,12 +920,27 @@ impl IndependentReceiver {
     pub fn dispatches(&self) -> &[ObservedDispatch] {
         self.dispatches.as_slice()
     }
+
+    /// How many dispatches it has seen, with those that are dropped.
+    pub fn total(&self) -> u64 {
+        self.retired + self.dispatches.len() as u64
+    }
 }
 
 impl Default for IndependentReceiver {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// How many records of each kind an engine has made, with those that
+/// `WardenEngine::retire_settled` dropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectTotals {
+    pub decisions: u64,
+    pub permits: u64,
+    pub intents: u64,
+    pub receipts: u64,
 }
 
 /// Outcome of an idempotent operation-key retry lookup (`fos-bzti`).
@@ -1009,6 +1027,45 @@ impl WardenEngine {
 
     pub fn decisions(&self) -> &[DecisionRecord] {
         self.decisions.as_slice()
+    }
+
+    pub const fn totals(&self) -> EffectTotals {
+        EffectTotals {
+            decisions: self.next_decision_id - 1,
+            permits: self.next_permit_id - 1,
+            intents: self.next_intent_id - 1,
+            receipts: self.next_receipt_id - 1,
+        }
+    }
+
+    /// Drop the records of effects that are settled, so that what the engine
+    /// keeps does not grow with the number of effects. An intent that has its
+    /// final receipt goes, and with it its permit, its receipts, the decision
+    /// behind it and what `receiver` saw of it. So does a decision that led to
+    /// no intent. What is under way or `Unknown` stays, and `totals` still
+    /// counts what is gone.
+    ///
+    /// The engine forgets the operation key of a dropped intent and would take
+    /// it for a new one. Call this only if no key is ever used again.
+    pub fn retire_settled(&mut self, receiver: &mut IndependentReceiver) {
+        let receipts = &self.receipts;
+        self.intents.retain(|intent| {
+            !receipts
+                .as_slice()
+                .iter()
+                .any(|r| r.intent_id == intent.intent_id && r.outcome.is_final())
+        });
+        let open = self.intents.as_slice();
+        let is_open = |id: u64| open.iter().any(|intent| intent.intent_id == id);
+        self.permits.retain(|p| is_open(p.intent_id));
+        self.receipts.retain(|r| is_open(r.intent_id));
+        self.decisions.retain(|d| {
+            open.iter()
+                .any(|intent| intent.decision_id == d.decision_id)
+        });
+        let seen = receiver.dispatches.len();
+        receiver.dispatches.retain(|d| is_open(d.intent_id));
+        receiver.retired += (seen - receiver.dispatches.len()) as u64;
     }
 
     /// Capture an immutable snapshot of current policy inputs for pure decision replay (`fos-vtzj`).

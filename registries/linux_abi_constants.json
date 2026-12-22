@@ -3,7 +3,7 @@
     "source": "probe:constants-v1-x86_64",
     "isa": "x86_64",
     "embedding": "Hosted",
-    "observer_sha256": "a4d2185567bc8dbf64036ecf504dc186ab8ba58cfd8c009c5b8215ea1209ae3a",
+    "observer_sha256": "bdbf49821b8b9767bae5d9463329dc4fcc942bbc97f8c0388ff351f37e5a15a1",
     "syscalls": {
       "exit": 60,
       "exit_group": 231,
@@ -110,7 +110,10 @@
       "ECONNRESET": 104,
       "ETIMEDOUT": 110,
       "EMSGSIZE": 90,
-      "ENXIO": 6
+      "ENXIO": 6,
+      "ELOOP": 40,
+      "ENOPROTOOPT": 92,
+      "EXDEV": 18
     },
     "open": {
       "O_CREAT": 64,
@@ -119,7 +122,18 @@
       "O_NONBLOCK": 2048,
       "O_DIRECTORY": 65536,
       "O_CLOEXEC": 524288,
-      "O_EXCL": 128
+      "O_EXCL": 128,
+      "O_NOFOLLOW": 131072,
+      "O_NOATIME": 262144,
+      "O_NOCTTY": 256,
+      "O_DIRECT": 16384,
+      "O_PATH": 2097152,
+      "O_DSYNC": 4096,
+      "O_LARGEFILE": 32768
+    },
+    "open_whole": {
+      "O_SYNC": 1052672,
+      "O_TMPFILE": 4259840
     },
     "dirfd": {
       "AT_FDCWD": -100
@@ -152,6 +166,18 @@
       "SOCK_STREAM": 1,
       "SOCK_DGRAM": 2,
       "SOCK_SEQPACKET": 5
+    },
+    "sockopt_level": {
+      "SOL_SOCKET": 1,
+      "IPPROTO_TCP": 6
+    },
+    "sockopt": {
+      "SO_REUSEADDR": 2,
+      "SO_TYPE": 3,
+      "SO_ERROR": 4
+    },
+    "tcpopt": {
+      "TCP_NODELAY": 1
     },
     "epoll": {
       "EPOLL_CTL_ADD": 1,
@@ -351,7 +377,7 @@
     "source": "probe:constants-v1-aarch64",
     "isa": "aarch64",
     "embedding": "Hosted",
-    "observer_sha256": "a4d2185567bc8dbf64036ecf504dc186ab8ba58cfd8c009c5b8215ea1209ae3a",
+    "observer_sha256": "bdbf49821b8b9767bae5d9463329dc4fcc942bbc97f8c0388ff351f37e5a15a1",
     "syscalls": {
       "exit": 93,
       "exit_group": 94,
@@ -446,7 +472,10 @@
       "ECONNRESET": 104,
       "ETIMEDOUT": 110,
       "EMSGSIZE": 90,
-      "ENXIO": 6
+      "ENXIO": 6,
+      "ELOOP": 40,
+      "ENOPROTOOPT": 92,
+      "EXDEV": 18
     },
     "open": {
       "O_CREAT": 64,
@@ -455,7 +484,18 @@
       "O_NONBLOCK": 2048,
       "O_DIRECTORY": 16384,
       "O_CLOEXEC": 524288,
-      "O_EXCL": 128
+      "O_EXCL": 128,
+      "O_NOFOLLOW": 32768,
+      "O_NOATIME": 262144,
+      "O_NOCTTY": 256,
+      "O_DIRECT": 65536,
+      "O_PATH": 2097152,
+      "O_DSYNC": 4096,
+      "O_LARGEFILE": 131072
+    },
+    "open_whole": {
+      "O_SYNC": 1052672,
+      "O_TMPFILE": 4210688
     },
     "dirfd": {
       "AT_FDCWD": -100
@@ -488,6 +528,18 @@
       "SOCK_STREAM": 1,
       "SOCK_DGRAM": 2,
       "SOCK_SEQPACKET": 5
+    },
+    "sockopt_level": {
+      "SOL_SOCKET": 1,
+      "IPPROTO_TCP": 6
+    },
+    "sockopt": {
+      "SO_REUSEADDR": 2,
+      "SO_TYPE": 3,
+      "SO_ERROR": 4
+    },
+    "tcpopt": {
+      "TCP_NODELAY": 1
     },
     "epoll": {
       "EPOLL_CTL_ADD": 1,

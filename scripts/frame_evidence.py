@@ -257,16 +257,19 @@ REL_CASES = (
 # fos-a5chj: the last seven slots pin a Linux program on the unsigned data volume in place of an init.
 # Intact it runs; with one code byte inverted, or cut in half, it is refused; ungranted, it is left alone.
 # fos-9xdjs.3: two guests share what it does, because one has a single silence of 20 seconds for it.
+# fos-9xdjs.1: it also runs on a disk that fails its writes to two files.
+# fos-gmu0o.17: and on one that logs them, so that each can be the last before a power cut.
 # fos-7tr81.1: it is also refused on a volume with ext4 features that the kernel does not implement.
 REL_DEV_CASES = (("dev-root", None), ("dev-root-init", ("ready", "reason=loaded_status")),
                  ("dev-served", None), ("dev-served-bad", ("ready", "reason=loaded_status")),
-                 ("dev-linux", None), ("dev-linux-files", None),
+                 ("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
+                 ("dev-linux-cut", None),
                  ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
                  ("dev-linux-64bit", ("ready", "reason=ext4_64bit")), ("linux-withheld", None))
-REL_PROGRAM = {"dev-linux", "dev-linux-files", "dev-linux-code", "dev-linux-short", "dev-linux-recover",
-               "dev-linux-64bit", "linux-withheld"}
+REL_PROGRAM = {"dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-code", "dev-linux-short",
+               "dev-linux-recover", "dev-linux-64bit", "linux-withheld"}
 REL_SERVED = {"dev-served", "dev-served-bad"}
 REL_DIGESTS = ("efi_sha256", "loader_sha256", "image_sha256", "builder_sha256", "firmware_sha256", "init_sha256")
 REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 yields=2 status=0 ok",
@@ -275,6 +278,8 @@ REL_PROC = {"clean-1": "pages=335 yields=2 status=0 ok", "clean-2": "pages=335 y
             # The harness derives the exact count from the file's segments.
             "dev-linux": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "dev-linux-files": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
+            "dev-linux-lost": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
+            "dev-linux-cut": "pages=[1-9][0-9]{1,3} yields=0 status=0 personality=linux ok",
             "linux-withheld": "pages=335 yields=2 status=0 ok"}
 DEV_ROOT_SOURCE = "crates/frame/fos-boot/src/cold.rs"
 

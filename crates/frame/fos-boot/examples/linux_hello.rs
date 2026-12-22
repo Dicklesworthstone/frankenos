@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -32,7 +33,8 @@ fn own_file() -> std::io::Result<String> {
 /// A directory of 200 names, each for a file that holds the number the name
 /// begins with, or that number less 100, and of longer names. Three files are
 /// read and removed while the rest is still to be listed. The others stay, and
-/// with them the directory (`fos-9xdjs.3`).
+/// with them the directory (`fos-9xdjs.3`). Then its permissions change, more
+/// often than a policy that counts to 64 would allow (`fos-bsitw`).
 fn many_files() -> std::io::Result<String> {
     let dir = std::path::Path::new("/data/many");
     let (mut names, mut long, mut right) = (Vec::new(), Vec::new(), 0);
@@ -64,6 +66,9 @@ fn many_files() -> std::io::Result<String> {
         Ok(()) => "none".to_string(),
         Err(error) => error.kind().to_string(),
     };
+    for i in 0..70 {
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700 | i % 64))?;
+    }
     Ok(format!(
         "all={all} right={right} long={long:?} still={still} rmdir={rmdir:?}"
     ))
@@ -225,6 +230,66 @@ fn busy() -> std::io::Result<String> {
     ))
 }
 
+/// On a disk that refuses the blocks of two files (`fos-9xdjs.1`): the first
+/// part is on the disk by the time `fsync` of the directory returns, and from
+/// the second the program hears of the bytes that are lost. In between, no
+/// call takes a path, so nothing but that `fsync` can have written the new
+/// file.
+fn lost() -> std::io::Result<String> {
+    let dir = std::path::Path::new("/data/many");
+    let mut write = std::fs::File::options();
+    write.write(true);
+    let whole = std::fs::File::open(dir)?;
+    let mut bad = write.open(dir.join("bad"))?;
+    let mut left = write.open(dir.join("left"))?;
+    std::fs::rename(dir.join("old"), dir.join("moved"))?;
+    std::fs::remove_file(dir.join("gone"))?;
+    let mut new = std::fs::File::create(dir.join("new"))?;
+    new.write_all(b"new")?;
+    whole.sync_all()?;
+
+    let errno = |file: &std::fs::File| match file.sync_all() {
+        Ok(()) => 0,
+        Err(error) => error.raw_os_error().unwrap_or(-1),
+    };
+    bad.write_all(b"lost")?;
+    let (first, again) = (errno(&bad), errno(&bad));
+    drop(bad);
+    new.write_all(b"er")?;
+    let other = errno(&new);
+    left.write_all(b"left over")?;
+    // Only the end of the program closes it.
+    std::mem::forget(left);
+    Ok(format!("first={first} again={again} other={other}"))
+}
+
+/// Change names in a directory that fills one sector and a part of the next
+/// (fos-gmu0o.17): a new file, a longer name, a file saved through another
+/// name, and a directory that is made, moved and removed. The harness looks
+/// at the disk as a power cut after any of the writes would leave it.
+fn cut() -> std::io::Result<String> {
+    let dir = std::path::Path::new("/data/many");
+    let long = |name: &str| dir.join(format!("{name:-<40}"));
+    let save = |name: &str| {
+        let mut file = std::fs::File::create(long(name))?;
+        file.write_all(name.as_bytes())?;
+        file.sync_all()
+    };
+    save("made")?;
+    std::fs::rename(dir.join("old"), long("moved"))?;
+    save("saved")?;
+    std::fs::rename(long("saved"), dir.join("kept"))?;
+    std::fs::create_dir(long("dir"))?;
+    std::fs::rename(long("dir"), "/data/bin/dir")?;
+    std::fs::remove_dir("/data/bin/dir")?;
+    std::fs::remove_file(long("moved"))?;
+    let kept = std::fs::read_to_string(dir.join("kept"))?;
+    Ok(format!(
+        "names={} kept={kept}",
+        std::fs::read_dir(dir)?.count()
+    ))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -269,6 +334,12 @@ fn main() -> ExitCode {
             let files = part("many files", many_files());
             let time = part("naps", naps()) & part("busy", busy());
             return ExitCode::from(u8::from(!(files && time)));
+        }
+        Some("lost") => {
+            return ExitCode::from(u8::from(!part("lost", lost())));
+        }
+        Some("cut") => {
+            return ExitCode::from(u8::from(!part("cut", cut())));
         }
         _ => {}
     }

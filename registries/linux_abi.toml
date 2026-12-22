@@ -395,6 +395,30 @@ aarch64_value = 6
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
+group = "errno"
+name = "ELOOP"
+x86_64_value = 40
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 40
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "ENOPROTOOPT"
+x86_64_value = 92
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 92
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "errno"
+name = "EXDEV"
+x86_64_value = 18
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 18
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
 group = "open"
 name = "O_CREAT"
 x86_64_value = 64
@@ -448,6 +472,78 @@ name = "O_EXCL"
 x86_64_value = 128
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 128
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_NOFOLLOW"
+x86_64_value = 131072
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 32768
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_NOATIME"
+x86_64_value = 262144
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 262144
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_NOCTTY"
+x86_64_value = 256
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 256
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_DIRECT"
+x86_64_value = 16384
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 65536
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_PATH"
+x86_64_value = 2097152
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2097152
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_DSYNC"
+x86_64_value = 4096
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4096
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open"
+name = "O_LARGEFILE"
+x86_64_value = 32768
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 131072
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open_whole"
+name = "O_SYNC"
+x86_64_value = 1052672
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1052672
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "open_whole"
+name = "O_TMPFILE"
+x86_64_value = 4259840
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4210688
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]
@@ -592,6 +688,54 @@ name = "SOCK_SEQPACKET"
 x86_64_value = 5
 x86_64_source = "probe:constants-v1-x86_64"
 aarch64_value = 5
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sockopt_level"
+name = "SOL_SOCKET"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sockopt_level"
+name = "IPPROTO_TCP"
+x86_64_value = 6
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 6
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sockopt"
+name = "SO_REUSEADDR"
+x86_64_value = 2
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 2
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sockopt"
+name = "SO_TYPE"
+x86_64_value = 3
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 3
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "sockopt"
+name = "SO_ERROR"
+x86_64_value = 4
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 4
+aarch64_source = "probe:constants-v1-aarch64"
+
+[[flags]]
+group = "tcpopt"
+name = "TCP_NODELAY"
+x86_64_value = 1
+x86_64_source = "probe:constants-v1-x86_64"
+aarch64_value = 1
 aarch64_source = "probe:constants-v1-aarch64"
 
 [[flags]]

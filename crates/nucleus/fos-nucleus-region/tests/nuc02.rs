@@ -4309,6 +4309,18 @@ fn verify_nuc16_unit_suite() {
         Err(ContainmentError::CoreFaultEscalated)
     );
     assert_eq!(rt.crashpacks().len(), 1);
+    let c = rt
+        .create_instance(3, 3, 0x3000_0000, 8, 500, &mut alloc)
+        .unwrap();
+    rt.register_thread(3, c, 0xCC00, &mut alloc).unwrap();
+    rt.enter_core_mutation(3).unwrap();
+    assert_eq!(
+        rt.expire_nested_handler_during_core(3, false, &mut alloc),
+        Err(ContainmentError::CoreFaultEscalated)
+    );
+    assert_eq!(rt.crashpacks().len(), 2);
+    let exposed = |pack: usize| rt.crashpacks()[pack].partial_state_exposed;
+    assert_eq!([exposed(0), exposed(1)], [false; 2]);
     rt.verify_invariants().unwrap();
 
     // SEC.04 G1 (`fos-97wyz`): stale policy revision on endorsement rejected, lattice monotonicity
@@ -4425,6 +4437,17 @@ fn verify_sec04_unit_suite() {
     );
     eng.verify_invariants().unwrap();
 
+    // `fos-bsitw`: a cleared log goes on with the next number.
+    let refused = |eng: &mut LabelPolicyEngine, alloc: &mut AllocBudget| {
+        eng.evaluate_sink(1, 1, 42, Some(99), alloc).unwrap_err();
+        eng.audit_log().last().unwrap().seq
+    };
+    let last = refused(&mut eng, &mut alloc);
+    assert_eq!(last as usize, eng.audit_log().len());
+    eng.clear_audit_log();
+    assert_eq!(refused(&mut eng, &mut alloc), last + 1);
+    assert_eq!(eng.audit_log().len(), 1);
+
     // NUC.09 G1 (`fos-hs0yo`): sticky writeback error reported to EVERY live holder, Physical
     // executable denial, SealedFileSnapshot isolation after parent overwrite, and per-zone dirty
     // quota enforcement across repeated child open/dirty/close cycles!
@@ -4527,6 +4550,71 @@ fn verify_nuc09_unit_suite() {
         pc.write_via_handle(h1, 2, 0, b"OVER-QUOTA", &mut alloc),
         Err(CacheError::DirtyQuotaExceeded)
     );
+    pc.verify_invariants().unwrap();
+
+    // 4. Memory pressure takes the clean pages first, and a dirty one only
+    //    through a write-back slot. Reading rights do not allow a truncation.
+    let mut pc = PageCacheRuntime::try_new(4, 1, &mut alloc).unwrap();
+    pc.register_zone(1, 4, 4, &mut alloc).unwrap();
+    let kind = VmoKind::PagerBacked {
+        mount_id: 1,
+        mount_gen: pc.register_mount(1, 4, &mut alloc).unwrap(),
+        inode_id: 10,
+    };
+    let file = pc.create_vmo(kind, 10, 4, 1, 1, false, &mut alloc).unwrap();
+    let writer = pc
+        .open_handle(file, true, false, false, &mut alloc)
+        .unwrap();
+    let reader = pc
+        .open_handle(file, false, false, false, &mut alloc)
+        .unwrap();
+    for page in 0..3 {
+        pc.write_via_handle(writer, page, 0, b"page", &mut alloc)
+            .unwrap();
+    }
+    for page in 0..2 {
+        let write = pc.begin_writeback(file, page, &mut alloc).unwrap();
+        assert_eq!(
+            pc.complete_writeback(write, true),
+            Ok(WritebackOutcome::Cleaned)
+        );
+    }
+    for (target, frames, slots) in [(3, 2, 0), (4, 0, 1)] {
+        let (id, bytes) = pc.read_via_handle(writer, 2).unwrap();
+        assert!(pc.frame(id).unwrap().dirty && bytes.starts_with(b"page"));
+        let report = pc
+            .reclaim_under_pressure_zero_alloc(target, &mut alloc)
+            .unwrap();
+        assert_eq!(
+            (report.frames_reclaimed, report.reserve_slots_used),
+            (frames, slots)
+        );
+    }
+    // A page that is written again during its own write-back stays dirty.
+    pc.write_via_handle(writer, 2, 0, b"more", &mut alloc)
+        .unwrap();
+    for outcome in [
+        WritebackOutcome::RedirtiedPreserved,
+        WritebackOutcome::Cleaned,
+    ] {
+        let (id, bytes) = pc.read_via_handle(writer, 2).unwrap();
+        assert!(pc.frame(id).unwrap().dirty && bytes.starts_with(b"more"));
+        assert_eq!(pc.complete_staged_writeback(0, true), Ok(outcome));
+        pc.verify_invariants().unwrap();
+        pc.reclaim_under_pressure_zero_alloc(4, &mut alloc).unwrap();
+    }
+    assert_eq!(pc.free_frame_count(), 4);
+    assert_eq!(
+        pc.complete_staged_writeback(0, true),
+        Err(CacheError::InvalidWriteback)
+    );
+    assert_eq!(
+        pc.truncate_via_handle(reader, 1),
+        Err(CacheError::ReadOnlyHandle)
+    );
+    assert_eq!(pc.vmo(file).unwrap().size_pages, 4);
+    pc.truncate_via_handle(writer, 1).unwrap();
+    assert_eq!(pc.vmo(file).unwrap().size_pages, 1);
     pc.verify_invariants().unwrap();
 
     // SEC.03 G1 (`fos-s85xr`): R2 missing compensation denied, incomplete coverage denied, double
@@ -4679,6 +4767,54 @@ fn verify_sec03_unit_suite() {
     );
     eng.verify_invariants(&recv).unwrap();
 
+    // `fos-bsitw`: the engine drops what is settled and keeps the count. An
+    // effect without a final receipt stays, with the key that finds it again.
+    let made = eng.totals();
+    assert_eq!((made.permits, made.intents, made.receipts), (1, 1, 2));
+    assert_eq!(made.decisions as usize, eng.decisions().len());
+    let mut open = base;
+    open.context.operation_key = [8; 32];
+    let RetryResolution::FreshReservation {
+        permit_id: open_permit,
+        intent_id: open_intent,
+    } = eng
+        .reserve_permit_and_intent(&open, 300, &mut alloc)
+        .unwrap()
+    else {
+        panic!("expected fresh reservation");
+    };
+    eng.witness_sync_intent(open_intent).unwrap();
+    eng.broker_dispatch(open_permit, 9, 300, true, 1_000, &mut recv, &mut alloc)
+        .unwrap();
+    eng.retire_settled(&mut recv);
+    assert_eq!(eng.intents().len(), 1);
+    assert_eq!(eng.intents()[0].intent_id, open_intent);
+    assert_eq!((eng.permits().len(), eng.receipts().len()), (1, 1));
+    assert_eq!((eng.decisions().len(), recv.dispatches().len()), (1, 1));
+    assert_eq!(
+        eng.reserve_permit_and_intent(&open, 400, &mut alloc),
+        Ok(RetryResolution::ExistingIntent {
+            intent_id: open_intent,
+            receipt: Some(ReceiptOutcome::Unknown),
+        })
+    );
+    // Its two uses are gone, and dropping records gives none back.
+    let mut third = base;
+    third.context.operation_key = [9; 32];
+    assert_eq!(
+        eng.reserve_permit_and_intent(&third, 400, &mut alloc),
+        Err(WardenError::GrantAllowanceExhausted)
+    );
+    eng.verify_invariants(&recv).unwrap();
+    eng.resolve_unknown_receipt(open_intent, ReceiptOutcome::Confirmed, 500, &mut alloc)
+        .unwrap();
+    eng.retire_settled(&mut recv);
+    assert!(eng.intents().is_empty() && eng.permits().is_empty() && eng.receipts().is_empty());
+    assert!(eng.decisions().is_empty() && recv.dispatches().is_empty());
+    let made = eng.totals();
+    assert_eq!((made.permits, made.intents, made.receipts), (2, 2, 4));
+    assert_eq!(recv.total(), 2);
+
     // STO.03 G1 (`fos-sukll`): symlink loop refusal, exclusive lock conflict, label clearance
     // denial (`FOS-INV-12`), and system-authorized `fos.*` xattr allowed vs non-system refused!
     verify_sto03_unit_suite();
@@ -4775,6 +4911,50 @@ fn verify_sto03_unit_suite() {
         Err(VfsError::ReservedNamespaceDenied)
     );
     assert_eq!(vfs.set_xattr(h1, "fos.label", true), Ok(()));
+
+    // A truncation needs the write right, ends every lease on the old size,
+    // and the cut bytes read as zeros if the file grows again. Two readers can
+    // lock a file together, but no writer with them.
+    let file = vfs
+        .create_entry(
+            root,
+            "plain.txt",
+            5,
+            NodeKind::File,
+            None,
+            0,
+            0,
+            0o644,
+            0,
+            &mut alloc,
+        )
+        .unwrap();
+    let both = Rights::READ.union(Rights::WRITE);
+    let [writer, other, reader] = [(1, both), (2, both), (3, Rights::READ)].map(|(pid, rights)| {
+        vfs.open_node(pid, 1, file, rights, 0x7, None, &mut alloc)
+            .unwrap()
+    });
+    vfs.acquire_lock(writer, true, false, &mut alloc).unwrap();
+    assert_eq!(
+        vfs.acquire_lock(other, true, true, &mut alloc),
+        Err(VfsError::LockConflict)
+    );
+    vfs.acquire_lock(other, true, false, &mut alloc).unwrap();
+    vfs.write_file(writer, 0, b"0123456789").unwrap();
+    let lease = vfs
+        .grant_attribute_lease(file, file.mount_gen, &mut alloc)
+        .unwrap();
+    assert_eq!(
+        vfs.truncate_file(reader, 4),
+        Err(VfsError::PermissionDenied)
+    );
+    assert_eq!(vfs.read_leased_attr(lease).unwrap().cached_size, 10);
+    vfs.truncate_file(writer, 4).unwrap();
+    assert_eq!(vfs.read_leased_attr(lease), Err(VfsError::LeaseInvalidated));
+    vfs.truncate_file(writer, 10).unwrap();
+    let mut bytes = [0xFF; 10];
+    assert_eq!(vfs.read_file(reader, 0, &mut bytes), Ok(10));
+    assert_eq!(&bytes, b"0123\0\0\0\0\0\0");
     vfs.verify_invariants().unwrap();
 
     // NET.01 G1 (`fos-5cdmi`): IPv4 bad checksum rejection, IPv6 fragment header decode, non-overlapping
@@ -6539,6 +6719,48 @@ fn verify_net02_unit_suite() {
     assert_eq!(
         cl.allocate_snat_binding(0, t, &mut alloc),
         Err(NetdError::SnatPortsExhausted)
+    );
+    cl.verify_invariants().unwrap();
+
+    // Each part of the tuple has a say in which shard owns a flow, and
+    // steering has none.
+    let mut cl = NetdCluster::try_new([0x11; 16], 4, 4, &mut alloc).unwrap();
+    let changes: [fn(&mut FlowTuple, u8); 5] = [
+        |flow, i| flow.proto = i,
+        |flow, i| flow.local_ip[3] = i,
+        |flow, i| flow.local_port = u16::from(i),
+        |flow, i| flow.remote_ip[3] = i,
+        |flow, i| flow.remote_port = u16::from(i),
+    ];
+    for change in changes {
+        let mut owners = [0; 4];
+        for i in 0..64 {
+            let mut flow = t;
+            change(&mut flow, i);
+            cl.set_steering_enabled(false);
+            let owner = cl.assign_flow_owner(flow);
+            cl.set_steering_enabled(true);
+            assert_eq!(cl.assign_flow_owner(flow), owner);
+            owners[owner] += 1;
+        }
+        assert!(owners.iter().all(|&flows| flows > 0), "{owners:?}");
+    }
+
+    // A shard that restarts resets its own streams and no others.
+    let streams = [0, 1].map(|shard| {
+        let control = cl.shard(shard).unwrap().control_gen;
+        let id = cl.open_stream(shard, control, t, 0, &mut alloc).unwrap();
+        cl.append_stream_bytes(id, b"before").unwrap();
+        id
+    });
+    cl.stop_and_restart_shard(0).unwrap();
+    assert_eq!(
+        streams.map(|id| cl.stream(id).unwrap().reset),
+        [true, false]
+    );
+    assert_eq!(
+        streams.map(|id| cl.append_stream_bytes(id, b"after")),
+        [Err(NetdError::StreamReset), Ok(())]
     );
     cl.verify_invariants().unwrap();
 }

@@ -39,6 +39,13 @@ pub trait BlockBackend<const N: usize> {
     fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; N]]) -> Result<(), BlockStatus>;
     /// Write `src` from `abs_lba`. `Ok` means the blocks are durable.
     fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; N]]) -> Result<(), BlockStatus>;
+    /// Whether the blocks that a read returns are durable, so that writing the
+    /// same bytes to them again would change nothing. After a failed write a
+    /// device can go on returning bytes that it never stores, so a backend
+    /// says yes only if it knows.
+    fn reads_are_durable(&self) -> bool {
+        false
+    }
 }
 
 /// The in-memory disk of the lab fixtures: every write is durable at once.

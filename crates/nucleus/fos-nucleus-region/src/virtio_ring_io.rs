@@ -834,7 +834,23 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
     ) -> Result<Self, ProbeError> {
         let mut first = [0u8; SECTOR];
         let capacity = read_sectors(&layout, &mut regs, &mut mem, frames, 0, &mut first, polls)?;
-        Ok(Self {
+        Ok(Self::with_capacity(
+            layout, regs, mem, frames, polls, capacity,
+        ))
+    }
+
+    /// The disk again, whose capacity an earlier [`Self::open`] has learnt.
+    /// Nothing is sent. Each session still checks its sectors against the
+    /// capacity that the device then reports.
+    pub const fn with_capacity(
+        layout: Layout,
+        regs: R,
+        mem: M,
+        frames: ProbeFrames,
+        polls: u32,
+        capacity: u64,
+    ) -> Self {
+        Self {
             layout,
             regs,
             mem,
@@ -842,7 +858,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
             polls,
             capacity,
             poisoned: false,
-        })
+        }
     }
 
     /// Whether a reset went unconfirmed: the device may still write the

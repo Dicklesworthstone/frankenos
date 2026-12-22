@@ -83,8 +83,8 @@ use fos_nucleus_region::virtio_ring_io::{
 };
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
-    ExecutionProvenance, IndependentReceiver, MediationPosture, ResolvedTarget, RetryResolution,
-    StandingGrant, WardenEngine, WardenError,
+    ExecutionProvenance, IndependentReceiver, MediationPosture, ReceiptOutcome, ResolvedTarget,
+    RetryResolution, StandingGrant, WardenEngine, WardenError,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, ProcessAccess, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp,
@@ -229,6 +229,114 @@ impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for ByRef<'_, B> {
 
     fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
         self.0.write_blocks(abs_lba, src)
+    }
+}
+
+/// How many blocks a [`BlockCache`] keeps, of 4 KiB each: the superblock, the
+/// group descriptor, and the inodes and the entries of two directories.
+const CACHED_BLOCKS: usize = 6;
+
+/// What a loaded program's operations have learnt about the disk, so that the
+/// next one need not read it again (`fos-i2zcc`). A write goes to the disk
+/// first, and then to the copy here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockCache {
+    /// The first sector and the bytes of each block, the last used one first.
+    blocks: Vec<(u64, Vec<u8>)>,
+    /// The size of the disk in sectors, once it has been read.
+    capacity: Option<u64>,
+    /// The disk has failed. From then on it may return bytes that it never
+    /// stores, so what it returns says nothing about what it holds.
+    doubt: bool,
+}
+
+impl BlockCache {
+    fn distrust(&mut self) {
+        self.blocks.clear();
+        self.doubt = true;
+    }
+
+    /// Copy the block at sector `lba` to `dst`, if it is here.
+    fn get(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> bool {
+        let Some(at) = self.blocks.iter().position(|(first, _)| *first == lba) else {
+            return false;
+        };
+        self.blocks[..=at].rotate_right(1);
+        dst.as_flattened_mut().copy_from_slice(&self.blocks[0].1);
+        true
+    }
+
+    /// Keep the block at sector `lba` in place of the one that was used least
+    /// recently. Without memory for it, it is read again next time.
+    fn put(&mut self, lba: u64, src: &[[u8; SECTOR]]) {
+        let room = if self.blocks.len() < CACHED_BLOCKS {
+            let more = self.blocks.try_reserve(1).ok();
+            more.and_then(|()| alloc_zeroed_buf(EXT4_BLOCK_BYTES, &mut AllocBudget::unlimited()))
+        } else {
+            self.blocks.pop().map(|(_, block)| block)
+        };
+        if let Some(mut block) = room {
+            block.copy_from_slice(src.as_flattened());
+            self.blocks.insert(0, (lba, block));
+        }
+    }
+
+    /// Those of the `count` sectors from `lba` on that are here, each with its
+    /// place among them.
+    fn held(&mut self, lba: u64, count: usize) -> impl Iterator<Item = (usize, &mut [u8])> {
+        self.blocks.iter_mut().flat_map(move |(first, block)| {
+            let sectors = block.chunks_mut(SECTOR).zip(*first..);
+            sectors.filter_map(move |(held, sector)| {
+                let at = usize::try_from(sector.checked_sub(lba)?).ok()?;
+                (at < count).then_some((at, held))
+            })
+        })
+    }
+}
+
+/// A disk with what is known of it. A read of one whole block can come from
+/// the copy. Any other read asks the disk, also the one that checks a write.
+struct Cached<'a, B> {
+    disk: &'a mut B,
+    cache: &'a mut BlockCache,
+}
+
+impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Cached<'_, B> {
+    fn blocks(&self) -> u64 {
+        self.disk.blocks()
+    }
+
+    fn read_blocks(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        let whole = dst.len() as u64 == EXT4_SECTORS_PER_BLOCK;
+        if whole && self.cache.get(lba, dst) {
+            return Ok(());
+        }
+        let read = self.disk.read_blocks(lba, dst);
+        let agree = self
+            .cache
+            .held(lba, dst.len())
+            .all(|(at, held)| *held == dst[at]);
+        if read.is_err() || !agree {
+            self.cache.distrust();
+        } else if whole {
+            self.cache.put(lba, dst);
+        }
+        read
+    }
+
+    fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+        let wrote = self.disk.write_blocks(lba, src);
+        if wrote.is_err() {
+            self.cache.distrust();
+        }
+        for (at, held) in self.cache.held(lba, src.len()) {
+            held.copy_from_slice(&src[at]);
+        }
+        wrote
+    }
+
+    fn reads_are_durable(&self) -> bool {
+        !self.cache.doubt
     }
 }
 
@@ -1544,6 +1652,7 @@ pub fn read_boot_disk_context(
                 first_lba,
                 blocks,
                 audit,
+                cache: BlockCache::default(),
             });
     if signed {
         volume?;
@@ -2455,10 +2564,13 @@ trait DiskBackendOp {
     ) -> Result<Self::Output, &'static str>;
 }
 
+/// Lend the disk to `op`, which sees it through `cache`: what earlier loans to
+/// the same program have learnt about it.
 #[inline(never)]
 fn with_disk_backend<O: DiskBackendOp>(
     disk: &mut dyn Disk,
     polls: u32,
+    cache: &mut BlockCache,
     op: O,
 ) -> Result<O::Output, &'static str> {
     let Some((layout, reached)) = claimed_layout(disk.claim()) else {
@@ -2478,11 +2590,22 @@ fn with_disk_backend<O: DiskBackendOp>(
         return Err("disk_bus_master");
     }
     let port = Borrowed::new(&mut *disk);
-    let (outcome, poisoned) = match VirtioBlkBackend::open(layout, &port, &port, frames, polls) {
+    let opened = match cache.capacity {
+        Some(sectors) => Ok(VirtioBlkBackend::with_capacity(
+            layout, &port, &port, frames, polls, sectors,
+        )),
+        None => VirtioBlkBackend::open(layout, &port, &port, frames, polls),
+    };
+    let (outcome, poisoned) = match opened {
         Err(e) => (Err(probe_reason(e)), e == ProbeError::FramesPoisoned),
         Ok(mut backend) => {
+            cache.capacity = Some(backend.blocks());
             let mut budget = AllocBudget::unlimited();
-            let res = op.run(&mut backend, &mut budget);
+            let mut known = Cached {
+                disk: &mut backend,
+                cache: &mut *cache,
+            };
+            let res = op.run(&mut known, &mut budget);
             let p = backend.poisoned();
             (res, p)
         }
@@ -2491,6 +2614,9 @@ fn with_disk_backend<O: DiskBackendOp>(
     let stopped = disk.bus_master(false);
     if poisoned || stopped.is_err() {
         disk.poison();
+    }
+    if poisoned || stopped.is_err() || refused {
+        cache.distrust();
     }
     if stopped.is_err() {
         return Err("disk_bus_master");
@@ -2594,28 +2720,28 @@ impl DiskBackendOp for UserBlkWriteOp<'_> {
 #[inline(never)]
 fn user_blk_write_on_disk(
     disk: &mut dyn Disk,
-    data_first_lba: u64,
-    data_blocks: u64,
+    area: &mut DataArea,
     rel_sector: u64,
     payload: &[u8],
     polls: u32,
 ) -> Result<(), &'static str> {
     if rel_sector == 0
         || rel_sector >= WITNESS_DATA_OFFSET_SECTORS
-        || rel_sector >= data_blocks
-        || data_blocks <= 1
+        || rel_sector >= area.blocks
+        || area.blocks <= 1
     {
         return Err("out_of_range");
     }
     if payload.is_empty() || payload.len() > SECTOR {
         return Err("bad_arg");
     }
-    let user_first = data_first_lba.checked_add(1).ok_or("out_of_range")?;
-    let user_blocks = data_blocks - 1;
+    let user_first = area.first_lba.checked_add(1).ok_or("out_of_range")?;
+    let user_blocks = area.blocks - 1;
     let vol_lba = rel_sector - 1;
     with_disk_backend(
         disk,
         polls,
+        &mut area.cache,
         UserBlkWriteOp {
             user_first,
             user_blocks,
@@ -2683,28 +2809,28 @@ impl DiskBackendOp for UserBlkReadOp<'_> {
 #[inline(never)]
 fn user_blk_read_on_disk(
     disk: &mut dyn Disk,
-    data_first_lba: u64,
-    data_blocks: u64,
+    area: &mut DataArea,
     rel_sector: u64,
     out: &mut [u8],
     polls: u32,
 ) -> Result<usize, &'static str> {
     if rel_sector == 0
         || rel_sector >= WITNESS_DATA_OFFSET_SECTORS
-        || rel_sector >= data_blocks
-        || data_blocks <= 1
+        || rel_sector >= area.blocks
+        || area.blocks <= 1
     {
         return Err("out_of_range");
     }
     if out.is_empty() || out.len() > SECTOR {
         return Err("bad_arg");
     }
-    let user_first = data_first_lba.checked_add(1).ok_or("out_of_range")?;
-    let user_blocks = data_blocks - 1;
+    let user_first = area.first_lba.checked_add(1).ok_or("out_of_range")?;
+    let user_blocks = area.blocks - 1;
     let vol_lba = rel_sector - 1;
     with_disk_backend(
         disk,
         polls,
+        &mut area.cache,
         UserBlkReadOp {
             user_first,
             user_blocks,
@@ -2839,6 +2965,9 @@ pub const WITNESS_KIND_ATLAS_QUERY: u16 = 14;
 pub const WITNESS_KIND_EXT4_CHMOD: u16 = 15;
 /// A program ran into something of Linux that this kernel lacks.
 pub const WITNESS_KIND_LINUX_GAP: u16 = 16;
+/// Bytes that a program wrote are gone, and the disk never got them
+/// ([`linux_lose_file`]).
+pub const WITNESS_KIND_WRITE_LOST: u16 = 17;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -2902,13 +3031,14 @@ impl AuditArea {
     }
 }
 
-/// What a loaded program may use of the boot disk: the data partition, and
-/// the log of what it did there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a loaded program may use of the boot disk: the data partition, the
+/// log of what it did there, and what is known of the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataArea {
     pub first_lba: u64,
     pub blocks: u64,
     pub audit: Option<AuditArea>,
+    pub cache: BlockCache,
 }
 
 fn ext4_u16(buf: &[u8], off: usize) -> u16 {
@@ -3189,6 +3319,15 @@ fn ext4_read_run<B: BlockBackend<SECTOR>>(
     Ok(())
 }
 
+/// Write a block of the volume's own tables or of a directory, sector by
+/// sector, the last one first: each is durable, and read back, before the next
+/// one is written. A name that is added to a directory is therefore complete
+/// before the record in front of it, at last, makes room for it.
+///
+/// Sectors that the disk already holds are left out (`fos-i2zcc`). A change
+/// touches one or two of the eight, and a power cut can still leave only what
+/// it could leave if all were written. Once the disk has failed, what it
+/// returns no longer says what it holds, and all eight are written.
 #[inline(never)]
 fn ext4_write_block_fua<B: BlockBackend<SECTOR>>(
     backend: &mut B,
@@ -3201,9 +3340,69 @@ fn ext4_write_block_fua<B: BlockBackend<SECTOR>>(
     if src.len() != EXT4_BLOCK_BYTES {
         return Err("ext4_io");
     }
+    let (first, sectors) = (ext4_first_lba, ext4_sectors);
+    let mut differ = [true; EXT4_SECTORS_PER_BLOCK as usize];
+    if backend.reads_are_durable()
+        && let Some(mut held) = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget)
+        && ext4_read_block(backend, first, sectors, blk_idx, &mut held, budget).is_ok()
+        // The read itself may have been the first to fail.
+        && backend.reads_are_durable()
+    {
+        let pairs = held.chunks(SECTOR).zip(src.chunks(SECTOR));
+        for (differs, (held, new)) in differ.iter_mut().zip(pairs) {
+            *differs = held != new;
+        }
+    }
+    ext4_write_sectors_fua(
+        backend,
+        first,
+        sectors,
+        (blk_idx, differ, true),
+        src,
+        budget,
+    )
+}
+
+/// Write a block of a file's contents like [`ext4_write_block_fua`], but
+/// always all of it, and from its start.
+#[inline(never)]
+fn ext4_write_data_fua<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    ext4_first_lba: u64,
+    ext4_sectors: u64,
+    blk_idx: u32,
+    src: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    let all = (blk_idx, [true; EXT4_SECTORS_PER_BLOCK as usize], false);
+    ext4_write_sectors_fua(backend, ext4_first_lba, ext4_sectors, all, src, budget)
+}
+
+/// Write the `chosen` sectors of block `blk_idx`, which is to become `src`, in
+/// order or the last one first.
+#[inline(never)]
+fn ext4_write_sectors_fua<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    ext4_first_lba: u64,
+    ext4_sectors: u64,
+    (blk_idx, chosen, last_first): (u32, [bool; EXT4_SECTORS_PER_BLOCK as usize], bool),
+    src: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    if src.len() != EXT4_BLOCK_BYTES {
+        return Err("ext4_io");
+    }
     let base_lba = u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK;
     let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
-    for sec in 0..EXT4_SECTORS_PER_BLOCK {
+    for step in 0..EXT4_SECTORS_PER_BLOCK {
+        let sec = if last_first {
+            EXT4_SECTORS_PER_BLOCK - 1 - step
+        } else {
+            step
+        };
+        if !chosen[sec as usize] {
+            continue;
+        }
         let mut record = [0u8; SECTOR];
         let off = sec as usize * SECTOR;
         record.copy_from_slice(&src[off..off + SECTOR]);
@@ -3872,6 +4071,64 @@ fn ext4_free_inode_blocks_and_ino<B: BlockBackend<SECTOR>>(
     ext4_flush_sb_gd(backend, first, sectors, *sb, sb_blk, gd_blk, budget)
 }
 
+/// Let the inode `ino` count one name more, or one fewer. A directory counts
+/// itself and the directories in it as well.
+///
+/// A name is counted before it is there, and until it is gone (`fos-gmu0o.17`).
+/// A power cut in between leaves a count that is too high, which costs space
+/// once the names are gone. One that is too low would free what still has a
+/// name.
+#[inline(never)]
+fn ext4_count_name<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    sb: Ext4Super,
+    (ino, more): (u32, bool),
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let (block, at) = ext4_inode_loc(sb, ino)?;
+    ext4_read_block(backend, first, sectors, block, &mut work, budget)?;
+    let links = ext4_u16(&work, at + 26);
+    let links = if more {
+        links.checked_add(1).ok_or("ext4_links")?
+    } else {
+        links.saturating_sub(1)
+    };
+    ext4_put_u16(&mut work, at + 26, links);
+    ext4_write_block_fua(backend, first, sectors, block, &work, budget)
+}
+
+/// The inode `ino` has lost a name in the directory `parent`. If it has
+/// another, that one stays good. If not, the inode and its blocks are free. An
+/// empty directory with one name counts two, and a power cut while it is
+/// renamed can leave it a second name like a file's.
+#[inline(never)]
+fn ext4_drop_name<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    vol: (u64, u64),
+    (sb, sb_blk, gd_blk): (&mut Ext4Super, &mut [u8], &mut [u8]),
+    (ino, is_dir, parent): (u32, bool, u32),
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    let (first, sectors) = vol;
+    let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let (block, at) = ext4_inode_loc(*sb, ino)?;
+    ext4_read_block(backend, first, sectors, block, &mut work, budget)?;
+    let links = ext4_u16(&work, at + 26);
+    drop(work);
+    let last = if is_dir { 2 } else { 1 };
+    if links > last {
+        return ext4_count_name(backend, vol, *sb, (ino, false), budget);
+    }
+    if is_dir {
+        ext4_count_name(backend, vol, *sb, (parent, false), budget)?;
+    }
+    ext4_free_inode_blocks_and_ino(
+        backend, first, sectors, sb, sb_blk, gd_blk, ino, is_dir, budget,
+    )
+}
+
 #[inline(never)]
 fn ext4_probe_backend<B: BlockBackend<SECTOR>>(
     backend: &mut B,
@@ -4085,7 +4342,7 @@ fn ext4_clear_past_end<B: BlockBackend<SECTOR>>(
                 ext4_read_block(backend, first, sectors, at, block, budget)?;
             }
             block[kept..].fill(0);
-            ext4_write_block_fua(backend, first, sectors, at, block, budget)?;
+            ext4_write_data_fua(backend, first, sectors, at, block, budget)?;
         }
     }
     Ok(())
@@ -4221,7 +4478,7 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
                 block[from - at..to - at]
                     .copy_from_slice(&data[from - offset as usize..to - offset as usize]);
                 let to = new.volume_block(index).ok_or("ext4_extent")?;
-                ext4_write_block_fua(backend, first, sectors, to, &block, budget)?;
+                ext4_write_data_fua(backend, first, sectors, to, &block, budget)?;
             }
             new.size = old.size.max(end);
         }
@@ -4404,7 +4661,7 @@ fn ext4_write_sync_file_backend<B: BlockBackend<SECTOR>>(
                 let take = (data.len() - off).min(EXT4_BLOCK_BYTES);
                 file_blk[..take].copy_from_slice(&data[off..off + take]);
             }
-            ext4_write_block_fua(backend, first, sectors, start_blk + b, &file_blk, budget)?;
+            ext4_write_data_fua(backend, first, sectors, start_blk + b, &file_blk, budget)?;
         }
         Ok(())
     };
@@ -4672,17 +4929,8 @@ fn ext4_mkdir_backend<B: BlockBackend<SECTOR>>(
     ext4_put_u16(inode, 58, 0);
     ext4_put_u32(inode, 60, new_blk);
     ext4_write_block_fua(backend, first, sectors, ino_blk, &work, budget)?;
-
-    let (pino_blk, pino_off) = ext4_inode_loc(sb, parent_ino)?;
-    ext4_read_block(backend, first, sectors, pino_blk, &mut work, budget)?;
-    let p_links = ext4_u16(&work[pino_off..pino_off + inode_sz], 26);
-    ext4_put_u16(
-        &mut work[pino_off..pino_off + inode_sz],
-        26,
-        p_links.saturating_add(1),
-    );
-    ext4_write_block_fua(backend, first, sectors, pino_blk, &work, budget)?;
     drop(work);
+    ext4_count_name(backend, vol, sb, (parent_ino, true), budget)?;
 
     // 3. Persist inode bitmap + SB/GD0 free counts & used_dirs.
     ext4_write_block_fua(backend, first, sectors, sb.gd_inode_bitmap, &ibmp, budget)?;
@@ -4747,7 +4995,6 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
     ext4_read_block(backend, first, sectors, tino_blk, &mut work, budget)?;
     let inode_sz = usize::from(sb.inode_size);
     let mode = ext4_u16(&work[tino_off..tino_off + inode_sz], 0);
-    let links = ext4_u16(&work[tino_off..tino_off + inode_sz], 26);
     let is_dir = (mode & 0xF000) == 0x4000;
     if is_dir && !remove_dir {
         return Err("eisdir");
@@ -4762,43 +5009,17 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
             return Err("enotempty");
         }
     }
+    drop(work);
 
     // 1. Remove directory entry from parent durably first (unreachable after crash).
     ext4_remove_dir_entry(&mut pdir_blk, name)?;
     ext4_write_block_fua(backend, first, sectors, target.block, &pdir_blk, budget)?;
     drop(pdir_blk);
 
-    if !is_dir && links > 1 {
-        ext4_put_u16(&mut work[tino_off..tino_off + inode_sz], 26, links - 1);
-        ext4_write_block_fua(backend, first, sectors, tino_blk, &work, budget)?;
-        return Ok(());
-    }
-
-    if is_dir {
-        let (pino_blk, pino_off) = ext4_inode_loc(sb, parent_ino)?;
-        ext4_read_block(backend, first, sectors, pino_blk, &mut work, budget)?;
-        let p_links = ext4_u16(&work[pino_off..pino_off + inode_sz], 26);
-        ext4_put_u16(
-            &mut work[pino_off..pino_off + inode_sz],
-            26,
-            p_links.saturating_sub(1),
-        );
-        ext4_write_block_fua(backend, first, sectors, pino_blk, &work, budget)?;
-    }
-    drop(work);
-
-    // 2. Free inode, its data blocks, and update bitmaps + SB/GD0.
-    ext4_free_inode_blocks_and_ino(
-        backend,
-        first,
-        sectors,
-        &mut sb,
-        &mut sb_blk,
-        &mut gd_blk,
-        target_ino,
-        is_dir,
-        budget,
-    )
+    // 2. If that was its last name, free the inode and its data blocks.
+    let tables = (&mut sb, &mut sb_blk[..], &mut gd_blk[..]);
+    let lost = (target_ino, is_dir, parent_ino);
+    ext4_drop_name(backend, vol, tables, lost, budget)
 }
 
 #[inline(never)]
@@ -4836,15 +5057,15 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     let new_parent = ext4_resolve_dir(backend, vol, sb, new_parent_rel, &mut new_dir, budget)?;
     let new_parent_ino = new_parent.ino;
     // Refuse moving a directory into itself or any of its descendants (POSIX EINVAL):
-    // otherwise the directory becomes an unreachable on-disk cycle.
-    if src_is_dir
-        && (new_parent_ino == src_ino
-            || new_parent_rel
-                .as_bytes()
-                .strip_prefix(old_rel.as_bytes())
-                .is_some_and(|rest| matches!(rest, [] | [b'/', ..])))
-    {
-        return Err("bad_arg");
+    // otherwise the directory becomes an unreachable on-disk cycle. After a power cut it
+    // can have two names, so ask each directory on the way which one it is.
+    let mut on_the_way = src_is_dir.then_some(new_parent_rel);
+    while let Some(rel) = on_the_way {
+        let dir = ext4_resolve_dir(backend, vol, sb, rel, &mut new_dir, budget)?;
+        if dir.ino == src_ino {
+            return Err("bad_arg");
+        }
+        on_the_way = ext4_split_parent(rel).map(|(above, _)| above);
     }
     let same_parent = old_parent_ino == new_parent_ino;
     let dst = ext4_find_in_dir(backend, vol, &new_parent, new_name, &mut new_dir, budget)?;
@@ -4885,102 +5106,71 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
         parent_name = Some(found.ok_or("ext4_dir")?);
     }
 
-    // The new name goes into the block with the old one if it can, and both
-    // change in one write. If not, its block is written first: a crash between
-    // the two then leaves both names, and never neither.
-    ext4_remove_dir_entry(&mut old_dir, old_name)?;
-    let new_block = match dst {
-        Some(dst) => {
-            let other = dst.block != src.block;
-            let block = if other { &mut new_dir } else { &mut old_dir };
-            ext4_put_u32(block, dst.pos, src_ino);
-            block[dst.pos + 7] = src_ftype;
-            other.then_some(dst.block)
-        }
-        None if same_parent
-            && ext4_append_dir_entry_typed(&mut old_dir, src_ino, src_ftype, new_name).is_ok() =>
-        {
-            None
-        }
-        None => {
-            let entry = (src_ino, src_ftype, new_name);
-            let place = ext4_add_to_dir(backend, vol, &new_parent, entry, &mut new_dir, budget)?;
-            Some(place)
-        }
+    // A power cut leaves a sector as it was or as it is to be. If both names
+    // are in the same one, they change together.
+    let take_over = |block: &mut [u8], pos: usize| {
+        ext4_put_u32(block, pos, src_ino);
+        block[pos + 7] = src_ftype;
     };
-    if let Some(block) = new_block {
+    let entry = (src_ino, src_ftype, new_name);
+    let one_block = same_parent && dst.is_none_or(|dst| dst.block == src.block);
+    let mut done = false;
+    if one_block {
+        new_dir.copy_from_slice(&old_dir);
+        ext4_remove_dir_entry(&mut new_dir, old_name)?;
+        let fits = match dst {
+            Some(dst) => {
+                take_over(&mut new_dir, dst.pos);
+                true
+            }
+            None => ext4_append_dir_entry_typed(&mut new_dir, src_ino, src_ftype, new_name).is_ok(),
+        };
+        let pairs = old_dir.chunks(SECTOR).zip(new_dir.chunks(SECTOR));
+        if fits && pairs.filter(|(old, new)| old != new).count() == 1 {
+            ext4_write_block_fua(backend, first, sectors, src.block, &new_dir, budget)?;
+            done = true;
+        }
+    }
+    // If not, the new name is there before the old one goes, and a cut in
+    // between leaves both (`fos-gmu0o.17`). There has to be room for that.
+    if !done {
+        let block = match dst {
+            Some(dst) => {
+                if one_block {
+                    new_dir.copy_from_slice(&old_dir);
+                }
+                take_over(&mut new_dir, dst.pos);
+                dst.block
+            }
+            None => ext4_add_to_dir(backend, vol, &new_parent, entry, &mut new_dir, budget)?,
+        };
+        ext4_count_name(backend, vol, sb, (src_ino, true), budget)?;
+        if parent_name.is_some() {
+            ext4_count_name(backend, vol, sb, (new_parent_ino, true), budget)?;
+        }
         ext4_write_block_fua(backend, first, sectors, block, &new_dir, budget)?;
+        if block == src.block {
+            old_dir.copy_from_slice(&new_dir);
+        }
+        if let Some(found) = parent_name {
+            ext4_read_block(backend, first, sectors, found.block, &mut new_dir, budget)?;
+            ext4_put_u32(&mut new_dir, found.pos, new_parent_ino);
+            ext4_write_block_fua(backend, first, sectors, found.block, &new_dir, budget)?;
+        }
+        ext4_remove_dir_entry(&mut old_dir, old_name)?;
+        ext4_write_block_fua(backend, first, sectors, src.block, &old_dir, budget)?;
+        if parent_name.is_some() {
+            ext4_count_name(backend, vol, sb, (old_parent_ino, false), budget)?;
+        }
+        ext4_count_name(backend, vol, sb, (src_ino, false), budget)?;
     }
     drop(new_dir);
-    ext4_write_block_fua(backend, first, sectors, src.block, &old_dir, budget)?;
     drop(old_dir);
 
-    if let Some(found) = parent_name {
-        let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-        let inode_sz = usize::from(sb.inode_size);
-        ext4_read_block(backend, first, sectors, found.block, &mut work, budget)?;
-        ext4_put_u32(&mut work, found.pos, new_parent_ino);
-        ext4_write_block_fua(backend, first, sectors, found.block, &work, budget)?;
-        let (op_blk, op_off) = ext4_inode_loc(sb, old_parent_ino)?;
-        ext4_read_block(backend, first, sectors, op_blk, &mut work, budget)?;
-        let ol = ext4_u16(&work[op_off..op_off + inode_sz], 26);
-        ext4_put_u16(
-            &mut work[op_off..op_off + inode_sz],
-            26,
-            ol.saturating_sub(1),
-        );
-        ext4_write_block_fua(backend, first, sectors, op_blk, &work, budget)?;
-
-        let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
-        ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
-        let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
-        ext4_put_u16(
-            &mut work[np_off..np_off + inode_sz],
-            26,
-            nl.saturating_add(1),
-        );
-        ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
-    }
-
     if let Some((dst_ino, dst_is_dir)) = replaced {
-        let mut should_free = true;
-        if dst_is_dir {
-            let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-            let inode_sz = usize::from(sb.inode_size);
-            let (np_blk, np_off) = ext4_inode_loc(sb, new_parent_ino)?;
-            ext4_read_block(backend, first, sectors, np_blk, &mut work, budget)?;
-            let nl = ext4_u16(&work[np_off..np_off + inode_sz], 26);
-            ext4_put_u16(
-                &mut work[np_off..np_off + inode_sz],
-                26,
-                nl.saturating_sub(1),
-            );
-            ext4_write_block_fua(backend, first, sectors, np_blk, &work, budget)?;
-        } else {
-            let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
-            let inode_sz = usize::from(sb.inode_size);
-            let (dino_blk, dino_off) = ext4_inode_loc(sb, dst_ino)?;
-            ext4_read_block(backend, first, sectors, dino_blk, &mut work, budget)?;
-            let links = ext4_u16(&work[dino_off..dino_off + inode_sz], 26);
-            if links > 1 {
-                ext4_put_u16(&mut work[dino_off..dino_off + inode_sz], 26, links - 1);
-                ext4_write_block_fua(backend, first, sectors, dino_blk, &work, budget)?;
-                should_free = false;
-            }
-        }
-        if should_free {
-            ext4_free_inode_blocks_and_ino(
-                backend,
-                first,
-                sectors,
-                &mut sb,
-                &mut sb_blk,
-                &mut gd_blk,
-                dst_ino,
-                dst_is_dir,
-                budget,
-            )?;
-        }
+        let tables = (&mut sb, &mut sb_blk[..], &mut gd_blk[..]);
+        let lost = (dst_ino, dst_is_dir, new_parent_ino);
+        ext4_drop_name(backend, vol, tables, lost, budget)?;
     }
     Ok(())
 }
@@ -5013,6 +5203,7 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_ATLAS_QUERY => b"atlas_query",
         WITNESS_KIND_EXT4_CHMOD => b"ext4_chmod",
         WITNESS_KIND_LINUX_GAP => b"linux_gap",
+        WITNESS_KIND_WRITE_LOST => b"write_lost",
         _ => b"unknown",
     }
 }
@@ -6700,14 +6891,30 @@ pub struct NativeLoadedIo<'a, 'c, 'n, 'd> {
 }
 
 impl<'d> NativeLoadedIo<'_, '_, '_, 'd> {
-    /// The disk and where the audit log is on it.
-    fn audit(&mut self) -> Result<(&mut (dyn Disk + 'd), &mut AuditArea), &'static str> {
+    /// The disk and its data partition.
+    fn data(&mut self) -> Result<(&mut (dyn Disk + 'd), &mut DataArea), &'static str> {
         let disk = self.disk.as_deref_mut();
-        let area = self
-            .data_partition
-            .as_mut()
-            .and_then(|data| data.audit.as_mut());
-        disk.zip(area).ok_or("no_dev")
+        disk.zip(self.data_partition.as_mut()).ok_or("no_dev")
+    }
+
+    /// Run the operation that `op` makes from the first sector and the size
+    /// of the data partition.
+    fn on_data<O: DiskBackendOp>(
+        &mut self,
+        op: impl FnOnce(u64, u64) -> O,
+    ) -> Result<O::Output, &'static str> {
+        let (disk, area) = self.data()?;
+        let op = op(area.first_lba, area.blocks);
+        with_disk_backend(disk, DISK_POLLS, &mut area.cache, op)
+    }
+
+    /// The disk, where the audit log is on it, and what is known of the disk.
+    #[allow(clippy::type_complexity)]
+    fn audit(
+        &mut self,
+    ) -> Result<(&mut (dyn Disk + 'd), &mut AuditArea, &mut BlockCache), &'static str> {
+        let (disk, DataArea { audit, cache, .. }) = self.data()?;
+        Ok((disk, audit.as_mut().ok_or("no_dev")?, cache))
     }
 
     #[inline(never)]
@@ -6754,7 +6961,12 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         else {
             return Err("not_trial");
         };
-        let credit = with_disk_backend(disk, DISK_POLLS, TrialCreditOp { ctx, selection })?;
+        let mut unknown = BlockCache::default();
+        let cache = match self.data_partition.as_mut() {
+            Some(data) => &mut data.cache,
+            None => &mut unknown,
+        };
+        let credit = with_disk_backend(disk, DISK_POLLS, cache, TrialCreditOp { ctx, selection })?;
         self.trial_commit = None;
         if let Some(summary) = self.slot.as_mut() {
             summary.slot = credit.slot;
@@ -7003,83 +7215,40 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     fn blk_info(&self) -> Option<(u64, u64)> {
-        if self.disk.is_some() {
-            self.data_partition
-                .map(|data| (data.first_lba, data.blocks))
-        } else {
-            None
-        }
+        let data = self.data_partition.as_ref()?;
+        self.disk.is_some().then_some((data.first_lba, data.blocks))
     }
 
     #[inline(never)]
     fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        user_blk_write_on_disk(disk, first_lba, blocks, rel_sector, data, DISK_POLLS)
+        let (disk, area) = self.data()?;
+        user_blk_write_on_disk(disk, area, rel_sector, data, DISK_POLLS)
     }
 
     #[inline(never)]
     fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        user_blk_read_on_disk(disk, first_lba, blocks, rel_sector, out, DISK_POLLS)
+        let (disk, area) = self.data()?;
+        user_blk_read_on_disk(disk, area, rel_sector, out, DISK_POLLS)
     }
 
     #[inline(never)]
     fn ext4_available(&mut self) -> Result<Ext4Access, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
+        if self.data().is_err() {
             return Ok(Ext4Access::None);
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Ok(Ext4Access::None);
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4ProbeOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-            },
-        )
+        }
+        self.on_data(|data_first_lba, data_blocks| Ext4ProbeOp {
+            data_first_lba,
+            data_blocks,
+        })
     }
 
     #[inline(never)]
     fn ext4_stat(&mut self, rel_path: &str) -> Result<Ext4Stat, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4StatOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                rel_path,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4StatOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+        })
     }
 
     #[inline(never)]
@@ -7089,70 +7258,31 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         index: usize,
         out: &mut [u8],
     ) -> Result<bool, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4DirBlockOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                place: (ino, index),
-                out,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4DirBlockOp {
+            data_first_lba,
+            data_blocks,
+            place: (ino, index),
+            out,
+        })
     }
 
     #[inline(never)]
     fn ext4_read_file(&mut self, name: &str, out: &mut [u8]) -> Result<usize, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4ReadOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                name,
-                out,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4ReadOp {
+            data_first_lba,
+            data_blocks,
+            name,
+            out,
+        })
     }
 
     #[inline(never)]
     fn ext4_open_file(&mut self, name: &str) -> Result<Ext4File, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4OpenOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                name,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4OpenOp {
+            data_first_lba,
+            data_blocks,
+            name,
+        })
     }
 
     #[inline(never)]
@@ -7162,67 +7292,34 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         index: u32,
         out: &mut [u8],
     ) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4ReadBlocksOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                file,
-                index,
-                out,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4ReadBlocksOp {
+            data_first_lba,
+            data_blocks,
+            file,
+            index,
+            out,
+        })
     }
 
     #[inline(never)]
     fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-        let (Some(disk), Some(area)) = (self.disk.as_deref_mut(), self.data_partition) else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4SetModeOp {
-                data_first_lba: area.first_lba,
-                data_blocks: area.blocks,
-                rel_path,
-                mode,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4SetModeOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            mode,
+        })
     }
 
     #[inline(never)]
     fn ext4_write_file(&mut self, name: &str, mode: u16, data: &[u8]) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4WriteSyncOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                name,
-                mode,
-                data,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4WriteSyncOp {
+            data_first_lba,
+            data_blocks,
+            name,
+            mode,
+            data,
+        })
     }
 
     #[inline(never)]
@@ -7232,95 +7329,43 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         ino: u32,
         change: Ext4Change<'_>,
     ) -> Result<Ext4File, &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4ChangeOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                name,
-                ino,
-                change,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4ChangeOp {
+            data_first_lba,
+            data_blocks,
+            name,
+            ino,
+            change,
+        })
     }
 
     #[inline(never)]
     fn ext4_make_dir(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4MkdirOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                rel_path,
-                mode,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4MkdirOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            mode,
+        })
     }
 
     #[inline(never)]
     fn ext4_unlink(&mut self, rel_path: &str, remove_dir: bool) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4UnlinkOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                rel_path,
-                remove_dir,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4UnlinkOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            remove_dir,
+        })
     }
 
     #[inline(never)]
     fn ext4_rename(&mut self, old_rel: &str, new_rel: &str) -> Result<(), &'static str> {
-        let Some(disk) = self.disk.as_deref_mut() else {
-            return Err("no_dev");
-        };
-        let Some(DataArea {
-            first_lba, blocks, ..
-        }) = self.data_partition
-        else {
-            return Err("no_dev");
-        };
-        with_disk_backend(
-            disk,
-            DISK_POLLS,
-            Ext4RenameOp {
-                data_first_lba: first_lba,
-                data_blocks: blocks,
-                old_rel,
-                new_rel,
-            },
-        )
+        self.on_data(|data_first_lba, data_blocks| Ext4RenameOp {
+            data_first_lba,
+            data_blocks,
+            old_rel,
+            new_rel,
+        })
     }
 
     #[inline(never)]
@@ -7331,7 +7376,7 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         outcome: u8,
         target: &str,
     ) -> Result<WitnessSummary, &'static str> {
-        let (disk, area) = self.audit()?;
+        let (disk, area, cache) = self.audit()?;
         let op = WitnessAppendOp {
             area: *area,
             kind,
@@ -7341,20 +7386,20 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
         };
         // After a failure the disk says what the log is, not this.
         area.known = None;
-        let newest = with_disk_backend(disk, DISK_POLLS, op)?;
+        let newest = with_disk_backend(disk, DISK_POLLS, cache, op)?;
         area.known = Some(newest);
         Ok(newest)
     }
 
     #[inline(never)]
     fn witness_read(&mut self, out: &mut [u8]) -> Result<(WitnessSummary, usize), &'static str> {
-        let (disk, area) = self.audit()?;
+        let (disk, area, cache) = self.audit()?;
         if let (Some(known), true) = (area.known, out.is_empty()) {
             return Ok((known, 0));
         }
         let op = WitnessReadOp { area: *area, out };
         area.known = None;
-        let (newest, used) = with_disk_backend(disk, DISK_POLLS, op)?;
+        let (newest, used) = with_disk_backend(disk, DISK_POLLS, cache, op)?;
         area.known = Some(newest);
         Ok((newest, used))
     }
@@ -10530,14 +10575,15 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             ECONNRESET as LINUX_ECONNRESET, EDESTADDRREQ as LINUX_EDESTADDRREQ,
             EEXIST as LINUX_EEXIST, EFAULT as LINUX_EFAULT, EFBIG as LINUX_EFBIG,
             EINVAL as LINUX_EINVAL, EIO as LINUX_EIO, EISCONN as LINUX_EISCONN,
-            EISDIR as LINUX_EISDIR, EMFILE as LINUX_EMFILE, EMSGSIZE as LINUX_EMSGSIZE,
-            ENFILE as LINUX_ENFILE, ENOENT as LINUX_ENOENT, ENOEXEC as LINUX_ENOEXEC,
-            ENOMEM as LINUX_ENOMEM, ENOSPC as LINUX_ENOSPC, ENOSYS as LINUX_ENOSYS,
-            ENOTCONN as LINUX_ENOTCONN, ENOTDIR as LINUX_ENOTDIR, ENOTEMPTY as LINUX_ENOTEMPTY,
-            ENOTSOCK as LINUX_ENOTSOCK, ENOTTY as LINUX_ENOTTY, ENXIO as LINUX_ENXIO,
-            EOPNOTSUPP as LINUX_EOPNOTSUPP, EPERM as LINUX_EPERM, EPIPE as LINUX_EPIPE,
-            EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT, ERANGE as LINUX_ERANGE, EROFS as LINUX_EROFS,
-            ESPIPE as LINUX_ESPIPE, ETIMEDOUT as LINUX_ETIMEDOUT,
+            EISDIR as LINUX_EISDIR, ELOOP as LINUX_ELOOP, EMFILE as LINUX_EMFILE,
+            EMSGSIZE as LINUX_EMSGSIZE, ENFILE as LINUX_ENFILE, ENOENT as LINUX_ENOENT,
+            ENOEXEC as LINUX_ENOEXEC, ENOMEM as LINUX_ENOMEM, ENOPROTOOPT as LINUX_ENOPROTOOPT,
+            ENOSPC as LINUX_ENOSPC, ENOSYS as LINUX_ENOSYS, ENOTCONN as LINUX_ENOTCONN,
+            ENOTDIR as LINUX_ENOTDIR, ENOTEMPTY as LINUX_ENOTEMPTY, ENOTSOCK as LINUX_ENOTSOCK,
+            ENOTTY as LINUX_ENOTTY, ENXIO as LINUX_ENXIO, EOPNOTSUPP as LINUX_EOPNOTSUPP,
+            EPERM as LINUX_EPERM, EPIPE as LINUX_EPIPE, EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT,
+            ERANGE as LINUX_ERANGE, EROFS as LINUX_EROFS, ESPIPE as LINUX_ESPIPE,
+            ETIMEDOUT as LINUX_ETIMEDOUT, EXDEV as LINUX_EXDEV,
         },
         eventfd::EFD_SEMAPHORE as LINUX_EFD_SEMAPHORE,
         fcntl::{
@@ -10570,9 +10616,13 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         msg::MSG_DONTWAIT as LINUX_MSG_DONTWAIT,
         open::{
             O_ACCMODE as LINUX_O_ACCMODE, O_APPEND as LINUX_O_APPEND, O_CLOEXEC as LINUX_O_CLOEXEC,
-            O_CREAT as LINUX_O_CREAT, O_EXCL as LINUX_O_EXCL, O_NONBLOCK as LINUX_O_NONBLOCK,
-            O_RDWR as LINUX_O_RDWR, O_TRUNC as LINUX_O_TRUNC, O_WRONLY as LINUX_O_WRONLY,
+            O_CREAT as LINUX_O_CREAT, O_DSYNC as LINUX_O_DSYNC, O_EXCL as LINUX_O_EXCL,
+            O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY,
+            O_NONBLOCK as LINUX_O_NONBLOCK, O_PATH as LINUX_O_PATH, O_RDWR as LINUX_O_RDWR,
+            O_TRUNC as LINUX_O_TRUNC, O_WRONLY as LINUX_O_WRONLY,
         },
+        // More than one bit: `O_DSYNC` is in it.
+        open_whole::O_SYNC as LINUX_O_SYNC,
         poll::{
             POLLERR as LINUX_POLLERR, POLLHUP as LINUX_POLLHUP, POLLIN as LINUX_POLLIN,
             POLLNVAL as LINUX_POLLNVAL, POLLOUT as LINUX_POLLOUT,
@@ -10600,6 +10650,12 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             SOCK_DGRAM as LINUX_SOCK_DGRAM, SOCK_SEQPACKET as LINUX_SOCK_SEQPACKET,
             SOCK_STREAM as LINUX_SOCK_STREAM,
         },
+        sockopt::{
+            SO_ERROR as LINUX_SO_ERROR, SO_REUSEADDR as LINUX_SO_REUSEADDR,
+            SO_TYPE as LINUX_SO_TYPE,
+        },
+        sockopt_level::{IPPROTO_TCP as LINUX_IPPROTO_TCP, SOL_SOCKET as LINUX_SOL_SOCKET},
+        tcpopt::TCP_NODELAY as LINUX_TCP_NODELAY,
         timer_flag::TIMER_ABSTIME as LINUX_TIMER_ABSTIME,
         timerfd_flag::TFD_TIMER_ABSTIME as LINUX_TFD_TIMER_ABSTIME,
         wait::{
@@ -10626,8 +10682,8 @@ const WARDEN_BROKER_NET_ANY: u64 = 1;
 const WARDEN_BROKER_FS: u64 = 2;
 const WARDEN_BROKER_DENIED: u64 = 0xDEAD_0001;
 const WARDEN_BROKER_NET_PORT_BASE: u64 = 0x10_0000;
+/// How often a program may send to the network if the signed `/etc/os-release` does not say.
 const WARDEN_DEFAULT_NET_USES: u64 = 32;
-const WARDEN_DEFAULT_FS_USES: u64 = 64;
 const LABEL_PROC_NODE: u64 = 1;
 const LABEL_SINK_NET: u64 = 1;
 const LABEL_SINK_FS_PROTECTED: u64 = 2;
@@ -10659,12 +10715,19 @@ struct KernelWarden {
     label_allows: u64,
     label_denies: u64,
     next_op_seq: u64,
+    /// The signed `/etc/os-release` says how many file changes a program may make.
+    fs_limited: bool,
     net_ports: [u16; 8],
     net_ports_len: usize,
     control_admin_refused: bool,
     denied_count: u64,
     audit_degraded_denies: u64,
     last_dispatch_hash: [u8; 8],
+}
+
+/// A limit that the signed `/etc/os-release` sets. One that is no number allows nothing.
+fn signed_limit(raw: &[u8]) -> u64 {
+    parse_u64_ascii(raw).unwrap_or(0)
 }
 
 fn copy_label_prefix(raw: &[u8], dst: &mut [u8; 32]) -> usize {
@@ -10704,7 +10767,7 @@ impl KernelWarden {
         let mut net_ports = [0u16; 8];
         let mut net_ports_len = 0usize;
         let mut net_uses = WARDEN_DEFAULT_NET_USES;
-        let mut fs_uses = WARDEN_DEFAULT_FS_USES;
+        let mut fs_uses = None;
         let mut secret_prefix = [0u8; 32];
         let mut secret_prefix_len = copy_label_prefix(b"secret/", &mut secret_prefix);
         let mut protected_prefix = [0u8; 32];
@@ -10725,16 +10788,10 @@ impl KernelWarden {
                         net_ports_len += 1;
                     }
                 }
-            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_USES=")
-                && let Some(v) = parse_u64_ascii(rest)
-                && v > 0
-            {
-                net_uses = v;
-            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_FS_USES=")
-                && let Some(v) = parse_u64_ascii(rest)
-                && v > 0
-            {
-                fs_uses = v;
+            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_USES=") {
+                net_uses = signed_limit(rest);
+            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_FS_USES=") {
+                fs_uses = Some(signed_limit(rest));
             } else if let Some(rest) = line.strip_prefix(b"FOS_LABEL_SECRET_PREFIX=")
                 && !rest.is_empty()
             {
@@ -10818,22 +10875,25 @@ impl KernelWarden {
                 .map_err(|_| "reason=loaded_memory")?;
         }
 
-        let fs_max_bytes = fs_uses
-            .saturating_mul(EXT4_MAX_FILE_BYTES as u64)
-            .max(262_144);
-        engine
-            .register_standing_grant(
-                make_grant(
-                    200,
-                    EffectFamily::FsPromote,
-                    WARDEN_BROKER_FS,
-                    CAT_PUBLIC | CAT_SECRET_CRED,
-                    fs_uses,
-                    fs_max_bytes,
-                ),
-                budget,
-            )
-            .map_err(|_| "reason=loaded_memory")?;
+        // See `authorize_fs_promote`: without a signed limit no grant is needed.
+        if let Some(fs_uses) = fs_uses {
+            let fs_max_bytes = fs_uses
+                .saturating_mul(EXT4_MAX_FILE_BYTES as u64)
+                .max(262_144);
+            engine
+                .register_standing_grant(
+                    make_grant(
+                        200,
+                        EffectFamily::FsPromote,
+                        WARDEN_BROKER_FS,
+                        CAT_PUBLIC | CAT_SECRET_CRED,
+                        fs_uses,
+                        fs_max_bytes,
+                    ),
+                    budget,
+                )
+                .map_err(|_| "reason=loaded_memory")?;
+        }
 
         // `SEC.04 G1` (`FOS-INV-12`): live `(C, I, T)` lattice + sink policy table.
         let mut labels = LabelPolicyEngine::new(1);
@@ -10899,6 +10959,7 @@ impl KernelWarden {
             label_allows: 0,
             label_denies: 0,
             next_op_seq: 1,
+            fs_limited: fs_uses.is_some(),
             net_ports,
             net_ports_len,
             control_admin_refused,
@@ -10934,7 +10995,16 @@ impl KernelWarden {
             && (rel_matches_prefix(rel.as_bytes(), pre) || rel_matches_prefix(pre, rel.as_bytes()))
     }
 
+    /// Drop what the engines still keep of earlier effects that are settled, so
+    /// that a program can go on for as long as it likes. Their counts stay, and
+    /// the log on the disk has the records. `next_op_key` never repeats a key.
+    fn forget_settled(&mut self) {
+        self.engine.retire_settled(&mut self.receiver);
+        self.labels.clear_audit_log();
+    }
+
     fn may_write_fs(&mut self, rel: &str, budget: &mut AllocBudget) -> bool {
+        self.forget_settled();
         let sink_id = if self.is_protected_rel(rel) {
             LABEL_SINK_FS_PROTECTED
         } else {
@@ -10962,6 +11032,7 @@ impl KernelWarden {
 
     #[inline(never)]
     fn record_secret_read(&mut self, budget: &mut AllocBudget) -> bool {
+        self.forget_settled();
         matches!(
             self.labels.private_read_and_propagate(
                 LABEL_PROC_NODE,
@@ -10974,6 +11045,7 @@ impl KernelWarden {
 
     #[inline(never)]
     fn record_net_read(&mut self, budget: &mut AllocBudget) -> bool {
+        self.forget_settled();
         matches!(
             self.labels.private_read_and_propagate(
                 LABEL_PROC_NODE,
@@ -11004,6 +11076,7 @@ impl KernelWarden {
 
     /// Whether what the program has read lets it send `payload` out.
     fn may_send(&mut self, payload: &[u8], budget: &mut AllocBudget) -> bool {
+        self.forget_settled();
         let digest = fos_nucleus_region::bootfs::blake3_hash(payload);
         let mut artifact = [0u8; 8];
         artifact.copy_from_slice(&digest[..8]);
@@ -11033,6 +11106,7 @@ impl KernelWarden {
         audit_degraded: bool,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64, u64), WardenError> {
+        self.forget_settled();
         let (seq, op_key) = self.next_op_key(b'N');
         let ip_ok = ip == LAB_GATEWAY || (ip == QEMU_DNS_IP && port == 53);
         let broker_id = if !ip_ok {
@@ -11152,6 +11226,12 @@ impl KernelWarden {
         }
     }
 
+    /// May the program change `path` in its own volume? No other region can
+    /// reach that volume, so the change is R1 (C11): it needs no grant and is not
+    /// counted against one, and what bounds it is the size of the volume. It
+    /// still has to pass the labels, and leaves a decision, a permit, an intent
+    /// and a receipt. If the signed `/etc/os-release` sets `FOS_WARDEN_FS_USES`,
+    /// changes are R2 and each takes one use of that grant.
     #[inline(never)]
     fn authorize_fs_promote(
         &mut self,
@@ -11161,6 +11241,7 @@ impl KernelWarden {
         audit_degraded: bool,
         budget: &mut AllocBudget,
     ) -> Result<(u64, u64, u64), WardenError> {
+        self.forget_settled();
         let (seq, op_key) = self.next_op_key(b'F');
         let path_hash_full = fos_nucleus_region::bootfs::blake3_hash(path.as_bytes());
         let display_path_hash = u64::from_le_bytes([
@@ -11193,7 +11274,11 @@ impl KernelWarden {
         let proposal = EffectProposal {
             identity: EffectIdentity {
                 family: EffectFamily::FsPromote,
-                class: EffectClass::R2,
+                class: if self.fs_limited {
+                    EffectClass::R2
+                } else {
+                    EffectClass::R1
+                },
                 session_principal: 1,
                 session_id: self.pid,
                 zone_id: 1,
@@ -11232,10 +11317,15 @@ impl KernelWarden {
             },
         };
         self.engine.observe_audit_degraded(audit_degraded);
-        match self
-            .engine
-            .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
-        {
+        // The engine would let an R1 effect go on without a working audit log.
+        // Each change here has to leave a record, so there is none without one.
+        let reserved = if audit_degraded {
+            Err(WardenError::AuditDegraded)
+        } else {
+            self.engine
+                .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
+        };
+        match reserved {
             Ok(RetryResolution::FreshReservation {
                 permit_id,
                 intent_id,
@@ -11314,6 +11404,9 @@ impl KernelWarden {
         Ok(tmp)
     }
 
+    /// Spend the permit and write the receipt. If the effect did not come out
+    /// clean, nothing can ask later how much of it was done, so the receipt says
+    /// that this stays unknown. The program has the error.
     #[inline(never)]
     fn commit_effect(
         &mut self,
@@ -11323,11 +11416,12 @@ impl KernelWarden {
         succeeded: bool,
         budget: &mut AllocBudget,
     ) {
+        let now = self.next_op_seq.saturating_mul(1_000);
         if self.engine.witness_sync_intent(intent_id).is_ok()
             && let Ok(receipt) = self.engine.broker_dispatch(
                 permit_id,
                 broker_id,
-                self.next_op_seq.saturating_mul(1_000),
+                now,
                 !succeeded,
                 0,
                 &mut self.receiver,
@@ -11336,6 +11430,14 @@ impl KernelWarden {
         {
             self.last_dispatch_hash
                 .copy_from_slice(&receipt.result_digest[..8]);
+            if !succeeded {
+                let _ = self.engine.resolve_unknown_receipt(
+                    intent_id,
+                    ReceiptOutcome::IrrecoverablyUnknown,
+                    now,
+                    budget,
+                );
+            }
         }
     }
 
@@ -11359,19 +11461,20 @@ impl KernelWarden {
                 }
             }
         }
+        let totals = self.engine.totals();
         let mut bs = BoundedSlice::new(&mut tmp);
         bs.push_bytes(b"mediation=enforce\npolicy_epoch=1\ncontrol_admin_refused=");
         bs.push_u64(u64::from(self.control_admin_refused));
         bs.push_bytes(b"\ndecisions=");
-        bs.push_u64(self.engine.decisions().len() as u64);
+        bs.push_u64(totals.decisions);
         bs.push_bytes(b"\npermits=");
-        bs.push_u64(self.engine.permits().len() as u64);
+        bs.push_u64(totals.permits);
         bs.push_bytes(b"\nintents=");
-        bs.push_u64(self.engine.intents().len() as u64);
+        bs.push_u64(totals.intents);
         bs.push_bytes(b"\nreceipts=");
-        bs.push_u64(self.engine.receipts().len() as u64);
+        bs.push_u64(totals.receipts);
         bs.push_bytes(b"\nobserved=");
-        bs.push_u64(self.receiver.dispatches().len() as u64);
+        bs.push_u64(self.receiver.total());
         bs.push_bytes(b"\ndenied=");
         bs.push_u64(self.denied_count);
         bs.push_bytes(b"\nnet_ports=");
@@ -11388,7 +11491,11 @@ impl KernelWarden {
         bs.push_bytes(b"\nnet_uses_remaining=");
         bs.push_u64(net_rem);
         bs.push_bytes(b"\nfs_uses_remaining=");
-        bs.push_u64(fs_rem);
+        if self.fs_limited {
+            bs.push_u64(fs_rem);
+        } else {
+            bs.push_bytes(b"unlimited");
+        }
         bs.push_bytes(b"\nlast_dispatch=");
         bs.push_hex(&self.last_dispatch_hash);
         bs.push_bytes(b"\naudit_degraded=");
@@ -11417,6 +11524,24 @@ fn supported_landlock_fs_mask() -> u64 {
         | LINUX_LANDLOCK_ACCESS_FS_TRUNCATE
 }
 
+/// The rights to make, remove and move a name, which are those of the directory that it is in.
+fn landlock_name_rights() -> u64 {
+    LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
+        | LINUX_LANDLOCK_ACCESS_FS_REFER
+}
+
+/// The rights that a file can have.
+fn landlock_file_rights() -> u64 {
+    LINUX_LANDLOCK_ACCESS_FS_EXECUTE
+        | LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_READ_FILE
+        | LINUX_LANDLOCK_ACCESS_FS_TRUNCATE
+}
+
+/// One rule set. A rule is for a directory: when that is renamed or removed, so is its path here.
 #[derive(Clone, Copy)]
 struct KernelLandlockLayer {
     handled_fs: u64,
@@ -11491,10 +11616,8 @@ impl KernelLandlockLayer {
         Ok(())
     }
 
-    fn allows_path(&self, norm: &[u8], needed: u64) -> bool {
-        if !self.restrict_fs {
-            return true;
-        }
+    /// What the rules for `norm` and the directories above it grant.
+    fn granted(&self, norm: &[u8]) -> u64 {
         let mut granted = 0u64;
         for i in 0..usize::from(self.path_count) {
             let pre = &self.paths[i][..usize::from(self.path_lens[i])];
@@ -11505,11 +11628,34 @@ impl KernelLandlockLayer {
                 granted |= self.path_access[i];
             }
         }
-        if granted == 0 {
-            return false;
+        granted
+    }
+
+    fn allows_path(&self, norm: &[u8], needed: u64) -> bool {
+        needed & self.handled_fs & !self.granted(norm) == 0
+    }
+
+    /// Whether something, a directory if `dir`, may go from the directory `old` to the directory
+    /// `new`. Both need `REFER`, which a rule set refuses even if it does not handle it. And what
+    /// moves may get no right by that.
+    fn allows_move(&self, old: &[u8], new: &[u8], dir: bool) -> bool {
+        let (old, new) = (self.granted(old), self.granted(new));
+        let gains = new & !old & if dir { !0 } else { landlock_file_rights() };
+        !self.restrict_fs || (old & new & LINUX_LANDLOCK_ACCESS_FS_REFER != 0 && gains == 0)
+    }
+
+    /// Let the rules follow what `old` named, which is now `new`, or is gone.
+    fn follow_name(&mut self, old: &str, new: Option<&str>) {
+        let mut kept = 0;
+        for i in 0..usize::from(self.path_count) {
+            let (mut path, mut len) = (self.paths[i], self.path_lens[i]);
+            if linux_follow_path(&mut path, &mut len, old, new) {
+                (self.paths[kept], self.path_lens[kept]) = (path, len);
+                self.path_access[kept] = self.path_access[i];
+                kept += 1;
+            }
         }
-        let required = needed & self.handled_fs;
-        (granted & required) == required
+        self.path_count = kept as u8;
     }
 
     fn allows_bind(&self, port: u16) -> bool {
@@ -11568,8 +11714,23 @@ impl KernelSandbox {
         }
     }
 
+    /// Whether a rule set for paths binds a process.
+    fn confines_paths(&self, binds: SandboxBinds) -> bool {
+        bound(&self.landlock_layers, binds.layers).any(|l| l.restrict_fs)
+    }
+
+    /// `needed` for `norm`, the rights for its name in the directory above.
     fn allows_path(&self, binds: SandboxBinds, norm: &[u8], needed: u64) -> bool {
-        bound(&self.landlock_layers, binds.layers).all(|l| l.allows_path(norm, needed))
+        let name = needed & landlock_name_rights();
+        let above = directory_above(norm);
+        bound(&self.landlock_layers, binds.layers)
+            .all(|l| l.allows_path(norm, needed & !name) && l.allows_path(above, name))
+    }
+
+    fn allows_move(&self, binds: SandboxBinds, old: &[u8], new: &[u8], dir: bool) -> bool {
+        let (old, new) = (directory_above(old), directory_above(new));
+        old == new
+            || bound(&self.landlock_layers, binds.layers).all(|l| l.allows_move(old, new, dir))
     }
 
     fn allows_bind(&self, binds: SandboxBinds, port: u16) -> bool {
@@ -11809,6 +11970,8 @@ fn parse_witness_kind_code(name: &[u8]) -> u16 {
         b"mcp_call" => WITNESS_KIND_MCP_CALL,
         b"atlas_query" => WITNESS_KIND_ATLAS_QUERY,
         b"ext4_chmod" => WITNESS_KIND_EXT4_CHMOD,
+        b"linux_gap" => WITNESS_KIND_LINUX_GAP,
+        b"write_lost" => WITNESS_KIND_WRITE_LOST,
         _ => 0,
     }
 }
@@ -12128,8 +12291,6 @@ enum LinuxFd {
         pos: usize,
         readable: bool,
         writable: bool,
-        /// Every write goes to the end of the file (`O_APPEND`).
-        append: bool,
     },
     PipeRead(usize),
     PipeWrite(usize),
@@ -12356,6 +12517,13 @@ struct LinuxProcState {
     files: [Option<OpenFile>; BOOT_MAX_FDS],
     /// The open files that never make a call wait, one bit each.
     nonblock: u16,
+    /// What each open file keeps of the flags that `open` got, without
+    /// [`OPEN_NOT_KEPT`]. With `O_APPEND`, every write goes to the end of the
+    /// file.
+    kept: [u32; BOOT_MAX_FDS],
+    /// The options that are on for each socket: [`SOCKET_REUSE`] and
+    /// [`SOCKET_NO_DELAY`].
+    options: [u8; BOOT_MAX_FDS],
     pipes: [Option<LinuxPipe>; BOOT_MAX_PIPES],
     epolls: [Option<LinuxEpollTable>; BOOT_MAX_EPOLLS],
 }
@@ -12376,6 +12544,8 @@ impl LinuxProcState {
         let slot = slot.ok_or(-LINUX_ENFILE)?;
         self.fds[slot] = Some(file);
         self.nonblock &= !(1 << slot);
+        self.kept[slot] = 0;
+        self.options[slot] = 0;
         self.task.numbers[number] = Some(slot as u8);
         Ok(number)
     }
@@ -12395,16 +12565,16 @@ impl LinuxProcState {
             pos: 0,
             readable: access == 0 || access == LINUX_O_RDWR,
             writable,
-            append: flags & LINUX_O_APPEND != 0,
         });
         match opened {
             Ok(number) => {
+                // Linux empties a file whatever access it was opened for.
                 if flags & LINUX_O_TRUNC != 0
-                    && writable
                     && let Some(Some(file)) = self.files.get_mut(file)
                 {
                     let buf = Vec::new();
-                    file.body = FileBody::Whole { buf, dirty: true };
+                    let owed = Owed::Bytes;
+                    file.body = FileBody::Whole { buf, owed };
                 }
                 number as i64
             }
@@ -12421,14 +12591,25 @@ impl LinuxProcState {
             return -LINUX_ENFILE;
         };
         self.files[file] = Some(new);
-        self.open_file(file, flags)
+        let opened = self.open_file(file, flags);
+        if opened < 0 {
+            self.files[file] = None;
+        }
+        opened
     }
 
-    /// Let go of `files[file]` once nobody has it open.
-    fn forget_unused(&mut self, file: usize) {
+    /// Whether anybody has `files[file]` open.
+    fn is_open(&self, file: usize) -> bool {
         let mut fds = self.fds.iter().flatten();
-        if !fds.any(|fd| matches!(fd, LinuxFd::Ext4 { file: of, .. } if *of == file))
+        fds.any(|fd| matches!(fd, LinuxFd::Ext4 { file: of, .. } if *of == file))
+    }
+
+    /// Let go of `files[file]` once nobody has it open. One that still owes
+    /// the disk something stays: only [`linux_lose_file`] drops that.
+    fn forget_unused(&mut self, file: usize) {
+        if !self.is_open(file)
             && let Some(slot) = self.files.get_mut(file)
+            && !matches!(slot, Some(file) if file.owes())
         {
             *slot = None;
         }
@@ -12452,6 +12633,13 @@ impl LinuxProcState {
         let parked = self.parked.iter().map(|parked| &parked.task);
         let mut tasks = core::iter::once(&self.task).chain(parked);
         tasks.any(|task| task.numbers.contains(&Some(file as u8)))
+    }
+
+    /// The open file that `fd` names, unless it was opened with `O_PATH`: then
+    /// most calls take it for one that is not open.
+    fn usable_file_of(&self, fd: u64) -> Option<usize> {
+        let usable = |file: &usize| u64::from(self.kept[*file]) & LINUX_O_PATH == 0;
+        self.file_of(fd).filter(usable)
     }
 
     /// The open file that descriptor `fd` names. The ABI's `fd` is 32 bits.
@@ -12770,6 +12958,8 @@ fn alloc_linux_proc_state(
         fds,
         files: [const { None }; BOOT_MAX_FDS],
         nonblock: 0,
+        kept: [0; BOOT_MAX_FDS],
+        options: [0; BOOT_MAX_FDS],
         pipes,
         epolls,
     });
@@ -13018,6 +13208,17 @@ fn linux_landlock_check_path<I: LoadedIo>(
     {
         return Ok(());
     }
+    Err(linux_landlock_deny(proc, services, norm, LINUX_EACCES))
+}
+
+/// Record that a Landlock policy refuses something about `norm`. What the call returns.
+#[inline(never)]
+fn linux_landlock_deny<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    norm: &str,
+    errno: i64,
+) -> i64 {
     proc.sandbox.landlock_denies += 1;
     let mut tbuf = [0u8; 80];
     let mut bs = BoundedSlice::new(&mut tbuf);
@@ -13028,10 +13229,115 @@ fn linux_landlock_check_path<I: LoadedIo>(
         services,
         WITNESS_KIND_POLICY_DENY,
         WITNESS_DECISION_DENY,
-        LINUX_EACCES as u8,
+        errno as u8,
         target,
-    )?;
-    Err(-LINUX_EACCES)
+    )
+    .err()
+    .unwrap_or(-errno)
+}
+
+/// The directory that the path `norm` is in.
+fn directory_above(norm: &[u8]) -> &[u8] {
+    let end = norm.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
+    &norm[..end]
+}
+
+fn is_directory(stat: &Ext4Stat) -> bool {
+    stat.mode & 0xF000 == 0x4000
+}
+
+/// What `norm` names, or `None` if it is a free name in a directory. Landlock has its say after
+/// this: a path that cannot be followed fails as it does without a policy.
+#[inline(never)]
+fn linux_landlock_finds<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    norm: &str,
+    budget: &mut AllocBudget,
+) -> Result<Option<Ext4Stat>, i64> {
+    match linux_resolve_stat(proc, services.as_deref_mut(), norm, budget) {
+        Ok(stat) => return Ok(Some(stat)),
+        Err(errno) if errno != -LINUX_ENOENT => return Err(errno),
+        Err(_) => {}
+    }
+    let above = core::str::from_utf8(directory_above(norm.as_bytes())).unwrap_or("");
+    if is_directory(&linux_resolve_stat(proc, services, above, budget)?) {
+        Ok(None)
+    } else {
+        Err(-LINUX_ENOTDIR)
+    }
+}
+
+/// Whether the policies of the process let it open `norm` with the access mode `acc`, and with
+/// `O_CREAT`, `O_TRUNC` and `O_DIRECTORY` if they are set. What the path names decides which
+/// rights that takes.
+#[inline(never)]
+fn linux_landlock_open<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    norm: &str,
+    acc: u64,
+    (creat, trunc, want_dir): (bool, bool, bool),
+    budget: &mut AllocBudget,
+) -> Result<(), i64> {
+    let found = linux_landlock_finds(proc, services.as_deref_mut(), norm, budget)?;
+    let right = |on: bool, right: u64| if on { right } else { 0 };
+    // The fourth access mode reads and writes nothing, and needs no right.
+    let reads = acc == 0 || acc == LINUX_O_RDWR;
+    let writes = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
+    let ll_access = match found {
+        Some(stat) if is_directory(&stat) => {
+            if acc != 0 || creat || trunc {
+                return Err(-LINUX_EISDIR);
+            }
+            LINUX_LANDLOCK_ACCESS_FS_READ_DIR
+        }
+        Some(_) if want_dir => return Err(-LINUX_ENOTDIR),
+        None if want_dir || !creat => return Err(-LINUX_ENOENT),
+        found => {
+            right(reads, LINUX_LANDLOCK_ACCESS_FS_READ_FILE)
+                | right(writes, LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE)
+                | match found {
+                    Some(_) => right(trunc, LINUX_LANDLOCK_ACCESS_FS_TRUNCATE),
+                    None => LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
+                }
+        }
+    };
+    linux_landlock_check_path(proc, services, norm, ll_access)
+}
+
+/// Whether the policies of the process let it rename `old` to `new`.
+#[inline(never)]
+fn linux_landlock_rename<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    (old, new): (&str, &str),
+    budget: &mut AllocBudget,
+) -> Result<(), i64> {
+    let moved = linux_landlock_finds(proc, services.as_deref_mut(), old, budget)?;
+    let dir = is_directory(&moved.ok_or(-LINUX_ENOENT)?);
+    let there = linux_landlock_finds(proc, services.as_deref_mut(), new, budget)?;
+    let remove = |dir: bool| {
+        if dir {
+            LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR
+        } else {
+            LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE
+        }
+    };
+    let make = if dir {
+        LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR
+    } else {
+        LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
+    };
+    let ll_access = remove(dir);
+    linux_landlock_check_path(proc, services.as_deref_mut(), old, ll_access)?;
+    let ll_access = make | there.map_or(0, |stat| remove(is_directory(&stat)));
+    linux_landlock_check_path(proc, services.as_deref_mut(), new, ll_access)?;
+    let (from, to) = (old.as_bytes(), new.as_bytes());
+    if proc.sandbox.allows_move(proc.task.binds, from, to, dir) {
+        return Ok(());
+    }
+    Err(linux_landlock_deny(proc, services, new, LINUX_EXDEV))
 }
 
 #[inline(never)]
@@ -13077,6 +13383,10 @@ enum LinuxGap {
     Path = 1,
     /// A directory laid out in a way that [`Ext4Dir`] refuses.
     DirLayout = 2,
+    /// A flag of `open` that this kernel does not honour.
+    OpenFlag = 4,
+    /// An option of a socket that it does not have.
+    SocketOption = 8,
 }
 
 /// The error `errno` for a call that ran into `gap` at `path`. The audit log
@@ -13338,6 +13648,19 @@ fn linux_open_again<'a>(
             path[..5].copy_from_slice(b"data/");
             path[5..len].copy_from_slice(name.as_bytes());
             return core::str::from_utf8(&path[..len]).map_err(|_| -LINUX_ENOENT);
+        }
+        (Some(LinuxFd::Dir { gone: true, .. }), _) => return Err(-LINUX_ENOENT),
+        (
+            Some(LinuxFd::Dir {
+                path: held,
+                path_len,
+                ..
+            }),
+            _,
+        ) => {
+            *path = *held;
+            let name = &path[..usize::from(*path_len)];
+            return core::str::from_utf8(name).map_err(|_| -LINUX_ENOENT);
         }
         // Linux opens the same terminal or pipe, whichever end this one is.
         (Some(LinuxFd::ConsoleIn | LinuxFd::Console), 0) => LinuxFd::ConsoleIn,
@@ -13723,13 +14046,162 @@ fn linux_open_dir<I: LoadedIo>(
     .map_or_else(|e| e, |f| f as i64)
 }
 
+/// The flags of `open` that `F_GETFL` does not report, or that have a place of
+/// their own.
+const OPEN_NOT_KEPT: u64 = LINUX_O_CREAT
+    | LINUX_O_EXCL
+    | LINUX_O_NOCTTY
+    | LINUX_O_TRUNC
+    | LINUX_O_NONBLOCK
+    | LINUX_O_CLOEXEC;
+
+/// The flags of `open` that have other bits on the other ISA.
+struct OpenBits {
+    directory: u64,
+    nofollow: u64,
+    largefile: u64,
+    /// More than one bit: `O_DIRECTORY` is in it.
+    tmpfile: u64,
+}
+
+impl OpenBits {
+    fn of(isa: TargetIsa) -> Self {
+        use linux_abi::{aarch64, x86_64};
+        match isa {
+            TargetIsa::X86_64 => Self {
+                directory: x86_64::open::O_DIRECTORY,
+                nofollow: x86_64::open::O_NOFOLLOW,
+                largefile: x86_64::open::O_LARGEFILE,
+                tmpfile: x86_64::open_whole::O_TMPFILE,
+            },
+            TargetIsa::Aarch64 => Self {
+                directory: aarch64::open::O_DIRECTORY,
+                nofollow: aarch64::open::O_NOFOLLOW,
+                largefile: aarch64::open::O_LARGEFILE,
+                tmpfile: aarch64::open_whole::O_TMPFILE,
+            },
+        }
+    }
+}
+
+/// The flags of an `open`, if this kernel does what each of them asks for. If
+/// not, the call fails as `open(2)` says for a file system without it, and the
+/// audit log gets a gap record (plan §14.12).
+#[inline(never)]
+fn linux_open_flags<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    bits: &OpenBits,
+    flags: u64,
+) -> Result<u64, i64> {
+    let flags = u64::from(flags as u32);
+    if flags & LINUX_O_PATH != 0 {
+        // `open(2)`: it ignores all others.
+        let with = LINUX_O_PATH | LINUX_O_CLOEXEC | bits.directory | bits.nofollow;
+        return Ok(flags & with);
+    }
+    // Nothing here has a time of last access or a controlling terminal, and
+    // every offset has 64 bits.
+    let honoured = LINUX_O_ACCMODE
+        | LINUX_O_CREAT
+        | LINUX_O_EXCL
+        | LINUX_O_NOCTTY
+        | LINUX_O_TRUNC
+        | LINUX_O_APPEND
+        | LINUX_O_NONBLOCK
+        | LINUX_O_SYNC
+        | LINUX_O_NOATIME
+        | LINUX_O_CLOEXEC
+        | bits.directory
+        | bits.nofollow
+        | bits.largefile;
+    let mut other = flags & !honoured;
+    if flags & LINUX_O_SYNC & !LINUX_O_DSYNC != 0 && flags & LINUX_O_DSYNC == 0 {
+        other |= flags & LINUX_O_SYNC;
+    }
+    if other == 0 {
+        // Linux does not make directories here, and refuses to be asked.
+        if flags & LINUX_O_CREAT != 0 && flags & bits.directory != 0 {
+            return Err(-LINUX_EINVAL);
+        }
+        return Ok(flags);
+    }
+    let errno = if flags & bits.tmpfile == bits.tmpfile {
+        -LINUX_EOPNOTSUPP
+    } else {
+        -LINUX_EINVAL
+    };
+    let mut text = [0; 16];
+    let mut bs = BoundedSlice::new(&mut text);
+    bs.push_bytes(b"open:0x");
+    bs.push_hex(&(other as u32).to_be_bytes());
+    let text = core::str::from_utf8(bs.as_slice()).unwrap_or("open");
+    Err(linux_gap(proc, services, LinuxGap::OpenFlag, errno, text))
+}
+
+/// What a write to the open file `fd` returns that took `wrote` bytes, or
+/// failed. If it was opened with `O_SYNC` or `O_DSYNC`, they are on the disk
+/// by then, or the call fails (`open(2)`).
+fn linux_wrote<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    fd: usize,
+    wrote: i64,
+    budget: &mut AllocBudget,
+) -> i64 {
+    let kept = proc.kept.get(fd).copied().unwrap_or(0);
+    if wrote > 0
+        && u64::from(kept) & LINUX_O_DSYNC != 0
+        && let Some(&Some(LinuxFd::Ext4 { file, .. })) = proc.fds.get(fd)
+    {
+        let synced = linux_sync_file(proc, services, file, budget);
+        if synced != 0 {
+            return synced;
+        }
+    }
+    wrote
+}
+
+/// `openat`, for every call that opens a path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn linux_open<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    isa: TargetIsa,
+    dirfd: u64,
+    path_va: u64,
+    (flags, mode): (u64, u64),
+    budget: &mut AllocBudget,
+) -> Result<i64, &'static str> {
+    let bits = OpenBits::of(isa);
+    let flags = match linux_open_flags(proc, services.as_deref_mut(), &bits, flags) {
+        Ok(flags) => flags,
+        Err(errno) => return Ok(errno),
+    };
+    let how = (flags, mode);
+    let opened = linux_openat(enter, proc, services, &bits, dirfd, path_va, how, budget)?;
+    if let Ok(number) = u64::try_from(opened)
+        && let Some(file) = proc.file_of(number)
+    {
+        // Linux always reports the first, but for a path alone.
+        let large = match flags & LINUX_O_PATH {
+            0 => bits.largefile,
+            _ => 0,
+        };
+        proc.kept[file] = ((flags | large) & !OPEN_NOT_KEPT) as u32;
+    }
+    Ok(opened)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn linux_openat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
-    isa: TargetIsa,
+    bits: &OpenBits,
     dirfd: u64,
     path_va: u64,
     (flags, mode): (u64, u64),
@@ -13768,52 +14240,30 @@ fn linux_openat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let acc = flags & LINUX_O_ACCMODE;
-    let readable = acc == 0 || acc == LINUX_O_RDWR;
+    let path_only = flags & LINUX_O_PATH != 0;
+    let readable = (acc == 0 || acc == LINUX_O_RDWR) && !path_only;
     let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
     let creat = (flags & LINUX_O_CREAT) != 0;
     let trunc = (flags & LINUX_O_TRUNC) != 0;
-    let o_directory = match isa {
-        TargetIsa::X86_64 => linux_abi::x86_64::open::O_DIRECTORY,
-        TargetIsa::Aarch64 => linux_abi::aarch64::open::O_DIRECTORY,
-    };
-    let want_dir = (flags & o_directory) != 0;
+    // What it needs permission for. `open(2)`: the fourth access mode needs
+    // both and gives neither.
+    let reads = readable || acc == LINUX_O_ACCMODE;
+    let writes = writable || acc == LINUX_O_ACCMODE || trunc;
+    let want_dir = flags & bits.directory != 0;
     let excl = creat && flags & LINUX_O_EXCL != 0;
-    let ll_access = if want_dir {
-        LINUX_LANDLOCK_ACCESS_FS_READ_DIR
-    } else {
-        (if readable {
-            LINUX_LANDLOCK_ACCESS_FS_READ_FILE
-        } else {
-            0
-        }) | (if writable {
-            LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
-        } else {
-            0
-        }) | (if creat {
-            LINUX_LANDLOCK_ACCESS_FS_MAKE_REG
-        } else {
-            0
-        }) | (if trunc {
-            LINUX_LANDLOCK_ACCESS_FS_TRUNCATE
-        } else {
-            0
-        })
-    };
-    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm, ll_access) {
-        return Ok(errno);
+    // Each path that names a descriptor is a symbolic link.
+    if linux_fd_of_path(norm).is_some() && flags & (bits.nofollow | LINUX_O_PATH) != 0 {
+        if !path_only {
+            return Ok(-LINUX_ELOOP);
+        }
+        let (gap, text) = (LinuxGap::OpenFlag, "open:O_PATH-link");
+        return Ok(linux_gap(proc, services, gap, -LINUX_EINVAL, text));
     }
     let mut named = [0u8; BOOT_MAX_NORM_PATH];
     let norm = match linux_fd_of_path(norm) {
         None => norm,
         Some(fd) => match linux_open_again(proc, fd, acc, (want_dir, excl), &mut named) {
-            Ok(path) => {
-                if let Err(errno) =
-                    linux_landlock_check_path(proc, services.as_deref_mut(), path, ll_access)
-                {
-                    return Ok(errno);
-                }
-                path
-            }
+            Ok(path) => path,
             Err(done) => return Ok(done),
         },
     };
@@ -13821,12 +14271,19 @@ fn linux_openat<I: LoadedIo>(
     if excl && linux_resolve_stat(proc, services.as_deref_mut(), norm, budget).is_ok() {
         return Ok(-LINUX_EEXIST);
     }
+    if !path_only && proc.sandbox.confines_paths(proc.task.binds) {
+        let how = (creat, trunc, want_dir);
+        let io = services.as_deref_mut();
+        if let Err(errno) = linux_landlock_open(proc, io, norm, acc, how, budget) {
+            return Ok(errno);
+        }
+    }
 
     if let Some((stat, records)) = match linux_virtual_dir(norm, budget) {
         Ok(v) => v,
         Err(e) => return Ok(e),
     } {
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EISDIR);
         }
         let (path, path_len) = pack_dir_path(norm);
@@ -13870,7 +14327,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let Some(bytes) = services.and_then(|s| s.os_release()) else {
@@ -13888,7 +14345,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match linux_build_status(&proc.task, budget) {
@@ -13903,7 +14360,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let Some(svc) = services else {
@@ -13926,7 +14383,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match proc.warden.format_status(proc.audit_degraded, budget) {
@@ -13941,7 +14398,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match proc
@@ -13959,7 +14416,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match format_atlas_proc(services, budget) {
@@ -13974,7 +14431,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match proc.agent.format_mcp(budget) {
@@ -13989,7 +14446,7 @@ fn linux_openat<I: LoadedIo>(
         if want_dir {
             return Ok(-LINUX_ENOTDIR);
         }
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EROFS);
         }
         let tmp = match proc.agent.format_session(budget) {
@@ -14001,7 +14458,7 @@ fn linux_openat<I: LoadedIo>(
             .map_or_else(|e| e, |f| f as i64));
     }
     if norm == "data" {
-        if writable || creat || trunc {
+        if writes || creat {
             return Ok(-LINUX_EISDIR);
         }
         let Some(svc) = services else {
@@ -14020,14 +14477,14 @@ fn linux_openat<I: LoadedIo>(
         let Some(svc) = services else {
             return Ok(-LINUX_ENOENT);
         };
-        if let Err(e) = linux_ext4_ready(proc, svc, writable || trunc) {
+        if let Err(e) = linux_ext4_ready(proc, svc, writes) {
             return Ok(e);
         }
         if let Err(e) = linux_data_path(proc, Some(&mut *svc), rel) {
             return Ok(e);
         }
         // What its owner, who runs every program, may do with what is there.
-        let needs = if readable { 0o400 } else { 0 } | if writable || trunc { 0o200 } else { 0 };
+        let needs = if reads { 0o400 } else { 0 } | if writes { 0o200 } else { 0 };
         let refused = |mode: u16| mode & needs != needs;
         if let Some(at) = proc.file_named(rel) {
             if excl {
@@ -14040,8 +14497,7 @@ fn linux_openat<I: LoadedIo>(
             if refused(mode) {
                 return Ok(-LINUX_EACCES);
             }
-            if trunc && writable && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget))
-            {
+            if trunc && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
                 let denied = linux_witness_record(
                     Some(svc),
                     WITNESS_KIND_POLICY_DENY,
@@ -14054,11 +14510,14 @@ fn linux_openat<I: LoadedIo>(
             return Ok(proc.open_file(at, flags));
         }
         match svc.ext4_stat(rel) {
+            Ok(st) if st.mode & 0xF000 == 0xA000 && flags & bits.nofollow != 0 && !path_only => {
+                return Ok(-LINUX_ELOOP);
+            }
             Ok(st) if refused(st.mode) && !(want_dir && st.mode & 0xF000 != 0x4000) => {
                 return Ok(-LINUX_EACCES);
             }
             Ok(st) if (st.mode & 0xF000) == 0x4000 => {
-                if writable || creat || trunc {
+                if writes || creat {
                     return Ok(-LINUX_EISDIR);
                 }
                 return Ok(linux_open_dir(proc, svc, norm, st, budget));
@@ -14067,10 +14526,7 @@ fn linux_openat<I: LoadedIo>(
                 if want_dir {
                     return Ok(-LINUX_ENOTDIR);
                 }
-                if trunc
-                    && writable
-                    && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget))
-                {
+                if trunc && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
                     let denied = linux_witness_record(
                         Some(svc),
                         WITNESS_KIND_POLICY_DENY,
@@ -14081,10 +14537,10 @@ fn linux_openat<I: LoadedIo>(
                     return Ok(denied.err().unwrap_or(-LINUX_EACCES));
                 }
                 let size = st.size as usize;
-                let body = if size == 0 || trunc && writable {
+                let body = if size == 0 || trunc {
                     FileBody::Whole {
                         buf: Vec::new(),
-                        dirty: false,
+                        owed: Owed::Nothing,
                     }
                 } else if size > EXT4_MAX_FILE_BYTES {
                     match svc.ext4_open_file(rel) {
@@ -14101,7 +14557,8 @@ fn linux_openat<I: LoadedIo>(
                         Ok(n) => buf.truncate(n),
                         Err(e) => return Ok(linux_map_ext4_err(e)),
                     }
-                    FileBody::Whole { buf, dirty: false }
+                    let owed = Owed::Nothing;
+                    FileBody::Whole { buf, owed }
                 };
                 let file = OpenFile::new(rel, st, proc.warden.is_secret_rel(rel), body);
                 return Ok(proc.open_new_file(file, flags));
@@ -14132,7 +14589,7 @@ fn linux_openat<I: LoadedIo>(
                 };
                 let body = FileBody::Whole {
                     buf: Vec::new(),
-                    dirty: true,
+                    owed: Owed::Bytes,
                 };
                 let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
                 return Ok(proc.open_new_file(file, flags));
@@ -14580,14 +15037,27 @@ struct OpenFile {
     /// As it was when it was opened, or made: inode 0 until the disk has it.
     stat: Ext4Stat,
     is_secret: bool,
+    /// The error of the last sync, or zero if that worked.
+    failed: u8,
     body: FileBody,
 }
 
 enum FileBody {
-    /// All its bytes, and whether the disk has yet to get them.
-    Whole { buf: Vec<u8>, dirty: bool },
+    /// All its bytes, and what the next sync has to do with them.
+    Whole { buf: Vec<u8>, owed: Owed },
     /// A file past [`EXT4_MAX_FILE_BYTES`], never held whole.
     Large(LargeFile),
+}
+
+/// What is left to do for a file that is held whole. A sync that fails halfway
+/// leaves the rest to the next one, which cannot succeed without it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    Nothing,
+    /// The disk has the bytes, but the audit log does not say so yet.
+    Record,
+    /// The disk has yet to get the bytes, and the audit log the record.
+    Bytes,
 }
 
 impl OpenFile {
@@ -14600,6 +15070,7 @@ impl OpenFile {
             name_len: rel.len() as u8,
             stat,
             is_secret,
+            failed: 0,
             body,
         }
     }
@@ -14634,11 +15105,22 @@ impl OpenFile {
         }
     }
 
-    /// Whether the disk has yet to get some of what was written.
+    /// Whether the disk has yet to get some of what was written, or the audit
+    /// log the record of it.
     fn owes(&self) -> bool {
         match &self.body {
-            FileBody::Whole { dirty, .. } => *dirty,
-            FileBody::Large(large) => large.held > 0,
+            FileBody::Whole { owed, .. } => *owed != Owed::Nothing,
+            FileBody::Large(large) => large.held > 0 || large.unrecorded,
+        }
+    }
+
+    /// The bytes that the disk has yet to get, if there are any: where they
+    /// start, and how many there are.
+    fn unwritten(&self) -> Option<(usize, usize)> {
+        match &self.body {
+            FileBody::Whole { buf, owed } if *owed == Owed::Bytes => Some((0, buf.len())),
+            FileBody::Large(large) if large.held > 0 => Some((large.held_at, large.held)),
+            _ => None,
         }
     }
 
@@ -14658,16 +15140,21 @@ impl OpenFile {
             linux_witness_record(Some(svc), kind, allow, 0, name)
         };
         match &mut self.body {
-            FileBody::Whole { buf, dirty } => {
+            FileBody::Whole { buf, owed } => {
                 // Nobody else can open a file without a name, so it is enough
                 // that those who have it open find its bytes.
                 if name.is_empty() {
-                    *dirty = false;
+                    *owed = Owed::Nothing;
                 }
-                if !*dirty {
+                if *owed == Owed::Nothing {
                     return Ok(());
                 }
                 let svc = services.ok_or(-LINUX_EIO)?;
+                if *owed == Owed::Record {
+                    record(svc)?;
+                    *owed = Owed::Nothing;
+                    return Ok(());
+                }
                 let ino = self.stat.ino;
                 let (permit, intent, broker) =
                     linux_permit_write(warden, svc, ino, name, buf, audit_degraded, budget)?;
@@ -14675,7 +15162,7 @@ impl OpenFile {
                     warden.commit_effect(permit, intent, broker, false, budget);
                     return Err(linux_map_ext4_err(e));
                 }
-                *dirty = false;
+                *owed = Owed::Record;
                 if ino == 0
                     && let Ok(stat) = svc.ext4_stat(name)
                 {
@@ -14685,6 +15172,7 @@ impl OpenFile {
                     warden.commit_effect(permit, intent, broker, false, budget);
                     return Err(e);
                 }
+                *owed = Owed::Nothing;
                 warden.commit_effect(permit, intent, broker, true, budget);
             }
             FileBody::Large(large) => {
@@ -15591,7 +16079,6 @@ fn linux_write_fd<I: LoadedIo>(
             file,
             pos,
             writable,
-            append,
             ..
         } => {
             let Some(file) = proc.files.get_mut(*file).and_then(Option::as_mut) else {
@@ -15600,10 +16087,11 @@ fn linux_write_fd<I: LoadedIo>(
             if !*writable {
                 return Ok(-LINUX_EBADF);
             }
+            let append = proc.kept[idx] & LINUX_O_APPEND as u32 != 0;
             let start = match explicit_off {
                 Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
                 // `pwrite(2)`: on Linux this goes to the end as well.
-                _ if *append => file.size(),
+                _ if append => file.size(),
                 Some(o) => o as usize,
                 None => *pos,
             };
@@ -15620,8 +16108,8 @@ fn linux_write_fd<I: LoadedIo>(
             let Ok(name) = core::str::from_utf8(&file.name[..usize::from(file.name_len)]) else {
                 return Ok(-LINUX_EINVAL);
             };
-            let (buf, dirty) = match &mut file.body {
-                FileBody::Whole { buf, dirty } => (buf, dirty),
+            let (buf, owed) = match &mut file.body {
+                FileBody::Whole { buf, owed } => (buf, owed),
                 FileBody::Large(large) => {
                     let file = (name, large);
                     let put = linux_write_large(
@@ -15658,7 +16146,7 @@ fn linux_write_fd<I: LoadedIo>(
                 }
                 buf[start..end].copy_from_slice(&tmp);
             }
-            *dirty = true;
+            *owed = Owed::Bytes;
             if explicit_off.is_none() {
                 *pos = end;
             }
@@ -16341,6 +16829,137 @@ fn linux_recvfrom<I: LoadedIo>(
     Ok(n)
 }
 
+/// `SO_REUSEADDR`, in [`LinuxProcState::options`]. No address is kept back
+/// here after its socket is gone, so a `bind` needs nothing more.
+const SOCKET_REUSE: u8 = 1;
+/// `TCP_NODELAY`. A segment never waits here for more to send.
+const SOCKET_NO_DELAY: u8 = 2;
+/// Not an option: one of a pair of type `SOCK_DGRAM`.
+const SOCKET_DATAGRAM: u8 = 4;
+
+/// The type of the socket `file`, and whether it is one of TCP.
+fn linux_socket_type(proc: &LinuxProcState, file: u64) -> Result<(u64, bool), i64> {
+    let file = usize::try_from(file).unwrap_or(usize::MAX);
+    let options = proc.options.get(file).copied().unwrap_or(0);
+    match proc.fds.get(file).and_then(Option::as_ref) {
+        Some(LinuxFd::TcpSocket { .. } | LinuxFd::TcpServerConn { .. }) => {
+            Ok((LINUX_SOCK_STREAM, true))
+        }
+        Some(LinuxFd::UdpSocket { .. }) => Ok((LINUX_SOCK_DGRAM, false)),
+        Some(&LinuxFd::UnixSocket { rx_pipe, .. }) => {
+            let datagram = options & SOCKET_DATAGRAM != 0;
+            let pipe = proc.pipes.get(rx_pipe).and_then(Option::as_ref);
+            let messages = pipe.is_some_and(|pipe| pipe.messages);
+            let kind = if datagram {
+                LINUX_SOCK_DGRAM
+            } else if messages {
+                LINUX_SOCK_SEQPACKET
+            } else {
+                LINUX_SOCK_STREAM
+            };
+            Ok((kind, false))
+        }
+        Some(_) => Err(-LINUX_ENOTSOCK),
+        None => Err(-LINUX_EBADF),
+    }
+}
+
+/// The bit in [`LinuxProcState::options`] of an option that is on or off.
+fn linux_socket_switch(tcp: bool, option: (u64, u64)) -> Option<u8> {
+    match option {
+        (LINUX_SOL_SOCKET, LINUX_SO_REUSEADDR) => Some(SOCKET_REUSE),
+        (LINUX_IPPROTO_TCP, LINUX_TCP_NODELAY) if tcp => Some(SOCKET_NO_DELAY),
+        _ => None,
+    }
+}
+
+/// The error for an option, by level and name, that the socket does not have.
+fn linux_no_socket_option<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    (level, name): (u64, u64),
+) -> i64 {
+    let mut text = [0; 16];
+    let mut bs = BoundedSlice::new(&mut text);
+    bs.push_bytes(b"sockopt:");
+    bs.push_u64(level);
+    bs.push_bytes(b"/");
+    bs.push_u64(name);
+    let text = core::str::from_utf8(bs.as_slice()).unwrap_or("sockopt");
+    let (gap, errno) = (LinuxGap::SocketOption, -LINUX_ENOPROTOOPT);
+    linux_gap(proc, services, gap, errno, text)
+}
+
+#[inline(never)]
+fn linux_setsockopt<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    [file, level, name, value_va, len, _]: [u64; 6],
+) -> Result<i64, &'static str> {
+    let tcp = match linux_socket_type(proc, file) {
+        Ok((_, tcp)) => tcp,
+        Err(errno) => return Ok(errno),
+    };
+    let option = (u64::from(level as u32), u64::from(name as u32));
+    let Some(switch) = linux_socket_switch(tcp, option) else {
+        return Ok(linux_no_socket_option(proc, services, option));
+    };
+    if (len as i32) < 4 {
+        return Ok(-LINUX_EINVAL);
+    }
+    let mut value = [0; 4];
+    if let Err(errno) = linux_read_user(enter, value_va, &mut value)? {
+        return Ok(errno);
+    }
+    if let Some(options) = proc.options.get_mut(file as usize) {
+        *options = *options & !switch | if value == [0; 4] { 0 } else { switch };
+    }
+    Ok(0)
+}
+
+#[inline(never)]
+fn linux_getsockopt<I: LoadedIo>(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    [file, level, name, value_va, len_va, _]: [u64; 6],
+) -> Result<i64, &'static str> {
+    let (kind, tcp) = match linux_socket_type(proc, file) {
+        Ok(found) => found,
+        Err(errno) => return Ok(errno),
+    };
+    let option = (u64::from(level as u32), u64::from(name as u32));
+    let value = match option {
+        (LINUX_SOL_SOCKET, LINUX_SO_TYPE) => kind as u32,
+        (LINUX_SOL_SOCKET, LINUX_SO_ERROR) => {
+            let reset = matches!(&proc.fds[file as usize], Some(LinuxFd::TcpSocket { stream, .. })
+                if stream.first().is_some_and(TcpStream::was_reset));
+            if reset { LINUX_ECONNRESET as u32 } else { 0 }
+        }
+        _ => match linux_socket_switch(tcp, option) {
+            Some(switch) => u32::from(proc.options[file as usize] & switch != 0),
+            None => return Ok(linux_no_socket_option(proc, services, option)),
+        },
+    };
+    let mut len = [0; 4];
+    if let Err(errno) = linux_read_user(enter, len_va, &mut len)? {
+        return Ok(errno);
+    }
+    let Ok(len) = usize::try_from(i32::from_le_bytes(len)) else {
+        return Ok(-LINUX_EINVAL);
+    };
+    // A value that does not fit is cut (`getsockopt(2)`).
+    let len = len.min(4);
+    if len > 0
+        && let Err(errno) = linux_write_user(enter, value_va, &value.to_le_bytes()[..len])?
+    {
+        return Ok(errno);
+    }
+    let put = linux_write_user(enter, len_va, &(len as u32).to_le_bytes())?;
+    Ok(put.err().unwrap_or(0))
+}
+
 #[inline(never)]
 fn linux_getsock_or_peer_name<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
@@ -16518,12 +17137,98 @@ fn linux_sync_file<I: LoadedIo>(
 ) -> i64 {
     let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
     match proc.files.get_mut(file).and_then(Option::as_mut) {
-        Some(file) => file
-            .sync(warden, degraded, services, budget)
-            .err()
-            .unwrap_or(0),
+        Some(file) => {
+            let errno = file.sync(warden, degraded, services, budget).err();
+            file.failed = errno.map_or(0, |errno| errno.unsigned_abs() as u8);
+            errno.unwrap_or(0)
+        }
         None => -LINUX_EBADF,
     }
+}
+
+/// Write back what open files hold and have not synced, so that a call that
+/// takes a path finds it. What cannot be written stays, and the next `fsync`
+/// or the last `close` reports it.
+#[inline(never)]
+fn linux_flush_files<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    budget: &mut AllocBudget,
+) {
+    for file in 0..BOOT_MAX_FDS {
+        if matches!(&proc.files[file], Some(file) if file.owes())
+            && linux_sync_file(proc, services.as_deref_mut(), file, budget) == 0
+        {
+            proc.forget_unused(file);
+        }
+    }
+}
+
+/// Drop `files[file]`, whatever it still owes the disk. If bytes that a
+/// program wrote are lost with it, the audit log says so first (plan §18.6):
+/// the name of the file, 16 bytes in each record, then the range as
+/// `<first byte>+<count>`, all with the error of the last sync, or zero if
+/// there was none. If the log cannot say so, the file stays as it is.
+#[inline(never)]
+fn linux_lose_file<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    file: usize,
+) -> Result<(), i64> {
+    let Some(Some(lost)) = proc.files.get(file) else {
+        return Ok(());
+    };
+    let name = lost.name();
+    // The bytes of a file that was removed are not missing anywhere.
+    if !name.is_empty() && lost.owes() {
+        if let Some((from, count)) = lost.unwritten() {
+            let mut range = [0; 16];
+            let mut bs = BoundedSlice::new(&mut range);
+            bs.push_u64(from as u64);
+            bs.push_bytes(b"+");
+            bs.push_u64(count as u64);
+            let range = core::str::from_utf8(bs.as_slice()).unwrap_or("");
+            let (kind, deny) = (WITNESS_KIND_WRITE_LOST, WITNESS_DECISION_DENY);
+            for at in (0..name.len()).step_by(16) {
+                let part = name.get(at..name.len().min(at + 16)).unwrap_or("");
+                linux_witness_record(services.as_deref_mut(), kind, deny, lost.failed, part)?;
+            }
+            linux_witness_record(services, kind, deny, lost.failed, range)?;
+        } else {
+            let (kind, allow) = (WITNESS_KIND_EXT4_FSYNC, WITNESS_DECISION_ALLOW);
+            linux_witness_record(services, kind, allow, 0, name)?;
+        }
+    }
+    proc.files[file] = None;
+    Ok(())
+}
+
+/// `fsync` on the directory `norm`. A new file is on the disk only once it was
+/// synced itself, so this syncs those in the directory. Whatever else changes
+/// a directory is on the disk before its call returns.
+#[inline(never)]
+fn linux_sync_dir<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    norm: &str,
+    budget: &mut AllocBudget,
+) -> i64 {
+    let dir = match norm.strip_prefix("data/") {
+        Some(rel) => rel,
+        None if norm == "data" => "",
+        None => return 0,
+    };
+    for file in 0..BOOT_MAX_FDS {
+        let new = matches!(&proc.files[file], Some(file) if file.stat.ino == 0
+            && ext4_split_parent(file.name()).is_some_and(|(parent, _)| parent == dir));
+        if new {
+            let synced = linux_sync_file(proc, services.as_deref_mut(), file, budget);
+            if synced != 0 {
+                return synced;
+            }
+        }
+    }
+    0
 }
 
 #[inline(never)]
@@ -16540,6 +17245,16 @@ fn linux_fsync<I: LoadedIo>(
     match proc.fds.get(idx).and_then(Option::as_ref) {
         Some(&LinuxFd::Ext4 { file, .. }) => linux_sync_file(proc, services, file, budget),
         None => -LINUX_EBADF,
+        Some(&LinuxFd::Dir {
+            path,
+            path_len,
+            gone: false,
+            ..
+        }) => {
+            let norm = path.get(..usize::from(path_len)).unwrap_or(&[]);
+            let norm = core::str::from_utf8(norm).unwrap_or("");
+            linux_sync_dir(proc, services, norm, budget)
+        }
         Some(LinuxFd::StaticFile { .. } | LinuxFd::Dir { .. }) => 0,
         _ => -LINUX_EINVAL,
     }
@@ -16585,9 +17300,6 @@ fn linux_newfstatat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm, 0) {
-        return Ok(errno);
-    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -16710,6 +17422,14 @@ fn linux_mkdirat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if proc.sandbox.confines_paths(proc.task.binds) {
+        let io = services.as_deref_mut();
+        match linux_landlock_finds(proc, io, norm, budget) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(-LINUX_EEXIST),
+            Err(errno) => return Ok(errno),
+        }
+    }
     if let Err(errno) = linux_landlock_check_path(
         proc,
         services.as_deref_mut(),
@@ -16862,14 +17582,6 @@ fn linux_set_mode<I: LoadedIo>(
     mode: u64,
     budget: &mut AllocBudget,
 ) -> i64 {
-    if let Err(errno) = linux_landlock_check_path(
-        proc,
-        services.as_deref_mut(),
-        norm,
-        LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE,
-    ) {
-        return errno;
-    }
     if let Err(errno) = linux_resolve_stat(proc, services.as_deref_mut(), norm, budget) {
         return errno;
     }
@@ -16963,6 +17675,14 @@ fn linux_unlinkat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
+    if proc.sandbox.confines_paths(proc.task.binds) {
+        let io = services.as_deref_mut();
+        match linux_landlock_finds(proc, io, norm, budget) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(-LINUX_ENOENT),
+            Err(errno) => return Ok(errno),
+        }
+    }
     if let Err(errno) = linux_landlock_check_path(
         proc,
         services.as_deref_mut(),
@@ -17014,7 +17734,13 @@ fn linux_unlinkat<I: LoadedIo>(
             .commit_effect(permit_id, intent_id, broker_id, false, budget);
         return Ok(linux_path_error(proc, Some(svc), e, rel));
     }
-    linux_follow_name(&mut proc.files, &mut proc.fds, &proc.warden, rel, None);
+    linux_follow_name(
+        &mut proc.files,
+        &mut proc.fds,
+        (&mut proc.sandbox, &proc.warden),
+        rel,
+        None,
+    );
     if let Err(e) = linux_witness_record(
         Some(svc),
         WITNESS_KIND_EXT4_UNLINK,
@@ -17031,12 +17757,12 @@ fn linux_unlinkat<I: LoadedIo>(
     Ok(0)
 }
 
-/// Let the open files and open directory handles follow what `old` named, which is now `new`,
-/// or is gone. What `new` named before is gone too.
+/// Let the open files, the open directory handles and the rules of Landlock follow what `old`
+/// named, which is now `new`, or is gone. What `new` named before is gone too.
 fn linux_follow_name(
     files: &mut [Option<OpenFile>],
     fds: &mut [Option<LinuxFd>],
-    warden: &KernelWarden,
+    (sandbox, warden): (&mut KernelSandbox, &KernelWarden),
     old: &str,
     new: Option<&str>,
 ) {
@@ -17082,34 +17808,43 @@ fn linux_follow_name(
         else {
             continue;
         };
-        if *gone {
-            continue;
-        }
-        let cur_len = usize::from(*path_len);
-        let Some(held_rel) = path[..cur_len].strip_prefix(b"data/") else {
-            continue;
-        };
-        let replaced = new.is_some_and(|new| new.as_bytes() == held_rel);
-        let rest = held_rel
-            .strip_prefix(old.as_bytes())
-            .filter(|rest| matches!(rest, [] | [b'/', ..]))
-            .map(<[u8]>::len);
-        match (rest, new) {
-            (Some(rest), Some(new)) => {
-                let total = 5 + new.len() + rest;
-                if total <= path.len() {
-                    path.copy_within(5 + old.len()..5 + old.len() + rest, 5 + new.len());
-                    path[..5].copy_from_slice(b"data/");
-                    path[5..5 + new.len()].copy_from_slice(new.as_bytes());
-                    *path_len = total as u8;
-                } else {
-                    *gone = true;
-                }
+        *gone = *gone || !linux_follow_path(path, path_len, old, new);
+    }
+    let builders = sandbox.landlock_builders.iter_mut().flatten();
+    for rules in sandbox.landlock_layers.iter_mut().chain(builders) {
+        rules.follow_name(old, new);
+    }
+}
+
+/// Let the path of a directory follow what `old` named, which is now `new`, or is gone. Both are
+/// below `/data`. Whether the directory is still there and its path still fits.
+fn linux_follow_path(
+    path: &mut [u8; BOOT_MAX_NORM_PATH],
+    path_len: &mut u8,
+    old: &str,
+    new: Option<&str>,
+) -> bool {
+    let Some(held) = path[..usize::from(*path_len)].strip_prefix(b"data/") else {
+        return true;
+    };
+    // `old` may be a directory above it, but `ab` is not in `a`.
+    let rest = held
+        .strip_prefix(old.as_bytes())
+        .filter(|rest| matches!(rest, [] | [b'/', ..]))
+        .map(<[u8]>::len);
+    match (rest, new) {
+        (Some(rest), Some(new)) => {
+            let (from, to) = (5 + old.len(), 5 + new.len());
+            if to + rest > path.len() {
+                return false;
             }
-            (Some(_), None) => *gone = true,
-            (None, _) if replaced => *gone = true,
-            (None, _) => {}
+            path.copy_within(from..from + rest, to);
+            path[5..to].copy_from_slice(new.as_bytes());
+            *path_len = (to + rest) as u8;
+            true
         }
+        (Some(_), None) => false,
+        (None, new) => new.is_none_or(|new| new.as_bytes() != held),
     }
 }
 
@@ -17167,21 +17902,11 @@ fn linux_renameat<I: LoadedIo>(
     ) else {
         return Ok(-LINUX_EINVAL);
     };
-    if let Err(errno) = linux_landlock_check_path(
-        proc,
-        services.as_deref_mut(),
-        old_norm,
-        LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE | LINUX_LANDLOCK_ACCESS_FS_REFER,
-    ) {
-        return Ok(errno);
-    }
-    if let Err(errno) = linux_landlock_check_path(
-        proc,
-        services.as_deref_mut(),
-        new_norm,
-        LINUX_LANDLOCK_ACCESS_FS_MAKE_REG | LINUX_LANDLOCK_ACCESS_FS_REFER,
-    ) {
-        return Ok(errno);
+    if proc.sandbox.confines_paths(proc.task.binds) {
+        let (io, names) = (services.as_deref_mut(), (old_norm, new_norm));
+        if let Err(errno) = linux_landlock_rename(proc, io, names, budget) {
+            return Ok(errno);
+        }
     }
     let (Some(old_rel), Some(new_rel)) = (
         old_norm.strip_prefix("data/"),
@@ -17260,7 +17985,7 @@ fn linux_renameat<I: LoadedIo>(
     linux_follow_name(
         &mut proc.files,
         &mut proc.fds,
-        &proc.warden,
+        (&mut proc.sandbox, &proc.warden),
         old_rel,
         Some(new_rel),
     );
@@ -17313,9 +18038,6 @@ fn linux_faccessat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm, 0) {
-        return Ok(errno);
-    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -17413,7 +18135,7 @@ fn linux_settle_file<I: LoadedIo>(
 #[inline(never)]
 fn linux_close<I: LoadedIo>(
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     fd: u64,
     budget: &mut AllocBudget,
 ) -> i64 {
@@ -17426,8 +18148,19 @@ fn linux_close<I: LoadedIo>(
     if proc.is_named(file) {
         return 0;
     }
-    let settled = linux_settle_file(proc, services, file, budget);
+    let settled = linux_settle_file(proc, services.as_deref_mut(), file, budget);
+    let on_disk = match proc.fds.get(file) {
+        Some(&Some(LinuxFd::Ext4 { file, .. })) => Some(file),
+        _ => None,
+    };
     proc.close_fd_index(file);
+    if let Some(file) = on_disk
+        && !proc.is_open(file)
+    {
+        // Nobody can sync it again. If the loss cannot be recorded either, the
+        // file stays in `files`, and the end of the instance tries once more.
+        let _ = linux_lose_file(proc, services, file);
+    }
     settled
 }
 
@@ -17513,10 +18246,15 @@ fn linux_fcntl(proc: &mut LinuxProcState, fd: u64, cmd: u64, arg: u64) -> i64 {
             }
             0
         }
-        // The other bits it may change here have no meaning for these files.
+        // It leaves all others as they are, `O_SYNC` too (`fcntl(2)`).
         LINUX_F_SETFL => {
-            if let LinuxFd::Ext4 { append, .. } = entry {
-                *append = arg & LINUX_O_APPEND != 0;
+            if proc.kept[idx] & LINUX_O_PATH as u32 != 0 {
+                return -LINUX_EBADF;
+            }
+            if arg & LINUX_O_APPEND != 0 {
+                proc.kept[idx] |= LINUX_O_APPEND as u32;
+            } else {
+                proc.kept[idx] &= !(LINUX_O_APPEND as u32);
             }
             if arg & LINUX_O_NONBLOCK != 0 {
                 proc.nonblock |= 1 << idx;
@@ -17525,11 +18263,7 @@ fn linux_fcntl(proc: &mut LinuxProcState, fd: u64, cmd: u64, arg: u64) -> i64 {
             }
             0
         }
-        LINUX_F_GETFL => {
-            let append = matches!(entry, LinuxFd::Ext4 { append: true, .. });
-            let append = if append { LINUX_O_APPEND as i64 } else { 0 };
-            linux_file_flags(entry) | append | nonblock
-        }
+        LINUX_F_GETFL => linux_file_flags(entry) | nonblock | i64::from(proc.kept[idx]),
         _ => -LINUX_EINVAL,
     }
 }
@@ -18111,26 +18845,41 @@ fn linux_chdir<I: LoadedIo>(
             return Ok(errno);
         }
     };
-    if norm_len > proc.task.cwd.len() {
-        return Ok(-LINUX_EINVAL);
-    }
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    if let Err(errno) = linux_landlock_check_path(proc, services.as_deref_mut(), norm, 0) {
-        return Ok(errno);
-    }
     let st = match linux_resolve_stat(proc, services, norm, budget) {
         Ok(s) => s,
         Err(e) => return Ok(e),
     };
-    if (st.mode & 0xF000) != 0x4000 {
+    if !is_directory(&st) {
         return Ok(-LINUX_ENOTDIR);
     }
-    proc.task.cwd.fill(0);
-    proc.task.cwd[..norm_len].copy_from_slice(&norm_buf[..norm_len]);
-    proc.task.cwd_len = norm_len as u8;
-    Ok(0)
+    Ok(linux_go_to(proc, norm.as_bytes()))
+}
+
+/// `fchdir` to what the open file `file` is. Linux also goes to a directory that has been removed,
+/// where `getcwd` then fails. Here the working directory is a path, so that one is `ENOENT`.
+fn linux_fchdir(proc: &mut LinuxProcState, file: u64) -> i64 {
+    let (path, len) = match proc.fd_mut(file) {
+        Ok(LinuxFd::Dir { gone: true, .. }) => return -LINUX_ENOENT,
+        Ok(LinuxFd::Dir { path, path_len, .. }) => (*path, usize::from(*path_len)),
+        Ok(_) => return -LINUX_ENOTDIR,
+        Err(errno) => return errno,
+    };
+    linux_go_to(proc, &path[..len])
+}
+
+/// Make the directory `norm` the working directory, if its path fits.
+fn linux_go_to(proc: &mut LinuxProcState, norm: &[u8]) -> i64 {
+    let task = &mut proc.task;
+    let Some(cwd) = task.cwd.get_mut(..norm.len()) else {
+        return -LINUX_EINVAL;
+    };
+    cwd.copy_from_slice(norm);
+    task.cwd[norm.len()..].fill(0);
+    task.cwd_len = norm.len() as u8;
+    0
 }
 
 /// Give `pages` of the window to the process with `access`, or with none at
@@ -18211,7 +18960,7 @@ fn linux_access(prot: u64) -> Option<PageAccess> {
 
 /// `mprotect`. Memory from `mmap` can lose and get back any access but that to
 /// execute, and the program's own pages any but all of it. A page that is not
-/// executable never becomes so (`FOS-INV-05`).
+/// executable never becomes so (`FOS-INV-11`).
 #[inline(never)]
 fn linux_mprotect<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
@@ -18310,7 +19059,7 @@ fn linux_mmap<I: LoadedIo>(
     fd: u64,
     offset: u64,
 ) -> Result<i64, &'static str> {
-    // Structural W^X (`FOS-INV-05`): refuse RWX and anonymous executable mappings
+    // Structural W^X (`FOS-INV-11`): refuse RWX and anonymous executable mappings
     // with `-EACCES` and record a durable SHA-256 Witness policy denial.
     if (prot & LINUX_PROT_EXEC) != 0 {
         let label = if (prot & LINUX_PROT_WRITE) != 0 {
@@ -18737,7 +19486,7 @@ fn linux_poll<I: LoadedIo>(
         let Ok(number) = u64::try_from(*fd) else {
             continue;
         };
-        let file = proc.file_of(number);
+        let file = proc.usable_file_of(number);
         // It also waits for an error, with no bit of its own.
         let want = u32::from(*events) | LINUX_POLLERR;
         if let Some(file) = file {
@@ -18829,7 +19578,14 @@ fn linux_socketpair(
             tx_pipe,
             shutdown_wr: false,
         }) {
-            Ok(number) => proc.flag_fd(number, sock_type),
+            Ok(number) => {
+                proc.flag_fd(number, sock_type);
+                if sock_type & 0xFF == LINUX_SOCK_DGRAM
+                    && let Some(file) = proc.file_of(number as u64)
+                {
+                    proc.options[file] = SOCKET_DATAGRAM;
+                }
+            }
             Err(errno) => return Ok(errno),
         }
     }
@@ -19199,12 +19955,19 @@ fn linux_dispatch_syscall<I: LoadedIo>(
     };
     // Past here `args` holds an open file's index wherever the ABI passes a
     // descriptor, and no index at all for one that is not open. Only the
-    // calls that manage descriptors look at `raw`.
+    // calls that manage descriptors look at `raw`. One that was opened with
+    // `O_PATH` is not open for any other call but two (`open(2)`).
     let mut args = raw;
     let kinds = linux_abi::syscall_meta(call).args;
+    let of_path = matches!(call, LinuxSyscall::Fstat | LinuxSyscall::Fchdir);
     for (arg, kind) in args.iter_mut().zip(kinds) {
         if matches!(kind, linux_abi::ArgKind::Fd) {
-            *arg = proc.file_of(*arg).map_or(u64::MAX, |file| file as u64);
+            let file = if of_path {
+                proc.file_of(*arg)
+            } else {
+                proc.usable_file_of(*arg)
+            };
+            *arg = file.map_or(u64::MAX, |file| file as u64);
         }
     }
     // A call that takes a path must find what open files hold but have not
@@ -19213,11 +19976,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         .iter()
         .any(|kind| matches!(kind, linux_abi::ArgKind::CStr))
     {
-        for file in 0..BOOT_MAX_FDS {
-            if matches!(&proc.files[file], Some(file) if file.owes()) {
-                let _ = linux_sync_file(proc, services.as_deref_mut(), file, budget);
-            }
-        }
+        linux_flush_files(proc, services.as_deref_mut(), budget);
     }
     match call {
         LinuxSyscall::Getpid | LinuxSyscall::Gettid | LinuxSyscall::SetTidAddress => {
@@ -19246,6 +20005,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         LinuxSyscall::Uname => linux_uname(enter, isa, args[0], budget),
         LinuxSyscall::Getcwd => linux_getcwd(enter, proc, args[0], args[1]),
         LinuxSyscall::Chdir => linux_chdir(enter, proc, services, args[0], budget),
+        LinuxSyscall::Fchdir => Ok(linux_fchdir(proc, args[0])),
         LinuxSyscall::Mmap => linux_mmap(
             enter, proc, services, args[0], args[1], args[2], args[3], raw[4], args[5],
         ),
@@ -19286,7 +20046,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             fos_kernel_crypto::sha256::wipe_bytes(&mut tmp);
             res
         }
-        LinuxSyscall::Openat => linux_openat(
+        LinuxSyscall::Openat => linux_open(
             enter,
             proc,
             services,
@@ -19304,7 +20064,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 (LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_TRUNC, args[1])
             };
             let cwd = LINUX_AT_FDCWD as u64;
-            linux_openat(enter, proc, services, isa, cwd, args[0], flags, budget)
+            linux_open(enter, proc, services, isa, cwd, args[0], flags, budget)
         }
         LinuxSyscall::Close => Ok(linux_close(proc, services, raw[0], budget)),
         LinuxSyscall::Stat | LinuxSyscall::Lstat => linux_newfstatat(
@@ -19667,8 +20427,8 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let Ok(name) = core::str::from_utf8(&file.name[..usize::from(file.name_len)]) else {
                 return Ok(-LINUX_EINVAL);
             };
-            let (buf, dirty) = match &mut file.body {
-                FileBody::Whole { buf, dirty } => (buf, dirty),
+            let (buf, owed) = match &mut file.body {
+                FileBody::Whole { buf, owed } => (buf, owed),
                 FileBody::Large(large) => {
                     let Some(svc) = services else {
                         return Ok(-LINUX_EIO);
@@ -19689,7 +20449,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 grown[..buf.len()].copy_from_slice(buf.as_slice());
                 *buf = grown;
             }
-            *dirty = true;
+            *owed = Owed::Bytes;
             Ok(0)
         }
         LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => {
@@ -19763,53 +20523,8 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             args[2],
             true,
         ),
-        LinuxSyscall::Setsockopt => match proc.fd_mut(args[0]) {
-            Ok(
-                LinuxFd::TcpSocket { .. }
-                | LinuxFd::TcpServerConn { .. }
-                | LinuxFd::UdpSocket { .. }
-                | LinuxFd::UnixSocket { .. },
-            ) => Ok(0),
-            Ok(_) => Ok(-LINUX_ENOTSOCK),
-            Err(e) => Ok(e),
-        },
-        LinuxSyscall::Getsockopt => match proc.fd_mut(args[0]) {
-            Ok(
-                LinuxFd::TcpSocket { .. }
-                | LinuxFd::TcpServerConn { .. }
-                | LinuxFd::UdpSocket { .. }
-                | LinuxFd::UnixSocket { .. },
-            ) => {
-                if args[4] == 0 {
-                    return Ok(-LINUX_EFAULT);
-                }
-                let mut len_raw = [0u8; 4];
-                if let Err(errno) = linux_read_user(enter, args[4], &mut len_raw)? {
-                    return Ok(errno);
-                }
-                let optlen_i32 = i32::from_le_bytes(len_raw);
-                if optlen_i32 < 0 {
-                    return Ok(-LINUX_EINVAL);
-                }
-                let take = (optlen_i32 as usize).min(4);
-                if take > 0 {
-                    if args[3] == 0 {
-                        return Ok(-LINUX_EFAULT);
-                    }
-                    let zeros = [0u8; 4];
-                    if let Err(errno) = linux_write_user(enter, args[3], &zeros[..take])? {
-                        return Ok(errno);
-                    }
-                }
-                if let Err(errno) = linux_write_user(enter, args[4], &(take as u32).to_le_bytes())?
-                {
-                    return Ok(errno);
-                }
-                Ok(0)
-            }
-            Ok(_) => Ok(-LINUX_ENOTSOCK),
-            Err(e) => Ok(e),
-        },
+        LinuxSyscall::Setsockopt => linux_setsockopt(enter, proc, services, args),
+        LinuxSyscall::Getsockopt => linux_getsockopt(enter, proc, services, args),
         LinuxSyscall::Sendto => linux_sendto(
             enter, proc, services, args[0], args[1], args[2], args[4], args[5], budget,
         ),
@@ -19975,7 +20690,7 @@ impl LinuxProcState {
 
 /// The flags of a call that opens a descriptor and returns it.
 fn linux_new_fd_flags(call: LinuxSyscall, args: &[u64; 6]) -> Option<u64> {
-    match call {
+    let flags = match call {
         LinuxSyscall::Openat | LinuxSyscall::Dup3 => Some(args[2]),
         LinuxSyscall::Open
         | LinuxSyscall::Eventfd2
@@ -19985,7 +20700,15 @@ fn linux_new_fd_flags(call: LinuxSyscall, args: &[u64; 6]) -> Option<u64> {
         LinuxSyscall::Accept4 => Some(args[3]),
         LinuxSyscall::Fcntl if args[1] == LINUX_F_DUPFD_CLOEXEC => Some(LINUX_O_CLOEXEC),
         _ => None,
-    }
+    };
+    // `open(2)`: `O_PATH` sets the others aside.
+    flags.map(|flags| {
+        if flags & LINUX_O_PATH != 0 {
+            flags & !LINUX_O_NONBLOCK
+        } else {
+            flags
+        }
+    })
 }
 
 /// What ends the wait of a read or write that found nothing to do, if its
@@ -20031,7 +20754,7 @@ fn linux_file_wait(
 fn linux_call<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     isa: TargetIsa,
     (nr, args): (u64, [u64; 6]),
     (stop, gives_up): (LoadedStop, bool),
@@ -20049,11 +20772,17 @@ fn linux_call<I: LoadedIo>(
     let flagged = matches!(call, Some(LinuxSyscall::Sendto | LinuxSyscall::Recvfrom));
     proc.may_wait = !gives_up && !(flagged && args[3] & LINUX_MSG_DONTWAIT != 0);
     proc.wait = None;
-    let ret = linux_dispatch_syscall(enter, proc, services, isa, nr, args, budget)?;
+    let io = services.as_deref_mut();
+    let mut ret = linux_dispatch_syscall(enter, proc, io, isa, nr, args, budget)?;
     proc.until = None;
     let Some(call) = call else {
         return Ok(LinuxTurn::Return(ret));
     };
+    if let LinuxSyscall::Write | LinuxSyscall::Pwrite64 | LinuxSyscall::Writev = call
+        && let Some(file) = proc.file_of(args[0])
+    {
+        ret = linux_wrote(proc, services, file, ret, budget);
+    }
     if let (Some(flags), Ok(number)) = (linux_new_fd_flags(call, &args), usize::try_from(ret)) {
         proc.flag_fd(number, flags);
     }
@@ -20576,13 +21305,9 @@ fn linux_execve<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<LinuxTurn, &'static str> {
     let refuse = |errno: i64| Ok(LinuxTurn::Return(errno));
-    // Flush any dirty open files BEFORE reading the executable from ext4 so newly written
-    // or updated binaries are visible to `linux_exec_file` just as for other path syscalls.
-    for file in 0..BOOT_MAX_FDS {
-        if matches!(&proc.files[file], Some(file) if file.owes()) {
-            let _ = linux_sync_file(proc, services.as_deref_mut(), file, budget);
-        }
-    }
+    // The program to start may be one that was just written, so this must find
+    // it as any other call that takes a path does.
+    linux_flush_files(proc, services.as_deref_mut(), budget);
     let mut norm = [0; 128];
     let Some(io) = services.as_deref_mut() else {
         return refuse(-LINUX_ENOENT);
@@ -21085,7 +21810,13 @@ fn run_linux_instance<I: LoadedIo>(
         }
     };
     let ended = linux_end_others(enter, proc);
-    // Drop all Linux FD state, with it what a killed program had not synced, and unmap user pages.
+    // Nobody is left to write what open files still hold: a killed program did
+    // not sync it, and for any other the last try has failed.
+    let mut unsaved = false;
+    for file in 0..BOOT_MAX_FDS {
+        unsaved |= linux_lose_file(proc, services.as_deref_mut(), file).is_err();
+    }
+    // Drop all Linux FD state and unmap user pages.
     drop(proc_box);
     if let Err(reason) = ended {
         return Err(outcome.err().unwrap_or(reason));
@@ -21099,6 +21830,9 @@ fn run_linux_instance<I: LoadedIo>(
         return Err("reason=loaded_retire");
     }
     let was_killed = outcome?;
+    if unsaved {
+        return Err("reason=loaded_unsaved");
+    }
     if was_killed {
         if sched.region_step(RegionOp::Cancel(child), budget) != Ok(RegionReply::Done)
             || sched.exit_current(0, budget, &NoopYield) != Ok(thread)
@@ -21272,10 +22006,13 @@ fn retire_user(
     Ok(())
 }
 
+/// The policy of a program whose signed configuration limits its file
+/// changes, so that they are R2.
 #[inline(never)]
 fn alloc_probe_warden(budget: &mut AllocBudget) -> Result<Vec<KernelWarden>, &'static str> {
     const ERR: &str = "reason=audit_degraded_memory";
-    let warden = KernelWarden::init(None, 42, budget).map_err(|_| ERR)?;
+    let limit = Some(b"FOS_WARDEN_FS_USES=64\n".as_slice());
+    let warden = KernelWarden::init(limit, 42, budget).map_err(|_| ERR)?;
     budget.charge().map_err(|_| ERR)?;
     let mut slot = Vec::new();
     slot.try_reserve_exact(1).map_err(|_| ERR)?;
@@ -21412,9 +22149,7 @@ fn exercise_native_audit_degraded(
 
     let mut warden_box = alloc_probe_warden(budget)?;
     let warden = warden_box.first_mut().ok_or(ERR_WARDEN)?;
-    let permits_before = warden.engine.permits().len();
-    let intents_before = warden.engine.intents().len();
-    let decisions_before = warden.engine.decisions().len();
+    let before = warden.engine.totals();
 
     let (disp_admitted, disp_outcome) =
         dispatch_probe(&mut dispatcher, &mut space, HANDLE_DUPLICATE_ID, observed)?;
@@ -21430,11 +22165,7 @@ fn exercise_native_audit_degraded(
     if r2_res != Err(WardenError::AuditDegraded) || r3_res != Err(WardenError::AuditDegraded) {
         return Err(ERR_WARDEN);
     }
-    if warden.engine.permits().len() != permits_before
-        || warden.engine.intents().len() != intents_before
-        || warden.engine.decisions().len() != decisions_before
-        || warden.audit_degraded_denies != 2
-    {
+    if warden.engine.totals() != before || warden.audit_degraded_denies != 2 {
         return Err(ERR_WARDEN);
     }
     let status_degraded = warden
@@ -21482,8 +22213,7 @@ fn exercise_native_audit_degraded(
     ) != Err(WardenError::AuditDegraded)
         || warden.authorize_net_egress(LAB_GATEWAY, 18080, b"r3-no-gap", live_after_no_gap, budget)
             != Err(WardenError::AuditDegraded)
-        || warden.engine.permits().len() != permits_before
-        || warden.engine.intents().len() != intents_before
+        || warden.engine.totals() != before
         || warden.audit_degraded_denies != 4
     {
         return Err(ERR_GAP);
@@ -21516,10 +22246,11 @@ fn exercise_native_audit_degraded(
         .authorize_net_egress(LAB_GATEWAY, 18080, b"r3-ok", live_recovered, budget)
         .map_err(|_| ERR_RECOVER)?;
     warden.commit_effect(r3_permit, r3_intent, r3_broker, true, budget);
-    if warden.engine.permits().len() != permits_before + 2
-        || warden.engine.intents().len() != intents_before + 2
-        || warden.engine.receipts().len() != 2
-        || warden.receiver.dispatches().len() != 2
+    let after = warden.engine.totals();
+    if after.permits != before.permits + 2
+        || after.intents != before.intents + 2
+        || after.receipts != before.receipts + 2
+        || warden.receiver.total() != 2
     {
         return Err(ERR_RECOVER);
     }
@@ -22808,6 +23539,215 @@ mod tests {
         (disk.1, out)
     }
 
+    /// A table's block is written where it differs, a file's always in full,
+    /// and what was reported as written is stored, whatever failed before.
+    #[test]
+    fn fos_i2zcc_a_block_write_touches_only_the_sectors_that_differ() {
+        /// A disk with a volatile cache. A flush that fails forgets what it
+        /// had to store, and reads go on returning it.
+        struct Forgetful {
+            stored: std::vec::Vec<[u8; SECTOR]>,
+            shown: std::vec::Vec<[u8; SECTOR]>,
+            unsaved: std::vec::Vec<usize>,
+            faults: u32,
+            reads: std::vec::Vec<usize>,
+            writes: std::vec::Vec<u64>,
+        }
+        impl BlockBackend<SECTOR> for Forgetful {
+            fn blocks(&self) -> u64 {
+                self.stored.len() as u64
+            }
+
+            fn read_blocks(
+                &mut self,
+                lba: u64,
+                dst: &mut [[u8; SECTOR]],
+            ) -> Result<(), BlockStatus> {
+                self.reads.push(dst.len());
+                dst.copy_from_slice(&self.shown[lba as usize..][..dst.len()]);
+                Ok(())
+            }
+
+            fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+                self.writes.push(lba);
+                for (at, sector) in (lba as usize..).zip(src) {
+                    self.shown[at] = *sector;
+                    self.unsaved.push(at);
+                }
+                let unsaved = core::mem::take(&mut self.unsaved);
+                if self.faults > 0 {
+                    self.faults -= 1;
+                    return Err(BlockStatus::MediaError);
+                }
+                for at in unsaved {
+                    self.stored[at] = self.shown[at];
+                }
+                Ok(())
+            }
+        }
+        let budget = &mut AllocBudget::unlimited();
+        let all: std::vec::Vec<u64> = (8..16).collect();
+        // What changes, whether that is a file's contents, whether a flush
+        // fails, the sectors written of the eight from 8 on, and whether the
+        // block is read first. The last sector is written first, but a file's
+        // contents from their start.
+        let steps = [
+            (&[2usize, 5][..], false, false, &[10u64, 13][..], true),
+            (&[], false, false, &[], false),
+            (&[7], false, false, &[15], false),
+            (&[0], true, false, &all, false),
+            (&[], true, false, &all, false),
+            (&[1, 6], false, true, &[14], false),
+            // The disk shows the change of sector 6 and has not stored it.
+            (&[], false, false, &all, false),
+            (&[3], false, false, &all, false),
+        ];
+        for known in [true, false] {
+            let mut disk = Forgetful {
+                stored: std::vec![[0; SECTOR]; 16],
+                shown: std::vec![[0; SECTOR]; 16],
+                unsaved: std::vec::Vec::new(),
+                faults: 0,
+                reads: std::vec::Vec::new(),
+                writes: std::vec::Vec::new(),
+            };
+            let mut cache = BlockCache::default();
+            let mut block = std::vec![0u8; EXT4_BLOCK_BYTES];
+            for (step, (change, contents, fault, sectors, first)) in steps.into_iter().enumerate() {
+                for sector in change {
+                    block[sector * SECTOR] = step as u8 + 1;
+                }
+                disk.faults = u32::from(fault);
+                (disk.reads, disk.writes) = Default::default();
+                let mut through = Cached {
+                    disk: &mut disk,
+                    cache: &mut cache,
+                };
+                let wrote = match (known, contents) {
+                    (true, true) => ext4_write_data_fua(&mut through, 0, 16, 1, &block, budget),
+                    (true, false) => ext4_write_block_fua(&mut through, 0, 16, 1, &block, budget),
+                    (false, _) => ext4_write_block_fua(&mut disk, 0, 16, 1, &block, budget),
+                };
+                assert_eq!(wrote.is_err(), fault, "{step}");
+                assert_eq!(disk.stored[8..].as_flattened() == block, !fault, "{step}");
+                // Each sector is written and read back before the next one.
+                let sectors = match (known, fault) {
+                    (true, _) => sectors,
+                    (false, true) => &all[7..],
+                    (false, false) => &all,
+                };
+                if !(known && contents) {
+                    disk.writes.reverse();
+                }
+                assert_eq!(disk.writes, sectors, "{step}");
+                let mut reads = std::vec![1; sectors.len() - usize::from(fault)];
+                if known && first {
+                    reads.insert(0, 8);
+                }
+                assert_eq!(disk.reads, reads, "{step}");
+            }
+            assert_eq!(disk.stored[..8], [[0; SECTOR]; 8]);
+        }
+    }
+
+    /// Operations that share a cache report and leave exactly what they do
+    /// without one, and ask the disk for much less.
+    #[test]
+    fn fos_i2zcc_what_is_known_of_the_disk_is_what_it_holds() {
+        fn raw_bytes(io: &mut SimLoadedIo) -> Vec<[u8; SECTOR]> {
+            let mut bytes = std::vec![[0u8; SECTOR]; io.ext4_data_blocks as usize];
+            let first = io.ext4_first_lba;
+            io.ext4_disk
+                .raw
+                .disk
+                .read_blocks(first, &mut bytes)
+                .unwrap();
+            bytes
+        }
+        let names = ["a", "b", "d", "d/a", "d/b", "e", "e/c"];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut both = [false, true].map(|plain| {
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_disk.plain = plain;
+            io
+        });
+        let (mut done, mut refused) = (0, 0);
+        for step in 0..1200usize {
+            let (what, name, other) = (random(10), names[random(7)], names[random(7)]);
+            let data = std::vec![step as u8; random(5000)];
+            let [known, plain] = both.each_mut().map(|io| match what {
+                0 | 1 => std::format!("{:?}", io.ext4_make_dir(name, 0o755)),
+                2 | 3 => std::format!("{:?}", io.ext4_write_file(name, 0o644, &data)),
+                4 => std::format!("{:?}", io.ext4_unlink(name, step % 2 == 0)),
+                5 => std::format!("{:?}", io.ext4_rename(name, other)),
+                6 => std::format!("{:?}", io.ext4_set_mode(name, step as u16 & 0o777)),
+                7 => {
+                    let ino = io.ext4_open_file(name).map_or(0, |file| file.ino);
+                    let (offset, data) = (data.len() as u32 / 2, &data[..]);
+                    let change = Ext4Change::Write { offset, data };
+                    std::format!("{:?}", io.ext4_change_file(name, ino, change))
+                }
+                8 => {
+                    let mut out = std::vec![0; 9000];
+                    let read = io.ext4_read_file(name, &mut out);
+                    std::format!("{read:?} {out:?}")
+                }
+                _ => std::format!("{:?}", io.ext4_stat(name)),
+            });
+            assert!(known == plain, "{step} {what} {name}: {known} {plain}");
+            if known.starts_with("Ok") {
+                done += 1;
+            } else {
+                refused += 1;
+            }
+            let TestDisk { raw, cache, .. } = &mut both[0].ext4_disk;
+            assert!(!cache.doubt && cache.blocks.len() <= CACHED_BLOCKS);
+            for (lba, block) in &cache.blocks {
+                let mut held = [[0; SECTOR]; EXT4_SECTORS_PER_BLOCK as usize];
+                raw.disk.read_blocks(*lba, &mut held).unwrap();
+                assert!(held.as_flattened() == block, "{step} {what} {name} {lba}");
+            }
+            if step % 8 == 0 {
+                let [known, plain] = both.each_mut().map(raw_bytes);
+                assert!(known == plain, "{step} {what} {name}");
+            }
+        }
+        assert!(done > 200 && refused > 100, "{done} {refused}");
+        let [known, plain] = both.each_ref().map(|io| io.ext4_disk.raw.requests);
+        for (known, plain) in known.into_iter().zip(plain) {
+            assert!(known * 2 < plain, "{known} {plain}");
+        }
+
+        // The second look at a file asks nothing. A new mode is one sector,
+        // written and read back.
+        let mut volumes = [0o600, 0o711].map(|mode| {
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_make_dir("d", 0o755).unwrap();
+            io.ext4_write_file("d/a", 0o600, b"1").unwrap();
+            io.ext4_stat("d/a").unwrap();
+            io.ext4_disk.raw.requests = [0; 2];
+            assert_eq!(io.ext4_stat("d/a").unwrap().mode & 0o777, 0o600);
+            assert_eq!(io.ext4_disk.raw.requests, [0; 2]);
+            io.ext4_set_mode("d/a", mode).unwrap();
+            let changed = usize::from(mode != 0o600);
+            assert_eq!(io.ext4_disk.raw.requests, [changed; 2]);
+            io
+        });
+        // A change behind the cache is not seen until the disk contradicts it.
+        let [io, other] = &mut volumes;
+        core::mem::swap(&mut io.ext4_disk.raw, &mut other.ext4_disk.raw);
+        assert_eq!(io.ext4_stat("d/a").unwrap().mode & 0o777, 0o600);
+        disk_bytes(io);
+        assert!(io.ext4_disk.cache.doubt);
+        assert_eq!(io.ext4_stat("d/a").unwrap().mode & 0o777, 0o711);
+    }
+
     #[test]
     fn fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks() {
         let mut io = SimLoadedIo::new(b"");
@@ -23313,6 +24253,380 @@ mod tests {
                 assert_eq!(calls[call], Err("ext4_dir"), "{i} {call}");
             }
         }
+    }
+
+    /// What a volume holds: each path with its inode, and a file's contents.
+    type Tree = std::collections::BTreeMap<std::string::String, (u32, Option<Vec<u8>>)>;
+
+    /// All that the volume holds, and whether each inode counts exactly the
+    /// names it has. An error if one counts fewer, if a file's block is free,
+    /// or if something cannot be read.
+    fn tree(io: &mut SimLoadedIo) -> Result<(Tree, bool), &'static str> {
+        use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+        let budget = &mut AllocBudget::unlimited();
+        let (first, sectors, _) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks)?;
+        let mut used = std::vec![0; EXT4_BLOCK_BYTES];
+        ext4_read_block(&mut io.ext4_disk, first, sectors, 2, &mut used, budget)?;
+        let mut tree = Tree::new();
+        let mut contents = BTreeMap::<u32, Option<Vec<u8>>>::new();
+        let (mut names, mut counted) = (BTreeMap::<u32, u16>::new(), BTreeSet::new());
+        let mut dirs = std::vec![(EXT4_ROOT_INO, std::string::String::new())];
+        let mut block = std::vec![0; EXT4_BLOCK_BYTES];
+        while let Some((dir, above)) = dirs.pop() {
+            // What a directory with two names holds is still there only once.
+            let count = counted.insert(dir);
+            let mut index = 0;
+            while io.ext4_dir_block(dir, index, &mut block)? {
+                index += 1;
+                let mut at = 0;
+                while at < block.len() {
+                    let record = ext4_record(&block, at)?;
+                    at = record.next;
+                    if record.ino == 0 {
+                        continue;
+                    }
+                    if count {
+                        *names.entry(record.ino).or_default() += 1;
+                    }
+                    let name = core::str::from_utf8(record.name).unwrap();
+                    if matches!(name, "." | "..") {
+                        continue;
+                    }
+                    let path = match above.as_str() {
+                        "" => name.into(),
+                        above => std::format!("{above}/{name}"),
+                    };
+                    if record.file_type == EXT4_FT_DIR {
+                        contents.insert(record.ino, None);
+                        dirs.push((record.ino, path.clone()));
+                    } else if let Entry::Vacant(contents) = contents.entry(record.ino) {
+                        let file = io.ext4_open_file(&path)?;
+                        let mut blocks =
+                            file.mapped().iter().flat_map(|e| e.start..e.start + e.len);
+                        if blocks.any(|block| ext4_bit_is_free(&used, block)) {
+                            return Err("a file has a free block");
+                        }
+                        let mut bytes = std::vec![0; file.size as usize];
+                        io.ext4_read_file(&path, &mut bytes)?;
+                        contents.insert(Some(bytes));
+                    }
+                    tree.insert(path, (record.ino, contents[&record.ino].clone()));
+                }
+            }
+        }
+        let mut paths = BTreeMap::from([(EXT4_ROOT_INO, "")]);
+        paths.extend(tree.iter().map(|(path, (ino, _))| (*ino, path.as_str())));
+        let mut exact = true;
+        for (ino, path) in paths {
+            let links = io.ext4_stat(path)?.nlink;
+            if links < names[&ino] {
+                return Err("an inode counts fewer names than it has");
+            }
+            exact &= links == names[&ino];
+        }
+        Ok((tree, exact))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum NameOp {
+        Create(&'static str),
+        Mkdir(&'static str),
+        Unlink(&'static str, bool),
+        Rename(&'static str, &'static str),
+    }
+
+    /// The volume's sectors, as they are on the disk.
+    fn volume(io: &mut SimLoadedIo) -> Vec<[u8; SECTOR]> {
+        let mut held = std::vec![[0; SECTOR]; io.ext4_data_blocks as usize];
+        let disk = &mut io.ext4_disk.raw.disk;
+        disk.read_blocks(io.ext4_first_lba, &mut held).unwrap();
+        held
+    }
+
+    /// Start again with a disk that holds this volume.
+    fn start_with(io: &mut SimLoadedIo, held: &[[u8; SECTOR]]) {
+        let disk = &mut io.ext4_disk.raw.disk;
+        disk.write_blocks(io.ext4_first_lba, held).unwrap();
+        io.ext4_disk.cache = BlockCache::default();
+    }
+
+    /// Do `op`, and then look at what a power cut after each of its sector
+    /// writes leaves. Say how many there are. The volume is as before then.
+    fn cut_everywhere(io: &mut SimLoadedIo, op: NameOp) -> Result<usize, &'static str> {
+        let start = volume(io);
+        let (before, exact) = tree(io).unwrap();
+        assert!(exact, "{op:?}: the volume is wrong to begin with");
+        io.ext4_disk.raw.log = Some(Vec::new());
+        let done = match op {
+            NameOp::Create(name) => io.ext4_write_sync_file(name, &[7; 5000]),
+            NameOp::Mkdir(name) => io.ext4_mkdir(name),
+            NameOp::Unlink(name, dir) => io.ext4_unlink(name, dir),
+            NameOp::Rename(old, new) => io.ext4_rename(old, new),
+        };
+        let log = io.ext4_disk.raw.log.take().unwrap();
+        if done.is_err() {
+            assert!(log.is_empty() && volume(io) == start, "{op:?}: {done:?}");
+        }
+        done?;
+        let (after, exact) = tree(io).unwrap();
+        assert!(exact, "{op:?}: an inode counts names it does not have");
+
+        let mut held = start.clone();
+        for (index, (lba, sector)) in log.iter().enumerate() {
+            held[(lba - io.ext4_first_lba) as usize] = *sector;
+            start_with(io, &held);
+            let at = std::format!("{op:?}, a cut after write {} of {}", index + 1, log.len());
+            let now = tree(io).expect(&at).0;
+            // Each name has what it had before, or what it has in the end.
+            for path in before.keys().chain(after.keys()).chain(now.keys()) {
+                let known = [before.get(path), after.get(path)].contains(&now.get(path));
+                assert!(known, "{at}: {path}");
+            }
+            if let NameOp::Rename(old, new) = op {
+                let moved = &before[old];
+                match [old, new].map(|name| now.get(name) == Some(moved)) {
+                    [false, false] => panic!("{at}: both names are lost"),
+                    [true, true] => use_either_name(io, &held, [old, new], &at),
+                    _ => {}
+                }
+            }
+        }
+        start_with(io, &start);
+        Ok(log.len())
+    }
+
+    /// A cut has left one inode with two names. Take away either of them, in
+    /// each way there is, and go on with the other one.
+    fn use_either_name(io: &mut SimLoadedIo, held: &[[u8; SECTOR]], names: [&str; 2], at: &str) {
+        let [old, new] = names;
+        for (gone, kept, replace) in [
+            (old, new, false),
+            (new, old, false),
+            (old, new, true),
+            (new, old, true),
+        ] {
+            start_with(io, held);
+            let before = tree(io).unwrap().0;
+            let dir = before[kept].1.is_none();
+            if before.contains_key(&std::format!("{kept}/in")) {
+                assert_eq!(io.ext4_unlink(gone, true), Err("enotempty"), "{at}");
+                // It is the same directory under both names.
+                let below = std::format!("{kept}/in/{gone}").replace("in/sub/", "in/");
+                assert_eq!(io.ext4_rename(gone, &below), Err("bad_arg"), "{at}");
+                continue;
+            }
+            let spares = if dir {
+                ["sub/spared", "sub/others"]
+            } else {
+                ["sub/spare", "sub/other"]
+            };
+            let done = if replace {
+                let spare = spares.into_iter().find(|name| !names.contains(name));
+                io.ext4_rename(spare.unwrap(), gone)
+            } else {
+                io.ext4_unlink(gone, dir)
+            };
+            assert_eq!(done, Ok(()), "{at}");
+            // Whatever is free now gets other contents.
+            let fresh = std::vec![0xA5; 3 * EXT4_BLOCK_BYTES];
+            io.ext4_write_sync_file("sub/fresh", &fresh).unwrap();
+            if dir {
+                let inside = std::format!("{kept}/in");
+                assert_eq!(io.ext4_write_sync_file(&inside, b"in"), Ok(()), "{at}");
+            }
+            let now = tree(io).expect(at).0;
+            assert!(now.get(kept) == before.get(kept), "{at}: {kept}");
+            assert!(now.get(gone) != before.get(gone), "{at}: {gone}");
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum OldIs {
+        File,
+        EmptyDir,
+        FullDir,
+    }
+
+    const LONG_NAME: &str = "a-name-of-forty-letters-for-two-sectors-";
+    const LONG_NAME_BELOW: &str = "sub/a-name-of-forty-letters-for-two-sectors-";
+    /// This many more bytes of names fill the root directory's first block.
+    const FILL_BLOCK: usize = EXT4_BLOCK_BYTES - 52;
+
+    /// Add names to the root directory that take `bytes`, all for one file.
+    fn fill_root(io: &mut SimLoadedIo, bytes: usize) {
+        let (known, mut left) = (records(io, "").len(), bytes);
+        let mut names = Vec::new();
+        while left > 0 {
+            // No record is shorter than 12 bytes.
+            let take = if (73..84).contains(&left) {
+                left - 12
+            } else {
+                left.min(72)
+            };
+            let start = std::format!("{:03}-", known + names.len());
+            names.push(std::format!("{start:x<width$}", width = take - 8));
+            left -= take;
+        }
+        let ino = io.ext4_stat("filler").unwrap().ino;
+        name_file(io, "", 0, ino, &names);
+        patch_inode(io, "filler", |inode| {
+            let links = ext4_u16(inode, 26) + names.len() as u16;
+            ext4_put_u16(inode, 26, links);
+        });
+    }
+
+    /// A root directory with `skip` bytes of names before `old`, then the long
+    /// name if there is one already, and then `kept`. With a `hole`, a record
+    /// without an inode comes before them.
+    fn volume_with_old(skip: usize, old: OldIs, hole: bool, both: bool) -> SimLoadedIo {
+        let mut io = SimLoadedIo::new(b"");
+        for dir in ["sub", "sub/spared", "sub/others"] {
+            io.ext4_mkdir(dir).unwrap();
+        }
+        for file in ["filler", "sub/spare", "sub/other"] {
+            io.ext4_write_sync_file(file, file.as_bytes()).unwrap();
+        }
+        if skip == FILL_BLOCK {
+            grow_dir(&mut io, "", 1);
+        }
+        fill_root(&mut io, skip);
+        let hole = hole.then(|| {
+            fill_root(&mut io, 72);
+            records(&mut io, "").pop().unwrap().2.start
+        });
+        let mut add = |name: &str, bytes: &[u8]| {
+            if old == OldIs::File {
+                io.ext4_write_sync_file(name, bytes).unwrap();
+            } else {
+                io.ext4_mkdir(name).unwrap();
+            }
+        };
+        add("old", &[1; 5000]);
+        if both {
+            add(LONG_NAME, &[2; 9000]);
+        }
+        if old == OldIs::FullDir {
+            io.ext4_mkdir("old/in").unwrap();
+            io.ext4_write_sync_file("old/note", b"note").unwrap();
+        }
+        io.ext4_write_sync_file("kept", b"kept").unwrap();
+        if let Some(at) = hole {
+            patch_dir(&mut io, "", 0, |block| ext4_put_u32(block, at, 0));
+            patch_inode(&mut io, "filler", |inode| {
+                let links = ext4_u16(inode, 26) - 1;
+                ext4_put_u16(inode, 26, links);
+            });
+        }
+        io
+    }
+
+    /// So many bytes before `old` that the names after them lie in the first
+    /// sector, on both sides of its end at every distance, or in a second
+    /// block, where `old` is the first record.
+    fn skips(step: usize) -> impl Iterator<Item = usize> {
+        [0, FILL_BLOCK].into_iter().chain((384..=468).step_by(step))
+    }
+
+    #[test]
+    fn fos_gmu0o_17_a_cut_while_a_name_is_added_leaves_the_directory_readable() {
+        for (skip, hole) in skips(4).flat_map(|skip| [(skip, false), (skip, true)]) {
+            if hole && skip == FILL_BLOCK {
+                continue;
+            }
+            let io = &mut volume_with_old(skip, OldIs::File, hole, false);
+            for op in [
+                NameOp::Create(LONG_NAME),
+                NameOp::Mkdir(LONG_NAME),
+                NameOp::Unlink("old", false),
+                NameOp::Unlink("sub/spared", true),
+            ] {
+                assert!(cut_everywhere(io, op).is_ok(), "{op:?} {skip} {hole}");
+            }
+            // The place that a removed name leaves is used again.
+            io.ext4_unlink("old", false).unwrap();
+            for op in [NameOp::Create("old"), NameOp::Mkdir(LONG_NAME)] {
+                assert!(cut_everywhere(io, op).is_ok(), "{op:?} {skip} {hole}");
+            }
+        }
+    }
+
+    #[test]
+    fn fos_gmu0o_17_a_cut_while_a_file_is_renamed_leaves_it_a_name() {
+        for (skip, both) in skips(4).flat_map(|skip| [(skip, false), (skip, true)]) {
+            let io = &mut volume_with_old(skip, OldIs::File, false, both);
+            for op in [
+                NameOp::Rename("old", LONG_NAME),
+                NameOp::Rename("old", LONG_NAME_BELOW),
+                NameOp::Rename("old", "sub/spare"),
+                NameOp::Rename("sub/spare", "old"),
+            ] {
+                assert!(cut_everywhere(io, op).is_ok(), "{op:?} {skip} {both}");
+            }
+        }
+        for skip in skips(12).filter(|skip| *skip != FILL_BLOCK) {
+            let io = &mut volume_with_old(skip, OldIs::File, true, false);
+            let op = NameOp::Rename("old", LONG_NAME);
+            assert!(cut_everywhere(io, op).is_ok(), "{op:?} {skip}");
+        }
+    }
+
+    #[test]
+    fn fos_gmu0o_17_a_cut_while_a_directory_is_renamed_leaves_it_a_name() {
+        for old in [OldIs::EmptyDir, OldIs::FullDir] {
+            for (skip, both) in skips(28).flat_map(|skip| [(skip, false), (skip, true)]) {
+                let io = &mut volume_with_old(skip, old, false, both);
+                for op in [
+                    NameOp::Rename("old", LONG_NAME),
+                    NameOp::Rename("old", LONG_NAME_BELOW),
+                    NameOp::Rename("old", "sub/spared"),
+                    NameOp::Rename("sub/others", LONG_NAME),
+                ] {
+                    assert!(cut_everywhere(io, op).is_ok(), "{op:?} {skip} {both}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fos_gmu0o_17_a_name_without_room_changes_nothing() {
+        for old in [OldIs::File, OldIs::EmptyDir] {
+            // The long name takes 48 bytes.
+            for (room, want) in [
+                (48, None),
+                (44, Some("ext4_nospc")),
+                (0, Some("ext4_nospc")),
+            ] {
+                let io = &mut volume_with_old(0, old, false, false);
+                let (name, _, place) = records(io, "").pop().unwrap();
+                let end = place.start + (8 + name.len()).next_multiple_of(4);
+                fill_root(io, EXT4_BLOCK_BYTES - end - room);
+                for op in [
+                    NameOp::Create(LONG_NAME),
+                    NameOp::Mkdir(LONG_NAME),
+                    NameOp::Rename("old", LONG_NAME),
+                    NameOp::Rename("sub/spare", LONG_NAME),
+                ] {
+                    assert_eq!(cut_everywhere(io, op).err(), want, "{op:?} {room}");
+                }
+                // A name that fits where the old one is needs no other room.
+                assert_eq!(cut_everywhere(io, NameOp::Rename("old", "OLD")), Ok(1));
+            }
+        }
+    }
+
+    #[test]
+    fn fos_gmu0o_17_what_a_name_costs() {
+        // Both names in the first sector, and one on each side of its end.
+        let costs = [0, 436].map(|skip| {
+            let io = &mut volume_with_old(skip, OldIs::File, false, false);
+            let mut cost = |op| cut_everywhere(io, op).unwrap();
+            [
+                cost(NameOp::Create(LONG_NAME)),
+                cost(NameOp::Rename("old", LONG_NAME)),
+            ]
+        });
+        assert_eq!(costs, [[22, 1], [23, 5]]);
     }
 
     #[test]
@@ -23963,6 +25277,82 @@ mod tests {
         }
     }
 
+    /// A disk as the operations of a loaded program see it.
+    pub(super) struct TestDisk {
+        raw: RawDisk,
+        cache: BlockCache,
+        /// Nothing is kept: each request goes to the disk.
+        plain: bool,
+    }
+
+    impl TestDisk {
+        fn known(&mut self) -> Cached<'_, RawDisk> {
+            Cached {
+                disk: &mut self.raw,
+                cache: &mut self.cache,
+            }
+        }
+    }
+
+    impl BlockBackend<SECTOR> for TestDisk {
+        fn blocks(&self) -> u64 {
+            self.raw.blocks()
+        }
+
+        fn read_blocks(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            if self.plain {
+                return self.raw.read_blocks(lba, dst);
+            }
+            self.known().read_blocks(lba, dst)
+        }
+
+        fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            if self.plain {
+                return self.raw.write_blocks(lba, src);
+            }
+            self.known().write_blocks(lba, src)
+        }
+
+        fn reads_are_durable(&self) -> bool {
+            !self.plain && !self.cache.doubt
+        }
+    }
+
+    /// A disk that refuses some writes.
+    struct RawDisk {
+        disk: SimDisk<SECTOR>,
+        /// Writes to these blocks fail, this many times.
+        bad: (core::ops::Range<u64>, u32),
+        /// The reads and the writes that reached it.
+        requests: [usize; 2],
+        /// Each sector that it has stored, in order, once a test asks for it.
+        log: Option<Vec<(u64, [u8; SECTOR])>>,
+    }
+
+    impl BlockBackend<SECTOR> for RawDisk {
+        fn blocks(&self) -> u64 {
+            self.disk.blocks()
+        }
+
+        fn read_blocks(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            self.requests[0] += 1;
+            self.disk.read_blocks(lba, dst)
+        }
+
+        fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+            self.requests[1] += 1;
+            let (blocks, times) = &mut self.bad;
+            if *times > 0 && lba < blocks.end && lba + src.len() as u64 > blocks.start {
+                *times -= 1;
+                return Err(BlockStatus::MediaError);
+            }
+            if let Some(log) = &mut self.log {
+                log.extend((lba..).zip(src.iter().copied()));
+            }
+            self.disk.write_blocks(lba, src)
+        }
+    }
+
     pub(super) struct SimLoadedIo {
         os_release: Option<&'static [u8]>,
         slot: Option<VerifiedSlotSummary>,
@@ -23979,7 +25369,7 @@ mod tests {
         pending_accepts: Vec<(u16, Vec<u8>)>,
         server_replies: Vec<(u16, Vec<u8>)>,
         sectors: Vec<[u8; SECTOR]>,
-        ext4_disk: SimDisk<SECTOR>,
+        ext4_disk: TestDisk,
         ext4_first_lba: u64,
         ext4_data_blocks: u64,
     }
@@ -24019,7 +25409,16 @@ mod tests {
                 pending_accepts: Vec::new(),
                 server_replies: Vec::new(),
                 sectors: std::vec![[0u8; SECTOR]; 4],
-                ext4_disk: format_test_ext4_disk(ext4_first_lba, ext4_data_blocks),
+                ext4_disk: TestDisk {
+                    raw: RawDisk {
+                        disk: format_test_ext4_disk(ext4_first_lba, ext4_data_blocks),
+                        bad: (0..0, 0),
+                        requests: [0; 2],
+                        log: None,
+                    },
+                    cache: BlockCache::default(),
+                    plain: false,
+                },
                 ext4_first_lba,
                 ext4_data_blocks,
             }
@@ -25972,7 +27371,7 @@ mod tests {
             "tampered Witness must block ext4 mkdir"
         );
 
-        // Track G (`FOS-INV-05`, `FOS-INV-10`, `FOS-INV-11`):
+        // Track G (`FOS-INV-10`, `FOS-INV-11`):
         // Bidirectional console RX (`CON:READ` + Linux `read(0)`), working directory
         // (`chdir`/`getcwd` + relative path resolution + root-escape confinement),
         // and W^X-enforced anonymous `mmap`/`munmap` with page scrub + Witness audit!
@@ -26083,7 +27482,7 @@ mod tests {
                 lsys(80, [gp_dotdot, 0, 0, 0, 0, 0], None, false),
                 lsys(79, [gb_cwd3, 32, 0, 0, 0, 0], None, false),
                 lsys(257, [at_fdcwd, gp_escape, 0, 0, 0, 0], None, false),
-                // mmap(RWX) -> -EACCES + Witness policy_deny (FOS-INV-05)!
+                // mmap(RWX) -> -EACCES + Witness policy_deny (FOS-INV-11)!
                 lsys(9, [0, 4096, anon_rwx, anon_flags, u64::MAX, 0], None, false),
                 // mmap(RW, 4096) -> mmap_va; read /etc/os-release or write directly? munmap -> 0; re-mmap -> mmap_va!
                 lsys(9, [0, 4096, anon_rw, anon_flags, u64::MAX, 0], None, false),
@@ -26486,7 +27885,7 @@ mod tests {
             (one(2, [gp_copy, LINUX_O_RDWR, 0]), 4),
             (
                 lsys(72, [4, LINUX_F_GETFL, 0, 0, 0, 0], None, false),
-                LINUX_O_RDWR,
+                LINUX_O_RDWR | linux_abi::x86_64::open::O_LARGEFILE,
             ),
             // At the end, in the middle, and each read back at once.
             (end(4), 40_000),
@@ -26546,17 +27945,26 @@ mod tests {
         long.extend([b'n'; 255]);
         long.push(0);
         let gp_long = gp(&mut g_lin_elf, 0x600, &long);
-        let run_large = |io: &mut SimLoadedIo, script: &[(LoadedStop, u64)]| {
+        let gp_t = gp(&mut g_lin_elf, 0x710, b"/data/made/t\0");
+        let gp_four = gp(&mut g_lin_elf, 0x720, &4u32.to_le_bytes());
+        let gp_seven = gp(&mut g_lin_elf, 0x728, &7u32.to_le_bytes());
+        let part = [gp_text.to_le_bytes(), 3u64.to_le_bytes()].concat();
+        let gp_parts = gp(&mut g_lin_elf, 0x730, &part.repeat(2));
+        let gp_warden = gp(&mut g_lin_elf, 0x760, b"/proc/self/warden\0");
+        let run_elf = |elf: &[u8], io: &mut SimLoadedIo, script: &[(LoadedStop, u64)]| {
             let mut calls: std::vec::Vec<_> = script.iter().map(|&(call, _)| call).collect();
             calls.push(lsys(231, [0; 6], Some(0), false));
             let mut ram = Vec::new();
             let ios = (Some(io), Some(&mut ram));
-            let (result, seen, _) =
-                boot_linux(&g_lin_elf, TargetIsa::X86_64, &calls, false, ios.0, ios.1);
+            let (result, seen, _) = boot_linux(elf, TargetIsa::X86_64, &calls, false, ios.0, ios.1);
             let mut want = std::vec![Seen::Start];
             want.extend(script.iter().map(|&(_, ret)| Seen::Linux(ret)));
             want.push(Seen::Retire);
-            assert_eq!((result, seen), (Ok(()), want));
+            (ram, (result, seen), (Ok(()), want))
+        };
+        let run_large = |io: &mut SimLoadedIo, script: &[(LoadedStop, u64)]| {
+            let (ram, got, want) = run_elf(&g_lin_elf, io, script);
+            assert_eq!(got, want);
             ram
         };
         let mut io = large_io();
@@ -26730,6 +28138,7 @@ mod tests {
         // Each write of one that appends goes to the end, wherever that is by
         // then, and leaves it there; it reads from the start (`fos-0voak`).
         let (append, rw) = (LINUX_O_APPEND, LINUX_O_RDWR);
+        let large = linux_abi::x86_64::open::O_LARGEFILE;
         let mut io = SimLoadedIo::new(os_rel);
         io.ext4_write_sync_file("five", b"ab").unwrap();
         let ram = run_large(
@@ -26746,11 +28155,11 @@ mod tests {
                 // `pwrite(2)`: so does one that says where.
                 (pwrite(4, gp_text + 8, 2, 0), 2),
                 (cur(4), 5),
-                (status(3), rw | append),
-                (status(4), LINUX_O_WRONLY | append),
+                (status(3), rw | append | large),
+                (status(4), LINUX_O_WRONLY | append | large),
                 (set_status(3, 0), 0),
-                (status(3), rw),
-                (status(4), LINUX_O_WRONLY | append),
+                (status(3), rw | large),
+                (status(4), LINUX_O_WRONLY | append | large),
                 (pwrite(3, gp_text, 1, 0), 1),
                 (set_status(3, append), 0),
                 (pwrite(3, gp_text, 1, 0), 1),
@@ -26982,6 +28391,46 @@ mod tests {
         let ram = run_large(&mut io, &script);
         let want = [wire(&files[..9]), wire(&left)].concat();
         assert!(ram[(parts[0] - WINDOW.base) as usize..][..want.len()] == want);
+
+        // A program may change its own volume as often as it likes
+        // (`fos-bsitw`): here 10,000 times, with 2,500 failures in between.
+        // Each has its permit, and a failure has a second receipt that says
+        // its outcome stays unknown.
+        let mut io = SimLoadedIo::new(os_rel);
+        io.ext4_mkdir("many").unwrap();
+        let make = one(83, [gp_made, 0o755, 0]);
+        let round = [
+            (make, 0),
+            (make, refused(LINUX_EEXIST)),
+            (one(90, [gp_made, 0o700, 0]), 0),
+            (one(90, [gp_made, 0o755, 0]), 0),
+            (one(84, [gp_made, 0, 0]), 0),
+        ];
+        let status = |hash: &str| {
+            std::format!(
+                "mediation=enforce\npolicy_epoch=1\ncontrol_admin_refused=1\ndecisions=12500\n\
+                 permits=12500\nintents=12500\nreceipts=15000\nobserved=12500\ndenied=0\n\
+                 net_ports=any\nnet_uses_remaining=32\nfs_uses_remaining=unlimited\n\
+                 last_dispatch={hash}\naudit_degraded=0\naudit_degraded_denies=0\n"
+            )
+        };
+        let size = status(&"0".repeat(16)).len();
+        let mut script = std::vec![map];
+        script.extend(round.repeat(2_500));
+        script.extend([
+            (open(gp_warden, 0), 3),
+            (one(0, [3, parts[0], 512]), size as u64),
+        ]);
+        let ram = run_large(&mut io, &script);
+        let got = &ram[(parts[0] - WINDOW.base) as usize..][..size];
+        let got = core::str::from_utf8(got).unwrap();
+        let hash = got.split_once("last_dispatch=").unwrap().1;
+        assert_eq!(got, status(&hash[..16]));
+        assert_eq!(io.ext4_stat("many/new"), Err("enoent"));
+        // The audit log counted them too: one record for each change.
+        let mut log = [0u8; 3072];
+        let (last, _) = io.witness_read(&mut log).unwrap();
+        assert_eq!(last.count, 10_000);
 
         // A directory that is not on the disk lists the same way.
         let budget = &mut AllocBudget::unlimited();
@@ -27321,6 +28770,567 @@ mod tests {
             Ok(letters.len())
         );
         assert!(kept == [b"REL", &letters[3..]].concat());
+
+        // A write that the disk refuses (`fos-9xdjs.1`). Each `fsync` and the
+        // last `close` say so, and what the disk never got is in the audit log
+        // by the time that nobody can try again: the file, and which bytes.
+        let faulty = |blocks: core::ops::Range<u64>, times: u32| {
+            let mut io = large_io();
+            io.ext4_mkdir("many").unwrap();
+            io.ext4_mkdir("made").unwrap();
+            io.ext4_disk.raw.bad = (blocks, times);
+            io
+        };
+        let said = |io: &mut SimLoadedIo| {
+            let mut text = [0u8; 3072];
+            let (_, len) = io.witness_read(&mut text).unwrap();
+            let mut said = std::vec::Vec::new();
+            for line in core::str::from_utf8(&text[..len]).unwrap().lines() {
+                let fields: std::vec::Vec<&str> = line.split(' ').skip(1).take(4).collect();
+                said.push(fields.join(" "));
+            }
+            said
+        };
+        let lost = |out: i64, targets: &[&str]| -> std::vec::Vec<std::string::String> {
+            let line = |target| std::format!("kind=write_lost dec=DENY out={out} target={target}");
+            targets.iter().map(line).collect()
+        };
+        let synced = |target: &str| {
+            let line = std::format!("kind=ext4_fsync dec=ALLOW out=0 target={target}");
+            std::vec![line]
+        };
+        let f6 = ["many/f6-xxxxxxxx", "x", "0+3"];
+        let volume = {
+            let io = large_io();
+            io.ext4_first_lba + EXT4_DATA_OFFSET_SECTORS..u64::MAX
+        };
+        let log = {
+            let area = large_io().audit_area();
+            area.first_lba..area.first_lba + u64::from(area.blocks)
+        };
+        let eio = refused(LINUX_EIO);
+        let make = [
+            (one(85, [gp_f6, 0o644, 0]), 3),
+            (one(1, [3, gp_text, 3]), 3),
+        ];
+        let fsync = |fd: u64| one(74, [fd, 0, 0]);
+        let after_make = |more: &[(LoadedStop, u64)]| [&make[..], more].concat();
+        // At `fsync`, again, and at `close`; at `dup2`, which reports nothing;
+        // and at exit.
+        for script in [
+            after_make(&[(fsync(3), eio), (fsync(3), eio), (one(3, [3, 0, 0]), eio)]),
+            after_make(&[(one(33, [1, 3, 0]), 3)]),
+            after_make(&[]),
+        ] {
+            let mut io = faulty(volume.clone(), u32::MAX);
+            run_large(&mut io, &script);
+            assert_eq!(said(&mut io), lost(LINUX_EIO, &f6));
+            let gone = io.ext4_read_file("many/f6-xxxxxxxxx", &mut ebuf);
+            assert_eq!(gone, Err("enoent"));
+        }
+        // A part of a file that is not held whole.
+        let mut io = faulty(volume.clone(), u32::MAX);
+        let change = [
+            (one(2, [gp_big, LINUX_O_RDWR, 0]), 3),
+            (pwrite(3, gp_text, 3, 10), 3),
+            (one(3, [3, 0, 0]), eio),
+        ];
+        run_large(&mut io, &change);
+        assert_eq!(said(&mut io), lost(LINUX_EIO, &["big.bin", "10+3"]));
+        // The disk, the audit log, or one after the other refuses once. The
+        // next `fsync` does what is missing, the record too. After the last
+        // `close` the next call that takes a path does.
+        let (close, open) = (one(3, [3, 0, 0]), one(2, [gp_f6, 0, 0]));
+        for (blocks, times, more) in [
+            (volume.clone(), 1, [(fsync(3), eio), (fsync(3), 0)]),
+            (log.clone(), 1, [(fsync(3), eio), (fsync(3), 0)]),
+            (log.clone(), 1, [(close, eio), (open, 3)]),
+            (0..u64::MAX, 2, [(close, eio), (open, 3)]),
+        ] {
+            let mut io = faulty(blocks, times);
+            run_large(&mut io, &after_make(&more));
+            assert_eq!(io.ext4_disk.raw.bad.1, 0);
+            assert_eq!(said(&mut io), synced("many/f6-xxxxxxxx"));
+            assert_eq!(io.ext4_read_file("many/f6-xxxxxxxxx", &mut ebuf), Ok(3));
+            assert_eq!(&ebuf[..3], b"REL");
+        }
+        // Neither the bytes nor their loss can be written: the run has failed.
+        // A killed program's bytes are lost without a try to write them.
+        let calls = |last: &[LoadedStop]| {
+            let made = make.iter().map(|&(call, _)| call);
+            made.chain(last.iter().copied())
+                .collect::<std::vec::Vec<_>>()
+        };
+        let exit = lsys(231, [0; 6], Some(0), false);
+        let mut io = faulty(0..u64::MAX, u32::MAX);
+        let x86 = TargetIsa::X86_64;
+        let unsaved = calls(&[exit]);
+        let (unsaved, _, _) = boot_linux(&g_lin_elf, x86, &unsaved, false, Some(&mut io), None);
+        assert_eq!(unsaved, Err("reason=loaded_unsaved"));
+        let mut io = faulty(0..0, 0);
+        let killed = calls(&[lsys(24, [0; 6], None, true), exit]);
+        let (restarted, _, _) = boot_linux(&g_lin_elf, x86, &killed, true, Some(&mut io), None);
+        assert_eq!(restarted, Ok(()));
+        assert_eq!(said(&mut io), lost(0, &f6));
+        // `fsync` on a directory puts the new files in it on the disk, before
+        // anything else does, or says that it cannot. Others can wait.
+        let made = (one(2, [gp_dir, 0, 0]), 3);
+        let mut io = faulty(0..0, 0);
+        run_large(
+            &mut io,
+            &[
+                made,
+                (one(85, [gp_f6, 0o644, 0]), 4),
+                (one(85, [gp_x, 0o644, 0]), 5),
+                (fsync(3), 0),
+                (one(1, [4, gp_text, 3]), 3),
+            ],
+        );
+        let (other, new) = (synced("many/f6-xxxxxxxx"), synced("made/x"));
+        assert_eq!(said(&mut io), [&other[..], &new, &other].concat());
+        for (path, answer) in [(gp_x, eio), (gp_f6, 0)] {
+            let mut io = faulty(volume.clone(), u32::MAX);
+            let script = [made, (one(85, [path, 0o644, 0]), 4), (fsync(3), answer)];
+            run_large(&mut io, &script);
+        }
+
+        // Each two values of the flags of `open` together, as Linux answered
+        // them (`scripts/probe_linux_open_flags.py`). It has a file system for
+        // `O_DIRECT` and `O_TMPFILE`, and this kernel refuses both.
+        const ON_OFF: [&str; 14] = [
+            "CREAT",
+            "TRUNC",
+            "APPEND",
+            "NONBLOCK",
+            "CLOEXEC",
+            "NOFOLLOW",
+            "NOATIME",
+            "NOCTTY",
+            "LARGEFILE",
+            "EXCL",
+            "DIRECTORY",
+            "PATH",
+            "DIRECT",
+            "TMPFILE",
+        ];
+        let flag = |word: &str| match word {
+            "RDONLY" => 0,
+            "WRONLY" => LINUX_O_WRONLY,
+            "RDWR" => LINUX_O_RDWR,
+            "NOACCESS" => LINUX_O_ACCMODE,
+            "CREAT" => LINUX_O_CREAT,
+            "TRUNC" => LINUX_O_TRUNC,
+            "APPEND" => LINUX_O_APPEND,
+            "NONBLOCK" => LINUX_O_NONBLOCK,
+            "CLOEXEC" => LINUX_O_CLOEXEC,
+            "NOFOLLOW" => linux_abi::x86_64::open::O_NOFOLLOW,
+            "NOATIME" => LINUX_O_NOATIME,
+            "NOCTTY" => LINUX_O_NOCTTY,
+            "LARGEFILE" => linux_abi::x86_64::open::O_LARGEFILE,
+            "EXCL" => LINUX_O_EXCL,
+            "DIRECTORY" => linux_abi::x86_64::open::O_DIRECTORY,
+            "PATH" => LINUX_O_PATH,
+            "DIRECT" => linux_abi::x86_64::open::O_DIRECT,
+            "TMPFILE" => linux_abi::x86_64::open_whole::O_TMPFILE,
+            "DSYNC" => LINUX_O_DSYNC,
+            "SYNC" => LINUX_O_SYNC,
+            other => panic!("flag {other}"),
+        };
+        let flags = |words: &str| words.split('|').fold(0, |all, word| all | flag(word));
+        let answer = |word: &str| match word {
+            "ok" => 0,
+            "EACCES" => refused(LINUX_EACCES),
+            "EBADF" => refused(LINUX_EBADF),
+            "EEXIST" => refused(LINUX_EEXIST),
+            "EINVAL" => refused(LINUX_EINVAL),
+            "EISDIR" => refused(LINUX_EISDIR),
+            "ELOOP" => refused(LINUX_ELOOP),
+            "ENOENT" => refused(LINUX_ENOENT),
+            "ENOTDIR" => refused(LINUX_ENOTDIR),
+            "EXDEV" => refused(LINUX_EXDEV),
+            other => panic!("answer {other}"),
+        };
+        let getfl = |fd: u64| one(72, [fd, LINUX_F_GETFL, 0]);
+        let setfl = |fd: u64, flags: u64| one(72, [fd, LINUX_F_SETFL, flags]);
+        let table = include_str!("../tests/linux_open_flags.txt");
+        let (rows, alone): (std::vec::Vec<_>, std::vec::Vec<_>) = table
+            .lines()
+            .map(|row| row.split_once(" = ").unwrap())
+            .partition(|(call, _)| call.split(' ').count() == 2 && !call.starts_with("link"));
+        let mut met = std::collections::BTreeSet::new();
+        let mut io = faulty(0..0, 0);
+        for &(call, got) in &rows {
+            std::println!("{call} = {got}");
+            let (words, target) = call.split_once(' ').unwrap();
+            let has = |name: &str| words.split('|').any(|word| word == name);
+            let sync = ["DSYNC", "SYNC"].into_iter().find(|name| has(name));
+            let mut values = std::vec![
+                ("access", words.split('|').next().unwrap()),
+                ("sync", sync.unwrap_or("none")),
+                ("target", target),
+            ];
+            values.extend(ON_OFF.map(|name| (name, if has(name) { "on" } else { "off" })));
+            for &one in &values {
+                met.extend(values.iter().map(|&other| (one, other)));
+            }
+            let _ = io.ext4_unlink("made/t", false);
+            if target == "file" {
+                io.ext4_write_file("made/t", 0o644, b"abcdef").unwrap();
+            }
+            let path = if target == "dir" { gp_dir } else { gp_t };
+            let open = one(2, [path, flags(words), 0o644]);
+            let (got, mut after) = match got.split_once(" after=") {
+                Some((got, after)) => (got, after),
+                None => (got, ""),
+            };
+            let mut script = std::vec::Vec::new();
+            if !has("PATH") && (has("DIRECT") || has("TMPFILE")) {
+                let errno = if has("TMPFILE") {
+                    LINUX_EOPNOTSUPP
+                } else {
+                    LINUX_EINVAL
+                };
+                script.push((open, refused(errno)));
+                after = if target == "file" { "abcdef" } else { "none" };
+            } else if let Some(got) = got.strip_prefix("ok ") {
+                let mut got = got.split(' ');
+                script.push((open, 3));
+                script.push((getfl(3), flags(got.next().unwrap())));
+                script.push(match got.next().unwrap().strip_prefix("read=").unwrap() {
+                    "end" => (one(0, [3, gb_in, 1]), 0),
+                    "a" => (one(0, [3, gb_in, 1]), 1),
+                    errno => (one(0, [3, gb_in, 1]), answer(errno)),
+                });
+                script.push(match got.next().unwrap().strip_prefix("write=").unwrap() {
+                    "2" => (one(1, [3, gp_text, 2]), 2),
+                    errno => (one(1, [3, gp_text, 2]), answer(errno)),
+                });
+            } else {
+                script.push((open, answer(got)));
+            }
+            run_large(&mut io, &script);
+            if target != "dir" {
+                let mut held = [0u8; 16];
+                let held = io
+                    .ext4_read_file("made/t", &mut held)
+                    .map(|n| held[..n].to_vec());
+                let want = match after {
+                    "none" => Err("enoent"),
+                    "empty" => Ok(std::vec![]),
+                    bytes => Ok(bytes.replace("XY", "RE").into_bytes()),
+                };
+                assert_eq!(held, want, "{call}");
+            }
+        }
+        let mut all = std::vec![];
+        all.extend(["RDONLY", "WRONLY", "RDWR", "NOACCESS"].map(|value| ("access", value)));
+        all.extend(["none", "DSYNC", "SYNC"].map(|value| ("sync", value)));
+        all.extend(["file", "none", "dir"].map(|value| ("target", value)));
+        all.extend(
+            ON_OFF
+                .iter()
+                .flat_map(|&name| [(name, "on"), (name, "off")]),
+        );
+        for &one in &all {
+            for &other in all.iter().filter(|other| other.0 != one.0) {
+                assert!(
+                    met.contains(&(one, other)),
+                    "never together: {one:?} {other:?}"
+                );
+            }
+        }
+        // The rows that are not one `open`: what `F_SETFL` leaves alone, and a
+        // path in `/proc/self/fd`.
+        io.ext4_write_file("made/t", 0o644, b"abcdef").unwrap();
+        let mut changes = 0;
+        for (call, got) in alone.iter().filter(|(call, _)| call.starts_with("setfl")) {
+            let words: std::vec::Vec<&str> = call.split(' ').collect();
+            let script = [
+                (one(2, [gp_t, LINUX_O_RDWR | flag(words[3]), 0]), 3),
+                (setfl(3, flags(words[1])), 0),
+                (getfl(3), flags(got.strip_prefix("ok ").unwrap())),
+            ];
+            run_large(&mut io, &script);
+            changes += 1;
+        }
+        assert_eq!(changes, 6);
+        assert!(alone.contains(&("link NOFOLLOW", "ELOOP")));
+        let nofollow = flag("NOFOLLOW");
+        run_large(
+            &mut io,
+            &[
+                (one(2, [gp_t, 0, 0]), 3),
+                (one(2, [gp_t, 0, 0]), 4),
+                (one(2, [gp_fd4, nofollow, 0]), refused(LINUX_ELOOP)),
+                (one(2, [gp_fd4, 0, 0]), 5),
+            ],
+        );
+        // The rows about Landlock (`fos-6hmhv`): what a program that binds itself
+        // to a policy gets for its calls, and what those change on the disk.
+        let world = |io: &mut SimLoadedIo| {
+            let mut found = std::collections::BTreeMap::new();
+            for name in [
+                "file", "other", "none", "none/in", "dir", "dir/in", "dir/old", "dir/none", "far",
+                "far/in", "far/old", "far/none", "box", "box/old", "box/none",
+            ] {
+                let path = std::format!("w/{name}");
+                let Ok(stat) = io.ext4_stat(&path) else {
+                    continue;
+                };
+                let mut held = [0; 16];
+                let text = if is_directory(&stat) {
+                    "dir"
+                } else {
+                    let len = io.ext4_read_file(&path, &mut held).unwrap();
+                    core::str::from_utf8(&held[..len]).unwrap()
+                };
+                let text = if text.is_empty() { "empty" } else { text };
+                let mode = stat.mode & 0o7777;
+                let usual = mode == 0o644 || is_directory(&stat);
+                let mode = if usual {
+                    "".into()
+                } else {
+                    std::format!(",{mode:o}")
+                };
+                found.insert(name, std::format!("{text}{mode}"));
+            }
+            found
+        };
+        let right = |name: &str| match name {
+            "READ_FILE" => LINUX_LANDLOCK_ACCESS_FS_READ_FILE,
+            "READ_DIR" => LINUX_LANDLOCK_ACCESS_FS_READ_DIR,
+            "WRITE_FILE" => LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE,
+            "TRUNCATE" => LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
+            "MAKE_REG" => LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
+            "MAKE_DIR" => LINUX_LANDLOCK_ACCESS_FS_MAKE_DIR,
+            "REMOVE_FILE" => LINUX_LANDLOCK_ACCESS_FS_REMOVE_FILE,
+            "REMOVE_DIR" => LINUX_LANDLOCK_ACCESS_FS_REMOVE_DIR,
+            "REFER" => LINUX_LANDLOCK_ACCESS_FS_REFER,
+            other => panic!("right {other}"),
+        };
+        let rights = |names: &str| names.split('|').fold(0, |all, name| all | right(name));
+        // A policy that handles `paths` and `ports` and has `rules`, then `calls`.
+        let confined = |(paths, ports): (u64, u64), rules: &str, row: [&str; 3]| {
+            let [calls, targets, want] = row;
+            let about = std::format!("{paths:#x} {ports} {rules} {row:?}");
+            let mut io = SimLoadedIo::new(os_rel);
+            for name in ["w", "w/dir", "w/far", "w/box"] {
+                io.ext4_make_dir(name, 0o755).unwrap();
+            }
+            for (name, held) in [
+                ("w/file", "abcdef"),
+                ("w/other", "other"),
+                ("w/far/in", "in"),
+                ("w/box/old", "old"),
+            ] {
+                io.ext4_write_file(name, 0o644, held.as_bytes()).unwrap();
+            }
+            let before = world(&mut io);
+            let mut elf = g_lin_elf.clone();
+            let mut put = |at: usize, name: &str| {
+                let name = std::format!("{name}\0");
+                gp(&mut elf, at, name.as_bytes())
+            };
+            let here = LINUX_AT_FDCWD as u64;
+            let call = |nr, [a, b, c, d]: [u64; 4]| lsys(nr, [a, b, c, d, 0, 0], None, false);
+            let mut script = std::vec![
+                (call(80, [put(0, "/data/w"), 0, 0, 0]), 0),
+                (call(257, [here, put(0x20, "file"), 0, 0]), 3),
+                (call(257, [here, put(0x30, "dir"), 0, 0]), 4),
+            ];
+            let (answers, changes) = want.split_once('+').unwrap_or((want, ""));
+            let mut next = if paths | ports == 0 { 5 } else { 6 };
+            let steps = calls.split(';').zip(targets.split(';'));
+            let mut tried = std::vec![];
+            for (at, ((words, target), got)) in steps.zip(answers.split(';')).enumerate() {
+                let (path, new) = target.split_once('>').unwrap_or((target, ""));
+                let path = match path {
+                    "link-file" => "/proc/self/fd/3",
+                    "link-dir" => "/proc/self/fd/4",
+                    _ => path,
+                };
+                let path = put(0x100 + 0x40 * at, path);
+                let new = put(0x120 + 0x40 * at, new);
+                let mut done = answer(got);
+                let call = match words {
+                    "stat" => call(262, [here, path, rw_va + 0x400, 0]),
+                    "access" => call(269, [here, path, 4, 0]),
+                    "chdir" => call(80, [path, 0, 0, 0]),
+                    "chmod" => call(268, [here, path, 0o600, 0]),
+                    "mkdir" => call(258, [here, path, 0o755, 0]),
+                    "unlink" => call(263, [here, path, 0, 0]),
+                    "rmdir" => call(263, [here, path, LINUX_AT_REMOVEDIR, 0]),
+                    "rename" => call(264, [here, path, here, new]),
+                    _ => {
+                        if got == "ok" {
+                            (done, next) = (next, next + 1);
+                        }
+                        call(257, [here, path, flags(words), 0o644])
+                    }
+                };
+                tried.push((call, done));
+            }
+            if paths | ports != 0 {
+                let attr = [paths.to_le_bytes(), ports.to_le_bytes()].concat();
+                let attr = gp(&mut elf, 0x10, &attr);
+                script.push((call(444, [attr, 16, 0, 0]), 5));
+                for (at, rule) in rules.split(',').filter(|rule| !rule.is_empty()).enumerate() {
+                    let (name, granted) = rule.split_once(':').unwrap();
+                    let name = std::format!("{name}\0");
+                    let name = gp(&mut elf, 0x80 + 0x20 * at, name.as_bytes());
+                    let rule = [&rights(granted).to_le_bytes()[..], &6u32.to_le_bytes()].concat();
+                    let rule = gp(&mut elf, 0x90 + 0x20 * at, &rule);
+                    script.push((call(257, [here, name, 0, 0]), 6));
+                    script.push((call(445, [5, LINUX_LANDLOCK_RULE_PATH_BENEATH, rule, 0]), 0));
+                    script.push((call(3, [6, 0, 0, 0]), 0));
+                }
+                script.push((call(157, [LINUX_PR_SET_NO_NEW_PRIVS, 1, 0, 0]), 0));
+                script.push((call(446, [5, 0, 0, 0]), 0));
+            }
+            script.extend(tried);
+            let (_, got, all) = run_elf(&elf, &mut io, &script);
+            assert_eq!(got, all, "{about}");
+            let after = world(&mut io);
+            let names: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+            let changed = names
+                .into_iter()
+                .filter(|&name| before.get(name) != after.get(name));
+            let changed: std::collections::BTreeSet<_> = changed
+                .map(|name| std::format!("{name}={}", after.get(name).map_or("gone", |s| s)))
+                .collect();
+            // Linux makes the file first and then refuses to open it. Here a
+            // call that fails makes none.
+            let made_and_refused = answers == "EACCES" && calls.contains("CREAT");
+            let changes = if made_and_refused { "" } else { changes };
+            let want = changes.split('+').filter(|change| !change.is_empty());
+            assert_eq!(changed, want.map(Into::into).collect(), "{about}");
+            let refusals = answers
+                .split(';')
+                .filter(|got| matches!(*got, "EACCES" | "EXDEV"));
+            let on_record = said(&mut io).into_iter();
+            let on_record = on_record.filter(|line| line.contains("target=landlock:/"));
+            assert_eq!(on_record.count(), refusals.count(), "{about}");
+        };
+        let all = supported_landlock_fs_mask() & !LINUX_LANDLOCK_ACCESS_FS_EXECUTE;
+        let (mut bare, mut ruled) = (0, 0);
+        for (call, got) in &alone {
+            let Some(call) = call.strip_prefix("landlock ") else {
+                continue;
+            };
+            let words: std::vec::Vec<&str> = call.split(' ').collect();
+            if let [rules, calls, targets] = words[..] {
+                confined((all, 0), rules, [calls, targets, got]);
+                ruled += 1;
+                continue;
+            }
+            // The answer without a policy, then the others and their rights.
+            let mut got = got.split(' ');
+            let free = [words[0], words[1], got.next().unwrap()];
+            let mut others = 0;
+            for other in got {
+                let (want, names) = other.rsplit_once(':').unwrap();
+                for name in names.split('|') {
+                    confined((right(name), 0), "", [words[0], words[1], want]);
+                }
+                others |= rights(names);
+            }
+            confined((0, 0), "", free);
+            confined((all & !others, 1), "", free);
+            bare += 1;
+        }
+        assert_eq!((bare, ruled), (56, 38));
+        // With `O_SYNC` and `O_DSYNC` each write is on the disk when it
+        // returns, or fails.
+        for sync in ["DSYNC", "SYNC"] {
+            let open = one(
+                2,
+                [gp_x, LINUX_O_WRONLY | LINUX_O_CREAT | flag(sync), 0o644],
+            );
+            let write = one(1, [3, gp_text, 3]);
+            let parts = one(20, [3, gp_parts, 2]);
+            let mut io = faulty(0..0, 0);
+            run_large(&mut io, &[(open, 3), (write, 3), (parts, 6)]);
+            assert_eq!(said(&mut io), [synced("made/x"), synced("made/x")].concat());
+            let mut io = faulty(volume.clone(), u32::MAX);
+            run_large(&mut io, &[(open, 3), (write, eio), (close, eio)]);
+            assert_eq!(said(&mut io), lost(LINUX_EIO, &["made/x", "0+3"]));
+        }
+        // A descriptor from `O_PATH` is there for `fstat` and `fchdir`, and no
+        // call can use what it names. Of the flags and options that are
+        // refused, the first of each is on record.
+        let ebadf = refused(LINUX_EBADF);
+        let einval = refused(LINUX_EINVAL);
+        let unknown = refused(LINUX_ENOPROTOOPT);
+        let direct = one(2, [gp_x, flag("DIRECT"), 0]);
+        let async_io = one(2, [gp_x, 0x2000, 0]);
+        let option = |nr: u64, fd: u64, option: (u64, u64), value: u64, len: u64| {
+            lsys(nr, [fd, option.0, option.1, value, len, 0], None, false)
+        };
+        let reuse = (LINUX_SOL_SOCKET, LINUX_SO_REUSEADDR);
+        let no_delay = (LINUX_IPPROTO_TCP, LINUX_TCP_NODELAY);
+        let linger = (LINUX_SOL_SOCKET, 13);
+        let mut io = faulty(0..0, 0);
+        run_large(
+            &mut io,
+            &[
+                (one(2, [gp_dir, flag("PATH"), 0]), 3),
+                (getfl(3), flag("PATH")),
+                (one(5, [3, gb_in, 0]), 0),
+                (one(81, [3, 0, 0]), 0),
+                (one(217, [3, gb_in, 64]), ebadf),
+                (one(8, [3, 0, 0]), ebadf),
+                (fsync(3), ebadf),
+                (setfl(3, 0), ebadf),
+                (direct, einval),
+                (direct, einval),
+                (async_io, einval),
+                (one(41, [2, LINUX_SOCK_STREAM, 0]), 4),
+                (one(41, [2, LINUX_SOCK_DGRAM, 0]), 5),
+                (option(54, 4, reuse, gp_seven, 4), 0),
+                (option(54, 4, no_delay, gp_seven, 4), 0),
+                (option(55, 4, no_delay, gb_in, gp_four), 0),
+                (option(54, 4, reuse, gp_seven, 3), einval),
+                (option(54, 4, reuse, 0, 4), refused(LINUX_EFAULT)),
+                (option(54, 4, linger, gp_seven, 4), unknown),
+                (option(55, 4, linger, gb_in, gp_four), unknown),
+                (option(54, 5, no_delay, gp_seven, 4), unknown),
+                (option(54, 3, reuse, gp_seven, 4), ebadf),
+                (option(54, 0, reuse, gp_seven, 4), refused(LINUX_ENOTSOCK)),
+            ],
+        );
+        let gap = |out: i64, target: &str| {
+            std::format!("kind=linux_gap dec=DENY out={out} target={target}")
+        };
+        let gaps = [
+            gap(LINUX_EINVAL, "open:0x00004000"),
+            gap(LINUX_ENOPROTOOPT, "sockopt:1/13"),
+        ];
+        assert_eq!(said(&mut io), gaps);
+        // `fchdir` goes to a directory under the name that it has now, and
+        // `getcwd` gives the length of that. The errors are those recorded on
+        // Linux 7.0, except the one for a directory that has been removed.
+        let fchdir = |fd: u64| one(81, [fd, 0, 0]);
+        let getcwd = one(79, [gb_in, 64, 0]);
+        run_large(
+            &mut faulty(0..0, 0),
+            &[
+                (one(83, [gp_dir2, 0o755, 0]), 0),
+                (one(2, [gp_dir2, 0, 0]), 3),
+                (one(2, [gp_notdir, 0, 0]), 4),
+                (fchdir(3), 0),
+                (getcwd, "/data/moved\0".len() as u64),
+                (one(80, [gp_data, 0, 0]), 0),
+                (one(82, [gp_dir2, gp_new, 0]), 0),
+                (fchdir(3), 0),
+                (getcwd, "/data/made/new\0".len() as u64),
+                (fchdir(4), refused(LINUX_ENOTDIR)),
+                (fchdir(9), ebadf),
+                (getcwd, "/data/made/new\0".len() as u64),
+                (one(80, [gp_data, 0, 0]), 0),
+                (one(84, [gp_new, 0, 0]), 0),
+                (fchdir(3), refused(LINUX_ENOENT)),
+            ],
+        );
 
         // Two numbers of one file share its position and its contents, and
         // neither `close` nor `dup2` nor exit loses what was written.
@@ -27834,7 +29844,7 @@ mod tests {
             (0x06, 0, 0, SECCOMP_RET_ALLOW),     // RET ALLOW
         ]);
 
-        // Landlock structs: ruleset attr (fs=1, net_bind=1), path_beneath attrs for fd 4 (/data/sandbox) & fd 5 (/proc/self), net_port=8080.
+        // Landlock structs: ruleset attr (the rights to read, write and make files, net_bind=1), path_beneath attrs for fd 4 (/data/sandbox) & fd 5 (/proc/self), net_port=8080.
         let mut put_i_bytes = |raw: &[u8]| -> u64 {
             i_align(&mut i_off);
             let va = WINDOW.base + 2 * PAGE as u64 + i_off as u64;
@@ -27842,16 +29852,19 @@ mod tests {
             i_off += raw.len();
             va
         };
+        let ll_files = LINUX_LANDLOCK_ACCESS_FS_READ_FILE
+            | LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LINUX_LANDLOCK_ACCESS_FS_MAKE_REG;
         let mut ll_attr = [0u8; 16];
-        ll_attr[0..8].copy_from_slice(&1u64.to_le_bytes()); // handled_access_fs = 1
+        ll_attr[0..8].copy_from_slice(&ll_files.to_le_bytes()); // handled_access_fs
         ll_attr[8..16].copy_from_slice(&1u64.to_le_bytes()); // handled_access_net = bind(1)
         let i_ll_attr = put_i_bytes(&ll_attr);
         let mut ll_path_sb = [0u8; 16];
-        ll_path_sb[0..8].copy_from_slice(&1u64.to_le_bytes());
+        ll_path_sb[0..8].copy_from_slice(&ll_files.to_le_bytes());
         ll_path_sb[8..12].copy_from_slice(&4i32.to_le_bytes()); // fd 4 = /data/sandbox
         let i_ll_path_sb = put_i_bytes(&ll_path_sb);
         let mut ll_path_proc = [0u8; 16];
-        ll_path_proc[0..8].copy_from_slice(&1u64.to_le_bytes());
+        ll_path_proc[0..8].copy_from_slice(&ll_files.to_le_bytes());
         ll_path_proc[8..12].copy_from_slice(&5i32.to_le_bytes()); // fd 5 = /proc/self
         let i_ll_path_proc = put_i_bytes(&ll_path_proc);
         let mut ll_port_8080 = [0u8; 16];
@@ -28541,7 +30554,8 @@ mod tests {
                 lsys(73, [j_pollfds, 2, 0, 0, 0, 0], None, false), // ppoll -> 2 ready (fd4+fd5)
                 lsys(199, [1, LINUX_SOCK_STREAM, 0, j_sv_buf, 0, 0], None, false), // socketpair -> 0 (fds 6, 7)
                 // Clean-room ISA divergence checks (fos-58ky4):
-                // aarch64 O_DIRECTORY is 0x4000 (-> -ENOTDIR on /dev/mcp), while x86_64's 0x10000 is not!
+                // aarch64 O_DIRECTORY is 0x4000 (-> -ENOTDIR on /dev/mcp), while x86_64's 0x10000 is O_DIRECT
+                // there (-> -EINVAL: no file takes it), so nothing is open as fd 8.
                 lsys(
                     56,
                     [
@@ -28591,8 +30605,8 @@ mod tests {
                 Seen::Linux(2),
                 Seen::Linux(0),
                 Seen::Linux((-LINUX_ENOTDIR) as u64),
-                Seen::Linux(8),
-                Seen::Linux(0),
+                Seen::Linux((-LINUX_EINVAL) as u64),
+                Seen::Linux((-LINUX_EBADF) as u64),
                 Seen::Linux((-LINUX_ENOSYS) as u64),
                 Seen::Retire,
             ]
@@ -30491,7 +32505,11 @@ mod tests {
 
         // 4. Direct `KernelWarden` + live `EvidenceRuntime`: R2/R3 refused while degraded,
         //    seeded ignore caught (mints permit), drain(false) keeps refused, drain(true) restores!
-        let mut w = KernelWarden::init(None, 77, &mut eb).unwrap();
+        //    A file change that no signed limit makes R2 is refused as well.
+        let limited = |policy: &str, eb: &mut AllocBudget| {
+            KernelWarden::init(Some(policy.as_bytes()), 77, eb).unwrap()
+        };
+        let mut w = limited("FOS_WARDEN_FS_USES=64\n", &mut eb);
         assert_eq!(
             w.authorize_fs_promote(2, "f.txt", b"a", ev.audit_degraded(), &mut eb),
             Err(WardenError::AuditDegraded)
@@ -30507,6 +32525,13 @@ mod tests {
         assert!(bytes_contain(&st, b"audit_degraded_denies=2\n"));
         // Seeded negative control on Warden alone: ignoring audit_degraded would mint a permit!
         let mut w_ignored = KernelWarden::init(None, 78, &mut eb).unwrap();
+        assert_eq!(
+            w_ignored.authorize_fs_promote(2, "f.txt", b"a", ev.audit_degraded(), &mut eb),
+            Err(WardenError::AuditDegraded)
+        );
+        let none = fos_nucleus_region::warden::EffectTotals::default();
+        assert_eq!(w_ignored.engine.totals(), none);
+        assert_eq!(w_ignored.audit_degraded_denies, 1);
         assert!(
             w_ignored
                 .authorize_fs_promote(2, "f.txt", b"a", false, &mut eb)
@@ -30536,6 +32561,50 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(w.engine.permits().len(), 2);
+
+        // What the policy keeps does not grow with the number of effects,
+        // whether they work, fail or are refused (`fos-bsitw`).
+        let kept = |w: &KernelWarden| {
+            w.engine.decisions().len()
+                + w.engine.permits().len()
+                + w.engine.intents().len()
+                + w.engine.receipts().len()
+                + w.receiver.dispatches().len()
+                + w.labels.audit_log().len()
+        };
+        for (policy, allowed) in [
+            ("", 1_000),
+            ("FOS_WARDEN_FS_USES=600\n", 600),
+            ("FOS_WARDEN_FS_USES=1\n", 1),
+            ("FOS_WARDEN_FS_USES=0\n", 0),
+            ("FOS_WARDEN_FS_USES=\n", 0),
+            ("FOS_WARDEN_FS_USES=many\n", 0),
+        ] {
+            let mut w = limited(policy, &mut eb);
+            for nth in 0..1_000 {
+                let permit = w.authorize_fs_promote(2, "f.txt", b"a", false, &mut eb);
+                if nth < allowed {
+                    let (permit, intent, broker) = permit.unwrap();
+                    w.commit_effect(permit, intent, broker, nth % 3 != 0, &mut eb);
+                } else {
+                    assert_eq!(permit, Err(WardenError::GrantAllowanceExhausted));
+                }
+                assert!(w.may_send(b"a", &mut eb) && w.may_write_fs("f.txt", &mut eb));
+                // The label check just made.
+                assert_eq!(kept(&w), 1);
+            }
+            let totals = w.engine.totals();
+            assert_eq!((totals.decisions, totals.permits), (1_000, allowed));
+            assert_eq!(w.denied_count, 1_000 - allowed);
+        }
+        // A signed limit on the network that is no number allows nothing.
+        for policy in ["FOS_WARDEN_NET_USES=0\n", "FOS_WARDEN_NET_USES=x\n"] {
+            let mut w = limited(policy, &mut eb);
+            assert_eq!(
+                w.authorize_net_egress(LAB_GATEWAY, 18080, b"e", false, &mut eb),
+                Err(WardenError::GrantAllowanceExhausted)
+            );
+        }
 
         // 5. Allocation failure sweep on Enforce probe: every fail_at fails closed with empty marker!
         let mut enforce_ok = false;

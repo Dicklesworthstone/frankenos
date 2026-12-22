@@ -221,6 +221,11 @@ impl<T> FallibleVec<T> {
     pub fn clear(&mut self) {
         self.inner.clear();
     }
+
+    /// Drop every element that `keep` refuses, in order, without allocating.
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.inner.retain(keep);
+    }
 }
 
 /// Fallible deterministic ordered map (`fos-c6l`).

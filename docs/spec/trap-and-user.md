@@ -154,9 +154,8 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   `write` gives waits in a buffer of 32 KiB and then goes to the file's own
   blocks, or to new ones that are written before the inode names them. A
   crash can therefore lose free blocks, and show part of a write that was not
-  synced, but no other file's bytes. Each piece passes the policy as it goes
-  to the disk, so the write policy's budget of 64 syncs also limits a program
-  to 64 pieces; the Witness gets one record for each sync.
+  synced, but no other file's bytes. Each piece passes the write policy as it
+  goes to the disk; the Witness gets one record for each sync.
 * A file that is open more than once is in the heap once, whoever opened it
   (`fos-7ti9z`): what is written through one descriptor is read through any
   other at once, and `O_TRUNC` and `ftruncate` shorten it for all. Each opening
@@ -176,6 +175,17 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   hole. Place each extent at its logical block. Holes, unwritten extents and
   the rest of the last block read as zeros. Overlapping or out-of-order
   extents are refused, and a write into an unwritten one with `EIO`.
+* What a program's operations read of the volume, six blocks of 4 KiB at most,
+  stays in the heap for the next one (`fos-i2zcc`), so a path is not looked up
+  on the disk again. Every write goes to the disk before the copy changes, and
+  the read that checks it asks the disk. A block of the volume's tables or of a
+  directory is written only in the sectors that change, in their order, each
+  one durable before the next. A power cut can therefore leave only what it
+  could leave if all eight were written. A file's contents are always written
+  in full. Once a read or write has failed, or the disk contradicts a copy, the
+  copies are dropped and all eight sectors are written from then on: after a
+  failed flush a disk may go on returning bytes that it has not stored and
+  never will.
 * What a program does to the volume, to the network and against the policy goes
   into an audit log (`fos-2yv79`): the blocks of the WITNESS partition after
   its genesis record, or four blocks of the data partition on a disk without
@@ -189,13 +199,56 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   check is refused, and so is every call that has to record something. The
   Atlas view is built from the same text: it keeps the records' own numbers
   and refuses a query about a time before the oldest of them.
+* A program may change its own volume as often as it likes (`fos-bsitw`).
+  Only that program can reach the volume, so by C11 a change to it is R1: what
+  bounds it is the size of the volume, not a counted grant. Each `mkdir`,
+  `rmdir`, `unlink`, `rename`, `chmod`, truncation and write to the disk still
+  has to pass the label check, needs an audit log that works, and leaves a
+  decision, a permit, an intent and a receipt. The policy keeps those only until
+  the receipt is final and then just counts them, so its memory does not grow
+  with their number. `/proc/self/warden` shows the counts. If a change fails,
+  the kernel cannot ask the volume later how much of it was done, so a second
+  receipt says that this stays unknown. The program has the error.
+* The signed `/etc/os-release` can limit both kinds of effect.
+  `FOS_WARDEN_FS_USES=n` allows `n` file changes. They are then R2, each takes
+  one use of a standing grant, and the next one fails with `EACCES` and leaves a
+  `policy_deny` record. Sending to the network is R3 and always takes a use:
+  `FOS_WARDEN_NET_USES=n` sets how many, 32 if the line is missing, for each
+  port in `FOS_WARDEN_NET_PORTS` or for all together. A value that is not a
+  number allows nothing.
 * A descriptor names an open file, and `dup`, `dup2`, `dup3` and `F_DUPFD`
   give the same file another number, so they share its position and its
   contents. Closing the last number writes back what was not synced and
   reports a failure to. So do `exit` and `exit_group`, and before a call that
   takes a path every open file is written back, so the call finds what was
-  written. A program killed by its supervisor loses what its open files had
-  not synced. A closed file leaves every epoll set.
+  written. A closed file leaves every epoll set.
+* What the disk refuses stays in the heap while a number names the file, so
+  the next `fsync` tries again (`fos-9xdjs.1`). One that returns 0 has put the
+  bytes and their audit record on the disk. Bytes that are given up leave
+  `write_lost` records (kind 17) in the audit log: the name of the file, 16
+  bytes in each, then the range as `<first byte>+<count>`, all with the errno
+  of the last try. That happens when the last number closes, when the program
+  ends, and when its supervisor kills it; then nobody tries, and the errno is
+  0. A run that can write neither the bytes nor these records has failed, with
+  `reason=loaded_unsaved`. `fsync` on a directory syncs the new files in it;
+  every other change to a directory is on the disk before its call returns.
+* `open` honours the access modes and `O_CREAT`, `O_EXCL`, `O_TRUNC`,
+  `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `O_DIRECTORY`, `O_NOFOLLOW`,
+  `O_NOCTTY`, `O_NOATIME`, `O_LARGEFILE`, `O_SYNC`, `O_DSYNC` and `O_PATH`
+  (`fos-9xdjs.1`). `O_TMPFILE` is `EOPNOTSUPP`, and any other bit `EINVAL`,
+  `O_DIRECT` too: `open(2)` has both for a file system without them. With
+  `O_SYNC` or `O_DSYNC` a write returns once its bytes and their audit record
+  are on the disk, so each one is a sync that the write policy counts. A
+  descriptor from `O_PATH` serves only to manage descriptors, for `fstat` and
+  `fchdir`, and where a call takes a directory. The kernel's tests make every
+  call that `crates/frame/fos-boot/tests/linux_open_flags.txt` records of
+  Linux, where each two flag values occur together.
+* A socket has the options `SO_REUSEADDR`, `SO_TYPE`, `SO_ERROR` and, for TCP,
+  `TCP_NODELAY`. Neither of the two that a program can set changes anything:
+  an address is free as soon as its socket is gone, and a segment never waits
+  for more to send. Every other option is `ENOPROTOOPT`. The first option and
+  the first `open` flag that a program is refused each leave a `linux_gap`
+  record that names it.
 * A TCP socket that connects is one real connection (`TcpStream` in
   `net_proto.rs`, `fos-75pq`). `connect` completes the handshake, `write`
   returns once the peer has acknowledged the bytes, `read` waits for some, and

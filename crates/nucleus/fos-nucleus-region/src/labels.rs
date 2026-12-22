@@ -182,6 +182,8 @@ pub struct LabelPolicyEngine {
     sinks: FallibleVec<SinkPolicy>,
     receipts: FallibleVec<EndorsementReceipt>,
     audit_log: FallibleVec<PolicyAuditRecord>,
+    /// How many records `clear_audit_log` has dropped.
+    audit_cleared: u64,
     sink_outputs_emitted: u64,
 }
 
@@ -195,6 +197,7 @@ impl LabelPolicyEngine {
             sinks: FallibleVec::new(),
             receipts: FallibleVec::new(),
             audit_log: FallibleVec::new(),
+            audit_cleared: 0,
             sink_outputs_emitted: 0,
         }
     }
@@ -209,6 +212,13 @@ impl LabelPolicyEngine {
 
     pub fn audit_log(&self) -> &[PolicyAuditRecord] {
         self.audit_log.as_slice()
+    }
+
+    /// Drop the records of this log, for a caller that keeps its own. The next
+    /// record goes on with the next number.
+    pub fn clear_audit_log(&mut self) {
+        self.audit_cleared += self.audit_log.len() as u64;
+        self.audit_log.clear();
     }
 
     pub fn node(&self, node_id: u64) -> Result<FlowNode, LabelError> {
@@ -346,7 +356,7 @@ impl LabelPolicyEngine {
         edges_revoked: u32,
         budget: &mut AllocBudget,
     ) {
-        let seq = (self.audit_log.len() as u64) + 1;
+        let seq = self.audit_cleared + self.audit_log.len() as u64 + 1;
         let _ = self.audit_log.try_push(
             PolicyAuditRecord {
                 seq,

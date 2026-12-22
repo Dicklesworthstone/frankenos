@@ -8,7 +8,11 @@ independent witness agrees:
   library's own name for that value must be the documented name.
 - open flags: scan single flag bits through the C library's open(), which adds no flag of its own,
   for the bits that create, truncate, append, open non-blocking, require a directory, or close on
-  exec. The C library's constant must name the same bit.
+  exec. The C library's constant must name the same bit. The bit that refuses a symbolic link, the one
+  that leaves the access time alone and the one that takes no controlling terminal are found the same
+  way, and the bit for direct I/O by the pipe whose writes stay apart (pipe(2)). Synchronous writes and
+  large files show no difference from the outside: the trace recorder names the bits that the C library
+  passes for them, and the kernel must report them back. An unnamed file is one without a link.
 - lseek whence: identify each value by where it moves a descriptor at offset 2 by 20 bytes in a
   10-byte file (lseek(2), DESCRIPTION). The C library's constant must name it.
 - poll: POLLHUP, POLLERR and POLLNVAL are the bits reported, with no events requested, once a pipe
@@ -38,6 +42,9 @@ independent witness agrees:
   changed by the handler, and the program must go on with exactly that change once it returns.
 - sends and timers: a send to a closed peer ends its caller by SIGPIPE but for the one flag, a receive
   waits but for the other, and of the three interval timers one alone ends a sleeping child by SIGALRM.
+- socket options: the trace recorder names the numbers that the C library's names stand for. The type is
+  what the socket was made with, the pending error is told once, two sockets share an address only when
+  both allow it, and a TCP option means nothing to a UDP socket.
 
 The output keeps names and numbers only, never paths, descriptors, addresses or process IDs.
 Run as root on Linux with strace and devpts mounted: `python3 -IB scripts/probe_linux_constants.py`.
@@ -72,6 +79,9 @@ ARCHES = ("x86_64", "aarch64")
 NOBODY = 65534
 EXIT_STATUS = 23
 WINDOW = (37, 91)
+# How long one step may take, in seconds. An emulated guest on a busy host is
+# slow, and a step that is cut short says nothing about Linux.
+PATIENCE = 180
 # The documented condition behind each name: manual page and section.
 ERRNO = (
     ("EPERM", "setuid.2#ERRORS"),
@@ -115,8 +125,15 @@ ERRNO = (
     ("ETIMEDOUT", "mq_receive.3#ERRORS"),
     ("EMSGSIZE", "send.2#ERRORS"),
     ("ENXIO", "open.2#ERRORS"),
+    ("ELOOP", "open.2#ERRORS"),
+    ("ENOPROTOOPT", "setsockopt.2#ERRORS"),
+    ("EXDEV", "rename.2#ERRORS"),
 )
-OPEN = ("O_CREAT", "O_TRUNC", "O_APPEND", "O_NONBLOCK", "O_DIRECTORY", "O_CLOEXEC", "O_EXCL")
+OPEN_SCANNED = ("O_CREAT", "O_TRUNC", "O_APPEND", "O_NONBLOCK", "O_DIRECTORY", "O_CLOEXEC", "O_EXCL",
+                "O_NOFOLLOW", "O_NOATIME", "O_NOCTTY", "O_DIRECT", "O_PATH")
+OPEN = (*OPEN_SCANNED, "O_DSYNC", "O_LARGEFILE")
+# Each of these is more than one bit.
+OPEN_WHOLE = ("O_SYNC", "O_TMPFILE")
 DIRFD = ("AT_FDCWD",)
 AT = ("AT_REMOVEDIR", "AT_EMPTY_PATH")
 SEEK = ("SEEK_SET", "SEEK_CUR", "SEEK_END")
@@ -124,6 +141,9 @@ POLL = ("POLLIN", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL")
 IOCTL = ("TCGETS", "TIOCGWINSZ")
 AF = ("AF_UNIX", "AF_INET")
 SOCK = ("SOCK_STREAM", "SOCK_DGRAM", "SOCK_SEQPACKET")
+SOCKOPT_LEVEL = ("SOL_SOCKET", "IPPROTO_TCP")
+SOCKOPT = ("SO_REUSEADDR", "SO_TYPE", "SO_ERROR")
+TCPOPT = ("TCP_NODELAY",)
 EPOLL = ("EPOLL_CTL_ADD", "EPOLL_CTL_DEL", "EPOLL_CTL_MOD")
 EVENTFD = ("EFD_SEMAPHORE",)
 CLOCK = ("CLOCK_REALTIME", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_REALTIME_COARSE",
@@ -530,6 +550,15 @@ def provoke(name, tmp, lib):
         a, _b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         a.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         return failure(lambda: a.send(bytes(1 << 20)))
+    if name == "ELOOP":
+        os.symlink("round", os.path.join(tmp, "about"))
+        os.symlink("about", os.path.join(tmp, "round"))
+        return failure(lambda: os.open(os.path.join(tmp, "round"), os.O_RDONLY))
+    if name == "ENOPROTOOPT":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        return failure(lambda: sock.setsockopt(socket.SOL_SOCKET, 1 << 20, 1))
+    if name == "EXDEV":
+        return failure(lambda: os.rename(path, "/proc/fos-probe"))
     raise ProbeError("unknown_case")
 
 
@@ -549,7 +578,7 @@ def isolated(work):
         os._exit(0)
     os.close(w)
     signal.signal(signal.SIGALRM, lambda *_: os.kill(pid, signal.SIGKILL))
-    signal.alarm(20)
+    signal.alarm(PATIENCE)
     try:
         data = b""
         while chunk := os.read(r, 256):
@@ -590,9 +619,98 @@ def inherits(fd):
     return code == 0
 
 
+def takes_terminal(lib, flags):
+    """Whether a terminal opened with `flags` becomes the controlling one of a new session, or None if it cannot be used."""
+    master, slave = os.openpty()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            fd = lib.open(os.ttyname(slave).encode(), ctypes.c_int(os.O_RDWR | flags), ctypes.c_uint(0))
+            if fd < 0:
+                os._exit(2)
+            try:
+                termios.tcgetattr(fd)
+            except termios.error:
+                os._exit(2)
+            try:
+                os.open("/dev/tty", os.O_RDWR)
+            except OSError:
+                os._exit(1)
+            os._exit(0)
+        finally:
+            os._exit(99)
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+    os.close(slave)
+    code = os.waitstatus_to_exitcode(status)
+    require(code in (0, 1, 2), "terminal_child")
+    return (True, False, None)[code]
+
+
+def traced_open_flags(names, cloexec):
+    """The bits the C library passes for each open flag of `names`, and for a large file on every open. The
+    trace recorder must decode them by that name, and the kernel must report them back for the descriptor."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "file")
+        Path(path).write_bytes(b"abc")
+        code = (
+            "import fcntl, os\n"
+            f"for name in {('', *names)!r}:\n"
+            "    os.write(1, b'S_' + name.encode())\n"
+            f"    fd = os.open({path!r}, os.O_RDONLY | getattr(os, name, 0))\n"
+            "    os.write(1, b' %d\\n' % fcntl.fcntl(fd, fcntl.F_GETFL))\n"
+            "    os.close(fd)\n"
+        )
+        seen = []
+        for raw in (None, "?open,openat"):
+            out, err = strace_run("write,?open,openat", code, raw_expr=raw)
+            rows, current = {}, None
+            for line in err.splitlines():
+                m = TRACE.fullmatch(line)
+                if m and m[2] == "write":
+                    mark = re.search(r'"S_(\w*)"', m[3])
+                    current = mark[1] if mark else current
+                elif m and m[2] in ("open", "openat") and current is not None and current not in rows:
+                    rows[current] = m[3].split(",")[1 if m[2] == "open" else 2].strip()
+            seen.append(rows)
+        told = [int(line.split(" ")[1]) for line in out.splitlines()]
+    words, numbers = seen
+    require(list(words) == list(numbers) == ["", *names] and len(told) == len(words), "open_trace_shape")
+    values = {name: integer(text) for name, text in numbers.items()}
+    plain = values[""]
+    require(set(words[""].split("|")) == {"O_RDONLY", "O_LARGEFILE", "O_CLOEXEC"}, "open_trace_plain")
+    found = dict(O_LARGEFILE=plain & ~cloexec)
+    require(found["O_LARGEFILE"] == os.O_LARGEFILE != 0, "open_witness_O_LARGEFILE")
+    for name, kept in zip(names, told[1:], strict=True):
+        found[name] = values[name] & ~plain
+        require(set(words[name].split("|")) == {"O_RDONLY", "O_LARGEFILE", "O_CLOEXEC", name}, f"open_trace_{name}")
+        require(found[name] == getattr(os, name) and kept & found[name] == found[name] and not told[0] & found[name],
+                f"open_witness_{name}")
+    return found
+
+
 def observe_open(lib, errnos):
     bits = [1 << b for b in range(2, 31)]
     creates, truncates, appends, nonblocks, dirs, closes = [], [], [], [], [], []
+    refuses_links, keeps_times, no_terminal, packets, names = [], [], [], [], []
+    long_ago = time.time_ns() - 3 * 86400 * 10**9
+
+    def splits(flags):
+        """Whether a pipe made with `flags` keeps two writes apart."""
+        ends = (ctypes.c_int * 2)()
+        if lib.pipe2(ends, ctypes.c_int(flags)) != 0:
+            return False
+        try:
+            os.write(ends[1], b"one")
+            os.write(ends[1], b"two")
+            return [os.read(ends[0], 2), os.read(ends[0], 2)] == [b"on", b"tw"]
+        except OSError:
+            return False
+        finally:
+            os.close(ends[0])
+            os.close(ends[1])
+
     with tempfile.TemporaryDirectory() as tmp:
         def raw_open(path, flags):
             return lib.open(path.encode(), ctypes.c_int(flags), ctypes.c_uint(0o600))
@@ -602,6 +720,42 @@ def observe_open(lib, errnos):
         plain = raw_open(existing, os.O_RDONLY)
         require(plain >= 0 and inherits(plain), "control_not_inherited")
         os.close(plain)
+        link, dated = os.path.join(tmp, "link"), os.path.join(tmp, "dated")
+        os.symlink("existing", link)
+
+        def keeps_time(flags):
+            """Whether a read through a descriptor opened with `flags` leaves the access time alone."""
+            Path(dated).write_bytes(b"abc")
+            os.utime(dated, ns=(long_ago, long_ago))
+            fd = raw_open(dated, os.O_RDONLY | flags)
+            if fd < 0:
+                return False
+            try:
+                return os.read(fd, 3) == b"abc" and os.stat(dated).st_atime_ns == long_ago
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+
+        def only_names(flags):
+            """Whether a file opened with `flags` can be looked at, but not read."""
+            fd = raw_open(existing, os.O_RDONLY | flags)
+            if fd < 0:
+                return False
+            try:
+                same = os.fstat(fd).st_ino == os.stat(existing).st_ino
+                try:
+                    os.read(fd, 1)
+                except OSError as error:
+                    return same and error.errno == errnos["EBADF"]
+                return False
+            finally:
+                os.close(fd)
+
+        followed = raw_open(link, os.O_RDONLY)
+        require(followed >= 0 and not keeps_time(0) and not splits(0) and takes_terminal(lib, 0)
+                and not only_names(0), "open_controls")
+        os.close(followed)
         for i, bit in enumerate(bits):
             fresh = os.path.join(tmp, f"new{i}")
             fd = raw_open(fresh, os.O_WRONLY | bit)
@@ -662,6 +816,19 @@ def observe_open(lib, errnos):
                     pass
                 finally:
                     os.close(fd)
+            fd = raw_open(link, os.O_RDONLY | bit)
+            if fd >= 0:
+                os.close(fd)
+            elif ctypes.get_errno() == errnos["ELOOP"]:
+                refuses_links.append(bit)
+            if keeps_time(bit):
+                keeps_times.append(bit)
+            if takes_terminal(lib, bit) is False:
+                no_terminal.append(bit)
+            if splits(bit):
+                packets.append(bit)
+            if only_names(bit):
+                names.append(bit)
         # O_EXCL: only with it does creating a file that exists fail with EEXIST.
         require(len(creates) == 1, "ambiguous_O_CREAT")
         excludes = []
@@ -672,11 +839,29 @@ def observe_open(lib, errnos):
             elif ctypes.get_errno() == errnos["EEXIST"]:
                 excludes.append(bit)
     found = {}
-    for name, seen in zip(OPEN, (creates, truncates, appends, nonblocks, dirs, closes, excludes), strict=True):
+    for name, seen in zip(OPEN_SCANNED, (creates, truncates, appends, nonblocks, dirs, closes, excludes,
+                                         refuses_links, keeps_times, no_terminal, packets, names), strict=True):
         require(len(seen) == 1, f"ambiguous_{name}")
         require(getattr(os, name) == seen[0], f"open_witness_{name}")
         found[name] = seen[0]
-    return found
+    found.update(traced_open_flags(("O_DSYNC", "O_SYNC"), found["O_CLOEXEC"]))
+    whole = dict(O_SYNC=found.pop("O_SYNC"), O_TMPFILE=os.O_TMPFILE)
+    require(set(found) == set(OPEN) and set(whole) == set(OPEN_WHOLE), "open_names")
+    require(whole["O_SYNC"] & found["O_DSYNC"] == found["O_DSYNC"] != whole["O_SYNC"], "open_sync_holds_dsync")
+    require(whole["O_TMPFILE"] & found["O_DIRECTORY"] == found["O_DIRECTORY"] != whole["O_TMPFILE"],
+            "open_tmpfile_holds_directory")
+    with tempfile.TemporaryDirectory() as tmp:
+        # open(2): a regular file without a name, made in a directory. The directory bit alone makes none.
+        def in_dir(flags):
+            return lib.open(tmp.encode(), ctypes.c_int(os.O_RDWR | flags), ctypes.c_uint(0o600))
+
+        require(in_dir(found["O_DIRECTORY"]) == -1 and ctypes.get_errno() == errnos["EISDIR"], "open_unnamed_control")
+        fd = in_dir(whole["O_TMPFILE"])
+        require(fd >= 0, "open_unnamed")
+        made = os.fstat(fd)
+        os.close(fd)
+        require(stat.S_ISREG(made.st_mode) and made.st_nlink == 0 and os.listdir(tmp) == [], "open_unnamed_links")
+    return {name: found[name] for name in OPEN}, whole
 
 
 def observe_seek():
@@ -823,7 +1008,7 @@ def observe_traced():
     proc = subprocess.run(
         ["strace", "-f", "-n", "-qq", "-s", "16", "-e", "raw=ioctl", "-e", "trace=write,ioctl,exit,exit_group",
          sys.executable, "-ISB", str(script), "--child"],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, timeout=60,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, timeout=PATIENCE,
     )
     require(proc.stdout == b"".join(MARKS), "workload_failed")
     require(proc.returncode == EXIT_STATUS, "exit_status")
@@ -856,7 +1041,7 @@ def scan_syscall_table(lib):
         ["strace", "-n", "-qq", "-e", "trace=read,write,exit_group",
          sys.executable, "-ISB", "-c",
          "import os; r, w = os.pipe(); os.write(w, b'X'); os.read(r, 1); os._exit(0)"],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=30,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
     )
     known = {}
     for line in p0.stderr.splitlines():
@@ -899,7 +1084,7 @@ def scan_syscall_table(lib):
         require("attached" in attached, "scan_attach")
         os.write(w2, b"G")
         _, status = os.waitpid(pid, 0)
-        st.wait(timeout=30)
+        st.wait(timeout=PATIENCE)
         os.close(r1)
         os.close(w2)
         require(os.waitstatus_to_exitcode(status) == 0, "scan_child_failed")
@@ -920,7 +1105,7 @@ def strace_run(trace_expr, code, raw_expr=None):
     cmd += ["-e", f"trace={trace_expr}", sys.executable, "-ISB", "-c", code]
     proc = subprocess.run(
         cmd, cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"},
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=PATIENCE,
     )
     require(proc.returncode == 0, f"strace_child_failed:{trace_expr}")
     return proc.stdout, proc.stderr
@@ -1071,6 +1256,78 @@ def observe_socket_constants(lib, table, errnos):
         os.close(pair[1])
     return ({"AF_UNIX": af_unix, "AF_INET": af_inet},
             {"SOCK_STREAM": sock_stream, "SOCK_DGRAM": sock_dgram, "SOCK_SEQPACKET": sock_seqpacket})
+
+
+def observe_socket_options(lib, table, errnos, sock_vals):
+    code = (
+        "import socket\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)\n"
+        "s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)\n"
+        "s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)\n"
+    )
+    seen = []
+    for raw in (None, "setsockopt,getsockopt"):
+        _, err = strace_run("setsockopt,getsockopt", code, raw_expr=raw)
+        rows = [TRACE.fullmatch(line) for line in err.splitlines()]
+        seen.append([[part.strip() for part in row[3].split(",")][1:3] for row in rows if row])
+    words, numbers = seen
+    # The recorder calls the level IPPROTO_TCP of tcp(7) by its other name.
+    names = [["SOL_SOCKET", name] for name in SOCKOPT] + [["SOL_TCP", name] for name in TCPOPT]
+    require(words == names and len(numbers) == len(names), "sockopt_trace")
+    numbers = [[integer(number) for number in row] for row in numbers]
+    require(len({row[0] for row in numbers[:3]}) == 1, "sockopt_one_level")
+    level = dict(zip(SOCKOPT_LEVEL, (numbers[0][0], numbers[3][0]), strict=True))
+    option = dict(zip(SOCKOPT, (row[1] for row in numbers[:3]), strict=True))
+    tcp = dict(zip(TCPOPT, (numbers[3][1],), strict=True))
+    for name, value in (*level.items(), *option.items(), *tcp.items()):
+        require(getattr(socket, name) == value, f"sockopt_witness_{name}")
+    base = level["SOL_SOCKET"]
+
+    def get(sock, at, name):
+        value, size = ctypes.c_int(-1), ctypes.c_uint(4)
+        done = lib.syscall(ctypes.c_long(table["getsockopt"]), ctypes.c_long(sock.fileno()), ctypes.c_long(at),
+                           ctypes.c_long(name), ctypes.byref(value), ctypes.byref(size))
+        require(done == 0 and size.value == 4, "sockopt_get")
+        return value.value
+
+    def put(sock, at, name, value):
+        value = ctypes.c_int(value)
+        done = lib.syscall(ctypes.c_long(table["setsockopt"]), ctypes.c_long(sock.fileno()), ctypes.c_long(at),
+                           ctypes.c_long(name), ctypes.byref(value), ctypes.c_long(4))
+        return 0 if done == 0 else ctypes.get_errno()
+
+    for kind, wanted in ((sock_vals["SOCK_STREAM"], 0), (sock_vals["SOCK_DGRAM"], errnos["ENOPROTOOPT"])):
+        with socket.socket(socket.AF_INET, kind) as sock:
+            require(get(sock, base, option["SO_TYPE"]) == kind, "sockopt_type")
+            require(get(sock, base, option["SO_ERROR"]) == 0, "sockopt_no_error")
+            require(put(sock, level["IPPROTO_TCP"], tcp["TCP_NODELAY"], 1) == wanted, "sockopt_tcp_only")
+            if wanted == 0:
+                require(get(sock, level["IPPROTO_TCP"], tcp["TCP_NODELAY"]) == 1, "sockopt_nodelay")
+    near, far = socket.socketpair()
+    near.send(b"unread")
+    far.close()
+    told = [get(near, base, option["SO_ERROR"]) for _ in range(2)]
+    require(told == [errnos["ECONNRESET"], 0] and near.recv(1) == b"", "sockopt_error_once")
+    near.close()
+
+    def share(first, second):
+        """The error of a second socket that takes the address of the first; each allows it before or not."""
+        kind = sock_vals["SOCK_DGRAM"]
+        with socket.socket(socket.AF_INET, kind) as one, socket.socket(socket.AF_INET, kind) as two:
+            for sock, allowed in ((one, first), (two, second)):
+                require(get(sock, base, option["SO_REUSEADDR"]) == 0, "sockopt_reuse_default")
+                require(put(sock, base, option["SO_REUSEADDR"], allowed) == 0, "sockopt_reuse_set")
+            one.bind(("0.0.0.0", 0))
+            try:
+                two.bind(one.getsockname())
+            except OSError as error:
+                return error.errno
+            return 0
+
+    require([share(0, 0), share(1, 0), share(0, 1), share(1, 1)] == [errnos["EADDRINUSE"]] * 3 + [0], "sockopt_reuse")
+    return level, option, tcp
 
 
 def observe_epoll_ctl(lib, table, errnos):
@@ -1232,7 +1489,7 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
     proc = subprocess.run(
         ["strace", "-n", "-qq", "-e", "trace=prctl", "-e", "inject=prctl:error=ENOSYS",
          sys.executable, "-ISB", "-c", probe_code],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=30,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
     )
     require(proc.returncode == 0, "prctl_scan_failed")
     pr_opts = {}
@@ -1258,7 +1515,7 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
     proc = subprocess.run(
         ["strace", "-n", "-qq", "-e", "trace=seccomp", "-e", "inject=seccomp:error=ENOSYS",
          sys.executable, "-ISB", "-c", sec_code],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=30,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
     )
     require(proc.returncode == 0, "seccomp_scan_failed")
     sec_lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "seccomp(" in ln]
@@ -1277,7 +1534,7 @@ def observe_prctl_seccomp_audit(lib, table, errnos):
     proc = subprocess.run(
         ["strace", "-n", "-qq", "-e", "trace=prctl", "-e", "inject=prctl:error=ENOSYS",
          sys.executable, "-ISB", "-c", mode_code],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=30,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
     )
     mode_lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "PR_SET_SECCOMP" in ln]
     sec_mode_filter = next((i for i, ln in enumerate(mode_lines) if "SECCOMP_MODE_FILTER" in ln), None)
@@ -1394,7 +1651,7 @@ def observe_landlock(lib, table, pr_map, errnos):
         ["strace", "-n", "-qq", "-e", "trace=landlock_create_ruleset,landlock_add_rule",
          "-e", "inject=landlock_create_ruleset,landlock_add_rule:error=ENOSYS",
          sys.executable, "-ISB", "-c", code],
-        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=30,
+        cwd="/", env={"PATH": os.defpath, "LC_ALL": "C"}, capture_output=True, text=True, timeout=PATIENCE,
     )
     require(proc.returncode == 0, "landlock_scan_failed")
     cr_lines = [ln for ln in proc.stderr.splitlines() if "(INJECTED)" in ln and "landlock_create_ruleset(" in ln]
@@ -2269,7 +2526,7 @@ def observe_arch_prctl(lib, table, isa):
         require("attached" in st.stderr.readline(), "arch_prctl_attach")
         os.write(w2, b"G")
         _, status = os.waitpid(pid, 0)
-        st.wait(timeout=30)
+        st.wait(timeout=PATIENCE)
         os.close(r1)
         os.close(w2)
         require(os.waitstatus_to_exitcode(status) == 0, "arch_prctl_scan")
@@ -2453,6 +2710,8 @@ def observe():
     dirfd_vals, at_vals = observe_dirfd_and_at(lib, table, errnos)
     syscalls = confirm_syscalls(lib, table, isa, errnos, dirfd_vals["AT_FDCWD"])
     af_vals, sock_vals = observe_socket_constants(lib, table, errnos)
+    sockopt_level_vals, sockopt_vals, tcpopt_vals = observe_socket_options(lib, table, errnos, sock_vals)
+    open_vals, open_whole_vals = observe_open(lib, errnos)
     epoll_vals = observe_epoll_ctl(lib, table, errnos)
     eventfd_vals = observe_eventfd_flag(lib, table)
     clock_vals, timer_flag_vals, timerfd_flag_vals = observe_clock(lib, table)
@@ -2473,7 +2732,8 @@ def observe():
         observer_sha256=hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest(),
         syscalls=syscalls,
         errno=errnos,
-        open=observe_open(lib, errnos),
+        open=open_vals,
+        open_whole=open_whole_vals,
         dirfd=dirfd_vals,
         at=at_vals,
         seek=observe_seek(),
@@ -2481,6 +2741,9 @@ def observe():
         ioctl=requests,
         af=af_vals,
         sock=sock_vals,
+        sockopt_level=sockopt_level_vals,
+        sockopt=sockopt_vals,
+        tcpopt=tcpopt_vals,
         epoll=epoll_vals,
         eventfd=eventfd_vals,
         clock=clock_vals,

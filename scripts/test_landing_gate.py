@@ -3014,7 +3014,9 @@ class Landing(unittest.TestCase):
                  ("raw-journal", ("ready", "reason=raw_mac")), ("raw-payload", ("ready", "reason=raw_digest")),
                  ("fixture-root", ("loader", "reason=raw_authority")),
                  ("impostor-root", ("loader", "reason=raw_authority")))
-        linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-code", ("ready", "reason=loaded_digest")),
+        linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
+                 ("dev-linux-cut", None),
+                 ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
                  ("dev-linux-64bit", ("ready", "reason=ext4_64bit")), ("linux-withheld", None))
@@ -3068,6 +3070,7 @@ class Landing(unittest.TestCase):
             self.assertEqual(fixture[1], pinned)
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
             for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-files",
+                         "dev-linux-lost", "dev-linux-cut",
                          "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
@@ -3155,9 +3158,12 @@ class Landing(unittest.TestCase):
         for at, kind, lba in ((1024, test_frm02_e2e.ESP_TYPE, 32), (1024 + 128, test_frm02_e2e.DATA_TYPE, 56)):
             struct.pack_into("<16s16xQQ", disk, at, kind, lba, lba + 1)
         disk[64 * 512:] = test_rel01_e2e.ext4_volume(140, "bin/hello", content, many)
-        for data, names, spare in ((bytes(disk), many, (19, 14)),
-                                   (test_rel01_e2e.emptied(bytes(disk)), kept, (20, 15))):
+        for data, names, spare, mode in ((bytes(disk), many, (19, 14), 0o40755),
+                                         (test_rel01_e2e.emptied(bytes(disk)), kept, (20, 15), 0o40705)):
             volume = data[64 * 512:]
+            table = 4 * 4096
+            modes = [struct.unpack_from("<H", volume, table + number * 256)[0] for number in range(128)]
+            self.assertEqual([m for m in modes if m >> 12 == 4], [0o40755, 0o40755, mode])
 
             def inode(number):
                 raw = volume[inode_table * 4096 + (number - 1) * 256:][:256]
@@ -3188,6 +3194,80 @@ class Landing(unittest.TestCase):
             self.assertEqual(free, list(struct.unpack_from("<II", volume, 1024 + 12)))
             self.assertEqual(free, list(struct.unpack_from("<HH", volume, 4096 + 12)))
             self.assertEqual(free, list(spare))
+            tree = test_rel01_e2e.ext4_tree(volume)
+            self.assertEqual({name: (node.links, node.data) for name, node in tree.items() if node.mode >> 12 == 8},
+                             {"bin/hello": (1, content)} | {"many/" + name: (
+                                 [*names.values()].count(file), b"%03d" % file) for name, file in names.items()})
+        # fos-9xdjs.1: that reader refuses a bitmap, count, link, extent or record that is off by one bit.
+        lost = test_rel01_e2e.ext4_volume(140, "bin/hello", content, test_rel01_e2e.LOST)
+        node = 4 * 4096 + 14 * 256
+        self.assertEqual(test_rel01_e2e.ext4_tree(lost)["many/gone"].data, b"001")
+        for at in (2 * 4096 + 3, 3 * 4096 + 2, 1024 + 12, 1024 + 16, 4096 + 12, 4096 + 14, node + 26, node + 60,
+                   12 * 4096 + 4):
+            with self.subTest(at=at), self.assertRaises(ValueError):
+                test_rel01_e2e.ext4_tree(lost[:at] + bytes([lost[at] ^ 1]) + lost[at + 1:])
+        # A disk that changed nothing, or lost the new file to the power cut, is not what the case wants.
+        disk[64 * 512:] = lost
+        struct.pack_into("<Q", disk, 1024 + 128 + 40, len(disk) // 512 - 1)
+        self.assertIn("wrong files ['many/gone', 'many/moved', 'many/new', 'many/old'], new=None",
+                      test_rel01_e2e.lost_divergence("power cut", bytes(disk), bytes(disk), 3, b"new"))
+        # fos-gmu0o.17: one rename, sector by sector. The guest's order leaves a good disk at every cut.
+        # The old order loses the file, a link not counted could free it, and a new record with its start
+        # first is no record yet.
+        cut = test_rel01_e2e.ext4_volume(140, "bin/hello", content, test_rel01_e2e.CUT)
+        names = 64 * 512 + test_rel01_e2e.ext4_tree(cut)["many"].blocks[0] * 4096
+        disk[64 * 512:] = cut
+        struct.pack_into("<16s16xQQ", disk, 1024 + 256, b"log", 34, 55)
+        disk[1024 + 256 + 56:1024 + 256 + 70] = "WITNESS".encode("utf-16-le")
+        before, new = bytes(disk), test_rel01_e2e.cut_name("moved")
+        number, = struct.unpack_from("<I", before, names + 24)
+        links = 64 * 512 + 4 * 4096 + (number - 1) * 256 + 26
+
+        def write(at, form, *values):
+            struct.pack_into(form, disk, at, *values)
+            return at // 512 * 512, bytes(disk[at // 512 * 512:][:512])
+
+        counted = write(links, "<H", 2)
+        struct.pack_into("<IHBB40s", disk, names + 1004, number, 4096 - 1004, 40, 1, new[5:].encode("ascii"))
+        start, end = write(names + 960, "<H", 48), write(names + 1052, "0s", b"")
+        old_gone, uncounted = write(names + 16, "<H", 24), write(links, "<H", 1)
+        old_first = (names, old_gone[1])
+        after, kept_gone = bytes(disk), write(names + 16, "<H", 36)
+        right = (counted, end, start, old_gone, uncounted)
+        rename = ((("many/old"),), {new: b"000"}, 4)
+        for writes, says in ((right, None), ((counted, start, end, old_gone, uncounted), "1: many/moved"),
+                             ((counted, old_first, end, start, uncounted), "many/old is lost under both names"),
+                             ((counted, end, start, kept_gone, uncounted), "many/kept is wrong"),
+                             ((end, start, counted, old_gone, uncounted), "link counts"),
+                             (right[:3], "made 0 of 1 changes"), (right[:4], "does not lead to the disk")):
+            with self.subTest(says=says):
+                flushed = [entry for one in writes for entry in (one, None)]
+                wrong, costs = test_rel01_e2e.cut_divergence(before, flushed, after, (rename,))
+                self.assertEqual(wrong and says in wrong, says and True, wrong)
+                self.assertEqual(says or costs, says or [[5, 5]])
+        # A change that only takes a name away is a change too. This one leaves the file's block in use.
+        wrong, _ = test_rel01_e2e.cut_divergence(
+            before, [*right, kept_gone], bytes(disk), (rename, (("many/kept",), {}, 3)))
+        self.assertRegex(wrong, "^end: .*bitmap in block 2")
+        # The disk that fails keeps through a power cut what was flushed and nothing else.
+        with tempfile.TemporaryFile() as file:
+            failing = test_frm02_e2e.FailingDisk([range(1024, 1536)])
+            failing.kept[:] = bytes(2048)
+            file.write(bytes(2048))
+            self.assertEqual([failing._write(file, 0, b"a" * 512, False), failing._flush(file),
+                              failing._write(file, 512, b"b" * 512, False),
+                              failing._write(file, 1536, b"c" * 512, True)], [0, None, 0, 0])
+            self.assertIsNone(failing.cut)
+            self.assertTrue(failing.fault)
+            self.assertEqual([failing._write(file, at, b"d" * 1024, False) for at in (512, 1024, 1535)], [5, 5, 5])
+            self.assertEqual(failing.cut, b"a" * 512 + bytes(1024) + b"c" * 512)
+            self.assertIsNone(failing.fault)
+            failing._write(file, 1536, b"e" * 512, False)
+            self.assertEqual(failing.kept, failing.cut)
+            failing._flush(file)
+            file.seek(0)
+            self.assertEqual(failing.kept, b"a" * 512 + b"b" * 512 + bytes(512) + b"e" * 512)
+            self.assertEqual(failing.kept, file.read())
         self.assertEqual(set(gate.frame.REL_LANES.values()), {"x86_64", "aarch64"})
 
         # The loader is read back from the generated disk's FAT16 ESP, not taken from the input.
@@ -3382,7 +3462,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 20)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 22)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -3409,7 +3489,7 @@ class Landing(unittest.TestCase):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
                                                       built), verdict)
                 # Without the dev cases, or with either one validated instead of executed, it fails.
-                for kept in (9, 11, 13, 14, 17, 19):
+                for kept in (9, 11, 13, 14, 15, 16, 19, 21):
                     self.assertEqual(gate.rel_verdict(log_of(rows[:kept]), 0, manifest, arch, efi_sha, builder,
                                                       gate.PASS, program_sha), gate.FAIL)
                 for step, damaged in (
@@ -3440,16 +3520,24 @@ class Landing(unittest.TestCase):
                     # The program's other half: a nonzero exit, no exit, and a refusal.
                     (15, rows[14] | dict(proc_lines=[rows[14]["proc_lines"][0].replace("status=0", "status=1")])),
                     (15, rows[14] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(marker_lines=rows[15]["marker_lines"], proc_lines=[])),
-                    (16, rows[15] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
-                    (16, rows[15] | dict(marker_lines=rows[16]["marker_lines"])),
-                    (17, rows[16] | dict(slot_lines=[])),
-                    # A volume refused for another feature than it has, and one whose program ran.
+                    (15, rows[14] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
+                    # The same on the disk that fails some writes.
+                    (16, rows[15] | dict(proc_lines=[rows[15]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (16, rows[15] | dict(proc_lines=[])),
+                    (16, rows[15] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
+                    # And on the disk that logs them.
+                    (17, rows[16] | dict(proc_lines=[rows[16]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (17, rows[16] | dict(proc_lines=[])),
+                    (17, rows[16] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
+                    (18, rows[17] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
                     (18, rows[17] | dict(marker_lines=rows[18]["marker_lines"])),
-                    (19, rows[18] | dict(marker_lines=rows[17]["marker_lines"])),
-                    (19, rows[18] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
-                    (20, rows[19] | dict(proc_lines=[])),
-                    (20, rows[19] | dict(slot_lines=[rows[19]["slot_lines"][0].replace(
+                    (19, rows[18] | dict(slot_lines=[])),
+                    # A volume refused for another feature than it has, and one whose program ran.
+                    (20, rows[19] | dict(marker_lines=rows[20]["marker_lines"])),
+                    (21, rows[20] | dict(marker_lines=rows[19]["marker_lines"])),
+                    (21, rows[20] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
+                    (22, rows[21] | dict(proc_lines=[])),
+                    (22, rows[21] | dict(slot_lines=[rows[21]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)

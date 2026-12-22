@@ -3,7 +3,7 @@
 ## Scope
 
 - Work item: `GFT.17` (`fos-0j4t2`: `fos-6byw`, `fos-099m`, `fos-0yil`, `fos-jqt8`, `fos-w6yn`, `fos-7rum`)
-- Decision: `DEC-12` (Linux confinement compatibility never weakens native guarantees, `C12`)
+- Decision: `DEC-57` (Linux confinement compatibility never weakens native guarantees, `C12`)
 - First gate: `G2` (`plan §15`)
 
 This specification defines classic BPF (`cBPF`) `seccomp` filter verification and evaluation,
@@ -36,6 +36,24 @@ stacking, `no_new_privs`, and native gateway isolation
   report exact `(call_addr, syscall_nr, arch, trap_data)`.
 - Monotonic Landlock stacking (`fos-jqt8`, `C12`): successive Landlock layers intersect path
   and TCP port sets and never widen outer zone authority.
+- Landlock in the boot image (`fos-6hmhv`, `crates/frame/fos-boot/src/nucleus.rs`) answers as Linux
+  does. `crates/frame/fos-boot/tests/linux_open_flags.txt` holds the recorded answers, made on both
+  ISAs by `scripts/probe_linux_open_flags.py`, and a kernel test makes the same calls:
+  - A policy refuses only the rights that it handles (`landlock_create_ruleset(2)`), and `REFER`. A
+    program that wants no file opened outside its directories has to handle those rights.
+  - The object that a path names decides which right a call needs, not the flags: `READ_DIR` for a
+    directory, `READ_FILE`, `WRITE_FILE` and `TRUNCATE` for anything else.
+  - The path is followed first. What is not there is `ENOENT`, and not refused.
+  - The rights to make, remove and move a name are those of the directory that it is in.
+  - Between two directories a rename needs `REFER` in both, also under a policy that does not handle
+    that right, and what moves may gain no right. Otherwise it fails with `EXDEV`.
+  - A rule is for a directory and not for its path. It follows a rename, and ends when the directory
+    is removed.
+  - `stat`, `access`, `chdir`, `chmod` and `open` with `O_PATH` need no right.
+  - Each refusal leaves a `policy_deny` record.
+
+  One difference is on purpose. When only `READ_FILE` or `WRITE_FILE` is missing for a new file, Linux
+  makes the file and then refuses to open it. The boot image refuses before it makes the file.
 - Native gateway isolation (`fos-w6yn`): copied native gateway instructions submitted under a
   filtered Linux thread evaluate strictly through Linux `seccomp` with zero native Nucleus
   gateway dispatches.

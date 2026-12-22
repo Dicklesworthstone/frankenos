@@ -781,10 +781,11 @@ const LAYOUT_KEYS: [&str; 10] = [
 ];
 /// `scripts/probe_linux_constants.py` (`probe:constants-v1`): single-bit groups enforce powers of two,
 /// `dirfd` and `si_code` carry signed `i32` values (`AT_FDCWD`, `SI_TKILL`).
-const CONSTANT_GROUPS: [&str; 43] = [
+const CONSTANT_GROUPS: [&str; 47] = [
     "syscalls",
     "errno",
     "open",
+    "open_whole",
     "dirfd",
     "at",
     "seek",
@@ -792,6 +793,9 @@ const CONSTANT_GROUPS: [&str; 43] = [
     "ioctl",
     "af",
     "sock",
+    "sockopt_level",
+    "sockopt",
+    "tcpopt",
     "epoll",
     "eventfd",
     "clock",
@@ -826,7 +830,7 @@ const CONSTANT_GROUPS: [&str; 43] = [
     "prot",
     "map",
 ];
-const CONSTANT_KEYS: [&str; 47] = [
+const CONSTANT_KEYS: [&str; 51] = [
     "source",
     "isa",
     "embedding",
@@ -834,6 +838,7 @@ const CONSTANT_KEYS: [&str; 47] = [
     "syscalls",
     "errno",
     "open",
+    "open_whole",
     "dirfd",
     "at",
     "seek",
@@ -841,6 +846,9 @@ const CONSTANT_KEYS: [&str; 47] = [
     "ioctl",
     "af",
     "sock",
+    "sockopt_level",
+    "sockopt",
+    "tcpopt",
     "epoll",
     "eventfd",
     "clock",

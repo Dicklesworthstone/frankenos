@@ -205,7 +205,7 @@ def check_inspection(text, jobs, effects):
                     "budget_total": "10", "invariants": "ok"},
         "mcp": {"session_id": "1", "principal_id": "100", "core_tools": "101,102", "invariants": "ok"},
         "warden": {"mediation": "enforce", "net_uses_remaining": "32",
-                   "fs_uses_remaining": str(64 - effects), "denied": "0", "audit_degraded": "0"},
+                   "fs_uses_remaining": "unlimited", "denied": "0", "audit_degraded": "0"},
     }
     for key in ("decisions", "permits", "intents", "receipts", "observed"):
         expected["warden"][key] = str(effects)
@@ -342,7 +342,8 @@ def verify_tour(trace, challenge, linux, sector):
             ("wrong file", 2, "bytes=", "bytes=9"),
             ("unobserved stop", 5, "reaped", "missing"),
             ("stale reply", 6, "id/value=2", "id/value=1"),
-            ("wrong grant", 8, "fs_uses_remaining=60", "fs_uses_remaining=64"),
+            ("wrong grant", 8, "fs_uses_remaining=unlimited", "fs_uses_remaining=60"),
+            ("missing receipt", 8, "receipts=4", "receipts=3"),
             ("missing refund", 9, "8192", "4096"),
             ("wrong effect", 13, "ext4_mkdir", "ext4_unlink"),
             ("conflicting replay", 14, "replay_match=1", "replay_match=1\n   replay_match=0"),

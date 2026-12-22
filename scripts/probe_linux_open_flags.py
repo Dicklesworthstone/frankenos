@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Record what Linux does with every pair of `open` flags (fos-9xdjs.1).
+
+Run it on a Linux host or guest of either ISA, in an empty directory on a writable file system:
+
+    python3 -IB scripts/probe_linux_open_flags.py > table
+
+The flag values are those of `registries/linux_abi_constants.json`, and the call numbers those of
+`registries/linux_abi.toml`. Each row is one call of `openat`:
+
+    <flags> <target> = <errno, or ok> [<F_GETFL> read=<byte or errno> write=<count or errno>] after=<contents>
+
+The rows that start with `landlock` are about a process that has bound itself to a policy (fos-6hmhv):
+
+    landlock <call> <target> = <answer without a policy> [<other answer>:<rights that a policy handles>]...
+    landlock <rules> <call> <target> = <answer under a policy that handles all rights and has these rules>
+
+An answer is followed by what the call changed: `ok+none=empty` made the file `none`.
+
+`crates/frame/fos-boot/tests/linux_open_flags.txt` holds the output, which has to be the same on both
+ISAs, and the kernel's tests make the same calls.
+"""
+import ctypes
+import errno
+import itertools
+import json
+import os
+import platform
+import struct
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ALWAYS = ("APPEND", "NONBLOCK", "CLOEXEC", "NOFOLLOW", "NOATIME", "NOCTTY", "LARGEFILE")
+ACCESS = {"RDONLY": 0, "WRONLY": 1, "RDWR": 2, "NOACCESS": 3}
+SYNC = ("", "DSYNC", "SYNC")
+BEFORE = b"abcdef"
+
+
+def flag(*names):
+    return [("", name) for name in names]
+
+
+# A flag that makes the call fail hides what the others do. So the first four arrays hold calls that
+# succeed: on a file, for a new one, on a directory, and for a path alone. The last has all flags.
+ARRAYS = (
+    [tuple(ACCESS), SYNC, *flag("CREAT", "TRUNC", *ALWAYS), ("file",)],
+    [tuple(ACCESS), SYNC, ("CREAT",), *flag("TRUNC", "EXCL", *ALWAYS), ("none",)],
+    [("RDONLY",), SYNC, *flag("DIRECTORY", *ALWAYS), ("dir",)],
+    [tuple(ACCESS), SYNC, ("PATH",), *flag("CREAT", "TRUNC", "EXCL", "DIRECT", "TMPFILE", *ALWAYS), ("dir",)],
+    [tuple(ACCESS), SYNC, *flag("CREAT", "TRUNC", "EXCL", "DIRECTORY", *ALWAYS), ("file", "none", "dir")],
+    [tuple(ACCESS), SYNC, *flag("CREAT", "TRUNC", "EXCL", "DIRECTORY", "PATH", "DIRECT", "TMPFILE", *ALWAYS),
+     ("file", "none", "dir")],
+)
+# The Landlock rights for paths, and what is tried under a policy that handles one of them, or only a right for
+# ports, and has no rule. A `link` is `/proc/self/fd/<n>`, and `a>b` renames `a` to `b`.
+RIGHTS = ("READ_FILE", "READ_DIR", "WRITE_FILE", "TRUNCATE", "MAKE_REG", "MAKE_DIR", "REMOVE_FILE", "REMOVE_DIR",
+          "REFER")
+PORTS = "BIND_TCP"
+CONFINED = (
+    ("RDONLY", "file dir none link-file link-dir"),
+    ("RDONLY|DIRECTORY", "file dir none"),
+    ("WRONLY", "file dir none link-file"),
+    ("RDWR", "file"),
+    ("NOACCESS", "file dir"),
+    ("RDONLY|CREAT", "file none none/none file/none"),
+    ("WRONLY|CREAT", "file none"),
+    ("WRONLY|CREAT|EXCL", "file none"),
+    ("RDONLY|TRUNC", "file"),
+    ("WRONLY|TRUNC", "file"),
+    ("WRONLY|CREAT|TRUNC", "file none"),
+    ("PATH", "file dir none"),
+    ("stat", "file dir none"),
+    ("access", "file none"),
+    ("chdir", "file dir"),
+    ("chmod", "file none"),
+    ("mkdir", "file none none/none file/none"),
+    ("unlink", "file dir none"),
+    ("rmdir", "file dir none"),
+    ("rename", "file>none file>other dir>none none>other file>none/none file>far/none dir>far/none"),
+)
+# What is tried under policies that handle all rights for paths and have rules. `a;b` is `a` and then `b`.
+MOVES = "MAKE_REG|REMOVE_FILE|REFER"
+DIRS = "MAKE_DIR|REMOVE_DIR"
+RULED = (
+    ("far:READ_FILE", "RDONLY", "far/in file"),
+    ("far:READ_DIR", "RDONLY", "far dir far/in"),
+    ("box:MAKE_REG|WRITE_FILE", "WRONLY|CREAT", "box/none box/old none"),
+    # A file that is moved gets no rights by that.
+    (f".:{MOVES}", "rename", "file>far/none file>box/old dir>far/none"),
+    (f".:{MOVES},far:READ_FILE", "rename", "file>far/none far/in>none far/in>box/old"),
+    (f".:{MOVES},far:READ_DIR", "rename", "file>far/none"),
+    (f".:{MOVES},far:MAKE_DIR", "rename", "file>far/none"),
+    # The rights to make, remove and move a name are those of the directory that it is in.
+    (f"dir:{DIRS}|REFER,far:{DIRS}|REFER", "rmdir", "dir"),
+    (f"dir:{DIRS}|REFER,far:{DIRS}|REFER", "rename", "dir>none dir>far/none"),
+    (f"dir:{DIRS}", "mkdir", "dir/none none"),
+    (f".:{DIRS}|REFER,dir:READ_FILE", "rename", "dir>far/none"),
+    (f".:{DIRS}|REFER", "rename", "dir>far/none"),
+    (f".:{DIRS}|REFER,far:READ_FILE", "rename", "dir>far/none"),
+    (f".:{DIRS}|REFER,far:MAKE_REG", "rename", "dir>far/none"),
+    # Which of the two directories needs which right.
+    ("far:REMOVE_FILE|REFER,box:MAKE_REG|REFER", "rename", "far/in>box/none far/in>box/old"),
+    ("far:REMOVE_FILE|REFER,box:MAKE_REG|REMOVE_FILE|REFER", "rename", "far/in>box/old"),
+    ("far:REMOVE_FILE,box:MAKE_REG|REFER", "rename", "far/in>box/none"),
+    ("far:REMOVE_FILE|REFER,box:MAKE_REG", "rename", "far/in>box/none"),
+    ("far:REFER,box:MAKE_REG|REFER", "rename", "far/in>box/none"),
+    ("far:REMOVE_FILE|REFER,box:REFER", "rename", "far/in>box/none"),
+    # A rule is for the directory, whatever its name is.
+    (f".:{DIRS},far:READ_FILE", "rename;RDONLY", "far>none;none/in"),
+    (f".:{DIRS},far:READ_FILE", "rename;rename;RDONLY", "far>none;box>far;far/old"),
+    (f".:{DIRS},far:READ_FILE,dir:READ_FILE", "rename;RDONLY", "far>dir;dir/in box>dir;dir/old"),
+    (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "WRONLY|CREAT;RDONLY", "dir/none;dir/none"),
+    (f".:{DIRS}|MAKE_REG|WRITE_FILE,dir:READ_FILE", "rmdir;mkdir;WRONLY|CREAT;RDONLY", "dir;dir;dir/none;dir/none"),
+)
+
+
+def pairs(row):
+    return {frozenset(pair) for pair in itertools.combinations(enumerate(row), 2)}
+
+
+def all_pairs(factors):
+    """Rows that hold every pair of values of two factors, always the same ones."""
+    left = {frozenset(((a, x), (b, y))) for (a, xs), (b, ys) in itertools.combinations(enumerate(factors), 2)
+            for x in xs for y in ys}
+    rows = []
+    while left:
+        row = dict(min(left, key=lambda pair: sorted(pair)))
+        for at, values in enumerate(factors):
+            if at not in row:
+                row[at] = max(values, key=lambda value: sum(
+                    frozenset(((at, value), other)) in left for other in row.items()))
+        row = tuple(row[at] for at in range(len(factors)))
+        left -= pairs(row)
+        rows.append(row)
+    return rows
+
+
+def main():
+    isa = platform.machine()
+    known = json.loads((ROOT / "registries/linux_abi_constants.json").read_bytes())[isa]
+    registry = tomllib.loads((ROOT / "registries/linux_abi.toml").read_text())
+    numbers = {row["name"]: row.get(f"{isa}_nr") for row in registry["syscalls"]}
+    bits = {name.removeprefix("O_"): value for group in ("open", "open_whole") for name, value in known[group].items()}
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+
+    def call(name, *args):
+        got = libc.syscall(ctypes.c_long(numbers[name]),
+                           *(arg if isinstance(arg, bytes) else ctypes.c_long(arg) for arg in args))
+        return got if got >= 0 else errno.errorcode[ctypes.get_errno()]
+
+    def open_at(path, flags):
+        return call("openat", known["dirfd"]["AT_FDCWD"], path, flags, 0o644)
+
+    def names(flags):
+        """`flags` in words, the longest first, so that `SYNC` is not taken for `DSYNC`."""
+        access = next(name for name, value in ACCESS.items() if value == flags & 3)
+        found, flags = [access], flags & ~3
+        for name, value in sorted(bits.items(), key=lambda item: (-item[1].bit_count(), item)):
+            if flags & value == value:
+                found.append(name)
+                flags &= ~value
+        return "|".join(found) + (f"|{flags:#x}" if flags else "")
+
+    def text(got):
+        return got if isinstance(got, str) else "ok"
+
+    def use(fd):
+        """What a descriptor reports and allows."""
+        flags = call("fcntl", fd, known["fcntl"]["F_GETFL"], 0)
+        byte = ctypes.create_string_buffer(1)
+        got = call("read", fd, ctypes.addressof(byte), 1)
+        read = got if isinstance(got, str) else byte.raw[:got].decode() or "end"
+        return f"{names(flags)} read={read} write={call('write', fd, b'XY', 2)}"
+
+    os.umask(0o022)
+    os.mkdir("dir")
+    seen = set()
+    for row in itertools.chain.from_iterable(map(all_pairs, ARRAYS)):
+        *words, target = row
+        words = [word for word in words if word]
+        if (*words, target) in seen:
+            continue
+        seen.add((*words, target))
+        if target != "dir":
+            if os.path.exists(target):
+                os.unlink(target)
+            if target == "file":
+                Path(target).write_bytes(BEFORE)
+        flags = ACCESS[words[0]]
+        for word in words[1:]:
+            flags |= bits[word]
+        fd = open_at(target.encode(), flags)
+        line = f"{'|'.join(words)} {target} = {text(fd)}"
+        if not isinstance(fd, str):
+            line += " " + use(fd)
+            os.close(fd)
+        if target != "dir":
+            line += " after=" + (Path(target).read_text() or "empty" if os.path.exists(target) else "none")
+        print(line)
+
+    # `F_SETFL` leaves the two that `fcntl(2)` says it cannot change.
+    Path("file").write_bytes(BEFORE)
+    for sync in ("DSYNC", "SYNC"):
+        fd = open_at(b"file", 2 | bits[sync])
+        for change in (0, bits["APPEND"], bits["SYNC"]):
+            done = call("fcntl", fd, known["fcntl"]["F_SETFL"], change)
+            print(f"setfl {names(change)} on {sync} = {text(done)} {names(call('fcntl', fd, known['fcntl']['F_GETFL'], 0))}")
+        os.close(fd)
+    # A path in `/proc/self/fd` is a symbolic link.
+    fd = open_at(b"file", 0)
+    print("link NOFOLLOW =", text(open_at(b"/proc/self/fd/%d" % fd, bits["NOFOLLOW"])))
+    os.close(fd)
+
+    def left():
+        """What there is by name: the contents of each file, and its mode if that is not the usual one."""
+        found = {}
+        for name in ("file", "other", "none", "none/in", "dir", "dir/in", "dir/old", "dir/none", "far", "far/in",
+                     "far/old", "far/none", "box", "box/old", "box/none"):
+            if os.path.isdir(name):
+                found[name] = "dir"
+            elif os.path.exists(name):
+                mode = os.stat(name).st_mode & 0o7777
+                found[name] = (Path(name).read_text() or "empty") + (f",{mode:o}" if mode != 0o644 else "")
+        return found
+
+    def mask(rights):
+        return sum(known["landlock_access_fs"]["LANDLOCK_ACCESS_FS_" + right] for right in rights)
+
+    def confine(handled, rules):
+        """Bind this process to a policy that handles the rights `handled` and has `rules`."""
+        attr = (ctypes.c_uint64 * 2)(*(0, 1) if handled == (PORTS,) else (mask(handled), 0))
+        policy = call("landlock_create_ruleset", ctypes.addressof(attr), 16, 0)
+        for rule in filter(None, rules.split(",")):
+            name, _, rights = rule.partition(":")
+            beneath = ctypes.create_string_buffer(
+                struct.pack("<Qi", mask(rights.split("|")), open_at(name.encode(), bits["PATH"])))
+            kind = known["landlock_rule"]["LANDLOCK_RULE_PATH_BENEATH"]
+            if call("landlock_add_rule", policy, kind, ctypes.addressof(beneath), 0) != 0:
+                return False
+        return (call("prctl", known["prctl"]["PR_SET_NO_NEW_PRIVS"], 1, 0, 0, 0),
+                call("landlock_restrict_self", policy, 0)) == (0, 0)
+
+    def confined(handled, rules, calls, targets):
+        """What calls answer in a child with a policy, and what they changed."""
+        for name in reversed(left()):
+            (os.rmdir if os.path.isdir(name) else os.unlink)(name)
+        Path("file").write_bytes(BEFORE)
+        Path("other").write_bytes(b"other")
+        for name in ("dir", "far", "box"):
+            os.mkdir(name)
+        Path("far/in").write_bytes(b"in")
+        Path("box/old").write_bytes(b"old")
+        before = left()
+        out, into = os.pipe()
+        if os.fork() == 0:
+            try:
+                links = {f"link-{name}": b"/proc/self/fd/%d" % open_at(name.encode(), 0) for name in ("file", "dir")}
+                if handled and not confine(handled, rules):
+                    os._exit(1)
+                answers = []
+                for words, target in zip(calls.split(";"), targets.split(";"), strict=True):
+                    path, _, new = target.partition(">")
+                    path, here = links.get(path, path.encode()), known["dirfd"]["AT_FDCWD"]
+                    status = ctypes.create_string_buffer(256)
+                    name, *args = {
+                        "stat": ("newfstatat", here, path, ctypes.addressof(status), 0),
+                        "access": ("faccessat", here, path, os.R_OK),
+                        "chdir": ("chdir", path),
+                        "chmod": ("fchmodat", here, path, 0o600),
+                        "mkdir": ("mkdirat", here, path, 0o755),
+                        "unlink": ("unlinkat", here, path, 0),
+                        "rmdir": ("unlinkat", here, path, known["at"]["AT_REMOVEDIR"]),
+                        "rename": ("renameat", here, path, here, new.encode()),
+                    }.get(words) or ("openat", here, path, sum(ACCESS.get(word) or bits.get(word, 0)
+                                                              for word in words.split("|")), 0o644)
+                    answers.append(text(call(name, *args)))
+                os.write(into, ";".join(answers).encode())
+            finally:
+                os._exit(0)
+        os.close(into)
+        with open(out) as pipe:
+            answer = pipe.read()
+        os.wait()
+        if not answer:
+            raise SystemExit(f"no answer: {calls} {targets} under {handled} {rules}")
+        after = left()
+        return answer + "".join(f"+{name}={after.get(name, 'gone')}" for name in dict.fromkeys((*before, *after))
+                                if before.get(name) != after.get(name))
+
+    # What each call answers without a policy, then what else it answers, and under which rights.
+    for words, targets in CONFINED:
+        for target in targets.split():
+            free, others = confined((), "", words, target), {}
+            for right in (*RIGHTS, PORTS):
+                if (got := confined((right,), "", words, target)) != free:
+                    others.setdefault(got, []).append(right)
+            others = "".join(f" {got}:{'|'.join(rights)}" for got, rights in others.items())
+            print(f"landlock {words} {target} = {free}{others}")
+    for rules, words, targets in RULED:
+        for target in targets.split():
+            print(f"landlock {rules} {words} {target} =", confined(RIGHTS, rules, words, target))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

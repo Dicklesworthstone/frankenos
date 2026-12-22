@@ -35,6 +35,7 @@ def constant_flags(isa):
     return {
         "errno": tuple(n for n, _ in constant_probe.ERRNO),
         "open": constant_probe.OPEN,
+        "open_whole": constant_probe.OPEN_WHOLE,
         "dirfd": constant_probe.DIRFD,
         "at": constant_probe.AT,
         "seek": constant_probe.SEEK,
@@ -42,6 +43,9 @@ def constant_flags(isa):
         "ioctl": constant_probe.IOCTL,
         "af": constant_probe.AF,
         "sock": constant_probe.SOCK,
+        "sockopt_level": constant_probe.SOCKOPT_LEVEL,
+        "sockopt": constant_probe.SOCKOPT,
+        "tcpopt": constant_probe.TCPOPT,
         "epoll": constant_probe.EPOLL,
         "eventfd": constant_probe.EVENTFD,
         "clock": constant_probe.CLOCK,
@@ -82,12 +86,16 @@ CONSTANT_TYPES = {
     "errno": "i64",
     "dirfd": "i32",
     "open": "u64",
+    "open_whole": "u64",
     "at": "u64",
     "seek": "u64",
     "poll": "u32",
     "ioctl": "u64",
     "af": "u16",
     "sock": "u64",
+    "sockopt_level": "u64",
+    "sockopt": "u64",
+    "tcpopt": "u64",
     "epoll": "u64",
     "eventfd": "u64",
     "clock": "u64",
@@ -130,6 +138,7 @@ ABI_NAME = re.compile(
     r"ADDRNOTAVAIL|NETDOWN|NETUNREACH|CONNRESET|NOBUFS|ISCONN|NOTCONN|TIMEDOUT|CONNREFUSED|"
     r"HOSTUNREACH|ALREADY|INPROGRESS)|O_\w+|SEEK_\w+|POLL\w+|IOCTL_\w+|SYS_\w+|AT_\w+|"
     r"TC(?:GET|SET)\w+|TIOC\w+|AF_(?:UNIX|LOCAL|INET\w*)|SOCK_\w+|EPOLL_\w+|EFD_\w+|"
+    r"SOL_\w+|SO_\w+|IPPROTO_\w+|TCP_NODELAY|"
     r"CLOCK_\w+|PR_(?:GET|SET)_\w+|SECCOMP_(?:MODE|SET|FILTER)\w*|AUDIT_ARCH\w*|"
     r"LANDLOCK_\w+|DT_(?:UNKNOWN|FIFO|CHR|DIR|BLK|REG|LNK|SOCK|WHT)|"
     r"F_(?:DUPFD\w*|GETFD|SETFD|GETFL|SETFL)|ARCH_(?:SET|GET)_\w+|PROT_\w+|"
@@ -1169,6 +1178,12 @@ class GraftSpec(unittest.TestCase):
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].update(LANDLOCK_ACCESS_FS_TRUNCATE=1 << 64)),
             corrupt(lambda d: d["aarch64"]["landlock_access_fs"].pop("LANDLOCK_ACCESS_FS_REFER")),
             corrupt(lambda d: d["aarch64"]["open"].update(O_TRUNC=d["aarch64"]["open"]["O_CREAT"])),
+            corrupt(lambda d: d["aarch64"]["open"].update(O_DIRECT=d["aarch64"]["open"]["O_DIRECTORY"])),
+            corrupt(lambda d: d["aarch64"]["open"].update(O_PATH=3)),
+            corrupt(lambda d: d["aarch64"]["open_whole"].pop("O_TMPFILE")),
+            corrupt(lambda d: d["aarch64"]["sockopt"].update(SO_TYPE=d["aarch64"]["sockopt"]["SO_ERROR"])),
+            corrupt(lambda d: d["aarch64"]["sockopt_level"].pop("IPPROTO_TCP")),
+            corrupt(lambda d: d["aarch64"].pop("tcpopt")),
             corrupt(lambda d: d["aarch64"]["errno"].update(EPERM=d["aarch64"]["errno"]["ENOENT"])),
             corrupt(lambda d: d["aarch64"]["errno"].pop("ENOSYS")),
             corrupt(lambda d: d["aarch64"]["ioctl"].update(TCGETS=-1)),
@@ -1188,8 +1203,8 @@ class GraftSpec(unittest.TestCase):
                     with self.assertRaisesRegex(gen.ValidationError, "constant_reference .*InvalidObservation"):
                         gen.validate_and_extract(self.rows, "aarch64")
                 path.write_text(json.dumps(original))
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 201)
-                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 198)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "aarch64")["flags"]), 219)
+                self.assertEqual(len(gen.validate_and_extract(self.rows, "x86_64")["flags"]), 216)
             finally:
                 gen.CONSTANT_OBSERVATIONS = saved
 

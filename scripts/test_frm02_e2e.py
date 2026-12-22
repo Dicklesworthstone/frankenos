@@ -639,6 +639,19 @@ class StillDisk:
         self.fault = None
         return True
 
+    def _write(self, disk, offset: int, payload: bytes, durable: bool) -> int:
+        """Put a write on the disk. Return the error that the guest gets, or zero."""
+        disk.seek(offset)
+        disk.write(payload)
+        disk.flush()
+        if durable:
+            os.fsync(disk.fileno())
+        return 0
+
+    def _flush(self, disk) -> None:
+        disk.flush()
+        os.fsync(disk.fileno())
+
     def _serve_conn(self, conn: socket.socket, disk, size: int) -> None:
         # Fixed newstyle handshake with NO_ZEROES, FLUSH, and FUA.
         trans_flags = 0x0001 | 0x0004 | 0x0008
@@ -720,15 +733,10 @@ class StillDisk:
                 if offset + length > size:
                     conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
                 else:
-                    disk.seek(offset)
-                    disk.write(payload)
-                    disk.flush()
-                    if flags & self._NBD_CMD_FLAG_FUA:
-                        os.fsync(disk.fileno())
-                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
+                    error = self._write(disk, offset, payload, bool(flags & self._NBD_CMD_FLAG_FUA))
+                    conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, error, handle))
             elif cmd == self._NBD_CMD_FLUSH:
-                disk.flush()
-                os.fsync(disk.fileno())
+                self._flush(disk)
                 conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, 0, handle))
             else:
                 conn.sendall(struct.pack(">IIQ", self._NBD_SIMPLE_REPLY_MAGIC, self._NBD_EINVAL, handle))
@@ -806,6 +814,95 @@ class StillDisk:
                 yield self
             finally:
                 self.stop()
+
+
+class FailingDisk(StillDisk):
+    """The boot disk again, held still for nobody. It fails every write to `refused`, ranges of
+    bytes, and a power cut empties its write cache (fos-9xdjs.1). `cut` is what one at the first
+    write that fails would leave of it, and `kept` what one at the end does."""
+
+    _NBD_EIO = 5
+
+    def __init__(self, refused: list[range]) -> None:
+        super().__init__()
+        self.refused = refused
+        self.cut: bytes | None = None
+        self.kept = bytearray()
+        self._cached: list[tuple[int, bytes]] = []
+        self._held, self.fault = True, "the guest wrote nothing where the disk fails"
+
+    def _write(self, disk, offset: int, payload: bytes, durable: bool) -> int:
+        if any(offset < bad.stop and bad.start < offset + len(payload) for bad in self.refused):
+            if self.cut is None:
+                self.cut, self.fault = bytes(self.kept), None
+            return self._NBD_EIO
+        if durable:
+            self.kept[offset:offset + len(payload)] = payload
+        self._cached.append((offset, payload))
+        return super()._write(disk, offset, payload, durable)
+
+    def _flush(self, disk) -> None:
+        for offset, payload in self._cached:
+            self.kept[offset:offset + len(payload)] = payload
+        self._cached.clear()
+        super()._flush(disk)
+
+    @contextlib.contextmanager
+    def serve(self, img_path: Path):
+        self.kept[:] = img_path.read_bytes()
+        with super().serve(img_path):
+            yield self
+
+
+class LoggedDisk(StillDisk):
+    """The boot disk again, held still for nobody. QEMU's `blklogwrites` driver also puts each write
+    and flush into a log, in the format of Linux's dm-log-writes (fos-gmu0o.17)."""
+
+    _MAGIC = 0x6A736677736872
+    _ROOM = 64 << 20  # a sparse file, larger than what any case writes
+    _FLUSH, _FUA = 1, 2
+
+    def __init__(self, qemu: str) -> None:
+        super().__init__()
+        self._held, self.fault = True, None
+        self._log: Path | None = None
+        # QEMU names what else is wrong with this only if it knows the driver.
+        asked = subprocess.run([qemu, "-M", "none", "-nographic", "-blockdev",
+                                "driver=blklogwrites,node-name=n,file=none,log=none"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if "node-name='none'" not in asked.stderr:
+            raise FileNotFoundError(f"{qemu} has no blklogwrites driver")
+
+    @contextlib.contextmanager
+    def serve(self, img_path: Path):
+        self._log = img_path.with_suffix(".writes")
+        with self._log.open("xb") as out:
+            out.truncate(self._ROOM)
+        self.drive_arg = (f"if=virtio,driver=blklogwrites,file.driver=file,file.filename={img_path},"
+                          f"log.driver=file,log.filename={self._log}")
+        yield self
+
+    def writes(self) -> list[tuple[int, bytes] | None]:
+        """What reached the disk, in order: the place and the bytes of a write, or None for a flush."""
+        found: list[tuple[int, bytes] | None] = []
+        with self._log.open("rb") as log:
+            magic, version, entries, size = struct.unpack_from("<QQQI", log.read(512))
+            if (magic, version, size) != (self._MAGIC, 1, 512):
+                raise ValueError("QEMU kept no log of the disk's writes")
+            for number in range(entries):
+                head = log.read(512)
+                if len(head) != 512:
+                    raise ValueError(f"the log of the disk's writes ends before entry {number}")
+                sector, count, flags = struct.unpack_from("<QQQ", head)
+                if flags & ~(self._FLUSH | self._FUA) or count * 512 > self._ROOM:
+                    raise ValueError(f"entry {number} in the log of the disk's writes is neither write nor flush")
+                if flags & self._FLUSH:
+                    found.append(None)
+                if count:
+                    found.append((sector * 512, log.read(count * 512)))
+                if flags & self._FUA:
+                    found.append(None)
+        return found
 
 
 def run_qemu_case(

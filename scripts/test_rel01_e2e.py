@@ -149,12 +149,16 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # grant the same slot runs nothing from the volume.
 # fos-7tr81.1: with the intact program, a volume whose features say that its journal has to be replayed,
 # or that it is laid out as today's mkfs.ext4 does by default, is refused and left as it was.
+# fos-9xdjs.1: `dev-linux-lost` runs the program's `lost` part, on a disk that fails every write to the
+# blocks of two files.
+# fos-gmu0o.17: `dev-linux-cut` runs its `cut` part. QEMU logs each write, and the harness looks at the disk
+# as a power cut after any of them would leave it.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
-PROGRAM_CASES = ("dev-linux", "dev-linux-files", *PROGRAM_REFUSALS, "linux-withheld")
+PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", *PROGRAM_REFUSALS, "linux-withheld")
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
 # These are its names and which file each belongs to: 200 names for 100 files, and in the second block
@@ -221,8 +225,43 @@ def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> l
 # program's label, raised by what it read from the network. The last is a denial, with its errno.
 TCP_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (10, 1, 0, b"taint=net_raw"),
              (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"))
-# Each file that goes leaves one too, with as much of its name as fits.
-FILES_AUDIT = tuple((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED)
+# Each file that goes leaves one too, with as much of its name as fits. fos-bsitw: so does each of the
+# 70 times that the directory then gets other permissions, up to MANY_MODE.
+FILES_AUDIT = (*((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED), *[(15, 1, 0, b"many")] * 70)
+MANY_MODE = 0o40000 | 0o700 | 69 % 64
+# fos-9xdjs.1: the files in /data/many, those whose blocks the disk refuses, and what the program says of
+# them. The first three records are there before it writes to those: a file with another name, one that is
+# gone, and a new one that `fsync` of the directory put on the disk. The others name the lost bytes, of
+# the one that it closes and the one that it leaves open, with the errno.
+LOST = {"old": 0, "gone": 1, "bad": 2, "left": 3}
+LOST_REFUSED = ("many/bad", "many/left")
+LOST_OUTPUT = b"lost: first=5 again=5 other=0\n"
+LOST_AUDIT = ((4, 1, 0, b"many/moved"), (3, 1, 0, b"many/gone"), (1, 1, 0, b"many/new"),
+              (17, 2, 5, b"many/bad"), (17, 2, 5, b"0+4"), (1, 1, 0, b"many/new"),
+              (17, 2, 5, b"many/left"), (17, 2, 5, b"0+9"))
+
+
+def cut_name(name: str) -> str:
+    """One of the program's long names: its record takes 48 bytes."""
+    return "many/" + name.ljust(40, "-")
+
+
+# fos-gmu0o.17: the files in /data/many. Their records fill 1004 bytes, so the first long name that the
+# program adds lies on both sides of a sector's end, and the names it takes away are in the first sector.
+CUT = {"old": 0, "kept": 1, **{f"{i:02}".ljust(36 if i == 2 else 40, "-"): i for i in range(2, 22)}}
+# What each of its changes takes away and adds, None for a directory, and the audit record it leaves.
+CUT_STEPS = (((), {cut_name("made"): b"made"}, 1),
+             (("many/old",), {cut_name("moved"): b"000"}, 4),
+             ((), {cut_name("saved"): b"saved"}, 1),
+             ((cut_name("saved"),), {"many/kept": b"saved"}, 4),
+             ((), {cut_name("dir"): None}, 2),
+             ((cut_name("dir"),), {"bin/dir": None}, 4),
+             (("bin/dir",), {}, 3),
+             ((cut_name("moved"),), {}, 3))
+# The guest records rmdir as an unlink with outcome 1.
+CUT_AUDIT = tuple((kind, 1, int(gone == ("bin/dir",)), next(iter((*added, *gone))).encode("ascii")[:16])
+                  for gone, added, kind in CUT_STEPS)
+CUT_OUTPUT = b"cut: names=22 kept=saved\n"
 
 
 class ProgramRun(NamedTuple):
@@ -232,23 +271,27 @@ class ProgramRun(NamedTuple):
 
 
 # A guest has one silence of 20 seconds for all that its program does. On a busy host that is too little
-# for everything in the program, so two guests share it.
+# for everything in the program, so guests share it.
 PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT),
-                "dev-linux-files": ProgramRun(("files",), FILES_OUTPUT, FILES_AUDIT)}
+                "dev-linux-files": ProgramRun(("files",), FILES_OUTPUT, FILES_AUDIT),
+                "dev-linux-lost": ProgramRun(("lost",), LOST_OUTPUT, LOST_AUDIT),
+                "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT)}
 
 
 def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
-    """The image with exactly those records in the first block of its audit log, which follows the
-    genesis block of the WITNESS partition: the block's head, whose hash of what came before is zero,
-    and each record chained to the one before by SHA-256."""
+    """The image with exactly those records in its audit log, which follows the genesis block of the
+    WITNESS partition. A block is a head and seven records. The head has the number of the block's first
+    record and the hash of what came before, at first zero. SHA-256 chains each record to the one before."""
     link = bytes(32)
-    block = struct.pack("<8sI20x", b"FOSWITS1", 1) + link
+    log = b""
     for number, (kind, decision, outcome, target) in enumerate(records, 1):
+        if number % 7 == 1:
+            log += struct.pack("<8sI20x", b"FOSWITS1", number) + link
         body = struct.pack("<8sIHBB16s", b"FOSWIT01", number, kind, decision, outcome, target)
         link = hashlib.sha256(link + body).digest()
-        block += body + link
+        log += body + link
     at = partition_start(before, "WITNESS") + 512
-    return before[:at] + block + before[at + len(block):]
+    return before[:at] + log + before[at + len(log):]
 
 
 def tcp_peer(directory: Path | None = None, binding: str | None = None) -> int:
@@ -425,10 +468,10 @@ def ext4_volume(blocks: int, path: str, data: bytes, many: dict[str, int] | None
 
 
 def emptied(before: bytes) -> bytes:
-    """The image once the program has removed MANY_REMOVED, in their order. A record joins the one
-    before it in its block, and the first of a block loses its inode number. A file with no name left
-    is all zero in the inode table; it and its block are free. Another one has one link less. Nothing
-    else changes."""
+    """The image once the program has removed MANY_REMOVED, in their order, and changed the directory's
+    permissions. A record joins the one before it in its block, and the first of a block loses its
+    inode number. A file with no name left is all zero in the inode table; it and its block are free.
+    Another one has one link less. Nothing else changes."""
     import test_frm02_e2e as frame
     size, own = 4096, 12 + PROGRAM_PATH.count("/")
     volume = (frame.data_volume(before)[0] + 8) * 512
@@ -438,7 +481,8 @@ def emptied(before: bytes) -> bytes:
         inode = volume + 4 * size + (number - 1) * 256
         return inode, *struct.unpack_from("<I", before, inode + 60)
 
-    _, first = block_of(own)
+    inode, first = block_of(own)
+    struct.pack_into("<H", image, inode, MANY_MODE)
     for start in range(volume + first * size, volume + (first + 3) * size, size):
         at = last = start
         while at < start + size:
@@ -466,6 +510,193 @@ def emptied(before: bytes) -> bytes:
         free = struct.unpack_from(form, before, volume + at)
         struct.pack_into(form, image, volume + at, *(count + len(gone) for count in free))
     return bytes(image)
+
+
+class Ext4Node(NamedTuple):
+    mode: int
+    links: int
+    blocks: list[int]
+    data: bytes
+
+
+def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4Node]:
+    """Every name on a one-group ext4 volume, read without the kernel's code. Refuse a volume whose
+    link counts, bitmaps or free counts are not those of exactly the files that its names reach. After
+    a power `cut` they may say that more is in use than is, never less, and a directory that was moving
+    may have two names or name the directory it came from as the one above it (fos-gmu0o.17)."""
+    size, sb = 4096, 1024
+
+    def require(true: bool, what: str) -> None:
+        if not true:
+            raise ValueError(f"ext4 volume: {what}")
+
+    inodes, blocks = struct.unpack_from("<II", volume, sb)
+    free_blocks, free_inodes = struct.unpack_from("<II", volume, sb + 12)
+    first_inode, inode_size = struct.unpack_from("<IH", volume, sb + 84)
+    require(struct.unpack_from("<H", volume, sb + 56) == (0xEF53,) and len(volume) == blocks * size, "superblock")
+    block_bitmap, inode_bitmap, table, *group_free = struct.unpack_from("<IIIHH", volume, size)
+    first_data = table + inodes * inode_size // size
+
+    def node(number: int) -> Ext4Node:
+        require(0 < number <= inodes, f"inode {number}")
+        at = table * size + (number - 1) * inode_size
+        mode, = struct.unpack_from("<H", volume, at)
+        length, = struct.unpack_from("<I", volume, at + 4)
+        links, = struct.unpack_from("<H", volume, at + 26)
+        magic, count, _, depth = struct.unpack_from("<HHHH", volume, at + 40)
+        require(magic == 0xF30A and count <= 4 and depth == 0, f"extents of inode {number}")
+        own: list[int] = []
+        for extent in range(count):
+            logical, run, high, start = struct.unpack_from("<IHHI", volume, at + 52 + 12 * extent)
+            require(logical == len(own) and run > 0 and high == 0 and first_data <= start <= blocks - run,
+                    f"extent {extent} of inode {number}")
+            own += range(start, start + run)
+        require(-(-length // size) <= len(own), f"length of inode {number}")
+        return Ext4Node(mode, links, own, b"".join(volume[b * size:(b + 1) * size] for b in own)[:length])
+
+    names: dict[str, Ext4Node] = {}
+    nodes, links = {2: node(2)}, Counter()
+    todo, walked = [("", 2, 2)], set()
+    while todo:
+        path, number, parent = todo.pop()
+        data, dots = nodes[number].data, {}
+        again = number in walked
+        walked.add(number)
+        require(bool(data) and len(data) % size == 0, f"length of directory {path!r}")
+        at = 0
+        while at < len(data):
+            entry, length, count, kind = struct.unpack_from("<IHBB", data, at)
+            require(length >= 8 + count and length % 4 == 0 and at % size + length <= size, f"record in {path!r}")
+            name = data[at + 8:at + 8 + count].decode("ascii")
+            at += length
+            if not entry:
+                continue
+            links[entry] += not again
+            if name in (".", ".."):
+                dots[name] = entry
+                continue
+            full = f"{path}/{name}".lstrip("/")
+            require(full not in names, f"second {full!r}")
+            if entry not in nodes:
+                nodes[entry] = node(entry)
+            names[full] = nodes[entry]
+            require(nodes[entry].mode >> 12 == {1: 8, 2: 4}.get(kind), f"type of {full!r}")
+            if kind == 2:
+                todo.append((full, entry, number))
+        above = dots.get("..") if cut else parent
+        require(dots == {".": number, "..": above} and above in nodes, f"dots of {path!r}")
+    require(all(links[number] <= one.links if cut else links[number] == one.links
+                for number, one in nodes.items()), "link counts")
+    used = [block for one in nodes.values() for block in one.blocks]
+    require(len(used) == len(set(used)), "a block in two files")
+    for bitmap, taken, real, counts in (
+            (block_bitmap, {*range(first_data), *used}, blocks, (free_blocks, group_free[0])),
+            (inode_bitmap, {*range(first_inode - 1), *(number - 1 for number in nodes)}, inodes,
+             (free_inodes, group_free[1]))):
+        bits = volume[bitmap * size:(bitmap + 1) * size]
+        found = {bit for bit in range(real) if bits[bit // 8] >> bit % 8 & 1}
+        wrong = taken - found if cut else found ^ taken
+        require(not wrong, f"bitmap in block {bitmap} differs at {sorted(wrong)[:8]}")
+        require(cut or counts == (real - len(taken),) * 2, f"free counts {counts}, not {real - len(taken)}")
+    return names
+
+
+def ext4_place(image: bytes) -> slice:
+    """Where a disk image has its ext4 volume."""
+    import test_frm02_e2e as frame
+    start, length, _ = frame.data_volume(image)
+    return slice((start + 8) * 512, (start + 8 + (length - 8) // 8 * 8) * 512)
+
+
+def lost_divergence(what: str, before: bytes, image: bytes, records: int, new: bytes) -> str | None:
+    """What is wrong with a disk of `dev-linux-lost` that has so many audit records and that text in
+    the new file. The two files whose blocks it refuses still have theirs."""
+    import test_frm02_e2e as frame
+    volume = ext4_place(before)
+    try:
+        was, now = ({name: node.data for name, node in ext4_tree(disk[volume]).items() if node.mode >> 12 == 8}
+                    for disk in (before, image))
+    except (ValueError, struct.error) as error:
+        return f"{what}: {error}"
+    was["many/moved"] = was.pop("many/old")
+    was["many/new"] = new
+    del was["many/gone"]
+    if now != was:
+        wrong = sorted(name for name in now.keys() | was.keys() if now.get(name) != was.get(name))
+        return f"{what}: wrong files {wrong}, new={now.get('many/new')!r}"
+    expected = bytearray(audited(before, LOST_AUDIT[:records]))
+    expected[volume] = image[volume]
+    problem = frame.image_divergence(bytes(expected), image, "program")
+    return problem and f"{what}: {problem}"
+
+
+def cut_divergence(before: bytes, writes: list[tuple[int, bytes] | None], after: bytes,
+                   steps: tuple = CUT_STEPS) -> tuple[str | None, list[list[int]]]:
+    """What a power cut after some sector that `dev-linux-cut` writes would do wrong, and how many
+    sectors and flushes each of its changes took. At any time every name has what it had before the
+    change or what it has after it, and what gets another name has one of the two or both. A new file
+    is empty until its first fsync."""
+    absent = object()
+    volume, disk = ext4_place(before), bytearray(before)
+    log = partition_start(before, "WITNESS")
+
+    def held(cut: bool = True) -> dict[str, bytes | None]:
+        tree = ext4_tree(memoryview(disk)[volume], cut)
+        return {name: node.data if node.mode >> 12 == 8 else None for name, node in tree.items()}
+
+    def fault(now: dict[str, bytes | None], step: int) -> str | None:
+        (gone, added, _), was, then = steps[step], states[step], states[step + 1]
+        for old, (new, moved) in zip(gone, added.items()):
+            if now.get(old, absent) != moved and now.get(new, absent) != moved:
+                return f"{old} is lost under both names"
+        for name in sorted(now.keys() | was.keys() | then.keys()):
+            right = [was.get(name, absent), then.get(name, absent)]
+            if added.get(name) and not gone:
+                right.append(b"")
+            if now.get(name, absent) not in right:
+                return f"{name} is wrong"
+        return None
+
+    states = [held(False)]
+    for gone, added, _ in steps:
+        states.append({name: data for name, data in states[-1].items() if name not in gone} | added)
+    costs, step, now, recorded = [[0, 0]], 0, states[0], False
+    for number, write in enumerate(writes, 1):
+        if write is None:
+            # The flush behind a record of the audit log belongs to the record.
+            costs[-1][1] += not recorded
+            recorded = False
+            continue
+        place, data = write
+        inside = volume.start <= place < volume.stop
+        if not inside and log < place < log + 64 * 512:
+            costs.append([0, 0])
+            recorded = True
+        for at in range(0, len(data), 512):
+            disk[place + at:place + at + 512] = data[at:at + 512]
+            if not inside:
+                continue
+            costs[-1][0] += 1
+            what = f"a power cut after entry {number} of {len(writes)}, change {step + 1}"
+            try:
+                last, now = now, held()
+            except (ValueError, struct.error) as error:
+                return f"{what}: {error}", costs
+            problem = fault(now, step)
+            if problem and last == states[step + 1] and step + 1 < len(steps):
+                step += 1
+                problem = fault(now, step)
+            if problem:
+                return f"{what}: {problem}", costs
+    if step + 1 != len(steps) or now != states[-1]:
+        return f"the program made {step} of {len(steps)} changes", costs
+    if disk != after:
+        return "the log of the writes does not lead to the disk", costs
+    try:
+        held(False)
+    except (ValueError, struct.error) as error:
+        return f"end: {error}", costs
+    return None, costs
 
 
 # The public REL.01 release seed (fos-image's default). Its key validates and is never a root.
@@ -874,7 +1105,7 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         content = {"dev-linux-code": code_defect(linux), "dev-linux-short": linux[:len(linux) // 2]}.get(case, linux)
         start, length, _ = frame.data_volume(before)
         volume_at, volume_blocks = (start + 8) * 512, (length - 8) // 8
-        many = MANY if case == "dev-linux-files" else None
+        many = {"dev-linux-files": MANY, "dev-linux-lost": LOST, "dev-linux-cut": CUT}.get(case)
         volume = bytearray(ext4_volume(volume_blocks, path, content, many))
         if case in VOLUME_FEATURES:
             struct.pack_into("<III", volume, 1024 + 92, *VOLUME_FEATURES[case])
@@ -906,8 +1137,15 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     disk = frame.disk_facts(guest)
     observer = linux_observer(event, guest)
     network = tcp_args(frame.LAB_GATEWAY, observer) if case == "dev-linux" else []
+    failing = None
+    if case == "dev-linux-lost":
+        volume = ext4_place(before)
+        files = ext4_tree(before[volume])
+        starts = [volume.start + block * 4096 for name in LOST_REFUSED for block in files[name].blocks]
+        failing = frame.FailingDisk([range(start, start + 4096) for start in starts])
+    logged = frame.LoggedDisk(qemu) if case == "dev-linux-cut" else None
     result = frame.run_qemu_case(arch, machine, qemu, firmware, guest, cpu, network, attempt, timeout_s,
-                                 rel01_selector=selector, observer=observer)
+                                 rel01_selector=selector, still=failing or logged, observer=observer)
     loader_reason = "reason=journal_mac" if case == "journal-mac" else f"reason={AUTHORITY_REFUSALS.get(case)}"
     required = (("FOS_BOOT:loader", loader_reason, "fail") if refuse else
                 ("elf=1", "bootfs=1", "file=1", "calls=8", "table=1", "retired=1", "reclaimed=64"))
@@ -971,7 +1209,19 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                                         frame.case_inventory(inventory, []), disk)
     if not problem and result["slot_lines"] != expected_slot:
         problem = "wrong or missing raw slot verification marker"
-    problem = problem or frame.image_divergence(expected, after, event["mode"])
+    if logged is not None:
+        # Judge this one even if the program found something wrong itself: the cut says why.
+        wrong, event["cut_costs"] = cut_divergence(before, logged.writes(), after)
+        problem = wrong or problem
+        volume = ext4_place(before)
+        expected = expected[:volume.start] + after[volume] + expected[volume.stop:]
+    if failing is not None:
+        problem = (problem or failing.fault or lost_divergence("power cut", before, failing.cut, 3, b"new")
+                   or lost_divergence("end", before, after, len(LOST_AUDIT), b"newer"))
+        if not problem and failing.kept != after:
+            problem = "a power cut at the end loses writes"
+    else:
+        problem = problem or frame.image_divergence(expected, after, event["mode"])
     if problem:
         raise ValueError(problem)
     verify_after()

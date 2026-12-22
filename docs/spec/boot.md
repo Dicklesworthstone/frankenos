@@ -244,12 +244,14 @@ fails with `EINVAL`, not `ENOENT`; below `/data` that is one of more than 64
 bytes or four levels, or with other characters than letters, digits, `.`, `_`
 and `-`. The first refusal of either kind in a program's life leaves a
 `linux_gap` record (kind 16) with the errno and the path in the audit log.
+Refused `open` flags and socket options leave one too, and bytes that the disk
+never took leave `write_lost` records ([system calls](trap-and-user.md)).
 
 The program always runs under the Linux personality. A second line,
 `FOS_SLOT:program arch=<isa> attempt=<attempt> path=<path> sha256=<digest>
 ok`, names the file that the verified slot pins; the `FOS_PROC:exit` line is
 what shows that it ran. REL.01 builds `examples/linux_hello.rs`, which uses
-only the standard library, for `<isa>-unknown-linux-musl` and plans five
+only the standard library, for `<isa>-unknown-linux-musl` and plans six
 disks:
 - a granted one that runs it to exit 0 with exactly the expected output. It
   also talks TCP to the one service that QEMU's closed network holds for this
@@ -263,8 +265,16 @@ disks:
   the serial line for 20 seconds has failed. It
   lists a directory of three blocks with 202 names, and reads and removes three
   files on the way; the other names stay, and so does the directory
-  (`fos-9xdjs.3`). The disk must then hold exactly that. It also sleeps while
-  its children sleep or compute;
+  (`fos-9xdjs.3`). Then it changes the directory's permissions 70 times
+  (`fos-bsitw`). The disk must then hold exactly that, with an audit record for
+  each change. It also sleeps while its children sleep or compute;
+- a granted one on a disk that fails every write to the blocks of two files
+  (`fos-9xdjs.1`). The program renames, removes and creates a file, syncs the
+  directory, and then writes to the two: each `fsync` of the first fails with
+  `EIO`, and it never syncs the second. The harness reads two disks offline:
+  what a power cut at the first failed write would leave has the three changes
+  to the directory, and the one at the end has the audit records that name
+  both files with the lost range;
 - one with a byte of its code inverted;
 - one with half of the file;
 - an ungranted one, where the linked program runs instead.

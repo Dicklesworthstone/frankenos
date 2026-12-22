@@ -27,7 +27,7 @@ CASES = (
     ("wct-swapped", 1, "Invariants 3 FOS-INV-03 WrongChecker"),
     ("wct-promoted", 1, "Invariants 2 FOS-INV-02 EmbeddingMismatch"),
     ("wct-wrong-probe", 1, "LinuxAbi 3 status:x86_64 UnsupportedAbiSource"),
-    ("wct-unsupported-fact", 1, "LinuxAbi 204 flags:x86_64 MissingAbiSource"),
+    ("wct-unsupported-fact", 1, "LinuxAbi 222 flags:x86_64 MissingAbiSource"),
     ("fn3-unreviewed-boundary", 1, "UnsafeCrates 1 fos-nucleus-vm ForbiddenAllowlistEntry"),
     ("fn3-sibling-admission", 1, "UnsafeCrates 1 fos-frame-mm ForbiddenAllowlistEntry"),
     ("7nn-removed-model-link", 1, "ProofManifest 1 M1:FOS-INV-06 MissingInvariantRef"),
