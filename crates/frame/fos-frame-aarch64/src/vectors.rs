@@ -10,9 +10,9 @@ pub const EC_WATCHPOINT_LOWER_EL: u8 = 0x34;
 use crate::mmu::LOADED;
 use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::trap::{
-    AddrWidth, Arm64UserContext, DebugRegs, Isa, LoadedContext, LoadedImage, LoadedStop,
-    THREAD_YIELD_ID, TICK_NS, UserReturnPlan, UserStep, linux_exit_status, linux_is_yield,
-    loaded_call_resumes,
+    AddrWidth, Arm64UserContext, CallReport, DebugRegs, Isa, LoadedContext, LoadedImage,
+    LoadedStop, THREAD_YIELD_ID, TICK_NS, UserReturnPlan, UserStep, linux_exit_status,
+    linux_is_yield, loaded_call_resumes,
 };
 
 /// `ESR_EL1` for A64 `SVC #0` from EL0: EC 0x15, IL=1, no immediate.
@@ -556,6 +556,16 @@ pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 31])> {
         regs[2] = image.service_handle;
     }
     Some((eret_plan(image.entry, image.sp, &regs)?, regs))
+}
+
+/// What a loaded program's call from its own page is taken for, wherever its
+/// call gateway lies (`fos-91zi`). The call returns to `after`.
+pub fn stray_calls(image: &LoadedImage, trap: &UserTrap, after: u64) -> CallReport {
+    let refused = LoadedStop::Refused {
+        pc: trap.pc,
+        syndrome: trap.syndrome,
+    };
+    image.judge_calls(after - INSN, refused, |image| loaded_stop(image, trap, 0))
 }
 
 /// The return from an accepted `thread_yield`: `ERET` to the `RET` after the

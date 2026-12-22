@@ -3349,3 +3349,72 @@ fn fos_10ij_return_line_names_the_first_miss() {
         assert_eq!(line(contexts, returns), want);
     }
 }
+
+/// `fos-91zi`: a native call is one only at the first byte of its own stub.
+/// The line names the first place where a router gets that wrong.
+#[test]
+fn fos_91zi_a_native_call_counts_only_at_its_own_stub() {
+    use fos_frame_api::trap::{LoadedImage, LoadedStop, THREAD_YIELD_ID};
+    const SITE: u64 = 0x7F80_0000_0F13;
+    let refused = LoadedStop::Refused {
+        pc: SITE + 2,
+        syndrome: 1 << 40,
+    };
+    let image = LoadedImage::stray(SITE & !0xFFF, SITE);
+    assert!(image.exec_contains(SITE));
+    assert_eq!(image.call_at(SITE), None);
+    // Where the gateway has the site, and what the router takes a call for.
+    type Router = fn(&LoadedImage, u64) -> Option<(u16, u64)>;
+    let routers: [(Router, &str); 8] = [
+        (
+            |image, _| image.call_at(SITE).map(|id| (id, SITE)),
+            "strays=4086 refused=4086 stubs=12 called=12 first=none ok",
+        ),
+        (
+            |_, _| None,
+            "strays=4086 refused=4086 stubs=12 called=0 first=stub:0 fail",
+        ),
+        // Anywhere in a stub.
+        (
+            |image, at| Some((image.call_at(SITE - at % 16)?, SITE)),
+            "strays=4086 refused=3906 stubs=12 called=12 first=stray:0 fail",
+        ),
+        // Slots without a call too.
+        (
+            |_, at| (at % 16 == 0 && at <= 256).then_some((at as u16 / 16, SITE)),
+            "strays=4086 refused=4081 stubs=12 called=12 first=stray:105 fail",
+        ),
+        // One byte past the gateway, and one before it.
+        (
+            |image, at| Some((image.call_at(SITE).or((at == 4096).then_some(1))?, SITE)),
+            "strays=4086 refused=4085 stubs=12 called=12 first=stray:4084 fail",
+        ),
+        (
+            |image, at| Some((image.call_at(SITE).or((at == u64::MAX).then_some(1))?, SITE)),
+            "strays=4086 refused=4085 stubs=12 called=12 first=stray:4085 fail",
+        ),
+        // Every call as the same one, and every call one byte further on.
+        (
+            |image, _| image.call_at(SITE).map(|_| (THREAD_YIELD_ID, SITE)),
+            "strays=4086 refused=4086 stubs=12 called=1 first=stub:0 fail",
+        ),
+        (
+            |image, _| image.call_at(SITE).map(|id| (id, SITE + 1)),
+            "strays=4086 refused=4086 stubs=12 called=0 first=stub:0 fail",
+        ),
+    ];
+    for (router, want) in routers {
+        let stop = |image: &LoadedImage| match router(image, SITE.wrapping_sub(image.gateway)) {
+            Some((id, instruction)) => LoadedStop::Call {
+                root: 0,
+                id,
+                instruction,
+                argument: 0,
+                mask: 0,
+                args: [0; 4],
+            },
+            None => refused,
+        };
+        assert_eq!(image.judge_calls(SITE, refused, stop).to_string(), want);
+    }
+}

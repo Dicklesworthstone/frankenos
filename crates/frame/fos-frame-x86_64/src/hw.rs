@@ -4927,6 +4927,17 @@ impl ProbeOwner for ProbeSide {
         // Instruction fetch is coherent with stores on x86; the next step's
         // release store orders this one before it.
     }
+
+    fn stray_call(&mut self) -> CallReport {
+        let at =
+            |label: *const u8| TaskState::PAGE + (label as u64 - &raw const fos_x86_tasks as u64);
+        let image = LoadedImage::stray(TaskState::PAGE, at(&raw const fos_x86_task_calls));
+        let (Some(cpu), Some((plan, regs))) = (user_cpu(), user::loaded_start(&image)) else {
+            return CallReport::default();
+        };
+        let trap = enter_ring3(cpu, plan, &regs, &mut user::ThreadState::FRESH.clone());
+        user::stray_calls(&image, &trap, at(&raw const fos_x86_task_called))
+    }
 }
 
 /// `FRM.05` (`fos-0pmt`, `fos-okdo`): whether any processor used a stale
@@ -4955,6 +4966,18 @@ fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
             line,
             "FOS_TRAP:migrate arch=x86_64 attempt={} {}",
             cfg.attempt, report.tasks
+        )
+        .is_ok()
+    {
+        com1_write_str(line.as_str());
+    }
+    // `fos-91zi`: whether a program's call is one only from the call gateway.
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:call arch=x86_64 attempt={} {}",
+            cfg.attempt, report.calls
         )
         .is_ok()
     {
@@ -5741,7 +5764,7 @@ fn emit_nmi_probe(cfg: &HandoffConfig<'_>) {
 }
 
 use crate::idt::{FaultFixup, lookup_fixup};
-use fos_frame_api::trap::{AddrWidth, ReturnReport, X86UserContext};
+use fos_frame_api::trap::{AddrWidth, CallReport, ReturnReport, X86UserContext};
 
 /// The processor refused the IRETQ of `fos_x86_user_enter` (`fos-10ij`).
 /// `X86UserContext::validate` is there so that this never happens. If it

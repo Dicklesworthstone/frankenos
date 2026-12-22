@@ -15,6 +15,9 @@ Exercises:
    - Both ISAs `FOS_TRAP:return` (`fos-10ij`): the check refuses each of some sixty contexts with
      one wrong value, and a return that the processor itself refuses, made without the check, ends
      as a typed trap. `FOS_TRAP:migrate` comes after it, so programs still run.
+   - Both ISAs `FOS_TRAP:call` (`fos-91zi`): a program makes a call from a page of its own. What
+     the kernel takes it for is asked with the call gateway at every place around that page: at
+     the first byte of a call's stub it is that call, and anywhere else it is refused.
    - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
      live in registers alone visit every processor and lose nothing. Then the guest gives one
      of them a single kind of the other's registers, kind by kind, and the task has to name it.
@@ -33,8 +36,8 @@ Exercises:
      (`lab-nmi-forget-last`). Without these images their cases do not run, and the exit is 2.
 3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
    user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
-   not noticed, a return not caught, a key left behind or not missed, a place without an NMI, an NMI not taken, a hung component not ended, missing
-   trap marker, missing EFI exit 2).
+   not noticed, a return not caught, a key left behind or not missed, a call outside the gateway let through or one in it refused, a place without an NMI,
+   an NMI not taken, a hung component not ended, missing trap marker, missing EFI exit 2).
 
 Strict Doctrine C5 three-state exit contract:
   0 = passed
@@ -80,6 +83,10 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-10ij-aarch64-refused-returns",
     "fos-10ij-neg-spoiled-context-let-through",
     "fos-10ij-neg-refused-return-not-caught",
+    "fos-91zi-x86-call-outside-the-gateway",
+    "fos-91zi-aarch64-call-outside-the-gateway",
+    "fos-91zi-neg-stray-call-let-through",
+    "fos-91zi-neg-gateway-call-refused",
     "fos-zpsb-x86-two-tasks-on-one-processor",
     "fos-zpsb-aarch64-two-tasks-on-one-processor",
     "fos-zpsb-x86-two-tasks-on-four-processors",
@@ -296,6 +303,19 @@ def return_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
     return first_difference(
         f"FOS_TRAP:return arch={arch} attempt={attempt} checked={checked} refused={checked} "
         f"tried={tried} caught={tried} first=none ok",
+        lines[0],
+    )
+
+
+def call_divergence(arch: str, attempt: str, serial_text: str) -> str | None:
+    """The first field of the guest's `FOS_TRAP:call` line that is not what it prints if a call is
+    one only at its own stub, or None. The gateway lies at 4098 places, 12 of them with a stub at
+    the call."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:call ")]
+    if len(lines) != 1:
+        return f"{len(lines)} FOS_TRAP:call lines"
+    return first_difference(
+        f"FOS_TRAP:call arch={arch} attempt={attempt} strays=4086 refused=4086 stubs=12 called=12 first=none ok",
         lines[0],
     )
 
@@ -638,27 +658,36 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 step += 1
 
-            # Returns that must not happen (`fos-10ij`), in the runs above, and the same lines
-            # with one that did.
+            # Returns (`fos-10ij`) and calls (`fos-91zi`) that must not happen, in the runs above,
+            # and the same lines with one that did.
             for case_name, arch, efi_path, old, new in (
                 ("fos-10ij-x86-refused-returns", "x86_64", args.x86_efi, "", ""),
                 ("fos-10ij-aarch64-refused-returns", "aarch64", args.arm_efi, "", ""),
                 ("fos-10ij-neg-spoiled-context-let-through", "x86_64", args.x86_efi, "refused=67", "refused=66"),
                 ("fos-10ij-neg-refused-return-not-caught", "aarch64", args.arm_efi, "caught=12", "caught=11"),
+                ("fos-91zi-x86-call-outside-the-gateway", "x86_64", args.x86_efi, "", ""),
+                ("fos-91zi-aarch64-call-outside-the-gateway", "aarch64", args.arm_efi, "", ""),
+                ("fos-91zi-neg-stray-call-let-through", "x86_64", args.x86_efi, "refused=4086", "refused=4085"),
+                ("fos-91zi-neg-gateway-call-refused", "aarch64", args.arm_efi, "called=12", "called=11"),
             ):
+                unit = case_name[:8]
+                marker, judge = {
+                    "fos-10ij": ("FOS_TRAP:return ", return_divergence),
+                    "fos-91zi": ("FOS_TRAP:call ", call_divergence),
+                }[unit]
                 att, serial = captures[arch]
                 judged = "\n".join(
-                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith("FOS_TRAP:return ") else ln
+                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith(marker) else ln
                     for ln in serial.split("\n")
                 )
-                found = return_divergence(arch, att, judged)
+                found = judge(arch, att, judged)
                 want = f"{new} instead of {old}" if old else None
                 rows.append(
                     {
                         "run": run_id,
                         "attempt": att,
                         "case": case_name,
-                        "unit": "fos-10ij",
+                        "unit": unit,
                         "step": step,
                         "embedding": "Static" if old else "Native",
                         "isa": arch,
@@ -667,10 +696,10 @@ def main(argv: list[str] | None = None) -> int:
                         "boot_id": att,
                         "fixture_digest": sha256_bytes(judged.encode("utf-8")),
                         "efi_sha256": sha256_file(efi_path),
-                        "expected": {"divergence": want, "checked_and_tried": RETURNS[arch]},
+                        "expected": {"divergence": want},
                         "observed": {
                             "divergence": found,
-                            "line": next((ln.strip() for ln in judged.splitlines() if "FOS_TRAP:return " in ln), None),
+                            "line": next((ln.strip() for ln in judged.splitlines() if marker in ln), None),
                         },
                         "first_mismatch": None if found == want else f"{found}",
                         "status": "passed" if found == want else "failed",

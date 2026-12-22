@@ -7798,3 +7798,54 @@ fn fos_10ij_x86_broken_returns_break_a_rule_of_iretq_and_never_pass_the_check() 
         assert!(![user::SYSCALL_SYNDROME, user::TICK_SYNDROME].contains(&refused));
     }
 }
+
+/// `fos-91zi`: what the guest's stray call is taken for. Without a call, or
+/// with one from somewhere else, the line does not pass.
+#[test]
+fn fos_91zi_x86_call_from_a_program_page_needs_the_gateway_there() {
+    use fos_frame_api::trap::LoadedImage;
+    let page = user::TaskState::PAGE;
+    let after = page + 0x542;
+    let image = LoadedImage::stray(page, after - 2);
+    let (plan, regs) = user::loaded_start(&image).unwrap();
+    assert_eq!((plan.pc, plan.flags), (after - 2, user::USER_RFLAGS));
+    let made = UserTrap {
+        pc: after,
+        sp: plan.sp,
+        status: plan.flags,
+        syndrome: user::SYSCALL_SYNDROME,
+        regs,
+        ..UserTrap::default()
+    };
+    let refused = "strays=4086 refused=4086 stubs=12 called=0 first=stub:0 fail";
+    for (trap, want) in [
+        (
+            made,
+            "strays=4086 refused=4086 stubs=12 called=12 first=none ok",
+        ),
+        (
+            UserTrap {
+                syndrome: user::fault_syndrome(6, 0),
+                ..made
+            },
+            refused,
+        ),
+        (
+            UserTrap {
+                status: made.status | 0x100,
+                ..made
+            },
+            refused,
+        ),
+        // One slot further on, where two slots without a call have one.
+        (
+            UserTrap {
+                pc: after + 16,
+                ..made
+            },
+            "strays=4086 refused=4084 stubs=12 called=0 first=stray:121 fail",
+        ),
+    ] {
+        assert_eq!(user::stray_calls(&image, &trap, after).to_string(), want);
+    }
+}

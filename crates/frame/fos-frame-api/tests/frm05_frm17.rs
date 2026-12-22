@@ -20,6 +20,7 @@ use fos_frame_api::seam::{
     SeamRefusal, SeamVector, SeededDefect, SimulatedFrameBackend, UnsupportedVector,
     compare_backends, expected_common_outcome,
 };
+use fos_frame_api::trap::CallReport;
 use std::sync::Mutex;
 
 /// A huge page and a small one never share an address or a frame, whichever
@@ -930,6 +931,17 @@ impl<const LIVE: bool> ProbeOwner for Model<'_, LIVE> {
             shared.fetchable = shared.written;
         }
     }
+
+    /// Only a call from the page of the tasks is a stub's.
+    fn stray_call(&mut self) -> CallReport {
+        let page = self.shared.lock().unwrap().page;
+        one_call(page == Some(ProbePage::Tasks))
+    }
+}
+
+/// One stray call that is refused, and one stub's call that is taken or not.
+fn one_call(taken: bool) -> CallReport {
+    CallReport::new([true].into_iter(), [taken].into_iter())
 }
 
 /// Turns no healthy run needs, even on a busy host.
@@ -977,10 +989,12 @@ fn fos_zyju8_probe_names_each_omitted_step_on_every_cpu_count() {
                 caught: 2,
                 retired: true,
             },
+            calls: one_call(true),
         };
-        // A probe that failed moves no task.
+        // A probe that failed moves no task and makes no call.
         let failed = ProbeReport {
             tasks: TaskReport::default(),
+            calls: CallReport::default(),
             ..good
         };
         let arm = ProbeReport {

@@ -13,10 +13,10 @@
 use crate::paging::LOADED;
 use fos_frame_api::mmu::TaskLoss;
 use fos_frame_api::trap::{
-    AddrWidth, BAD_HANDLE_RESULT, DebugRegs, HANDLE_CLOSE_OFFSET, HANDLE_DUPLICATE_OFFSET,
-    HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop, THREAD_YIELD_ID,
-    THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext, is_user_canonical,
-    linux_exit_status, linux_is_yield, loaded_call_resumes,
+    AddrWidth, BAD_HANDLE_RESULT, CallReport, DebugRegs, HANDLE_CLOSE_OFFSET,
+    HANDLE_DUPLICATE_OFFSET, HANDLE_REPLACE_OFFSET, Isa, LoadedContext, LoadedImage, LoadedStop,
+    THREAD_YIELD_ID, THREAD_YIELD_OFFSET, TICK_NS, UserReturnPlan, X86UserContext,
+    is_user_canonical, linux_exit_status, linux_is_yield, loaded_call_resumes,
 };
 pub use fos_frame_api::trap::{UserEntry, UserStep, UserStop};
 
@@ -610,6 +610,18 @@ pub fn loaded_start(image: &LoadedImage) -> Option<(EntryPlan, [u64; 16])> {
         },
         regs,
     ))
+}
+
+/// What a loaded program's call from its own page is taken for, wherever its
+/// call gateway lies (`fos-91zi`). The call returns to `after`.
+pub fn stray_calls(image: &LoadedImage, trap: &UserTrap, after: u64) -> CallReport {
+    let refused = LoadedStop::Refused {
+        pc: trap.pc,
+        syndrome: trap.syndrome,
+    };
+    image.judge_calls(after - SYSCALL_LEN, refused, |image| {
+        loaded_stop(image, trap, 0)
+    })
 }
 
 /// The return from an accepted `thread_yield`: `SYSRET` to the `RET` after

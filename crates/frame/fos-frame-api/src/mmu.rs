@@ -9,6 +9,8 @@
 #[cfg(kani)]
 mod proofs;
 
+use crate::trap::CallReport;
+
 pub const MAX_CPUS: usize = 8;
 /// The proofs (`mmu/proofs.rs`) take a table of four. A step treats every slot
 /// alike and writes to one, and the rules are about two.
@@ -1688,6 +1690,12 @@ pub trait ProbeOwner: ProbeCpu {
     fn write_code(&mut self, value: u32);
     /// Make the code written last what any processor fetches next.
     fn publish_code(&mut self);
+    /// Make a native call from the page of the tasks, which is no call
+    /// gateway, and say what the kernel takes it for, wherever the gateway
+    /// lies (`fos-91zi`).
+    fn stray_call(&mut self) -> CallReport {
+        CallReport::default()
+    }
     /// Whether to go on to [`ProbeCpu::interrupt`] after the tasks.
     fn interrupts(&self) -> bool {
         false
@@ -1716,6 +1724,8 @@ pub struct ProbeReport {
     pub retired: bool,
     /// The migration probe, which only runs when this one passed.
     pub tasks: TaskReport,
+    /// The owner's stray call, after the last turn of the tasks.
+    pub calls: CallReport,
 }
 
 impl ProbeReport {
@@ -2062,7 +2072,7 @@ impl ProbeGate {
         };
         report.retired = lead.probe(&mut report).is_some();
         if report.passed() {
-            report.tasks.retired = lead.tasks(&mut report.tasks).is_some();
+            report.tasks.retired = lead.tasks(&mut report.tasks, &mut report.calls).is_some();
         }
         if report.tasks.passed() && lead.cpu.interrupts() {
             lead.interrupts();
@@ -2144,7 +2154,7 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
     /// Move the two tasks around all processors, twice, then take one thing at
     /// a time away from them. `None` where a processor gave no answer: it may
     /// still run a task, so the page stays.
-    fn tasks(&mut self, report: &mut TaskReport) -> Option<()> {
+    fn tasks(&mut self, report: &mut TaskReport, calls: &mut CallReport) -> Option<()> {
         report.cpus = self.joined + 1;
         report.expected = TaskTurn::count(report.cpus);
         report.seeded = C::RESIDUES.len() as u32;
@@ -2157,6 +2167,7 @@ impl<C: ProbeOwner> ProbeLead<'_, C> {
                 report.caught += u32::from(lost.is_some_and(|(_, loss)| loss == residue));
             }
         }
+        *calls = self.cpu.stray_call();
         self.turn(ProbePage::Unmapped)
     }
 

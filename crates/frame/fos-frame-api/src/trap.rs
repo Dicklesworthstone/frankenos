@@ -298,22 +298,30 @@ fn nth_bit(mask: u64, n: usize) -> Option<u64> {
         .nth(n)
 }
 
-/// What the probe of the way back to a program found (`fos-10ij`): how many
-/// spoiled contexts the check refused, and how many returns that the
-/// processor itself refused came back to the kernel as a typed trap.
+/// What a probe found that tries two kinds of things: how many of each went
+/// as they have to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReturnReport {
+pub struct ProbeTries<const CALLS: bool> {
     checked: u32,
     refused: u32,
     tried: u32,
     caught: u32,
-    /// The first miss, a context if true and a return if not, and its number.
+    /// The first miss, of the first kind if true, and its number.
     first: Option<(bool, u32)>,
 }
 
-impl ReturnReport {
+/// The way back to a program (`fos-10ij`): how many spoiled contexts the check
+/// refused, and how many returns that the processor itself refused came back
+/// to the kernel as a typed trap.
+pub type ReturnReport = ProbeTries<false>;
+
+/// A native call (`fos-91zi`): from how many places outside the call gateway's
+/// stubs it was refused, and at how many stubs it was the call of that stub.
+pub type CallReport = ProbeTries<true>;
+
+impl<const CALLS: bool> ProbeTries<CALLS> {
     /// `contexts` says of each whether it was refused, `returns` whether it
-    /// was caught.
+    /// was caught. Of calls they are the strays and the stubs.
     pub fn new(contexts: impl Iterator<Item = bool>, returns: impl Iterator<Item = bool>) -> Self {
         let mut report = Self::default();
         for refused in contexts {
@@ -338,17 +346,22 @@ impl ReturnReport {
     }
 }
 
-impl core::fmt::Display for ReturnReport {
+impl<const CALLS: bool> core::fmt::Display for ProbeTries<CALLS> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [checked, tried, caught, context, back] = if CALLS {
+            ["strays", "stubs", "called", "stray", "stub"]
+        } else {
+            ["checked", "tried", "caught", "context", "return"]
+        };
         write!(
             f,
-            "checked={} refused={} tried={} caught={} first=",
+            "{checked}={} refused={} {tried}={} {caught}={} first=",
             self.checked, self.refused, self.tried, self.caught
         )?;
         match self.first {
             None => f.write_str("none")?,
-            Some((true, n)) => write!(f, "context:{n}")?,
-            Some((false, n)) => write!(f, "return:{n}")?,
+            Some((true, n)) => write!(f, "{context}:{n}")?,
+            Some((false, n)) => write!(f, "{back}:{n}")?,
         }
         f.write_str(if self.passed() { " ok" } else { " fail" })
     }
@@ -991,6 +1004,61 @@ impl LoadedImage {
             Ok(SyscallRoute::Native(id)) => Some(id),
             _ => None,
         }
+    }
+
+    /// A native program that is one page at `page`, starts at `entry` and has
+    /// no call gateway there (`fos-91zi`). It never uses its stack.
+    pub fn stray(page: u64, entry: u64) -> Self {
+        let mut spans = [None; LOADED_SPANS];
+        spans[0] = Some(LoadedSpan {
+            base: page,
+            pages: 1,
+            access: PageAccess::ReadExecute,
+        });
+        Self {
+            spans,
+            stack: page + PAGE,
+            stack_pages: 1,
+            gateway: page + 2 * PAGE,
+            entry,
+            sp: page + 2 * PAGE,
+            personality: Personality::Native,
+            initial_handle: 0,
+            service_handle: 0,
+        }
+    }
+
+    /// What `stop` makes of one trap of a call at `site`, wherever the call
+    /// gateway lies: from just past the site to a page before it, so that the
+    /// site is on every byte of the gateway and next to both its ends. It has
+    /// to be the stub's call at the first byte of a stub, and `refused`
+    /// everywhere else.
+    pub fn judge_calls(
+        &self,
+        site: u64,
+        refused: LoadedStop,
+        stop: impl Fn(&Self) -> LoadedStop,
+    ) -> CallReport {
+        let stub = |id: &u16| 16 * u64::from(*id);
+        let at = |offset: u64| {
+            stop(&Self {
+                gateway: site.wrapping_sub(offset),
+                ..*self
+            })
+        };
+        let strays = (0..=PAGE)
+            .chain([u64::MAX])
+            .filter(|offset| !LOADED_CALLS.iter().any(|id| stub(id) == *offset))
+            .map(|offset| at(offset) == refused);
+        let stubs = LOADED_CALLS.iter().map(|id| match at(stub(id)) {
+            LoadedStop::Call {
+                id: called,
+                instruction,
+                ..
+            } => (called, instruction) == (*id, site),
+            _ => false,
+        });
+        CallReport::new(strays, stubs)
     }
 
     /// Validate a loaded user buffer `[va, va + len)` against this image's

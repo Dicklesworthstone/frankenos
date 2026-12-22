@@ -2278,6 +2278,11 @@ mod user_stubs {
         "5: brk #{integer}",
         "6: brk #{vector}",
         "7: brk #{keys}", // X1 says what they make
+        // A program that makes a call from its own page (`fos-91zi`).
+        ".global fos_el0_task_calls",
+        "fos_el0_task_calls: svc #0",
+        ".global fos_el0_task_called",
+        "fos_el0_task_called: brk #{keys}",
         ".balign {task_words}, 0",
         ".global fos_el0_task_words",
         "fos_el0_task_words:",
@@ -3863,7 +3868,7 @@ use crate::vectors::{KeyReport, PointerKeys, TaskState};
 use fos_frame_api::mmu::{
     PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage, TaskLoss, TaskTurn,
 };
-use fos_frame_api::trap::DebugRegs;
+use fos_frame_api::trap::{CallReport, DebugRegs};
 
 /// The multi-CPU probe's address (`FRM.05`): the first page of the loaded
 /// program's window, which leads nowhere until Nucleus stages a program.
@@ -4019,6 +4024,18 @@ impl ProbeOwner for ProbeSide {
                 at = in(reg) PROBE_AT, options(nostack, preserves_flags));
         }
     }
+
+    fn stray_call(&mut self) -> CallReport {
+        let at =
+            |label: *const u8| TaskState::PAGE + (label as u64 - &raw const fos_el0_tasks as u64);
+        let image = LoadedImage::stray(TaskState::PAGE, at(&raw const fos_el0_task_calls));
+        let Some((plan, regs)) = crate::vectors::loaded_start(&image) else {
+            return CallReport::default();
+        };
+        let mut thread = crate::vectors::ThreadState::fresh(fresh_keys());
+        let trap = enter_el0(plan, regs, &mut thread);
+        crate::vectors::stray_calls(&image, &trap, at(&raw const fos_el0_task_called))
+    }
 }
 
 /// `FRM.05` (`fos-0pmt`, `fos-okdo`): whether any processor used a stale
@@ -4047,6 +4064,18 @@ fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
             line,
             "FOS_TRAP:migrate arch=aarch64 attempt={} {}",
             cfg.attempt, report.tasks
+        )
+        .is_ok()
+    {
+        pl011_write_str(line.as_str());
+    }
+    // `fos-91zi`: whether a program's call is one only from the call gateway.
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:call arch=aarch64 attempt={} {}",
+            cfg.attempt, report.calls
         )
         .is_ok()
     {
@@ -4091,6 +4120,8 @@ impl ProbeTask {
 #[allow(unsafe_code)]
 unsafe extern "C" {
     static fos_el0_tasks: u8;
+    static fos_el0_task_calls: u8;
+    static fos_el0_task_called: u8;
     static fos_el0_task_words: u8;
 }
 

@@ -6104,3 +6104,60 @@ fn fos_vggb_a_processor_signs_with_both_kinds_of_keys_or_not_at_all() {
     // EnDB is bit 13, EnDA bit 27, EnIB bit 30 and EnIA bit 31.
     assert_eq!(SIGN_ADDRESSES, 0xC800_2000);
 }
+
+/// `fos-91zi`: what the guest's stray call is taken for. Without a call, or
+/// with one from somewhere else, the line does not pass.
+#[test]
+fn fos_91zi_arm_call_from_a_program_page_needs_the_gateway_there() {
+    use fos_frame_aarch64::vectors::{
+        SVC_SYNDROME, TaskState, UserTrap, loaded_start, stray_calls,
+    };
+    use fos_frame_api::trap::LoadedImage;
+    let page = TaskState::PAGE;
+    let after = page + 0x544;
+    let image = LoadedImage::stray(page, after - 4);
+    let (plan, regs) = loaded_start(&image).unwrap();
+    assert_eq!((plan.pc, plan.flags), (after - 4, 0));
+    let made = UserTrap {
+        pc: after,
+        sp: plan.sp,
+        value: regs[0],
+        mask: regs[1],
+        far: 0,
+        syndrome: SVC_SYNDROME,
+        status: plan.flags,
+        regs,
+    };
+    let refused = "strays=4086 refused=4086 stubs=12 called=0 first=stub:0 fail";
+    for (trap, want) in [
+        (
+            made,
+            "strays=4086 refused=4086 stubs=12 called=12 first=none ok",
+        ),
+        // `SVC #1`, and a status that no program has.
+        (
+            UserTrap {
+                syndrome: SVC_SYNDROME | 1,
+                ..made
+            },
+            refused,
+        ),
+        (
+            UserTrap {
+                status: 0x5,
+                ..made
+            },
+            refused,
+        ),
+        // One slot further on, where two slots without a call have one.
+        (
+            UserTrap {
+                pc: after + 16,
+                ..made
+            },
+            "strays=4086 refused=4084 stubs=12 called=0 first=stray:121 fail",
+        ),
+    ] {
+        assert_eq!(stray_calls(&image, &trap, after).to_string(), want);
+    }
+}
