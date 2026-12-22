@@ -42,6 +42,11 @@ pub fn run_hst02_integrated(
 ) -> Result<JsonValue, PlaneError> {
     let jail = ProfileJail::open(profile_root)?;
     let server = HostedServer::start(jail.clone())?;
+    // A lease stores its end. Each attempt has to give the same digests.
+    let state = server.state().lock();
+    let mut state = state.unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.faults_mut().lease_clock_ms = Some(1_000_000);
+    drop(state);
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
     let mut mcp = McpUnixClient::new(&server);
 

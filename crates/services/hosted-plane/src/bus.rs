@@ -12,7 +12,7 @@ use crate::anchors::{
     query_as_of, restore_into_fresh_profile, verify_anchor, verify_export_closure,
 };
 use crate::approvals::{ApprovalBroker, ApprovalError, ApprovalVote, ReviewerIdentity, Spend};
-use crate::atlas::{HostedAtlas, OpLifecycle, workspace_path};
+use crate::atlas::{HostedAtlas, OpLifecycle, lease_end, workspace_path};
 use crate::audit::{
     AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
 };
@@ -33,15 +33,17 @@ use crate::secrets::{
     BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
     SimulatedSealPolicy, VaultRole,
 };
-use crate::witness::{CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, keep_cut};
+use crate::witness::{
+    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, keep_cut, now_ms,
+};
 use crate::workflow::{
     EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
-    WorkspaceProjection, depot_not_writable, live_swarm, lock_server, lock_stores, open_depot,
-    query_workspace_records, record_cut, swarm_receipt, wait_for_stores, workspace_budget_carve,
-    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
-    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_promote,
-    workspace_situation, workspace_undo,
+    WorkspaceProjection, depot_not_writable, lease_conflict, live_swarm, lock_server, lock_stores,
+    open_depot, query_workspace_records, record_cut, swarm_receipt, wait_for_stores,
+    workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
+    workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork, workspace_fork_edit,
+    workspace_idem_compact, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
+    workspace_lease_renew, workspace_promote, workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -119,6 +121,9 @@ pub struct FaultHooks {
     pub drop_next_mail_ack: bool,
     pub interrupt_after_intent_op: Option<String>,
     pub interrupt_after_commit_op: Option<String>,
+    /// The time for `lease.acquire`, in place of the clock. Two runs then write
+    /// the same records.
+    pub lease_clock_ms: Option<u64>,
 }
 
 /// Live supervised OS service process tracked by `HostedState` (`RTM.07` hosted slice,
@@ -816,12 +821,28 @@ impl HostedState {
                         ));
                     }
                 };
+                let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
+                let end = Self::parse_opt_u64(args, "ttl_ms")
+                    .and_then(|ttl| lease_end(now, ttl).map_err(String::from));
+                let end = match end {
+                    Ok(end) => end,
+                    Err(why) => {
+                        return DispatchOutcome::Reply(Self::err_envelope(
+                            request_id,
+                            posture,
+                            surface,
+                            "INVALID_ARGUMENT",
+                            &why,
+                            JsonValue::Null,
+                        ));
+                    }
+                };
                 // Check advisory contention first.
-                if let Some(existing) = self.atlas.leases.get(&path).cloned()
-                    && existing.holder != principal
-                {
+                let other = self.atlas.leases.in_the_way(principal, &path, now);
+                if let Some(existing) = other.cloned() {
                     let conflict_payload = JsonValue::obj(vec![
                         ("path", JsonValue::str_val(&path)),
+                        ("leased_path", JsonValue::str_val(&existing.path)),
                         ("holder", JsonValue::str_val(&existing.holder)),
                         ("lease_id", JsonValue::str_val(&existing.lease_id)),
                         ("fence_token", JsonValue::Int(existing.fence_token as i64)),
@@ -836,25 +857,34 @@ impl HostedState {
                             request_id, posture, surface, &e,
                         ));
                     }
+                    let refusal = lease_conflict(&path, &existing);
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        "LEASE_CONFLICT",
-                        "advisory path lease held by another hosted session",
-                        JsonValue::obj(vec![
-                            ("path", JsonValue::str_val(&path)),
-                            ("holder", JsonValue::str_val(&existing.holder)),
-                            ("lease_id", JsonValue::str_val(&existing.lease_id)),
-                            ("fence_token", JsonValue::Int(existing.fence_token as i64)),
-                            ("advisory_only", JsonValue::Bool(true)),
-                        ]),
+                        refusal.code,
+                        &refusal.message,
+                        refusal.details,
                     ));
                 }
+                for ended in self.atlas.leases.expirations(&path, now) {
+                    let end_op = format!("op-lease-end-{}", self.witness.head_seq() + 1);
+                    let kind = WitnessKind::SessionEvent;
+                    if let Err(e) = self.record_and_apply(&end_op, "hosted-plane", kind, ended) {
+                        return DispatchOutcome::Reply(Self::record_error(
+                            request_id, posture, surface, &e,
+                        ));
+                    }
+                }
+                // Nobody else holds the path, so a lease on it is the caller's.
                 let leases = &self.atlas.leases;
-                let held = leases.get(&path);
-                let held = held.map(|l| Ok((l.lease_id.clone(), l.fence_token)));
-                let (lease_id, fence_token) = match held.unwrap_or_else(|| leases.next_numbers()) {
+                let numbers = match leases.on(&path) {
+                    Some(l) => Ok((l.lease_id.clone(), l.fence_token, l.end_json())),
+                    None => leases
+                        .next_numbers()
+                        .map(|(id, token)| (id, token, JsonValue::Int(end as i64))),
+                };
+                let (lease_id, fence_token, expires_at_ms) = match numbers {
                     Ok(numbers) => numbers,
                     Err(e) => {
                         return DispatchOutcome::Reply(Self::record_error(
@@ -884,6 +914,7 @@ impl HostedState {
                     ("path", JsonValue::str_val(&path)),
                     ("lease_id", JsonValue::str_val(&lease_id)),
                     ("fence_token", JsonValue::Int(fence_token as i64)),
+                    ("expires_at_ms", expires_at_ms.clone()),
                 ]);
                 if let Err(e) = self.record_and_apply(
                     op_id,
@@ -900,6 +931,7 @@ impl HostedState {
                     ("path", JsonValue::str_val(&path)),
                     ("holder", JsonValue::str_val(principal)),
                     ("fence_token", JsonValue::Int(fence_token as i64)),
+                    ("expires_at_ms", expires_at_ms),
                     ("advisory_only", JsonValue::Bool(true)),
                 ]);
                 if let Err(e) = self.record_and_apply(
@@ -1278,11 +1310,7 @@ impl HostedState {
                                 });
                             let lease_ok = target_path.is_some_and(|path| {
                                 WorkspaceProjection::replay(self.witness.records()).is_ok_and(
-                                    |proj| {
-                                        proj.active_leases
-                                            .get(path)
-                                            .is_some_and(|lease| lease.holder == principal)
-                                    },
+                                    |proj| proj.active_leases.is_holder(principal, path, now_ms()),
                                 )
                             });
                             if !lease_ok {
@@ -1491,6 +1519,7 @@ impl HostedState {
             | "workspace.atlas"
             | "workspace.budget.carve"
             | "workspace.lease.acquire"
+            | "workspace.lease.renew"
             | "workspace.lease.release"
             | "workspace.lease.list"
             | "workspace.edit"
@@ -1569,10 +1598,20 @@ impl HostedState {
                             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
                         }
                     }
-                    "workspace.lease.acquire" => {
+                    "workspace.lease.acquire" | "workspace.lease.renew" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_lease_acquire(profile, &ws_root, principal, path, reason)
+                        match Self::parse_opt_u64(args, "ttl_ms") {
+                            Err(why) => {
+                                Err(WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
+                            }
+                            Ok(ttl) if method == "workspace.lease.renew" => {
+                                workspace_lease_renew(profile, &ws_root, principal, path, ttl)
+                            }
+                            Ok(ttl) => workspace_lease_acquire(
+                                profile, &ws_root, principal, path, reason, ttl,
+                            ),
+                        }
                     }
                     "workspace.lease.release" => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
@@ -3910,12 +3949,6 @@ impl HostedState {
         }
     }
 
-    fn now_epoch_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    }
-
     /// Use up the approval that this request names, if it names one. The log says
     /// so before the effect begins, so no cut can lead to a second effect. The
     /// answer is the approval and the number of its record.
@@ -4011,11 +4044,7 @@ impl HostedState {
                 format!("approval operation `{approval_op_id}` was already consumed"),
             ));
         }
-        if self
-            .approvals
-            .admitted_count_at(approval_op_id, Self::now_epoch_ms())
-            == 0
-        {
+        if self.approvals.admitted_count_at(approval_op_id, now_ms()) == 0 {
             return Err((
                 "APPROVAL_REQUIRED",
                 format!(
@@ -4310,7 +4339,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
-        let issued_at_ms = Self::now_epoch_ms();
+        let issued_at_ms = now_ms();
         // Drafted on a copy. It counts once the log has it.
         let ch = self.approvals.clone().issue_challenge(
             operation_id,
@@ -4481,7 +4510,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
-        let cast_at_ms = Self::now_epoch_ms();
+        let cast_at_ms = now_ms();
         let vote = ApprovalVote {
             operation_id: operation_id.to_string(),
             presented_compensation_summary: presented_compensation_summary.to_string(),
@@ -4556,9 +4585,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let admitted_count = self
-            .approvals
-            .admitted_count_at(operation_id, Self::now_epoch_ms());
+        let admitted_count = self.approvals.admitted_count_at(operation_id, now_ms());
         let consumed = self.approvals.spend(operation_id).is_some();
         // Null means that the log holds no such request.
         let expires_at_ms = self.approvals.expires_at_ms(operation_id);
@@ -8997,6 +9024,7 @@ impl HostedState {
                 "workspace.atlas",
                 "workspace.budget.carve",
                 "workspace.lease.acquire",
+                "workspace.lease.renew",
                 "workspace.lease.release",
                 "workspace.lease.list",
                 "workspace.edit",
@@ -9977,15 +10005,20 @@ mod settle_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
-    use crate::witness::settle_tests::profile;
+    use crate::witness::settle_tests::{CLOCK, profile};
     use crate::workflow::workspace_init;
 
-    /// `lease.acquire`, and the two workspace commands.
-    const CALLS: [&str; 3] = [
+    /// `lease.acquire`, and the three workspace commands.
+    const CALLS: [&str; 4] = [
         "lease.acquire",
         "workspace.lease.acquire",
         "workspace.lease.release",
+        "workspace.lease.renew",
     ];
+    const RELEASE: &str = CALLS[2];
+    const RENEW: &str = CALLS[3];
+    /// The default, as `nerve/lease.nerve` has it.
+    const HALF_HOUR: u64 = 1_800_000;
 
     pub(super) struct Plane {
         root: PathBuf,
@@ -10058,13 +10091,14 @@ mod lease_tests {
         move |at, of| usize::from(u8::from_str_radix(&digest[at..at + 2], 16).unwrap()) % of
     }
 
-    /// Holder, lease and token, from a reply or from a row of a list.
-    type Lease = (String, String, u64);
+    /// Holder, lease, token and end, from a reply or from a row of a list.
+    type Lease = (String, String, u64, Option<u64>);
 
     fn lease(of: &JsonValue) -> Lease {
         let text = |key| of.get(key).and_then(JsonValue::as_str).unwrap().to_owned();
         let token = of.get("fence_token").and_then(JsonValue::as_u64).unwrap();
-        (text("holder"), text("lease_id"), token)
+        let end = of.get("expires_at_ms").unwrap().as_u64();
+        (text("holder"), text("lease_id"), token, end)
     }
 
     fn taken(reply: &JsonValue) -> Lease {
@@ -10093,7 +10127,7 @@ mod lease_tests {
     /// Each fault that was found on 2026-12-21, by its own name.
     #[test]
     fn fos_zckc7_9_a_released_lease_is_gone_and_no_number_comes_back() {
-        let [plain, workspace, release] = CALLS;
+        let [plain, workspace, release, _] = CALLS;
         let mut plane = Plane::new("leases");
         let mut faults = Vec::new();
 
@@ -10130,60 +10164,88 @@ mod lease_tests {
         plane.remove();
     }
 
+    /// Whether a lease on the one path covers a file that the other covers too.
+    fn overlap(one: &str, other: &str) -> bool {
+        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'));
+        one == other || below(one, other) || below(other, one)
+    }
+
     /// Random calls by three agents on a few paths, in several spellings, with
-    /// reloads and restarts in between, against a table kept by hand.
+    /// reloads, restarts and waiting in between, against a table kept by hand.
     #[test]
     fn fos_zckc7_9_both_calls_agree_with_a_small_model() {
-        const SPELLINGS: [(&str, &str); 6] = [
+        const SPELLINGS: [(&str, &str); 8] = [
             ("a", "a"),
             ("./a", "a"),
             ("a/", "a"),
+            ("b", "b"),
             ("b/c", "b/c"),
             ("b//./c", "b/c"),
-            ("d", "d"),
+            ("b/c/d", "b/c/d"),
+            ("b.c", "b.c"),
         ];
-        const STEPS: u64 = 40;
+        const STEPS: u64 = 60;
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for seed in 0..8_u64 {
             let mut plane = Plane::new(&format!("model{seed}"));
             let mut held: BTreeMap<String, Lease> = BTreeMap::new();
             let (mut last_token, mut numbers) = (0, BTreeSet::new());
+            let mut now = 1_000_000;
             for step in 0..STEPS {
+                CLOCK.set(Some(now));
                 let pick = dice(seed, step);
                 let who = ["ann", "bob", "eve"][pick(0, 3)];
                 let (spelled, path) = SPELLINGS[pick(2, SPELLINGS.len())];
                 let at = format!("seed {seed} step {step}: {who} {spelled}");
-                match pick(4, 10) {
+                match pick(4, 16) {
                     0 => plane.restart(),
                     1 => plane.state.reload_from_disk().unwrap(),
+                    2..=4 => {
+                        now += [1, 2_000, 5_000][pick(6, 3)];
+                        CLOCK.set(Some(now));
+                        let before = held.len();
+                        held.retain(|_, lease| now < lease.3.unwrap());
+                        *counts.entry("ended".into()).or_default() += (before - held.len()) as u64;
+                    }
                     call => {
                         let method = CALLS[call % CALLS.len()];
-                        let reply = plane.ask(who, method, spelled);
-                        let holder = held.get(path).map(|l| l.0.clone());
-                        let expected = match (method == CALLS[2], holder) {
+                        let ttl = [None, Some(1_000), Some(4_000)][pick(6, 3)];
+                        let mut args = vec![("path", JsonValue::str_val(spelled))];
+                        args.extend(ttl.map(|ttl| ("ttl_ms", JsonValue::Int(ttl))));
+                        let reply = plane.call(who, method, args);
+                        let end = now + ttl.map_or(HALF_HOUR, |ttl| ttl as u64);
+                        let holder = held.get(path).map(|l| l.0.as_str());
+                        let mut others = held.iter().filter(|(_, l)| l.0 != who);
+                        let expected = match (method == RELEASE || method == RENEW, holder) {
                             (true, None) => "LEASE_NOT_HELD",
                             (true, Some(holder)) if holder != who => "LEASE_HOLDER_MISMATCH",
-                            (false, Some(holder)) if holder != who => "LEASE_CONFLICT",
+                            (false, _) if others.any(|(p, _)| overlap(p, path)) => "LEASE_CONFLICT",
                             _ => "ok",
                         };
                         assert_eq!(code(&reply), expected, "{at} {method}");
                         *counts.entry(format!("{method} {expected}")).or_default() += 1;
-                        if expected == "ok" && method == CALLS[2] {
+                        if expected == "ok" && method == RELEASE {
                             held.remove(path);
                         } else if expected == "ok" {
                             let new = taken(&reply);
-                            if let Some(old) = held.get(path) {
-                                assert_eq!(&new, old, "{at}: taken again");
+                            if let Some(old) = held.get_mut(path) {
+                                if method == RENEW {
+                                    old.3 = old.3.max(Some(end));
+                                }
+                                assert_eq!(&new, old, "{at}: {method} of a held lease");
                             } else {
                                 assert!(new.2 > last_token, "{at}: {new:?} after {last_token}");
                                 assert!(numbers.insert(number(&new.1)), "{at}: {new:?}");
+                                assert_eq!((new.0.as_str(), new.3), (who, Some(end)), "{at}");
                                 last_token = new.2;
                                 held.insert(path.to_owned(), new);
                             }
                         }
                     }
                 }
-                let atlas = table(&plane.ask("op", "atlas.query", ""));
+                // Atlas also has the leases whose end no record has noted yet.
+                let mut atlas = table(&plane.ask("op", "atlas.query", ""));
+                atlas.retain(|_, lease| now < lease.3.unwrap());
                 assert_eq!(atlas, held, "{at}: Atlas");
                 let list = table(&plane.ask("op", "workspace.lease.list", ""));
                 assert_eq!(list, held, "{at}: the workspace");
@@ -10194,7 +10256,211 @@ mod lease_tests {
             plane.remove();
         }
         println!("8 seeds, {STEPS} steps each: {counts:?}");
-        assert_eq!(counts.len(), 7, "every outcome has to occur: {counts:?}");
+        CLOCK.set(None);
+        assert_eq!(counts.len(), 11, "every outcome has to occur: {counts:?}");
+        assert!(counts["ended"] > 20, "few leases ended: {counts:?}");
+    }
+
+    fn edit(plane: &mut Plane, who: &str, path: &str, text: &str) -> JsonValue {
+        let args = vec![
+            ("path", JsonValue::str_val(path)),
+            ("content", JsonValue::str_val(text)),
+            ("cost", JsonValue::Int(1)),
+            ("idempotency_key", JsonValue::str_val(text)),
+        ];
+        plane.call(who, "workspace.edit", args)
+    }
+
+    /// The leases that the log says have ended by themselves.
+    fn ended(plane: &Plane) -> Vec<&str> {
+        let records = plane.state.witness.records().iter();
+        let of = records
+            .filter(|r| r.payload.get("event").and_then(JsonValue::as_str) == Some("lease.expire"));
+        of.filter_map(|r| r.payload.get("lease_id")?.as_str())
+            .collect()
+    }
+
+    /// The holder dies. After the end of the lease another agent gets the path,
+    /// and nothing that the first holder still sends has an effect.
+    #[test]
+    fn fos_zckc7_11_a_lease_ends_by_itself_and_its_holder_is_too_late() {
+        for method in &CALLS[..2] {
+            let mut plane = Plane::new("ends");
+            CLOCK.set(Some(1_000_000));
+            let bob = taken(&plane.ask("bob", method, "a"));
+            assert_eq!(bob.3, Some(1_000_000 + HALF_HOUR));
+            assert_eq!(code(&edit(&mut plane, "bob", "a", "in time")), "ok");
+            CLOCK.set(Some(bob.3.unwrap() - 1));
+            assert_eq!(code(&plane.ask("eve", method, "a")), "LEASE_CONFLICT");
+
+            CLOCK.set(bob.3);
+            let before = plane.state.witness.head_seq();
+            let late = edit(&mut plane, "bob", "a", "late");
+            assert_eq!(code(&late), "LEASE_REQUIRED");
+            for call in [RELEASE, RENEW] {
+                assert_eq!(code(&plane.ask("bob", call, "a")), "LEASE_NOT_HELD");
+            }
+            let list = table(&plane.ask("op", "workspace.lease.list", ""));
+            assert!(list.is_empty(), "{list:?}");
+            assert_eq!(plane.state.witness.head_seq(), before, "a refusal wrote");
+
+            let eve = taken(&plane.ask("eve", method, "a"));
+            assert!(eve.2 > bob.2 && eve.1 != bob.1, "{bob:?} {eve:?}");
+            assert_eq!(ended(&plane), [bob.1.as_str()]);
+            // The end is recorded, so a clock that goes back changes nothing.
+            CLOCK.set(Some(1_000_000));
+            for _ in 0..2 {
+                let late = edit(&mut plane, "bob", "a", "too late");
+                assert_eq!(code(&late), "LEASE_CONFLICT");
+                assert_eq!(code(&plane.ask("bob", method, "a")), "LEASE_CONFLICT");
+                let release = plane.ask("bob", RELEASE, "a");
+                assert_eq!(code(&release), "LEASE_HOLDER_MISMATCH");
+                plane.restart();
+            }
+            assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"in time");
+            CLOCK.set(None);
+            plane.remove();
+        }
+    }
+
+    #[test]
+    fn fos_zckc7_11_a_renewal_moves_the_end_and_keeps_the_token() {
+        let mut plane = Plane::new("renew");
+        CLOCK.set(Some(1_000_000));
+        let timed = |plane: &mut Plane, who: &str, method: &str, path: &str, ttl: i64| {
+            let path = ("path", JsonValue::str_val(path));
+            plane.call(who, method, vec![path, ("ttl_ms", JsonValue::Int(ttl))])
+        };
+        let none = timed(&mut plane, "bob", RENEW, "a", 1_000);
+        assert_eq!(code(&none), "LEASE_NOT_HELD");
+        let first = taken(&plane.ask("bob", CALLS[0], "a"));
+        let other = timed(&mut plane, "eve", RENEW, "a", 1_000);
+        assert_eq!(code(&other), "LEASE_HOLDER_MISMATCH");
+        for ttl in [-1, 0, 999, 86_400_001] {
+            for (method, path) in [(RENEW, "a"), (CALLS[0], "b"), (CALLS[1], "b")] {
+                let reply = timed(&mut plane, "bob", method, path, ttl);
+                assert_eq!(code(&reply), "INVALID_ARGUMENT", "{method} {ttl}");
+            }
+        }
+        let shorter = taken(&timed(&mut plane, "bob", RENEW, "a", 1_000));
+        assert_eq!(shorter, first, "a renewal made the lease shorter");
+        let last = first.3.unwrap() - 1;
+        CLOCK.set(Some(last));
+        let longer = taken(&timed(&mut plane, "bob", RENEW, "a", 60_000));
+        assert_eq!((&longer.1, longer.2), (&first.1, first.2));
+        assert_eq!(longer.3, Some(last + 60_000));
+        plane.restart();
+        CLOCK.set(first.3);
+        assert_eq!(code(&plane.ask("eve", CALLS[0], "a")), "LEASE_CONFLICT");
+        assert_eq!(code(&edit(&mut plane, "bob", "a", "still mine")), "ok");
+        CLOCK.set(longer.3);
+        assert_eq!(code(&plane.ask("eve", CALLS[0], "a")), "ok");
+        CLOCK.set(None);
+        plane.remove();
+    }
+
+    /// A lease on a directory covers the files in it, and only those.
+    #[test]
+    fn fos_zckc7_11_a_lease_covers_what_is_below_its_path() {
+        for method in &CALLS[..2] {
+            let mut plane = Plane::new("below");
+            CLOCK.set(Some(1_000_000));
+            taken(&plane.ask("bob", method, "d/e"));
+            for path in ["d", "d/e", "d/e/f", "d/e/f/g"] {
+                let refused = plane.ask("eve", method, path);
+                assert_eq!(code(&refused), "LEASE_CONFLICT", "{path}");
+                let details = refused.get("error").and_then(|e| e.get("details"));
+                let named = |key| details.unwrap().get(key).and_then(JsonValue::as_str);
+                let both = (named("path"), named("leased_path"));
+                assert_eq!(both, (Some(path), Some("d/e")));
+            }
+            // In the order of the names these stand before and after `d/e/`.
+            for path in ["d/e-2", "d/e.txt", "d/ef"] {
+                taken(&plane.ask("eve", method, path));
+            }
+            assert_eq!(code(&edit(&mut plane, "bob", "d/e/f", "one")), "ok");
+            let theirs = edit(&mut plane, "eve", "d/e/f", "two");
+            assert_eq!(code(&theirs), "LEASE_CONFLICT");
+            // The holder can take a part as well, and give it back alone.
+            taken(&plane.ask("bob", method, "d/e/f"));
+            assert_eq!(code(&plane.ask("bob", RELEASE, "d/e/f")), "ok");
+            assert_eq!(code(&edit(&mut plane, "bob", "d/e/f", "three")), "ok");
+            // All four are over, and all four are in the new lease.
+            CLOCK.set(Some(1_000_000 + HALF_HOUR));
+            taken(&plane.ask("eve", method, "d"));
+            assert_eq!(ended(&plane).len(), 4);
+            CLOCK.set(None);
+            plane.remove();
+        }
+    }
+
+    /// A lease in the way of a swarm run is known before the run begins.
+    #[test]
+    fn fos_zckc7_11_a_swarm_run_stops_at_live_leases_and_passes_ended_ones() {
+        let mut plane = Plane::new("swarm");
+        CLOCK.set(Some(1_000_000));
+        let run = |plane: &mut Plane| {
+            let args = vec![
+                ("run_id", JsonValue::str_val("r")),
+                ("agents", JsonValue::Int(2)),
+                ("per_agent_budget", JsonValue::Int(10)),
+            ];
+            plane.call("op", "workspace.swarm.run", args)
+        };
+        for path in ["swarm", "swarm/r/shared.txt", "swarm/r/agent-2.txt/x"] {
+            taken(&plane.ask("bob", CALLS[1], path));
+            let before = plane.state.witness.head_seq();
+            assert_eq!(code(&run(&mut plane)), "LEASE_CONFLICT", "{path}");
+            let after = plane.state.witness.head_seq();
+            assert_eq!(after, before, "{path}: the run began");
+            assert_eq!(code(&plane.ask("bob", RELEASE, path)), "ok");
+        }
+        taken(&plane.ask("bob", CALLS[1], "swarm/r"));
+        CLOCK.set(Some(1_000_000 + HALF_HOUR));
+        let done = run(&mut plane);
+        assert_eq!(code(&done), "ok", "{done:?}");
+        assert_eq!(ended(&plane).len(), 1);
+        CLOCK.set(None);
+        plane.restart();
+        let id = vec![("run_id", JsonValue::str_val("r"))];
+        let found = plane.call("op", "workspace.swarm.status", id);
+        assert_eq!(code(&found), "ok", "{found:?}");
+        plane.remove();
+    }
+
+    /// A record that ends or renews a lease has to name the lease that is held.
+    #[test]
+    fn fos_zckc7_11_a_record_about_another_lease_is_refused() {
+        let mut plane = Plane::new("forged");
+        let bob = taken(&plane.ask("bob", CALLS[0], "a"));
+        let last = plane.state.witness.records().last().unwrap().clone();
+        let with = |event: &str, path: &str, id: &str, token: u64, end: JsonValue| {
+            let mut rec = last.clone();
+            rec.seq += 1;
+            rec.kind = WitnessKind::SessionEvent;
+            rec.payload = JsonValue::obj(vec![
+                ("event", JsonValue::str_val(event)),
+                ("path", JsonValue::str_val(path)),
+                ("lease_id", JsonValue::str_val(id)),
+                ("fence_token", JsonValue::Int(token as i64)),
+                ("expires_at_ms", end),
+            ]);
+            plane.state.atlas.leases.clone().apply(&rec)
+        };
+        let end = || JsonValue::Int(5);
+        for event in ["lease.expire", "lease.renew"] {
+            with(event, "a", &bob.1, bob.2, end()).unwrap();
+            for forged in [
+                with(event, "b", &bob.1, bob.2, end()),
+                with(event, "a", "lease-99", bob.2, end()),
+                with(event, "a", &bob.1, bob.2 + 1, end()),
+                with(event, "a", &bob.1, bob.2, JsonValue::str_val("5")),
+            ] {
+                let refused = matches!(forged, Err(PlaneError::ChainTampered(_)));
+                assert!(refused, "{event}: {forged:?}");
+            }
+        }
+        plane.remove();
     }
 
     /// A log from before the fix can hold a token and a number twice.
@@ -10225,6 +10491,13 @@ mod lease_tests {
         assert_eq!((number(&next.1), next.2), (8, 10));
         let next = taken(&plane.ask("eve", CALLS[1], "d"));
         assert_eq!((number(&next.1), next.2), (9, 11));
+        // The old leases have no end. They stay until the holder releases them.
+        CLOCK.set(Some(u64::MAX - HALF_HOUR));
+        assert_eq!(code(&plane.ask("eve", CALLS[1], "a")), "LEASE_CONFLICT");
+        assert_eq!(taken(&plane.ask("bob", RENEW, "a")).3, None);
+        CLOCK.set(None);
+        assert_eq!(code(&plane.ask("bob", RELEASE, "a")), "ok");
+        assert_eq!(code(&plane.ask("eve", CALLS[1], "a")), "ok");
         plane.remove();
     }
 }
@@ -10383,7 +10656,7 @@ mod approval_tests {
 
         // The log can end after any record.
         let records = plane.state.witness.records();
-        let now = HostedState::now_epoch_ms();
+        let now = now_ms();
         let after = |n| {
             let broker = ApprovalBroker::from_records(&records[..n]).unwrap();
             state_at(&broker, "ap", now)

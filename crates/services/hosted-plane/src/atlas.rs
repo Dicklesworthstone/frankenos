@@ -10,7 +10,6 @@ use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::ops::Deref;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,11 +34,64 @@ pub struct Lease {
     pub reason: String,
     pub acquired_seq: u64,
     pub conflicts: u64,
+    /// When the lease ends by itself (`fos-zckc7.11`). A lease from an older log
+    /// has no end, and stays until its holder releases it.
+    pub expires_at_ms: Option<u64>,
 }
 
-/// The leases that are held now, and the highest numbers the log ever gave out.
-/// Atlas and the workspace replay both keep it, from the same records, so
+impl Lease {
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_none_or(|end| now_ms < end)
+    }
+
+    /// The end, for a reply or a record. `null` is a lease without an end.
+    pub fn end_json(&self) -> JsonValue {
+        end_json(self.expires_at_ms)
+    }
+
+    fn event(&self, event: &str, expires_at_ms: Option<u64>) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val(event)),
+            ("path", JsonValue::str_val(&self.path)),
+            ("lease_id", JsonValue::str_val(&self.lease_id)),
+            ("fence_token", JsonValue::Int(self.fence_token as i64)),
+            ("expires_at_ms", end_json(expires_at_ms)),
+        ])
+    }
+
+    /// The record that moves the end. A renewal never makes a lease shorter.
+    pub fn renewal(&self, until_ms: u64) -> JsonValue {
+        let until = self.expires_at_ms.map(|end| end.max(until_ms));
+        self.event(LEASE_RENEW, until)
+    }
+}
+
+fn end_json(expires_at_ms: Option<u64>) -> JsonValue {
+    expires_at_ms.map_or(JsonValue::Null, |ms| JsonValue::Int(ms as i64))
+}
+
+const LEASE_RELEASE: &str = "lease.release";
+const LEASE_RENEW: &str = "lease.renew";
+const LEASE_EXPIRE: &str = "lease.expire";
+
+/// How long a lease lasts if the caller does not say (`nerve/lease.nerve`).
+pub const DEFAULT_LEASE_MS: u64 = 30 * 60 * 1000;
+
+/// When a lease that is taken or renewed now ends.
+pub fn lease_end(now_ms: u64, ttl_ms: Option<u64>) -> Result<u64, &'static str> {
+    match ttl_ms.unwrap_or(DEFAULT_LEASE_MS) {
+        ttl @ 1000..=86_400_000 => Ok(now_ms.saturating_add(ttl)),
+        _ => Err("`ttl_ms` must be in 1000..=86400000"),
+    }
+}
+
+/// The leases that the log has not ended, and the highest numbers it ever gave
+/// out. Atlas and the workspace replay both keep it, from the same records, so
 /// `lease.acquire` and `workspace.lease.acquire` see the same leases.
+///
+/// Only a record takes a lease out, so the table is the same whenever the log is
+/// read. A lease whose time is over can still be here, and every question about
+/// who holds a path takes the time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeaseTable {
     held: BTreeMap<String, Lease>,
@@ -47,26 +99,74 @@ pub struct LeaseTable {
     last_token: u64,
 }
 
-/// Reading only. The table changes through [`LeaseTable::apply`] alone.
-impl Deref for LeaseTable {
-    type Target = BTreeMap<String, Lease>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.held
-    }
-}
-
 impl LeaseTable {
+    /// The lease on exactly this path, also if its time is over.
+    pub fn on(&self, path: &str) -> Option<&Lease> {
+        self.held.get(path)
+    }
+
+    /// All leases in the order of their paths, also those whose time is over.
+    pub fn all(&self) -> impl Iterator<Item = &Lease> {
+        self.held.values()
+    }
+
+    pub fn live(&self, now_ms: u64) -> impl Iterator<Item = &Lease> {
+        self.all().filter(move |lease| lease.is_live(now_ms))
+    }
+
+    /// The leases on the path and on the directories above it, from the top.
+    fn over<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a Lease> {
+        let above = path.match_indices('/').map(|(at, _)| &path[..at]);
+        above.chain([path]).filter_map(|p| self.held.get(p))
+    }
+
+    /// Every lease that shares a file with a lease on the path.
+    fn touching<'a>(&'a self, path: &str) -> impl Iterator<Item = &'a Lease> {
+        let inside = format!("{path}/");
+        let below = self.held.range(inside.clone()..);
+        let below = below.take_while(move |(p, _)| p.starts_with(&inside));
+        self.over(path).chain(below.map(|(_, lease)| lease))
+    }
+
+    /// The live lease that decides who may change the file at `path`.
+    pub fn covering(&self, path: &str, now_ms: u64) -> Option<&Lease> {
+        self.over(path).filter(|lease| lease.is_live(now_ms)).last()
+    }
+
+    pub fn is_holder(&self, agent: &str, path: &str, now_ms: u64) -> bool {
+        self.covering(path, now_ms)
+            .is_some_and(|lease| lease.holder == agent)
+    }
+
+    /// A live lease that keeps `agent` from taking one on `path`.
+    pub fn in_the_way(&self, agent: &str, path: &str, now_ms: u64) -> Option<&Lease> {
+        self.touching(path)
+            .find(|lease| lease.holder != agent && lease.is_live(now_ms))
+    }
+
+    /// The records that end what is over on, above and below the path. They have
+    /// to be in the log before a new lease on the path.
+    pub fn expirations(&self, path: &str, now_ms: u64) -> Vec<JsonValue> {
+        self.touching(path)
+            .filter(|lease| !lease.is_live(now_ms))
+            .map(|lease| lease.event(LEASE_EXPIRE, lease.expires_at_ms))
+            .collect()
+    }
+
     /// Take in one record. A record about something else changes nothing.
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
         let event = rec.payload.get("event").and_then(JsonValue::as_str);
-        let release = rec.kind == WitnessKind::SessionEvent && event == Some("lease.release");
+        let event = event.filter(|_| rec.kind == WitnessKind::SessionEvent);
+        let release = event == Some(LEASE_RELEASE);
+        let change = matches!(event, Some(LEASE_RENEW | LEASE_EXPIRE));
         let conflict = rec.kind == WitnessKind::LeaseConflict;
-        if !release && !conflict && rec.kind != WitnessKind::LeaseAcquire {
+        if !release && !change && !conflict && rec.kind != WitnessKind::LeaseAcquire {
             return Ok(());
         }
+        // A refusal names the path that was asked for, and the lease in its way.
+        let leased = rec.payload.get("leased_path").and_then(JsonValue::as_str);
+        let path = leased.map_or_else(|| req_str(&rec.payload, "path"), |p| Ok(p.to_owned()))?;
         // Older logs hold a path the way its caller wrote it.
-        let path = req_str(&rec.payload, "path")?;
         let path = workspace_path(&path).unwrap_or(path);
         if release {
             self.held.remove(&path);
@@ -84,6 +184,29 @@ impl LeaseTable {
             .get("fence_token")
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| PlaneError::ChainTampered("missing fence_token".into()))?;
+        let expires_at_ms = match rec.payload.get("expires_at_ms") {
+            None | Some(JsonValue::Null) => None,
+            Some(end) => Some(
+                end.as_u64()
+                    .ok_or_else(|| PlaneError::ChainTampered("invalid expires_at_ms".into()))?,
+            ),
+        };
+        if change {
+            let lease = self.held.get_mut(&path);
+            let lease = lease.filter(|l| l.lease_id == lease_id && l.fence_token == fence_token);
+            let Some(lease) = lease else {
+                return Err(PlaneError::ChainTampered(format!(
+                    "seq {} changes {lease_id} on `{path}`, which is not held",
+                    rec.seq
+                )));
+            };
+            if event == Some(LEASE_RENEW) {
+                lease.expires_at_ms = expires_at_ms;
+            } else {
+                self.held.remove(&path);
+            }
+            return Ok(());
+        }
         // Released leases count too: their numbers must never come back.
         self.last_token = self.last_token.max(fence_token);
         let number = lease_id
@@ -108,6 +231,7 @@ impl LeaseTable {
             reason: reason.unwrap_or("").to_owned(),
             acquired_seq: rec.seq,
             conflicts,
+            expires_at_ms,
         };
         self.held.insert(path, lease);
         Ok(())
@@ -438,13 +562,14 @@ impl HostedAtlas {
             .collect();
         let leases: Vec<JsonValue> = self
             .leases
-            .values()
+            .all()
             .map(|l| {
                 JsonValue::obj(vec![
                     ("path", JsonValue::str_val(&l.path)),
                     ("lease_id", JsonValue::str_val(&l.lease_id)),
                     ("holder", JsonValue::str_val(&l.holder)),
                     ("fence_token", JsonValue::Int(l.fence_token as i64)),
+                    ("expires_at_ms", l.end_json()),
                     ("conflicts", JsonValue::Int(l.conflicts as i64)),
                 ])
             })

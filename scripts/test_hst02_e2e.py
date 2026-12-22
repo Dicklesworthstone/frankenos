@@ -299,6 +299,109 @@ def one_lease_table(binary, root, seed, steps):
         plane.close()
 
 
+AGENT = """
+import json, socket, sys, time
+sock, who, method, path, ttl = sys.argv[1:]
+n = 0
+while True:
+    n += 1
+    frame = {"request_id": str(n), "surface": "fos", "principal": who, "tool_participating": True,
+             "op_id": f"{who}-{n}", "method": method, "args": {"path": path, "ttl_ms": int(ttl)}}
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(sock)
+        conn.sendall(json.dumps(frame).encode() + b"\\n")
+        with conn.makefile("rb") as stream:
+            print(stream.readline().decode().strip(), flush=True)
+    method = "workspace.lease.renew"
+    time.sleep(int(ttl) / 8000)
+"""
+
+
+def leases_of_killed_agents(binary, root, seed, steps):
+    """An agent renews its lease until it is killed. Then others get the path (fos-zckc7.11)."""
+    rng = random.Random(f"{seed}-ends")
+    (root / "ew/d").mkdir(parents=True)
+    plane = Plane(binary, root / "ep", root / "ew")
+    asked, waits = 0, []
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def ask(who, method, path, **fields):
+        nonlocal asked
+        asked += 1
+        return plane.request(who, f"{who}-ask{asked}", method, path=path, **fields)
+
+    def edit(who, text):
+        return code(ask(who, "workspace.edit", "d/f", content=text, cost=1, idempotency_key=text))
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        for n, method in enumerate(("lease.acquire", "workspace.lease.acquire")):
+            ttl, bob, eve = rng.randrange(3000, 4000), f"bob{n}", f"eve{n}"
+            agent = subprocess.Popen([sys.executable, "-IBc", AGENT, str(plane.profile / "nerve.sock"),
+                                      bob, method, "d", str(ttl)], stdout=subprocess.PIPE, text=True)
+            try:
+                first = json.loads(agent.stdout.readline())
+                check(f"{method}: granted", first.get("ok"), first)
+                check(f"{method}: covers a file below", edit(bob, f"{bob} works") == "ok")
+                # Longer than the lease would last without the renewals.
+                refusals, until = [], time.monotonic() + 1.6 * ttl / 1000
+                while time.monotonic() < until:
+                    refusals.append(code(ask(eve, method, rng.choice(("d", "d/f", "d/new")))))
+                    time.sleep(0.1)
+                check(f"{method}: renewed", set(refusals) == {"LEASE_CONFLICT"}, sorted(set(refusals)))
+            finally:
+                agent.kill()
+                agent.wait()
+                renewals = [json.loads(line) for line in agent.stdout if line.endswith("\n")]
+                agent.stdout.close()
+            tokens = {r["data"]["fence_token"] if r.get("ok") else code(r) for r in renewals}
+            check(f"{method}: one token", len(renewals) > 3 and tokens == {first["data"]["fence_token"]}, sorted(tokens))
+            # Only the log knows the lease now.
+            plane.kill()
+            check(f"{method}: starts again", plane.serve().get("ok"))
+            dead = time.monotonic()
+            while (code(reply := ask(eve, method, "d")) == "LEASE_CONFLICT"
+                   and time.monotonic() < dead + 20):
+                time.sleep(0.1)
+            waits.append(round(time.monotonic() - dead, 2))
+            if not check(f"{method}: free by itself", reply.get("ok"), reply):
+                return
+            check(f"{method}: a higher token", reply["data"]["fence_token"] > first["data"]["fence_token"], reply)
+            check(f"{method}: the last edit of the dead agent comes too late",
+                  edit(bob, f"{bob} late") == "LEASE_CONFLICT")
+            check(f"{method}: the new holder works", edit(eve, f"{eve} works") == "ok")
+            check(f"{method}: its file", (root / "ew/d/f").read_text() == f"{eve} works")
+            check(f"{method}: released", code(ask(eve, "workspace.lease.release", "d")) == "ok")
+        # The same with commands beside the server. Nobody releases anything.
+        lease = lambda verb, who, *more: plane.command("workspace-lease", [verb], "--agent", who, "--path", "d", *more)
+        cat = lease("acquire", "cat", "--ttl-ms", "1000")
+        time.sleep(max(0, cat["data"]["expires_at_ms"] / 1000 - time.time()) + 0.01)
+        check("command: over", code(lease("renew", "cat")) == "LEASE_NOT_HELD")
+        dan = lease("acquire", "dan")
+        check("command: free by itself", dan.get("ok") and dan["data"]["fence_token"] > cat["data"]["fence_token"], dan)
+        longer = lease("renew", "dan", "--ttl-ms", "3600000")
+        check("command: renewed", longer.get("ok") and longer["data"]["fence_token"] == dan["data"]["fence_token"]
+              and longer["data"]["expires_at_ms"] > dan["data"]["expires_at_ms"], longer)
+        check("command: only the holder renews", code(lease("renew", "cat")) == "LEASE_HOLDER_MISMATCH")
+        plane.kill()
+        records, broken = plane.chain()
+        ends = [r for r in records if r["payload"].get("event") == "lease.expire"]
+        check("each end is recorded once", not broken and len(ends) == 3
+              == len({r["payload"]["lease_id"] for r in ends}), ends)
+        for end in ends:
+            after = next(r for r in records[end["seq"]:] if r["kind"] == "LeaseAcquire")
+            granted = after["payload"]["expires_at_ms"] - 30 * 60 * 1000
+            check("not before the end", granted >= end["payload"]["expires_at_ms"], (end, after))
+        steps.append(("counts", True, {"asked": asked, "records": len(records), "seconds_until_free": waits}))
+    finally:
+        plane.close()
+
+
 def crashed_profile(binary, root, seed, steps):
     """Kill the served plane during appends, and leave a line unfinished in each log (fos-zckc7.8)."""
     rng = random.Random(f"{seed}-crash")
@@ -331,8 +434,8 @@ def crashed_profile(binary, root, seed, steps):
                                    login_fp="f1", approval_key_id="a", approval_fp="f2",
                                    recovery_key_id="r", recovery_fp="f3")]
                 check("private logs written", all(a.get("ok") for a in answers), answers)
+            # Counted from the first answer, so a slow machine tests as much as a fast one.
             timer = threading.Timer(rng.uniform(0.02, 0.3), plane.servers[-1].kill)
-            timer.start()
             for i in range(100_000):
                 op = f"c{n}-{i}"
                 method, fields = (("depot.publish", {"root_name": op, "content": op}) if i % 3 == 0
@@ -343,7 +446,10 @@ def crashed_profile(binary, root, seed, steps):
                     break  # Killed. Nobody knows whether this one is recorded.
                 answered += 1
                 kept[op] = code(reply)
-            timer.join()
+                if i == 0:
+                    timer.start()
+            if timer.is_alive():
+                timer.join()
             plane.kill()
             # Kills hit a write call too seldom, so finish what one would leave behind.
             log = LOGS[n % len(LOGS)]
@@ -833,6 +939,7 @@ def main():
 
             counts = {}
             for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
+                                   ("fos-zckc7.11", leases_of_killed_agents),
                                    ("fos-zckc7.3", approvals_across_kills),
                                    ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume)):
                 steps = []

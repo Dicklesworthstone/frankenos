@@ -22,7 +22,8 @@ use hosted_plane::workflow::{
     workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
     workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
     workspace_init, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
-    workspace_promote, workspace_situation, workspace_swarm_run, workspace_undo,
+    workspace_lease_renew, workspace_promote, workspace_situation, workspace_swarm_run,
+    workspace_undo,
 };
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
 use std::env;
@@ -389,7 +390,7 @@ fn main() -> ExitCode {
         "workspace-lease" => {
             let Some((sub, sub_rest)) = rest.split_first() else {
                 eprintln!(
-                    "usage: hosted-plane workspace-lease <acquire|release|list> --profile <dir> ..."
+                    "usage: hosted-plane workspace-lease <acquire|renew|release|list> --profile <dir> ..."
                 );
                 return ExitCode::from(2);
             };
@@ -397,6 +398,7 @@ fn main() -> ExitCode {
             let mut workspace: Option<PathBuf> = None;
             let mut agent: Option<String> = None;
             let mut path: Option<String> = None;
+            let mut ttl_ms: Option<u64> = None;
             let mut reason = String::new();
             let mut i = 0;
             while i < sub_rest.len() {
@@ -423,6 +425,14 @@ fn main() -> ExitCode {
                             reason = v.clone();
                         }
                     }
+                    "--ttl-ms" => {
+                        i += 1;
+                        ttl_ms = sub_rest.get(i).and_then(|v| v.parse().ok());
+                        if ttl_ms.is_none() {
+                            eprintln!("--ttl-ms needs a whole number of milliseconds");
+                            return ExitCode::from(2);
+                        }
+                    }
                     other => {
                         eprintln!("unknown workspace-lease flag `{other}`");
                         return ExitCode::from(2);
@@ -431,15 +441,19 @@ fn main() -> ExitCode {
                 i += 1;
             }
             match sub.as_str() {
-                "acquire" => {
+                "acquire" | "renew" => {
                     let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
                     else {
                         eprintln!(
-                            "usage: hosted-plane workspace-lease acquire --profile <dir> --workspace <dir> --agent <name> --path <rel> [--reason <str>]"
+                            "usage: hosted-plane workspace-lease {sub} --profile <dir> --workspace <dir> --agent <name> --path <rel> [--ttl-ms <n>] [--reason <str>]"
                         );
                         return ExitCode::from(2);
                     };
-                    emit_workflow_result(workspace_lease_acquire(&p, &w, &a, &rel, &reason))
+                    emit_workflow_result(if sub == "renew" {
+                        workspace_lease_renew(&p, &w, &a, &rel, ttl_ms)
+                    } else {
+                        workspace_lease_acquire(&p, &w, &a, &rel, &reason, ttl_ms)
+                    })
                 }
                 "release" => {
                     let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)

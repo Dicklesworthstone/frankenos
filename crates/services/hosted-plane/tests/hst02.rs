@@ -1126,7 +1126,7 @@ fn verify_durable_edit_retries() {
     workspace_init(&profile, &ws, 1000, 20, 20).unwrap();
     workspace_budget_carve(&profile, &ws, "alice", 100, 5, 5).unwrap();
     for path in ["first", "second"] {
-        workspace_lease_acquire(&profile, &ws, "alice", path, "retry test").unwrap();
+        workspace_lease_acquire(&profile, &ws, "alice", path, "retry test", None).unwrap();
     }
     let edit = |path: &str, cost: &str, content: &str, key: &str| {
         let out = Command::new(hosted_plane_bin())
@@ -1203,7 +1203,7 @@ fn verify_durable_edit_retries() {
     assert_eq!(state.child_budgets["alice"].available(), 88);
     assert_eq!(state.child_budgets["alice"].spent(), 2);
     assert_eq!(state.child_budgets["alice"].unsettled_exposure_total(), 0);
-    assert_eq!(state.active_leases.len(), 2);
+    assert_eq!(state.active_leases.all().count(), 2);
     let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
     let op = &atlas.operations[data.get("op_id").unwrap().as_str().unwrap()];
     assert_eq!(op.commit_seq, data.get("witness_seq").unwrap().as_u64());
@@ -1455,7 +1455,7 @@ fn verify_durable_edit_retries() {
         assert!(!alice_withheld.to_canonical_string().contains("post_digest"));
         assert!(srv.shutdown().unwrap());
     }
-    workspace_lease_acquire(&profile, &ws, "bob", "first", "new owner").unwrap();
+    workspace_lease_acquire(&profile, &ws, "bob", "first", "new owner", None).unwrap();
     // Even after bob holds the lease on `first`, op.reconcile must not expose alice's edit.
     {
         let srv =
@@ -1942,8 +1942,8 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
 
     workspace_init(&profile, &ws, 100, 5, 5).unwrap();
     workspace_budget_carve(&profile, &ws, "alice", 90, 5, 5).unwrap();
-    workspace_lease_acquire(&profile, &ws, "alice", "first", "scope test").unwrap();
-    workspace_lease_acquire(&profile, &ws, "alice", "second", "scope test").unwrap();
+    workspace_lease_acquire(&profile, &ws, "alice", "first", "scope test", None).unwrap();
+    workspace_lease_acquire(&profile, &ws, "alice", "second", "scope test", None).unwrap();
 
     let journal = profile.join("witness.log");
     let witness_before_dry = fs::read(&journal).unwrap();
@@ -2102,7 +2102,7 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
     {
         let mut witness = HostedWitness::open(&jail, "witness.log").unwrap();
         let proj_now = WorkspaceProjection::replay(witness.records()).unwrap();
-        let lease = proj_now.active_leases.get("first").unwrap().clone();
+        let lease = proj_now.active_leases.on("first").unwrap().clone();
         witness
             .append(
                 "op-edit-unresolved-epoch0",
@@ -2236,7 +2236,7 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
             .to_canonical_string()
             .contains("op-edit-unresolved-epoch0")
     );
-    workspace_lease_acquire(&profile, &ws, "alice", "first", "reacquire").unwrap();
+    workspace_lease_acquire(&profile, &ws, "alice", "first", "reacquire", None).unwrap();
 
     // 7. Fresh epoch-1 write using same raw key `k-scoped` commits cleanly.
     let live_e1 = workspace_edit_scoped(
@@ -5067,7 +5067,7 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
         assert_ne!(verdict(&ask(method)), "WORKSPACE_BUSY", "{method}, free");
         // A library call has stores of its own, as a separate process has.
         if turn % 2 == 0 {
-            workspace_lease_acquire(&shared.profile, &shared.ws, "bob", "b", "turn").unwrap();
+            workspace_lease_acquire(&shared.profile, &shared.ws, "bob", "b", "turn", None).unwrap();
         } else {
             workspace_lease_release(&shared.profile, &shared.ws, "bob", "b").unwrap();
         }

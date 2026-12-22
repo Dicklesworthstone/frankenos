@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const TWO_WRITERS: &str =
     "Two writers may have appended at the same time. The log is kept as it is";
@@ -1158,6 +1158,16 @@ pub(crate) enum DiskStep {
 #[cfg(not(test))]
 pub(crate) fn disk(_: DiskStep) -> io::Result<()> {
     Ok(())
+}
+
+/// The wall clock, in milliseconds since 1970. A test can set it.
+pub(crate) fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = settle_tests::CLOCK.get() {
+        return now;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -2318,10 +2328,12 @@ pub fn bench_hosted_witness_sync(
 #[cfg(test)]
 pub(crate) mod settle_tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
+        /// What `now_ms` answers in this thread, in place of the real time.
+        pub(crate) static CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
     /// Each planned step fails once, in this order.

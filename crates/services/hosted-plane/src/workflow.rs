@@ -16,13 +16,14 @@
 #![forbid(unsafe_code)]
 
 use crate::agent_plane::{BudgetError, BudgetLedger};
-use crate::atlas::{HostedAtlas, LeaseTable, workspace_path};
+use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::json::JsonValue;
 use crate::secrets::SecretsVault;
 use crate::witness::{
-    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, settle_journal,
+    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, now_ms,
+    settle_journal,
 };
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -919,11 +920,7 @@ impl WorkspaceProjection {
                 (&edit.path, &edit.post_digest, edit.cost, Ok(Some(edit)))
             }
         };
-        if self
-            .active_leases
-            .get(path)
-            .is_none_or(|l| l.holder != agent)
-        {
+        if !self.active_leases.is_holder(agent, path, now_ms()) {
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
                 "a current lease is required to disclose this edit",
@@ -1677,13 +1674,78 @@ pub fn workspace_lease_acquire<'a>(
     agent: &str,
     rel_path: &str,
     reason: &str,
+    ttl_ms: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
     acquire_in(
         &mut WorkspaceWriter::new(profile.into(), workspace_root),
         agent,
         rel_path,
         reason,
+        ttl_ms,
     )
+}
+
+/// The refusal of a change to `path`, which this lease of somebody else covers.
+pub(crate) fn lease_conflict(path: &str, lease: &Lease) -> WorkflowError {
+    WorkflowError::new(
+        "LEASE_CONFLICT",
+        format!(
+            "path `{path}` is currently leased by `{}` ({} on `{}`)",
+            lease.holder, lease.lease_id, lease.path
+        ),
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(path)),
+            ("leased_path", JsonValue::str_val(&lease.path)),
+            ("holder", JsonValue::str_val(&lease.holder)),
+            ("lease_id", JsonValue::str_val(&lease.lease_id)),
+            ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+            ("expires_at_ms", lease.end_json()),
+            ("advisory_only", JsonValue::Bool(true)),
+        ]),
+    )
+}
+
+fn end_of_lease(now: u64, ttl_ms: Option<u64>) -> Result<u64, WorkflowError> {
+    lease_end(now, ttl_ms)
+        .map_err(|why| WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
+}
+
+/// The caller's own live lease on exactly this path.
+fn own_lease<'l>(
+    leases: &'l LeaseTable,
+    agent: &str,
+    path: &str,
+    now: u64,
+) -> Result<&'l Lease, WorkflowError> {
+    let last = leases.on(path);
+    let Some(existing) = last.filter(|lease| lease.is_live(now)) else {
+        return Err(WorkflowError::new(
+            "LEASE_NOT_HELD",
+            match last {
+                Some(_) => format!("the lease on `{path}` ended by itself"),
+                None => format!("no active lease on `{path}`"),
+            },
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(path)),
+                ("ended_at_ms", last.map_or(JsonValue::Null, Lease::end_json)),
+            ]),
+        ));
+    };
+    if existing.holder != agent {
+        return Err(WorkflowError::new(
+            "LEASE_HOLDER_MISMATCH",
+            format!(
+                "agent `{agent}` cannot release or renew lease `{}` held by `{}`",
+                existing.lease_id, existing.holder
+            ),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(path)),
+                ("holder", JsonValue::str_val(&existing.holder)),
+                ("lease_id", JsonValue::str_val(&existing.lease_id)),
+            ]),
+        ));
+    }
+    Ok(existing)
 }
 
 fn acquire_in(
@@ -1691,8 +1753,11 @@ fn acquire_in(
     agent: &str,
     rel_path: &str,
     reason: &str,
+    ttl_ms: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
+    let now = now_ms();
+    let expires_at_ms = JsonValue::Int(end_of_lease(now, ttl_ms)? as i64);
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
     let (jail, witness, ..) = writer.stores()?;
@@ -1717,22 +1782,23 @@ fn acquire_in(
             .map_err(WorkflowError::from_plane)?;
     }
 
-    if let Some(existing) = proj.active_leases.get(&norm_path) {
-        if existing.holder == agent {
-            let digest = writer.cut_digest()?;
-            return Ok(ok_envelope(
-                "COOPERATIVE_GATE",
-                JsonValue::obj(vec![
-                    ("path", JsonValue::str_val(&norm_path)),
-                    ("lease_id", JsonValue::str_val(&existing.lease_id)),
-                    ("holder", JsonValue::str_val(&existing.holder)),
-                    ("fence_token", JsonValue::Int(existing.fence_token as i64)),
-                    ("reentrant", JsonValue::Bool(true)),
-                    ("advisory_only", JsonValue::Bool(true)),
-                    ("atlas_cut_digest", JsonValue::str_val(digest)),
-                ]),
-            ));
-        }
+    if let Ok(existing) = own_lease(&proj.active_leases, agent, &norm_path, now) {
+        let digest = writer.cut_digest()?;
+        return Ok(ok_envelope(
+            "COOPERATIVE_GATE",
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&existing.lease_id)),
+                ("holder", JsonValue::str_val(&existing.holder)),
+                ("fence_token", JsonValue::Int(existing.fence_token as i64)),
+                ("expires_at_ms", existing.end_json()),
+                ("reentrant", JsonValue::Bool(true)),
+                ("advisory_only", JsonValue::Bool(true)),
+                ("atlas_cut_digest", JsonValue::str_val(digest)),
+            ]),
+        ));
+    }
+    if let Some(existing) = proj.active_leases.in_the_way(agent, &norm_path, now) {
         let conflict_op = format!("op-lease-conflict-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -1741,6 +1807,7 @@ fn acquire_in(
                 WitnessKind::LeaseConflict,
                 JsonValue::obj(vec![
                     ("path", JsonValue::str_val(&norm_path)),
+                    ("leased_path", JsonValue::str_val(&existing.path)),
                     ("holder", JsonValue::str_val(&existing.holder)),
                     ("lease_id", JsonValue::str_val(&existing.lease_id)),
                     ("fence_token", JsonValue::Int(existing.fence_token as i64)),
@@ -1748,22 +1815,15 @@ fn acquire_in(
             )
             .map_err(WorkflowError::from_plane)?;
         writer.cut_digest()?;
-        return Err(WorkflowError::new(
-            "LEASE_CONFLICT",
-            format!(
-                "path `{norm_path}` is currently leased by `{}` ({})",
-                existing.holder, existing.lease_id
-            ),
-            JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&norm_path)),
-                ("holder", JsonValue::str_val(&existing.holder)),
-                ("lease_id", JsonValue::str_val(&existing.lease_id)),
-                ("fence_token", JsonValue::Int(existing.fence_token as i64)),
-                ("advisory_only", JsonValue::Bool(true)),
-            ]),
-        ));
+        return Err(lease_conflict(&norm_path, existing));
     }
 
+    for ended in proj.active_leases.expirations(&norm_path, now) {
+        let op_id = format!("op-lease-end-{}", witness.head_seq() + 1);
+        witness
+            .append(&op_id, "hosted-plane", WitnessKind::SessionEvent, ended)
+            .map_err(WorkflowError::from_plane)?;
+    }
     let numbers = proj.active_leases.next_numbers();
     let (lease_id, fence_token) = numbers.map_err(WorkflowError::from_plane)?;
     let op_id = format!("op-lease-acq-{}", witness.head_seq() + 1);
@@ -1788,6 +1848,7 @@ fn acquire_in(
                 ("path", JsonValue::str_val(&norm_path)),
                 ("lease_id", JsonValue::str_val(&lease_id)),
                 ("fence_token", JsonValue::Int(fence_token as i64)),
+                ("expires_at_ms", expires_at_ms.clone()),
                 ("reason", JsonValue::str_val(reason)),
             ]),
         )
@@ -1819,6 +1880,7 @@ fn acquire_in(
             ("lease_id", JsonValue::str_val(&lease_id)),
             ("holder", JsonValue::str_val(agent)),
             ("fence_token", JsonValue::Int(fence_token as i64)),
+            ("expires_at_ms", expires_at_ms),
             ("reentrant", JsonValue::Bool(false)),
             ("advisory_only", JsonValue::Bool(true)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
@@ -1854,27 +1916,7 @@ fn release_in(
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
-    let Some(existing) = proj.active_leases.get(&norm_path) else {
-        return Err(WorkflowError::new(
-            "LEASE_NOT_HELD",
-            format!("no active lease on `{norm_path}`"),
-            JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
-        ));
-    };
-    if existing.holder != agent {
-        return Err(WorkflowError::new(
-            "LEASE_HOLDER_MISMATCH",
-            format!(
-                "agent `{agent}` cannot release lease `{}` held by `{}`",
-                existing.lease_id, existing.holder
-            ),
-            JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&norm_path)),
-                ("holder", JsonValue::str_val(&existing.holder)),
-                ("lease_id", JsonValue::str_val(&existing.lease_id)),
-            ]),
-        ));
-    }
+    let existing = own_lease(&proj.active_leases, agent, &norm_path, now_ms())?;
 
     let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
     let rec = witness
@@ -1903,7 +1945,49 @@ fn release_in(
     ))
 }
 
-/// List all active advisory leases replayed from verified `HostedWitness`.
+/// Move the end of the caller's own lease. It keeps its fence token.
+pub fn workspace_lease_renew<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    ttl_ms: Option<u64>,
+) -> Result<JsonValue, WorkflowError> {
+    validate_agent_name(agent)?;
+    let now = now_ms();
+    let until = end_of_lease(now, ttl_ms)?;
+    let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
+    let ws = WorkspaceJail::open(workspace_root)?;
+    let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let (jail, witness, ..) = writer.stores()?;
+    ensure_disjoint_roots(jail, &ws)?;
+    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    proj.require_initialized(&ws)?;
+    let renewal = own_lease(&proj.active_leases, agent, &norm_path, now)?.renewal(until);
+    let op_id = format!("op-lease-renew-{}", witness.head_seq() + 1);
+    let rec = witness
+        .append(&op_id, agent, WitnessKind::SessionEvent, renewal)
+        .map_err(WorkflowError::from_plane)?;
+    let leases = &mut proj.active_leases;
+    leases.apply(&rec).map_err(WorkflowError::from_plane)?;
+    let lease = own_lease(leases, agent, &norm_path, now)?;
+    let digest = writer.cut_digest()?;
+    Ok(ok_envelope(
+        "COOPERATIVE_GATE",
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(&norm_path)),
+            ("lease_id", JsonValue::str_val(&lease.lease_id)),
+            ("holder", JsonValue::str_val(agent)),
+            ("fence_token", JsonValue::Int(lease.fence_token as i64)),
+            ("expires_at_ms", lease.end_json()),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("witness_seq", JsonValue::Int(rec.seq as i64)),
+            ("atlas_cut_digest", JsonValue::str_val(digest)),
+        ]),
+    ))
+}
+
+/// List the advisory leases that are held now, from the verified `HostedWitness`.
 pub fn workspace_lease_list<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
 ) -> Result<JsonValue, WorkflowError> {
@@ -1911,13 +1995,14 @@ pub fn workspace_lease_list<'a>(
     let proj = WorkspaceProjection::replay(&records)?;
     let leases: Vec<JsonValue> = proj
         .active_leases
-        .values()
+        .live(now_ms())
         .map(|l| {
             JsonValue::obj(vec![
                 ("path", JsonValue::str_val(&l.path)),
                 ("lease_id", JsonValue::str_val(&l.lease_id)),
                 ("holder", JsonValue::str_val(&l.holder)),
                 ("fence_token", JsonValue::Int(l.fence_token as i64)),
+                ("expires_at_ms", l.end_json()),
                 ("reason", JsonValue::str_val(&l.reason)),
                 ("acquired_seq", JsonValue::Int(l.acquired_seq as i64)),
             ])
@@ -2344,11 +2429,7 @@ fn edit_in_scoped(
             && let Some(k) = &key
             && let Some(EditDecision::Unresolved { op_id, path, .. }) = proj.edit_decisions.get(k)
         {
-            if proj
-                .active_leases
-                .get(path)
-                .is_none_or(|l| l.holder != agent)
-            {
+            if !proj.active_leases.is_holder(agent, path, now_ms()) {
                 return Err(WorkflowError::new(
                     "LEASE_REQUIRED",
                     "a current lease is required to disclose this edit",
@@ -2369,22 +2450,9 @@ fn edit_in_scoped(
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.
-    let lease = match proj.active_leases.get(&norm_path) {
+    let lease = match proj.active_leases.covering(&norm_path, now_ms()) {
         Some(active) if active.holder == agent => active.clone(),
-        Some(active) => {
-            return Err(WorkflowError::new(
-                "LEASE_CONFLICT",
-                format!(
-                    "cannot edit `{norm_path}`: lease held by `{}` ({})",
-                    active.holder, active.lease_id
-                ),
-                JsonValue::obj(vec![
-                    ("path", JsonValue::str_val(&norm_path)),
-                    ("holder", JsonValue::str_val(&active.holder)),
-                    ("lease_id", JsonValue::str_val(&active.lease_id)),
-                ]),
-            ));
-        }
+        Some(active) => return Err(lease_conflict(&norm_path, active)),
         None => {
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
@@ -3220,7 +3288,14 @@ pub(crate) fn live_swarm(
                 ));
             }
         };
-        if !available || proj.active_leases.contains_key(path) {
+        // No agent has the empty name, so every lease is somebody else's.
+        let leases = &proj.active_leases;
+        let leased = if dir {
+            leases.covering(path, now_ms())
+        } else {
+            leases.in_the_way("", path, now_ms())
+        };
+        if !available || leased.is_some() {
             return Err(WorkflowError::new(
                 "LEASE_CONFLICT",
                 "swarm path unavailable",
@@ -3298,8 +3373,8 @@ fn swarm_steps(
                 WorkflowError::new("INVARIANT_VIOLATION", "missing fence", JsonValue::Null)
             })
     };
-    let first = token(acquire_in(writer, &agents[0], shared, "swarm-handoff-1")?)?;
-    if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend"), Err(e) if e.code == "LEASE_CONFLICT")
+    let first = token(acquire_in(writer, &agents[0], shared, "swarm-handoff-1", None)?)?;
+    if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend", None), Err(e) if e.code == "LEASE_CONFLICT")
     {
         return Err(WorkflowError::new(
             "INVARIANT_VIOLATION",
@@ -3317,7 +3392,7 @@ fn swarm_steps(
         shared,
         format!("swarm={run_id} step=1 holder={}\n", agents[0]),
     )?;
-    let second = token(acquire_in(writer, &agents[1], shared, "swarm-handoff-2")?)?;
+    let second = token(acquire_in(writer, &agents[1], shared, "swarm-handoff-2", None)?)?;
     if second <= first {
         return Err(WorkflowError::new(
             "INVARIANT_VIOLATION",
@@ -3332,7 +3407,7 @@ fn swarm_steps(
         format!("swarm={run_id} step=2 holder={}\n", agents[1]),
     )?;
     for (name, path) in agents.iter().zip(&files[1..]) {
-        acquire_in(writer, name, path, "swarm-worker")?;
+        acquire_in(writer, name, path, "swarm-worker", None)?;
         edit(
             writer,
             name,
@@ -3378,7 +3453,7 @@ pub fn workspace_situation<'a>(
         .collect();
     let active_leases: Vec<JsonValue> = proj
         .active_leases
-        .values()
+        .live(now_ms())
         .map(|l| {
             JsonValue::obj(vec![
                 ("path", JsonValue::str_val(&l.path)),
@@ -3599,6 +3674,7 @@ pub fn workspace_swarm_run(
         &agents[0],
         shared_path,
         "initial shared edit",
+        None,
     )?;
     let fence_1 = l1
         .get("data")
@@ -3607,7 +3683,7 @@ pub fn workspace_swarm_run(
         .unwrap_or(0);
 
     let lease_conflict_detected = matches!(
-        workspace_lease_acquire(profile_root, workspace_root, &agents[1], shared_path, "contend"),
+        workspace_lease_acquire(profile_root, workspace_root, &agents[1], shared_path, "contend", None),
         Err(ref e) if e.code == "LEASE_CONFLICT"
     );
 
@@ -3673,6 +3749,7 @@ pub fn workspace_swarm_run(
         &agents[1],
         shared_path,
         "handoff edit",
+        None,
     )?;
     let fence_2 = l2
         .get("data")
@@ -3693,7 +3770,7 @@ pub fn workspace_swarm_run(
     // Every agent performs a real leased edit on its own workspace file.
     for (idx, agent) in agents.iter().enumerate() {
         let rel = format!("agents/{agent}.txt");
-        workspace_lease_acquire(profile_root, workspace_root, agent, &rel, "agent slice")?;
+        workspace_lease_acquire(profile_root, workspace_root, agent, &rel, "agent slice", None)?;
         let body = format!("principal={agent}\nslot={}\nstatus=completed\n", idx + 1);
         workspace_edit(
             profile,
