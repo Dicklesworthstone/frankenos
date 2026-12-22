@@ -26,10 +26,12 @@ use crate::witness::{
     settle_journal,
 };
 use depotd::{Depot, ObjectKind, blake3_hex};
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::thread;
@@ -1053,6 +1055,66 @@ pub struct WorkspaceProfile<'a> {
     pub(crate) vault: Option<&'a SecretsVault>,
     // Set by a caller that already holds this profile's lock.
     pub(crate) held: Option<&'a WorkspaceLock>,
+    pub(crate) live: Option<&'a LiveStores<'a>>,
+}
+
+/// The stores of a running server, lent to one call. Opening them again would
+/// read the whole log each time (`fos-zckc7.13`). The server holds the lock and
+/// has read what others wrote.
+pub(crate) struct LiveStores<'a> {
+    witness: RefCell<&'a mut HostedWitness>,
+    depot: RefCell<&'a mut Depot>,
+    atlas: RefCell<&'a mut HostedAtlas>,
+    /// Why they take no change now. They can still be read.
+    refused: Option<PlaneError>,
+}
+
+impl<'a> LiveStores<'a> {
+    pub(crate) fn lend(
+        witness: &'a mut HostedWitness,
+        depot: &'a mut Depot,
+        atlas: &'a mut HostedAtlas,
+        refused: Option<PlaneError>,
+    ) -> Self {
+        Self {
+            witness: RefCell::new(witness),
+            depot: RefCell::new(depot),
+            atlas: RefCell::new(atlas),
+            refused,
+        }
+    }
+}
+
+/// What a call works on: its own, or the server's.
+enum Store<'a, T> {
+    Own(Box<T>),
+    Lent(RefMut<'a, &'a mut T>),
+}
+
+impl<T> Store<'_, T> {
+    fn own(it: T) -> Self {
+        Self::Own(Box::new(it))
+    }
+}
+
+impl<T> Deref for Store<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Own(it) => it,
+            Self::Lent(it) => it,
+        }
+    }
+}
+
+impl<T> DerefMut for Store<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            Self::Own(it) => it,
+            Self::Lent(it) => it,
+        }
+    }
 }
 
 /// A path names the profile without its live broker.
@@ -1068,6 +1130,7 @@ impl<'a> WorkspaceProfile<'a> {
             root,
             vault: None,
             held: None,
+            live: None,
         }
     }
 
@@ -1199,13 +1262,26 @@ pub(crate) fn lock_server(jail: &ProfileJail) -> Result<WorkspaceLock, PlaneErro
 }
 
 // Without a lock of its own when the caller holds it.
-type ProfileStores = (ProfileJail, HostedWitness, Depot, Option<WorkspaceLock>);
+type ProfileStores<'a> = (
+    ProfileJail,
+    Store<'a, HostedWitness>,
+    Store<'a, Depot>,
+    Option<WorkspaceLock>,
+);
 
-fn open_profile_stores(profile: WorkspaceProfile<'_>) -> Result<ProfileStores, WorkflowError> {
+fn open_profile_stores(profile: WorkspaceProfile<'_>) -> Result<ProfileStores<'_>, WorkflowError> {
     let jail = ProfileJail::open(profile.root).map_err(WorkflowError::from_plane)?;
+    if let Some(live) = profile.live {
+        if let Some(refused) = &live.refused {
+            return Err(WorkflowError::from_plane(refused.clone()));
+        }
+        let witness = Store::Lent(live.witness.borrow_mut());
+        let depot = Store::Lent(live.depot.borrow_mut());
+        return Ok((jail, witness, depot, None));
+    }
     let guard = profile.guard(&jail)?;
     let (witness, depot) = open_stores_for_change(&jail).map_err(WorkflowError::from_plane)?;
-    Ok((jail, witness, depot, guard))
+    Ok((jail, Store::own(witness), Store::own(depot), guard))
 }
 
 fn open_stores_for_change(jail: &ProfileJail) -> Result<(HostedWitness, Depot), PlaneError> {
@@ -1269,60 +1345,116 @@ pub(crate) fn open_depot(
 
 /// The records for a command that changes nothing. It holds the profile lock, so
 /// that no record it reports can be cut a moment later.
-fn read_profile<'a>(
-    profile: WorkspaceProfile<'a>,
-) -> Result<(ProfileJail, Vec<WitnessRecord>, Option<WorkspaceLock>), WorkflowError> {
+fn read_profile(
+    profile: WorkspaceProfile<'_>,
+) -> Result<(ProfileJail, Records<'_>, Option<WorkspaceLock>), WorkflowError> {
     let jail = ProfileJail::open(profile.root).map_err(WorkflowError::from_plane)?;
     let guard = profile.guard(&jail)?;
-    let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
-        .map_err(WorkflowError::from_plane)?;
+    let records = read_records(profile, &jail)?;
     Ok((jail, records, guard))
 }
 
-/// The view for a command that changes nothing. A full disk may refuse to save it.
-fn read_atlas(jail: &ProfileJail, records: &[WitnessRecord]) -> Result<HostedAtlas, WorkflowError> {
-    let atlas = HostedAtlas::rebuild_from_records(records).map_err(WorkflowError::from_plane)?;
-    match atlas.persist(jail, ATLAS_FILE) {
-        Ok(()) | Err(PlaneError::Io(_)) => Ok(atlas),
-        Err(e) => Err(WorkflowError::from_plane(e)),
+/// The records of a log, read for this call or lent by the server.
+enum Records<'a> {
+    Read(Vec<WitnessRecord>),
+    Lent(Ref<'a, [WitnessRecord]>),
+}
+
+impl Deref for Records<'_> {
+    type Target = [WitnessRecord];
+
+    fn deref(&self) -> &[WitnessRecord] {
+        match self {
+            Self::Read(records) => records,
+            Self::Lent(records) => records,
+        }
     }
 }
 
-/// The view after a change, which is in the log by now.
-fn rebuild_and_persist_atlas(jail: &ProfileJail) -> Result<HostedAtlas, WorkflowError> {
-    let records = HostedWitness::verify_and_read_all(jail, WITNESS_FILE)
-        .map_err(WorkflowError::from_plane)?;
-    let atlas = HostedAtlas::rebuild_from_records(&records).map_err(WorkflowError::from_plane)?;
-    atlas.persist(jail, ATLAS_FILE).map_err(|e| {
+fn read_records<'a>(
+    profile: WorkspaceProfile<'a>,
+    jail: &ProfileJail,
+) -> Result<Records<'a>, WorkflowError> {
+    if let Some(live) = profile.live {
+        let records = Ref::map(live.witness.borrow(), |log| log.records());
+        return Ok(Records::Lent(records));
+    }
+    HostedWitness::verify_and_read_all(jail, WITNESS_FILE)
+        .map(Records::Read)
+        .map_err(WorkflowError::from_plane)
+}
+
+/// The view of these records, which are all that the log has.
+fn view_of<'a>(
+    profile: WorkspaceProfile<'a>,
+    records: &[WitnessRecord],
+) -> Result<Store<'a, HostedAtlas>, PlaneError> {
+    let Some(live) = profile.live else {
+        return HostedAtlas::rebuild_from_records(records).map(Store::own);
+    };
+    let mut atlas = live.atlas.borrow_mut();
+    for rec in records.iter().skip(atlas.applied_seq as usize) {
+        atlas.apply(rec)?;
+    }
+    Ok(Store::Lent(atlas))
+}
+
+/// The view for a command that changes nothing. A command without a server also
+/// saves it, which a full disk may refuse.
+fn read_atlas<'a>(
+    profile: WorkspaceProfile<'a>,
+    jail: &ProfileJail,
+    records: &[WitnessRecord],
+) -> Result<Store<'a, HostedAtlas>, WorkflowError> {
+    let atlas = view_of(profile, records).map_err(WorkflowError::from_plane)?;
+    if let Store::Own(own) = &atlas
+        && let Err(e) = own.persist(jail, ATLAS_FILE)
+        && !matches!(e, PlaneError::Io(_))
+    {
+        return Err(WorkflowError::from_plane(e));
+    }
+    Ok(atlas)
+}
+
+/// The view after a change, which is in the log by now. A command without a
+/// server also saves it. A server does that when it stops.
+fn view_after_change<'a>(
+    profile: WorkspaceProfile<'a>,
+    jail: &ProfileJail,
+    witness: &HostedWitness,
+) -> Result<Store<'a, HostedAtlas>, WorkflowError> {
+    let recorded = |e: PlaneError| {
         WorkflowError::from_plane(PlaneError::RecordedOnly {
-            seq: atlas.applied_seq,
+            seq: witness.head_seq(),
             reason: e.to_string(),
         })
-    })?;
+    };
+    let atlas = view_of(profile, witness.records()).map_err(recorded)?;
+    if let Store::Own(own) = &atlas {
+        own.persist(jail, ATLAS_FILE).map_err(recorded)?;
+    }
     Ok(atlas)
 }
 
 // A swarm is one writer. Reopening the stores between steps would release the
 // profile lock, let another edit into the undo interval and repeatedly scan the
 // whole journal. Single commands still open only after validating their input.
-struct WorkspaceWriter<'a> {
+struct WorkspaceWriter<'r, 'a> {
     profile: WorkspaceProfile<'a>,
-    workspace_root: &'a Path,
-    stores: Option<ProfileStores>,
-    batch_atlas: Option<HostedAtlas>,
+    workspace_root: &'r Path,
+    stores: Option<ProfileStores<'a>>,
 }
 
-impl<'a> WorkspaceWriter<'a> {
-    fn new(profile: WorkspaceProfile<'a>, workspace_root: &'a Path) -> Self {
+impl<'r, 'a> WorkspaceWriter<'r, 'a> {
+    fn new(profile: WorkspaceProfile<'a>, workspace_root: &'r Path) -> Self {
         Self {
             profile,
             workspace_root,
             stores: None,
-            batch_atlas: None,
         }
     }
 
-    fn stores(&mut self) -> Result<&mut ProfileStores, WorkflowError> {
+    fn stores(&mut self) -> Result<&mut ProfileStores<'a>, WorkflowError> {
         Ok(match &mut self.stores {
             Some(stores) => stores,
             slot @ None => slot.insert(open_profile_stores(self.profile)?),
@@ -1337,15 +1469,7 @@ impl<'a> WorkspaceWriter<'a> {
                 JsonValue::Null,
             ));
         };
-        // The bus publishes the final view on reload. Intermediate swarm
-        // replies are private, but must still describe the exact Witness cut.
-        if let Some(atlas) = &mut self.batch_atlas {
-            for event in &witness.records()[atlas.applied_seq as usize..] {
-                atlas.apply(event).map_err(WorkflowError::from_plane)?;
-            }
-            return Ok(atlas.cut_digest());
-        }
-        Ok(rebuild_and_persist_atlas(jail)?.cut_digest())
+        Ok(view_after_change(self.profile, jail, witness)?.cut_digest())
     }
 }
 
@@ -1490,7 +1614,8 @@ pub fn workspace_init(
     let ws = WorkspaceJail::open(workspace_root)?;
     let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
         .map_err(budget_err)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile_root.into())?;
+    let profile = WorkspaceProfile::offline(profile_root);
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     if proj.initialized {
@@ -1538,7 +1663,7 @@ pub fn workspace_init(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let atlas = view_after_change(profile, &jail, &witness)?;
     let confinement = probe_host_confinement(&ProbeOverrides {
         participating_tools: true,
         broker_active: false,
@@ -1578,7 +1703,7 @@ pub fn workspace_budget_carve<'a>(
 }
 
 fn carve_in(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
     amount: u64,
     cleanup_reserve: u64,
@@ -1749,7 +1874,7 @@ fn own_lease<'l>(
 }
 
 fn acquire_in(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
     rel_path: &str,
     reason: &str,
@@ -1904,7 +2029,7 @@ pub fn workspace_lease_release<'a>(
 }
 
 fn release_in(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
     rel_path: &str,
 ) -> Result<JsonValue, WorkflowError> {
@@ -2105,8 +2230,7 @@ pub fn workspace_edit_status_scoped<'a>(
         return Err(edit_unknown(None));
     };
     let _guard = profile.guard(&jail)?;
-    let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
-        .map_err(WorkflowError::from_plane)?;
+    let records = read_records(profile, &jail)?;
     let proj = WorkspaceProjection::replay(&records)?;
     proj.require_initialized(&ws)?;
     let ws_id = proj.workspace_root.as_deref().unwrap_or("");
@@ -2123,7 +2247,7 @@ pub fn workspace_edit_status_scoped<'a>(
     let edit = proj
         .lookup_edit(agent, &commitment, None)?
         .ok_or_else(|| edit_unknown(None))?;
-    let atlas = HostedAtlas::rebuild_from_records(&records).map_err(WorkflowError::from_plane)?;
+    let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     Ok(edit_receipt(edit, &atlas))
 }
 
@@ -2342,27 +2466,8 @@ pub fn workspace_edit_scoped(
     )
 }
 
-fn edit_in(
-    writer: &mut WorkspaceWriter<'_>,
-    agent: &str,
-    rel_path: &str,
-    new_bytes: &[u8],
-    cost: u64,
-    idempotency_key: Option<&str>,
-) -> Result<JsonValue, WorkflowError> {
-    edit_in_scoped(
-        writer,
-        agent,
-        rel_path,
-        new_bytes,
-        cost,
-        idempotency_key,
-        EditKeyScope::default_live(),
-    )
-}
-
 fn edit_in_scoped(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
     rel_path: &str,
     new_bytes: &[u8],
@@ -2444,8 +2549,7 @@ fn edit_in_scoped(
         && let Some(key) = &key
         && let Some(edit) = proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)))?
     {
-        let atlas = HostedAtlas::rebuild_from_records(witness.records())
-            .map_err(WorkflowError::from_plane)?;
+        let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
         return Ok(edit_receipt(edit, &atlas));
     }
 
@@ -2696,7 +2800,7 @@ pub fn workspace_undo<'a>(
 }
 
 fn undo_in(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     actor: &str,
     filter_agent: Option<&str>,
     to_seq: Option<u64>,
@@ -3178,6 +3282,7 @@ pub(crate) fn swarm_receipt(
 
 /// The caller saves run_id before submission. Transport op_id changes across
 /// connections and cannot be used to tell a retry from an independent run.
+/// Only a server calls this, and it holds the profile lock.
 pub(crate) fn live_swarm(
     profile: WorkspaceProfile<'_>,
     workspace_root: &Path,
@@ -3235,10 +3340,8 @@ pub(crate) fn live_swarm(
     ]);
     let ws = WorkspaceJail::open(workspace_root)?;
     let jail = ProfileJail::open_existing(profile.root).map_err(WorkflowError::from_plane)?;
-    let guard = profile.guard(&jail)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let records = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE)
-        .map_err(WorkflowError::from_plane)?;
+    let records = read_records(profile, &jail)?;
     let mut proj = WorkspaceProjection::replay(&records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
@@ -3303,7 +3406,9 @@ pub(crate) fn live_swarm(
             ));
         }
     }
-    let (mut witness, depot) = open_stores_for_change(&jail).map_err(WorkflowError::from_plane)?;
+    drop(records);
+    let mut writer = WorkspaceWriter::new(profile, workspace_root);
+    let (_, witness, ..) = writer.stores()?;
     let before = witness.head_seq();
     let op_id = format!("op-swarm-{run_id}-{}", before + 1);
     let intent = witness
@@ -3318,13 +3423,9 @@ pub(crate) fn live_swarm(
             ]),
         )
         .map_err(|_| swarm_unknown(None, 0))?;
-    let mut writer = WorkspaceWriter {
-        profile,
-        workspace_root,
-        stores: Some((jail, witness, depot, guard)),
-        batch_atlas: Some(HostedAtlas::empty()),
-    };
-    let result = swarm_steps(&mut writer, run_id, &names, &files, budget as u64).and_then(|()| {
+    let epoch = proj.idempotency_epoch;
+    let steps = swarm_steps(&mut writer, run_id, &names, &files, budget as u64, epoch);
+    let result = steps.and_then(|()| {
         if undo {
             undo_in(&mut writer, actor, None, Some(before), false)?;
         }
@@ -3353,11 +3454,12 @@ pub(crate) fn live_swarm(
 }
 
 fn swarm_steps(
-    writer: &mut WorkspaceWriter<'_>,
+    writer: &mut WorkspaceWriter<'_, '_>,
     run_id: &str,
     agents: &[String],
     files: &[String],
     budget: u64,
+    epoch: u64,
 ) -> Result<(), WorkflowError> {
     for name in agents {
         carve_in(writer, name, budget, 1, 1)?;
@@ -3382,8 +3484,12 @@ fn swarm_steps(
             JsonValue::Null,
         ));
     }
-    let edit = |writer: &mut WorkspaceWriter<'_>, name: &str, path: &str, content: String| {
-        edit_in(writer, name, path, content.as_bytes(), 1, None)?;
+    let edit = |writer: &mut WorkspaceWriter<'_, '_>, name: &str, path: &str, content: String| {
+        let scope = EditKeyScope {
+            epoch,
+            ..EditKeyScope::default_live()
+        };
+        edit_in_scoped(writer, name, path, content.as_bytes(), 1, None, scope)?;
         release_in(writer, name, path)
     };
     edit(
@@ -3425,11 +3531,12 @@ pub fn workspace_situation<'a>(
     workspace_root: &Path,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, records, _guard) = read_profile(profile.into())?;
+    let profile = profile.into();
+    let (jail, records, _guard) = read_profile(profile)?;
     let proj = WorkspaceProjection::replay(&records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
-    let atlas = read_atlas(&jail, &records)?;
+    let atlas = read_atlas(profile, &jail, &records)?;
     let (tree_digest, file_count) = ws.tree_digest()?;
     let confinement = probe_host_confinement(&ProbeOverrides {
         participating_tools: true,
@@ -3546,11 +3653,14 @@ pub(crate) fn query_workspace_records<'a>(
     path_substr: Option<&str>,
     reset_view: bool,
 ) -> Result<JsonValue, WorkflowError> {
-    let (jail, records, _guard) = read_profile(profile.into())?;
+    let mut profile = profile.into();
+    let (jail, records, _guard) = read_profile(profile)?;
     if reset_view {
         HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
+        // Not the server's view, but one from nothing, which is also saved.
+        profile.live = None;
     }
-    let atlas = read_atlas(&jail, &records)?;
+    let atlas = read_atlas(profile, &jail, &records)?;
     let matches: Vec<JsonValue> = records
         .iter()
         .filter(|rec| {
@@ -3917,7 +4027,8 @@ pub fn workspace_fork<'a>(
     validate_branch_name(branch)?;
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile.into())?;
+    let profile = profile.into();
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -3993,7 +4104,7 @@ pub fn workspace_fork<'a>(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let atlas = view_after_change(profile, &jail, &witness)?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -4081,7 +4192,7 @@ pub fn workspace_fork_edit(
                 ]),
             )
             .map_err(WorkflowError::from_plane)?;
-        let _ = rebuild_and_persist_atlas(&jail)?;
+        let _ = view_after_change(profile, &jail, &witness)?;
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
             format!("refused writing protected material into fork `{branch}:{norm_path}`"),
@@ -4156,7 +4267,7 @@ pub fn workspace_fork_edit(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let atlas = view_after_change(profile, &jail, &witness)?;
     let (branch_tree_digest, _) = fork_jail.tree_digest()?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
@@ -4724,7 +4835,7 @@ pub fn workspace_promote(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let atlas = view_after_change(profile, &jail, &witness)?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -4749,7 +4860,8 @@ pub fn workspace_discard<'a>(
     validate_branch_name(branch)?;
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile.into())?;
+    let profile = profile.into();
+    let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
@@ -4811,7 +4923,7 @@ pub fn workspace_discard<'a>(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
-    let atlas = rebuild_and_persist_atlas(&jail)?;
+    let atlas = view_after_change(profile, &jail, &witness)?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![

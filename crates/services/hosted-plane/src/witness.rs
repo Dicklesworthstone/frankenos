@@ -1854,6 +1854,8 @@ impl HostedWitness {
         let Some(body) = text.strip_suffix('\n') else {
             return Ok(Vec::new());
         };
+        #[cfg(test)]
+        settle_tests::WHOLE_READS.set(settle_tests::WHOLE_READS.get() + 1);
         let mut records = Vec::new();
         let mut expected_seq = 1u64;
         let mut expected_prev = GENESIS_HASH.to_string();
@@ -2332,6 +2334,8 @@ pub(crate) mod settle_tests {
 
     thread_local! {
         static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
+        /// How often this thread checked all lines of a log that has any.
+        pub(crate) static WHOLE_READS: Cell<u64> = const { Cell::new(0) };
         /// What `now_ms` answers in this thread, in place of the real time.
         pub(crate) static CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
     }

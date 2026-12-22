@@ -37,7 +37,7 @@ use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, keep_cut, now_ms,
 };
 use crate::workflow::{
-    EditKeyScope, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
+    EditKeyScope, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
     WorkspaceProjection, depot_not_writable, lease_conflict, live_swarm, lock_server, lock_stores,
     open_depot, query_workspace_records, record_cut, swarm_receipt, wait_for_stores,
     workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
@@ -162,7 +162,7 @@ pub struct HostedState {
     services: BTreeMap<String, LiveService>,
     revoked_service_tokens: BTreeSet<String>,
     next_service_region_id: u64,
-    /// What the log says about approvals. Only `record_and_apply` changes it.
+    /// What the log says about approvals. Only its records change it.
     approvals: ApprovalBroker,
     vault: SecretsVault,
     config: ConfigTransactor,
@@ -313,12 +313,15 @@ impl HostedState {
     /// Catch up with other processes. The caller holds the profile lock, so the
     /// answer stays true until the request is finished.
     fn refresh(&mut self) -> Result<(), PlaneError> {
-        // The view can also miss a record that was appended here.
-        if self.witness.must_reload()? || self.atlas.applied_seq != self.witness.head_seq() {
+        // Records that were appended here are only taken in. When one does not fit,
+        // reading everything again says what is wrong.
+        if self.witness.must_reload()? || self.catch_up().is_err() {
             self.reload_log()?;
         } else if self.view_unsaved.is_some() {
             let _ = self.save_view();
         }
+        // A workspace call can have registered sessions.
+        self.advance_counters();
         // Only this server writes to these two, and it told nobody that a line
         // is recorded whose end it could not settle. So that line can go.
         self.vault.witness_mut().settle();
@@ -329,6 +332,18 @@ impl HostedState {
         }
         // A cut that the disk refuses to record now is kept for the next request.
         let _ = self.record_cuts();
+        Ok(())
+    }
+
+    /// Take in the records that the view and the approvals have not seen yet.
+    fn catch_up(&mut self) -> Result<(), PlaneError> {
+        let new = |seen: u64| self.witness.records().iter().skip(seen as usize);
+        for rec in new(self.atlas.applied_seq) {
+            self.atlas.apply(rec)?;
+        }
+        for rec in new(self.approvals.applied_seq()) {
+            self.approvals.apply(rec)?;
+        }
         Ok(())
     }
 
@@ -368,8 +383,8 @@ impl HostedState {
             // An earlier try whose outcome was unknown can be in the log.
             let op_id = self.cuts[at].op_id();
             if !self.witness.records().iter().any(|r| r.op_id == op_id) {
-                let rec = record_cut(&mut self.witness, &self.cuts[at])?;
-                self.atlas.apply(&rec)?;
+                record_cut(&mut self.witness, &self.cuts[at])?;
+                self.catch_up()?;
             }
             self.cuts[at].recorded = true;
         }
@@ -491,9 +506,7 @@ impl HostedState {
         }
         self.record_cuts()?;
         let rec = self.witness.append(op_id, principal, kind, payload)?;
-        let approvals = self.approvals.apply(&rec);
-        let shown = self.atlas.apply(&rec).and(approvals);
-        shown.map_err(|e| PlaneError::RecordedOnly {
+        self.catch_up().map_err(|e| PlaneError::RecordedOnly {
             seq: rec.seq,
             reason: e.to_string(),
         })?;
@@ -1547,10 +1560,15 @@ impl HostedState {
                     ));
                 };
                 let prof_root = self.jail.root().to_path_buf();
+                let ready = self.prepare_depot_change();
+                let refused = ready.and_then(|()| self.record_cuts()).err();
+                let (log, depot, view) = (&mut self.witness, &mut self.depot, &mut self.atlas);
+                let live = LiveStores::lend(log, depot, view, refused.clone());
                 let profile = WorkspaceProfile {
                     root: &prof_root,
                     vault: Some(&self.vault),
                     held: Some(lock),
+                    live: Some(&live),
                 };
                 let res: Result<JsonValue, WorkflowError> = match method {
                     "workspace.situation" => workspace_situation(profile, &ws_root),
@@ -1835,10 +1853,14 @@ impl HostedState {
                             Ok(spent) => spent,
                             Err(refusal) => return refusal,
                         };
+                        let (log, depot, view) =
+                            (&mut self.witness, &mut self.depot, &mut self.atlas);
+                        let live = LiveStores::lend(log, depot, view, refused);
                         let profile = WorkspaceProfile {
                             root: &prof_root,
                             vault: Some(&self.vault),
                             held: Some(lock),
+                            live: Some(&live),
                         };
                         let promo = workspace_promote(profile, &ws_root, branch, principal, force);
                         promo.map_err(|mut e| {
@@ -1852,7 +1874,7 @@ impl HostedState {
                     }
                     _ => unreachable!(),
                 };
-                // These calls write through stores of their own.
+                // The call wrote to the log, but not to everything derived from it.
                 if let Err(e) = self.refresh() {
                     if method == "workspace.swarm.run" {
                         return DispatchOutcome::Reply(Self::err_envelope(
@@ -10116,7 +10138,7 @@ mod settle_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
-    use crate::witness::settle_tests::{CLOCK, profile};
+    use crate::witness::settle_tests::{CLOCK, WHOLE_READS, profile};
     use crate::workflow::workspace_init;
 
     /// `lease.acquire`, and the three workspace commands.
@@ -10200,6 +10222,71 @@ mod lease_tests {
         let digest = blake3_hex(format!("{seed}/{step}").as_bytes());
         let digest = digest.strip_prefix("blake3:").unwrap().to_owned();
         move |at, of| usize::from(u8::from_str_radix(&digest[at..at + 2], 16).unwrap()) % of
+    }
+
+    /// A workspace call works on the server's open stores, so its cost does not
+    /// include reading the log. Afterwards the server has what the log gives.
+    #[test]
+    fn fos_zckc7_13_no_workspace_call_reads_the_whole_log() {
+        let text = |s: &str| JsonValue::str_val(s);
+        let path = |s: &str| ("path", JsonValue::str_val(s));
+        let branch = |s: &str| ("branch", JsonValue::str_val(s));
+        let key = || ("idempotency_key", JsonValue::str_val("k"));
+        let run = || ("run_id", JsonValue::str_val("s"));
+        let edit = || vec![path("a"), ("content", text("one")), key()];
+        let calls = [
+            ("budget.carve", vec![("amount", JsonValue::Int(100))]),
+            ("lease.acquire", vec![path("a")]),
+            ("lease.renew", vec![path("a")]),
+            ("lease.list", vec![]),
+            ("edit", edit()),
+            ("edit", edit()),
+            ("edit.status", vec![key()]),
+            ("situation", vec![]),
+            ("atlas", vec![]),
+            ("fork", vec![branch("f")]),
+            (
+                "fork.edit",
+                vec![branch("f"), path("b"), ("content", text("two"))],
+            ),
+            ("compare", vec![]),
+            ("promote", vec![branch("f")]),
+            ("fork", vec![branch("g")]),
+            ("discard", vec![branch("g")]),
+            ("undo", vec![]),
+            ("lease.release", vec![path("a")]),
+            ("epoch.advance", vec![("epoch", JsonValue::Int(1))]),
+            (
+                "idem.compact",
+                vec![("compact_through_seq", JsonValue::Int(1))],
+            ),
+            // Its own edits follow the epoch, which has moved by now.
+            ("swarm.run", vec![run(), ("undo", JsonValue::Bool(true))]),
+            ("swarm.status", vec![run()]),
+            // This one saves the view, which it builds from the records in memory.
+            ("atlas", vec![("reset_view", JsonValue::Bool(true))]),
+        ];
+        let mut plane = Plane::new("lent");
+        let view = plane.root.join(ATLAS_FILE);
+        let saved = fs::read(&view).unwrap();
+        for (call, args) in calls {
+            assert_eq!(fs::read(&view).unwrap(), saved, "before {call}");
+            let before = WHOLE_READS.get();
+            let reply = plane.call("a", &format!("workspace.{call}"), args);
+            assert_eq!(WHOLE_READS.get(), before, "{call}");
+            assert_eq!(code(&reply), "ok", "{}", reply.to_canonical_string());
+
+            let state = &plane.state;
+            let read = HostedWitness::verify_and_read_all(&state.jail, WITNESS_FILE).unwrap();
+            assert_eq!(WHOLE_READS.get(), before + 1);
+            assert_eq!(state.witness.records(), read, "{call}");
+            let whole = HostedAtlas::rebuild_from_records(&read).unwrap();
+            assert_eq!(state.atlas.to_query_json(), whole.to_query_json(), "{call}");
+            assert!(state.approvals == ApprovalBroker::from_records(&read).unwrap());
+        }
+        let whole = plane.state.atlas.to_query_json().to_canonical_string();
+        assert_eq!(fs::read_to_string(&view).unwrap(), whole + "\n");
+        plane.remove();
     }
 
     /// Holder, lease, token and end, from a reply or from a row of a list.

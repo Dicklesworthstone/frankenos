@@ -228,6 +228,8 @@ pub struct ApprovalBroker {
     admitted_votes: BTreeMap<String, Vec<(String, u64)>>,
     neutral_spawners: BTreeSet<String>,
     spends: BTreeMap<String, Spend>,
+    /// The last record of the log that this broker took in.
+    applied_seq: u64,
 }
 
 impl ApprovalBroker {
@@ -245,9 +247,19 @@ impl ApprovalBroker {
         Ok(broker)
     }
 
+    pub(crate) fn applied_seq(&self) -> u64 {
+        self.applied_seq
+    }
+
     /// Take in one record. A vote is judged again in full, so a record that this
     /// broker would not have written is refused and never becomes an approval.
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        self.take_in(rec)?;
+        self.applied_seq = rec.seq;
+        Ok(())
+    }
+
+    fn take_in(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
         let damaged = |why: String| {
             PlaneError::ChainTampered(format!("approval record at seq {}: {why}", rec.seq))
         };

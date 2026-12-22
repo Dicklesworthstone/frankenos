@@ -318,9 +318,11 @@ def growing_log(binary, root, seed, steps):
             who = rng.choice(("ann", "bob", "eve"))
             method, fields = rng.choice((
                 ("lease.acquire", {"path": f"d{n % 40}/f{n}"}),
+                ("workspace.lease.acquire", {"path": f"d{n % 40}/f{n}"}),
                 ("mail.send", {"recipient": "ann", "idempotency_key": str(n), "subject": "s", "body": "b"}),
                 ("session.register", {})))
-            replies.append((f"g{n}", code(plane.request(f"{who}{n % 20}", f"g{n}", method, **fields))))
+            reply = plane.request(f"{who}{n % 20}", f"g{n}", method, **fields)
+            replies.append((f"g{n}", code(reply), method))
 
     def saved():
         """How far the file goes, its digest, and which file it is. Each save makes a new one."""
@@ -357,7 +359,8 @@ def growing_log(binary, root, seed, steps):
         refused = [r for r in replies if r[1] != "ok"]
         check("every request is granted", not refused and not broken, (refused[:3], broken[:1]))
         ops = {r["op_id"] for r in records}
-        check("every reply is in the log", all(op in ops for op, _ in replies))
+        # A workspace call records under a name of its own.
+        check("every reply is in the log", all(op in ops or call.startswith("work") for op, _, call in replies))
         steps.append(("counts", True, {"replies": len(replies), "records": len(records)}))
     finally:
         plane.close()
