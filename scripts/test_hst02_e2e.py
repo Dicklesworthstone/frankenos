@@ -39,6 +39,7 @@ NEGATIVE_FAULTS = (
 )
 SHARED_OPS = 8  # operations of each client on the shared profile
 CRASHES = 10  # kills of the served plane, two for each log
+APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
 LOGS = ("witness.log", "secrets-witness.log", "identity-witness.log", "depot/pin_wal.log", "depot/roots.log")
 
 
@@ -71,7 +72,7 @@ class Plane:
     """One profile and workspace, with the servers started for them."""
 
     def __init__(self, binary, profile, workspace):
-        self.binary, self.profile, self.servers = str(binary), profile, []
+        self.binary, self.profile, self.workspace, self.servers = str(binary), profile, workspace, []
         self.bound = ["--profile", str(profile), "--workspace", str(workspace)]
 
     def command(self, *words):
@@ -392,6 +393,135 @@ def crashed_profile(binary, root, seed, steps):
         plane.close()
 
 
+def approvals_across_kills(binary, root, seed, steps):
+    """Kill the server at each step from the request for an approval to its effect (fos-zckc7.3)."""
+    rng = random.Random(f"{seed}-approvals")
+    (root / "aw").mkdir()
+    plane = Plane(binary, root / "ap", root / "aw")
+    log = plane.profile / "witness.log"
+    asked, seen = 0, {}
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def ask(who, method, **fields):
+        nonlocal asked
+        asked += 1
+        return plane.request(who, f"{who}-{asked}", method, **fields)
+
+    def restart(step):
+        plane.kill()
+        reply = plane.serve()
+        check(f"{step}: starts again", reply.get("ok"), reply)
+
+    def status(name):
+        data = ask("op", "approval.status", operation_id=name)["data"]
+        if data["consumed"]:
+            return data["spent"]["outcome"]
+        return "ready" if data["ready_for_execution"] else "pending" if data.get("expires_at_ms") else "unknown"
+
+    def challenge(name, **more):
+        return ask("ann", "approval.challenge", operation_id=name, effect_identity=f"promote {name}",
+                   target_summary=name, compensation_summary="undo it", presence_nonce=name, **more)["data"]
+
+    def vote(who, of):
+        return code(ask(who, "approval.vote", operation_id=of["operation_id"], presence_nonce=of["presence_nonce"],
+                        signed_challenge_digest=of["canonical_digest"], presented_compensation_summary="undo it"))
+
+    def promote(name):
+        return ask("ann", "workspace.promote", branch=name, approval_op_id=name)
+
+    def kill_after_spend(name):
+        """Wait for the record of the spend, not for the effect that follows it."""
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if any(b'"approval.spend"' in line and f'"{name}"'.encode() in line
+                   for line in log.read_bytes().splitlines()):
+                break
+            time.sleep(0.001)
+        plane.servers[-1].kill()
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        whole = 0
+        for n in range(APPROVALS):
+            name = f"b{n}"
+            made = [ask("ann", "workspace.fork", branch=name)]
+            made += [ask("ann", "workspace.fork.edit", branch=name, path=f"{name}/{i}", content=f"{name} {i}")
+                     for i in range(6)]
+            check(f"{name}: prepared", all(m.get("ok") for m in made), made[-1])
+            terms = challenge(name)
+            restart(f"{name} requested")
+            check(f"{name}: still pending", status(name) == "pending")
+            check(f"{name}: not by its proposer", vote("ann", terms) == "DEPENDENT_REVIEWER_REFUSED")
+            check(f"{name}: approved", vote("bob", terms) == "ok")
+            restart(f"{name} approved")
+            check(f"{name}: still approved", status(name) == "ready")
+
+            start, killer = time.monotonic(), None
+            if n % 2:
+                killer = threading.Thread(target=kill_after_spend, args=(name,))
+            elif n:
+                killer = threading.Timer(rng.uniform(0, 1.2 * whole), plane.servers[-1].kill)
+            if killer:
+                killer.start()
+            try:
+                answer = code(promote(name))
+            except (OSError, ValueError):
+                answer = None  # Killed. The status has to say what is known.
+            whole = whole or time.monotonic() - start
+            if killer:
+                killer.join()
+            restart(f"{name} used")
+            found = status(name)
+            seen[found] = seen.get(found, 0) + 1
+            allowed = {None: ("ready", "UNKNOWN", "COMMITTED"), "ok": ("COMMITTED",)}.get(answer, ())
+            check(f"{name}: known outcome", found in allowed, (answer, found))
+            for again in range(2):
+                reply = promote(name)
+                if found == "ready":
+                    check(f"{name}: can still be used", reply.get("ok"), reply)
+                    found = "COMMITTED"
+                    continue
+                spent = reply.get("error", {}).get("details", {}).get("spent", {})
+                check(f"{name}: used once {again}", (code(reply), spent.get("outcome"))
+                      == ("APPROVAL_ALREADY_CONSUMED", found), reply)
+
+            records, broken = plane.chain()
+            own = [r for r in records if r["op_id"].startswith(f"op-promote-{name}-")
+                   and r["payload"].get("method") == "workspace.promote"]
+            begun, done = (sum(r["kind"] == kind for r in own) for kind in ("OpIntent", "OpCommit"))
+            spends = [r["seq"] for r in records if r["payload"].get("event") == "approval.spend"
+                      and r["payload"]["operation_id"] == name]
+            check(f"{name}: one effect", not broken and len(spends) == 1 and begun <= 1
+                  and done == (found == "COMMITTED"), (broken[:1], spends, begun, done, found))
+            check(f"{name}: used up before the effect", spends and all(r["seq"] > spends[0] for r in own),
+                  (spends, [r["seq"] for r in own]))
+            files = sum((plane.workspace / name / str(i)).is_file() for i in range(6))
+            check(f"{name}: files", files == 6 or found == "UNKNOWN", files)
+        check("a kill between spend and effect", seen.get("UNKNOWN"), seen)
+
+        late = challenge("late", ttl_ms=1)
+        time.sleep(0.01)
+        restart("late")
+        check("expired stays expired", vote("bob", late) == "CHALLENGE_EXPIRED" and status("late") == "pending")
+        plane.kill()
+        granted = log.read_bytes()
+        log.write_bytes(granted.replace(b'"approved":true', b'"approved":null', 1))
+        check("a damaged vote", log.read_bytes() != granted)
+        reply = plane.serve()
+        check("is refused", not reply.get("ok"), reply)
+        log.write_bytes(granted)
+        restart("whole log")
+        check("counts for nothing later", status("b0") == "COMMITTED")
+        steps.append(("counts", True, {"approvals": APPROVALS, "after_the_kill": seen, "requests": asked}))
+    finally:
+        plane.close()
+
+
 def fill(directory, name="fill"):
     """Take all free space in `directory`, to the last byte."""
     with open(directory / name, "ab", buffering=0) as stream:
@@ -703,6 +833,7 @@ def main():
 
             counts = {}
             for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
+                                   ("fos-zckc7.3", approvals_across_kills),
                                    ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume)):
                 steps = []
                 try:

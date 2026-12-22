@@ -9922,7 +9922,9 @@ mod settle_tests {
         assert_ne!(fs::read(&view).unwrap(), before);
 
         // Depot takes no opening record. The first change that finds the disk
-        // working again opens it as usual.
+        // working again opens it as usual. It has journals to open only after
+        // a first publication.
+        assert_eq!(code(&request(&mut state, "d0", "depot.publish")), "ok");
         fail(&[Write]);
         state.reload_depot().unwrap();
         fail(&[Write]);
@@ -10048,6 +10050,14 @@ mod lease_tests {
         error.and_then(JsonValue::as_str).unwrap_or("ok")
     }
 
+    /// The choices of one step: `pick(at, of)` is below `of`, and each even `at`
+    /// is a choice of its own.
+    pub(super) fn dice(seed: u64, step: u64) -> impl Fn(usize, usize) -> usize {
+        let digest = blake3_hex(format!("{seed}/{step}").as_bytes());
+        let digest = digest.strip_prefix("blake3:").unwrap().to_owned();
+        move |at, of| usize::from(u8::from_str_radix(&digest[at..at + 2], 16).unwrap()) % of
+    }
+
     /// Holder, lease and token, from a reply or from a row of a list.
     type Lease = (String, String, u64);
 
@@ -10139,10 +10149,7 @@ mod lease_tests {
             let mut held: BTreeMap<String, Lease> = BTreeMap::new();
             let (mut last_token, mut numbers) = (0, BTreeSet::new());
             for step in 0..STEPS {
-                let dice = blake3_hex(format!("{seed}/{step}").as_bytes());
-                let pick = |at: usize, of: usize| {
-                    usize::from(u8::from_str_radix(&dice[at..at + 2], 16).unwrap()) % of
-                };
+                let pick = dice(seed, step);
                 let who = ["ann", "bob", "eve"][pick(0, 3)];
                 let (spelled, path) = SPELLINGS[pick(2, SPELLINGS.len())];
                 let at = format!("seed {seed} step {step}: {who} {spelled}");
@@ -10224,7 +10231,7 @@ mod lease_tests {
 
 #[cfg(test)]
 mod approval_tests {
-    use super::lease_tests::{Plane, code};
+    use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::Write;
     use crate::witness::WitnessRecord;
@@ -10581,10 +10588,7 @@ mod approval_tests {
             let mut table: BTreeMap<&str, Row> = BTreeMap::new();
             let mut changes = 0;
             for step in 0..STEPS {
-                let dice = blake3_hex(format!("{seed}/{step}").as_bytes());
-                let pick = |at: usize, of: usize| {
-                    usize::from(u8::from_str_radix(&dice[at..at + 2], 16).unwrap()) % of
-                };
+                let pick = dice(seed, step);
                 let id = ["x", "y"][pick(0, 2)];
                 let row = table.entry(id).or_default();
                 let at = format!("seed {seed} step {step} {id}");
