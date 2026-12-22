@@ -41,6 +41,8 @@ SHARED_OPS = 8  # operations of each client on the shared profile
 CRASHES = 10  # kills of the served plane, two for each log
 GROWTH = 1000  # requests before a kill, and again after it
 APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
+SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
+FEW_IDS = 150  # requests with three operation ids
 LOGS = ("witness.log", "secrets-witness.log", "identity-witness.log", "depot/pin_wal.log", "depot/roots.log")
 
 
@@ -586,7 +588,7 @@ def services_of_killed_servers(binary, root, seed, steps):
     def running(pids):
         """Those that are still workers. An ended one that nobody has waited for yet is not."""
         found = subprocess.run(["ps", "-o", "pid=,stat=,command=", "-p", ",".join(map(str, pids))],
-                               capture_output=True, text=True, check=False).stdout
+                               capture_output=True, text=True, timeout=120, check=False).stdout
         rows = [line.split(None, 2) for line in found.splitlines()]
         return {int(pid) for pid, stat, words in rows if not stat.startswith("Z") and "service-worker" in words}
 
@@ -638,6 +640,222 @@ def services_of_killed_servers(binary, root, seed, steps):
         check("no region is used twice", len(set(regions)) == len(regions) and regions == sorted(regions), regions)
         check("no worker is left", ended(started), sorted(running(started)))
         steps.append(("counts", True, {"workers": len(started), "servers": len(plane.servers)}))
+    finally:
+        plane.close()
+
+
+def settings_across_kills(binary, root, seed, steps):
+    """Kill the server during changes of the settings and the provider budget. The next one has what was confirmed,
+    and a change without a reply is there whole or not at all (fos-zckc7.15)."""
+    rng = random.Random(f"{seed}-settings")
+    (root / "gw").mkdir()
+    plane = Plane(binary, root / "gp", root / "gw")
+    dns, secret = "net.dns.nameserver", "AWS_SECRET_ACCESS_KEY=x"
+    asked, seen = 0, {}
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def ask(who, method, **fields):
+        nonlocal asked
+        asked += 1
+        return plane.request(who, f"s{asked}", method, **fields)
+
+    def restart(step):
+        plane.kill()
+        reply = plane.serve()
+        return check(f"{step}: starts again", reply.get("ok"), reply)
+
+    def head():
+        return ask("op", "config.get")["data"]["authority_head"]
+
+    def shown():
+        conf, money = (ask("op", method)["data"] for method in ("config.get", "exposure.status"))
+        trial = conf["active_trial"] or {}
+        return {"revision": conf["revision"], "values": {e["key"]: e["value"] for e in conf["entries"]},
+                "trial": trial["trial_id"] if trial.get("outcome") == "pending" else None,
+                "free": money["available"], "spent": money["spent"]}
+
+    def one_change(n, now, pages, back, held):
+        """A request that is allowed now, and what the server shows once it is done."""
+        after = {**now, "values": dict(now["values"])}
+        kinds = ["reserve", "reconcile"] + (["confirm", "revert"] * 2 if now["trial"] else ["commit", "rollback", "trial"])
+        kind = rng.choice([k for k in kinds if held or k != "reconcile"])
+        value = f"10.0.{n}.{rng.randint(1, 200)}"
+        if kind == "reserve":
+            after["free"] -= 20
+            return after, ("op", "exposure.reserve", {"res_id": f"r{n}", "max_exposure": 20})
+        if kind == "reconcile":
+            after["free"], after["spent"] = now["free"] + 15, now["spent"] + 5
+            return after, ("op", "exposure.reconcile", {"res_id": held[0], "actual_usage": 5})
+        if kind in ("confirm", "revert"):
+            after["trial"] = None
+            if kind == "revert":
+                after.update(revision=now["revision"] + 1, values=dict(back))
+            tick = 5 if kind == "confirm" else 6
+            return after, ("admin:net", "config.trial.eval", {"now_tick": tick, "health_credited": True})
+        after["revision"] += 1
+        if kind == "rollback":
+            target = rng.randrange(len(pages))
+            after["values"] = dict(pages[target])
+            return after, ("admin:sys", "config.rollback", {"target_revision": target})
+        after["values"][dns] = value
+        fields = {"expected_head": head(), "changes": {dns: value}}
+        if kind == "commit":
+            return after, ("admin:net", "config.commit", fields)
+        after["trial"] = f"t{n}"
+        return after, ("admin:net", "config.trial.start", {**fields, "trial_id": f"t{n}", "deadline_tick": 5})
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        now = shown()
+        pages, back, held = [now["values"]], None, []
+
+        # A guarded setting that needed somebody's approval.
+        terms = ask("admin:net", "approval.challenge", operation_id="dns", effect_identity="set dns", target_summary=dns,
+                    compensation_summary="undo it", presence_nonce="dns")["data"]
+        vote = ask("bob", "approval.vote", operation_id="dns", presence_nonce="dns", approved=True,
+                   signed_challenge_digest=terms["canonical_digest"], presented_compensation_summary="undo it")
+        reply = ask("admin:net", "config.commit", expected_head=head(), changes={dns: "10.9.9.9"}, approval_op_id="dns")
+        check("a guarded setting with an approval", vote.get("ok") and reply.get("ok"), (vote, reply))
+        restart("guarded")
+        now = shown()
+        check("the setting is there", (now["revision"], now["values"][dns]) == (1, "10.9.9.9"), now)
+        spent = ask("op", "approval.status", operation_id="dns")["data"]
+        check("its approval is used", spent["consumed"] and spent["spent"]["outcome"] == "COMMITTED", spent)
+        pages.append(now["values"])
+
+        whole = 0
+        for n in range(SETTINGS):
+            after, (who, method, fields) = one_change(n, now, pages, back, held)
+            start, killer = time.monotonic(), None
+            if n:
+                killer = threading.Timer(rng.uniform(0, 1.2 * whole), plane.servers[-1].kill)
+                killer.start()
+            try:
+                reply = ask(who, method, **fields)
+            except (OSError, ValueError):
+                reply = None  # Killed. The next server has to know.
+            whole = whole or time.monotonic() - start
+            if killer:
+                killer.join()
+            check(f"{n} {method}: allowed", reply is None or reply.get("ok"), reply)
+            if not restart(f"{n} {method}"):
+                return
+            found = shown()
+            allowed = [after] if reply else [now, after]
+            check(f"{n} {method}: whole or not at all", found in allowed, {"found": found, "allowed": allowed})
+            done = found == after
+            outcome = "confirmed" if reply else "no reply, done" if done else "no reply, not done"
+            seen[outcome] = seen.get(outcome, 0) + 1
+            if done:
+                if after["revision"] > now["revision"]:
+                    pages.append(after["values"])
+                if after["trial"] and not now["trial"]:
+                    back = now["values"]
+                if method == "exposure.reserve":
+                    held.append(fields["res_id"])
+                elif method == "exposure.reconcile":
+                    held.remove(fields["res_id"])
+            now = found
+
+        anchor = ask("op", "anchor.capture", anchor_id="here")
+        restart("anchor")
+        again = ask("op", "anchor.verify", anchor_id="here")
+        check("an anchor is there", again["data"]["verified"]
+              and again["data"]["cut_hash"] == anchor["data"]["cut_hash"], (anchor, again))
+        for method, fields in (("exposure.reserve", {"res_id": secret, "max_exposure": 1}),
+                               ("anchor.capture", {"anchor_id": secret}),
+                               ("config.commit", {"expected_head": head(), "changes": {"zone.hostname": secret}})):
+            reply = ask("admin:net", method, **fields)
+            check(f"{method}: no protected text", code(reply) == "EXFIL_REFUSED", code(reply))
+        logs = [path for path in plane.profile.rglob("*") if path.is_file() and secret.encode() in path.read_bytes()]
+        check("none is in a file", not logs, [path.name for path in logs])
+        _, broken = plane.chain()
+        check("one chain", not broken, broken[:1])
+        steps.append(("counts", True, {**seen, "revisions": len(pages) - 1}))
+    finally:
+        plane.close()
+
+
+def few_operation_ids(binary, root, seed, steps):
+    """Two callers use the same few operation ids for every kind of change. Only requests are refused, and the
+    server goes on (fos-zckc7.16)."""
+    rng = random.Random(f"{seed}-ids")
+    (root / "iw").mkdir()
+    plane = Plane(binary, root / "ip", root / "iw")
+    log = plane.profile / "witness.log"
+    owners = {"admin:net": {"zone.hostname": "name"}, "admin:sys": {"service.ffsd.max_dirty_mb": 9}}
+    methods = ("session.register depot.publish lease.acquire mail.send service.start service.stop service.restart "
+               "approval.challenge config.commit config.rollback config.trial.start config.trial.eval audit.record "
+               "graph.add-node anchor.capture exposure.reserve exposure.cancel exposure.reconcile atlas.rebuild "
+               "workspace.budget.carve workspace.lease.acquire workspace.lease.release workspace.edit workspace.undo "
+               "workspace.fork workspace.fork.edit workspace.promote workspace.discard").split()
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def look():
+        return plane.request("op", "look", "config.get")
+
+    def head():
+        return look()["data"]["authority_head"]
+
+    def trial(who, op):
+        return plane.request(who, op, "config.trial.start", trial_id="t", expected_head=head(), changes=owners[who],
+                             deadline_tick=5)
+
+    def restart(step):
+        plane.kill()
+        reply = plane.serve()
+        return check(f"{step}: starts again", reply.get("ok"), reply)
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        first = trial("admin:net", "i1")
+        end = plane.request("admin:net", "i2", "config.trial.eval", now_tick=1, health_credited=True)
+        check("a trial", first.get("ok") and end.get("ok"), (first, end))
+        before = log.read_bytes()
+        again = trial("admin:sys", "i3")
+        check("its id again, by somebody else", code(again) == "OP_ID_CONFLICT", again)
+        check("nothing is recorded", log.read_bytes() == before)
+        restart("trial")
+
+        for name in (f"op-edit-{len(plane.chain()[0]) + 2}", "trial-start:u"):
+            reply = plane.request("eve", name, "exposure.reserve", res_id="r", max_exposure=1)
+            check(f"{name.split('-')[0]}: a name of the server is refused", code(reply) == "INVALID_ARGUMENT", reply)
+
+        done, refused, broken = set(), {}, []
+        for n in range(FEW_IDS):
+            who, op, method = rng.choice(list(owners)), rng.choice("xyz"), rng.choice(methods)
+            small = {key: rng.choice(("a", "b")) for key in ("path", "branch", "idempotency_key", "root_name", "name",
+                                                             "trial_id", "res_id", "anchor_id", "operation_id")}
+            reply = plane.request(who, op, method, **small, content=f"{n}", alias=who, recipient="op", subject="s", body="b",
+                                  effect_identity="e", target_summary="t", compensation_summary="c", presence_nonce=f"{n}",
+                                  amount=1, max_exposure=1, now_tick=1, target_revision=0, health_credited=True,
+                                  expected_head=head(), changes=owners[who])
+            if reply.get("ok"):
+                done.add(method)
+            else:
+                refused[code(reply)] = refused.get(code(reply), 0) + 1
+            after = look()
+            if not after.get("ok") or code(reply).startswith("WITNESS"):
+                broken.append((n, who, op, method, reply, after))
+                break
+            if n % 25 == 24 and not restart(f"after {n + 1} requests"):
+                return
+        check("the server answers after each request", not broken, broken)
+        check("ids were used twice", refused.get("OP_ID_CONFLICT", 0) > 5, refused)
+        check("most kinds of change were made", len(done) > len(methods) // 2, sorted(set(methods) - done))
+        restart("at the end")
+        check("one chain", not plane.chain()[1])
+        steps.append(("counts", True, {"requests": FEW_IDS, "kinds": len(done), "refused": refused}))
     finally:
         plane.close()
 
@@ -1092,6 +1310,7 @@ def main():
             scenarios = (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
                          ("fos-zckc7.11", leases_of_killed_agents), ("fos-zckc7.13", growing_log),
                          ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
+                         ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
                 found = list(pool.map(run, [scenario for _, scenario in scenarios]))

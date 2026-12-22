@@ -17,7 +17,8 @@
 ## Objects and transitions
 
 * **`ConfigSchema` / `ConfigKeySpec`:** Declares `key`, `kind` (`Text`, `Uint`, `Bool`), `default`, `scope`, `owner_principal`, `requires_restart`, `guarded`, `early_boot_shared`, and validator bounds. Unknown keys, wrong value types, or unauthorized callers fail closed before any state transition.
-* **`ConfigBatch` / `ConfigRevision`:** Immutable transaction `(revision: u64, prev_head: String, new_head: String, principal: String, changes: BTreeMap<String, ConfigValue>, kind: BatchKind)` recorded as a Witness `OpCommit` (`method = "config.commit"` / `"config.rollback"` / `"config.trial_revert"`).
+* **`ConfigBatch` / `ConfigRevision`:** Immutable transaction `(revision: u64, prev_head: String, new_head: String, principal: String, changes: BTreeMap<String, ConfigValue>, kind: BatchKind)` recorded as a Witness `OpCommit` with `method = "config.commit"`, `batch_kind` (`commit`, `rollback`, `guarded_trial` or `guarded_trial_revert`), the revision, both heads and the values. A trial also records its `trial_id` and `deadline_tick`.
+* **The log is the only source** (`fos-zckc7.15`). `ConfigTransactor::apply` takes in one record. A running server uses it after each record it wrote, and a new server uses it for the whole log, so both have the same revision, settings, trial and spent authority. A trial that was running still runs after a restart. It ends at the next `config.trial.eval`; nothing ends it by itself.
 * **`GuardedTrialState`:** Tracks `PendingHealth { trial_head, lkg_head, lkg_values, spent_authority_at_start }` -> `Confirmed` (on health credit before deadline) OR `Reverted` (when health is withheld: appends a new revert batch with `prev_head = trial_head`, restoring `lkg_values` while advancing `revision` and preserving every spent authority unit).
 * **`GeneratedZoneViews`:** Read-only derived files (`resolv.conf`, `hosts`, `passwd`) rendered strictly from `effective_values`. Calling `import_generated_edit` is explicitly refused (`GeneratedViewReadOnly`) and re-rendering restores exact authoritative bytes.
 
@@ -34,6 +35,8 @@
 * **Shared early-config write during image trial (`fos-ckj7`):** Modifying an `early_boot_shared` key while an image trial is active fails closed with `SharedEarlyConfigFrozenDuringImageTrial`.
 * **Withheld health during guarded trial (`fos-ckj7`):** Failing to credit health before the trial window expires automatically appends a revert batch restoring last-known-good settings while advancing `revision` and retaining spent authority.
 * **Attempted reverse flow from generated files:** Mutating a generated file in-place never changes authoritative config; authoritative re-render overwrites the drift cleanly.
+* **A record that does not fit (`fos-zckc7.15`):** The new head covers the previous head, the revision, the principal, the kind and every value. If they do not give the recorded head, if a record does not follow the last one, or if a value breaks the schema, the log is refused as damaged. So a later schema has to accept the values that are already in logs, or come with a migration.
+* **Logs from before the values were recorded:** They open and their revisions count. `config.get` answers `null` for a setting whose value is unknown and lists it in `values_not_recorded`. `config.views`, a trial, and a rollback to such a revision return `CONFIG_VALUES_NOT_RECORDED`. Setting the keys again or a rollback to revision 0 ends that state.
 
 ## Nerve interface
 
@@ -45,6 +48,8 @@
 1. `fos_vezt_race_authority_head_schema_owner_and_one_way_generated_views`: Races two valid batches against the same predecessor hash (commits strictly one, returns rebase info to the loser, keeps generated views clean), enforces schema/owner checks, and proves generated file edits never flow back.
 2. `fos_ckj7_config_trial_withheld_health_reverts_advancing_history_and_retaining_authority`: Cuts a guarded configuration trial both before and after health credit, verifies shared-early-config freeze during an image trial, and proves withheld health restores LKG settings while advancing history and keeping spent authority non-rewound.
 3. `fos_a2p2_python_e2e_harness_passes`: Runs `scripts/test_sta07_e2e.py` twice from clean isolated profiles and verifies deterministic digests, zero canary leaks, and full event reconciliation.
+4. `bus::recorded_tests::fos_zckc7_15_the_log_gives_what_was_confirmed`: Random commits, rollbacks, trials, budget changes and anchors, with restarts and failing disks, against notes that share no code with the plane.
+5. `settings_across_kills` in `scripts/test_hst02_e2e.py`: Kills a real server at random moments during such changes.
 
 ## Open questions
 

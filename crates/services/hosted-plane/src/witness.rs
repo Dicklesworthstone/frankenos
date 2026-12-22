@@ -3,6 +3,7 @@
 
 use crate::json::{JsonValue, parse_json};
 use depotd::{blake3, blake3_hex};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -52,6 +53,8 @@ pub enum PlaneError {
     ServerRunning(String),
     /// A log cannot take a record now. Nothing was done.
     ChangesRefused(String),
+    /// The operation id belongs to another principal or method. Nothing was done.
+    OperationTaken(String),
     /// The record may or may not be in the log. The next request settles it.
     OutcomeUnknown(String),
     /// The change is in the log, but the saved view does not show it yet.
@@ -1228,6 +1231,20 @@ fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
     }
 }
 
+fn is_operation(kind: WitnessKind) -> bool {
+    matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
+}
+
+fn operations_of(records: &[WitnessRecord]) -> BTreeMap<String, usize> {
+    let mut places = BTreeMap::new();
+    for (place, rec) in records.iter().enumerate() {
+        if is_operation(rec.kind) {
+            places.entry(rec.op_id.clone()).or_insert(place);
+        }
+    }
+    places
+}
+
 /// Everything up to the last newline. A writer that died in the middle of a
 /// line had not told anybody that the line is recorded.
 fn whole_lines(raw: &[u8]) -> &[u8] {
@@ -1364,6 +1381,8 @@ pub struct HostedWitness {
     head_seq: u64,
     head_hash: String,
     records: Vec<WitnessRecord>,
+    // Where in `records` each operation begins.
+    operations: BTreeMap<String, usize>,
     // Bytes that `records` occupy in the log.
     log_bytes: u64,
     // Why the end of the log is not certain. Until it is, no record is added.
@@ -1435,6 +1454,7 @@ impl HostedWitness {
                 log_path,
                 head_seq,
                 head_hash,
+                operations: operations_of(&records),
                 records,
                 log_bytes: whole.len() as u64,
                 unsettled: Some("not settled yet".into()),
@@ -1617,6 +1637,7 @@ impl HostedWitness {
             log_path,
             head_seq,
             head_hash,
+            operations: operations_of(&records),
             records,
             log_bytes,
             unsettled: None,
@@ -1927,6 +1948,7 @@ impl HostedWitness {
             ));
         }
         self.require_settled()?;
+        self.require_own_operation(op_id, principal, kind, &payload)?;
         let seq = self
             .head_seq
             .checked_add(1)
@@ -1971,8 +1993,36 @@ impl HostedWitness {
         self.head_seq = seq;
         self.head_hash = rec.record_hash.clone();
         self.log_bytes += line.len() as u64;
+        if is_operation(kind) {
+            let place = self.records.len();
+            self.operations.entry(rec.op_id.clone()).or_insert(place);
+        }
         self.records.push(rec.clone());
         Ok(rec)
+    }
+
+    /// An operation has one principal and one method. A log that says otherwise
+    /// can never be opened again, because the view refuses it. So such a record
+    /// is refused before it is written, for every writer (`fos-zckc7.16`).
+    fn require_own_operation(
+        &self,
+        op_id: &str,
+        principal: &str,
+        kind: WitnessKind,
+        payload: &JsonValue,
+    ) -> Result<(), PlaneError> {
+        let first = self.operations.get(op_id).map(|at| &self.records[*at]);
+        match first.filter(|_| is_operation(kind)) {
+            Some(first)
+                if first.principal != principal
+                    || first.payload.get("method") != payload.get("method") =>
+            {
+                Err(PlaneError::OperationTaken(format!(
+                    "op_id `{op_id}` already bound to a different principal or method"
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Append one Sync record with `STA.01` G1 BLAKE3 MMR two-barrier durability:

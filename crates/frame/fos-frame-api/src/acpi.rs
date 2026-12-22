@@ -1004,7 +1004,7 @@ pub fn parse_ivrs_into(t: &[u8], ivrs: &mut Ivrs) -> Result<(), TableError> {
                 ivrs.ivhd_count += 1;
             }
             // IVMD (I/O Virtualization Memory Definition)
-            0x20 | 0x21 | 0x22 => {
+            0x20..=0x22 => {
                 if len != 32 {
                     return Err(TableError::Entry(off));
                 }
@@ -1204,11 +1204,7 @@ pub fn parse_pptt(t: &[u8]) -> Result<PpttSummary, TableError> {
                 caches += 1;
             }
             // ID structure (deprecated in ACPI 6.3+, fixed 30 bytes).
-            2 => {
-                if len != 30 {
-                    return Err(TableError::Entry(off));
-                }
-            }
+            2 if len != 30 => return Err(TableError::Entry(off)),
             _ => {}
         }
         off += len;

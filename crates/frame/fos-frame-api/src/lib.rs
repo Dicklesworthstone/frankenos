@@ -22,8 +22,9 @@
 //!   paravirtual / AArch64 timer calibration (`fos-1kc`), masked one-shot `DeadlineTimer`
 //!   (`fos-dan`), O(1) generation-checked `TimerWheel`, allocation-free `IrqLine`/`IrqCx`,
 //!   and independent `TimeOracle`.
-//! - [`smp`]: `FRM.07` secondary membership: the generation-stamped report word a started
-//!   processor joins through, decided once by compare-and-swap, and the start's count.
+//! - [`smp`]: `FRM.07` secondary membership report word (`slot`, `SmpReport`),
+//!   preemption-guarded `PerCpu<T, N>` / `PreemptGuard`, and typed `Ipi` / `IpiBus`
+//!   with probed non-maskable watchdog delivery (`WatchdogProbe`).
 //! - [`trap`]: `FRM.08` `UserContext` canonicality/privilege validation (`fos-10ij`),
 //!   sealed native gateway routing (§10.1), eager vector/watchpoint/PAC migration engine
 //!   (`fos-zpsb`, `fos-vggb`), x86_64 SMAP/SWAPGS/nested-NMI and watchdog retirement state

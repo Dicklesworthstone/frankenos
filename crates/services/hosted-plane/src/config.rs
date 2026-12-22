@@ -7,7 +7,9 @@
 //! config-only guarded trials that automatically revert when health is withheld.
 
 use crate::json::JsonValue;
-use crate::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::witness::{
+    GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
+};
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -42,6 +44,23 @@ impl ConfigValue {
             Self::Text(s) => format!("text:{s}"),
             Self::Uint(n) => format!("uint:{n}"),
             Self::Bool(b) => format!("bool:{b}"),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Text(s) => JsonValue::str_val(s),
+            Self::Uint(n) => JsonValue::Int(*n as i64),
+            Self::Bool(b) => JsonValue::Bool(*b),
+        }
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        match value {
+            JsonValue::Str(s) => Some(Self::Text(s.clone())),
+            JsonValue::Int(n) => Some(Self::Uint(u64::try_from(*n).ok()?)),
+            JsonValue::Bool(b) => Some(Self::Bool(*b)),
+            _ => None,
         }
     }
 
@@ -97,6 +116,17 @@ impl BatchKind {
             Self::GuardedTrialRevert => "guarded_trial_revert",
         }
     }
+
+    fn named(name: &str) -> Option<Self> {
+        use BatchKind::{Commit, GuardedTrial, GuardedTrialRevert, Rollback};
+        let kinds = [Commit, Rollback, GuardedTrial, GuardedTrialRevert];
+        kinds.into_iter().find(|kind| kind.as_str() == name)
+    }
+}
+
+/// The operation that starts a trial. A trial id is used once in a profile.
+pub fn trial_op_id(trial_id: &str) -> String {
+    format!("trial-start:{trial_id}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +136,9 @@ pub struct ConfigRevision {
     pub new_head: String,
     pub principal: String,
     pub kind: BatchKind,
-    pub changes: BTreeMap<String, ConfigValue>,
+    /// `None` for a record from before `fos-zckc7.15`. It says that something
+    /// changed, and not what.
+    pub changes: Option<BTreeMap<String, ConfigValue>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +189,8 @@ pub enum ConfigError {
     NoActiveTrial,
     GeneratedViewReadOnly(String),
     UnknownRevision(u64),
+    /// The log does not say what these keys were set to.
+    ValuesNotRecorded(Vec<String>),
     Plane(PlaneError),
 }
 
@@ -171,9 +205,14 @@ impl std::error::Error for ConfigError {}
 /// Transactional configuration store with exact-predecessor authority-head CAS,
 /// Witness-recorded append-only history, one-way generated zone views, and
 /// guarded config-only trials (`STA.07`).
-#[derive(Clone, Debug)]
+///
+/// All of it comes from the log. A change is recorded first and then taken in
+/// by `apply`, which is also what a new server does with every record
+/// (`fos-zckc7.15`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigTransactor {
     schema: BTreeMap<String, ConfigKeySpec>,
+    // Without the keys whose value the log does not say.
     effective: BTreeMap<String, ConfigValue>,
     authority_head: String,
     revision: u64,
@@ -182,6 +221,7 @@ pub struct ConfigTransactor {
     active_trial: Option<GuardedTrial>,
     spent_authority_units: u64,
     generated_views: GeneratedZoneViews,
+    applied_seq: u64,
 }
 
 impl ConfigTransactor {
@@ -204,7 +244,164 @@ impl ConfigTransactor {
             active_trial: None,
             spent_authority_units: 0,
             generated_views,
+            applied_seq: 0,
         }
+    }
+
+    pub fn from_records(
+        specs: Vec<ConfigKeySpec>,
+        records: &[WitnessRecord],
+    ) -> Result<Self, PlaneError> {
+        let mut config = Self::new(specs);
+        for rec in records {
+            config.apply(rec)?;
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn applied_seq(&self) -> u64 {
+        self.applied_seq
+    }
+
+    /// Take in one record. One that this code would not have written is refused.
+    pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if rec.kind == WitnessKind::OpCommit {
+            let field = |key: &str| rec.payload.get(key);
+            match field("method").and_then(JsonValue::as_str) {
+                Some("config.commit") => drop(self.apply_batch(rec)?),
+                Some("config.trial_confirmed") => self.apply_confirmation(rec)?,
+                Some("config.authority_spend") => {
+                    let units = field("units").and_then(JsonValue::as_u64);
+                    self.spent_authority_units = units
+                        .and_then(|units| self.spent_authority_units.checked_add(units))
+                        .ok_or_else(|| damaged(rec, "no usable `units`"))?;
+                }
+                _ => {}
+            }
+        }
+        self.applied_seq = rec.seq;
+        Ok(())
+    }
+
+    fn apply_batch(&mut self, rec: &WitnessRecord) -> Result<ConfigRevision, PlaneError> {
+        let field = |key: &str| rec.payload.get(key);
+        let text = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_str);
+            value.ok_or_else(|| damaged(rec, &format!("no text `{key}`")))
+        };
+        let number = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_u64);
+            value.ok_or_else(|| damaged(rec, &format!("no number `{key}`")))
+        };
+        let kind = BatchKind::named(text("batch_kind")?)
+            .ok_or_else(|| damaged(rec, "unknown `batch_kind`"))?;
+        let (prev_head, new_head) = (text("prev_head")?, text("new_head")?);
+        let follows = prev_head == self.authority_head;
+        let revision = self.revision.saturating_add(1);
+        let pending = self.pending_trial().is_some();
+        let trial = if let Some(changes) = field("changes") {
+            let entry = |(key, value): (&String, &JsonValue)| {
+                Some((key.clone(), ConfigValue::from_json(value)?))
+            };
+            let changes = changes
+                .as_object()
+                .map(|map| map.iter().map(entry).collect());
+            let changes: BTreeMap<_, _> = changes
+                .flatten()
+                .ok_or_else(|| damaged(rec, "unusable `changes`"))?;
+            let head = batch_head(prev_head, revision, &rec.principal, kind, &changes);
+            if !follows || number("revision")? != revision || head != new_head {
+                return Err(damaged(rec, "its values do not give its head"));
+            }
+            if pending != (kind == BatchKind::GuardedTrialRevert) {
+                return Err(damaged(rec, "it does not fit the trial before it"));
+            }
+            self.validate_changes(&rec.principal, &changes, false, true)
+                .map_err(|e| damaged(rec, &e.to_string()))?;
+            let trial = (kind == BatchKind::GuardedTrial).then(|| {
+                Ok(GuardedTrial {
+                    trial_id: text("trial_id")?.to_owned(),
+                    trial_revision: revision,
+                    trial_head: new_head.to_owned(),
+                    lkg_revision: self.revision,
+                    lkg_head: self.authority_head.clone(),
+                    lkg_effective: self.effective.clone(),
+                    deadline_tick: number("deadline_tick")?,
+                    spent_authority_at_start: self.spent_authority_units,
+                    outcome: TrialOutcome::Pending,
+                })
+            });
+            let trial = trial.transpose()?;
+            self.effective.extend(changes.clone());
+            self.push_batch(rec, kind, new_head, Some(changes));
+            trial
+        } else {
+            // Until `fos-zckc7.15` the values were not recorded, and every server
+            // began again at the first revision. Its number here is its place.
+            if !follows && prev_head != GENESIS_HASH {
+                return Err(damaged(rec, "it does not follow the last head"));
+            }
+            self.effective.clear();
+            self.push_batch(rec, kind, new_head, None);
+            None
+        };
+        if let Some(trial) = trial {
+            self.active_trial = Some(trial);
+        } else if let Some(trial) = self.active_trial.as_mut().filter(|_| pending) {
+            trial.outcome = TrialOutcome::Reverted;
+        }
+        let last = self.history.last().cloned();
+        last.ok_or_else(|| damaged(rec, "no revision"))
+    }
+
+    fn push_batch(
+        &mut self,
+        rec: &WitnessRecord,
+        kind: BatchKind,
+        new_head: &str,
+        changes: Option<BTreeMap<String, ConfigValue>>,
+    ) {
+        self.revision = self.revision.saturating_add(1);
+        self.history.push(ConfigRevision {
+            revision: self.revision,
+            prev_head: std::mem::replace(&mut self.authority_head, new_head.to_owned()),
+            new_head: new_head.to_owned(),
+            principal: rec.principal.clone(),
+            kind,
+            changes,
+        });
+        self.generated_views = render_views(&self.authority_head, &self.effective);
+    }
+
+    fn apply_confirmation(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let id = rec.payload.get("trial_id").and_then(JsonValue::as_str);
+        let revision = rec.payload.get("revision").and_then(JsonValue::as_u64);
+        let pending = |t: &&mut GuardedTrial| t.outcome == TrialOutcome::Pending;
+        if let Some(trial) = self.active_trial.as_mut().filter(pending) {
+            if id == Some(&trial.trial_id) && revision == Some(trial.trial_revision) {
+                trial.outcome = TrialOutcome::Confirmed;
+                return Ok(());
+            }
+        } else if let Some(last) = self.history.last()
+            && last.kind == BatchKind::GuardedTrial
+            && last.changes.is_none()
+        {
+            return Ok(());
+        }
+        Err(damaged(rec, "it confirms no running trial"))
+    }
+
+    fn pending_trial(&self) -> Option<&GuardedTrial> {
+        let trial = self.active_trial.as_ref();
+        trial.filter(|t| t.outcome == TrialOutcome::Pending)
+    }
+
+    /// The keys whose value the log does not say.
+    pub fn values_not_recorded(&self) -> Vec<String> {
+        let keys = self.schema.keys();
+        keys.filter(|key| !self.effective.contains_key(*key))
+            .cloned()
+            .collect()
     }
 
     pub fn default_system_schema() -> Vec<ConfigKeySpec> {
@@ -327,14 +524,11 @@ impl ConfigTransactor {
         }
         let units_i64 = i64::try_from(units)
             .map_err(|_| ConfigError::SchemaViolation("spend units exceed i64::MAX".into()))?;
-        let next_spent = self
-            .spent_authority_units
+        self.spent_authority_units
             .checked_add(units)
             .filter(|v| i64::try_from(*v).is_ok())
-            .ok_or_else(|| {
-                ConfigError::SchemaViolation("spent authority units overflow".into())
-            })?;
-        witness
+            .ok_or_else(|| ConfigError::SchemaViolation("spent authority units overflow".into()))?;
+        let rec = witness
             .append(
                 op_id,
                 principal,
@@ -345,7 +539,7 @@ impl ConfigTransactor {
                 ]),
             )
             .map_err(ConfigError::Plane)?;
-        self.spent_authority_units = next_spent;
+        self.apply(&rec).map_err(ConfigError::Plane)?;
         Ok(self.spent_authority_units)
     }
 
@@ -413,6 +607,11 @@ impl ConfigTransactor {
                     }
                 }
                 ConfigValue::Uint(n) => {
+                    if i64::try_from(*n).is_err() {
+                        return Err(ConfigError::SchemaViolation(format!(
+                            "key `{k}` value {n} cannot be recorded"
+                        )));
+                    }
                     if let Some(min) = spec.min_uint
                         && *n < min
                     {
@@ -434,13 +633,15 @@ impl ConfigTransactor {
         Ok(())
     }
 
-    fn apply_validated_batch(
+    /// `trial` is the id and the deadline of a trial that begins with this batch.
+    fn record_batch(
         &mut self,
         witness: &mut HostedWitness,
         op_id: &str,
         principal: &str,
         kind: BatchKind,
-        changes: BTreeMap<String, ConfigValue>,
+        changes: &BTreeMap<String, ConfigValue>,
+        trial: Option<(&str, i64)>,
     ) -> Result<ConfigRevision, ConfigError> {
         if principal.is_empty() || principal.contains('\0') {
             return Err(ConfigError::SchemaViolation(
@@ -453,50 +654,26 @@ impl ConfigTransactor {
             .ok_or_else(|| ConfigError::SchemaViolation("config revision overflow".into()))?;
         let next_rev_i64 = i64::try_from(next_rev)
             .map_err(|_| ConfigError::SchemaViolation("config revision exceeds i64::MAX".into()))?;
-        let prev_head = self.authority_head.clone();
-        let mut digest_input = format!(
-            "FOS-CFG-V1\0{prev_head}\0{next_rev}\0{principal}\0{}\0",
-            kind.as_str()
-        );
-        for (k, v) in &changes {
-            digest_input.push_str(k);
-            digest_input.push('=');
-            digest_input.push_str(&v.canonical_repr());
-            digest_input.push('\n');
+        let prev_head = &self.authority_head;
+        let new_head = batch_head(prev_head, next_rev, principal, kind, changes);
+        let values = changes.iter().map(|(k, v)| (k.clone(), v.to_json()));
+        let mut fields = vec![
+            ("method", JsonValue::str_val("config.commit")),
+            ("batch_kind", JsonValue::str_val(kind.as_str())),
+            ("revision", JsonValue::Int(next_rev_i64)),
+            ("prev_head", JsonValue::str_val(prev_head)),
+            ("new_head", JsonValue::str_val(&new_head)),
+            ("changes", JsonValue::Object(values.collect())),
+        ];
+        if let Some((trial_id, deadline_tick)) = trial {
+            fields.push(("trial_id", JsonValue::str_val(trial_id)));
+            fields.push(("deadline_tick", JsonValue::Int(deadline_tick)));
         }
-        let new_head = blake3_hex(digest_input.as_bytes());
-
-        witness
-            .append(
-                op_id,
-                principal,
-                WitnessKind::OpCommit,
-                JsonValue::obj(vec![
-                    ("method", JsonValue::str_val("config.commit")),
-                    ("batch_kind", JsonValue::str_val(kind.as_str())),
-                    ("revision", JsonValue::Int(next_rev_i64)),
-                    ("prev_head", JsonValue::str_val(&prev_head)),
-                    ("new_head", JsonValue::str_val(&new_head)),
-                ]),
-            )
-            .map_err(ConfigError::Plane)?;
-
-        for (k, v) in &changes {
-            self.effective.insert(k.clone(), v.clone());
-        }
-        self.revision = next_rev;
-        self.authority_head = new_head.clone();
-        self.generated_views = render_views(&self.authority_head, &self.effective);
-
-        let rev = ConfigRevision {
-            revision: next_rev,
-            prev_head,
-            new_head,
-            principal: principal.to_string(),
-            kind,
-            changes,
-        };
-        self.history.push(rev.clone());
+        let kind = WitnessKind::OpCommit;
+        let rec = witness.append(op_id, principal, kind, JsonValue::obj(fields));
+        let rec = rec.map_err(ConfigError::Plane)?;
+        let rev = self.apply_batch(&rec).map_err(ConfigError::Plane)?;
+        self.applied_seq = rec.seq;
         Ok(rev)
     }
 
@@ -525,9 +702,7 @@ impl ConfigTransactor {
         expected_head: &str,
         changes: BTreeMap<String, ConfigValue>,
     ) -> Result<ConfigRevision, ConfigError> {
-        if let Some(ref active) = self.active_trial
-            && active.outcome == TrialOutcome::Pending
-        {
+        if let Some(active) = self.pending_trial() {
             return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
         }
         if expected_head != self.authority_head {
@@ -538,7 +713,7 @@ impl ConfigTransactor {
             });
         }
         self.validate_changes(principal, &changes, true, false)?;
-        self.apply_validated_batch(witness, op_id, principal, BatchKind::Commit, changes)
+        self.record_batch(witness, op_id, principal, BatchKind::Commit, &changes, None)
     }
 
     /// Append a NEW rollback batch restoring the exact effective values at `target_revision`
@@ -550,9 +725,7 @@ impl ConfigTransactor {
         principal: &str,
         target_revision: u64,
     ) -> Result<ConfigRevision, ConfigError> {
-        if let Some(ref active) = self.active_trial
-            && active.outcome == TrialOutcome::Pending
-        {
+        if let Some(active) = self.pending_trial() {
             return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
         }
         if target_revision > self.revision {
@@ -564,9 +737,18 @@ impl ConfigTransactor {
             .map(|(k, spec)| (k.clone(), spec.default.clone()))
             .collect();
         for rev in self.history.iter().take(target_revision as usize) {
-            for (k, v) in &rev.changes {
-                target_state.insert(k.clone(), v.clone());
+            match &rev.changes {
+                Some(changes) => target_state.extend(changes.clone()),
+                None => target_state.clear(),
             }
+        }
+        let lost = self
+            .schema
+            .keys()
+            .filter(|k| !target_state.contains_key(*k));
+        let lost: Vec<String> = lost.cloned().collect();
+        if !lost.is_empty() {
+            return Err(ConfigError::ValuesNotRecorded(lost));
         }
         // Verify caller owns every key whose effective value actually changes (or is `admin:sys`).
         if principal != "admin:sys" {
@@ -586,7 +768,8 @@ impl ConfigTransactor {
         }
         // Validate every key being restored (freezing early-boot keys only if actually altered).
         self.validate_changes(principal, &target_state, false, true)?;
-        self.apply_validated_batch(witness, op_id, principal, BatchKind::Rollback, target_state)
+        let kind = BatchKind::Rollback;
+        self.record_batch(witness, op_id, principal, kind, &target_state, None)
     }
 
     /// Start a guarded configuration-only trial (`fos-ckj7`, `§21.4`).
@@ -599,9 +782,7 @@ impl ConfigTransactor {
         changes: BTreeMap<String, ConfigValue>,
         deadline_tick: u64,
     ) -> Result<GuardedTrial, ConfigError> {
-        if let Some(ref active) = self.active_trial
-            && active.outcome == TrialOutcome::Pending
-        {
+        if let Some(active) = self.pending_trial() {
             return Err(ConfigError::TrialAlreadyActive(active.trial_id.clone()));
         }
         if expected_head != self.authority_head {
@@ -612,32 +793,24 @@ impl ConfigTransactor {
             });
         }
         self.validate_changes(principal, &changes, true, false)?;
-        let lkg_revision = self.revision;
-        let lkg_head = self.authority_head.clone();
-        let lkg_effective = self.effective.clone();
-        let spent_at_start = self.spent_authority_units;
-
-        let op_id = format!("trial-start:{trial_id}");
-        let rev = self.apply_validated_batch(
+        // The way back has to be complete before a trial begins.
+        let lost = self.values_not_recorded();
+        if !lost.is_empty() {
+            return Err(ConfigError::ValuesNotRecorded(lost));
+        }
+        let deadline_tick = i64::try_from(deadline_tick)
+            .map_err(|_| ConfigError::SchemaViolation("deadline exceeds i64::MAX".into()))?;
+        self.record_batch(
             witness,
-            &op_id,
+            &trial_op_id(trial_id),
             principal,
             BatchKind::GuardedTrial,
-            changes,
+            &changes,
+            Some((trial_id, deadline_tick)),
         )?;
-        let trial = GuardedTrial {
-            trial_id: trial_id.to_string(),
-            trial_revision: rev.revision,
-            trial_head: rev.new_head,
-            lkg_revision,
-            lkg_head,
-            lkg_effective,
-            deadline_tick,
-            spent_authority_at_start: spent_at_start,
-            outcome: TrialOutcome::Pending,
-        };
-        self.active_trial = Some(trial.clone());
-        Ok(trial)
+        self.pending_trial()
+            .cloned()
+            .ok_or(ConfigError::NoActiveTrial)
     }
 
     /// Evaluate the trial cut at `now_tick` with `health_credited` (`fos-ckj7`, `fos-a2p2`).
@@ -658,14 +831,11 @@ impl ConfigTransactor {
                 "principal must be non-empty and NUL-free".into(),
             ));
         }
-        let trial = self
-            .active_trial
-            .clone()
-            .filter(|t| t.outcome == TrialOutcome::Pending)
-            .ok_or(ConfigError::NoActiveTrial)?;
+        let trial = self.pending_trial().cloned();
+        let trial = trial.ok_or(ConfigError::NoActiveTrial)?;
 
         if health_credited && now_tick <= trial.deadline_tick {
-            witness
+            let rec = witness
                 .append(
                     op_id,
                     principal,
@@ -677,23 +847,13 @@ impl ConfigTransactor {
                     ]),
                 )
                 .map_err(ConfigError::Plane)?;
-            if let Some(ref mut active) = self.active_trial {
-                active.outcome = TrialOutcome::Confirmed;
-            }
+            self.apply(&rec).map_err(ConfigError::Plane)?;
             return Ok(TrialOutcome::Confirmed);
         }
 
         // Withheld health -> append revert batch restoring LKG settings while advancing history!
-        let _rev = self.apply_validated_batch(
-            witness,
-            op_id,
-            principal,
-            BatchKind::GuardedTrialRevert,
-            trial.lkg_effective.clone(),
-        )?;
-        if let Some(ref mut active) = self.active_trial {
-            active.outcome = TrialOutcome::Reverted;
-        }
+        let (kind, back) = (BatchKind::GuardedTrialRevert, &trial.lkg_effective);
+        self.record_batch(witness, op_id, principal, kind, back, None)?;
         Ok(TrialOutcome::Reverted)
     }
 
@@ -736,22 +896,43 @@ fn is_valid_posix_username(s: &str) -> bool {
     first_ok && rest_ok
 }
 
+fn damaged(rec: &WitnessRecord, why: &str) -> PlaneError {
+    PlaneError::ChainTampered(format!("configuration record at seq {}: {why}", rec.seq))
+}
+
+/// The head that a batch gives. It covers every value.
+fn batch_head(
+    prev_head: &str,
+    revision: u64,
+    principal: &str,
+    kind: BatchKind,
+    changes: &BTreeMap<String, ConfigValue>,
+) -> String {
+    let kind = kind.as_str();
+    let mut input = format!("FOS-CFG-V1\0{prev_head}\0{revision}\0{principal}\0{kind}\0");
+    for (k, v) in changes {
+        input.push_str(k);
+        input.push('=');
+        input.push_str(&v.canonical_repr());
+        input.push('\n');
+    }
+    blake3_hex(input.as_bytes())
+}
+
 fn render_views(
     authority_head: &str,
     effective: &BTreeMap<String, ConfigValue>,
 ) -> GeneratedZoneViews {
-    let ns = effective
-        .get("net.dns.nameserver")
-        .and_then(ConfigValue::as_str)
-        .unwrap_or("127.0.0.1");
-    let host = effective
-        .get("zone.hostname")
-        .and_then(ConfigValue::as_str)
-        .unwrap_or("fos-zone");
-    let user = effective
-        .get("zone.default_user")
-        .and_then(ConfigValue::as_str)
-        .unwrap_or("agent");
+    // `config.views` refuses to hand out views without these values.
+    let value = |key| {
+        effective
+            .get(key)
+            .and_then(ConfigValue::as_str)
+            .unwrap_or("")
+    };
+    let ns = value("net.dns.nameserver");
+    let host = value("zone.hostname");
+    let user = value("zone.default_user");
 
     let resolv_conf =
         format!("# generated from authority_head={authority_head}\nnameserver {ns}\n");
@@ -930,4 +1111,185 @@ pub fn run_sta07_integrated(
         ),
         ("all_passed", JsonValue::Bool(all_passed)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::settle_tests::profile;
+    use std::fs;
+
+    const NET: &str = "admin:net";
+    const DNS: &str = "net.dns.nameserver";
+
+    fn config_from(records: &[WitnessRecord]) -> Result<ConfigTransactor, PlaneError> {
+        ConfigTransactor::from_records(ConfigTransactor::default_system_schema(), records)
+    }
+
+    fn server(address: &str) -> BTreeMap<String, ConfigValue> {
+        BTreeMap::from([(DNS.to_owned(), ConfigValue::Text(address.to_owned()))])
+    }
+
+    /// A record is used as it was written, or the log is refused.
+    #[test]
+    fn fos_zckc7_15_a_damaged_record_gives_no_settings() {
+        let (root, jail) = profile("config-damaged");
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut config = config_from(&[]).unwrap();
+        let head = |config: &ConfigTransactor| config.authority_head().to_owned();
+        let now = head(&config);
+        let done = config.commit_batch(&mut log, "one", NET, &now, server("10.0.0.1"));
+        done.unwrap();
+        config
+            .rollback_to_revision(&mut log, "back", NET, 0)
+            .unwrap();
+        config.spend_authority(&mut log, "spend", NET, 3).unwrap();
+        for (id, tick, outcome) in [
+            ("late", 6, TrialOutcome::Reverted),
+            ("good", 5, TrialOutcome::Confirmed),
+        ] {
+            let now = head(&config);
+            config
+                .start_config_trial(&mut log, id, NET, &now, server("10.0.0.2"), 5)
+                .unwrap();
+            let end = config.evaluate_trial_cut(&mut log, &format!("end-{id}"), NET, tick, true);
+            assert_eq!(end.unwrap(), outcome);
+        }
+        let records = log.records();
+        assert_eq!(records.len(), 7);
+        assert!(config_from(records).unwrap() == config);
+
+        let mut refused = 0;
+        let mut refuse = |records: &[WitnessRecord], what: &str| {
+            let result = config_from(records);
+            assert!(
+                matches!(result, Err(PlaneError::ChainTampered(_))),
+                "{what}"
+            );
+            refused += 1;
+        };
+        for (at, rec) in records.iter().enumerate() {
+            let JsonValue::Object(fields) = &rec.payload else {
+                panic!("{rec:?}");
+            };
+            let batch = fields.contains_key("changes");
+            for (key, value) in fields.iter().filter(|(key, _)| *key != "method") {
+                let mut damaged = records.to_vec();
+                let mut set = |value: Option<JsonValue>| {
+                    let mut fields = fields.clone();
+                    match value {
+                        Some(value) => fields.insert(key.clone(), value),
+                        None => fields.remove(key),
+                    };
+                    damaged[at].payload = JsonValue::Object(fields);
+                    damaged.clone()
+                };
+                let what = format!("record {at} without `{key}`");
+                let without = set(None);
+                if key == "changes" {
+                    // It looks like one from before the values were recorded. No
+                    // setting may get a value that it does not have.
+                    if let Ok(other) = config_from(&without) {
+                        let known = other.effective.iter();
+                        let mut wrong = known.filter(|(k, v)| config.effective(k) != Some(v));
+                        assert_eq!(wrong.next(), None, "{what}");
+                    }
+                } else {
+                    refuse(&without, &what);
+                }
+                // The other two are covered by the chain of the log alone.
+                if !["trial_id", "deadline_tick", "units"].contains(&key.as_str()) || !batch {
+                    let other = match value {
+                        JsonValue::Int(_) if key == "units" => JsonValue::Int(-1),
+                        JsonValue::Int(n) => JsonValue::Int(n + 1),
+                        JsonValue::Object(_) => {
+                            JsonValue::obj(vec![(DNS, JsonValue::str_val("10.0.0.9"))])
+                        }
+                        _ => JsonValue::str_val("commit "),
+                    };
+                    refuse(&set(Some(other)), &format!("record {at}, other `{key}`"));
+                }
+            }
+            if batch {
+                let mut damaged = records.to_vec();
+                damaged[at].principal = "admin:sys".into();
+                refuse(&damaged, &format!("record {at}, other principal"));
+                let mut damaged = records.to_vec();
+                damaged.remove(at);
+                if at + 1 < records.len() {
+                    refuse(&damaged, &format!("no record {at}"));
+                }
+            }
+        }
+        println!("{refused} damaged logs refused");
+        assert!(refused > 30, "{refused}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Before, no values were recorded, and each server began again at the first
+    /// revision. Such a log opens, its revisions count, and nothing is made up.
+    #[test]
+    fn fos_zckc7_15_an_old_log_opens_without_its_values() {
+        let (root, jail) = profile("config-old");
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        fn old(log: &mut HostedWitness, op_id: &str, kind: &str, revision: i64, heads: [&str; 2]) {
+            let fields = vec![
+                ("method", JsonValue::str_val("config.commit")),
+                ("batch_kind", JsonValue::str_val(kind)),
+                ("revision", JsonValue::Int(revision)),
+                ("prev_head", JsonValue::str_val(heads[0])),
+                ("new_head", JsonValue::str_val(heads[1])),
+            ];
+            let (kind, fields) = (WitnessKind::OpCommit, JsonValue::obj(fields));
+            log.append(op_id, NET, kind, fields).unwrap();
+        }
+        old(&mut log, "a", "commit", 1, [GENESIS_HASH, "h1"]);
+        old(&mut log, "b", "rollback", 2, ["h1", "h2"]);
+        old(&mut log, "c", "commit", 1, [GENESIS_HASH, "h3"]);
+        old(&mut log, "trial-start:t", "guarded_trial", 2, ["h3", "h4"]);
+        let confirmed = vec![
+            ("method", JsonValue::str_val("config.trial_confirmed")),
+            ("trial_id", JsonValue::str_val("t")),
+            ("revision", JsonValue::Int(2)),
+        ];
+        let (kind, confirmed) = (WitnessKind::OpCommit, JsonValue::obj(confirmed));
+        log.append("d", NET, kind, confirmed).unwrap();
+
+        let mut config = config_from(log.records()).unwrap();
+        assert_eq!((config.revision(), config.authority_head()), (4, "h4"));
+        assert_eq!(config.values_not_recorded().len(), 5);
+        let set = config.commit_batch(&mut log, "e", NET, "h4", server("10.0.0.1"));
+        assert_eq!(set.unwrap().revision, 5);
+        let lost = config.values_not_recorded();
+        assert!(
+            lost.len() == 4 && !lost.contains(&DNS.to_owned()),
+            "{lost:?}"
+        );
+
+        let before = log.records().len();
+        for target in [2, 5] {
+            let back = config.rollback_to_revision(&mut log, "f", "admin:sys", target);
+            assert!(matches!(back, Err(ConfigError::ValuesNotRecorded(_))));
+        }
+        let now = config.authority_head().to_owned();
+        let trial = config.start_config_trial(&mut log, "u", NET, &now, server("10.0.0.2"), 5);
+        assert_eq!(trial, Err(ConfigError::ValuesNotRecorded(lost)));
+        assert_eq!(log.records().len(), before);
+
+        config
+            .rollback_to_revision(&mut log, "f", "admin:sys", 0)
+            .unwrap();
+        assert_eq!(config.values_not_recorded(), Vec::<String>::new());
+        assert_eq!(
+            config.effective_all(),
+            config_from(&[]).unwrap().effective_all()
+        );
+        assert!(config_from(log.records()).unwrap() == config);
+
+        // A head that nothing led to is damage in an old record too.
+        old(&mut log, "g", "commit", 7, ["h9", "h10"]);
+        let result = config_from(log.records());
+        assert!(matches!(result, Err(PlaneError::ChainTampered(_))));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

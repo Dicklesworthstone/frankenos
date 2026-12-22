@@ -16,7 +16,7 @@ use crate::atlas::{HostedAtlas, OpLifecycle, lease_end, workspace_path};
 use crate::audit::{
     AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
 };
-use crate::config::{ConfigError, ConfigTransactor, ConfigValue, TrialOutcome};
+use crate::config::{ConfigError, ConfigTransactor, ConfigValue, TrialOutcome, trial_op_id};
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::crash::{
     BootSlot, ClearanceLevel, CrashError, CrashKind, CrashOrigin, CrashRecord, LocalCrashStore,
@@ -34,16 +34,17 @@ use crate::secrets::{
     SimulatedSealPolicy, VaultRole,
 };
 use crate::witness::{
-    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, keep_cut, now_ms,
+    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, keep_cut, now_ms,
 };
 use crate::workflow::{
     EditKeyScope, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
-    WorkspaceProjection, depot_not_writable, lease_conflict, live_swarm, lock_server, lock_stores,
-    open_depot, query_workspace_records, record_cut, swarm_receipt, wait_for_stores,
-    workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
-    workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork, workspace_fork_edit,
-    workspace_idem_compact, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
-    workspace_lease_renew, workspace_promote, workspace_situation, workspace_undo,
+    WorkspaceProjection, depot_not_writable, is_protected, is_server_operation, lease_conflict,
+    live_swarm, lock_server, lock_stores, open_depot, query_workspace_records, record_cut,
+    swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
+    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork,
+    workspace_fork_edit, workspace_idem_compact, workspace_lease_acquire, workspace_lease_list,
+    workspace_lease_release, workspace_lease_renew, workspace_promote, workspace_situation,
+    workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -146,6 +147,83 @@ struct RetiredService {
     token: Option<String>,
 }
 
+/// The budget for calls to providers and the named anchors, as the log gives
+/// them. Only its records change them (`fos-zckc7.15`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Recorded {
+    budget: BudgetLedger,
+    // One more for each change of the budget.
+    capture_seq: u64,
+    anchors: BTreeMap<String, EvidenceAnchor>,
+    applied_seq: u64,
+}
+
+impl Recorded {
+    fn from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+        let budget = BudgetLedger::new(1000, 100, 50);
+        let mut recorded = Self {
+            budget: budget.map_err(|e| PlaneError::InvalidInput(e.to_string()))?,
+            capture_seq: 1,
+            anchors: BTreeMap::new(),
+            applied_seq: 0,
+        };
+        for rec in records {
+            recorded.apply(rec)?;
+        }
+        Ok(recorded)
+    }
+
+    fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let damaged = |why: &str| {
+            PlaneError::ChainTampered(format!("record at seq {} cannot be used: {why}", rec.seq))
+        };
+        let field = |key: &str| rec.payload.get(key);
+        let text = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_str);
+            value.map(str::to_owned).ok_or_else(|| damaged(key))
+        };
+        let number = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_u64);
+            value.ok_or_else(|| damaged(key))
+        };
+        let method = field("method").and_then(JsonValue::as_str);
+        let changed = match method.filter(|_| rec.kind == WitnessKind::OpCommit) {
+            Some("exposure.reserve") => {
+                let (id, most) = (text("res_id")?, number("max_exposure")?);
+                self.budget.reserve_max_exposure(&id, most).map(|_| true)
+            }
+            Some("exposure.cancel") => {
+                let id = text("res_id")?;
+                self.budget.cancel_reservation(&id).map(|()| true)
+            }
+            Some("exposure.reconcile") => {
+                let used = match field("actual_usage") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(_) => Some(number("actual_usage")?),
+                };
+                let id = text("res_id")?;
+                self.budget.reconcile_exposure(&id, used).map(|_| true)
+            }
+            Some("anchor.capture") => {
+                let anchor = EvidenceAnchor {
+                    cut_seq: number("cut_seq")?,
+                    cut_hash: text("cut_hash")?,
+                    table: text("table")?,
+                    result_hash: text("result_hash")?,
+                    anchor_digest: text("anchor_digest")?,
+                };
+                self.anchors.insert(text("anchor_id")?, anchor);
+                Ok(false)
+            }
+            _ => Ok(false),
+        };
+        let changed = changed.map_err(|e| damaged(&e.to_string()))?;
+        self.capture_seq += u64::from(changed);
+        self.applied_seq = rec.seq;
+        Ok(())
+    }
+}
+
 /// Shared state behind both `nerve.sock` (`fos`) and `mcp.sock` (MCP gateway).
 pub struct HostedState {
     jail: ProfileJail,
@@ -165,7 +243,9 @@ pub struct HostedState {
     /// What the log says about approvals. Only its records change it.
     approvals: ApprovalBroker,
     vault: SecretsVault,
+    /// Also only what the log says.
     config: ConfigTransactor,
+    recorded: Recorded,
     audit: AuditWitness,
     crashes: LocalCrashStore,
     last_sealed_blob: Option<SealedCrashBlob>,
@@ -173,10 +253,7 @@ pub struct HostedState {
     graph: SystemGraph,
     identity: IdentityAuthority,
     stale_identity_cache: StaleAtlasIdentityCache,
-    anchors: BTreeMap<String, EvidenceAnchor>,
     retention_floor_seq: u64,
-    exposure_ledger: BudgetLedger,
-    live_capture_seq: u64,
     mcp_channels: mcp::Channels,
     // Held while a server uses this state, so that no second one starts.
     serving: Option<WorkspaceLock>,
@@ -197,6 +274,10 @@ impl Drop for HostedState {
 enum DispatchOutcome {
     Reply(JsonValue),
     DropConnection,
+}
+
+fn config_from(records: &[WitnessRecord]) -> Result<ConfigTransactor, PlaneError> {
+    ConfigTransactor::from_records(ConfigTransactor::default_system_schema(), records)
 }
 
 impl HostedState {
@@ -245,12 +326,11 @@ impl HostedState {
             release_signed: true,
         };
         let vault = SecretsVault::open(vault_witness, &passphrase, seal_policy, boot_profile);
-        let config = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+        let config = config_from(witness.records())?;
+        let recorded = Recorded::from_records(witness.records())?;
         let mut graph = SystemGraph::new();
         graph.add_node("init.supervisor", "public", "hosted-plane-supervisor");
         let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
-        let exposure_ledger = BudgetLedger::new(1000, 100, 50)
-            .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
         // A region number is recorded before its worker starts, so a new worker
         // never gets the number and the socket of an old one.
         let regions = witness.records().iter().filter_map(|rec| {
@@ -275,6 +355,7 @@ impl HostedState {
             approvals,
             vault,
             config,
+            recorded,
             audit: AuditWitness::new(),
             crashes: LocalCrashStore::new(),
             last_sealed_blob: None,
@@ -282,10 +363,7 @@ impl HostedState {
             graph,
             identity,
             stale_identity_cache: StaleAtlasIdentityCache::default(),
-            anchors: BTreeMap::new(),
             retention_floor_seq: 1,
-            exposure_ledger,
-            live_capture_seq: 1,
             mcp_channels: mcp::Channels::default(),
             serving: None,
             depot_refused,
@@ -352,6 +430,12 @@ impl HostedState {
         for rec in new(self.approvals.applied_seq()) {
             self.approvals.apply(rec)?;
         }
+        for rec in new(self.config.applied_seq()) {
+            self.config.apply(rec)?;
+        }
+        for rec in new(self.recorded.applied_seq) {
+            self.recorded.apply(rec)?;
+        }
         Ok(())
     }
 
@@ -361,8 +445,10 @@ impl HostedState {
             keep_cut(&mut self.cuts, cut);
         }
         let approvals = ApprovalBroker::from_records(witness.records())?;
+        let config = config_from(witness.records())?;
+        let recorded = Recorded::from_records(witness.records())?;
         self.atlas = HostedAtlas::rebuild_from_records(witness.records())?;
-        self.approvals = approvals;
+        (self.approvals, self.config, self.recorded) = (approvals, config, recorded);
         self.witness = witness;
         self.advance_counters();
         Ok(())
@@ -421,11 +507,6 @@ impl HostedState {
                 JsonValue::Array(self.cuts.iter().map(CutLine::to_json).collect()),
             ),
         ])
-    }
-
-    fn reload_from_disk(&mut self) -> Result<(), PlaneError> {
-        self.reload_log()?;
-        self.reload_depot()
     }
 
     pub fn jail(&self) -> &ProfileJail {
@@ -525,23 +606,70 @@ impl HostedState {
         kind: WitnessKind,
         payload: JsonValue,
     ) -> Result<u64, PlaneError> {
-        if matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit) {
-            let method = payload.get("method").and_then(JsonValue::as_str);
-            if let Some(existing) = self.atlas.operations.get(op_id)
-                && (existing.principal != principal || method.is_none_or(|m| existing.method != m))
-            {
-                return Err(PlaneError::InvalidInput(format!(
-                    "op_id `{op_id}` already bound to a different principal or method"
-                )));
-            }
-        }
         self.record_cuts()?;
-        let rec = self.witness.append(op_id, principal, kind, payload)?;
+        self.witness.append(op_id, principal, kind, payload)?;
+        self.show_recorded()
+    }
+
+    /// Take in what was just recorded.
+    fn show_recorded(&mut self) -> Result<u64, PlaneError> {
+        let seq = self.witness.head_seq();
         self.catch_up().map_err(|e| PlaneError::RecordedOnly {
-            seq: rec.seq,
+            seq,
             reason: e.to_string(),
         })?;
-        Ok(rec.seq)
+        Ok(seq)
+    }
+
+    /// Record a change that is no more than its record. Names that clients chose
+    /// go into the log with it, so none of them may hold a credential.
+    fn record_change(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        method: &str,
+        mut fields: Vec<(&str, JsonValue)>,
+    ) -> Result<u64, WorkflowError> {
+        let texts = fields.iter().filter_map(|(_, value)| value.as_str());
+        self.refuse_protected(texts)?;
+        fields.push(("method", JsonValue::str_val(method)));
+        let payload = JsonValue::obj(fields);
+        let done = self.record_and_apply(op_id, principal, WitnessKind::OpCommit, payload);
+        done.map_err(|e| {
+            let (code, message, details) = Self::map_record_err(&e);
+            WorkflowError::new(code, message, details)
+        })
+    }
+
+    fn refuse_protected<'a>(
+        &self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), WorkflowError> {
+        let mut texts = texts.into_iter();
+        if texts.any(|text| is_protected(Some(&self.vault), text.as_bytes())) {
+            return Err(WorkflowError::new(
+                "EXFIL_REFUSED",
+                "refused recording protected material",
+                JsonValue::obj(vec![("recorded", JsonValue::Bool(false))]),
+            ));
+        }
+        Ok(())
+    }
+
+    fn refusal(
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        e: &WorkflowError,
+    ) -> DispatchOutcome {
+        DispatchOutcome::Reply(Self::err_envelope(
+            request_id,
+            posture,
+            surface,
+            e.code,
+            &e.message,
+            e.details.clone(),
+        ))
     }
 
     /// The reply to a change whose record failed. It tells the caller whether
@@ -552,21 +680,20 @@ impl HostedState {
         surface: &str,
         e: &PlaneError,
     ) -> JsonValue {
+        let (code, message, details) = Self::map_record_err(e);
+        Self::err_envelope(request_id, posture, surface, code, &message, details)
+    }
+
+    fn map_record_err(e: &PlaneError) -> (&'static str, String, JsonValue) {
         let failure = WorkflowError::from_plane(e.clone());
         let code = match e {
             PlaneError::ChangesRefused(_)
+            | PlaneError::OperationTaken(_)
             | PlaneError::OutcomeUnknown(_)
             | PlaneError::RecordedOnly { .. } => failure.code,
             _ => "WITNESS_ERROR",
         };
-        Self::err_envelope(
-            request_id,
-            posture,
-            surface,
-            code,
-            &failure.message,
-            failure.details,
-        )
+        (code, failure.message, failure.details)
     }
 
     fn validate_posture_claim(args: &JsonValue) -> Result<(), PlaneError> {
@@ -645,6 +772,16 @@ impl HostedState {
         args: &JsonValue,
     ) -> DispatchOutcome {
         let posture = MediationPosture::from_participating(participating);
+        if is_server_operation(op_id) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "names of this form belong to operations of the server. Choose another `op_id`",
+                JsonValue::obj(vec![("op_id", JsonValue::str_val(op_id))]),
+            ));
+        }
 
         // Guard against blindly repeating or conflicting an operation that already has
         // an existing Witness intent/commit record (`FOS-INV-16`).
@@ -1550,16 +1687,22 @@ impl HostedState {
                 self.handle_identity_bind_agent(request_id, posture, surface, args)
             }
             "anchor.as-of" => self.handle_anchor_as_of(request_id, posture, surface, args),
-            "anchor.capture" => self.handle_anchor_capture(request_id, posture, surface, args),
+            "anchor.capture" => {
+                self.handle_anchor_capture(request_id, posture, surface, op_id, principal, args)
+            }
             "anchor.verify" => self.handle_anchor_verify(request_id, posture, surface, args),
             "anchor.export-verify" => {
                 self.handle_anchor_export_verify(request_id, posture, surface, args)
             }
             "exposure.status" => self.handle_exposure_status(request_id, posture, surface),
-            "exposure.reserve" => self.handle_exposure_reserve(request_id, posture, surface, args),
-            "exposure.cancel" => self.handle_exposure_cancel(request_id, posture, surface, args),
+            "exposure.reserve" => {
+                self.handle_exposure_reserve(request_id, posture, surface, op_id, principal, args)
+            }
+            "exposure.cancel" => {
+                self.handle_exposure_cancel(request_id, posture, surface, op_id, principal, args)
+            }
             "exposure.reconcile" => {
-                self.handle_exposure_reconcile(request_id, posture, surface, args)
+                self.handle_exposure_reconcile(request_id, posture, surface, op_id, principal, args)
             }
             "capsule.assemble" => self.handle_capsule_assemble(request_id, posture, surface, args),
             "workspace.situation"
@@ -5525,15 +5668,15 @@ impl HostedState {
                 format!("unknown config revision {r}"),
                 JsonValue::obj(vec![("revision", JsonValue::Int(r as i64))]),
             ),
-            ConfigError::Plane(e) => ("WITNESS_ERROR", e.to_string(), JsonValue::Null),
-        }
-    }
-
-    fn config_value_json(v: &ConfigValue) -> JsonValue {
-        match v {
-            ConfigValue::Text(s) => JsonValue::str_val(s),
-            ConfigValue::Uint(n) => JsonValue::Int(*n as i64),
-            ConfigValue::Bool(b) => JsonValue::Bool(*b),
+            ConfigError::ValuesNotRecorded(keys) => {
+                let keys = keys.iter().map(JsonValue::str_val).collect();
+                (
+                    "CONFIG_VALUES_NOT_RECORDED",
+                    "this log is from before the values of a change were recorded. Set the keys again, or roll back to revision 0".into(),
+                    JsonValue::obj(vec![("keys", JsonValue::Array(keys))]),
+                )
+            }
+            ConfigError::Plane(e) => Self::map_record_err(&e),
         }
     }
 
@@ -5585,6 +5728,8 @@ impl HostedState {
             };
             out.insert(k.clone(), parsed);
         }
+        self.refuse_protected(out.values().filter_map(ConfigValue::as_str))
+            .map_err(|e| (e.code, e.message))?;
         Ok(out)
     }
 
@@ -5618,11 +5763,11 @@ impl HostedState {
             {
                 continue;
             }
-            let val = self.config.effective(k).unwrap_or(&spec.default);
+            let value = self.config.effective(k);
             entries.push(JsonValue::obj(vec![
                 ("key", JsonValue::str_val(k)),
-                ("kind", JsonValue::str_val(val.kind_name())),
-                ("value", Self::config_value_json(val)),
+                ("kind", JsonValue::str_val(spec.default.kind_name())),
+                ("value", value.map_or(JsonValue::Null, ConfigValue::to_json)),
                 ("owner", JsonValue::str_val(&spec.owner_principal)),
                 ("guarded", JsonValue::Bool(spec.guarded)),
                 ("requires_restart", JsonValue::Bool(spec.requires_restart)),
@@ -5643,11 +5788,14 @@ impl HostedState {
                 ("outcome", JsonValue::str_val(outcome)),
             ])
         });
+        let lost = self.config.values_not_recorded();
+        let lost = lost.iter().map(JsonValue::str_val).collect();
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
             surface,
             JsonValue::obj(vec![
+                ("values_not_recorded", JsonValue::Array(lost)),
                 ("revision", JsonValue::Int(self.config.revision() as i64)),
                 (
                     "authority_head",
@@ -5738,15 +5886,8 @@ impl HostedState {
                 ));
             }
         };
-        if let Err(e) = self.reload_from_disk() {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_RELOAD_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+        if let Err(e) = self.show_recorded() {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
@@ -5808,15 +5949,8 @@ impl HostedState {
                     ));
                 }
             };
-        if let Err(e) = self.reload_from_disk() {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_RELOAD_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+        if let Err(e) = self.show_recorded() {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
@@ -5901,7 +6035,10 @@ impl HostedState {
                 ));
             }
         };
-        let trial_op_id = format!("trial-start-{trial_id}");
+        if let Err(e) = self.refuse_protected([trial_id]) {
+            return Self::refusal(request_id, posture, surface, &e);
+        }
+        let trial_op_id = trial_op_id(trial_id);
         if self.atlas.operations.contains_key(&trial_op_id) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -5928,15 +6065,8 @@ impl HostedState {
                 ));
             }
         };
-        if let Err(e) = self.reload_from_disk() {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_RELOAD_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+        if let Err(e) = self.show_recorded() {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
@@ -6005,15 +6135,8 @@ impl HostedState {
                 ));
             }
         };
-        if let Err(e) = self.reload_from_disk() {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "WITNESS_RELOAD_ERROR",
-                &e.to_string(),
-                JsonValue::Null,
-            ));
+        if let Err(e) = self.show_recorded() {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
         }
         let outcome_str = match outcome {
             TrialOutcome::Pending => "pending",
@@ -6125,6 +6248,13 @@ impl HostedState {
         surface: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let lost = self.config.values_not_recorded();
+        if !lost.is_empty() {
+            let (code, msg, det) = Self::map_config_err(ConfigError::ValuesNotRecorded(lost));
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id, posture, surface, code, &msg, det,
+            ));
+        }
         let views = self.config.generated_views();
         let mut synced_zone: Option<String> = None;
         if let Some(zone) = args
@@ -8139,11 +8269,14 @@ impl HostedState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_anchor_capture(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(anchor_id) = args
@@ -8180,16 +8313,21 @@ impl HostedState {
             .unwrap_or("atlas");
         match capture_anchor(&self.witness, self.retention_floor_seq, cut_seq, table) {
             Ok(anchor) => {
-                let reply = JsonValue::obj(vec![
+                let fields = vec![
                     ("anchor_id", JsonValue::str_val(anchor_id)),
                     ("cut_seq", JsonValue::Int(anchor.cut_seq as i64)),
                     ("table", JsonValue::str_val(&anchor.table)),
                     ("cut_hash", JsonValue::str_val(&anchor.cut_hash)),
                     ("result_hash", JsonValue::str_val(&anchor.result_hash)),
                     ("anchor_digest", JsonValue::str_val(&anchor.anchor_digest)),
-                ]);
-                self.anchors.insert(anchor_id.to_string(), anchor);
-                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, reply))
+                ];
+                let reply = JsonValue::obj(fields.clone());
+                match self.record_change(op_id, principal, "anchor.capture", fields) {
+                    Ok(_) => DispatchOutcome::Reply(Self::ok_envelope(
+                        request_id, posture, surface, reply,
+                    )),
+                    Err(e) => Self::refusal(request_id, posture, surface, &e),
+                }
             }
             Err(e) => DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -8223,7 +8361,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(mut anchor) = self.anchors.get(anchor_id).cloned() else {
+        let Some(mut anchor) = self.recorded.anchors.get(anchor_id).cloned() else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -8475,7 +8613,7 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
     ) -> DispatchOutcome {
-        let conserved = self.exposure_ledger.verify_conservation().is_ok();
+        let conserved = self.recorded.budget.verify_conservation().is_ok();
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -8483,43 +8621,46 @@ impl HostedState {
             JsonValue::obj(vec![
                 (
                     "total_grant",
-                    JsonValue::Int(self.exposure_ledger.total_grant() as i64),
+                    JsonValue::Int(self.recorded.budget.total_grant() as i64),
                 ),
                 (
                     "cleanup_reserve",
-                    JsonValue::Int(self.exposure_ledger.cleanup_reserve() as i64),
+                    JsonValue::Int(self.recorded.budget.cleanup_reserve() as i64),
                 ),
                 (
                     "final_turn_reserve",
-                    JsonValue::Int(self.exposure_ledger.final_turn_reserve() as i64),
+                    JsonValue::Int(self.recorded.budget.final_turn_reserve() as i64),
                 ),
-                ("spent", JsonValue::Int(self.exposure_ledger.spent() as i64)),
+                ("spent", JsonValue::Int(self.recorded.budget.spent() as i64)),
                 (
                     "carved_total",
-                    JsonValue::Int(self.exposure_ledger.carved_total() as i64),
+                    JsonValue::Int(self.recorded.budget.carved_total() as i64),
                 ),
                 (
                     "unsettled_exposure_total",
-                    JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                    JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
                 ),
                 (
                     "available",
-                    JsonValue::Int(self.exposure_ledger.available() as i64),
+                    JsonValue::Int(self.recorded.budget.available() as i64),
                 ),
                 ("conserved", JsonValue::Bool(conserved)),
                 (
                     "live_capture_seq",
-                    JsonValue::Int(self.live_capture_seq as i64),
+                    JsonValue::Int(self.recorded.capture_seq as i64),
                 ),
             ]),
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_exposure_reserve(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(res_id) = args
@@ -8546,12 +8687,17 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        match self
-            .exposure_ledger
-            .reserve_max_exposure(res_id, max_exposure)
-        {
+        // Tried on a copy. Its record then changes the budget itself.
+        let mut after = self.recorded.budget.clone();
+        match after.reserve_max_exposure(res_id, max_exposure) {
             Ok(available) => {
-                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
+                let change = vec![
+                    ("res_id", JsonValue::str_val(res_id)),
+                    ("max_exposure", JsonValue::Int(max_exposure as i64)),
+                ];
+                if let Err(e) = self.record_change(op_id, principal, "exposure.reserve", change) {
+                    return Self::refusal(request_id, posture, surface, &e);
+                }
                 DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
                     posture,
@@ -8562,11 +8708,11 @@ impl HostedState {
                         ("available", JsonValue::Int(available as i64)),
                         (
                             "unsettled_exposure_total",
-                            JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                            JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
                         ),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.live_capture_seq as i64),
+                            JsonValue::Int(self.recorded.capture_seq as i64),
                         ),
                     ]),
                 ))
@@ -8585,11 +8731,14 @@ impl HostedState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_exposure_cancel(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(res_id) = args
@@ -8606,9 +8755,17 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        match self.exposure_ledger.cancel_reservation(res_id) {
+        let mut after = self.recorded.budget.clone();
+        match after.cancel_reservation(res_id) {
             Ok(()) => {
-                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
+                // Cancelled again, it stays as it is.
+                if after != self.recorded.budget {
+                    let change = vec![("res_id", JsonValue::str_val(res_id))];
+                    let done = self.record_change(op_id, principal, "exposure.cancel", change);
+                    if let Err(e) = done {
+                        return Self::refusal(request_id, posture, surface, &e);
+                    }
+                }
                 DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
                     posture,
@@ -8618,15 +8775,15 @@ impl HostedState {
                         ("state", JsonValue::str_val("CancelledPendingReconcile")),
                         (
                             "available",
-                            JsonValue::Int(self.exposure_ledger.available() as i64),
+                            JsonValue::Int(self.recorded.budget.available() as i64),
                         ),
                         (
                             "unsettled_exposure_total",
-                            JsonValue::Int(self.exposure_ledger.unsettled_exposure_total() as i64),
+                            JsonValue::Int(self.recorded.budget.unsettled_exposure_total() as i64),
                         ),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.live_capture_seq as i64),
+                            JsonValue::Int(self.recorded.capture_seq as i64),
                         ),
                     ]),
                 ))
@@ -8645,11 +8802,14 @@ impl HostedState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_exposure_reconcile(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(res_id) = args
@@ -8679,13 +8839,18 @@ impl HostedState {
                 ));
             }
         };
-        match self
-            .exposure_ledger
-            .reconcile_exposure(res_id, actual_usage)
-        {
+        let mut after = self.recorded.budget.clone();
+        match after.reconcile_exposure(res_id, actual_usage) {
             Ok((actual_spent, refunded)) => {
-                self.live_capture_seq = self.live_capture_seq.saturating_add(1);
-                let conserved = self.exposure_ledger.verify_conservation().is_ok();
+                let used = actual_usage.map_or(JsonValue::Null, |n| JsonValue::Int(n as i64));
+                let change = vec![
+                    ("res_id", JsonValue::str_val(res_id)),
+                    ("actual_usage", used),
+                ];
+                if let Err(e) = self.record_change(op_id, principal, "exposure.reconcile", change) {
+                    return Self::refusal(request_id, posture, surface, &e);
+                }
+                let conserved = self.recorded.budget.verify_conservation().is_ok();
                 DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
                     posture,
@@ -8694,15 +8859,15 @@ impl HostedState {
                         ("res_id", JsonValue::str_val(res_id)),
                         ("actual_spent", JsonValue::Int(actual_spent as i64)),
                         ("refunded", JsonValue::Int(refunded as i64)),
-                        ("spent", JsonValue::Int(self.exposure_ledger.spent() as i64)),
+                        ("spent", JsonValue::Int(self.recorded.budget.spent() as i64)),
                         (
                             "available",
-                            JsonValue::Int(self.exposure_ledger.available() as i64),
+                            JsonValue::Int(self.recorded.budget.available() as i64),
                         ),
                         ("conserved", JsonValue::Bool(conserved)),
                         (
                             "live_capture_seq",
-                            JsonValue::Int(self.live_capture_seq as i64),
+                            JsonValue::Int(self.recorded.capture_seq as i64),
                         ),
                     ]),
                 ))
@@ -8760,7 +8925,7 @@ impl HostedState {
             }
         };
         let expected_seq = match Self::parse_opt_u64(args, "expected_capture_seq") {
-            Ok(opt) => opt.unwrap_or(self.live_capture_seq),
+            Ok(opt) => opt.unwrap_or(self.recorded.capture_seq),
             Err(msg) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -8773,9 +8938,9 @@ impl HostedState {
             }
         };
         let live = LiveBudgetCapture {
-            capture_seq: self.live_capture_seq,
-            budget_spent: self.exposure_ledger.spent(),
-            budget_available: self.exposure_ledger.available(),
+            capture_seq: self.recorded.capture_seq,
+            budget_spent: self.recorded.budget.spent(),
+            budget_available: self.recorded.budget.available(),
         };
         let head = self.witness.head_seq();
         let specs = vec![
@@ -10191,7 +10356,7 @@ mod lease_tests {
 
     pub(super) struct Plane {
         root: PathBuf,
-        ws: PathBuf,
+        pub(super) ws: PathBuf,
         pub(super) state: HostedState,
         ops: u64,
     }
@@ -10320,6 +10485,12 @@ mod lease_tests {
             assert_eq!(state.atlas.to_query_json(), whole.to_query_json(), "{call}");
             assert!(state.approvals == ApprovalBroker::from_records(&read).unwrap());
         }
+        // No client can take a name that the server gives (`fos-zckc7.16`).
+        for rec in plane.state.witness.records() {
+            let operation = matches!(rec.kind, WitnessKind::OpIntent | WitnessKind::OpCommit);
+            let own = is_server_operation(&rec.op_id);
+            assert!(own || !operation || rec.op_id.starts_with("a-"), "{rec:?}");
+        }
         let whole = plane.state.atlas.to_query_json().to_canonical_string();
         assert_eq!(fs::read_to_string(&view).unwrap(), whole + "\n");
         plane.remove();
@@ -10433,7 +10604,7 @@ mod lease_tests {
                 let at = format!("seed {seed} step {step}: {who} {spelled}");
                 match pick(4, 16) {
                     0 => plane.restart(),
-                    1 => plane.state.reload_from_disk().unwrap(),
+                    1 => plane.state.reload_log().unwrap(),
                     2..=4 => {
                         now += [1, 2_000, 5_000][pick(6, 3)];
                         CLOCK.set(Some(now));
@@ -11165,6 +11336,513 @@ mod approval_tests {
         }
         println!("6 seeds, {STEPS} steps each: {counts:?}");
         assert_eq!(counts.len(), 10, "every outcome has to occur: {counts:?}");
+    }
+}
+
+/// What the server confirms comes from the log, so the next server knows it too
+/// (`fos-zckc7.15`). And no operation id stops the server (`fos-zckc7.16`).
+#[cfg(test)]
+mod recorded_tests {
+    use super::lease_tests::{Plane, code, dice};
+    use super::*;
+    use crate::witness::DiskStep::{Cut, Sync, Write};
+    use crate::witness::settle_tests::fail;
+
+    const NET: &str = "admin:net";
+    const SYS: &str = "admin:sys";
+    const DNS: &str = "net.dns.nameserver";
+    const DIRTY: &str = "service.ffsd.max_dirty_mb";
+    const HOST: &str = "zone.hostname";
+
+    type Args = Vec<(&'static str, JsonValue)>;
+    type Page = BTreeMap<&'static str, String>;
+
+    fn text(s: &str) -> JsonValue {
+        JsonValue::str_val(s)
+    }
+
+    fn data(reply: &JsonValue) -> JsonValue {
+        assert_eq!(code(reply), "ok", "{reply:?}");
+        reply.get("data").unwrap().clone()
+    }
+
+    fn int(of: &JsonValue, key: &str) -> i64 {
+        let value = of.get(key).and_then(JsonValue::as_i64);
+        value.unwrap_or_else(|| panic!("{key}: {of:?}"))
+    }
+
+    fn change(key: &str, value: JsonValue) -> (&'static str, JsonValue) {
+        ("changes", JsonValue::obj(vec![(key, value)]))
+    }
+
+    fn head(plane: &Plane) -> (&'static str, JsonValue) {
+        ("expected_head", text(plane.state.config.authority_head()))
+    }
+
+    /// What somebody would write down who sees only requests and replies.
+    #[derive(Clone, PartialEq)]
+    struct Notes {
+        /// The settings of each revision, as JSON.
+        pages: Vec<Page>,
+        /// The running trial: its id, the page to go back to, and its last tick.
+        trial: Option<(String, usize, i64)>,
+        trials: BTreeSet<String>,
+        /// What each reservation holds, and nothing once it is settled.
+        held: BTreeMap<String, Option<i64>>,
+        cancelled: BTreeSet<String>,
+        used: i64,
+        budget_changes: i64,
+        /// The place in the log that each anchor names.
+        anchors: BTreeMap<String, i64>,
+    }
+
+    impl Notes {
+        fn new() -> Self {
+            let first = [
+                ("boot.early.serial_baud", "115200"),
+                (DNS, "\"10.0.0.53\""),
+                (DIRTY, "64"),
+                ("zone.default_user", "\"agent\""),
+                (HOST, "\"fos-zone-0\""),
+            ];
+            Self {
+                pages: vec![first.map(|(k, v)| (k, v.to_owned())).into()],
+                trial: None,
+                trials: BTreeSet::new(),
+                held: BTreeMap::new(),
+                cancelled: BTreeSet::new(),
+                used: 0,
+                budget_changes: 1,
+                anchors: BTreeMap::new(),
+            }
+        }
+
+        fn free(&self) -> i64 {
+            1000 - 100 - 50 - self.used - self.held.values().flatten().sum::<i64>()
+        }
+    }
+
+    /// One request, the code that has to come back, and the notes if it is done.
+    struct Step {
+        who: &'static str,
+        method: &'static str,
+        args: Args,
+        expected: &'static str,
+        after: Notes,
+    }
+
+    fn step(notes: &Notes, plane: &Plane, pick: impl Fn(usize, usize) -> usize) -> Step {
+        let number = |at, of| pick(at, of) as i64;
+        let who = [NET, SYS][pick(2, 2)];
+        let mut after = notes.clone();
+        let last = notes.pages.len() - 1;
+        let (key, owner, value) = match pick(4, 8) {
+            0..=2 => (DNS, NET, text(&format!("10.0.0.{}", pick(6, 9)))),
+            3..=5 => (DIRTY, SYS, JsonValue::Int(8 + number(6, 9))),
+            6 => (DIRTY, SYS, JsonValue::Int(7)),
+            _ => (HOST, NET, text("not_a_host")),
+        };
+        let allowed = key != HOST && value != JsonValue::Int(7);
+        let mut changed = notes.pages[last].clone();
+        changed.insert(key, value.to_canonical_string());
+        let right = pick(8, 6) != 0;
+        let expected_head = if right {
+            head(plane)
+        } else {
+            ("expected_head", text("another"))
+        };
+        let of_change = if notes.trial.is_some() {
+            "TRIAL_ALREADY_ACTIVE"
+        } else if !right {
+            "AUTHORITY_HEAD_MISMATCH"
+        } else if who != owner {
+            "OWNER_PERMISSION_DENIED"
+        } else if !allowed {
+            "SCHEMA_VIOLATION"
+        } else {
+            "ok"
+        };
+        let name = format!("r{}", pick(10, 6));
+        let res_id = ("res_id", text(&name));
+        let held = notes.held.get(&name);
+        let (method, args, expected) = match pick(0, 13) {
+            0..=2 => {
+                after.pages.push(changed);
+                let args = vec![expected_head, change(key, value)];
+                ("config.commit", args, of_change)
+            }
+            3 => {
+                let target = pick(10, last + 2);
+                let page = notes.pages.get(target);
+                let foreign = |page: &Page| {
+                    let moved = page.iter().filter(|(k, v)| changed_value(notes, k) != *v);
+                    who == NET && moved.into_iter().any(|(k, _)| *k == DIRTY)
+                };
+                let expected = match page {
+                    _ if notes.trial.is_some() => "TRIAL_ALREADY_ACTIVE",
+                    None => "UNKNOWN_REVISION",
+                    Some(page) if foreign(page) => "OWNER_PERMISSION_DENIED",
+                    Some(page) => {
+                        after.pages.push(page.clone());
+                        "ok"
+                    }
+                };
+                let args = vec![("target_revision", JsonValue::Int(target as i64))];
+                ("config.rollback", args, expected)
+            }
+            4 | 5 => {
+                let id = format!("t{}", pick(10, 6));
+                let expected = if notes.trials.contains(&id) {
+                    "OP_ID_CONFLICT"
+                } else {
+                    of_change
+                };
+                let until = number(12, 20);
+                let args = vec![
+                    ("trial_id", text(&id)),
+                    expected_head,
+                    change(key, value),
+                    ("deadline_tick", JsonValue::Int(until)),
+                ];
+                after.pages.push(changed);
+                after.trials.insert(id.clone());
+                after.trial = Some((id, last, until));
+                ("config.trial.start", args, expected)
+            }
+            6 | 7 => {
+                let (tick, healthy) = (number(10, 20), pick(12, 3) != 0);
+                let expected = match after.trial.take() {
+                    None => "NO_ACTIVE_TRIAL",
+                    Some((_, back, until)) => {
+                        if !healthy || tick > until {
+                            after.pages.push(notes.pages[back].clone());
+                        }
+                        "ok"
+                    }
+                };
+                let args = vec![
+                    ("now_tick", JsonValue::Int(tick)),
+                    ("health_credited", JsonValue::Bool(healthy)),
+                ];
+                ("config.trial.eval", args, expected)
+            }
+            8 | 9 => {
+                let most = 20 * number(12, 30);
+                let expected = if held.is_some() {
+                    "DUPLICATE_RESERVATION_ID"
+                } else if most > notes.free() {
+                    "INSUFFICIENT_AVAILABLE_BUDGET"
+                } else {
+                    "ok"
+                };
+                after.held.insert(name, Some(most));
+                after.budget_changes += 1;
+                let args = vec![res_id, ("max_exposure", JsonValue::Int(most))];
+                ("exposure.reserve", args, expected)
+            }
+            10 => {
+                let expected = match held {
+                    None => "RESERVATION_NOT_FOUND",
+                    Some(None) => "RESERVATION_ALREADY_SETTLED",
+                    Some(Some(_)) => "ok",
+                };
+                after.budget_changes += i64::from(after.cancelled.insert(name));
+                ("exposure.cancel", vec![res_id], expected)
+            }
+            11 => {
+                let used = [None, Some(0), Some(20 * number(12, 30))][pick(14, 3)];
+                let expected = match held {
+                    None => "RESERVATION_NOT_FOUND",
+                    Some(None) => "RESERVATION_ALREADY_SETTLED",
+                    Some(Some(most)) if used.is_some_and(|used| used > *most) => {
+                        "USAGE_EXCEEDS_MAX_EXPOSURE"
+                    }
+                    Some(Some(most)) => {
+                        after.used += used.unwrap_or(*most);
+                        "ok"
+                    }
+                };
+                after.held.insert(name, None);
+                after.budget_changes += 1;
+                let mut args = vec![res_id];
+                args.extend(used.map(|used| ("actual_usage", JsonValue::Int(used))));
+                ("exposure.reconcile", args, expected)
+            }
+            _ => {
+                let cut = 1 + number(12, plane.state.witness.records().len().min(200));
+                after.anchors.insert(name.clone(), cut);
+                let args = vec![("anchor_id", text(&name)), ("cut_seq", JsonValue::Int(cut))];
+                ("anchor.capture", args, "ok")
+            }
+        };
+        if expected != "ok" {
+            after = notes.clone();
+        }
+        Step {
+            who,
+            method,
+            args,
+            expected,
+            after,
+        }
+    }
+
+    fn changed_value<'a>(notes: &'a Notes, key: &str) -> &'a String {
+        &notes.pages.last().unwrap()[key]
+    }
+
+    /// The server says what the notes say, and its log alone gives the same.
+    fn check(plane: &mut Plane, notes: &Notes, at: &str) {
+        let shown = data(&plane.call(SYS, "config.get", vec![]));
+        assert_eq!(
+            int(&shown, "revision"),
+            notes.pages.len() as i64 - 1,
+            "{at}"
+        );
+        let Some(JsonValue::Array(entries)) = shown.get("entries") else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(entries.len(), 5);
+        for entry in entries {
+            let key = entry.get("key").and_then(JsonValue::as_str).unwrap();
+            let value = entry.get("value").unwrap().to_canonical_string();
+            assert_eq!(&value, changed_value(notes, key), "{at}: {key}");
+        }
+        let trial = shown.get("active_trial").unwrap();
+        let pending = trial.get("outcome").and_then(JsonValue::as_str) == Some("pending");
+        let running = pending.then(|| {
+            let id = trial.get("trial_id").and_then(JsonValue::as_str).unwrap();
+            let back = int(trial, "lkg_revision") as usize;
+            (id.to_owned(), back, int(trial, "deadline_tick"))
+        });
+        assert_eq!(running, notes.trial, "{at}");
+
+        let budget = data(&plane.call(SYS, "exposure.status", vec![]));
+        let budget = ["available", "spent", "live_capture_seq"].map(|key| int(&budget, key));
+        let expected = [notes.free(), notes.used, notes.budget_changes];
+        assert_eq!(budget, expected, "{at}");
+        for (id, cut) in &notes.anchors {
+            let found = data(&plane.call(SYS, "anchor.verify", vec![("anchor_id", text(id))]));
+            assert_eq!(found.get("verified"), Some(&JsonValue::Bool(true)), "{at}");
+            assert_eq!(int(&found, "cut_seq"), *cut, "{at}: {id}");
+        }
+        let (state, records) = (&plane.state, plane.state.witness.records());
+        assert!(state.config == config_from(records).unwrap(), "{at}");
+        let recorded = Recorded::from_records(records).unwrap();
+        assert_eq!(state.recorded, recorded, "{at}");
+    }
+
+    /// Random requests, with restarts and with disks that fail during a record.
+    /// Each reply is true, and afterwards the change is there whole or not at all.
+    #[test]
+    fn fos_zckc7_15_the_log_gives_what_was_confirmed() {
+        const SEEDS: u64 = 8;
+        const STEPS: u64 = 70;
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        for seed in 0..SEEDS {
+            let mut plane = Plane::new(&format!("recorded{seed}"));
+            let mut notes = Notes::new();
+            for nth in 0..STEPS {
+                let pick = dice(seed, nth);
+                let next = step(&notes, &plane, &pick);
+                let at = format!("seed {seed} step {nth}: {} {}", next.who, next.method);
+                // Cancelled again, a reservation stays as it is without a record.
+                let records = next.expected == "ok"
+                    && (next.after != notes || next.method == "anchor.capture");
+                let (plan, expected): (&[_], _) = match pick(16, 8) {
+                    0 if records => (&[Write], "WITNESS_ERROR"),
+                    1 if records => (&[Sync, Cut], "OUTCOME_UNKNOWN"),
+                    _ => (&[], next.expected),
+                };
+                fail(plan);
+                let reply = plane.call(next.who, next.method, next.args);
+                fail(&[]);
+                assert_eq!(code(&reply), expected, "{at}: {reply:?}");
+                if expected != "WITNESS_ERROR" {
+                    notes = next.after;
+                }
+                let restart = pick(18, 4) == 0;
+                if restart {
+                    plane.restart();
+                }
+                check(&mut plane, &notes, &at);
+                let again = if restart { ", restart" } else { "" };
+                let count = counts.entry(format!("{} {expected}{again}", next.method));
+                *count.or_default() += 1;
+            }
+            plane.remove();
+        }
+        println!("{SEEDS} seeds, {STEPS} steps each: {counts:#?}");
+        let methods = [
+            "config.commit",
+            "config.rollback",
+            "config.trial.start",
+            "config.trial.eval",
+            "exposure.reserve",
+            "exposure.cancel",
+            "exposure.reconcile",
+            "anchor.capture",
+        ];
+        for method in methods {
+            for outcome in ["ok", "ok, restart", "WITNESS_ERROR", "OUTCOME_UNKNOWN"] {
+                let name = format!("{method} {outcome}");
+                assert!(counts.contains_key(&name), "did not occur: {name}");
+            }
+        }
+    }
+
+    /// Names and values that a client chose go into these records.
+    #[test]
+    fn fos_zckc7_15_protected_text_reaches_no_record() {
+        let mut plane = Plane::new("protected");
+        let secret = || text("AWS_SECRET_ACCESS_KEY=x");
+        let most = || ("max_exposure", JsonValue::Int(1));
+        let expected = || head(&plane);
+        let calls: [(&str, Args); 4] = [
+            ("config.commit", vec![expected(), change(HOST, secret())]),
+            (
+                "config.trial.start",
+                vec![
+                    ("trial_id", secret()),
+                    expected(),
+                    change(HOST, text("name")),
+                ],
+            ),
+            ("exposure.reserve", vec![("res_id", secret()), most()]),
+            ("anchor.capture", vec![("anchor_id", secret())]),
+        ];
+        let before = plane.state.witness.records().len();
+        for (method, args) in calls {
+            let reply = plane.call(NET, method, args);
+            assert_eq!(code(&reply), "EXFIL_REFUSED", "{method}: {reply:?}");
+        }
+        assert_eq!(plane.state.witness.records().len(), before);
+        check(&mut plane, &Notes::new(), "refused");
+        plane.remove();
+    }
+
+    /// Both ways that were found to make a profile unusable for good.
+    #[test]
+    fn fos_zckc7_16_a_taken_name_stops_one_request() {
+        let mut plane = Plane::new("names");
+        let trial = |plane: &mut Plane, who: &str, key: &str, value: JsonValue| {
+            let args = vec![("trial_id", text("t")), head(plane), change(key, value)];
+            plane.call(who, "config.trial.start", args)
+        };
+        data(&trial(&mut plane, NET, HOST, text("name")));
+        let healthy = vec![
+            ("now_tick", JsonValue::Int(1)),
+            ("health_credited", JsonValue::Bool(true)),
+        ];
+        data(&plane.call(NET, "config.trial.eval", healthy));
+        let before = plane.state.witness.records().len();
+        let again = trial(&mut plane, SYS, DIRTY, JsonValue::Int(9));
+        assert_eq!(code(&again), "OP_ID_CONFLICT", "{again:?}");
+        assert_eq!(plane.state.witness.records().len(), before);
+        plane.restart();
+
+        // Somebody has the name of the next edit, in a log from before.
+        data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
+        let next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
+        let theirs = JsonValue::obj(vec![("method", text("exposure.cancel"))]);
+        let state = &mut plane.state;
+        let taken = state
+            .witness
+            .append(&next, "eve", WitnessKind::OpCommit, theirs);
+        assert_eq!(taken.unwrap().op_id, next);
+        let edit = vec![
+            ("path", text("a")),
+            ("content", text("mine")),
+            ("idempotency_key", text("k")),
+        ];
+        let refused = plane.call("ann", "workspace.edit", edit.clone());
+        assert_eq!(code(&refused), "OP_ID_CONFLICT", "{refused:?}");
+        assert!(!plane.ws.join("a").exists());
+        plane.restart();
+        data(&plane.call("ann", "workspace.edit", edit));
+        assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"mine");
+
+        // Nobody gets such a name by a request any more.
+        let before = plane.state.witness.records().len();
+        let next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
+        for name in [&next, "op-reg-ann-9", "op-lease-acq-9", "trial-start:u"] {
+            let args = vec![("res_id", text("r")), ("max_exposure", JsonValue::Int(1))];
+            let reply = send(&mut plane, "eve", name, "exposure.reserve", args);
+            assert_eq!(code(&reply), "INVALID_ARGUMENT", "{name}: {reply:?}");
+        }
+        assert_eq!(plane.state.witness.records().len(), before);
+        for name in ["op-edit", "op-edit-mine", "op-lease-1", "my-op-edit-9"] {
+            assert!(!is_server_operation(name), "{name}");
+        }
+        plane.remove();
+    }
+
+    fn send(plane: &mut Plane, who: &str, id: &str, method: &str, args: Args) -> JsonValue {
+        let (state, args) = (&mut plane.state, JsonValue::obj(args));
+        match state.dispatch_method("fos", "r", who, true, id, method, &args) {
+            DispatchOutcome::Reply(reply) => reply,
+            DispatchOutcome::DropConnection => panic!("no reply to {id}"),
+        }
+    }
+
+    /// Two callers use the same few ids for every kind of request.
+    #[test]
+    fn fos_zckc7_16_no_operation_id_stops_the_server() {
+        const STEPS: u64 = 400;
+        let mut plane = Plane::new("ids");
+        let tools = plane.state.operator_tools();
+        let tools = tools.iter().filter_map(|tool| tool.get("name")?.as_str());
+        // These start programs or look at the machine.
+        let left_out = ["service.", "crash.", "oci.", "plane."];
+        let methods: Vec<&str> = tools
+            .filter(|name| !left_out.iter().any(|of| name.starts_with(of)))
+            .collect();
+        let (mut done, mut conflicts) = (BTreeSet::new(), 0);
+        for nth in 0..STEPS {
+            let pick = dice(16, nth);
+            let (who, change) = match pick(0, 2) {
+                0 => (NET, change(HOST, text("name"))),
+                _ => (SYS, change(DIRTY, JsonValue::Int(9))),
+            };
+            let id = ["x", "y", "z"][pick(2, 3)];
+            let method = methods[pick(4, methods.len())];
+            let mut args = vec![change, head(&plane)];
+            for key in ["path", "branch", "idempotency_key", "root_name", "run_id"] {
+                args.push((key, text(["a", "b"][pick(6, 2)])));
+            }
+            for key in ["trial_id", "res_id", "anchor_id", "operation_id"] {
+                args.push((key, text(["x", "t"][pick(8, 2)])));
+            }
+            for key in ["content", "subject", "body", "effect_identity", "alias"] {
+                args.push((key, text("text")));
+            }
+            for key in ["target_summary", "compensation_summary", "presence_nonce"] {
+                args.push((key, text("text")));
+            }
+            for key in ["amount", "epoch", "max_exposure", "now_tick", "ttl_ms"] {
+                args.push((key, JsonValue::Int(1)));
+            }
+            args.push(("target_revision", JsonValue::Int(0)));
+            args.push(("recipient", text(NET)));
+            args.push(("health_credited", JsonValue::Bool(true)));
+            let at = format!("step {nth}: {who} {id} {method}");
+            let reply = send(&mut plane, who, id, method, args);
+            assert!(!code(&reply).starts_with("WITNESS"), "{at}: {reply:?}");
+            match code(&reply) {
+                "ok" => drop(done.insert(method)),
+                "OP_ID_CONFLICT" => conflicts += 1,
+                _ => {}
+            }
+            if pick(10, 10) == 0 {
+                plane.restart();
+            }
+            let look = send(&mut plane, SYS, "look", "atlas.query", vec![]);
+            assert_eq!(code(&look), "ok", "after {at}: {look:?}");
+        }
+        println!("{STEPS} requests, {conflicts} conflicts, done: {done:?}");
+        assert!(conflicts > 20, "{conflicts}");
+        assert!(done.len() > 25, "{done:?}");
+        plane.remove();
     }
 }
 

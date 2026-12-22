@@ -18,6 +18,7 @@
 use crate::agent_plane::{BudgetError, BudgetLedger};
 use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
+use crate::config::trial_op_id;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::json::JsonValue;
 use crate::secrets::SecretsVault;
@@ -94,6 +95,13 @@ impl WorkflowError {
             PlaneError::ChangesRefused(message) => {
                 return Self::new(
                     "CHANGES_REFUSED",
+                    message,
+                    JsonValue::obj(vec![("recorded", JsonValue::Bool(false))]),
+                );
+            }
+            PlaneError::OperationTaken(message) => {
+                return Self::new(
+                    "OP_ID_CONFLICT",
                     message,
                     JsonValue::obj(vec![("recorded", JsonValue::Bool(false))]),
                 );
@@ -1174,11 +1182,53 @@ impl<'a> WorkspaceProfile<'a> {
     }
 
     fn protected(self, bytes: &[u8]) -> bool {
-        self.vault.is_some_and(|vault| vault.contains_credential(bytes))
-            || FORBIDDEN_SECRET_MARKERS.iter().any(|marker| {
-                bytes.windows(marker.len()).any(|part| part == marker.as_bytes())
-            })
+        is_protected(self.vault, bytes)
     }
+}
+
+/// Bytes that must not get into a log or a store.
+pub(crate) fn is_protected(vault: Option<&SecretsVault>, bytes: &[u8]) -> bool {
+    vault.is_some_and(|vault| vault.contains_credential(bytes))
+        || FORBIDDEN_SECRET_MARKERS.iter().any(|marker| {
+            bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+        })
+}
+
+/// The names that the server gives to its own operations, without their number.
+const SERVER_OPERATIONS: [&str; 16] = [
+    "op-carve",
+    "op-discard",
+    "op-edit",
+    "op-epoch",
+    "op-fork",
+    "op-idem-compact",
+    "op-lease-acq",
+    "op-lease-conflict",
+    "op-lease-end",
+    "op-lease-rel",
+    "op-lease-renew",
+    "op-promote",
+    "op-reg",
+    "op-swarm",
+    "op-undo",
+    "op-ws-init",
+];
+
+/// No client may use such a name. The next one can be guessed, and whoever takes
+/// it stops an edit of somebody else (`fos-zckc7.16`).
+pub(crate) fn is_server_operation(op_id: &str) -> bool {
+    let numbered = op_id.rsplit_once('-').filter(|(_, number)| {
+        !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
+    });
+    let own = |name: &str| {
+        let mut rests = SERVER_OPERATIONS
+            .iter()
+            .filter_map(|own| name.strip_prefix(own));
+        rests.any(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    op_id.starts_with(&trial_op_id("")) || numbered.is_some_and(|(name, _)| own(name))
 }
 
 fn ensure_disjoint_roots(jail: &ProfileJail, ws: &WorkspaceJail) -> Result<(), WorkflowError> {

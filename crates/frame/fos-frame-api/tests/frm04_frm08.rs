@@ -2720,3 +2720,179 @@ fn fos_3k4gv_loaded_record_takes_ticks_of_linux_programs_only() {
     );
     assert_eq!(record.apply(LoadedStep::AfterTick, yielded), order);
 }
+
+#[test]
+fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use fos_frame_api::smp::{
+        BroadcastOutcome, IpiBus, IpiKind, MAX_IPI_QUEUE, PerCpu, PreemptState, SmpError,
+        WatchdogProbe, WatchdogRouteKind,
+    };
+
+    // 1. PerCpu<T> + PreemptGuard: migratable context refused, nested disable balanced,
+    //    and each CPU accesses only its own slot.
+    assert!(matches!(
+        PerCpu::<AtomicU64, 4>::try_new(0, |_| AtomicU64::new(0)),
+        Err(SmpError::EmptyTopology)
+    ));
+    assert!(matches!(
+        PerCpu::<AtomicU64, 4>::try_new(5, |_| AtomicU64::new(0)),
+        Err(SmpError::InvalidCpu { cpu: 5, limit: 4 })
+    ));
+
+    let percpu = PerCpu::<AtomicU64, 4>::try_new(4, |cpu| AtomicU64::new((cpu as u64 + 1) * 100))
+        .expect("4-CPU percpu table");
+    let cpu0 = PreemptState::new(0);
+    let cpu2 = PreemptState::new(2);
+    let oob_cpu = PreemptState::new(4);
+
+    // Migratable context (preempt depth == 0) is refused fail-closed.
+    assert_eq!(percpu.get_checked(&cpu0).err(), Some(SmpError::MigratableContext));
+    assert!(!cpu0.is_preempt_disabled());
+
+    {
+        let g0 = cpu0.disable().expect("disable preempt cpu0");
+        assert_eq!(g0.depth(), 1);
+        assert_eq!(percpu.get(&g0).unwrap().load(Ordering::Relaxed), 100);
+        {
+            let g0_nested = cpu0.disable().expect("nested disable");
+            assert_eq!(g0_nested.depth(), 2);
+            percpu.get(&g0_nested).unwrap().fetch_add(7, Ordering::Relaxed);
+        }
+        assert_eq!(g0.depth(), 1);
+        assert_eq!(percpu.get_checked(&cpu0).unwrap().load(Ordering::Relaxed), 107);
+    }
+    assert_eq!(cpu0.depth(), 0);
+    assert_eq!(percpu.get_checked(&cpu0).err(), Some(SmpError::MigratableContext));
+
+    // OOB CPU is refused even with preemption disabled.
+    let g_oob = oob_cpu.disable().expect("oob guard");
+    assert_eq!(
+        percpu.get(&g_oob).err(),
+        Some(SmpError::InvalidCpu { cpu: 4, limit: 4 })
+    );
+    drop(g_oob);
+
+    let g2 = cpu2.disable().expect("cpu2 guard");
+    assert_eq!(percpu.get(&g2).unwrap().load(Ordering::Relaxed), 300);
+    drop(g2);
+
+    // 2. Typed IPI bus: offline refusal, maskable deferral & FIFO drain, broadcast skipping
+    //    offline CPUs, queue overflow fail-closed, and WatchdogNmi refused on maskable lane.
+    let mut bus = IpiBus::<8>::try_new(4).expect("4-CPU IPI bus");
+    bus.set_online(1, true).unwrap();
+    bus.set_online(2, true).unwrap();
+    // CPU 3 stays offline (tolerated and recorded on broadcast, refused on unicast).
+    assert_eq!(
+        bus.send(0, 3, IpiKind::Reschedule),
+        Err(SmpError::CpuOffline(3))
+    );
+    assert_eq!(
+        bus.send(0, 1, IpiKind::WatchdogNmi { epoch: 1 }),
+        Err(SmpError::WatchdogOnMaskableLane)
+    );
+
+    // Mask IRQs on CPU 1 -> IPIs stay pending until unmasked, then drain in FIFO order.
+    bus.set_irq_masked(1, true).unwrap();
+    bus.send(0, 1, IpiKind::Reschedule).unwrap();
+    bus.send(0, 1, IpiKind::TlbShootdown { generation: 42 })
+        .unwrap();
+    let mut seen = Vec::new();
+    assert_eq!(bus.drain_maskable(1, |e| seen.push(e.kind)).unwrap(), 0);
+    assert_eq!(bus.pending_count(1).unwrap(), 2);
+
+    bus.set_irq_masked(1, false).unwrap();
+    assert_eq!(bus.drain_maskable(1, |e| seen.push(e.kind)).unwrap(), 2);
+    assert_eq!(
+        seen,
+        vec![
+            IpiKind::Reschedule,
+            IpiKind::TlbShootdown { generation: 42 }
+        ]
+    );
+
+    // Broadcast from CPU 0 reaches online CPUs 1 & 2 and skips offline CPU 3.
+    assert_eq!(
+        bus.broadcast_except(0, IpiKind::FunctionCall { tag: 99 })
+            .unwrap(),
+        BroadcastOutcome {
+            delivered_to_queue: 2,
+            skipped_offline: 1,
+        }
+    );
+    assert_eq!(bus.pending_count(1).unwrap(), 1);
+    assert_eq!(bus.pending_count(2).unwrap(), 1);
+    assert_eq!(bus.pending_count(3).unwrap(), 0);
+
+    // Fill CPU 2's queue to MAX_IPI_QUEUE and confirm fail-closed overflow
+    // AND atomic broadcast refusal (CPU 1's queue must remain unchanged at 1).
+    for tag in 0..(MAX_IPI_QUEUE - 1) {
+        bus.send(0, 2, IpiKind::FunctionCall { tag: tag as u64 })
+            .unwrap();
+    }
+    assert_eq!(
+        bus.send(0, 2, IpiKind::Reschedule),
+        Err(SmpError::IpiQueueFull(2))
+    );
+    assert_eq!(
+        bus.broadcast_except(0, IpiKind::TlbShootdown { generation: 77 }),
+        Err(SmpError::IpiQueueFull(2))
+    );
+    assert_eq!(bus.pending_count(1).unwrap(), 1);
+    assert_eq!(bus.pending_count(2).unwrap(), MAX_IPI_QUEUE);
+
+    // 3. Probed watchdog delivery routes (plan §§6.2, 7.9):
+    //    - Absent route fails closed.
+    bus.set_irq_masked(1, true).unwrap();
+    assert_eq!(
+        bus.send_watchdog(0, 1, 1),
+        Err(SmpError::WatchdogNotNonMaskable)
+    );
+
+    //    - Ordinary Arm maskable SGI alone earns NO non-maskable guarantee!
+    let maskable_arm = WatchdogProbe::arm_gic(3, false, false, false, 15).unwrap();
+    assert_eq!(
+        maskable_arm.kind(),
+        WatchdogRouteKind::MaskableSgiOnly { intid: 15 }
+    );
+    assert!(!maskable_arm.is_non_maskable());
+    assert_eq!(
+        maskable_arm.require_non_maskable(),
+        Err(SmpError::WatchdogNotNonMaskable)
+    );
+    bus.install_watchdog_route(maskable_arm);
+    assert_eq!(
+        bus.send_watchdog(0, 1, 2),
+        Err(SmpError::WatchdogNotNonMaskable)
+    );
+    assert_eq!(bus.watchdog_deliveries(1).unwrap(), (0, None));
+
+    //    - Arm GICv3.3 FEAT_NMI SGI delivers independently of ordinary IRQ masking.
+    let arm_nmi = WatchdogProbe::arm_gic(3, true, true, false, 14).unwrap();
+    assert_eq!(
+        arm_nmi.kind(),
+        WatchdogRouteKind::ArmGicv3NmiSgi { intid: 14 }
+    );
+    assert!(arm_nmi.is_non_maskable());
+    bus.install_watchdog_route(arm_nmi);
+    let env = bus.send_watchdog(0, 1, 7).expect("FEAT_NMI watchdog delivers while IRQ masked");
+    assert_eq!(env.kind, IpiKind::WatchdogNmi { epoch: 7 });
+    assert_eq!(bus.watchdog_deliveries(1).unwrap(), (1, Some(7)));
+
+    //    - x86_64 x2APIC NMI delivers while IRQ masked; inactive x2APIC refused.
+    assert_eq!(
+        WatchdogProbe::x86_nmi(false, true),
+        Err(SmpError::WatchdogUnsupported)
+    );
+    let x86_nmi = WatchdogProbe::x86_nmi(true, true).unwrap();
+    assert_eq!(x86_nmi.kind(), WatchdogRouteKind::X86Nmi);
+    assert!(x86_nmi.is_non_maskable());
+    bus.install_watchdog_route(x86_nmi);
+    let env2 = bus.send_watchdog(0, 1, 8).expect("x86 NMI delivers while IRQ masked");
+    assert_eq!(env2.kind, IpiKind::WatchdogNmi { epoch: 8 });
+    assert_eq!(bus.watchdog_deliveries(1).unwrap(), (2, Some(8)));
+    assert_eq!(
+        bus.send_watchdog(0, 3, 9),
+        Err(SmpError::CpuOffline(3))
+    );
+}
