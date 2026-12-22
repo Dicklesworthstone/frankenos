@@ -4282,8 +4282,7 @@ small {
   padding: 0.5rem var(--inset);
   border-bottom: 1px solid var(--line);
 }
-.pane-head .micro,
-.replay-foot .micro {
+.pane-head .micro {
   letter-spacing: 0.02em;
   text-transform: none;
   font-size: 0.78rem;

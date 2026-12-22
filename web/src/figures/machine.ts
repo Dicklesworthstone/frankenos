@@ -122,8 +122,8 @@ export default async function machine(root: HTMLElement) {
       const event = await m.step();
       if (event) record(event);
       if (event?.bad) {
-        const who = m.agents.findIndex((a) => a?.say === "refused");
-        if (who >= 0) w?.flash(who);
+        const who = m.agents.findIndex((a) => a && a.region === event.region);
+        if (who >= 0) w?.strike(who, performance.now(), reduced);
         say.textContent = `The kernel refused ${event.text}: ${event.reply}.`;
       }
       paint();

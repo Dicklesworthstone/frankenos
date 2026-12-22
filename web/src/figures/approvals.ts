@@ -17,6 +17,8 @@ interface Row {
 }
 const COMMITS = ["", "4f1c2e", "9be07a"];
 const USES = 3;
+/** Steps the log shows. */
+const LISTED = 40;
 
 export default function approvals(root: HTMLElement) {
   const log = $(root, "[data-log]");
@@ -98,18 +100,25 @@ export default function approvals(root: HTMLElement) {
         const look = i === open && !settled ? `<button type="button" class="btn sm" data-look="${intent}">Look it up</button>` : "";
         return `<li class="k-${kind}"><b>${head}</b><span>${text}</span>${look}</li>`;
       })
+      .slice(-LISTED)
       .reverse()
       .join("");
   }
-  /** Adds steps one after another, so quick clicks keep their order. */
-  const add = (...next: Act[]) =>
-    (queue = queue.then(async () => {
-      const all = [...acts, ...next].slice(-40);
+  /** Adds steps one after another, so quick clicks keep their order. None is ever left out: the grant's count depends on all of them. */
+  const step = (next: Act[], fresh: boolean) => {
+    const work = queue.then(async () => {
+      const all = fresh ? next : [...acts, ...next];
       const r = await call<{ steps: Row[] }>("warden", { uses: USES, steps: all });
       acts = all;
       rows = r.steps;
       paint();
-    }));
+    });
+    // One that fails doesn't take the later ones with it.
+    queue = work.catch(() => {});
+    return work;
+  };
+  const add = (...next: Act[]) => step(next, false);
+  const begin = (...next: Act[]) => step(next, true);
   const push = (ref: string, c: number, lost = false): Act => ({ do: "push", ref, commit: c, key: c * 10 + (ref === "main" ? 1 : 2), lost });
   const heal = (): Act[] => {
     if (!audit.failing) return [];
@@ -138,23 +147,21 @@ export default function approvals(root: HTMLElement) {
   };
   for (const b of $$<HTMLButtonElement>(root, "[data-play]"))
     b.addEventListener("click", () => {
-      acts = [];
-      rows = [];
       audit.failing = false;
       switch (b.dataset.play) {
         case "main":
           set("main", "1", "no");
-          return add(push("main", 1));
+          return begin(push("main", 1));
         case "swap":
           set("main", "2", "no");
-          return add({ do: "approve", ref: "main", commit: 1 }, push("main", 2), push("main", 1));
+          return begin({ do: "approve", ref: "main", commit: 1 }, push("main", 2), push("main", 1));
         case "lost":
           set("staging", "1", "yes");
-          return add(push("staging", 1, true), push("staging", 1, true));
+          return begin(push("staging", 1, true), push("staging", 1, true));
         default:
           set("staging", "1", "no");
           audit.failing = true;
-          return add({ do: "audit", degraded: true }, push("staging", 1));
+          return begin({ do: "audit", degraded: true }, push("staging", 1));
       }
     });
 

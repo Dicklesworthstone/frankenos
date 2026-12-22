@@ -72,7 +72,10 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
   renderer.toneMapping = ACESFilmicToneMapping;
   const scene = new Scene();
   scene.background = new Color("#070506");
-  scene.environment = studio(renderer, "#ffd9c4", HUE.sky);
+  const reflect = () => (scene.environment = studio(renderer, "#ffd9c4", HUE.sky));
+  reflect();
+  // It is drawn on the graphics card, and is gone when the browser takes the card back for a while.
+  canvas.addEventListener("webglcontextrestored", reflect);
   scene.environmentIntensity = 0.62;
   const camera = new PerspectiveCamera(27, 1, 4, 90);
   const key = new DirectionalLight("#fff0e2", 2.1);
@@ -201,7 +204,7 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
     g.add(base, top, walls, body);
     g.visible = false;
     scene.add(g);
-    return { g, base, top, walls, body, id: -1, tall: 0, want: 0, flash: 0, bad: false };
+    return { g, base, top, walls, body, id: -1, tall: 0, want: 0, flash: 0 };
   });
   const seatOf = (id: number) => cells.find((c) => c.id === id);
 
@@ -232,11 +235,11 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
     /** A process appears in the first free seat. */
     enter(id: number) {
       const c = seatOf(id) ?? cells.find((c) => c.id < 0) ?? cells[SEATS - 1]!;
-      Object.assign(c, { id, want: 1, bad: false });
+      Object.assign(c, { id, want: 1 });
     },
-    leave(id: number, killed = false) {
+    leave(id: number) {
       const c = seatOf(id);
-      if (c) Object.assign(c, { id: -1, want: 0, bad: killed, flash: killed ? 1 : 0 });
+      if (c) Object.assign(c, { id: -1, want: 0, flash: 0 });
     },
     /** A system call: up from its process, and on to whatever it was for. */
     call(id: number, to: "disk" | "wire" | "log" | undefined, color: string, now: number) {
@@ -285,12 +288,14 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
     },
     /** A new machine: nothing running, nothing read, an empty log. */
     clear() {
-      for (const c of cells) Object.assign(c, { id: -1, want: 0, flash: 0, bad: false });
+      for (const c of cells) Object.assign(c, { id: -1, want: 0, flash: 0 });
       heat.fill(0);
       state.fill(0);
+      tilesDirty = true;
       records = 0;
       for (const s of slabs) s.g.visible = false;
       pulses.fill(undefined);
+      for (let i = 0; i < PULSES; i++) balls.setMatrixAt(i, nowhere);
     },
   };
 
@@ -364,7 +369,7 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
       c.top.position.y = 1.25 * c.tall;
       c.body.scale.setScalar(Math.max(0.01, c.tall));
       c.body.position.y = 0.01 + 0.25 * c.tall;
-      tint.set(HUE.live).lerp(paint.set(HUE.thread), c.bad ? 1 : c.flash);
+      tint.set(HUE.live).lerp(paint.set(HUE.thread), c.flash);
       (c.walls.material as ShaderMaterial).uniforms.tint!.value.copy(tint);
       for (const r of [c.base, c.top]) (r.material as MeshStandardMaterial).emissive.copy(tint);
     }

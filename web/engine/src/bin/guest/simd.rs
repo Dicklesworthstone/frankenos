@@ -2,7 +2,7 @@
 //!
 //! Vectors are worked on as two 64-bit halves, one lane at a time. Single-precision arithmetic goes
 //! through double precision, which rounds to the same result for every operation but fused
-//! multiply-add, and that one is done in its own precision.
+//! multiply-add, and that one is done in its own precision. A signalling NaN is taken for a quiet one.
 use crate::cpu::{Cpu, Done, Memory, Trap, bit, field, sext};
 
 const BAD: Trap = Trap::Undefined;
@@ -118,22 +118,33 @@ fn real(v: u64, size: u32) -> f64 {
         f32::from_bits(v as u32).into()
     }
 }
+/// Every NaN comes out as Arm's default one. The sign and payload that WebAssembly gives a NaN depend
+/// on the processor under the browser.
 #[inline(always)]
 fn bits_of(v: f64, size: u32) -> u64 {
-    if size == 3 {
+    if v.is_nan() {
+        if size == 3 { 0x7FF8 << 48 } else { 0x7FC0_0000 }
+    } else if size == 3 {
         v.to_bits()
     } else {
         (v as f32).to_bits().into()
     }
 }
 fn fused(a: u64, b: u64, c: u64, size: u32) -> u64 {
-    if size == 3 {
-        f64::from_bits(a)
-            .mul_add(f64::from_bits(b), f64::from_bits(c))
-            .to_bits()
+    let v = if size == 3 {
+        f64::from_bits(a).mul_add(f64::from_bits(b), f64::from_bits(c))
     } else {
         let [a, b, c] = [a, b, c].map(|v| f32::from_bits(v as u32));
-        a.mul_add(b, c).to_bits().into()
+        a.mul_add(b, c).into()
+    };
+    bits_of(v, size)
+}
+/// `FMULX`: a product in which zero times infinity is two.
+fn extended_product(a: f64, b: f64) -> f64 {
+    if a == 0.0 && b.is_infinite() || a.is_infinite() && b == 0.0 {
+        2f64.copysign(a.signum() * b.signum())
+    } else {
+        a * b
     }
 }
 fn negate(v: u64, size: u32) -> u64 {
@@ -362,6 +373,17 @@ fn arithmetic(c: &mut Cpu, w: u32, total: u32) -> Done {
         let op = field(w, 15, 11);
         let real_op = op >= 24;
         let lanes = if real_op { 2 + (size & 1) } else { size };
+        // Not every operation has a scalar form, and one 64-bit lane is no vector.
+        let exists = match (one, real_op) {
+            (true, true) => matches!((op, u), (26 | 29, true) | (27, false) | (28, _)),
+            (true, false) => {
+                matches!(op, 1 | 5 | 9 | 11) || size == 3 && matches!(op, 6..=8 | 10 | 16 | 17)
+            }
+            (false, _) => lanes < 3 || total == 128 || op == 3,
+        };
+        if !exists || one && op == 26 && size < 2 {
+            return Err(BAD);
+        }
         let total = if one { 8 << lanes } else { total };
         if real_op {
             real_same(u, op, size, (n, m, d), total)?
@@ -460,6 +482,9 @@ fn rearrange(c: &mut Cpu, w: u32, total: u32) -> Done {
         return Ok(());
     }
     let lanes = total / (8 << size);
+    if lanes < 2 {
+        return Err(BAD);
+    }
     let (op, second) = (field(w, 13, 12), field(w, 14, 14));
     let mut out = 0;
     for i in 0..lanes {
@@ -524,7 +549,14 @@ fn same(
             shifted(num(a), i32::from(b as i8), op == 10) as u64
         }),
         (9 | 11, _) => each2(n, m, size, total, |a, b| {
-            saturate(shifted(num(a), i32::from(b as i8), op == 11), size, u)
+            let (a, by) = (num(a), i32::from(b as i8));
+            // A shift by a whole lane or more leaves nothing in range but zero.
+            let v = if by >= 64 {
+                a.saturating_mul(1 << 64)
+            } else {
+                shifted(a, by, op == 11)
+            };
+            saturate(v, size, u)
         }),
         (12, _) => two(&|a, b| a.max(b)),
         (13, _) => two(&|a, b| a.min(b)),
@@ -573,7 +605,8 @@ fn real_same(
         }),
         (false, false, 26) => two(|a, b| a + b),
         (false, true, 26) => two(|a, b| a - b),
-        (false, false, 27) | (true, false, 27) => two(|a, b| a * b),
+        (false, false, 27) => two(extended_product),
+        (true, false, 27) => two(|a, b| a * b),
         (false, false, 28) => test(|a, b| a == b),
         (true, false, 28) => test(|a, b| a >= b),
         (true, true, 28) => test(|a, b| a > b),
@@ -667,10 +700,10 @@ fn misc(u: bool, op: u32, size: u32, (n, d): (u128, u128), total: u32) -> Result
                 (0, true) => 32,
                 _ => 16,
             };
-            let turn = (within / (8 << size)) as u32 - 1;
-            if turn == 0 || turn > 7 {
+            if within <= 8 << size {
                 return Err(BAD);
             }
+            let turn = within / (8 << size) - 1;
             let mut out = 0;
             for i in 0..total / (8 << size) {
                 put(&mut out, size, i ^ turn, lane(n, size, i));
@@ -704,7 +737,7 @@ fn misc(u: bool, op: u32, size: u32, (n, d): (u128, u128), total: u32) -> Result
         (10, false) => test(|a| a < 0),
         (11, false) => each(n, size, total, |a| signed(a).unsigned_abs()),
         (11, true) => each(n, size, total, u64::wrapping_neg),
-        (18 | 20, _) => {
+        (18 | 20, _) if size < 3 => {
             let count = if one { 1 } else { 8 >> size };
             let mut out = if high { d } else { 0 };
             for i in 0..count {
@@ -718,7 +751,7 @@ fn misc(u: bool, op: u32, size: u32, (n, d): (u128, u128), total: u32) -> Result
             }
             out
         }
-        (19, true) if !one => widen(n, size, 8 << size, true, high),
+        (19, true) if !one && size < 3 => widen(n, size, 8 << size, true, high),
         _ => return Err(BAD),
     })
 }
@@ -839,6 +872,10 @@ fn constant(c: &mut Cpu, w: u32, total: u32) -> Done {
         if total == 0 {
             return Err(BAD);
         }
+        // The half-precision form is a later extension.
+        if bit(w, 11) {
+            return Err(BAD);
+        }
         let imm = field(w, 18, 16) << 5 | field(w, 9, 5);
         let (kind, v) = (field(w, 15, 12), u64::from(imm));
         let (kind, v) = match kind {
@@ -927,7 +964,8 @@ fn by_lane(c: &Cpu, w: u32, (n, d): (u128, u128), total: u32) -> Result<u128, Tr
     let (l, m, h) = (field(w, 21, 21), field(w, 20, 20), field(w, 11, 11));
     let one = total == 0;
     if let 1 | 5 | 9 = op {
-        if size < 2 {
+        // With `u` the first two are complex-number instructions, a later extension.
+        if size < 2 || u && op != 9 {
             return Err(BAD);
         }
         let at = if size == 2 { h << 1 | l } else { h };
@@ -936,6 +974,7 @@ fn by_lane(c: &Cpu, w: u32, (n, d): (u128, u128), total: u32) -> Result<u128, Tr
         return Ok(each3(n, 0, d, size, total, |a, _, d| match op {
             1 => fused(a, y, d, size),
             5 => fused(negate(a, size), y, d, size),
+            _ if u => bits_of(extended_product(real(a, size), real(y, size)), size),
             _ => bits_of(real(a, size) * real(y, size), size),
         }));
     }
@@ -996,7 +1035,7 @@ pub fn structures(c: &mut Cpu, m: &mut Memory, w: u32) -> Done {
                     } else {
                         write(m, at, size, lane(c.v[r], size, i))?;
                     }
-                    at += 1 << size;
+                    at = at.wrapping_add(1 << size);
                 }
             }
         }
@@ -1026,7 +1065,7 @@ pub fn structures(c: &mut Cpu, m: &mut Memory, w: u32) -> Done {
             } else {
                 write(m, at, size, lane(c.v[r], size, index))?;
             }
-            at += 1 << size;
+            at = at.wrapping_add(1 << size);
         }
     }
     if bit(w, 23) {

@@ -108,7 +108,10 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
   renderer.toneMapping = ACESFilmicToneMapping;
   const scene = new Scene();
   scene.background = new Color("#000");
-  scene.environment = studio(renderer);
+  const reflect = () => (scene.environment = studio(renderer));
+  reflect();
+  // It is drawn on the graphics card, and is gone when the browser takes the card back for a while.
+  canvas.addEventListener("webglcontextrestored", reflect);
   scene.environmentIntensity = 0.7;
   const camera = new PerspectiveCamera(26, 1, 4, 90);
   const key = new DirectionalLight("#fff0e2", 2.4);
@@ -166,7 +169,7 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
     child.add(inner, lid, rim(small, 0.02, HUE.units, 1.8));
     child.position.set(0.68, 0, 0);
     child.visible = false;
-    // What an attack looks like from outside: something runs at the wall and is thrown back.
+    // What asking for too much looks like from outside: something runs at the wall and is thrown back.
     const shot = new Mesh(new SphereGeometry(0.13, 16, 12), glow(HUE.thread, 3.4));
     shot.visible = false;
     group.add(foot, crown, walls, child, shot);
@@ -250,10 +253,9 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
         }
       });
   }
-  const flash = (i: number) => void (cells[i]!.flash = 1);
-  /** Something in the cell runs at its wall. */
-  function strike(i: number, now: number) {
-    Object.assign(cells[i]!, { shotAt: now, struck: false });
+  /** An agent runs at the wall of its cell, which lights up where it is thrown back. */
+  function strike(i: number, now: number, still = false) {
+    Object.assign(cells[i]!, still ? { flash: 1 } : { shotAt: now, struck: false });
   }
 
   /* ---------- Drawing ---------- */
@@ -327,7 +329,7 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
         const out = t < 0.42 ? (t / 0.42) ** 2 : Math.max(0, 1 - ((t - 0.42) / 0.58) * 1.5);
         const away = middle(i).normalize();
         c.shot.visible = t < 1;
-        c.shot.position.set(away.x * out * 1.17, 0.9 + Math.sin(t * Math.PI) * 0.16, away.z * out * 1.17);
+        c.shot.position.set(away.x * out * 1.17, 1.12 + Math.sin(t * Math.PI) * 0.16, away.z * out * 1.17);
         c.shot.scale.setScalar(t < 0.42 ? 1 : Math.max(0.01, 1 - (t - 0.42) * 1.6));
         if (t >= 0.42 && !c.struck) {
           c.struck = true;
@@ -369,7 +371,6 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
   }
   return {
     show,
-    flash,
     strike,
     draw,
     resize,

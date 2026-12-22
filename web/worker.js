@@ -1,5 +1,5 @@
-// Runs before the static assets: one canonical address, the headers in headers.js, and two types the
-// asset server leaves incomplete.
+// Runs before the static assets: one canonical address, the headers in headers.js, two types the asset
+// server leaves incomplete, and no caching of what isn't there.
 import { isolation } from "./headers.js";
 
 const TYPES = {
@@ -20,6 +20,9 @@ export default {
     const found = await env.ASSETS.fetch(request);
     const response = new Response(found.body, found);
     for (const [name, value] of Object.entries(isolation)) response.headers.set(name, value);
+    // Everything under /assets/ may be kept for a year, and without this that would go for its absence
+    // too: a visitor who came while a new version was going out would keep the hole.
+    if (!found.ok && found.status !== 304) response.headers.set("Cache-Control", "no-store");
     const type = TYPES[url.pathname.split(".").pop()];
     if (type && found.ok) response.headers.set("Content-Type", type);
     return response;

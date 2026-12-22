@@ -53,7 +53,7 @@ build() {
   console)
     local flags="-Crelocation-model=static -Clink-arg=--image-base=0x400000 -Cstrip=symbols"
     # rch builds here, from a neutral directory, for the reason build.sh gives.
-    local run=()
+    local run=(env)
     if command -v rch >/dev/null 2>&1; then run=(rch exec --); fi
     (cd "${TMPDIR:-/tmp}" &&
       RUSTUP_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")" \

@@ -42,6 +42,17 @@ async function figure(page: Page, name: string) {
 const until = (page: Page, selector: string, pattern: RegExp) =>
   page.waitForFunction(([s, p]) => new RegExp(p!).test(document.querySelector(s!)?.textContent ?? ""), [selector, pattern.source]);
 
+/** Takes the graphics card away from a figure's scene and gives it back, as a browser does to a page put aside. */
+async function blackout(page: Page, name: string, gone: string, back: string) {
+  const card = await page
+    .locator(`[data-fig="${name}"] canvas`)
+    .evaluateHandle((c: HTMLCanvasElement) => c.getContext("webgl2")!.getExtension("WEBGL_lose_context")!);
+  await card.evaluate((c) => c.loseContext());
+  await page.waitForSelector(gone, { state: "attached" });
+  await card.evaluate((c) => c.restoreContext());
+  await page.waitForSelector(back, { state: "attached" });
+}
+
 const checks: Record<string, () => Promise<void>> = {
   async machine() {
     const page = await visit("/");
@@ -72,6 +83,7 @@ const checks: Record<string, () => Promise<void>> = {
     await console.locator('[data-do="stale"]').click();
     await until(page, "[data-log]", /Stale/);
     assert.equal((await budget())[1], 0, "Something is still reserved.");
+    await blackout(page, "machine", ".hero:not([data-live])", ".hero[data-live]");
   },
   async still() {
     // Without WebGL the picture stays and the kernel still runs.
@@ -212,6 +224,7 @@ const checks: Record<string, () => Promise<void>> = {
       await ask("reboot", /reboot jobs=/);
       await ask("cat plan", /cat plan\s+[^]*friday/);
       await until(page, '[data-fig="rig"] [data-meter="records"]', /^[1-9]/);
+      await blackout(page, "rig", '.rig-view[style*="hidden"]', '.rig-view:not([style*="hidden"])');
       await page.context().close();
     }
   },
@@ -230,6 +243,18 @@ const checks: Record<string, () => Promise<void>> = {
     await f.locator('[data-do="run"]').click();
     await until(page, verdict, /Nothing to stop/);
     assert.equal(await f.locator("[data-says]").innerText(), "mine");
+    // A program that never ends gives way to the next one. Left alone, it is switched off.
+    const endless = async () => {
+      await f.locator("textarea").fill("while true do end");
+      await f.locator('[data-do="run"]').click();
+      await page.waitForSelector('[data-fig="lab"][data-running]');
+    };
+    await endless();
+    await f.locator('[data-attack="child"]').click();
+    await until(page, verdict, /The key stayed in/);
+    await endless();
+    await until(page, verdict, /Still at it/);
+    assert.ok(page.workers().length < 3, `${page.workers().length} machines are still on.`);
   },
   async ways() {
     const page = await visit("/", true);
@@ -237,6 +262,10 @@ const checks: Record<string, () => Promise<void>> = {
     await until(page, '[data-fig="ways"] [data-say]', /never reached the network/);
     assert.equal(await f.locator('[data-of="held"]').innerText(), String(await f.locator("[data-way]").count()));
     assert.equal(await f.locator('[data-of="out"]').innerText(), "0");
+    // Starting Lua alone takes half a million instructions, so a smaller sum has left some out.
+    const ran = Number((await text(page, '[data-fig="ways"] [data-say]')).match(/and ([\d,]+) instructions/)![1]!.replaceAll(",", ""));
+    assert.ok(ran > 400_000 * (await f.locator("[data-way]").count()), `Only ${ran} instructions are counted.`);
+    assert.ok(page.workers().length < 3, `${page.workers().length} machines are still on.`);
   },
   async flip() {
     const page = await visit("/");
@@ -290,9 +319,29 @@ const checks: Record<string, () => Promise<void>> = {
     await phone.locator("[data-sheet]").click();
     await phone.waitForSelector(".sheet[open] a");
   },
+  async renewal() {
+    // A new version goes out while the page is open: a part it has yet to load is gone, and "/" is another page.
+    const page = await visit("/");
+    await page.waitForSelector('[data-fig="machine"][data-ready]');
+    await page.route("**/assets/proof-*.js", (r) => r.fulfill({ status: 404 }), { times: 1 });
+    await page.route(`${base}/`, (r) => (r.request().resourceType() === "fetch" ? r.fulfill({ body: "another version" }) : r.continue()));
+    await Promise.all([page.waitForEvent("load"), page.locator('[data-fig="proof"]').scrollIntoViewIfNeeded()]);
+    await figure(page, "proof");
+    assert.equal(await page.locator(".failed").count(), 0);
+    // With no new version, the figure says that it didn't load, and the page stays.
+    const other = await visit("/");
+    await other.route("**/assets/proof-*.js", (r) => r.fulfill({ status: 404 }));
+    await other.locator('[data-fig="proof"]').scrollIntoViewIfNeeded();
+    await other.waitForSelector('[data-fig="proof"] .failed');
+    problems.splice(0, problems.length, ...problems.filter((p) => !/Figure proof did not start/.test(p)));
+  },
   async pages() {
     const missing = await (await browser.newPage()).goto(`${base}/no-such-page/`);
     assert.equal(missing?.status(), 404);
+    // Files are kept for a year. Their absence must not be.
+    const hole = await fetch(`${base}/assets/no-such-file.js`, { headers: { "User-Agent": "frankenos-agent (+https://github.com/Dicklesworthstone/frankenos)" } });
+    assert.equal(hole.status, 404);
+    assert.doesNotMatch(hole.headers.get("cache-control") ?? "", /immutable/);
     // Nothing is wider than the screen it is on.
     for (const path of ["/", "/plan/", "/plan/14/", "/plan/appendix-d/", "/search/?q=ext4"])
       for (const phone of [false, true]) {

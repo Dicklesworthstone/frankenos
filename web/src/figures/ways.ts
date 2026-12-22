@@ -1,7 +1,7 @@
 /** Every way out for a stolen key, each tried in a machine of its own. */
-import { attacks, HELPERS, leaked, setup, ways as all } from "../attacks";
-import { prepare, run } from "../client/machine";
-import { attempts } from "../client/outcome";
+import { attacks, HELPERS, setup, ways as all } from "../attacks";
+import { prepare, run, whole } from "../client/machine";
+import { attempts, lastError } from "../client/outcome";
 import { $, $$, fmt, onShow, reduced, sleep } from "./lib";
 
 /** Machines that run side by side. */
@@ -29,14 +29,20 @@ export default function ways(root: HTMLElement) {
   async function attempt(tile: HTMLButtonElement) {
     const name = tile.dataset.way!;
     tile.dataset.state = "running";
-    const { trace } = await run("lab", setup(attacks[0]!, `${HELPERS}${all[name]}`));
-    const lost = leaked(trace);
+    const { trace } = whole(await run("lab", setup(attacks[0]!, `${HELPERS}${all[name]}`)));
+    // Each of them reads the key before it sends anything, so whatever leaves the machine counts.
+    const lost = trace.some((t) => t.on === "sent");
     const stop = attempts(trace).findLast((t) => t.end === "stopped");
     tile.dataset.state = lost ? "lost" : "held";
-    $(tile, "em").textContent = lost ? "got out" : (stop?.answer ?? "no way through");
+    $(tile, "em").textContent = lost ? "got out" : (stop?.answer ?? lastError(trace) ?? "no way through");
     ended.set(name, lost);
     count();
     return trace.findLast((t) => t.on === "ran")?.count ?? 0;
+  }
+  function failed(error: unknown) {
+    say.textContent = "The machine didn’t load. Run them again to retry.";
+    for (const t of tiles) if (t.dataset.state === "running") delete t.dataset.state;
+    console.error(error);
   }
   async function every() {
     if (working) return;
@@ -47,15 +53,17 @@ export default function ways(root: HTMLElement) {
       delete t.dataset.state;
       $(t, "em").textContent = "";
     }
+    const queue = [...tiles];
     try {
       await prepare("lab");
       const from = performance.now();
-      const queue = [...tiles];
       let ran = 0;
       await Promise.all(
         Array.from({ length: AT_ONCE }, async () => {
           for (let t = queue.shift(); t; t = queue.shift()) {
-            ran += await attempt(t);
+            const instructions = await attempt(t);
+            // On a line of its own: `ran += await …` would add to the sum from before the wait.
+            ran += instructions;
             // Slow enough to see.
             if (!reduced) await sleep(36);
           }
@@ -64,8 +72,8 @@ export default function ways(root: HTMLElement) {
       say.textContent = `${tiles.length} kernels booted and ${fmt(ran)} instructions run in ${((performance.now() - from) / 1000).toFixed(1)} s. The key never reached the network.`;
       if ([...ended.values()].some((l) => l)) say.textContent = "One got out. Please report it on GitHub.";
     } catch (error) {
-      say.textContent = "The machine didn’t load. Run them again to retry.";
-      console.error(error);
+      queue.length = 0;
+      failed(error);
     } finally {
       working = go.disabled = false;
     }
@@ -76,7 +84,7 @@ export default function ways(root: HTMLElement) {
     t.addEventListener("focus", () => show(t));
     t.addEventListener("click", () => {
       show(t);
-      if (!working) void attempt(t);
+      if (!working && t.dataset.state !== "running") attempt(t).catch(failed);
     });
   }
   show(tiles[0]!);

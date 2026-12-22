@@ -95,11 +95,13 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
   };
   const go = () => {
     worker?.terminate();
-    worker = new Worker(about().worker, { type: "module" });
+    const w = (worker = new Worker(about().worker, { type: "module" }));
     let seen = { text: 0, trace: 0 };
     const total = { ...shown };
-    worker.onmessage = ({ data }: MessageEvent<News>) => {
+    w.onmessage = ({ data }: MessageEvent<News>) => {
       if (stopped) return;
+      // A worker outlives its program, with the whole machine in its memory, until it is told to go.
+      if (data.is === "ended" || data.is === "failed") w.terminate();
       if (data.is === "report") {
         const text = data.text.slice(Math.max(0, total.text - seen.text));
         const trace = data.trace.slice(Math.max(0, total.trace - seen.trace)).filter((t) => t.on !== "off");
@@ -116,9 +118,12 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
         on.waiting?.();
       } else on.ended?.(data.ms);
     };
-    worker.onerror = (e) => on.failed?.(e.message);
+    w.onerror = (e) => {
+      w.terminate();
+      if (!stopped) on.failed?.(e.message);
+    };
     const { url: _, ...facts } = about().disks[name];
-    worker.postMessage({ module, disk: facts, image: disk, setup, input: new TextEncoder().encode(history), shared } satisfies Order);
+    w.postMessage({ module, disk: facts, image: disk, setup, input: new TextEncoder().encode(history), shared } satisfies Order);
   };
   go();
   return {
@@ -141,26 +146,59 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
 
 export interface Result extends Report {
   ms: number;
+  /** It showed no sign of ending, and was switched off. */
+  cut: boolean;
 }
-/** Boots a program, types to it, lets it run to its end, and gives everything it did. */
-export const run = (name: Program, setup: Setup, typed = "") =>
-  new Promise<Result>((resolve, reject) => {
-    const all: Report = { text: "", trace: [] };
-    boot(
-      name,
-      setup,
-      {
-        report(r) {
-          all.text += r.text;
-          all.trace.push(...r.trace);
+/** How long a program may run, and how much it may do, before `run` switches the machine off. */
+const LIMIT = { ms: 10_000, events: 200_000 };
+/**
+ * Boots a program, types to it, lets it run to its end, and gives everything it did. An abort switches
+ * the machine off, and the result never comes.
+ */
+export async function run(name: Program, setup: Setup, typed = "", signal?: AbortSignal): Promise<Result> {
+  const all: Report = { text: "", trace: [] };
+  await prepare(name);
+  signal?.throwIfAborted();
+  const from = performance.now();
+  let machine: Running | undefined;
+  let clock = 0;
+  let over = false;
+  try {
+    return await new Promise<Result>((resolve, reject) => {
+      const cut = () => resolve({ ...all, ms: performance.now() - from, cut: true });
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      clock = window.setTimeout(cut, LIMIT.ms);
+      boot(
+        name,
+        setup,
+        {
+          report(r) {
+            all.text += r.text;
+            for (const t of r.trace) all.trace.push(t);
+            if (all.trace.length > LIMIT.events) cut();
+          },
+          ended: (ms) => resolve({ ...all, ms, cut: false }),
+          failed: (why) => reject(Error(why)),
         },
-        ended: (ms) => resolve({ ...all, ms }),
-        failed: (why) => reject(Error(why)),
-      },
-      true,
-      typed,
-    ).catch(reject);
-  });
+        true,
+        typed,
+      ).then((m) => {
+        machine = m;
+        // It may have been called off while it was starting.
+        if (over) m.stop();
+      }, reject);
+    });
+  } finally {
+    over = true;
+    clearTimeout(clock);
+    machine?.stop();
+  }
+}
+/** The result of a program that is known to end. If the device was too slow to get that far, there is none. */
+export function whole(r: Result) {
+  if (r.cut) throw Error("The program was switched off before its end.");
+  return r;
+}
 
 /* ---------- The audit log ---------- */
 /** One 64-byte record, as it lies on the disk (`witness_hash_record` in the kernel). */

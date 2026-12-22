@@ -38,7 +38,10 @@ export default async function rig(root: HTMLElement) {
   }
   const names = Object.fromEntries($$(view, "[data-label]").map((el) => [el.dataset.label!, el]));
   const seats = $$(view, "[data-seat]");
+  /** What the machine did and the page has not shown yet. */
   const queue: Trace[] = [];
+  /** How much of that is kept. A program that never stops would fill the tab's memory with it. */
+  const BACKLOG = 20_000;
   let shown = false;
   let frame = 0;
   let sway = 0;
@@ -82,7 +85,6 @@ export default async function rig(root: HTMLElement) {
       case "audit": {
         meter.records++;
         const e = entries([t])[0]!;
-        log.push(e);
         if (refused(e)) scene?.refuse(who);
         return scene?.record(refused(e), now);
       }
@@ -143,11 +145,18 @@ export default async function rig(root: HTMLElement) {
     if (shown) frame ||= requestAnimationFrame(draw);
   };
   if (scene) {
-    new ResizeObserver(() => {
+    const resize = () => {
       scene!.resize(view.clientWidth, view.clientHeight, Math.min(wide.matches ? 1.6 : 2, devicePixelRatio || 1), wide.matches ? 0.56 : 1);
       if (frame) cancelAnimationFrame(frame);
       draw(performance.now());
-    }).observe(view);
+    };
+    new ResizeObserver(resize).observe(view);
+    // Browsers take the graphics card back from pages they put aside. The labels wait for the picture.
+    canvas.addEventListener("webglcontextlost", () => (view.style.visibility = "hidden"));
+    canvas.addEventListener("webglcontextrestored", () => {
+      view.style.visibility = "";
+      resize();
+    });
     if (matchMedia("(hover: hover)").matches)
       view.addEventListener("pointermove", (e) => {
         const box = view.getBoundingClientRect();
@@ -161,6 +170,8 @@ export default async function rig(root: HTMLElement) {
   let turn = 0;
   let tail: Text | undefined;
   let busy = true;
+  /** Characters of one program's output that stay on the screen. */
+  const KEPT = 40_000;
   const down = () => (screen.scrollTop = screen.scrollHeight);
   function print(text: string, kind = "") {
     if (kind) {
@@ -176,8 +187,9 @@ export default async function rig(root: HTMLElement) {
         screen.append(block);
       }
       tail.appendData(text);
+      if (tail.length > KEPT) tail.deleteData(0, tail.length - KEPT);
       // A wide table is set smaller, so that it fits.
-      const columns = Math.max(...tail.data.split("\n").map((l) => l.length));
+      const columns = tail.data.split("\n").reduce((most, l) => Math.max(most, l.length), 0);
       if (columns > 40) tail.parentElement!.style.setProperty("--cols", String(columns));
     }
     while (screen.children.length > 90) screen.firstElementChild!.remove();
@@ -196,7 +208,7 @@ export default async function rig(root: HTMLElement) {
     if (rest) tail!.data = text.slice(0, cut);
     prompt.textContent = rest.trim() || shelf[name]!.prompt;
     if (tail && !tail.data) tail.parentElement!.remove();
-    publish(name, log);
+    publish(name, [...log]);
     for (const go of waiters.splice(0)) go();
   }
   const waiters: (() => void)[] = [];
@@ -235,6 +247,12 @@ export default async function rig(root: HTMLElement) {
   input.addEventListener("beforeinput", () => takeOver(true));
   input.addEventListener("input", () => takeOver(false));
 
+  /** The machine is off, and why. */
+  function off(why: string, kind = "boot bad") {
+    print(why, kind);
+    light.textContent = "off";
+    delete light.dataset.on;
+  }
   async function start(next: Program) {
     const mine = ++turn;
     running?.stop();
@@ -276,7 +294,7 @@ export default async function rig(root: HTMLElement) {
       if (mine !== turn) return;
       const from = performance.now();
       let first = true;
-      running = await boot(name, { ...program.setup, ...extra }, {
+      const machine = await boot(name, { ...program.setup, ...extra }, {
         report(r) {
           if (mine !== turn) return;
           if (first) {
@@ -285,25 +303,23 @@ export default async function rig(root: HTMLElement) {
             print(`sha-256   ${facts.sha256.slice(0, 24)}… matches`, "boot good");
             print(`started   ${Math.max(1, Math.round(performance.now() - from))} ms after power-on`, "boot good");
           }
-          queue.push(...r.trace);
+          log.push(...entries(r.trace));
+          for (const t of r.trace) queue.push(t);
+          // The oldest are counted without a show.
+          if (queue.length > BACKLOG) for (const t of queue.splice(0, queue.length - BACKLOG)) play(t, performance.now(), false);
           if (r.text) print(r.text);
           wake();
         },
         waiting: () => mine === turn && settle(true),
-        ended() {
-          if (mine !== turn) return;
-          print("The program ended. Boot it again to go on.", "boot");
-          light.textContent = "off";
-          delete light.dataset.on;
-        },
-        failed(why) {
-          if (mine === turn) print(why, "boot bad");
-        },
+        ended: () => mine === turn && off("The program ended. Boot it again to go on.", "boot"),
+        failed: (why) => mine === turn && off(why),
       });
+      if (mine !== turn) return machine.stop();
+      running = machine;
       for (const line of program.opening) if (!(await type(line))) return;
     } catch (error) {
       if (mine !== turn) return;
-      print("The machine didn’t load. Boot it again to retry.", "boot bad");
+      off("The machine didn’t load. Boot it again to retry.");
       console.error(error);
     }
   }

@@ -27,7 +27,7 @@ export default async function regions(root: HTMLElement) {
   for (const [i, n] of tree.entries()) if (n.held) start.push(["reserve", i, n.held]);
   let ops = start;
   let state: State;
-  let busy = false;
+  let busy = true;
 
   const paint = (target?: number) => {
     leaves.forEach((leaf, i) => {
@@ -91,12 +91,19 @@ export default async function regions(root: HTMLElement) {
       }
     }),
   );
+  const plant = async () => {
+    busy = true;
+    try {
+      await run(start, start.length - 1);
+    } finally {
+      busy = false;
+    }
+    paint();
+  };
   reset.addEventListener("click", async () => {
     if (busy) return;
-    await run(start, start.length - 1);
+    await plant();
     say.textContent = "Pick anything in the tree to stop it.";
-    paint();
   });
-  await run(start, start.length - 1);
-  paint();
+  await plant();
 }

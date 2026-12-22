@@ -20,6 +20,8 @@ export interface Event {
   text: string;
   reply: string;
   bad: boolean;
+  /** The region that wanted to spend. */
+  region?: number;
 }
 type Job = Generator<KernelOp, void, Step>;
 
@@ -74,7 +76,7 @@ export class Machine {
     this.state = step!.state;
     this.advance(step);
     const reply = step!.refused ?? (step!.value !== undefined ? `value ${step!.value}` : "ok");
-    return { text, reply, bad: step!.refused !== undefined };
+    return { text, reply, bad: step!.refused !== undefined, region: op[0] === "spend" ? op[1] : undefined };
   }
   /** Takes the jobs on to the next operation, and drops the ones that have none left. */
   private advance(result?: Step) {

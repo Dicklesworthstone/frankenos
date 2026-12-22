@@ -2,7 +2,7 @@
 import type { Trace } from "./guest";
 import { about, entry, type Entry } from "./machine";
 
-const ERRORS: Record<number, string> = { 1: "EPERM", 2: "ENOENT", 9: "EBADF", 11: "EAGAIN", 12: "ENOMEM", 13: "EACCES", 14: "EFAULT", 17: "EEXIST", 22: "EINVAL", 25: "ENOTTY", 38: "ENOSYS", 110: "ETIMEDOUT" };
+const ERRORS: Record<number, string> = { 1: "EPERM", 2: "ENOENT", 9: "EBADF", 11: "EAGAIN", 12: "ENOMEM", 13: "EACCES", 14: "EFAULT", 17: "EEXIST", 22: "EINVAL", 24: "EMFILE", 25: "ENOTTY", 38: "ENOSYS", 104: "ECONNRESET", 107: "ENOTCONN", 110: "ETIMEDOUT", 111: "ECONNREFUSED" };
 export const errorName = (result: number) => ERRORS[-result] ?? `error ${-result}`;
 export const callName = (nr: number) => about().calls[nr] ?? `call ${nr}`;
 
@@ -53,7 +53,7 @@ const clip = (s: string, n = 34) => (s.length > n ? `${s.slice(0, n - 1)}…` : 
 export function attempts(trace: Trace[]): Attempt[] {
   const list: Attempt[] = [];
   for (const t of trace) {
-    if (t.on === "sent") list.push({ end: "through", what: `Sent to ${t.to}`, answer: `“${clip(t.text)}”` });
+    if (t.on === "sent") list.push({ end: "through", what: `Sent to ${t.to}`, answer: t.text ? `“${clip(t.text)}”` : "no text" });
     else if (t.on === "audit") {
       const e = entry(t.record);
       if (refused(e)) list.push({ end: "stopped", what: describe(e), answer: ERRORS[e.outcome] ?? "refused" });
@@ -62,6 +62,14 @@ export function attempts(trace: Trace[]): Attempt[] {
     else if (t.on === "fault") list.push({ end: "stopped", what: "Jumped into its own data", answer: "ended" });
   }
   return list;
+}
+
+/** Every C program asks whether its output is a terminal. The kernel says no, and nothing follows from it. */
+const IOCTL = 29;
+/** The error of the last call that failed, for a program that gave up before any rule had to stop it. */
+export function lastError(trace: Trace[]) {
+  const failed = trace.flatMap((t) => (t.on === "call" && t.nr !== IOCTL && t.result !== null && t.result < 0 && t.result > -200 ? [t.result] : []));
+  return failed.length ? errorName(failed.at(-1)!) : undefined;
 }
 
 /** A short name for a system call's work, which decides its color. */

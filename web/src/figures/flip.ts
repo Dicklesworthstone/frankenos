@@ -1,6 +1,6 @@
 /** One flipped bit in a program on the disk, and a kernel that will not start it. */
 import { attacks, setup } from "../attacks";
-import { about, prepare, run } from "../client/machine";
+import { about, prepare, run, whole } from "../client/machine";
 import { $, $$, fmt } from "./lib";
 
 const SHOWN = 160;
@@ -17,7 +17,7 @@ export default async function flip(root: HTMLElement) {
   // Far enough in to be code. Which part is shown changes from visit to visit.
   let from = 65536 + 16 * Math.floor(Math.random() * 8000);
   let hit: { byte: number; bit: number } | undefined;
-  let turn = 0;
+  let current: AbortController | undefined;
 
   const cells = Array.from({ length: SHOWN }, (_, i) => {
     const b = document.createElement("button");
@@ -49,42 +49,49 @@ export default async function flip(root: HTMLElement) {
   colour(bars("pin"), pin);
   $(root, '[data-hex="pin"]').textContent = disk.sha256.slice(0, 16);
 
-  async function paint() {
+  /** Shows the bytes as they are on the disk now, and then their hash. */
+  async function paint(signal: AbortSignal) {
     const copy = program.slice();
     if (hit) copy[hit.byte]! ^= 1 << hit.bit;
     // A bit flipped elsewhere brings its own surroundings into view.
     if (hit && (hit.byte < from || hit.byte >= from + SHOWN)) from = Math.min(Math.floor(hit.byte / 16) * 16 - SHOWN / 2, disk.bytes - SHOWN);
-    $(root, "[data-at]").textContent = `bytes ${fmt(from)} to ${fmt(from + SHOWN)} of ${fmt(disk.bytes)}`;
+    $(root, "[data-at]").textContent = `bytes ${fmt(from)} to ${fmt(from + SHOWN - 1)} of ${fmt(disk.bytes)}`;
     cells.forEach((c, i) => {
       const at = from + i;
       c.textContent = hex(copy[at]!);
       c.toggleAttribute("data-hit", hit?.byte === at);
       c.setAttribute("aria-label", `Byte ${fmt(at)}, ${hex(copy[at]!)}. Flip a bit`);
     });
+    mend.disabled = !hit;
     const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", copy))].map(hex);
+    signal.throwIfAborted();
     colour(bars("now"), digest);
     $(root, '[data-hex="now"]').textContent = digest.join("").slice(0, 16);
-    mend.disabled = !hit;
-    return digest.filter((d, i) => d !== pin[i]).length;
   }
+  /** Flips a bit, or puts the program back, and boots it. A newer call ends an older one. */
   async function set(next?: { byte: number; bit: number }) {
+    current?.abort();
+    const { signal } = (current = new AbortController());
     hit = next;
-    await paint();
-    await boot();
-  }
-  async function boot() {
-    const mine = ++turn;
     root.dataset.running = "";
-    const quiet = { ...attacks[0]!, script: 'print("Hello from Lua " .. _VERSION:sub(5))' };
-    const r = await run("lab", { ...setup(quiet), ...(hit && { flip: hit }) });
-    if (mine !== turn) return;
-    delete root.dataset.running;
-    const stop = r.trace.find((t) => t.on === "stop" && t.text !== "reason=loaded_status");
-    root.dataset.end = stop ? "refused" : "started";
-    $(root, "[data-result]").textContent = stop ? "Refused" : "Started";
-    say.textContent = stop
-      ? `Bit ${hit!.bit} of byte ${fmt(hit!.byte)} is flipped. The program ran 0 instructions.`
-      : `The hashes match, so it runs. It says “${r.text.trim()}”.`;
+    try {
+      await paint(signal);
+      const r = whole(await run("lab", { ...setup(attacks[0]!, 'print("Hello from Lua " .. _VERSION:sub(5))'), flip: next }, "", signal));
+      const stop = r.trace.some((t) => t.on === "stop" && t.text !== "reason=loaded_status");
+      root.dataset.end = stop ? "refused" : "started";
+      $(root, "[data-result]").textContent = stop ? "Refused" : "Started";
+      say.textContent =
+        stop && next
+          ? `Bit ${next.bit} of byte ${fmt(next.byte)} is flipped. The program ran 0 instructions.`
+          : `The hashes match, so it runs. It says “${r.text.trim()}”.`;
+    } catch (error) {
+      if (signal.aborted) return;
+      $(root, "[data-result]").textContent = "Not loaded";
+      say.textContent = "The machine didn’t load. Flip a bit to try again.";
+      console.error(error);
+    } finally {
+      if (!signal.aborted) delete root.dataset.running;
+    }
   }
   start.addEventListener("click", () => void set({ byte: Math.floor(4096 + Math.random() * (disk.bytes - 4096)), bit: Math.floor(Math.random() * 8) }));
   mend.addEventListener("click", () => void set());

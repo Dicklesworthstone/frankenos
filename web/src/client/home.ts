@@ -1,11 +1,34 @@
 /** The home page's behaviour: entrances, the chapter marker, and figures that load as they come near. */
 import { figures } from "virtual:figures";
 
+/**
+ * Whether a new version of the site has gone out since this page was opened. Its other parts are gone then,
+ * and loading the page again gets the new ones. Says so once a minute at most, so that a page can't go on
+ * reloading while the new version is still spreading.
+ */
+async function outdated() {
+  try {
+    if (Date.now() - Number(sessionStorage.getItem("renewed")) < 60_000) return false;
+    const page = await fetch(location.pathname, { cache: "no-store" });
+    if (!page.ok || (await page.text()).includes(new URL(import.meta.url).pathname)) return false;
+    sessionStorage.setItem("renewed", String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
+}
+let renewal: Promise<boolean> | undefined;
+
 async function mount(el: HTMLElement) {
   const load = figures[el.dataset.fig!];
   if (!load) return;
   try {
-    await (await load()).default(el);
+    const part = await load().catch(async (error) => {
+      if (!(await (renewal ??= outdated()))) throw error;
+      location.reload();
+    });
+    if (!part) return;
+    await part.default(el);
     el.dataset.ready = "";
   } catch (error) {
     console.error(`Figure ${el.dataset.fig} did not start`, error);

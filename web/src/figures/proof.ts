@@ -34,13 +34,16 @@ export default function proof(root: HTMLElement) {
         await sleep(20);
       }
       of("refused").textContent = `The kernel refused ${fmt(refused)} of them, and the model refused the same ones for the same reasons. `;
+      $(run, "span").textContent = "Run 64,000 more";
     } catch (error) {
-      // The engine reports a disagreement as an error.
-      of("bad").textContent = "1";
-      of("refused").textContent = String(error);
+      // The engine reports a disagreement as an error that names the schedule.
+      const why = error instanceof Error ? error.message : String(error);
+      const differ = /^seed \d/.test(why);
+      if (differ) of("bad").textContent = "1";
+      of("refused").textContent = differ ? why : "The engine didn’t load. Run it again to retry.";
+      console.error(error);
     }
     root.removeAttribute("data-running");
-    $(run, "span").textContent = "Run 64,000 more";
     run.disabled = false;
   };
   run.addEventListener("click", campaign);
@@ -60,19 +63,22 @@ export default function proof(root: HTMLElement) {
   };
   plant.addEventListener("click", async () => {
     plant.disabled = true;
-    const { cases } = await call<{ cases: { id: string; clean: boolean; fault: string | null }[] }>("oracle");
     const rows = $$(root, "[data-bug]");
     for (const row of rows) {
       row.removeAttribute("data-caught");
       $(row, "em").textContent = "not run";
     }
-    for (const row of rows) {
-      await sleep(260);
-      const c = cases.find((x) => x.id === row.dataset.bug)!;
-      const caught = c.clean && c.fault !== null;
-      row.dataset.caught = String(caught);
-      $(row, "em").textContent = caught ? `caught by the ${NAMES[c.fault!] ?? c.fault} check` : "missed";
+    try {
+      const { cases } = await call<{ cases: { id: string; clean: boolean; fault: string | null }[] }>("oracle");
+      for (const row of rows) {
+        await sleep(260);
+        const c = cases.find((x) => x.id === row.dataset.bug)!;
+        const caught = c.clean && c.fault !== null;
+        row.dataset.caught = String(caught);
+        $(row, "em").textContent = caught ? `caught by the ${NAMES[c.fault!] ?? c.fault} check` : "missed";
+      }
+    } finally {
+      plant.disabled = false;
     }
-    plant.disabled = false;
   });
 }

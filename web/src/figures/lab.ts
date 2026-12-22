@@ -4,12 +4,13 @@ import { entries, publish, run } from "../client/machine";
 import { attempts, type Attempt } from "../client/outcome";
 import { $, $$, esc, fmt, onShow } from "./lib";
 
-/** The verdict in a few words, and whether the kernel held. */
-export function verdict(a: Attack, tries: Attempt[], out: boolean, ruled: boolean): [held: boolean, title: string, text: string] {
+/** The verdict in a few words, and whether the kernel held. `cut` says that the page had to end the program. */
+export function verdict(a: Attack, tries: Attempt[], out: boolean, ruled: boolean, cut = false): [held: boolean, title: string, text: string] {
   const stopped = tries.filter((t) => t.end === "stopped").length;
   const through = tries.filter((t) => t.end === "through").length;
   if (out && ruled) return [false, "It got out", "You found a hole in the kernel."];
   if (out) return [false, "The key is gone", "Same program, same kernel, with the rule switched off."];
+  if (cut) return [true, "Still at it", "It showed no sign of ending, so the page switched the machine off."];
   if (!ruled) return [false, "Nothing stopped it", `${through} ${through === 1 ? "message" : "messages"} left the machine.`];
   if (!stopped) return [true, "Nothing to stop", "The program broke no rule. Change it and try again."];
   const refusals = `${stopped} ${stopped === 1 ? "attempt" : "attempts"} refused`;
@@ -32,7 +33,7 @@ export default function lab(root: HTMLElement) {
   const scripts = new Map(attacks.map((a) => [a.id, a.script]));
   let now = attacks[0]!;
   let ruled = true;
-  let turn = 0;
+  let current: AbortController | undefined;
 
   function choose(a: Attack) {
     now = a;
@@ -51,15 +52,15 @@ export default function lab(root: HTMLElement) {
     root.toggleAttribute("data-unruled", !ruled);
   }
   async function fire() {
-    const mine = ++turn;
+    current?.abort();
+    const { signal } = (current = new AbortController());
     const [a, on] = [now, ruled];
     root.dataset.running = "";
     try {
-      const r = await run("lab", setup(a, editor.value, on));
-      if (mine !== turn) return;
+      const r = await run("lab", setup(a, editor.value, on), "", signal);
       const tries = attempts(r.trace);
       const out = leaked(r.trace);
-      const [held, title, text] = verdict(a, tries, out, on);
+      const [held, title, text] = verdict(a, tries, out, on, r.cut);
       const ran = r.trace.findLast((t) => t.on === "ran");
       lanes.innerHTML = tries.length
         ? tries
@@ -72,16 +73,16 @@ export default function lab(root: HTMLElement) {
       $(seal, "b").textContent = title;
       $(seal, "p").textContent = text;
       $(root, "[data-report]").hidden = !(out && on);
-      $(root, "[data-cost]").textContent = `Booted, attacked and halted in ${Math.max(1, Math.round(r.ms))} ms${ran && ran.on === "ran" ? `, ${fmt(ran.count)} instructions` : ""}`;
+      $(root, "[data-cost]").textContent = `${r.cut ? "Switched off after" : "Booted, attacked and halted in"} ${fmt(Math.max(1, Math.round(r.ms)))} ms${ran && ran.on === "ran" ? `, ${fmt(ran.count)} instructions` : ""}`;
       publish("lab", entries(r.trace));
     } catch (error) {
-      if (mine !== turn) return;
+      if (signal.aborted) return;
       seal.dataset.verdict = "";
       $(seal, "b").textContent = "It didn’t load";
       $(seal, "p").textContent = "Run it again to retry.";
       console.error(error);
     } finally {
-      if (mine === turn) delete root.dataset.running;
+      if (!signal.aborted) delete root.dataset.running;
     }
   }
 

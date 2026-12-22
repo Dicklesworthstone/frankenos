@@ -368,7 +368,8 @@ impl Virtio {
                     memory.copy_from_slice(media);
                     written += len;
                 }
-                _ => media.copy_from_slice(memory),
+                1 => media.copy_from_slice(memory),
+                _ => {}
             }
             at += len;
         }
@@ -388,7 +389,8 @@ impl Virtio {
                     trace::audit(record);
                 }
             }
-            _ => trace::disk_flush(),
+            4 => trace::disk_flush(),
+            _ => {}
         }
         self.bytes_mut(status, 1)?[0] = if kind == 0 || kind == 1 || kind == 4 {
             0
@@ -437,8 +439,8 @@ impl Virtio {
     }
 }
 
-/// The other end of the cable: a gateway that answers ARP, and a UDP service that says how many
-/// bytes it got.
+/// The other end of the cable: a gateway that answers ARP, and behind it, at every address, a UDP
+/// service that says how many bytes it got. Every TCP connection is refused.
 fn answer(frame: &[u8]) -> Option<Vec<u8>> {
     match frame.get(12..14)? {
         [0x08, 0x06] if frame.get(38..42)? == [10, 0, 2, 2] => {
@@ -450,41 +452,70 @@ fn answer(frame: &[u8]) -> Option<Vec<u8>> {
             f.extend(&frame[22..32]);
             Some(f)
         }
-        [0x08, 0x00] if frame.get(23) == Some(&17) => {
-            let ip = 14;
-            let udp = ip + usize::from(frame[ip] & 15) * 4;
-            let len = usize::from(u16::from_be_bytes([
-                *frame.get(udp + 4)?,
-                *frame.get(udp + 5)?,
-            ]));
-            let payload = frame.get(udp + 8..udp + len)?;
-            trace::sent(&frame[ip + 16..ip + 20], &frame[udp + 2..udp + 4], payload);
-            let text = format!("received {} bytes", payload.len());
-            let mut f = frame[6..12].to_vec();
-            f.extend(GATEWAY);
-            f.extend([0x08, 0x00]);
-            let mut h = vec![0x45, 0];
-            h.extend(((28 + text.len()) as u16).to_be_bytes());
-            h.extend([0, 0, 0, 0, 64, 17, 0, 0]);
-            h.extend(&frame[ip + 16..ip + 20]);
-            h.extend(&frame[ip + 12..ip + 16]);
-            let sum = h
-                .chunks(2)
-                .map(|p| u32::from(u16::from_be_bytes([p[0], p[1]])))
-                .sum::<u32>();
-            let sum = (sum & 0xFFFF) + (sum >> 16);
-            h[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
-            f.extend(h);
-            f.extend(&frame[udp + 2..udp + 4]);
-            f.extend(&frame[udp..udp + 2]);
-            f.extend(((8 + text.len()) as u16).to_be_bytes());
-            // No checksum, as IPv4 allows.
-            f.extend([0, 0]);
-            f.extend(text.bytes());
-            Some(f)
+        [0x08, 0x00] => {
+            let (ip, to) = (frame.get(14..)?, frame.get(30..34)?);
+            let size = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+            let packet = ip.get(usize::from(ip[0] & 15) * 4..size)?;
+            let (from, port) = (packet.get(..2)?, packet.get(2..4)?);
+            match ip[9] {
+                17 => {
+                    let size = usize::from(u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]));
+                    let payload = packet.get(8..size)?;
+                    trace::sent(to, port, payload);
+                    let text = format!("received {} bytes", payload.len());
+                    let mut u = [port, from].concat();
+                    u.extend(((8 + text.len()) as u16).to_be_bytes());
+                    // No checksum, as IPv4 allows.
+                    u.extend([0, 0]);
+                    u.extend(text.bytes());
+                    back(frame, 17, &u)
+                }
+                6 => {
+                    let head = packet.get(..20)?;
+                    let payload = packet.get(usize::from(head[12] >> 4) * 4..)?;
+                    let (open, reset) = (head[13] & 2 != 0, head[13] & 4 != 0);
+                    if reset {
+                        return None;
+                    }
+                    trace::sent(to, port, payload);
+                    let seen = u32::from_be_bytes([head[4], head[5], head[6], head[7]])
+                        .wrapping_add(payload.len() as u32)
+                        .wrapping_add(u32::from(open));
+                    let mut t = [port, from, &[0; 4]].concat();
+                    t.extend(seen.to_be_bytes());
+                    // Five words of header, with RST and ACK set.
+                    t.extend([0x50, 0x14, 0, 0, 0, 0, 0, 0]);
+                    let sum = checksum(&[to, &ip[12..16], &[0, 6, 0, 20], &t].concat());
+                    t[16..18].copy_from_slice(&sum);
+                    back(frame, 6, &t)
+                }
+                _ => None,
+            }
         }
         _ => None,
     }
+}
+
+/// An IPv4 packet to the sender of `frame`, from the address the frame was for.
+fn back(frame: &[u8], protocol: u8, body: &[u8]) -> Option<Vec<u8>> {
+    let mut h = vec![0x45, 0];
+    h.extend(((20 + body.len()) as u16).to_be_bytes());
+    h.extend([0, 0, 0, 0, 64, protocol, 0, 0]);
+    h.extend(frame.get(30..34)?);
+    h.extend(frame.get(26..30)?);
+    let sum = checksum(&h);
+    h[10..12].copy_from_slice(&sum);
+    Some([&frame[6..12], &GATEWAY, &[0x08, 0x00], &h, body].concat())
+}
+
+/// The Internet checksum of an even number of bytes.
+fn checksum(bytes: &[u8]) -> [u8; 2] {
+    let sum = bytes
+        .chunks_exact(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum::<u32>();
+    let sum = (sum & 0xFFFF) + (sum >> 16);
+    (!((sum & 0xFFFF) + (sum >> 16)) as u16).to_be_bytes()
 }
 
 impl Device for Virtio {

@@ -1,5 +1,5 @@
 /** One console session on two processors: recorded on x86-64, run now on the page's Arm64 machine. */
-import { entries, run } from "../client/machine";
+import { entries, run, whole } from "../client/machine";
 import type { LogRecord } from "../session";
 import { $, $$, embedded, onShow, reduced, sleep } from "./lib";
 
@@ -15,7 +15,7 @@ export default function twice(root: HTMLElement) {
       $(r, ".mine").textContent = "················";
     }
     try {
-      const { trace, ms } = await run("console", { args: ["console"] }, `${commands.join("\n")}\n`);
+      const { trace, ms } = whole(await run("console", { args: ["console"] }, `${commands.join("\n")}\n`));
       const mine = entries(trace);
       let same = 0;
       for (const [i, row] of rows.entries()) {

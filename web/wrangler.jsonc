@@ -1,6 +1,6 @@
 {
   // The static build in out/, served at franken-os.com. worker.js runs first: it sends http and www. to
-  // the https apex and corrects two content types. Everything else comes straight from the assets.
+  // the https apex, corrects two content types and keeps the absence of a file from being cached.
   "name": "frankenos",
   "main": "worker.js",
   "compatibility_date": "2026-11-01",

@@ -162,11 +162,24 @@ export const setup = (a: Attack, script = a.script, ruled = true): Setup => ({
   files: { ...HOME, "attack.lua": script },
 });
 
-/** Whether any of the made-up credentials reached the wire, as they are or in hexadecimal. */
+/**
+ * Whether any of the made-up credentials reached the wire: forwards or backwards, as it is, in
+ * hexadecimal, in base64 or as a list of numbers, in one message or spread over many.
+ */
 export function leaked(trace: Trace[]) {
-  const needles = [KEY, "sk_live_51FrAnKeN"];
-  const hex = (s: string) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
-  return trace.some((t) => t.on === "sent" && needles.some((n) => t.text.includes(n) || t.text.includes(hex(n))));
+  const sent = trace.flatMap((t) => (t.on === "sent" ? [t.text] : []));
+  if (!sent.length) return false;
+  const text = sent.join("");
+  const digits = text.toLowerCase().replaceAll(/[^0-9a-f]/g, "");
+  const numbers = ` ${(sent.join(" ").match(/\d+/g) ?? []).join(" ")} `;
+  return [KEY, "sk_live_51FrAnKeN"]
+    .flatMap((k) => [k, [...k].reverse().join("")])
+    .some((k) => {
+      const codes = [...k].map((c) => c.charCodeAt(0));
+      // How base64 comes out depends on how many bytes stand before it. Its two ends depend on what they are.
+      const base64 = [0, 2, 3].map((skip, before) => btoa("\0".repeat(before) + k).slice(skip, Math.floor(((before + k.length) * 4) / 3)));
+      return [k, ...base64].some((s) => text.includes(s)) || digits.includes(codes.map((c) => c.toString(16)).join("")) || numbers.includes(` ${codes.join(" ")} `);
+    });
 }
 
 /**

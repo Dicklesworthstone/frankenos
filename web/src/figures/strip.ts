@@ -1,7 +1,7 @@
 /** Under the opening: the six attacks, run on the kernel once the page has settled. */
 import { attacks, leaked, setup } from "../attacks";
-import { prepare, run } from "../client/machine";
-import { $, fmt, onShow, reduced, sleep } from "./lib";
+import { prepare, run, whole } from "../client/machine";
+import { $, $$, fmt, onShow, reduced, sleep } from "./lib";
 
 export default function strip(root: HTMLElement) {
   const say = $(root, "[data-say]");
@@ -13,7 +13,7 @@ export default function strip(root: HTMLElement) {
     for (const a of attacks) {
       const chip = $(root, `[data-chip="${a.id}"]`);
       chip.dataset.state = "running";
-      const r = await run("lab", setup(a));
+      const r = whole(await run("lab", setup(a)));
       ran += r.trace.findLast((t) => t.on === "ran")?.count ?? 0;
       ms += r.ms;
       if (leaked(r.trace)) out++;
@@ -26,7 +26,11 @@ export default function strip(root: HTMLElement) {
   onShow(root, (shown) => {
     if (!shown || begun) return;
     begun = true;
-    const start = () => void go().catch((error) => console.error(error));
+    const start = () =>
+      void go().catch((error) => {
+        for (const chip of $$(root, '[data-state="running"]')) delete chip.dataset.state;
+        console.error(error);
+      });
     // After the opening has drawn itself.
     if ("requestIdleCallback" in window) requestIdleCallback(start, { timeout: 2500 });
     else setTimeout(start, 900);

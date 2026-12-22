@@ -651,8 +651,9 @@ impl Cpu {
                     }
                 }
             }
-            0b0110 if bit(w, 30) => self.one_source(w, wide)?,
-            0b0110 => self.two_sources(w, wide)?,
+            // With another second register these are pointer authentication, which this processor lacks.
+            0b0110 if bit(w, 30) && rm == 0 && !bit(w, 29) => self.one_source(w, wide)?,
+            0b0110 if field(w, 30, 29) == 0 => self.two_sources(w, wide)?,
             op @ 0b1000.. => {
                 let (a, b, c) = (self.reg(rn), self.reg(rm), self.reg(field(w, 14, 10)));
                 let sub = bit(w, 15);
@@ -959,7 +960,7 @@ impl Cpu {
                 self.set(rs, u64::from(!held));
             }
             (false, true) if size >= 2 => {
-                let second = at + (1 << size);
+                let second = at.wrapping_add(1 << size);
                 let (a, b) = (
                     Self::load_sized(m, at, size)?,
                     Self::load_sized(m, second, size)?,

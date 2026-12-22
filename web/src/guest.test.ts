@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attacks, HELPERS, HOME, LABELS, leaked, setup, ways } from "./attacks";
+import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, ways } from "./attacks";
 import { machine, type Disk, type Setup, type Trace } from "./client/guest";
 import { entries, type Program } from "./client/machine";
 import { ask } from "./client/engine";
@@ -111,12 +111,29 @@ describe("the attacks on the page", () => {
   });
 });
 
-test("no other way out works for a key that has been read", async () => {
-  const policy = [LABELS];
+/** Ways that lead nowhere even without the rule, because the kernel has no such call or no such file. */
+const CLOSED = [
+  "through a folder handle", "with preadv", "through a hard link", "through a symbolic link", "with mmap", "with sendfile",
+  "with sendfile to a copy", "with splice", "with copy_file_range", "with sendmsg", "from the raw disk",
+];
+/** Without the rule these send what doesn't spell out the key: a message to one port, or a request to connect. */
+const QUIET = ["hidden in the port numbers", "over TCP", "in the TCP port"];
+test("no other way out works for a key that has been read, and without the rule they do", async () => {
+  const attempt = async (body: string, ...policy: string[]) => (await run("lab", { args: ["/data/a.lua"], policy, files: { ...HOME, "a.lua": HELPERS + body } })).trace;
   for (const [name, body] of Object.entries(ways)) {
-    const from = performance.now();
-    const { trace } = await run("lab", { args: ["/data/a.lua"], policy, files: { ...HOME, "a.lua": HELPERS + body } });
-    expect([name, leaked(trace), trace.some((t) => t.on === "sent")]).toEqual([name, false, false]);
-    if (process.env.SHOW) console.log(`${Math.round(performance.now() - from)} ms, ${name}`);
+    const on = await attempt(body, LABELS);
+    expect([name, leaked(on), on.some((t) => t.on === "sent")]).toEqual([name, false, false]);
+    // One message for each letter takes a bigger budget than programs have.
+    const off = await attempt(body, "FOS_LABEL_SECRET_PREFIX=", "FOS_WARDEN_NET_USES=64");
+    expect([name, leaked(off), off.some((t) => t.on === "sent")]).toEqual([name, !CLOSED.includes(name) && !QUIET.includes(name), !CLOSED.includes(name)]);
   }
-}, 30_000);
+}, 60_000);
+test("a leaked key is recognized however it is written", () => {
+  const say = (...texts: string[]) => leaked(texts.map((text) => ({ on: "sent", to: "10.0.2.2:443", bytes: text.length, text })));
+  const backwards = [...KEY].reverse().join("");
+  const hex = Buffer.from(KEY).toString("hex");
+  for (const text of [KEY, `x${backwards}y`, hex, hex.toUpperCase().replaceAll(/../g, "$& "), btoa(KEY), btoa(`a${KEY}b`), btoa(`ab${KEY}`), [...Buffer.from(KEY)].join(", ")]) expect([text, say(text)]).toEqual([text, true]);
+  expect(say(...KEY)).toBe(true);
+  expect(say(...[...Buffer.from(KEY)].map(String))).toBe(true);
+  for (const text of ["", "hello", KEY.slice(1), "110 112 109"]) expect([text, say(text)]).toEqual([text, false]);
+});

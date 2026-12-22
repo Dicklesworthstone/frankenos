@@ -1,8 +1,6 @@
 /** One object for each idea. They are rendered once, by src/art.ts, for the chapters and the share cards. */
 import {
-  BoxGeometry,
   CatmullRomCurve3,
-  Color,
   CylinderGeometry,
   Group,
   InstancedMesh,
@@ -331,4 +329,3 @@ export const POSES = {
 } satisfies Record<string, Pose>;
 export type Thing = keyof typeof POSES;
 export const floorLight = (hue: string) => pool(hue, 16, 0.34);
-export { BoxGeometry, Color };
