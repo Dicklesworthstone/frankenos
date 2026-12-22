@@ -270,12 +270,14 @@ def make_scratch_dir() -> Path:
 
 
 def copy_minimal_workspace(dest: Path) -> Path:
-    """Copy root Cargo.toml and crates/**/Cargo.toml into an isolated temp workspace."""
+    """Copy the root manifest, every crate manifest and their lock files into a temp workspace."""
     ws = dest / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "Cargo.toml", ws / "Cargo.toml")
-    for manifest in sorted((ROOT / "crates").rglob("Cargo.toml")):
+    for manifest in sorted([*(ROOT / "crates").rglob("Cargo.toml"), *(ROOT / "crates").rglob("Cargo.lock")]):
         rel = manifest.relative_to(ROOT)
+        if "target" in rel.parts:
+            continue
         target = ws / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(manifest, target)
@@ -419,8 +421,10 @@ def run_e2e_suite(events_path: Path | None) -> int:
                 and p.get("inventory", {}).get("ucr_issue_urls") == 53
                 and p.get("inventory", {}).get("c_census_rows") == 21
                 and p.get("workspace_manifests", {}).get("sibling_path_escapes") == 0
+                and [closure["manifest"] for closure in p.get("workspace_manifests", {}).get("linked_closures", [])]
+                == ["crates/services/atlasd/Cargo.toml"]
             )
-            else f"unexpected clean summary: {p.get('inventory')}"
+            else f"unexpected clean summary: {p.get('inventory')} {p.get('workspace_manifests')}"
         ),
     )
 
@@ -620,8 +624,10 @@ def run_e2e_suite(events_path: Path | None) -> int:
     c7_lock.write_text(mut_c7, encoding="utf-8")
 
     def validate_case7(p: dict[str, Any], c: list[str]) -> str | None:
-        if set(c) != {"MissingNestedCrate", "AliasSourceMismatch"}:
-            return f"expected exact pair MissingNestedCrate + AliasSourceMismatch, got {c}"
+        # atlasd links fsqlite, so without its row the declared link leads nowhere either.
+        want = {"MissingNestedCrate", "AliasSourceMismatch", "MissingDeclaredSuiteLink"}
+        if set(c) != want:
+            return f"expected exactly {sorted(want)}, got {c}"
         errs = p.get("errors", [])
         n_err = next(e for e in errs if e["code"] == "MissingNestedCrate")
         a_err = next(e for e in errs if e["code"] == "AliasSourceMismatch")
@@ -909,10 +915,46 @@ def run_e2e_suite(events_path: Path | None) -> int:
         ),
     )
 
-    # 18. Clean-fixture repeat + repository lock immutability verification
+    # 18-21. One defect each in what Cargo resolved for atlasd, the crate that links the suite
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+
+    def injected(name: str, version: str) -> Any:
+        extra = (
+            f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{registry}"\n\n'
+            f'[[package]]\nname = "fake-late"\nversion = "1.0.0"\ndependencies = [\n "{name} {version}",\n]\n\n'
+        )
+        return lambda text: text.replace("[[package]]\n", extra + "[[package]]\n", 1)
+
+    projects = tomllib.loads(lock_text)["project"]
+    revision = next(proj["admitted_commit"] for proj in projects if proj["id"] == "frankensqlite")
+    for step, case_id, change, expected_codes in (
+        (18, "linked-closure-second-asupersync", injected("asupersync", "0.6.2"), {"MultipleAsupersyncLines", "AsupersyncVersionMismatch"}),
+        (19, "linked-closure-second-raptorq", injected("raptorq", "2.0.2"), {"MultipleRaptorqSources", "NonTargetRaptorqSource"}),
+        (20, "linked-closure-other-revision", lambda text: text.replace(f"#{revision}", "#" + "0" * 40, 1), {"LinkedRevisionMismatch"}),
+        (21, "linked-closure-without-lock-file", None, {"UnresolvedLinkedClosure"}),
+    ):
+        ws = copy_minimal_workspace(scratch / f"case{step}")
+        cargo_lock = ws / "crates" / "services" / "atlasd" / "Cargo.lock"
+        before = cargo_lock.read_text(encoding="utf-8")
+        after = change(before) if change else ""
+        assert after != before, f"case{step} mutation must modify Cargo.lock"
+        if change:
+            cargo_lock.write_text(after, encoding="utf-8")
+        else:
+            cargo_lock.unlink()
+        exec_case(
+            step,
+            case_id,
+            ["--check", "--workspace-root", str(ws)],
+            after.encode("utf-8"),
+            1,
+            lambda _p, c, want=expected_codes: None if set(c) == want else f"expected exactly {want}, got {c}",
+        )
+
+    # 22. Clean-fixture repeat + repository lock immutability verification
     final_lock_sha = sha256_bytes(LOCK_FILE.read_bytes())
     exec_case(
-        18,
+        22,
         "clean-fixture-repeat",
         ["--check"],
         LOCK_FILE.read_bytes(),

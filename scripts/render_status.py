@@ -411,7 +411,7 @@ def status_summary(
     edges = [(name, dep) for name, deps in rows for dep in re.findall(r"[A-Z]{3}\.\d\d", deps)]
     if not rows or len(ids) != len(rows) or any(dep not in ids for _, dep in edges):
         raise StatusError("Plan", "33.4", "InvalidTaskGraph")
-    inventory = load_inventory(root)
+    inventory, linked = load_inventory(root)
     passed = ", ".join(f"`{row['id']}` ({row['embedding']})"
                        for row in claims if row["evidence_status"] == "passed") or "none"
     if embed_subject_hash is None:
@@ -439,17 +439,30 @@ def status_summary(
         "The fixture key permits validation only. Running an external OS image needs separate authorization. "
         "Hosted and Simulated checks cannot establish Native execution.\n\n"
         f"The plan lists {len(ids)} tasks and {len(edges)} direct task dependencies in §33.4. "
-        f"The suite inventory is `{inventory}`. No suite crate is linked into the trusted workspace."
+        f"The suite inventory is `{inventory}`. {linked}"
     )
 
 
-def load_inventory(root: Path) -> str:
+# What the status says about the suite crates that are linked. Another list needs another sentence.
+LINKED_SUITE_CRATES = [
+    ([], "No suite crate is linked into the trusted workspace."),
+    (
+        ["fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"],
+        "The hosted service `atlasd` links `fsqlite` with its parser, syntax tree and types. "
+        "No suite crate is linked into the trusted workspace.",
+    ),
+]
+
+
+def load_inventory(root: Path) -> tuple[str, str]:
     try:
         lock = tomllib.loads((root / "constellation.lock").read_text(encoding="utf-8"))
+        crates = lock["convergence"]["workspace_linked_suite_crates"]
+        linked = next((text for listed, text in LINKED_SUITE_CRATES if listed == crates), None)
         if (lock["meta"]["status"] == "g0-inventory-unconverged"
-                and lock["convergence"]["workspace_linked_suite_crates"] == []
+                and linked is not None
                 and lock["convergence"]["ucr19_open"] is True):
-            return lock["meta"]["status"]
+            return lock["meta"]["status"], linked
     except (KeyError, TypeError, tomllib.TOMLDecodeError) as exc:
         raise StatusError("Inventory", "constellation.lock", "InvalidInventory") from exc
     raise StatusError("Inventory", "constellation.lock", "ReviewConvergence")

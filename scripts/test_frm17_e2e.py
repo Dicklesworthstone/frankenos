@@ -2,15 +2,17 @@
 r"""FRM.17 G1 Frame seam conformance suite dual-ISA E2E verifier (`fos-8jsq`).
 
 Joins every linked FRM.17 unit row (`fos-2b2f`, `fos-bezq`) under `fos-bufr8`:
-1. Simulated & Cross-Backend Static Contract (`fos-2b2f`, `fos-bufr8`):
-   - Verifies the frozen 12-vector `SEAM_VECTORS` catalog and `compare_backends` oracle
-     exist in `fos-frame-api::seam` with real `X86FrameBackend` (`fos-frame-x86_64::seam`),
-     `ArmFrameBackend` (`fos-frame-aarch64::seam`), and the 3-backend conformance +
-     seeded-divergence suite (`fos-boot/tests/boot.rs`).
+1. Simulated & Three-Backend Rust Conformance Execution (`fos-2b2f`, `fos-bezq`, `fos-bufr8`):
+   - Executes the compiled `fos-frame-api` `frm05_frm17` test binary (`--sim-test-bin`) on
+     `fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace --exact` and
+     the compiled `fos-boot` `boot` test binary (`--boot-test-bin`) on
+     `fos_bufr8_frm17_three_backend_conformance_and_seeded_divergences --exact`, requiring
+     exit 0 and `test result: ok. 1 passed; 0 failed`. Missing binaries fail closed with
+     Doctrine C5 exit 2 (`did_not_run`) rather than grepping source text.
 2. Live Native Cross-Architecture Conformance Comparison (`fos-bezq`):
    - Boots BOTH `x86_64` (`q35`) and `aarch64` (`virt`) `fos-boot.efi` guests on real
-     headless QEMU and compares their normalized Frame seam vector matrix side-by-side:
-     - Supported identical primitives (`granule=4096`, `wx_ok=1`, `guards=2`, `protected=4`,
+     headless QEMU and compares their normalized 31-field Frame seam vector matrix side-by-side:
+     - Supported identical primitives (`granule=4096`, `wx=enforced`, `guards=2`, `protected=4`,
        `info_write_fault=1`, `info_unchanged=1`, `workers=2`, `turns=4`, `resumes=2`,
        `idle=1`, `user=1`, `isolated=1`, `table=1`, `calls=8`, `dup=1`, `replace=1`,
        `closed=2`, `stale=2`, `returned=1`, `exited=1`, `retired=1`, `heap=64`, `slab=1`,
@@ -26,7 +28,7 @@ Joins every linked FRM.17 unit row (`fos-2b2f`, `fos-bezq`) under `fos-bufr8`:
      `BackendDivergence`.
    - Falsely classifies deliberately unimplemented `hardware_mte_tag_check` as `supported`
      on one guest -> caught immediately as `MisclassifiedUnsupported`.
-   - Missing EFI prerequisite -> Doctrine C5 exit 2 (`did_not_run`).
+   - Missing EFI or test binary prerequisite -> Doctrine C5 exit 2 (`did_not_run`).
 
 Strict Doctrine C5 exit contract:
   0 = passed
@@ -48,6 +50,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -343,13 +346,82 @@ def emit_event(
     events.append(ev)
 
 
+SIM_TEST_NAME = "fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace"
+BOOT_TEST_NAME = "fos_bufr8_frm17_three_backend_conformance_and_seeded_divergences"
+
+
+def run_rust_unit_test(
+    bin_path: Path, test_name: str, *, timeout: int = 60
+) -> tuple[bool, str, int, str]:
+    """Execute one exact Rust integration test binary and require a nonzero 1-passed result."""
+    t0 = time.monotonic()
+    sha = sha256_bytes(bin_path.read_bytes())
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--exact", test_name, "--nocapture"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return False, f"exec_error:{type(exc).__name__}", elapsed, sha
+    elapsed = int((time.monotonic() - t0) * 1000)
+    combined = proc.stdout + "\n" + proc.stderr
+    ok = (
+        proc.returncode == 0
+        and f"test {test_name} ... ok" in combined
+        and "test result: ok. 1 passed; 0 failed;" in combined
+    )
+    if ok:
+        return True, f"executed {test_name} (1 passed)", elapsed, sha
+    return False, f"rc={proc.returncode} missing_ok_result_for_{test_name}", elapsed, sha
+
+
+def cleanup_work_dir(
+    work_dir: Path,
+    events_path: Path,
+    overall_rc: int,
+    *,
+    keep_scratch: bool = False,
+) -> None:
+    """Clean scratch on passing runs while retaining failure/did-not-run artifacts for replay."""
+    if keep_scratch or overall_rc != 0 or not work_dir.exists():
+        return
+    resolved_work = work_dir.resolve()
+    resolved_events = events_path.resolve()
+    if not resolved_events.is_relative_to(resolved_work):
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return
+    for child in list(work_dir.iterdir()):
+        if child.resolve() == resolved_events:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.17 Frame seam conformance dual-ISA E2E verifier")
+    parser.add_argument("--unit", action="store_true", help="Run offline unit tests for the FRM.17 verifier")
+    parser.add_argument("--sim-test-bin", type=Path, default=None, help="Compiled fos-frame-api frm05_frm17 test binary")
+    parser.add_argument("--boot-test-bin", type=Path, default=None, help="Compiled fos-boot boot test binary")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
+    parser.add_argument("--events", type=Path, default=None, help="Optional JSONL events output path")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.unit:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(Frm17UnitTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
 
     run_id = f"frm17-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
@@ -359,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
 
     scratch_parent = safe_scratch_base()
     work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=scratch_parent))
-    events_path = work_dir / "events.jsonl"
+    events_path = args.events if args.events is not None else (work_dir / "events.jsonl")
 
     x86_qemu = shutil.which("qemu-system-x86_64")
     arm_qemu = shutil.which("qemu-system-aarch64")
@@ -367,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
     aavmf = lab06.find_edk2_firmware("aarch64")
 
     missing: list[str] = []
+    if args.sim_test_bin is None or not args.sim_test_bin.is_file():
+        missing.append(f"missing --sim-test-bin (fos-frame-api frm05_frm17): {args.sim_test_bin}")
+    if args.boot_test_bin is None or not args.boot_test_bin.is_file():
+        missing.append(f"missing --boot-test-bin (fos-boot boot): {args.boot_test_bin}")
     if not args.x86_efi.is_file():
         missing.append(f"missing x86_64 EFI: {args.x86_efi}")
     if not args.arm_efi.is_file():
@@ -398,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
         return 2
 
+    assert args.sim_test_bin is not None and args.boot_test_bin is not None
     x86_efi_bytes = args.x86_efi.read_bytes()
     arm_efi_bytes = args.arm_efi.read_bytes()
     x86_sha = sha256_bytes(x86_efi_bytes)
@@ -409,20 +486,11 @@ def main(argv: list[str] | None = None) -> int:
     arm_wire = frm01.encode_boot_info(arm_info)
     frm01.decode_and_validate_boot_info(arm_wire)
 
-    # 1. Static/Simulated contracts
+    # 1. Execute real compiled Simulated & 3-Backend Rust seam conformance binaries!
     step += 1
-    seam_api = (ROOT / "crates/frame/fos-frame-api/src/seam.rs").read_text(encoding="utf-8")
-    api_tests = (ROOT / "crates/frame/fos-frame-api/tests/frm05_frm17.rs").read_text(encoding="utf-8")
-    sim_ok = all(
-        s in seam_api
-        for s in (
-            "pub const SEAM_VECTORS",
-            "pub struct SimulatedFrameBackend",
-            "pub fn compare_backends",
-            "OwnershipMutatedOnRefusal",
-            "UnsupportedVector::HardwareMteTagCheck",
-        )
-    ) and "fn fos_2b2f_simulated_frame_seam_vectors_and_unchanged_ownership_hand_trace" in api_tests
+    sim_ok, sim_reason, sim_ms, sim_sha = run_rust_unit_test(
+        args.sim_test_bin, SIM_TEST_NAME, timeout=args.timeout
+    )
     emit_event(
         events,
         run_id=run_id,
@@ -434,21 +502,15 @@ def main(argv: list[str] | None = None) -> int:
         expected="pass",
         observed="pass" if sim_ok else "fail",
         status="pass" if sim_ok else "fail",
-        reason="SimulatedFrameBackend + 12 SEAM_VECTORS + unchanged-ownership check present"
-        if sim_ok
-        else "missing fos-2b2f seam definitions",
-        elapsed_ms=0,
-        first_divergence=None if sim_ok else "missing_sim_seam",
+        reason=sim_reason,
+        elapsed_ms=sim_ms,
+        first_divergence=None if sim_ok else sim_reason,
+        extra={"test_bin_sha256": sim_sha, "test_name": SIM_TEST_NAME},
     )
 
     step += 1
-    x86_seam = (ROOT / "crates/frame/fos-frame-x86_64/src/seam.rs").read_text(encoding="utf-8")
-    arm_seam = (ROOT / "crates/frame/fos-frame-aarch64/src/seam.rs").read_text(encoding="utf-8")
-    boot_tests = (ROOT / "crates/frame/fos-boot/tests/boot.rs").read_text(encoding="utf-8")
-    wire_ok = (
-        "pub struct X86FrameBackend" in x86_seam
-        and "pub struct ArmFrameBackend" in arm_seam
-        and "fn fos_bufr8_frm17_three_backend_conformance_and_seeded_divergences" in boot_tests
+    wire_ok, wire_reason, wire_ms, boot_sha = run_rust_unit_test(
+        args.boot_test_bin, BOOT_TEST_NAME, timeout=args.timeout
     )
     emit_event(
         events,
@@ -456,16 +518,15 @@ def main(argv: list[str] | None = None) -> int:
         attempt=f"{run_id}-wire",
         case_id="fos-bezq-three-backend-rust-conformance-wiring",
         step=step,
-        embedding="Static",
-        isa="both",
+        embedding="Simulated",
+        isa="sim+x86_64+aarch64",
         expected="pass",
         observed="pass" if wire_ok else "fail",
         status="pass" if wire_ok else "fail",
-        reason="X86FrameBackend + ArmFrameBackend + 3-backend compare_backends test present"
-        if wire_ok
-        else "missing 3-backend conformance wiring",
-        elapsed_ms=0,
-        first_divergence=None if wire_ok else "missing_3backend_wiring",
+        reason=wire_reason,
+        elapsed_ms=wire_ms,
+        first_divergence=None if wire_ok else wire_reason,
+        extra={"test_bin_sha256": boot_sha, "test_name": BOOT_TEST_NAME},
     )
 
     # 2. First round: live dual-ISA QEMU boots & cross-ISA comparison
@@ -491,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         step=step,
         embedding="Native",
         isa="x86_64",
-        expected="27_shared_primitives_extracted",
+        expected=f"{len(EXPECTED_SHARED_VALUES)}_shared_primitives_extracted",
         observed="ok" if ok_x1 else reason_x1,
         status="pass" if ok_x1 else "fail",
         reason=reason_x1,
@@ -522,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
         step=step,
         embedding="Native",
         isa="aarch64",
-        expected="27_shared_primitives_extracted",
+        expected=f"{len(EXPECTED_SHARED_VALUES)}_shared_primitives_extracted",
         observed="ok" if ok_a1 else reason_a1,
         status="pass" if ok_a1 else "fail",
         reason=reason_a1,
@@ -544,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
         step=step,
         embedding="Native",
         isa="x86_64+aarch64",
-        expected="identical_27_primitives_and_unsupported_classified",
+        expected=f"identical_{len(EXPECTED_SHARED_VALUES)}_primitives_and_unsupported_classified",
         observed="conformant" if cmp_ok else cmp_reason,
         status="pass" if cmp_ok else "fail",
         reason=cmp_reason,
@@ -717,6 +778,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.executable,
             "-IB",
             str(Path(__file__).resolve()),
+            "--sim-test-bin",
+            str(args.sim_test_bin),
+            "--boot-test-bin",
+            str(args.boot_test_bin),
             "--x86-efi",
             str(bogus_x),
             "--arm-efi",
@@ -767,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
     if missing_cases or foreign_cases or dup_cases:
         failed += 1
 
+    events_path.parent.mkdir(parents=True, exist_ok=True)
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
             line = json.dumps(ev, sort_keys=True)
@@ -774,16 +840,19 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(line + "\n")
 
     replay_cmd = (
-        f"python3 -IB scripts/test_frm17_e2e.py --x86-efi {args.x86_efi} "
-        f"--arm-efi {args.arm_efi} --timeout {args.timeout}"
+        f"python3 -IB scripts/test_frm17_e2e.py --sim-test-bin <frm05_frm17-bin> "
+        f"--boot-test-bin <boot-bin> --x86-efi <x86-efi> --arm-efi <arm-efi> --timeout {args.timeout}"
     )
     assert canary not in replay_cmd
 
     overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
+    cleanup_work_dir(work_dir, events_path, overall_rc, keep_scratch=args.keep_scratch)
     summary = {
         "schema": "fos.frm17.e2e.summary.v1",
         "run_id": run_id,
         "tree": tree,
+        "sim_test_bin_sha256": sim_sha,
+        "boot_test_bin_sha256": boot_sha,
         "x86_efi_sha256": x86_sha,
         "arm_efi_sha256": arm_sha,
         "expected": len(ALL_CASES),
@@ -795,12 +864,142 @@ def main(argv: list[str] | None = None) -> int:
         "duplicate_cases": dup_cases,
         "shared_primitives_compared": len(EXPECTED_SHARED_VALUES),
         "qualifies_frm17_three_backend_and_dual_isa_qemu": overall_rc == 0,
-        "events_path": str(events_path),
+        "events_path": str(events_path) if events_path.is_file() else None,
         "replay_cmd": replay_cmd,
         "exit_code": overall_rc,
     }
     print(json.dumps(summary, sort_keys=True))
     return overall_rc
+
+
+class Frm17UnitTests(unittest.TestCase):
+    def _sample_serial(self, arch: str, attempt: str, overrides: dict[str, str] | None = None) -> str:
+        vals = dict(EXPECTED_SHARED_VALUES)
+        if overrides:
+            vals.update(overrides)
+        mmu_kv = " ".join(f"{k}={vals[f'mmu.{k}']}" for k in SHARED_MMU_KEYS)
+        trap_kv = " ".join(f"{k}={vals[f'trap.{k}']}" for k in SHARED_TRAP_KEYS)
+        ready_kv = " ".join(f"{k}={vals[f'ready.{k}']}" for k in SHARED_READY_KEYS)
+        return (
+            f"FOS_BOOT:mmu arch={arch} attempt={attempt} {mmu_kv} ok\n"
+            f"FOS_BOOT:trap arch={arch} attempt={attempt} {trap_kv} ok\n"
+            f"FOS_BOOT:ready arch={arch} attempt={attempt} {ready_kv} ok\n"
+        )
+
+    def test_extract_and_compare_vectors_and_negative_controls(self) -> None:
+        ok_x, _, vec_x = extract_guest_seam_vector(self._sample_serial("x86_64", "att-x"), "x86_64", "att-x")
+        ok_a, _, vec_a = extract_guest_seam_vector(self._sample_serial("aarch64", "att-a"), "aarch64", "att-a")
+        self.assertTrue(ok_x and ok_a)
+        self.assertEqual(len(EXPECTED_SHARED_VALUES), 31)
+        self.assertEqual(compare_guest_vectors(vec_x, vec_a), (True, "ok", None))
+
+        # Stale attempt or missing ok tail must fail extraction.
+        bad_att, _, _ = extract_guest_seam_vector(self._sample_serial("x86_64", "att-old"), "x86_64", "att-x")
+        self.assertFalse(bad_att)
+
+        # Single-backend divergence on x86_64 or aarch64 caught immediately.
+        bad_x = dict(vec_x, **{"ready.retired": "0"})
+        ok, _, div = compare_guest_vectors(bad_x, vec_a)
+        self.assertFalse(ok)
+        self.assertIn("BackendDivergence: ready.retired", div or "")
+
+        bad_a = dict(vec_a, **{"ready.calls": "7"})
+        ok2, _, div2 = compare_guest_vectors(vec_x, bad_a)
+        self.assertFalse(ok2)
+        self.assertIn("BackendDivergence: ready.calls", div2 or "")
+
+        # Simultaneous shared mismatch against independent expectations caught!
+        both_bad_x = dict(vec_x, **{"mmu.wx": "disabled"})
+        both_bad_a = dict(vec_a, **{"mmu.wx": "disabled"})
+        ok3, _, div3 = compare_guest_vectors(both_bad_x, both_bad_a)
+        self.assertFalse(ok3)
+        self.assertIn("ExpectationMismatch: mmu.wx", div3 or "")
+
+        # Misclassified unimplemented MTE or x86_64 16K caught!
+        bad_mte = dict(vec_a, **{"unsupported.hardware_mte_tag_check": "supported"})
+        ok4, _, div4 = compare_guest_vectors(vec_x, bad_mte)
+        self.assertFalse(ok4)
+        self.assertIn("MisclassifiedUnsupported", div4 or "")
+
+        bad_16k = dict(vec_x, **{"unsupported.granule_16k": "supported"})
+        ok5, _, div5 = compare_guest_vectors(bad_16k, vec_a)
+        self.assertFalse(ok5)
+        self.assertIn("MisclassifiedUnsupported", div5 or "")
+
+    def test_run_rust_unit_test_accepts_one_passed_and_rejects_zero_or_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ok_bin = p / "ok_test.sh"
+            ok_bin.write_text(
+                f"#!/bin/sh\necho 'test {SIM_TEST_NAME} ... ok'\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+                encoding="utf-8",
+            )
+            ok_bin.chmod(0o755)
+            ok, _, _, sha = run_rust_unit_test(ok_bin, SIM_TEST_NAME)
+            self.assertTrue(ok)
+            self.assertEqual(len(sha), 64)
+
+            zero_bin = p / "zero_test.sh"
+            zero_bin.write_text(
+                "#!/bin/sh\necho 'test result: ok. 0 passed; 0 failed; 0 ignored'\n",
+                encoding="utf-8",
+            )
+            zero_bin.chmod(0o755)
+            ok0, _, _, _ = run_rust_unit_test(zero_bin, SIM_TEST_NAME)
+            self.assertFalse(ok0)
+
+            fail_bin = p / "fail_test.sh"
+            fail_bin.write_text(
+                f"#!/bin/sh\necho 'test {SIM_TEST_NAME} ... FAILED'\nexit 101\n",
+                encoding="utf-8",
+            )
+            fail_bin.chmod(0o755)
+            okf, _, _, _ = run_rust_unit_test(fail_bin, SIM_TEST_NAME)
+            self.assertFalse(okf)
+
+    def test_missing_prereqs_exit_2_and_scratch_cleanup_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            env = dict(os.environ, BIG_SCRATCH=str(base), TMPDIR=str(base))
+            proc = subprocess.run(
+                [sys.executable, "-IB", str(Path(__file__).resolve()),
+                 "--x86-efi", str(base / "no-x86.efi"), "--arm-efi", str(base / "no-arm.efi")],
+                env=env, capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            try:
+                payload = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                self.fail(f"invalid JSON on missing prereqs: {exc}: {proc.stdout!r}")
+            self.assertEqual(payload["status"], "did_not_run")
+            self.assertEqual(list(base.iterdir()), [])
+
+            # Pass with external events removes work_dir; pass standalone keeps only events.jsonl; fail keeps all.
+            w_ext = base / "w-ext"
+            (w_ext / "sub").mkdir(parents=True)
+            (w_ext / "sub" / "tmp.img").write_bytes(b"img")
+            ext_ev = base / "ext.jsonl"
+            ext_ev.write_text("{}\n", encoding="utf-8")
+            cleanup_work_dir(w_ext, ext_ev, 0)
+            self.assertFalse(w_ext.exists())
+            self.assertTrue(ext_ev.is_file())
+
+            w_std = base / "w-std"
+            (w_std / "sub").mkdir(parents=True)
+            (w_std / "sub" / "tmp.img").write_bytes(b"img")
+            std_ev = w_std / "events.jsonl"
+            std_ev.write_text("{}\n", encoding="utf-8")
+            cleanup_work_dir(w_std, std_ev, 0)
+            self.assertEqual(sorted(x.name for x in w_std.iterdir()), ["events.jsonl"])
+
+            w_fail = base / "w-fail"
+            (w_fail / "sub").mkdir(parents=True)
+            (w_fail / "sub" / "tmp.img").write_bytes(b"img")
+            fail_ev = w_fail / "events.jsonl"
+            fail_ev.write_text("{}\n", encoding="utf-8")
+            cleanup_work_dir(w_fail, fail_ev, 1)
+            self.assertTrue((w_fail / "sub" / "tmp.img").is_file())
 
 
 if __name__ == "__main__":

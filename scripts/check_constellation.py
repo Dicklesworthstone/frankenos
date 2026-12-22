@@ -463,7 +463,11 @@ def validate_lock_and_plan(
                 )
             )
         elif admitted:
-            if pid not in linked_suite_crates:
+            # The list names crates, and `frankensqlite` for one has none of its own name.
+            crates = {pid}
+            crates.update(n.get("crate") for n in proj.get("nested_crates", []) if isinstance(n, dict))
+            crates.update(a.get("target_crate") for a in proj.get("aliases", []) if isinstance(a, dict))
+            if not crates & linked_suite_crates:
                 errors.append(
                     make_error(
                         "UnlinkedAdmittedCommit",
@@ -998,6 +1002,90 @@ def _workspace_member_prefix(member: str) -> str:
     return member
 
 
+def check_linked_closure(
+    manifest: Path,
+    workspace_root: Path,
+    lock_data: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Judge what Cargo resolved for a crate that links the suite (§32.3, UCR-19).
+
+    The rules for an image profile, applied to the real `Cargo.lock`. Every crate from git must
+    also be at the revision that `constellation.lock` admits for its project.
+    """
+    rel_manifest = str(manifest.relative_to(workspace_root))
+    name = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {}).get("name")
+    folder = manifest.parent
+    while not (folder / "Cargo.lock").is_file() and folder != workspace_root:
+        folder = folder.parent
+    try:
+        cargo_lock = folder / "Cargo.lock"
+        content = cargo_lock.read_bytes()
+        packages = tomllib.loads(content.decode("utf-8"))["package"]
+        # Without a lock file of its own, a crate outside the workspace would find that of the root.
+        if name is not None and all(package["name"] != name for package in packages):
+            raise ValueError(f"it does not list {name}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [
+            make_error(
+                "UnresolvedLinkedClosure",
+                f"{rel_manifest} links a suite crate, but no Cargo.lock says what it resolved to: {exc}",
+                manifest=rel_manifest,
+            )
+        ], {}
+
+    def consumers(package: dict[str, Any]) -> list[str]:
+        """Who depends on it. A lock file names the version only where there are several."""
+        names = (package["name"], f"{package['name']} {package['version']}")
+        return [
+            user["name"]
+            for user in packages
+            if any(dep in names or dep.startswith(names[1] + " (") for dep in user.get("dependencies", []))
+        ]
+
+    errors: list[dict[str, Any]] = []
+    asupersync: list[dict[str, str]] = []
+    raptorq: list[dict[str, str]] = []
+    revisions: dict[str, set[str]] = {}
+    for package in packages:
+        source = package.get("source", "path")
+        for user in consumers(package) if package["name"] in ("asupersync", "raptorq") else []:
+            if package["name"] == "raptorq":
+                raptorq.append({"consumer": user, "crate": "raptorq", "source": f"{source} {package['version']}"})
+            else:
+                asupersync.append({"consumer": user, "version": package["version"], "source": source})
+                raptorq.append({"consumer": user, "crate": "asupersync", "source": "asupersync-builtin"})
+        if source.startswith("git+"):
+            url, _, revision = source.partition("#")
+            project = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git")
+            revisions.setdefault(project, set()).add(revision)
+
+    admitted = {
+        proj.get("id"): proj.get("admitted_commit") for proj in lock_data.get("project", []) if isinstance(proj, dict)
+    }
+    for project, found in sorted(revisions.items()):
+        if found != {admitted.get(project)}:
+            errors.append(
+                make_error(
+                    "LinkedRevisionMismatch",
+                    f"{rel_manifest} resolves {project} to {sorted(found)}, constellation.lock admits {admitted.get(project)!r}",
+                    manifest=rel_manifest,
+                    project=project,
+                )
+            )
+    # A closure without either has nothing to converge. For an image that would be suspicious.
+    if raptorq:
+        profile = {"image": rel_manifest, "asupersync_entries": asupersync, "raptorq_entries": raptorq}
+        errors.extend(check_image_convergence(profile, lock_data))
+    return errors, {
+        "manifest": rel_manifest,
+        "cargo_lock_sha256": hashlib.sha256(content).hexdigest(),
+        "packages": len(packages),
+        "asupersync": sorted({f"{entry['version']} {entry['source']}" for entry in asupersync}),
+        "raptorq": sorted({entry["source"] for entry in raptorq}),
+        "git_revisions": {project: sorted(found) for project, found in sorted(revisions.items())},
+    }
+
+
 def scan_workspace_manifests(
     workspace_root: Path,
     lock_data: dict[str, Any],
@@ -1061,6 +1149,7 @@ def scan_workspace_manifests(
 
     observed_suite_links: set[str] = set()
     observed_suite_links_norm: set[str] = set()
+    linking_manifests: list[Path] = []
     sibling_path_escapes = 0
     for manifest in manifests:
         rel_manifest = str(manifest.relative_to(workspace_root))
@@ -1133,6 +1222,8 @@ def scan_workspace_manifests(
 
                 norm_pkg = _norm_crate_name(pkg_name)
                 if norm_pkg in known_suite_names:
+                    if manifest not in linking_manifests:
+                        linking_manifests.append(manifest)
                     observed_suite_links.add(pkg_name)
                     observed_suite_links_norm.add(norm_pkg)
                     if norm_pkg not in declared_linked_norm or norm_pkg not in admitted_ids:
@@ -1156,8 +1247,15 @@ def scan_workspace_manifests(
                 )
             )
 
+    closures = []
+    for manifest in linking_manifests:
+        closure_errors, closure = check_linked_closure(manifest, workspace_root, lock_data)
+        errors.extend(closure_errors)
+        closures.append(closure)
+
     summary = {
         "manifests_scanned": len(manifests),
+        "linked_closures": closures,
         "sibling_path_escapes": sibling_path_escapes,
         "observed_suite_links": sorted(observed_suite_links),
     }
