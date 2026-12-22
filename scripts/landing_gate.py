@@ -953,6 +953,13 @@ ISOLATED = {
                 "bus::settle_tests::fos_zckc7_8_the_plane_starts_after_a_crash_inside_any_last_line",
                 "bus::supervised_exit_tests::observe_real_worker_terminations",
                 "json::tests::decodes_utf16_surrogate_pairs_and_rejects_unpaired_and_leading_zeros",
+                "shadow::tests::fos_lfrzt_1_a_correct_plane_agrees_and_each_seeded_fault_is_found",
+                "shadow::tests::fos_lfrzt_1_a_gap_is_seen_and_pauses_the_clock",
+                "shadow::tests::fos_lfrzt_1_looking_every_day_does_not_break_the_rule",
+                "shadow::tests::fos_lfrzt_1_the_longer_of_two_requests_can_be_released",
+                "shadow::tests::fos_lfrzt_1_the_rule_needs_these_numbers",
+                "shadow::tests::fos_lfrzt_1_the_rule_of_the_service_is_fnmatch",
+                "shadow::tests::fos_lfrzt_1_times_and_decimals_of_others_are_read",
                 "witness::settle_tests::fos_zckc7_8_a_log_goes_on_after_each_step_fails",
             ],
             "agt08_agt09": [

@@ -566,6 +566,82 @@ def crashed_profile(binary, root, seed, steps):
         plane.close()
 
 
+def services_of_killed_servers(binary, root, seed, steps):
+    """A service ends with its server, however that ends (fos-zckc7.14)."""
+    rng = random.Random(f"{seed}-services")
+    (root / "xw").mkdir()
+    plane = Plane(binary, root / "xp", root / "xw")
+    asked, started, regions = 0, [], []
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def ask(method, **fields):
+        nonlocal asked
+        asked += 1
+        reply = plane.request("op", f"x{asked}", method, **fields)
+        return reply.get("data") or {"error": code(reply)}
+
+    def running(pids):
+        """Those that are still workers. An ended one that nobody has waited for yet is not."""
+        found = subprocess.run(["ps", "-o", "pid=,stat=,command=", "-p", ",".join(map(str, pids))],
+                               capture_output=True, text=True, check=False).stdout
+        rows = [line.split(None, 2) for line in found.splitlines()]
+        return {int(pid) for pid, stat, words in rows if not stat.startswith("Z") and "service-worker" in words}
+
+    def ended(pids):
+        deadline = time.monotonic() + 20
+        while (left := running(pids)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return not left
+
+    def start(name, method="service.start"):
+        got = ask(method, name=name)
+        pid, region = got.get("pid", got.get("new_pid")), got.get("region_id", got.get("new_region"))
+        if check(f"{method} {len(started)}", pid and region and pid in running([pid]), got):
+            started.append(pid)
+            regions.append(region)
+        return pid, got.get("active_token")
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        old = None
+        for n in range(3):
+            if not check(f"serves {n}", plane.serve().get("ok")):
+                return
+            check(f"no service is left {n}", ask("service.list").get("services") == [])
+            web, token = start("web")
+            other, _ = start("db")
+            if old:
+                check(f"an old token is refused {n}", ask("service.check-auth", name="web", token=old)["error"] == "DENIED")
+            check(f"the new token works {n}", ask("service.check-auth", name="web", token=token).get("authorized"))
+            again, _ = start("web", "service.restart")
+            check(f"a restart ends only the old one {n}", ended([web]) and running([again, other]) == {again, other})
+            # Nobody talks to them for a while.
+            time.sleep(rng.uniform(0.2, 1.0))
+            check(f"they live as long as the server {n}", running([again, other]) == {again, other})
+            ask("service.stop", name="db")
+            check(f"a stop ends it {n}", ended([other]) and running([again]) == {again})
+            other, _ = start("db")
+            old = token
+            plane.kill()
+            check(f"both end with a killed server {n}", ended([again, other]), sorted(running(started)))
+        left = [path.name for path in plane.profile.glob("s*.sock")]
+        check("their sockets are gone", not left, left)
+
+        check("serves for a few requests", plane.serve("--max-requests", "3").get("ok"))
+        last = [start(name)[0] for name in ("web", "db")]
+        ask("service.list")
+        check("the server stops by itself", plane.servers[-1].wait(60) == 0)
+        check("both end with a server that stops", ended(last))
+        check("no region is used twice", len(set(regions)) == len(regions) and regions == sorted(regions), regions)
+        check("no worker is left", ended(started), sorted(running(started)))
+        steps.append(("counts", True, {"workers": len(started), "servers": len(plane.servers)}))
+    finally:
+        plane.close()
+
+
 def approvals_across_kills(binary, root, seed, steps):
     """Kill the server at each step from the request for an approval to its effect (fos-zckc7.3)."""
     rng = random.Random(f"{seed}-approvals")
@@ -1015,7 +1091,7 @@ def main():
             # Each scenario has a profile and servers of its own, so they run side by side.
             scenarios = (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
                          ("fos-zckc7.11", leases_of_killed_agents), ("fos-zckc7.13", growing_log),
-                         ("fos-zckc7.3", approvals_across_kills),
+                         ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
                 found = list(pool.map(run, [scenario for _, scenario in scenarios]))

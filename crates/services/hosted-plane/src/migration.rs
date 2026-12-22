@@ -1,20 +1,19 @@
 //! `HST.04 G1` (`fos-lfrzt`: `fos-u8ad`, `fos-koil`, `fos-074o`):
-//! Read-only importer for existing mail archives & session transcripts, §23.7 compatibility
-//! alias mapping, and two-week (14-interval) shadow comparison report that withholds
-//! agreement credit if any interval is omitted or any legacy service is mutated.
+//! Read-only importer for existing mail archives & session transcripts, and §23.7
+//! compatibility alias mapping. The two-week comparison is in `shadow`.
 
 use crate::atlas::HostedAtlas;
 use crate::bus::host_os_name;
 use crate::json::{JsonValue, parse_json};
+use crate::shadow::{DAYS, Day, Verdict, judge, shadow_record};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
 use depotd::blake3_hex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
 pub const HST04_PROTECTED_SECRET: &str = "HST04_ARCHIVE_SECRET_TOKEN_3319";
-const SHADOW_DAYS: u64 = 14;
 
 /// §23.7 compatibility alias table mapping legacy swarm tool names to canonical Nerve methods.
 pub fn resolve_compat_alias(legacy_tool: &str) -> Option<&'static str> {
@@ -292,113 +291,6 @@ pub fn import_archive_read_only(
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShadowInterval {
-    pub day: u64,
-    pub checked_ops: u64,
-    pub agreed_ops: u64,
-    pub divergent_ops: u64,
-    pub legacy_service_mutated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShadowVerdict {
-    AgreementVerified,
-    IncompleteWindow,
-    DivergenceDetected,
-    LegacyServiceMutated,
-}
-
-impl ShadowVerdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AgreementVerified => "AGREEMENT_VERIFIED",
-            Self::IncompleteWindow => "INCOMPLETE_WINDOW",
-            Self::DivergenceDetected => "DIVERGENCE_DETECTED",
-            Self::LegacyServiceMutated => "LEGACY_SERVICE_MUTATED",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShadowComparisonReport {
-    pub required_days: u64,
-    pub observed_days: u64,
-    pub missing_intervals: Vec<u64>,
-    pub duplicate_intervals: Vec<u64>,
-    pub divergent_intervals: Vec<u64>,
-    pub mutated_intervals: Vec<u64>,
-    pub total_checked_ops: u64,
-    pub total_agreed_ops: u64,
-    pub agreement_credit_granted: bool,
-    pub verdict: ShadowVerdict,
-}
-
-/// Evaluate a two-week (14-day) parallel shadow run beside untouched legacy tools (`fos-koil`).
-/// Omitting ANY interval from 1..=14 explicitly reports the missing interval and strictly
-/// withholds agreement credit (`agreement_credit_granted = false`)!
-pub fn evaluate_shadow_window(intervals: &[ShadowInterval]) -> ShadowComparisonReport {
-    let mut by_day: BTreeMap<u64, &ShadowInterval> = BTreeMap::new();
-    let mut duplicate_intervals = Vec::new();
-    let mut divergent_intervals = Vec::new();
-    let mut mutated_intervals = Vec::new();
-    let mut total_checked_ops = 0u64;
-    let mut total_agreed_ops = 0u64;
-
-    for iv in intervals {
-        if iv.legacy_service_mutated {
-            mutated_intervals.push(iv.day);
-        }
-        if iv.day == 0 || iv.day > SHADOW_DAYS {
-            divergent_intervals.push(iv.day);
-            continue;
-        }
-        if by_day.insert(iv.day, iv).is_some() {
-            duplicate_intervals.push(iv.day);
-            continue;
-        }
-        total_checked_ops = total_checked_ops.saturating_add(iv.checked_ops);
-        total_agreed_ops = total_agreed_ops.saturating_add(iv.agreed_ops);
-        if iv.checked_ops == 0
-            || iv.divergent_ops > 0
-            || iv.agreed_ops.checked_add(iv.divergent_ops) != Some(iv.checked_ops)
-        {
-            divergent_intervals.push(iv.day);
-        }
-    }
-
-    let mut missing_intervals = Vec::new();
-    for day in 1..=SHADOW_DAYS {
-        if !by_day.contains_key(&day) {
-            missing_intervals.push(day);
-        }
-    }
-
-    let verdict = if !mutated_intervals.is_empty() {
-        ShadowVerdict::LegacyServiceMutated
-    } else if !divergent_intervals.is_empty() || !duplicate_intervals.is_empty() {
-        ShadowVerdict::DivergenceDetected
-    } else if !missing_intervals.is_empty() {
-        ShadowVerdict::IncompleteWindow
-    } else {
-        ShadowVerdict::AgreementVerified
-    };
-
-    let agreement_credit_granted = verdict == ShadowVerdict::AgreementVerified;
-    ShadowComparisonReport {
-        required_days: SHADOW_DAYS,
-        observed_days: by_day.len() as u64,
-        missing_intervals,
-        duplicate_intervals,
-        divergent_intervals,
-        mutated_intervals,
-        total_checked_ops,
-        total_agreed_ops,
-        agreement_credit_granted,
-        verdict,
-    }
-}
-
 /// Run the integrated `HST.04` G1 scenario (`fos-u8ad`, `fos-koil`, `fos-074o`).
 pub fn run_hst04_integrated(
     profile_root: &Path,
@@ -501,77 +393,53 @@ pub fn run_hst04_integrated(
         aliases_ok,
     );
 
-    // 2. `fos-koil`: Full 14-day shadow run earns credit; omitting day 7 reports missing=[7] & withholds credit!
-    let full_14: Vec<ShadowInterval> = (1..=14)
-        .map(|day| ShadowInterval {
-            day,
-            checked_ops: 24,
-            agreed_ops: 24,
-            divergent_ops: 0,
-            legacy_service_mutated: false,
-        })
-        .collect();
-    let full_rep = evaluate_shadow_window(&full_14);
-    let full_ok = full_rep.agreement_credit_granted
-        && full_rep.verdict == ShadowVerdict::AgreementVerified
-        && full_rep.missing_intervals.is_empty();
-    push_step(
-        &mut steps,
-        &mut idx,
-        "fos-koil",
-        "full_14_day_shadow_agreement",
-        "AGREEMENT_VERIFIED,credit=true",
-        &format!(
-            "{},credit={}",
-            full_rep.verdict.as_str(),
-            full_rep.agreement_credit_granted
+    // 2. `fos-koil`: two weeks with enough operations agree. A gap, or too few
+    // operations, do not.
+    let days = |compared| {
+        [Day {
+            compared,
+            ..Day::default()
+        }; DAYS]
+    };
+    let (full, few) = (days(300), days(2));
+    let mut gap = full;
+    gap[6].gap_ms = 1;
+    for (name, days, verdict, left_out) in [
+        ("two_weeks_agree", &full, Verdict::Agreement, vec![]),
+        ("a_gap_pauses_the_clock", &gap, Verdict::NotYet, vec![7]),
+        (
+            "few_operations_prove_nothing",
+            &few,
+            Verdict::NotYet,
+            vec![],
         ),
-        full_ok,
-    );
+    ] {
+        let found = judge(days);
+        let show = |verdict: Verdict, days: &[usize]| format!("{},{days:?}", verdict.as_str());
+        push_step(
+            &mut steps,
+            &mut idx,
+            "fos-koil",
+            name,
+            &show(verdict, &left_out),
+            &show(found.verdict, &found.days_left_out),
+            (found.verdict, &found.days_left_out) == (verdict, &left_out),
+        );
+    }
 
-    let missing_day7: Vec<ShadowInterval> = full_14
-        .iter()
-        .filter(|iv| iv.day != 7)
-        .cloned()
-        .collect();
-    let gap_rep = evaluate_shadow_window(&missing_day7);
-    let gap_ok = !gap_rep.agreement_credit_granted
-        && gap_rep.verdict == ShadowVerdict::IncompleteWindow
-        && gap_rep.missing_intervals == vec![7];
-    push_step(
-        &mut steps,
-        &mut idx,
-        "fos-koil",
-        "omit_interval_withholds_agreement_credit",
-        "INCOMPLETE_WINDOW,credit=false,missing=[7]",
-        &format!(
-            "{},credit={},missing={:?}",
-            gap_rep.verdict.as_str(),
-            gap_rep.agreement_credit_granted,
-            gap_rep.missing_intervals
-        ),
-        gap_ok,
-    );
-
-    // Negative control: mutating a legacy service MUST withhold agreement credit!
-    let mut mutated_14 = full_14;
-    mutated_14[3].legacy_service_mutated = true;
-    let mut_rep = evaluate_shadow_window(&mutated_14);
-    let mut_ok = !mut_rep.agreement_credit_granted
-        && mut_rep.verdict == ShadowVerdict::LegacyServiceMutated
-        && mut_rep.mutated_intervals == vec![4];
+    // 3. `fos-074o`: the comparison writes nothing into the data of the old service.
+    let archive = jail.resolve_rel("archive")?;
+    fs::create_dir_all(archive.join("projects")).map_err(|e| PlaneError::Io(e.to_string()))?;
+    let refused = shadow_record(&archive.join("profile"), &archive, &[], 0, 1).is_err();
+    let untouched = !archive.join("profile").exists();
     push_step(
         &mut steps,
         &mut idx,
         "fos-074o",
-        "legacy_service_mutation_refuses_credit",
-        "LEGACY_SERVICE_MUTATED,credit=false",
-        &format!(
-            "{},credit={}",
-            mut_rep.verdict.as_str(),
-            mut_rep.agreement_credit_granted
-        ),
-        mut_ok,
+        "no_profile_inside_a_source",
+        "refused=true,untouched=true",
+        &format!("refused={refused},untouched={untouched}"),
+        refused && untouched,
     );
 
     let all_passed = steps
@@ -579,8 +447,8 @@ pub fn run_hst04_integrated(
         .all(|s| s.get("passed").and_then(JsonValue::as_bool) == Some(true));
     let fixture_digest = blake3_hex(
         format!(
-            "hst04:{}:{}:{}",
-            pass1.source_digest_before, pass2.atlas_cut_digest, full_rep.total_agreed_ops
+            "hst04:{}:{}",
+            pass1.source_digest_before, pass2.atlas_cut_digest
         )
         .as_bytes(),
     );

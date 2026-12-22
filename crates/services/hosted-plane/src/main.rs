@@ -16,6 +16,7 @@ use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::secrets::run_sec05_integrated;
+use hosted_plane::shadow::{Verdict, shadow_compare, shadow_record};
 use hosted_plane::witness::{DEFAULT_HOSTED_STREAM_ID, ProfileJail, bench_hosted_witness_sync};
 use hosted_plane::workflow::{
     EditKeyScope, WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve,
@@ -40,11 +41,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio|shadow-record|shadow-compare> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
+        "shadow-record" | "shadow-compare" => shadow(cmd, rest),
         "mcp-stdio" => {
             if rest.len() != 2 || rest[0] != "--profile" {
                 eprintln!("usage: hosted-plane mcp-stdio --profile <running workspace profile>");
@@ -1327,6 +1329,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let token_digest = blake3_hex(token.as_bytes());
+            // The server holds the other end of this pipe and never writes to it.
+            // When the server is gone, however it ended, the read ends, and so
+            // does this worker (`fos-zckc7.14`).
+            let own_socket = sock_path.clone();
+            thread::spawn(move || {
+                let _ = io::copy(&mut io::stdin(), &mut io::sink());
+                let _ = fs::remove_file(&own_socket);
+                std::process::exit(0);
+            });
             match fs::symlink_metadata(&sock_path) {
                 Ok(meta) if meta.file_type().is_socket() => {
                     if let Err(e) = fs::remove_file(&sock_path) {
@@ -1433,6 +1444,58 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!("unknown subcommand `{other}`");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Exit 0 when the two weeks agree, 1 when something disagreed, and 2 when it is
+/// not enough yet or did not run.
+fn shadow(cmd: &str, rest: &[String]) -> ExitCode {
+    let (mut profile, mut archive, mut transcripts) = (None, None, Vec::new());
+    let (mut from, mut until) = (None, None);
+    let (pairs, odd) = rest.as_chunks();
+    let mut known = odd.is_empty();
+    for [flag, value] in pairs {
+        let path = PathBuf::from(value);
+        match flag.as_str() {
+            "--profile" => profile = Some(path),
+            "--archive" => archive = Some(path),
+            "--transcripts" => transcripts.push(path),
+            "--from" => from = value.parse().ok(),
+            "--until" => until = value.parse().ok(),
+            _ => known = false,
+        }
+    }
+    let result = match (cmd, profile, archive, from, until) {
+        ("shadow-record", Some(profile), Some(archive), Some(from), Some(until)) if known => {
+            shadow_record(&profile, &archive, &transcripts, from, until).map(|done| (0, done))
+        }
+        ("shadow-compare", Some(profile), None, None, None) if known && transcripts.is_empty() => {
+            shadow_compare(&profile).map(|(verdict, report)| {
+                let disagreed = report.get("disagreed").and_then(JsonValue::as_u64);
+                let code = match verdict {
+                    Verdict::Agreement => 0,
+                    Verdict::NotYet if disagreed > Some(0) => 1,
+                    Verdict::NotYet | Verdict::DidNotRun => 2,
+                };
+                (code, report)
+            })
+        }
+        _ => {
+            eprintln!(
+                "usage: hosted-plane shadow-record --profile <dir> --archive <mail archive> [--transcripts <dir>]... --from <ms> --until <ms>\n       hosted-plane shadow-compare --profile <dir>"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok((code, report)) => {
+            println!("{}", report.to_canonical_string());
+            ExitCode::from(code)
+        }
+        Err(e) => {
+            eprintln!("{cmd} did not run: {e}");
             ExitCode::from(2)
         }
     }

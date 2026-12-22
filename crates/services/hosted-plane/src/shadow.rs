@@ -1,0 +1,2182 @@
+//! `HST.04`: compare the plane's leases with the file reservations that the
+//! existing mail service gave out (`fos-lfrzt.1`).
+//!
+//! `record` reads the service's archive and the session transcripts, and writes
+//! a recording into a private profile. It opens the sources for reading only.
+//! `compare` replays recordings into planes of its own and compares each answer.
+//! `judge` says whether that is enough.
+//!
+//! The archive holds every grant and its end, but no refusal. Refusals and
+//! renewals are only in the transcripts of the programs that asked.
+
+use crate::atlas::workspace_path;
+use crate::bus::HostedState;
+use crate::json::{JsonValue, parse_json};
+use crate::witness::{PlaneError, ProfileJail, now_ms};
+use crate::workflow::workspace_init;
+use depotd::blake3_hex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+const FORMAT: &str = "fos-shadow-leases-1";
+const DAY_MS: u64 = 86_400_000;
+/// An answer can reach its transcript a little after the window closes.
+const SETTLE_MS: u64 = 600_000;
+
+// The stopping rule. It was fixed before the first live run.
+
+/// The rate of disagreement that a run has to rule out: one in a thousand.
+pub const LIMIT: f64 = 0.001;
+/// Stop when the evidence against a rate of `LIMIT` or more reaches this. If the
+/// rate is that high, it happens in at most 1 of 20 runs, however often we look.
+pub const STOP_AT: f64 = 20.0;
+pub const DAYS: usize = 14;
+/// Parts of the stake that are bet on "the next one agrees". Large ones finish
+/// soon when nothing disagrees, small ones survive a disagreement.
+const BETS: [f64; 5] = [1.0, 0.75, 0.5, 0.25, 0.1];
+
+/// The stake after these results, averaged over the bets. It starts at 1, and if
+/// the true rate is `limit` or more it does not grow on average.
+pub fn evidence(operations: u64, disagreed: u64, limit: f64) -> f64 {
+    let agreed = operations.saturating_sub(disagreed) as f64;
+    let stake = |bet: f64| {
+        let kept = 1.0 - bet + bet * limit;
+        ((bet * limit).ln_1p() * agreed).exp() * kept.powf(disagreed as f64)
+    };
+    BETS.into_iter().map(stake).sum::<f64>() / BETS.len() as f64
+}
+
+/// The lowest rate that these results rule out by the same rule.
+pub fn rate_below(operations: u64, disagreed: u64) -> f64 {
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..60 {
+        let middle = (low + high) / 2.0;
+        if evidence(operations, disagreed, middle) >= STOP_AT {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Day {
+    pub compared: u64,
+    pub disagreed: u64,
+    /// How much of the day no recording covers.
+    pub gap_ms: u64,
+}
+
+impl Day {
+    fn counts(&self) -> bool {
+        self.gap_ms == 0 && self.compared > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Agreement,
+    NotYet,
+    DidNotRun,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agreement => "agreement",
+            Self::NotYet => "not_yet",
+            Self::DidNotRun => "did_not_run",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judgement {
+    pub verdict: Verdict,
+    pub operations: u64,
+    pub disagreed: u64,
+    pub days_counted: usize,
+    /// Days with a gap or without operations, from 1.
+    pub days_left_out: Vec<usize>,
+    pub evidence: f64,
+    pub rate_below: f64,
+}
+
+/// A day with a gap or without operations does not count, and its operations do
+/// not either. Its disagreements do.
+pub fn judge(days: &[Day]) -> Judgement {
+    let counted = || days.iter().filter(|day| day.counts());
+    let disagreed = days.iter().map(|day| day.disagreed).sum();
+    let agreed: u64 = counted()
+        .map(|day| day.compared.saturating_sub(day.disagreed))
+        .sum();
+    let operations = agreed + disagreed;
+    let evidence = evidence(operations, disagreed, LIMIT);
+    let days_counted = counted().count();
+    let ran = days.iter().any(|day| day.compared + day.disagreed > 0);
+    let verdict = if !ran {
+        Verdict::DidNotRun
+    } else if evidence >= STOP_AT && days_counted >= DAYS {
+        Verdict::Agreement
+    } else {
+        Verdict::NotYet
+    };
+    let left_out = days.iter().enumerate().filter(|(_, day)| !day.counts());
+    Judgement {
+        verdict,
+        operations,
+        disagreed,
+        days_counted,
+        days_left_out: left_out.map(|(at, _)| at + 1).collect(),
+        evidence,
+        rate_below: rate_below(operations, disagreed),
+    }
+}
+
+// Recordings.
+
+/// Who holds or wants a reservation, and its pattern as the service wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Claim {
+    pub agent: String,
+    pub pattern: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Grant {
+        id: i64,
+        claim: Claim,
+        exclusive: bool,
+        end_ms: u64,
+    },
+    Refusal {
+        claim: Claim,
+        exclusive: bool,
+        ttl_ms: u64,
+        holders: Vec<Claim>,
+    },
+    Renewal {
+        id: i64,
+        end_ms: u64,
+    },
+    Release {
+        id: i64,
+        /// Somebody else than its holder ended it.
+        forced: bool,
+    },
+}
+
+impl Event {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Grant { .. } => "grant",
+            Self::Refusal { .. } => "refusal",
+            Self::Renewal { .. } => "renewal",
+            Self::Release { .. } => "release",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Before the start of the recording for a reservation that was already held.
+    pub at_ms: u64,
+    pub project: String,
+    pub event: Event,
+}
+
+/// What the service did from `from_ms` until just before `until_ms`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recording {
+    pub from_ms: u64,
+    pub until_ms: u64,
+    pub rows: Vec<Row>,
+    /// What was read, and what could not be.
+    pub coverage: BTreeMap<String, u64>,
+}
+
+fn int(value: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn counts_json(counts: &BTreeMap<String, u64>) -> JsonValue {
+    JsonValue::Object(counts.iter().map(|(k, v)| (k.clone(), int(*v))).collect())
+}
+
+fn claim_json(claim: &Claim) -> JsonValue {
+    JsonValue::obj(vec![
+        ("agent", JsonValue::str_val(&claim.agent)),
+        ("pattern", JsonValue::str_val(&claim.pattern)),
+    ])
+}
+
+fn read_claim(value: &JsonValue) -> Option<Claim> {
+    Some(Claim {
+        agent: value.get("agent")?.as_str()?.to_owned(),
+        pattern: value.get("pattern")?.as_str()?.to_owned(),
+    })
+}
+
+impl Row {
+    fn to_json(&self) -> JsonValue {
+        let mut fields = vec![
+            ("at_ms", int(self.at_ms)),
+            ("project", JsonValue::str_val(&self.project)),
+            ("event", JsonValue::str_val(self.event.name())),
+        ];
+        match &self.event {
+            Event::Grant {
+                id,
+                claim,
+                exclusive,
+                end_ms,
+            } => fields.extend([
+                ("id", JsonValue::Int(*id)),
+                ("claim", claim_json(claim)),
+                ("exclusive", JsonValue::Bool(*exclusive)),
+                ("end_ms", int(*end_ms)),
+            ]),
+            Event::Refusal {
+                claim,
+                exclusive,
+                ttl_ms,
+                holders,
+            } => fields.extend([
+                ("claim", claim_json(claim)),
+                ("exclusive", JsonValue::Bool(*exclusive)),
+                ("ttl_ms", int(*ttl_ms)),
+                (
+                    "holders",
+                    JsonValue::Array(holders.iter().map(claim_json).collect()),
+                ),
+            ]),
+            Event::Renewal { id, end_ms } => {
+                fields.extend([("id", JsonValue::Int(*id)), ("end_ms", int(*end_ms))]);
+            }
+            Event::Release { id, forced } => fields.extend([
+                ("id", JsonValue::Int(*id)),
+                ("forced", JsonValue::Bool(*forced)),
+            ]),
+        }
+        JsonValue::obj(fields)
+    }
+
+    fn from_json(row: &JsonValue) -> Option<Self> {
+        let number = |key| row.get(key).and_then(JsonValue::as_u64);
+        let flag = |key| row.get(key).and_then(JsonValue::as_bool);
+        let id = || row.get("id").and_then(JsonValue::as_i64);
+        let claim = || row.get("claim").and_then(read_claim);
+        let event = match row.get("event")?.as_str()? {
+            "grant" => Event::Grant {
+                id: id()?,
+                claim: claim()?,
+                exclusive: flag("exclusive")?,
+                end_ms: number("end_ms")?,
+            },
+            "refusal" => Event::Refusal {
+                claim: claim()?,
+                exclusive: flag("exclusive")?,
+                ttl_ms: number("ttl_ms")?,
+                holders: (row.get("holders")?.as_array()?.iter())
+                    .map(read_claim)
+                    .collect::<Option<_>>()?,
+            },
+            "renewal" => Event::Renewal {
+                id: id()?,
+                end_ms: number("end_ms")?,
+            },
+            "release" => Event::Release {
+                id: id()?,
+                forced: flag("forced")?,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            at_ms: number("at_ms")?,
+            project: row.get("project")?.as_str()?.to_owned(),
+            event,
+        })
+    }
+}
+
+impl Recording {
+    /// The first line says what the file covers. Each other line is one event.
+    pub fn to_text(&self) -> String {
+        let head = JsonValue::obj(vec![
+            ("format", JsonValue::str_val(FORMAT)),
+            ("from_ms", int(self.from_ms)),
+            ("until_ms", int(self.until_ms)),
+            ("rows", int(self.rows.len() as u64)),
+            ("coverage", counts_json(&self.coverage)),
+        ]);
+        let lines = std::iter::once(head).chain(self.rows.iter().map(Row::to_json));
+        lines.map(|l| l.to_canonical_string() + "\n").collect()
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, PlaneError> {
+        let bad = |line: usize| PlaneError::InvalidInput(format!("recording line {line}"));
+        let mut lines = text.lines().enumerate();
+        let head = lines.next().and_then(|(_, line)| parse_json(line).ok());
+        let head = head.ok_or_else(|| bad(1))?;
+        let number = |key| head.get(key).and_then(JsonValue::as_u64);
+        let (Some(from_ms), Some(until_ms), Some(count), Some(coverage), Some(FORMAT)) = (
+            number("from_ms"),
+            number("until_ms"),
+            number("rows"),
+            head.get("coverage").and_then(JsonValue::as_object),
+            head.get("format").and_then(JsonValue::as_str),
+        ) else {
+            return Err(bad(1));
+        };
+        let mut rows = Vec::new();
+        for (at, line) in lines {
+            let row = parse_json(line).ok().and_then(|row| Row::from_json(&row));
+            rows.push(row.ok_or_else(|| bad(at + 1))?);
+        }
+        // A file that was cut short must not look like a quiet day.
+        let in_order = rows.is_sorted_by_key(|row| row.at_ms);
+        let inside = rows.last().is_none_or(|row| row.at_ms < until_ms);
+        if rows.len() as u64 != count || from_ms >= until_ms || !in_order || !inside {
+            return Err(PlaneError::InvalidInput("incomplete recording".into()));
+        }
+        let coverage = coverage.iter();
+        let coverage = coverage.filter_map(|(k, v)| Some((k.clone(), v.as_u64()?)));
+        Ok(Self {
+            from_ms,
+            until_ms,
+            rows,
+            coverage: coverage.collect(),
+        })
+    }
+}
+
+// Reading what the service and its callers left behind.
+
+/// Microseconds since 1970 of a UTC time such as `2026-12-22T04:16:18.268327Z`.
+fn micros(text: &str) -> Option<u64> {
+    let numbers = |text: &str, by: char| -> Option<[i64; 3]> {
+        let parts = text.split(by).map(|part| part.parse().ok());
+        parts.collect::<Option<Vec<i64>>>()?.try_into().ok()
+    };
+    let (date, time) = text.split_once('T')?;
+    let time = time.strip_suffix('Z').or(time.strip_suffix("+00:00"))?;
+    let (clock, part) = time.split_once('.').unwrap_or((time, "0"));
+    let [year, month, day] = numbers(date, '-')?;
+    let [hour, minute, second] = numbers(clock, ':')?;
+    let in_range = (1970..10_000).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&minute)
+        && (0..=60).contains(&second);
+    if !in_range || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Years start in March, so the leap day is the last one.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day;
+    let seconds = ((days - 719_469) * 24 + hour) * 3600 + minute * 60 + second;
+    let part = part.bytes().chain(std::iter::repeat(b'0')).take(6);
+    let part = part.fold(0, |sum, digit| sum * 10 + i64::from(digit - b'0'));
+    u64::try_from(seconds * 1_000_000 + part).ok()
+}
+
+/// The plane's JSON has no decimals, and transcripts do. Nothing here needs one,
+/// so each becomes null.
+fn parse_foreign(text: &str) -> Option<JsonValue> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = if rest.starts_with('"') {
+            let mut escaped = false;
+            let close = rest.bytes().skip(1).position(|b| {
+                let closes = b == b'"' && !escaped;
+                escaped = b == b'\\' && !escaped;
+                closes
+            });
+            close? + 2
+        } else {
+            let number = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E');
+            rest.find(|c: char| !number(c)).unwrap_or(rest.len())
+        };
+        let (token, after) = rest.split_at(end);
+        let whole = token.starts_with('"') || (token != "-0" && token.parse::<i64>().is_ok());
+        out.push_str(if whole { token } else { "null" });
+        rest = after;
+    }
+    out.push_str(rest);
+    parse_json(&out).ok()
+}
+
+/// Names and paths leave the sources only as keyed hashes. Equal ones stay
+/// equal, and a pattern keeps its shape.
+struct Redactor(String);
+
+impl Redactor {
+    fn name(&self, kind: char, text: &str) -> String {
+        let hash = blake3_hex(format!("{}\0{text}", self.0).as_bytes());
+        format!("{kind}{}", &hash[7..23])
+    }
+
+    fn claim(&self, project: &str, agent: &str, pattern: &str) -> Claim {
+        let inside = pattern.strip_prefix(project);
+        let inside = inside.and_then(|rest| rest.strip_prefix('/'));
+        let parts = inside.unwrap_or(pattern).split('/').map(|part| match part {
+            "" | "." | ".." | "*" | "**" => part.to_owned(),
+            _ if part.contains(GLOB) => self.name('g', part) + "*",
+            _ => self.name('f', part),
+        });
+        Claim {
+            agent: self.name('a', agent),
+            pattern: parts.collect::<Vec<_>>().join("/"),
+        }
+    }
+}
+
+const GLOB: [char; 4] = ['*', '?', '[', '{'];
+
+/// One reservation, from its file in the archive. Times are in microseconds.
+struct Reservation {
+    from: u64,
+    /// As the file has it: after the last renewal.
+    end: u64,
+    released: Option<u64>,
+    claim: Claim,
+    exclusive: bool,
+}
+
+impl Reservation {
+    fn over(&self) -> u64 {
+        self.released.map_or(self.end, |at| at.min(self.end))
+    }
+}
+
+type Key = (String, i64);
+
+/// A refused path, and when the caller asked and had its answer.
+struct Refused {
+    asked: u64,
+    answered: u64,
+    project: String,
+    claim: Claim,
+    exclusive: bool,
+    ttl_ms: u64,
+    holders: Vec<Claim>,
+}
+
+/// The calls that take, extend or break a reservation. The archive has the rest.
+const TAKES: [&str; 3] = [
+    "file_reservation_paths",
+    "macro_start_session",
+    "macro_file_reservation_cycle",
+];
+const RENEWS: &str = "renew_file_reservations";
+const FORCES: &str = "force_release_file_reservation";
+
+/// When it was asked, which call, and with what.
+type Asked = (u64, String, JsonValue);
+
+/// What the transcripts say about reservations.
+#[derive(Default)]
+struct Heard {
+    calls: BTreeSet<String>,
+    refused: Vec<Refused>,
+    /// The end that the caller was told with the grant.
+    granted: BTreeMap<Key, u64>,
+    /// When the caller asked, the end before and the end after.
+    renewed: BTreeMap<Key, Vec<(u64, u64, u64)>>,
+    forced: BTreeSet<Key>,
+}
+
+struct Sources {
+    redact: Redactor,
+    coverage: BTreeMap<String, u64>,
+    heard: Heard,
+}
+
+fn io(path: &Path, e: &std::io::Error) -> PlaneError {
+    PlaneError::Io(format!("read {}: {e}", path.display()))
+}
+
+/// The files below `dir` that changed at or after `since_ms`, in a fixed order.
+/// Links are not followed.
+fn files_below(
+    dir: &Path,
+    since_ms: u64,
+    wanted: &dyn Fn(&str) -> bool,
+    found: &mut Vec<PathBuf>,
+) -> Result<(), PlaneError> {
+    let entries = fs::read_dir(dir).map_err(|e| io(dir, &e))?;
+    let mut entries = (entries.collect::<Result<Vec<_>, _>>()).map_err(|e| io(dir, &e))?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| io(&path, &e))?;
+        if kind.is_dir() {
+            files_below(&path, since_ms, wanted, found)?;
+        } else if kind.is_file() && wanted(&entry.file_name().to_string_lossy()) {
+            // One that is gone by now is found to be missing when it is opened.
+            let changed = entry.metadata().and_then(|meta| meta.modified());
+            let since = UNIX_EPOCH + Duration::from_millis(since_ms);
+            if changed.map_or(true, |changed| changed >= since) {
+                found.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Sources {
+    fn count(&mut self, what: &str, by: u64) {
+        *self.coverage.entry(what.to_owned()).or_insert(0) += by;
+    }
+
+    /// Every reservation file holds one reservation, with its last known end.
+    fn read_archive(
+        &mut self,
+        archive: &Path,
+        since_ms: u64,
+    ) -> Result<BTreeMap<Key, Reservation>, PlaneError> {
+        let mut files = Vec::new();
+        let wanted = |name: &str| name.starts_with("id-");
+        files_below(&archive.join("projects"), since_ms, &wanted, &mut files)?;
+        let mut held = BTreeMap::new();
+        for path in files {
+            let mut text = String::new();
+            let file = File::open(&path).and_then(|mut file| file.read_to_string(&mut text));
+            let row = file.ok().and_then(|_| parse_foreign(&text));
+            match row.and_then(|row| self.reservation(&row)) {
+                Some((key, reservation)) => {
+                    self.count("archive_reservations", 1);
+                    if held.insert(key, reservation).is_some() {
+                        self.count("archive_ids_used_twice", 1);
+                    }
+                }
+                None => self.count("archive_files_unread", 1),
+            }
+        }
+        Ok(held)
+    }
+
+    fn reservation(&self, row: &JsonValue) -> Option<(Key, Reservation)> {
+        let text = |key| row.get(key).and_then(JsonValue::as_str);
+        let project = text("project")?;
+        let reservation = Reservation {
+            from: micros(text("created_ts")?)?,
+            end: micros(text("expires_ts")?)?,
+            released: match row.get("released_ts") {
+                None | Some(JsonValue::Null) => None,
+                Some(at) => Some(micros(at.as_str()?)?),
+            },
+            claim: (self.redact).claim(project, text("agent")?, text("path_pattern")?),
+            exclusive: row.get("exclusive")?.as_bool()?,
+        };
+        let key = (project.to_owned(), row.get("id")?.as_i64()?);
+        Some((key, reservation))
+    }
+
+    /// A session of Claude Code or Codex, one JSON row in each line.
+    fn read_transcript(&mut self, path: &Path) -> Result<(), PlaneError> {
+        let Ok(file) = File::open(path) else {
+            self.count("transcripts_unread", 1);
+            return Ok(());
+        };
+        let mut lines = BufReader::new(file);
+        let mut raw = Vec::new();
+        let mut asked: BTreeMap<String, Asked> = BTreeMap::new();
+        loop {
+            raw.clear();
+            if lines
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| io(path, &e))?
+                == 0
+            {
+                return Ok(());
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                self.count("transcript_rows_unread", 1);
+                continue;
+            };
+            let about = line.contains("file_reservation");
+            let call = about && (line.contains("tool_use") || line.contains("item_completed"));
+            let answer = !asked.is_empty() && line.contains("tool_use_id");
+            if !call && !answer {
+                continue;
+            }
+            match parse_foreign(line) {
+                Some(row) => self.read_row(&row, &mut asked),
+                None => self.count("transcript_rows_unread", 1),
+            }
+        }
+    }
+
+    fn read_row(&mut self, row: &JsonValue, asked: &mut BTreeMap<String, Asked>) {
+        let text = |value: &JsonValue, key: &str| Some(value.get(key)?.as_str()?.to_owned());
+        let wanted = |tool: &str| TAKES.contains(&tool) || tool == RENEWS || tool == FORCES;
+        // Codex: the call and its answer are one item.
+        if let Some(payload) = row.get("payload") {
+            let (Some(item), Some("item_completed")) = (
+                payload.get("item"),
+                payload.get("type").and_then(JsonValue::as_str),
+            ) else {
+                return;
+            };
+            let time = |key| payload.get(key).and_then(JsonValue::as_u64);
+            if let (Some(tool), Some(id), Some(args), Some(from), Some(until)) = (
+                text(item, "tool"),
+                text(item, "id"),
+                item.get("arguments"),
+                time("started_at_ms"),
+                time("completed_at_ms"),
+            ) && wanted(&tool)
+            {
+                let answer = item.get("result").and_then(|result| result.get("content"));
+                let call = (from * 1000, tool, args.clone());
+                // Both ends are cut to milliseconds.
+                self.hear(&id, &call, until * 1000 + 999, answer);
+            }
+            return;
+        }
+        // Claude Code: two rows. Copies of a row have no time.
+        let Some(at) = text(row, "timestamp").and_then(|at| micros(&at)) else {
+            return;
+        };
+        let message = row
+            .get("message")
+            .and_then(|message| message.get("content"));
+        for part in message.and_then(JsonValue::as_array).unwrap_or(&[]) {
+            if let (Some(name), Some(id), Some(args)) =
+                (text(part, "name"), text(part, "id"), part.get("input"))
+            {
+                let tool = name.rsplit("__").next().unwrap_or(&name);
+                if wanted(tool) {
+                    asked.insert(id, (at, tool.to_owned(), args.clone()));
+                }
+            } else if let Some(id) = text(part, "tool_use_id")
+                && let Some(call) = asked.remove(&id)
+            {
+                self.hear(&id, &call, at + 999, part.get("content"));
+            }
+        }
+    }
+
+    /// One call and its answer. A session that was continued holds it again.
+    fn hear(&mut self, id: &str, call: &Asked, answered: u64, answer: Option<&JsonValue>) {
+        if self.heard.calls.insert(id.to_owned()) {
+            self.count("calls_read", 1);
+            if self.answer(call, answered, answer).is_none() {
+                self.count("answers_unread", 1);
+            }
+        }
+    }
+
+    fn answer(
+        &mut self,
+        (asked, tool, args): &Asked,
+        answered: u64,
+        answer: Option<&JsonValue>,
+    ) -> Option<()> {
+        let asked = *asked;
+        let project = args
+            .get("project_key")
+            .or(args.get("human_key"))?
+            .as_str()?;
+        let key = |id: &JsonValue| Some((project.to_owned(), id.as_i64()?));
+        let body = match answer? {
+            JsonValue::Str(text) => text.clone(),
+            JsonValue::Array(parts) => {
+                let texts = parts.iter().filter_map(|part| part.get("text")?.as_str());
+                texts.collect()
+            }
+            _ => return None,
+        };
+        let mut body = parse_foreign(&body)?;
+        if let Some(inner) = body
+            .get("result")
+            .filter(|inner| inner.as_object().is_some())
+        {
+            body = inner.clone();
+        }
+        if body
+            .get("error")
+            .is_some_and(|error| *error != JsonValue::Null)
+        {
+            self.count("calls_with_an_error", 1);
+            return Some(());
+        }
+        if tool == RENEWS {
+            for row in body.get("file_reservations")?.as_array()? {
+                let end = |key| micros(row.get(key)?.as_str()?);
+                let ends = (asked, end("old_expires_ts")?, end("new_expires_ts")?);
+                let renewed = self.heard.renewed.entry(key(row.get("id")?)?);
+                renewed.or_default().push(ends);
+            }
+            return Some(());
+        }
+        if tool == FORCES {
+            let id = args.get("file_reservation_id")?;
+            self.heard.forced.insert(key(id)?);
+            return Some(());
+        }
+        // A macro can choose the name, and answers with more or without any.
+        let chosen = body.get("agent").and_then(|agent| agent.get("name"));
+        let agent = args.get("agent_name").or(chosen).cloned();
+        if let Some(inner) = body.get("file_reservations") {
+            body = inner.clone();
+        }
+        if body == JsonValue::Null {
+            return Some(());
+        }
+        for row in body.get("granted")?.as_array()? {
+            let end = micros(row.get("expires_ts")?.as_str()?)?;
+            self.heard.granted.insert(key(row.get("id")?)?, end);
+        }
+        // Defaults of the service, for a caller that left them out.
+        let exclusive = args.get("exclusive").and_then(JsonValue::as_bool);
+        let ttl = ["ttl_seconds", "file_reservation_ttl_seconds"].map(|key| args.get(key));
+        let ttl = ttl.into_iter().flatten().find_map(JsonValue::as_u64);
+        for row in body.get("conflicts")?.as_array()? {
+            let mut holders = Vec::new();
+            for holder in row.get("holders")?.as_array()? {
+                let field = |key| holder.get(key).and_then(JsonValue::as_str);
+                let (holder, pattern) = (field("agent")?, field("path_pattern")?);
+                holders.push(self.redact.claim(project, holder, pattern));
+            }
+            let path = row.get("path")?.as_str()?;
+            self.heard.refused.push(Refused {
+                asked,
+                answered,
+                project: project.to_owned(),
+                claim: self.redact.claim(project, agent.as_ref()?.as_str()?, path),
+                exclusive: exclusive.unwrap_or(true),
+                ttl_ms: ttl.unwrap_or(3600).saturating_mul(1000),
+                holders,
+            });
+        }
+        Some(())
+    }
+
+    /// Put both sources into one order of events, by the service's own times.
+    fn events(&mut self, held: &BTreeMap<Key, Reservation>, from: u64, until: u64) -> Vec<Row> {
+        // At the same microsecond a path is first freed, then taken, then refused.
+        let mut events: Vec<(u64, u8, Row)> = Vec::new();
+        let mut add = |at: u64, order: u8, project: &str, event: Event| {
+            let project = project.to_owned();
+            let at_ms = at / 1000;
+            events.push((
+                at,
+                order,
+                Row {
+                    at_ms,
+                    project,
+                    event,
+                },
+            ));
+        };
+        let mut counts = [0; 5];
+        for (key, lease) in held {
+            let (project, id) = (key.0.as_str(), key.1);
+            if lease.from >= until || lease.over() <= from {
+                continue;
+            }
+            let mut renewed = self.heard.renewed.get(key).cloned().unwrap_or_default();
+            renewed.sort_unstable();
+            let told = self.heard.granted.get(key);
+            if lease.from >= from {
+                counts[0] += 1;
+                counts[1] += u64::from(told.is_none());
+            }
+            // The end at first, then after each renewal that a transcript has.
+            let first = told.copied().or(renewed.first().map(|r| r.1));
+            let mut ends = vec![(lease.from, first.unwrap_or(lease.end))];
+            ends.extend(renewed.iter().map(|r| (r.0, r.2)));
+            if let Some(last) = ends.last_mut()
+                && last.1 != lease.end
+            {
+                counts[2] += 1;
+                last.1 = lease.end;
+            }
+            let (_, end) = ends.remove(0);
+            let grant = Event::Grant {
+                id,
+                claim: lease.claim.clone(),
+                exclusive: lease.exclusive,
+                end_ms: end / 1000,
+            };
+            add(lease.from, 2, project, grant);
+            for (at, end) in ends {
+                let end_ms = end / 1000;
+                add(
+                    at.max(lease.from + 1),
+                    1,
+                    project,
+                    Event::Renewal { id, end_ms },
+                );
+            }
+            if let Some(at) = lease.released.filter(|at| *at < lease.end) {
+                let forced = self.heard.forced.contains(key);
+                add(at, 0, project, Event::Release { id, forced });
+            }
+        }
+        let mut by_claim: BTreeMap<(&str, &Claim), Vec<&Reservation>> = BTreeMap::new();
+        for (key, lease) in held {
+            let same = by_claim.entry((&key.0, &lease.claim)).or_default();
+            same.push(lease);
+        }
+        for refused in &self.heard.refused {
+            // The answer does not say when the service gave it. Take the last moment
+            // in which the archive shows all holders that it names. The caller
+            // may have waited before the call, and rarely after it.
+            let last = |holder| {
+                let held = by_claim.get(&(refused.project.as_str(), holder))?.iter();
+                let during = |lease: &&&Reservation| {
+                    lease.from <= refused.answered && lease.over() > refused.asked
+                };
+                held.filter(during).max_by_key(|lease| lease.from)
+            };
+            let named: Vec<_> = refused.holders.iter().filter_map(last).collect();
+            let start = named.iter().map(|lease| lease.from).max();
+            let at = named.iter().map(|lease| lease.over() - 1000).min();
+            let at = at
+                .map(|at| at.min(refused.answered))
+                .filter(|at| Some(*at) >= start);
+            // It belongs to the window of that moment, whenever the caller asked.
+            if !(from..until).contains(&at.unwrap_or(refused.asked)) {
+                continue;
+            }
+            counts[3] += 1;
+            let Some(at) = at else {
+                counts[4] += 1;
+                continue;
+            };
+            let event = Event::Refusal {
+                claim: refused.claim.clone(),
+                exclusive: refused.exclusive,
+                ttl_ms: refused.ttl_ms,
+                holders: refused.holders.clone(),
+            };
+            add(at, 3, &refused.project, event);
+        }
+        let names = [
+            "grants",
+            "grants_without_transcript",
+            "ends_without_transcript",
+            "refusals",
+            "refusals_without_a_holder_in_the_archive",
+        ];
+        for (name, by) in names.into_iter().zip(counts) {
+            self.count(name, by);
+        }
+        events.retain(|(at, ..)| *at < until);
+        events.sort_by_key(|(at, order, _)| (*at, *order));
+        let mut rows: Vec<Row> = events.into_iter().map(|(.., row)| row).collect();
+        for row in &mut rows {
+            row.project = self.redact.name('p', &row.project);
+        }
+        rows
+    }
+}
+
+/// Read what the service and its callers recorded about `from_ms..until_ms`.
+fn read_sources(
+    key: String,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    from_ms: u64,
+    until_ms: u64,
+) -> Result<Recording, PlaneError> {
+    let mut sources = Sources {
+        redact: Redactor(key),
+        coverage: BTreeMap::new(),
+        heard: Heard::default(),
+    };
+    // No reservation is longer than a day, and a renewal writes the file again.
+    let held = sources.read_archive(archive, from_ms.saturating_sub(2 * DAY_MS))?;
+    let mut files = Vec::new();
+    for dir in transcripts {
+        let wanted = |name: &str| name.ends_with(".jsonl");
+        files_below(dir, from_ms, &wanted, &mut files)?;
+    }
+    for path in &files {
+        sources.read_transcript(path)?;
+    }
+    sources.count("transcripts", files.len() as u64);
+    let rows = sources.events(&held, from_ms * 1000, until_ms * 1000);
+    Ok(Recording {
+        from_ms,
+        until_ms,
+        rows,
+        coverage: sources.coverage,
+    })
+}
+
+// Comparing.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    Acquire {
+        ttl_ms: u64,
+    },
+    Renew {
+        ttl_ms: u64,
+    },
+    Release,
+    /// Who holds exactly this path?
+    Show,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question<'a> {
+    pub at_ms: u64,
+    pub project: &'a str,
+    pub agent: &'a str,
+    pub path: &'a str,
+    pub call: Call,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The lease that the caller has now, or the one in its way.
+    Held {
+        holder: String,
+        path: String,
+        end_ms: u64,
+        /// The caller had it before.
+        again: bool,
+    },
+    Free,
+    Failed(String),
+}
+
+/// A plane to compare with. The tests put faults into one.
+pub type Plane<'p> = dyn FnMut(&Question<'_>) -> Result<Answer, PlaneError> + 'p;
+
+/// Real planes, one for each project, in a directory of their own.
+struct Planes {
+    dir: PathBuf,
+    open: BTreeMap<String, HostedState>,
+    asked: u64,
+}
+
+impl Planes {
+    fn new(dir: PathBuf) -> Result<Self, PlaneError> {
+        fs::create_dir(&dir).map_err(|e| io(&dir, &e))?;
+        Ok(Self {
+            dir,
+            open: BTreeMap::new(),
+            asked: 0,
+        })
+    }
+
+    fn ask(&mut self, question: &Question<'_>) -> Result<Answer, PlaneError> {
+        if !self.open.contains_key(question.project) {
+            let root = self.dir.join(self.open.len().to_string());
+            let (profile, workspace) = (root.join("profile"), root.join("workspace"));
+            fs::create_dir_all(&workspace).map_err(|e| io(&workspace, &e))?;
+            workspace_init(&profile, &workspace, 1000, 2, 1)
+                .map_err(|e| PlaneError::InvalidInput(e.message))?;
+            let jail = ProfileJail::open(&profile)?;
+            let state = HostedState::open_with_workspace(jail, workspace)?;
+            self.open.insert(question.project.to_owned(), state);
+        }
+        let Some(state) = self.open.get_mut(question.project) else {
+            return Err(PlaneError::InvalidInput("no plane".into()));
+        };
+        self.asked += 1;
+        let mut args = vec![("path", JsonValue::str_val(question.path))];
+        let method = match question.call {
+            Call::Acquire { ttl_ms } => {
+                args.push(("ttl_ms", int(ttl_ms)));
+                "workspace.lease.acquire"
+            }
+            Call::Renew { ttl_ms } => {
+                args.push(("ttl_ms", int(ttl_ms)));
+                "workspace.lease.renew"
+            }
+            Call::Release => "workspace.lease.release",
+            Call::Show => "workspace.lease.list",
+        };
+        let op_id = format!("shadow-{}", self.asked);
+        let args = JsonValue::obj(args);
+        let reply = state.answer_at(question.at_ms, question.agent, &op_id, method, &args);
+        let lease = |lease: &JsonValue, path: &str| {
+            let field = |key| lease.get(key).and_then(JsonValue::as_str);
+            Some(Answer::Held {
+                holder: field("holder")?.to_owned(),
+                path: field(path)?.to_owned(),
+                end_ms: lease.get("expires_at_ms")?.as_u64()?,
+                again: lease.get("reentrant").and_then(JsonValue::as_bool) == Some(true),
+            })
+        };
+        let error = reply.get("error");
+        let code = error
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str);
+        let data = reply.get("data");
+        let answer = match (question.call, code) {
+            (Call::Acquire { .. }, Some("LEASE_CONFLICT")) => error
+                .and_then(|error| error.get("details"))
+                .and_then(|details| lease(details, "leased_path")),
+            (_, Some(code)) => Some(Answer::Failed(code.to_owned())),
+            (Call::Release, None) => Some(Answer::Free),
+            (Call::Show, None) => data
+                .and_then(|data| data.get("leases"))
+                .and_then(JsonValue::as_array)
+                .map(|leases| {
+                    let here = |l: &&JsonValue| {
+                        l.get("path").and_then(JsonValue::as_str) == Some(question.path)
+                    };
+                    let held = leases.iter().find(here);
+                    held.and_then(|l| lease(l, "path")).unwrap_or(Answer::Free)
+                }),
+            (_, None) => data.and_then(|data| lease(data, "path")),
+        };
+        Ok(answer.unwrap_or_else(|| Answer::Failed("REPLY_NOT_UNDERSTOOD".into())))
+    }
+}
+
+impl Drop for Planes {
+    fn drop(&mut self) {
+        self.open.clear();
+        // It made this directory. The recordings are elsewhere.
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Tails that make a pattern of the service cover all of a directory.
+const TAILS: [&str; 3] = ["/**/*", "/**", "/*"];
+
+/// The path to lease for this pattern, or the declared difference that keeps the
+/// plane from taking it.
+fn plane_path(pattern: &str, exclusive: bool) -> Result<String, &'static str> {
+    if !exclusive {
+        return Err("shared");
+    }
+    let tail = TAILS.iter().find_map(|tail| pattern.strip_suffix(tail));
+    let body = tail.unwrap_or(pattern);
+    if body.contains(GLOB) {
+        return Err("glob");
+    }
+    workspace_path(body).map_err(|_| "path_outside")
+}
+
+/// The rule of the service for two patterns that `plane_path` takes: one matches
+/// the other as `fnmatch` does, where a star also matches slashes.
+fn service_overlaps(a: &str, b: &str) -> bool {
+    let matches = |pattern: &str, name: &str| {
+        let below = |dir: &str| Some(name.strip_prefix(dir)?.strip_prefix('/')?.contains('/'));
+        pattern == name
+            || match TAILS.map(|tail| pattern.strip_suffix(tail)) {
+                [Some(dir), ..] => below(dir) == Some(true),
+                [_, Some(dir), _] | [.., Some(dir)] => below(dir).is_some(),
+                _ => false,
+            }
+    };
+    matches(a, b) || matches(b, a)
+}
+
+#[derive(Clone, Debug)]
+struct Live {
+    claim: Claim,
+    end_ms: u64,
+    /// The path of its lease in the plane, or why it has none there.
+    path: Result<String, &'static str>,
+}
+
+enum Outcome {
+    Agreed,
+    /// A declared difference explains it. It counts for nothing.
+    Apart(&'static str),
+    /// The service broke its own rule, as its own records show.
+    Theirs(String),
+    Differs {
+        expected: String,
+        observed: String,
+    },
+}
+
+/// What the comparison found, over all recordings.
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub days: Vec<Day>,
+    pub compared: BTreeMap<String, u64>,
+    pub apart: BTreeMap<String, u64>,
+    /// With enough to find the row again. The first ones only.
+    pub details: Vec<JsonValue>,
+    start_ms: u64,
+}
+
+const DETAILS: usize = 100;
+
+impl Tally {
+    fn day(&mut self, at_ms: u64) -> &mut Day {
+        let day = usize::try_from(at_ms.saturating_sub(self.start_ms) / DAY_MS).unwrap_or(0);
+        if self.days.len() <= day {
+            self.days.resize(day + 1, Day::default());
+        }
+        &mut self.days[day]
+    }
+
+    fn missing(&mut self, mut from_ms: u64, until_ms: u64) {
+        while from_ms < until_ms {
+            let next = from_ms + DAY_MS - from_ms.saturating_sub(self.start_ms) % DAY_MS;
+            let stop = next.min(until_ms);
+            self.day(from_ms).gap_ms += stop - from_ms;
+            from_ms = stop;
+        }
+    }
+}
+
+struct Replay<'p, 'q> {
+    plane: &'p mut Plane<'q>,
+    live: BTreeMap<Key, Live>,
+    tally: &'p mut Tally,
+    from_ms: u64,
+    line: usize,
+}
+
+fn differs(expected: impl Into<String>, observed: &Answer) -> Outcome {
+    Outcome::Differs {
+        expected: expected.into(),
+        observed: match observed {
+            Answer::Held {
+                holder,
+                path,
+                end_ms,
+                ..
+            } => format!("held by {holder} on {path} until {end_ms}"),
+            Answer::Free => "free".into(),
+            Answer::Failed(code) => format!("error {code}"),
+        },
+    }
+}
+
+impl Replay<'_, '_> {
+    fn ask(
+        &mut self,
+        at_ms: u64,
+        project: &str,
+        agent: &str,
+        path: &str,
+        call: Call,
+    ) -> Result<Answer, PlaneError> {
+        (self.plane)(&Question {
+            at_ms,
+            project,
+            agent,
+            path,
+            call,
+        })
+    }
+
+    /// The last end of the agent's leases on this path. The plane has one lease
+    /// for each path, the service one for each request.
+    fn own_end(&self, project: &str, agent: &str, path: &str) -> Option<u64> {
+        let same = |live: &&Live| {
+            live.claim.agent == agent && live.path.as_ref().is_ok_and(|own| own == path)
+        };
+        let here = self.live.iter().filter(|(key, _)| key.0 == project);
+        here.map(|(_, live)| live)
+            .filter(same)
+            .map(|live| live.end_ms)
+            .max()
+    }
+
+    fn holder(&self, project: &str, agent: &str, path: &str) -> Option<&Live> {
+        let mut here = self.live.iter().filter(|(key, _)| key.0 == project);
+        let found = here.find(|(_, live)| {
+            live.claim.agent == agent && live.path.as_ref().is_ok_and(|own| own == path)
+        });
+        found.map(|(_, live)| live)
+    }
+
+    /// Give the agent's lease this end. The caller already holds it.
+    fn move_end(
+        &mut self,
+        at_ms: u64,
+        project: &str,
+        agent: &str,
+        path: &str,
+        end_ms: u64,
+    ) -> Result<Outcome, PlaneError> {
+        let ttl_ms = end_ms.saturating_sub(at_ms);
+        if !(1000..=DAY_MS).contains(&ttl_ms) {
+            return Ok(Outcome::Apart("length"));
+        }
+        let answer = self.ask(at_ms, project, agent, path, Call::Renew { ttl_ms })?;
+        Ok(match &answer {
+            Answer::Held {
+                holder,
+                end_ms: end,
+                ..
+            } if holder == agent && *end == end_ms => Outcome::Agreed,
+            _ => differs(format!("held by {agent} until {end_ms}"), &answer),
+        })
+    }
+
+    /// Every reservation whose time is over by now: held until its end, free then.
+    fn end_until(&mut self, at_ms: u64) -> Result<(), PlaneError> {
+        let over = self.live.iter().filter(|(_, live)| live.end_ms <= at_ms);
+        let mut over: Vec<(u64, Key)> = over.map(|(k, live)| (live.end_ms, k.clone())).collect();
+        over.sort_unstable();
+        for (end_ms, key) in over {
+            let Some(live) = self.live.remove(&key) else {
+                continue;
+            };
+            let (project, agent) = (key.0.as_str(), live.claim.agent.as_str());
+            let Ok(path) = &live.path else { continue };
+            if self.own_end(project, agent, path).is_some() {
+                continue;
+            }
+            let before = self.ask(end_ms - 1, project, agent, path, Call::Show)?;
+            let after = self.ask(end_ms, project, agent, path, Call::Show)?;
+            let held = matches!(&before, Answer::Held { holder, end_ms: end, .. }
+                if holder == agent && *end == end_ms);
+            let outcome = if !held {
+                differs(format!("held by {agent} until {end_ms}"), &before)
+            } else if after != Answer::Free {
+                self.ask(end_ms, project, agent, path, Call::Release)?;
+                differs(format!("free from {end_ms}"), &after)
+            } else {
+                Outcome::Agreed
+            };
+            self.count(end_ms, project, "end", &live.claim, outcome);
+        }
+        Ok(())
+    }
+
+    fn count(&mut self, at_ms: u64, project: &str, what: &str, claim: &Claim, outcome: Outcome) {
+        // What was held before the start only prepares the planes.
+        if at_ms < self.from_ms {
+            return;
+        }
+        let (class, expected, observed) = match outcome {
+            Outcome::Agreed => {
+                *self.tally.compared.entry(what.to_owned()).or_insert(0) += 1;
+                // An end is not a call that somebody made.
+                self.tally.day(at_ms).compared += u64::from(what != "end");
+                return;
+            }
+            Outcome::Apart(why) => {
+                *self.tally.apart.entry(why.to_owned()).or_insert(0) += 1;
+                return;
+            }
+            Outcome::Theirs(why) => {
+                let theirs = self.tally.apart.entry("service_broke_its_rule".to_owned());
+                *theirs.or_insert(0) += 1;
+                ("theirs", why, "refused".to_owned())
+            }
+            Outcome::Differs { expected, observed } => {
+                *self.tally.compared.entry(what.to_owned()).or_insert(0) += 1;
+                let day = self.tally.day(at_ms);
+                day.compared += 1;
+                day.disagreed += 1;
+                ("not_explained", expected, observed)
+            }
+        };
+        if self.tally.details.len() < DETAILS {
+            self.tally.details.push(JsonValue::obj(vec![
+                ("class", JsonValue::str_val(class)),
+                ("recording_from_ms", int(self.from_ms)),
+                ("line", int(self.line as u64)),
+                ("at_ms", int(at_ms)),
+                ("event", JsonValue::str_val(what)),
+                ("project", JsonValue::str_val(project)),
+                ("claim", claim_json(claim)),
+                ("expected", JsonValue::str_val(expected)),
+                ("observed", JsonValue::str_val(observed)),
+            ]));
+        }
+    }
+
+    fn row(&mut self, row: &Row) -> Result<(), PlaneError> {
+        self.end_until(row.at_ms)?;
+        let (at_ms, project) = (row.at_ms, row.project.as_str());
+        let nobody = Claim {
+            agent: String::new(),
+            pattern: String::new(),
+        };
+        let (claim, outcome) = match &row.event {
+            Event::Grant {
+                id,
+                claim,
+                exclusive,
+                end_ms,
+            } => {
+                let key = (row.project.clone(), *id);
+                if self.live.contains_key(&key) {
+                    return Err(PlaneError::InvalidInput(format!(
+                        "line {}: reservation {id} is granted twice",
+                        self.line
+                    )));
+                }
+                let (outcome, path) = self.grant(at_ms, project, claim, *exclusive, *end_ms)?;
+                let live = Live {
+                    claim: claim.clone(),
+                    end_ms: *end_ms,
+                    path,
+                };
+                self.live.insert(key, live);
+                (claim.clone(), outcome)
+            }
+            Event::Refusal {
+                claim,
+                exclusive,
+                ttl_ms,
+                holders,
+            } => {
+                let outcome = self.refusal(at_ms, project, claim, *exclusive, *ttl_ms, holders)?;
+                (claim.clone(), outcome)
+            }
+            Event::Renewal { id, end_ms } => {
+                let key = (row.project.clone(), *id);
+                match self.live.get_mut(&key) {
+                    None => (nobody, Outcome::Apart("not_held")),
+                    Some(live) => {
+                        live.end_ms = *end_ms;
+                        let live = live.clone();
+                        (live.claim.clone(), self.renewal(at_ms, &key, &live)?)
+                    }
+                }
+            }
+            Event::Release { id, forced } => match self.live.remove(&(row.project.clone(), *id)) {
+                None => (nobody, Outcome::Apart("not_held")),
+                Some(live) => {
+                    let outcome = self.release(at_ms, project, &live)?;
+                    let outcome = match outcome {
+                        Outcome::Agreed if *forced => Outcome::Apart("forced_release"),
+                        outcome => outcome,
+                    };
+                    (live.claim, outcome)
+                }
+            },
+        };
+        self.count(at_ms, project, row.event.name(), &claim, outcome);
+        Ok(())
+    }
+
+    /// The service granted it. The plane has to grant it too, with the same end.
+    fn grant(
+        &mut self,
+        at_ms: u64,
+        project: &str,
+        claim: &Claim,
+        exclusive: bool,
+        end_ms: u64,
+    ) -> Result<(Outcome, Result<String, &'static str>), PlaneError> {
+        let path = match plane_path(&claim.pattern, exclusive) {
+            Ok(path) => path,
+            Err(why) => return Ok((Outcome::Apart(why), Err(why))),
+        };
+        let ttl_ms = end_ms.saturating_sub(at_ms);
+        if !(1000..=DAY_MS).contains(&ttl_ms) {
+            return Ok((Outcome::Apart("length"), Err("length")));
+        }
+        let agent = claim.agent.as_str();
+        let own = self.own_end(project, agent, &path);
+        let answer = self.ask(at_ms, project, agent, &path, Call::Acquire { ttl_ms })?;
+        let mine = matches!(&answer, Answer::Held { holder, .. } if holder == agent);
+        let outcome = match &answer {
+            Answer::Held { end_ms: end, .. } if mine && *end == own.unwrap_or(end_ms) => {
+                match own.filter(|own| end_ms > *own) {
+                    Some(_) => self.move_end(at_ms, project, agent, &path, end_ms)?,
+                    None => Outcome::Agreed,
+                }
+            }
+            Answer::Held { holder, path, .. } if !mine => {
+                match self.holder(project, holder, path) {
+                    None => differs("granted, nobody holds it", &answer),
+                    Some(live) if service_overlaps(&live.claim.pattern, &claim.pattern) => {
+                        Outcome::Theirs(format!("granted over {holder} on {path}"))
+                    }
+                    Some(_) => Outcome::Apart("subtree"),
+                }
+            }
+            _ => differs(format!("granted until {end_ms}"), &answer),
+        };
+        let path = match outcome {
+            Outcome::Agreed => Ok(path),
+            Outcome::Apart(why) => Err(why),
+            Outcome::Theirs(_) => Err("service_broke_its_rule"),
+            Outcome::Differs { .. } => {
+                if mine {
+                    self.give_up(at_ms, project, agent, &path, "after_a_disagreement")?;
+                }
+                Err("after_a_disagreement")
+            }
+        };
+        Ok((outcome, path))
+    }
+
+    /// The service refused it. The plane has to refuse it because of a holder
+    /// that the service named.
+    fn refusal(
+        &mut self,
+        at_ms: u64,
+        project: &str,
+        claim: &Claim,
+        exclusive: bool,
+        ttl_ms: u64,
+        holders: &[Claim],
+    ) -> Result<Outcome, PlaneError> {
+        let path = match plane_path(&claim.pattern, exclusive) {
+            Ok(path) => path,
+            Err(why) => return Ok(Outcome::Apart(why)),
+        };
+        if !(1000..=DAY_MS).contains(&ttl_ms) {
+            return Ok(Outcome::Apart("length"));
+        }
+        let here = self.live.iter().filter(|(key, _)| key.0 == project);
+        let named = here.filter(|(_, live)| holders.contains(&live.claim));
+        let named: Vec<Live> = named.map(|(_, live)| live.clone()).collect();
+        let Some(first) = named.first() else {
+            return Ok(Outcome::Apart("not_held"));
+        };
+        let agent = claim.agent.as_str();
+        let answer = self.ask(at_ms, project, agent, &path, Call::Acquire { ttl_ms })?;
+        let Answer::Held {
+            holder,
+            path: leased,
+            again,
+            ..
+        } = &answer
+        else {
+            return Ok(differs(
+                format!("refused, held by {}", first.claim.agent),
+                &answer,
+            ));
+        };
+        if holder == agent && !again {
+            self.ask(at_ms, project, agent, &path, Call::Release)?;
+        }
+        let same = |live: &Live| live.claim.agent == *holder && live.path.as_ref() == Ok(leased);
+        if holder != agent && named.iter().any(same) {
+            return Ok(Outcome::Agreed);
+        }
+        // The plane never had what the service named.
+        let absent = named.iter().filter_map(|live| live.path.as_ref().err());
+        let absent: Vec<_> = absent.collect();
+        if absent.len() == named.len() {
+            return Ok(Outcome::Apart(absent[0]));
+        }
+        // It has it, and found another one first: above or below the path, or one
+        // that the service should have named too.
+        if holder != agent
+            && let Some(other) = self.holder(project, holder, leased)
+        {
+            return Ok(if service_overlaps(&other.claim.pattern, &claim.pattern) {
+                Outcome::Theirs(format!("refused without naming {holder} on {leased}"))
+            } else {
+                Outcome::Apart("subtree")
+            });
+        }
+        Ok(differs(
+            format!("refused, held by {}", first.claim.agent),
+            &answer,
+        ))
+    }
+
+    fn renewal(&mut self, at_ms: u64, key: &Key, live: &Live) -> Result<Outcome, PlaneError> {
+        let (project, agent) = (key.0.as_str(), live.claim.agent.as_str());
+        let path = match &live.path {
+            Ok(path) => path,
+            Err(why) => return Ok(Outcome::Apart(why)),
+        };
+        let end_ms = self.own_end(project, agent, path).unwrap_or(live.end_ms);
+        let outcome = self.move_end(at_ms, project, agent, path, end_ms)?;
+        let why = match outcome {
+            Outcome::Agreed => return Ok(outcome),
+            Outcome::Apart(why) => why,
+            _ => "after_a_disagreement",
+        };
+        self.give_up(at_ms, project, agent, path, why)?;
+        Ok(outcome)
+    }
+
+    fn release(&mut self, at_ms: u64, project: &str, live: &Live) -> Result<Outcome, PlaneError> {
+        let agent = live.claim.agent.as_str();
+        let path = match &live.path {
+            Ok(path) => path,
+            Err(why) => return Ok(Outcome::Apart(why)),
+        };
+        if let Some(end_ms) = self.own_end(project, agent, path) {
+            // Another request of the same agent still holds the path, perhaps for
+            // a shorter time. The plane has one lease for both, and a renewal
+            // never makes it shorter.
+            let ttl_ms = end_ms.saturating_sub(at_ms);
+            if !(1000..=DAY_MS).contains(&ttl_ms) {
+                self.give_up(at_ms, project, agent, path, "length")?;
+                return Ok(Outcome::Apart("length"));
+            }
+            self.ask(at_ms, project, agent, path, Call::Release)?;
+            let answer = self.ask(at_ms, project, agent, path, Call::Acquire { ttl_ms })?;
+            if matches!(&answer, Answer::Held { holder, end_ms: end, .. }
+                if holder == agent && *end == end_ms)
+            {
+                return Ok(Outcome::Apart("one_lease_per_path"));
+            }
+            self.give_up(at_ms, project, agent, path, "after_a_disagreement")?;
+            return Ok(differs(format!("held by {agent} until {end_ms}"), &answer));
+        }
+        let answer = self.ask(at_ms, project, agent, path, Call::Release)?;
+        if answer != Answer::Free {
+            return Ok(differs("released", &answer));
+        }
+        let after = self.ask(at_ms, project, agent, path, Call::Show)?;
+        Ok(if after == Answer::Free {
+            Outcome::Agreed
+        } else {
+            differs("free after its release", &after)
+        })
+    }
+
+    /// The two sides differ about this lease now. Take it out of the plane, so
+    /// that one difference is counted once.
+    fn give_up(
+        &mut self,
+        at_ms: u64,
+        project: &str,
+        agent: &str,
+        path: &str,
+        why: &'static str,
+    ) -> Result<(), PlaneError> {
+        self.ask(at_ms, project, agent, path, Call::Release)?;
+        for (key, live) in &mut self.live {
+            let same = live.path.as_ref().is_ok_and(|own| own == path);
+            if key.0 == project && live.claim.agent == agent && same {
+                live.path = Err(why);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Replay recordings in the order of their time. `planes` gives a new, empty
+/// plane at the start and after each gap, because nobody knows what changed in it.
+pub fn compare<'p>(
+    recordings: &[Recording],
+    mut planes: impl FnMut() -> Result<Box<Plane<'p>>, PlaneError>,
+) -> Result<Tally, PlaneError> {
+    let mut tally = Tally {
+        start_ms: recordings.first().map_or(0, |first| first.from_ms),
+        ..Tally::default()
+    };
+    let mut until_ms = tally.start_ms;
+    let mut plane = planes()?;
+    let mut live = BTreeMap::new();
+    for (nth, recording) in recordings.iter().enumerate() {
+        if recording.from_ms < until_ms {
+            return Err(PlaneError::InvalidInput("recordings overlap".into()));
+        }
+        let gap = recording.from_ms > until_ms;
+        if gap {
+            tally.missing(until_ms, recording.from_ms);
+            plane = planes()?;
+            live = BTreeMap::new();
+        }
+        let mut replay = Replay {
+            plane: plane.as_mut(),
+            live,
+            tally: &mut tally,
+            from_ms: recording.from_ms,
+            line: 1,
+        };
+        for row in &recording.rows {
+            replay.line += 1;
+            // Without a gap the planes hold these already.
+            if row.at_ms >= recording.from_ms || gap || nth == 0 {
+                replay.row(row)?;
+            }
+        }
+        replay.end_until(recording.until_ms - 1)?;
+        live = replay.live;
+        until_ms = recording.until_ms;
+        tally.day(until_ms - 1);
+    }
+    // The last day is not over yet.
+    let into = until_ms.saturating_sub(tally.start_ms) % DAY_MS;
+    if into > 0 {
+        tally.missing(until_ms, until_ms + DAY_MS - into);
+    }
+    Ok(tally)
+}
+
+// The two commands.
+
+fn create(path: &Path, bytes: &[u8]) -> Result<(), PlaneError> {
+    let mut options = OpenOptions::new();
+    let file = options.write(true).create_new(true).mode(0o600).open(path);
+    let written = file.and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
+    written.map_err(|e| PlaneError::Io(format!("write {}: {e}", path.display())))
+}
+
+/// `shadow-record`: one recording in the profile, and what it covers.
+pub fn shadow_record(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    from_ms: u64,
+    until_ms: u64,
+) -> Result<JsonValue, PlaneError> {
+    if from_ms >= until_ms || until_ms.saturating_add(SETTLE_MS) > now_ms() {
+        return Err(PlaneError::InvalidInput(
+            "the window must be over for ten minutes, and end after it starts".into(),
+        ));
+    }
+    // Before anything is created: the sources belong to somebody else.
+    let mut real = Vec::new();
+    for source in std::iter::once(archive).chain(transcripts.iter().map(PathBuf::as_path)) {
+        real.push(fs::canonicalize(source).map_err(|e| io(source, &e))?);
+    }
+    let profile = &std::path::absolute(profile).map_err(|e| io(profile, &e))?;
+    let parent = profile
+        .ancestors()
+        .find_map(|dir| fs::canonicalize(dir).ok());
+    let inside = |dir: &Path| real.iter().any(|source| dir.starts_with(source));
+    if parent.is_none_or(|dir| inside(&dir)) {
+        return Err(PlaneError::LivePathForbidden(
+            "the profile must not lie inside a source".into(),
+        ));
+    }
+    let jail = ProfileJail::open(profile)?;
+    let key_file = jail.resolve_rel("shadow.key")?;
+    if !key_file.exists() {
+        let mut key = [0u8; 32];
+        let read = File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut key));
+        read.map_err(|e| PlaneError::Io(e.to_string()))?;
+        create(&key_file, blake3_hex(&key).as_bytes())?;
+    }
+    let key = fs::read_to_string(&key_file).map_err(|e| io(&key_file, &e))?;
+    let recording = read_sources(key, archive, transcripts, from_ms, until_ms)?;
+    let text = recording.to_text();
+    let name = format!("leases-{from_ms:015}.jsonl");
+    create(&jail.resolve_rel(&name)?, text.as_bytes())?;
+    Ok(JsonValue::obj(vec![
+        ("recording", JsonValue::str_val(name)),
+        ("digest", JsonValue::str_val(blake3_hex(text.as_bytes()))),
+        ("rows", int(recording.rows.len() as u64)),
+        ("coverage", counts_json(&recording.coverage)),
+    ]))
+}
+
+/// `shadow-compare`: replay every recording in the profile, and report.
+pub fn shadow_compare(profile: &Path) -> Result<(Verdict, JsonValue), PlaneError> {
+    let jail = ProfileJail::open_existing(profile)?;
+    let entries = fs::read_dir(jail.root()).map_err(|e| io(jail.root(), &e))?;
+    let entries = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    let mut names: Vec<String> = entries
+        .filter(|name| name.starts_with("leases-") && name.ends_with(".jsonl"))
+        .collect();
+    names.sort_unstable();
+    let (mut recordings, mut inputs) = (Vec::new(), Vec::new());
+    for name in &names {
+        let path = jail.resolve_rel(name)?;
+        let text = fs::read_to_string(&path).map_err(|e| io(&path, &e))?;
+        let recording = Recording::from_text(&text)?;
+        inputs.push(JsonValue::obj(vec![
+            ("recording", JsonValue::str_val(name)),
+            ("digest", JsonValue::str_val(blake3_hex(text.as_bytes()))),
+            ("from_ms", int(recording.from_ms)),
+            ("until_ms", int(recording.until_ms)),
+            ("coverage", counts_json(&recording.coverage)),
+        ]));
+        recordings.push(recording);
+    }
+    let mut nth = 0;
+    let tally = compare(&recordings, || {
+        nth += 1;
+        let dir = format!("shadow-planes-{}-{nth}", std::process::id());
+        let mut planes = Planes::new(jail.resolve_rel(&dir)?)?;
+        Ok(Box::new(move |question: &Question<'_>| planes.ask(question)) as Box<Plane<'_>>)
+    })?;
+    let judgement = judge(&tally.days);
+    let report = report(&tally, &judgement, inputs);
+    Ok((judgement.verdict, report))
+}
+
+fn report(tally: &Tally, judgement: &Judgement, inputs: Vec<JsonValue>) -> JsonValue {
+    let days = tally.days.iter().enumerate().map(|(at, day)| {
+        JsonValue::obj(vec![
+            ("day", int(at as u64 + 1)),
+            ("compared", int(day.compared)),
+            ("disagreed", int(day.disagreed)),
+            ("gap_ms", int(day.gap_ms)),
+            ("counts", JsonValue::Bool(day.counts())),
+        ])
+    });
+    let left_out = judgement.days_left_out.iter().map(|day| int(*day as u64));
+    let rule = JsonValue::obj(vec![
+        ("limit_per_million", int((LIMIT * 1e6) as u64)),
+        ("stop_at", int(STOP_AT as u64)),
+        ("days_needed", int(DAYS as u64)),
+        (
+            "evidence",
+            JsonValue::str_val(format!("{:.3}", judgement.evidence)),
+        ),
+        (
+            "rate_below_per_million",
+            int((judgement.rate_below * 1e6).ceil() as u64),
+        ),
+    ]);
+    JsonValue::obj(vec![
+        ("format", JsonValue::str_val("fos-shadow-report-1")),
+        ("function", JsonValue::str_val("leases")),
+        ("embedding", JsonValue::str_val("Hosted")),
+        ("verdict", JsonValue::str_val(judgement.verdict.as_str())),
+        ("operations", int(judgement.operations)),
+        ("disagreed", int(judgement.disagreed)),
+        ("days_counted", int(judgement.days_counted as u64)),
+        ("days_left_out", JsonValue::Array(left_out.collect())),
+        ("rule", rule),
+        ("days", JsonValue::Array(days.collect())),
+        ("compared", counts_json(&tally.compared)),
+        ("apart", counts_json(&tally.apart)),
+        ("details", JsonValue::Array(tally.details.clone())),
+        ("inputs", JsonValue::Array(inputs)),
+        (
+            "replay_cmd",
+            JsonValue::str_val("hosted-plane shadow-compare --profile <profile>"),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::settle_tests::profile;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, limit: u64) -> u64 {
+            self.roll() % limit
+        }
+
+        /// How many operations until the next disagreement, at this rate.
+        fn gap(&mut self, rate: f64) -> u64 {
+            let unit = (self.roll() >> 11) as f64 / (1u64 << 53) as f64;
+            ((1.0 - unit).ln() / (1.0 - rate).ln()) as u64 + 1
+        }
+    }
+
+    #[test]
+    fn fos_lfrzt_1_the_rule_needs_these_numbers() {
+        for (disagreed, needed) in [4173, 7513, 9286, 11_010].into_iter().enumerate() {
+            let disagreed = disagreed as u64;
+            assert!(evidence(needed, disagreed, LIMIT) >= STOP_AT);
+            assert!(evidence(needed - 1, disagreed, LIMIT) < STOP_AT);
+            assert!(rate_below(needed, disagreed) <= LIMIT);
+            assert!(rate_below(needed - 1, disagreed) > LIMIT);
+        }
+        assert!((rate_below(0, 0) - 1.0).abs() < 1e-9);
+        assert!(rate_below(1000, 1000) > 0.99);
+
+        // Half a day is not enough. Only nothing at all did not run.
+        let day = |compared| Day {
+            compared,
+            gap_ms: 1,
+            ..Day::default()
+        };
+        assert_eq!(judge(&[day(9)]).verdict, Verdict::NotYet);
+        assert_eq!(judge(&[day(0)]).verdict, Verdict::DidNotRun);
+    }
+
+    /// The service keeps two requests of one agent for one path apart. When the
+    /// longer one is released, the path is held until the end of the other.
+    #[test]
+    fn fos_lfrzt_1_the_longer_of_two_requests_can_be_released() {
+        let from_ms = 20_000 * DAY_MS;
+        let grant = |id, minutes: u64| Event::Grant {
+            id,
+            claim: Claim {
+                agent: "ann".into(),
+                pattern: "a".into(),
+            },
+            exclusive: true,
+            end_ms: from_ms + minutes * 60_000,
+        };
+        let (id, forced) = (2, false);
+        let events = [grant(1, 10), grant(2, 30), Event::Release { id, forced }];
+        let row = |(at, event)| Row {
+            at_ms: from_ms + at,
+            project: "project".into(),
+            event,
+        };
+        let recording = Recording {
+            from_ms,
+            until_ms: from_ms + DAY_MS,
+            rows: (1..).zip(events).map(row).collect(),
+            coverage: BTreeMap::new(),
+        };
+        let (tally, _) = run(&[recording], Fault::None);
+        assert!(tally.details.is_empty(), "{:?}", tally.details);
+        assert_eq!(tally.compared["grant"], 2);
+        assert_eq!(tally.compared["end"], 1);
+        assert_eq!(tally.apart["one_lease_per_path"], 1);
+    }
+
+    /// Somebody looks every day for 14 days, and the true rate is the limit. The
+    /// rule may be wrong in 5% of runs. The usual 95% bound is not made for that.
+    #[test]
+    fn fos_lfrzt_1_looking_every_day_does_not_break_the_rule() {
+        const RUNS: u64 = 4000;
+        // The chance of at most this many disagreements, if the rate is the limit.
+        let chance = |disagreed: u64, operations: u64| {
+            let mean = operations as f64 * LIMIT;
+            let mut term = (-mean).exp();
+            let mut sum = term;
+            for k in 1..=disagreed {
+                term *= mean / k as f64;
+                sum += term;
+            }
+            sum
+        };
+        for each_day in [600, 1000, 3000] {
+            let mut dice = Dice(each_day);
+            let (mut wrong, mut wrong_bound) = (0, 0);
+            for _ in 0..RUNS {
+                let (mut disagreed, mut next) = (0, dice.gap(LIMIT));
+                let (mut stopped, mut stopped_bound) = (false, false);
+                for day in 1..=DAYS as u64 {
+                    let operations = day * each_day;
+                    while next <= operations {
+                        disagreed += 1;
+                        next += dice.gap(LIMIT);
+                    }
+                    stopped |= evidence(operations, disagreed, LIMIT) >= STOP_AT;
+                    stopped_bound |= chance(disagreed, operations) <= 0.05;
+                }
+                wrong += u64::from(stopped);
+                wrong_bound += u64::from(stopped_bound);
+            }
+            let percent = |runs: u64| runs as f64 * 100.0 / RUNS as f64;
+            let (rule, bound) = (percent(wrong), percent(wrong_bound));
+            println!("{each_day} a day: rule {rule:.1}%, fixed bound {bound:.1}%");
+            assert!(rule <= 5.0 && bound > 5.0, "{each_day}: {rule} {bound}");
+        }
+    }
+
+    #[test]
+    fn fos_lfrzt_1_times_and_decimals_of_others_are_read() {
+        for (text, expected) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2000-03-01T00:00:00+00:00", Some(951_868_800_000_000)),
+            ("2024-02-29T12:00:00.5Z", Some(1_709_208_000_500_000)),
+            ("2026-12-22T08:16:18.268327Z", Some(1_797_927_378_268_327)),
+            ("2026-12-22T08:16:18", None),
+            ("2026-12-22T08:16:18+01:00", None),
+            ("2026-13-22T08:16:18Z", None),
+            ("2026-12-22T08:16:18.Z", None),
+            ("2026-12-22", None),
+        ] {
+            assert_eq!(micros(text), expected, "{text}");
+        }
+        let row = r#"{"a":1.5,"b":"-0 \" 1.5 \\","c":[-0,1e3,-7,99999999999999999999,true]}"#;
+        let plain = r#"{"a":null,"b":"-0 \" 1.5 \\","c":[null,null,-7,null,true]}"#;
+        assert_eq!(parse_foreign(row), parse_json(plain).ok());
+        assert_eq!(parse_foreign(r#"{"a":"cut"#), None);
+    }
+
+    /// `fnmatch` for patterns with stars. They match slashes too.
+    fn fnmatch(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len()).any(|at| fnmatch(rest, &name[at..])),
+            Some((first, rest)) => name.first() == Some(first) && fnmatch(rest, &name[1..]),
+        }
+    }
+
+    fn overlaps(a: &str, b: &str) -> bool {
+        fnmatch(a.as_bytes(), b.as_bytes()) || fnmatch(b.as_bytes(), a.as_bytes())
+    }
+
+    const PATTERNS: [&str; 12] = [
+        "a", "a/x", "a/y", "a/**", "a/*", "a/**/*", "a/x/k", "ab", "b/z", "b/**", "c", "*.md",
+    ];
+
+    #[test]
+    fn fos_lfrzt_1_the_rule_of_the_service_is_fnmatch() {
+        let plain = || PATTERNS.into_iter().filter(|p| plane_path(p, true).is_ok());
+        for a in plain() {
+            for b in plain() {
+                assert_eq!(service_overlaps(a, b), overlaps(a, b), "{a} {b}");
+            }
+        }
+        assert_eq!(plane_path("a/**/*", true).as_deref(), Ok("a"));
+        assert_eq!(plane_path("a", false), Err("shared"));
+        assert_eq!(plane_path("*.md", true), Err("glob"));
+        assert_eq!(plane_path("a/{x,y}", true), Err("glob"));
+        assert_eq!(plane_path("../a", true), Err("path_outside"));
+    }
+
+    /// The service as its documentation has it: a reservation for each granted
+    /// request. It refuses one if somebody else holds an exclusive one that
+    /// overlaps.
+    fn service(seed: u64, calls: i64) -> Recording {
+        let (mut dice, mut rows) = (Dice(seed), Vec::new());
+        let mut held: Vec<(i64, Claim, bool, u64)> = Vec::new();
+        let from_ms = 20_000 * DAY_MS;
+        let mut at_ms = from_ms;
+        for id in 1..=calls {
+            at_ms += 1 + dice.below(300_000);
+            held.retain(|lease| lease.3 > at_ms);
+            let ttl_ms = 60_000 * (1 + dice.below(30));
+            let pick = dice.below(held.len().max(1) as u64) as usize;
+            let what = if held.is_empty() { 9 } else { dice.below(10) };
+            let event = if what < 2 {
+                held[pick].3 += ttl_ms;
+                Event::Renewal {
+                    id: held[pick].0,
+                    end_ms: held[pick].3,
+                }
+            } else if what < 5 {
+                Event::Release {
+                    id: held.swap_remove(pick).0,
+                    forced: dice.below(8) == 0,
+                }
+            } else {
+                let claim = Claim {
+                    agent: format!("agent{}", dice.below(4)),
+                    pattern: PATTERNS[dice.below(12) as usize].to_owned(),
+                };
+                let exclusive = dice.below(10) != 0;
+                let holders = held.iter().filter(|(_, other, theirs, _)| {
+                    let same = overlaps(&other.pattern, &claim.pattern);
+                    *theirs && other.agent != claim.agent && same
+                });
+                let holders: Vec<Claim> = holders.map(|lease| lease.1.clone()).collect();
+                if holders.is_empty() {
+                    let end_ms = at_ms + ttl_ms;
+                    held.push((id, claim.clone(), exclusive, end_ms));
+                    Event::Grant {
+                        id,
+                        claim,
+                        exclusive,
+                        end_ms,
+                    }
+                } else {
+                    Event::Refusal {
+                        claim,
+                        exclusive,
+                        ttl_ms,
+                        holders,
+                    }
+                }
+            };
+            let project = "project".to_owned();
+            rows.push(Row {
+                at_ms,
+                project,
+                event,
+            });
+        }
+        Recording {
+            from_ms,
+            until_ms: at_ms + 1,
+            rows,
+            coverage: BTreeMap::new(),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        None,
+        MissedConflict,
+        /// One millisecond too early, and the reply does not say so.
+        EarlyEnd,
+        /// The path stays taken until somebody looks.
+        LostRelease,
+    }
+
+    /// Compare with real planes that have this fault, and count how often it struck.
+    fn run(recordings: &[Recording], fault: Fault) -> (Tally, u64) {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let (root, _) = profile(&format!("shadow-{}", RUNS.fetch_add(1, Ordering::SeqCst)));
+        let struck = std::cell::Cell::new(0);
+        let strike = || struck.set(struck.get() + 1);
+        let mut nth = 0;
+        let tally = compare(recordings, || {
+            nth += 1;
+            let mut planes = Planes::new(root.join(nth.to_string()))?;
+            let mut lost: Option<(String, String)> = None;
+            let strike = &strike;
+            let plane = move |question: &Question<'_>| {
+                let mut asked = question.clone();
+                if let Some((agent, path)) = lost.take() {
+                    let seen = question.call == Call::Show && question.path == path;
+                    let answer = seen.then(|| planes.ask(question)).transpose()?;
+                    planes.ask(&Question {
+                        agent: &agent,
+                        path: &path,
+                        call: Call::Release,
+                        ..asked
+                    })?;
+                    if let Some(answer) = answer {
+                        strike();
+                        return Ok(answer);
+                    }
+                }
+                match (fault, question.call) {
+                    (Fault::EarlyEnd, Call::Acquire { ttl_ms }) => {
+                        asked.call = Call::Acquire { ttl_ms: ttl_ms - 1 };
+                    }
+                    (Fault::LostRelease, Call::Release) => {
+                        lost = Some((question.agent.to_owned(), question.path.to_owned()));
+                        return Ok(Answer::Free);
+                    }
+                    _ => {}
+                }
+                let mut answer = planes.ask(&asked)?;
+                if let (
+                    Call::Acquire { ttl_ms },
+                    Answer::Held {
+                        holder,
+                        end_ms,
+                        again: false,
+                        ..
+                    },
+                ) = (question.call, &mut answer)
+                {
+                    let refused = holder != question.agent;
+                    if (fault, refused) == (Fault::EarlyEnd, false)
+                        || (fault, refused) == (Fault::MissedConflict, true)
+                    {
+                        strike();
+                        *holder = question.agent.to_owned();
+                        *end_ms = question.at_ms + ttl_ms;
+                    }
+                }
+                Ok(answer)
+            };
+            Ok(Box::new(plane) as Box<Plane<'_>>)
+        });
+        fs::remove_dir_all(&root).unwrap();
+        (tally.unwrap(), struck.get())
+    }
+
+    fn disagreed(tally: &Tally) -> u64 {
+        tally.days.iter().map(|day| day.disagreed).sum()
+    }
+
+    fn events(tally: &Tally) -> BTreeSet<&str> {
+        let details = tally.details.iter();
+        details.filter_map(|d| d.get("event")?.as_str()).collect()
+    }
+
+    #[test]
+    fn fos_lfrzt_1_a_correct_plane_agrees_and_each_seeded_fault_is_found() {
+        let recording = service(7, 260);
+        let text = recording.to_text();
+        assert_eq!(Recording::from_text(&text).unwrap(), recording);
+        let last_line = text.trim_end().rfind('\n').unwrap();
+        assert!(Recording::from_text(&text[..=last_line]).is_err());
+
+        let one = std::slice::from_ref(&recording);
+        let (honest, _) = run(one, Fault::None);
+        println!("compared {:?}, apart {:?}", honest.compared, honest.apart);
+        assert!(honest.details.is_empty(), "{:?}", honest.details);
+        for what in ["grant", "refusal", "renewal", "release", "end"] {
+            assert!(honest.compared.get(what) > Some(&3), "{what}");
+        }
+        for why in [
+            "shared",
+            "glob",
+            "subtree",
+            "one_lease_per_path",
+            "forced_release",
+        ] {
+            assert!(honest.apart.contains_key(why), "{why}: {:?}", honest.apart);
+        }
+        // Every row is compared, or left out for a reason that is counted.
+        let seen: u64 = honest.compared.values().chain(honest.apart.values()).sum();
+        let ends = honest.compared["end"];
+        assert_eq!(seen - ends, recording.rows.len() as u64);
+
+        let (tally, struck) = run(one, Fault::MissedConflict);
+        assert!(struck > 3 && disagreed(&tally) >= honest.compared["refusal"]);
+        assert!(events(&tally).contains("refusal"), "{:?}", tally.details);
+        let (tally, struck) = run(one, Fault::EarlyEnd);
+        assert!(struck > 3 && disagreed(&tally) > 3);
+        assert!(events(&tally).contains("end"), "{:?}", tally.details);
+        let (tally, struck) = run(one, Fault::LostRelease);
+        assert_eq!(disagreed(&tally), struck, "{:?}", tally.details);
+        assert!(struck > 3 && events(&tally) == BTreeSet::from(["release"]));
+    }
+
+    /// The part of a recording between two times, as the archive gives it: with
+    /// what is still held at its start.
+    fn part(whole: &Recording, from_ms: u64, until_ms: u64) -> Recording {
+        let mut held: BTreeMap<i64, Vec<Row>> = BTreeMap::new();
+        let mut inside = Vec::new();
+        for row in whole.rows.iter().filter(|row| row.at_ms < until_ms) {
+            match &row.event {
+                _ if row.at_ms >= from_ms => inside.push(row.clone()),
+                Event::Grant { id, .. } | Event::Renewal { id, .. } => {
+                    held.entry(*id).or_default().push(row.clone());
+                }
+                Event::Release { id, .. } => {
+                    held.remove(id);
+                }
+                Event::Refusal { .. } => {}
+            }
+        }
+        held.retain(|_, rows| match rows.last().map(|row| &row.event) {
+            Some(Event::Grant { end_ms, .. } | Event::Renewal { end_ms, .. }) => *end_ms > from_ms,
+            _ => false,
+        });
+        let mut rows: Vec<Row> = held.into_values().flatten().collect();
+        rows.sort_by_key(|row| row.at_ms);
+        rows.extend(inside);
+        Recording {
+            from_ms,
+            until_ms,
+            rows,
+            coverage: BTreeMap::new(),
+        }
+    }
+
+    /// In pieces it is the same comparison. Without one piece the planes start
+    /// again behind the gap, and the report shows how long it was.
+    #[test]
+    fn fos_lfrzt_1_a_gap_is_seen_and_pauses_the_clock() {
+        let whole = service(11, 90);
+        let (first, last) = (whole.from_ms, whole.until_ms);
+        let (one, two) = (first + (last - first) / 3, first + (last - first) / 2);
+        let [start, middle, end] =
+            [(first, one), (one, two), (two, last)].map(|(from, until)| part(&whole, from, until));
+        let (all, _) = run(std::slice::from_ref(&whole), Fault::None);
+        let (joined, _) = run(&[start.clone(), middle, end.clone()], Fault::None);
+        assert!(joined.details.is_empty(), "{:?}", joined.details);
+        assert_eq!(joined.compared, all.compared);
+        assert_eq!(joined.apart, all.apart);
+        assert_eq!(joined.days, all.days);
+
+        let (parted, _) = run(&[start, end.clone()], Fault::None);
+        assert!(parted.details.is_empty(), "{:?}", parted.details);
+        let gaps = |tally: &Tally| tally.days.iter().map(|day| day.gap_ms).sum::<u64>();
+        assert_eq!(gaps(&parted), gaps(&all) + two - one);
+
+        let free = || Ok(Box::new(|_: &Question<'_>| Ok(Answer::Free)) as Box<Plane<'_>>);
+        assert!(compare(&[whole, end], free).is_err(), "they overlap");
+    }
+}

@@ -5,9 +5,9 @@
 
 use hosted_plane::json::JsonValue;
 use hosted_plane::migration::{
-    HST04_PROTECTED_SECRET, ShadowInterval, ShadowVerdict, evaluate_shadow_window,
-    import_archive_read_only, resolve_compat_alias, run_hst04_integrated,
+    HST04_PROTECTED_SECRET, import_archive_read_only, resolve_compat_alias, run_hst04_integrated,
 };
+use hosted_plane::shadow::{DAYS, Day, Verdict, judge};
 use hosted_plane::witness::ProfileJail;
 use std::fs;
 use std::path::PathBuf;
@@ -105,59 +105,54 @@ fn fos_u8ad_replay_readonly_archive_twice_preserves_bytes_and_avoids_duplicates(
 
 #[test]
 fn fos_koil_omitting_one_interval_from_two_week_shadow_run_withholds_credit() {
-    let full: Vec<ShadowInterval> = (1..=14)
-        .map(|day| ShadowInterval {
-            day,
-            checked_ops: 30,
-            agreed_ops: 30,
-            divergent_ops: 0,
-            legacy_service_mutated: false,
-        })
-        .collect();
-    let ok_rep = evaluate_shadow_window(&full);
-    assert!(ok_rep.agreement_credit_granted);
-    assert_eq!(ok_rep.verdict, ShadowVerdict::AgreementVerified);
-    assert!(ok_rep.missing_intervals.is_empty());
+    let day = |compared| Day {
+        compared,
+        ..Day::default()
+    };
+    let full = [day(300); DAYS];
+    let found = judge(&full);
+    assert_eq!(found.verdict, Verdict::Agreement);
+    assert_eq!((found.operations, found.days_counted), (4200, DAYS));
 
-    // Omit day 7 -> MUST report missing interval [7] and withhold agreement credit!
-    let missing_7: Vec<ShadowInterval> = full.iter().filter(|iv| iv.day != 7).cloned().collect();
-    let gap = evaluate_shadow_window(&missing_7);
-    assert!(!gap.agreement_credit_granted);
-    assert_eq!(gap.verdict, ShadowVerdict::IncompleteWindow);
-    assert_eq!(gap.missing_intervals, vec![7]);
-    assert_eq!(gap.observed_days, 13);
+    // Without day 7, whatever the reason, the two weeks are not over.
+    for missing in [
+        day(0),
+        Day {
+            gap_ms: 1,
+            ..day(300)
+        },
+    ] {
+        let mut days = full.to_vec();
+        days[6] = missing;
+        let found = judge(&days);
+        assert_eq!(found.verdict, Verdict::NotYet);
+        assert_eq!(found.days_left_out, vec![7]);
+        assert_eq!((found.operations, found.days_counted), (3900, DAYS - 1));
+        // One more day repairs it.
+        days.push(day(300));
+        assert_eq!(judge(&days).verdict, Verdict::Agreement);
+    }
 
-    // Divergence on day 10 -> MUST withhold credit!
-    let mut div = full.clone();
-    div[9].agreed_ops = 29;
-    div[9].divergent_ops = 1;
-    let div_rep = evaluate_shadow_window(&div);
-    assert!(!div_rep.agreement_credit_granted);
-    assert_eq!(div_rep.verdict, ShadowVerdict::DivergenceDetected);
-    assert_eq!(div_rep.divergent_intervals, vec![10]);
-
-    // Legacy service mutation on day 2 -> MUST withhold credit!
-    let mut mutd = full.clone();
-    mutd[1].legacy_service_mutated = true;
-    let mut_rep = evaluate_shadow_window(&mutd);
-    assert!(!mut_rep.agreement_credit_granted);
-    assert_eq!(mut_rep.verdict, ShadowVerdict::LegacyServiceMutated);
-    assert_eq!(mut_rep.mutated_intervals, vec![2]);
-
-    // Regression: legacy service mutation on a duplicate interval MUST NOT be masked by duplicate handling!
-    let mut dup_mut = full;
-    dup_mut.push(ShadowInterval {
-        day: 3,
-        checked_ops: 30,
-        agreed_ops: 30,
-        divergent_ops: 0,
-        legacy_service_mutated: true,
+    // A disagreement needs more operations, also on a day that does not count.
+    let mut days = full.to_vec();
+    days[9].disagreed = 1;
+    assert_eq!(judge(&days).verdict, Verdict::NotYet);
+    days.extend([day(300); 12]);
+    assert_eq!(judge(&days).verdict, Verdict::Agreement);
+    let mut days = full.to_vec();
+    days.push(Day {
+        disagreed: 1,
+        gap_ms: 1,
+        ..day(1)
     });
-    let dup_mut_rep = evaluate_shadow_window(&dup_mut);
-    assert!(!dup_mut_rep.agreement_credit_granted);
-    assert_eq!(dup_mut_rep.verdict, ShadowVerdict::LegacyServiceMutated);
-    assert_eq!(dup_mut_rep.mutated_intervals, vec![3]);
-    assert_eq!(dup_mut_rep.duplicate_intervals, vec![3]);
+    let found = judge(&days);
+    assert_eq!((found.verdict, found.disagreed), (Verdict::NotYet, 1));
+
+    // Enough operations in too few days, enough days with too few operations.
+    assert_eq!(judge(&[day(100_000); 13]).verdict, Verdict::NotYet);
+    assert_eq!(judge(&[day(2); 20]).verdict, Verdict::NotYet);
+    assert_eq!(judge(&[day(0); DAYS]).verdict, Verdict::DidNotRun);
+    assert_eq!(judge(&[]).verdict, Verdict::DidNotRun);
 }
 
 #[test]

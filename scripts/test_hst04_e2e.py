@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """HST.04 G1 end-to-end harness (`fos-074o`): Read-only mail/transcript archive import,
-§23.7 compatibility aliases, and 14-day shadow comparison report withholding credit on
-missing intervals or legacy service mutations.
+§23.7 compatibility aliases, and the comparison of the plane's leases with the
+reservations of an old mail service (`fos-lfrzt.1`). The old service is a model here:
+no live host is touched.
 
 Embedding: Hosted.
 """
 
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import fnmatch
+import hashlib
 import json
+import os
 from pathlib import Path
 import platform
+import random
 import shutil
 import subprocess
 import sys
@@ -26,9 +34,274 @@ def host_os():
     return "macos" if s == "darwin" else s
 
 
+HOUR = 3_600_000_000
+START = 1_793_491_200_000_000  # 2026-11-01T00:00:00Z, in microseconds
+PATHS = ("src", "src/a.rs", "src/b.rs", "src/**", "src/sub/*", "src/sub/c.rs", "docs/x.md", "docs/**", "*.toml",
+         "Cargo.lock")
+PROJECTS = ("/srv/alpha-secret", "/srv/beta-secret")
+# How each of them leaves a transcript. One leaves none.
+AGENTS = {"RedLake": "claude", "BlueHill": "codex", "GreenFox": "claude", "GrayOwl": None}
+
+
+def utc(us):
+    return f"{datetime.fromtimestamp(us // 1_000_000, timezone.utc):%Y-%m-%dT%H:%M:%S}.{us % 1_000_000:06}Z"
+
+
+class OldService:
+    """Reservations as the old service documents them, and the files that it and its callers leave behind.
+
+    It shares no code with the comparator. It refuses a path if somebody else holds an exclusive reservation
+    whose pattern matches it, or the other way round, by fnmatch.
+    """
+
+    def __init__(self, seed):
+        self.dice = random.Random(seed)
+        self.now = START
+        self.held = {}
+        self.records = {}
+        self.rows = {agent: [] for agent in AGENTS}
+        self.counts = Counter()
+
+    def tell(self, agent, tool, args, answer):
+        """The call and its answer in the agent's transcript. The caller waited before the call."""
+        kind = AGENTS[agent]
+        asked, answered = self.now - self.dice.randrange(4_000_000), self.now + self.dice.randrange(200_000)
+        call = f"call-{agent}-{len(self.rows[agent])}"
+        text = [{"type": "text", "text": json.dumps(answer)}]
+        if kind == "claude":
+            use = {"type": "tool_use", "id": call, "name": f"mcp__mcp-agent-mail__{tool}", "input": args}
+            result = {"type": "tool_result", "tool_use_id": call, "content": text}
+            first = {"type": "assistant", "timestamp": utc(asked), "cost": 0.25, "message": {"content": [use]}}
+            second = {"type": "user", "timestamp": utc(answered), "message": {"content": [result]}}
+            copies = [{k: v for k, v in row.items() if k != "timestamp"} for row in (first, second)]
+            self.rows[agent] += [first, second, *copies]
+        elif kind == "codex":
+            item = {"type": "McpToolCall", "id": call, "server": "mcp-agent-mail", "tool": tool, "arguments": args,
+                    "result": {"content": text}, "status": "completed"}
+            payload = {"type": "item_completed", "item": item, "started_at_ms": asked // 1000,
+                       "completed_at_ms": answered // 1000 + 1}
+            self.rows[agent].append({"timestamp": utc(answered), "type": "event_msg", "payload": payload})
+
+    def reserve(self, project, agent):
+        patterns = self.dice.sample(PATHS, self.dice.choice((1, 1, 2)))
+        ttl, exclusive = self.dice.choice((60, 600, 1800)), self.dice.random() < 0.9
+        granted, conflicts = [], []
+        for pattern in patterns:
+            holders = [lease for lease in self.held.values()
+                       if lease["project"] == project and lease["agent"] != agent and lease["exclusive"]
+                       and (fnmatch.fnmatchcase(pattern, lease["path_pattern"])
+                            or fnmatch.fnmatchcase(lease["path_pattern"], pattern))]
+            if holders:
+                keep = ("agent", "path_pattern", "exclusive", "expires_ts")
+                conflicts.append({"path": pattern, "holders": [{k: h[k] for k in keep} for h in holders]})
+                self.counts["refusals" if AGENTS[agent] else "refusals nobody wrote down"] += 1
+                continue
+            number = len(self.records) + 1
+            self.records[number] = self.held[number] = {
+                "id": number, "project": project, "agent": agent, "path_pattern": pattern, "exclusive": exclusive,
+                "reason": "secret-reason", "created_ts": utc(self.now), "expires_ts": utc(self.now + ttl * 1_000_000),
+                "end": self.now + ttl * 1_000_000}
+            granted.append({"id": number, "path_pattern": pattern, "exclusive": exclusive,
+                            "expires_ts": utc(self.now + ttl * 1_000_000)})
+            self.counts["grants"] += 1
+            self.counts["grants_without_transcript"] += AGENTS[agent] is None
+        # Callers also write absolute paths. The service stores them as relative ones.
+        asked = [f"{project}/{p}" if self.dice.random() < 0.3 else p for p in patterns]
+        answer = {"granted": granted, "conflicts": conflicts}
+        if self.dice.random() < 0.2:
+            args = {"human_key": project, "agent_name": agent, "file_reservation_paths": asked,
+                    "file_reservation_ttl_seconds": ttl}
+            # This call always asks for exclusive ones.
+            if exclusive:
+                return self.tell(agent, "macro_start_session", args,
+                                 {"agent": {"name": agent}, "file_reservations": answer})
+        args = {"project_key": project, "agent_name": agent, "paths": asked, "ttl_seconds": ttl,
+                "exclusive": exclusive, "reason": "secret-reason"}
+        self.tell(agent, "file_reservation_paths", args, answer)
+
+    def step(self):
+        self.now += self.dice.randrange(5_000_000, 240_000_000)
+        self.held = {number: lease for number, lease in self.held.items() if lease["end"] > self.now}
+        project, agent = self.dice.choice(PROJECTS), self.dice.choice(tuple(AGENTS))
+        own = [lease for lease in self.held.values() if (lease["project"], lease["agent"]) == (project, agent)]
+        names = {"project_key": project, "agent_name": agent}
+        action = self.dice.random()
+        if own and action < 0.2:
+            rows = []
+            for lease in own:
+                before = lease["expires_ts"]
+                lease["end"] += 600_000_000
+                lease["expires_ts"] = utc(lease["end"])
+                rows.append({"id": lease["id"], "path_pattern": lease["path_pattern"], "old_expires_ts": before,
+                             "new_expires_ts": lease["expires_ts"]})
+            self.tell(agent, "renew_file_reservations", {**names, "extend_seconds": 600},
+                      {"renewed": len(rows), "file_reservations": rows})
+        elif own and action < 0.45:
+            lease = self.dice.choice(own)
+            self.held.pop(lease["id"])["released_ts"] = utc(self.now)
+            self.tell(agent, "release_file_reservations", {**names, "file_reservation_ids": [lease["id"]]},
+                      {"released": 1, "released_ids": [lease["id"]]})
+        else:
+            self.reserve(project, agent)
+
+    def leave(self, root):
+        """Write everything as it is found on a real host, and take the right to write away."""
+        for number, lease in self.records.items():
+            where = root / "mail" / "projects" / lease["project"].strip("/").replace("/", "-") / "file_reservations"
+            where.mkdir(parents=True, exist_ok=True)
+            row = {k: v for k, v in lease.items() if k != "end"}
+            (where / f"id-{number}.json").write_text(json.dumps(row), encoding="utf-8")
+        for agent, rows in self.rows.items():
+            where = root / "sessions" / agent
+            where.mkdir(parents=True)
+            text = "".join(json.dumps(row) + "\n" for row in rows)
+            # A session that was continued starts with a copy of the first one.
+            (where / "one.jsonl").write_text(text, encoding="utf-8")
+            (where / "two.jsonl").write_text(text, encoding="utf-8")
+        shell = {"type": "tool_use", "id": "sh", "name": "Bash", "input": {"command": "grep file_reservation_paths"}}
+        noise = json.dumps({"type": "assistant", "timestamp": utc(START), "message": {"content": [shell]}})
+        torn = '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"file_reservation_paths"'
+        (root / "sessions" / "noise.jsonl").write_text(f"{noise}\n{torn}\n", encoding="utf-8")
+        for path in sorted(root.rglob("*"), reverse=True):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+
+
+def tree(root):
+    """Every path with its mode, its times and its bytes. No program can set a ctime, so it shows every write."""
+    found = {}
+    for path in (root, *sorted(root.rglob("*"))):
+        stat = path.stat()
+        found[str(path)] = (stat.st_mode, stat.st_mtime_ns, stat.st_ctime_ns,
+                            path.read_bytes() if path.is_file() else None)
+    return found
+
+
+def shadow_leases(binary, root, seed, steps):
+    """Record what an old service left behind, compare it with real planes, and find what was changed by hand."""
+    sources, service = root / "sources", OldService(seed)
+    sources.mkdir()
+    while service.now < START + 13 * HOUR:
+        service.step()
+    service.leave(sources)
+    before = tree(sources)
+
+    def plane(command, profile, *args):
+        run = subprocess.run([str(binary), command, "--profile", str(profile), *map(str, args)],
+                             capture_output=True, text=True, timeout=110, check=False)
+        found = json.loads(run.stdout) if run.stdout.strip() else {}
+        return run.returncode, found, run.stderr + run.stdout
+
+    def record(profile, first, last):
+        return plane("shadow-record", profile, "--archive", sources / "mail", "--transcripts", sources / "sessions",
+                     "--from", (START + first * HOUR) // 1000, "--until", (START + last * HOUR) // 1000)
+
+    def step(name, passed, seen):
+        steps.append((name, passed, seen))
+
+    code, _, said = record(sources / "mail" / "plane", 0, 6)
+    step("a profile inside a source is refused", code == 2 and "inside a source" in said, said[:200])
+    whole, parts, gap = root / "whole", root / "parts", root / "gap"
+    code, head, said = record(whole, 0, 12)
+    step("a recording is made of files that nobody can write", code == 0 and head.get("rows", 0) > 100, said[:300])
+    codes = [record(profile, a, b)[0] for profile, a, b in ((parts, 0, 5), (parts, 5, 12), (gap, 0, 5), (gap, 7, 12))]
+    step("the same time in parts, and with a gap", codes == [0] * 4, codes)
+    code, _, said = record(whole, 0, 12)
+    step("a recording is never written over", code == 2, said[:200])
+    step("no source was changed", tree(sources) == before, len(before))
+    # The two checks above mean something: a write is refused, and one that hides itself is seen.
+    victim = next((sources / "mail").rglob("id-1.json"))
+    if os.geteuid() != 0:
+        try:
+            victim.open("ab").close()
+            refused = False
+        except PermissionError:
+            refused = True
+        step("a write into a source is refused", refused, oct(victim.stat().st_mode))
+    stat, text = victim.stat(), victim.read_bytes()
+    victim.chmod(0o644)
+    victim.write_bytes(text)
+    victim.chmod(0o444)
+    os.utime(victim, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    step("a write that hides itself would be seen", tree(sources) != before and victim.read_bytes() == text
+         and victim.stat().st_mtime_ns == stat.st_mtime_ns, str(victim.name))
+    if not whole.is_dir() or codes != [0] * 4:
+        return
+
+    # What the service did in the twelve hours, by its own count.
+    truth, late = OldService(seed), START + 12 * HOUR
+    while True:
+        counts = Counter(truth.counts)
+        truth.step()
+        if truth.now >= late:
+            break
+    covered = head["coverage"]
+    names = ("grants", "grants_without_transcript", "refusals")
+    step("the coverage is what the service did", all(covered[n] == counts[n] > 0 for n in names),
+         {n: (covered[n], counts[n]) for n in names})
+    step("only the torn row could not be read", covered.get("transcript_rows_unread") == 1
+         and not covered.get("answers_unread") and not covered.get("refusals_without_a_holder_in_the_archive"), covered)
+
+    # A refusal that the plane cannot know, and grants over somebody who already holds the path.
+    recording = next(whole.glob("leases-*.jsonl"))
+    lines = [json.loads(line) for line in recording.read_text(encoding="utf-8").splitlines()]
+    changed = [json.loads(json.dumps(line)) for line in lines]
+    foreign = {n for n, row in enumerate(changed, 1) if row.get("event") == "refusal" and row["exclusive"]}
+    for n in foreign:
+        changed[n - 1]["claim"]["pattern"] = "nobody/holds/this"
+    twice, doubled = [dict(lines[0])], 0
+    for row in lines[1:]:
+        twice.append(row)
+        if row["event"] == "grant" and row["exclusive"] and not set("*?[{") & set(row["claim"]["pattern"]):
+            doubled += 1
+            claim = {**row["claim"], "agent": "somebody"}
+            twice.append({**row, "id": 1_000_000 + doubled, "claim": claim})
+    twice[0]["rows"] = len(twice) - 1
+    for name, rows in (("foreign", changed), ("twice", twice)):
+        (root / name).mkdir(mode=0o700)
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        (root / name / recording.name).write_text(text, encoding="utf-8")
+    (root / "empty").mkdir(mode=0o700)
+    (root / "cut").mkdir(mode=0o700)
+    (root / "cut" / recording.name).write_text(recording.read_text(encoding="utf-8")[:-40], encoding="utf-8")
+    profiles = (whole, parts, gap, root / "foreign", root / "twice", root / "empty", root / "cut")
+    with ThreadPoolExecutor(len(profiles)) as pool:
+        found = list(pool.map(lambda profile: plane("shadow-compare", profile), profiles))
+    (code, report, said), in_parts, with_gap, wrong, theirs, nothing, cut = found
+
+    step("the plane agrees with the service", code == 2 and report.get("verdict") == "not_yet"
+         and report.get("disagreed") == 0, {k: report.get(k) for k in ("verdict", "disagreed", "details")} or said[:300])
+    compared, apart = report.get("compared", {}), report.get("apart", {})
+    step("each kind of event was compared", all(compared.get(k, 0) > 2 for k in
+                                                ("grant", "refusal", "renewal", "release", "end")), compared)
+    started = sum(row.get("at_ms", 0) >= START // 1000 for row in lines[1:])
+    step("no event is left out without a reason", sum(compared.values()) - compared.get("end", 0)
+         + sum(apart.values()) == started, {"events": started, "compared": compared, "apart": apart})
+    step("half a day is no day", report.get("days_left_out") == [1] and report.get("days_counted") == 0
+         and report["days"][0]["gap_ms"] == 12 * HOUR // 1000, report.get("days"))
+    step("in parts it is the same", all(in_parts[1].get(k) == report.get(k) for k in
+                                        ("compared", "apart", "days", "disagreed")), in_parts[1].get("compared"))
+    step("two missing hours are two hours of gap", with_gap[1].get("disagreed") == 0
+         and with_gap[1]["days"][0]["gap_ms"] == 14 * HOUR // 1000, with_gap[1].get("days"))
+    details = wrong[1].get("details", [])
+    step("a refusal without a holder in the plane is found", wrong[0] == 1 and wrong[1].get("disagreed", 0) > 0
+         and all(d["class"] == "not_explained" and d["line"] in foreign for d in details), details[:2])
+    broke = theirs[1].get("apart", {}).get("service_broke_its_rule", 0)
+    step("a grant over a holder is the mistake of the service", theirs[1].get("disagreed") == 0 and broke > doubled // 3
+         and all(d["class"] == "theirs" for d in theirs[1]["details"]), {"doubled": doubled, "found": broke})
+    step("without a recording it did not run", (nothing[0], nothing[1].get("verdict")) == (2, "did_not_run"), nothing[0])
+    step("a recording that was cut short is refused", cut[0] == 2 and not cut[1], cut[2][:200])
+    text = recording.read_text(encoding="utf-8") + "".join(run[2] for run in found)
+    words = [*AGENTS, "secret", "/srv", "src/", "docs", "Cargo", ".rs"]
+    step("no name and no path leaves the sources", not [w for w in words if w in text],
+         [w for w in words if w in text])
+    left = [str(p) for profile in profiles for p in profile.glob("shadow-planes-*")]
+    step("the planes of the comparison are gone", not left, left)
+
+
 def main():
     parser = argparse.ArgumentParser(description="HST.04 G1 Hosted Migration & Shadow Comparison E2E")
     parser.add_argument("--bin", required=True, help="Path to compiled hosted-plane binary")
+    parser.add_argument("--seed", type=int, default=time.time_ns() % 1_000_000, help="Seed of the old service")
     args = parser.parse_args()
 
     binary = Path(args.bin).resolve()
@@ -38,13 +311,14 @@ def main():
 
     run_id = str(uuid.uuid4())
     os_name = host_os()
-    replay_cmd = f"python3 -B scripts/test_hst04_e2e.py --bin {binary}"
+    replay_cmd = f"python3 -B scripts/test_hst04_e2e.py --bin {binary} --seed {args.seed}"
     root = Path(tempfile.mkdtemp(prefix="fos-h4e-", dir="/tmp")).resolve()
     events_path = root / "events.jsonl"
 
     digests = []
     all_ok = True
     first_divergence = None
+    failed_steps = []
     expected_total = 0
     passed_total = 0
     failed_total = 0
@@ -133,6 +407,23 @@ def main():
                     failed_total += 1
                     first_divergence = first_divergence or f"a{attempt}:missing_digest"
 
+            steps = []
+            (root / "shadow").mkdir()
+            try:
+                shadow_leases(binary, root / "shadow", args.seed, steps)
+            except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
+                steps.append(("shadow_leases stopped", False, repr(e)))
+            for name, passed, seen in steps:
+                expected_total += 1
+                passed_total += passed
+                if not passed:
+                    all_ok = False
+                    failed_total += 1
+                    first_divergence = first_divergence or f"fos-lfrzt.1:{name}: {seen}"[:900]
+                    failed_steps.append(name)
+                stream.write(json.dumps({"case": "fos-lfrzt.1", "step_name": name, "passed": passed,
+                                         "observed": seen, "replay_cmd": replay_cmd}) + "\n")
+
             if len(digests) != 2 or digests[0] != digests[1]:
                 all_ok = False
                 failed_total += 1
@@ -144,18 +435,23 @@ def main():
             summary = {
                 "run": run_id,
                 "target": "hosted-plane/hst04",
+                "source_tree": os.getenv("FOS_SOURCE_TREE", "unbound"),
+                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                "seed": args.seed,
                 "os": os_name,
                 "embedding": "Hosted",
                 "adapter": "readonly-migration-importer",
                 "posture": "COOPERATIVE_GATE",
                 "kernel_fencing": False,
-                "exclusions": ["live_swarm_cutover_requires_operator_approval"],
+                "exclusions": ["live_swarm_cutover_requires_operator_approval",
+                               *(["root_ignores_the_mode_of_a_source"] if os.geteuid() == 0 else [])],
                 "fixture_digest": digests[0] if digests else None,
                 "expected": expected_total,
                 "passed": passed_total,
                 "failed": failed_total,
                 "unrun": unrun_total,
                 "first_divergence": first_divergence,
+                "failed_steps": failed_steps,
                 "result": verdict,
                 "replay_cmd": replay_cmd,
             }
@@ -163,6 +459,10 @@ def main():
             print(json.dumps(summary), flush=True)
             return 0 if verdict == "passed" else 1
     finally:
+        # The sources of the comparison were made read-only.
+        for path in (root / "shadow").rglob("*"):
+            if path.is_dir():
+                path.chmod(0o700)
         shutil.rmtree(root, ignore_errors=True)
 
 

@@ -904,6 +904,7 @@ impl WorkspaceProjection {
         agent: &str,
         key: &str,
         args: Option<(&str, &str, u64)>,
+        now: u64,
     ) -> Result<Option<&CommittedEdit>, WorkflowError> {
         if self.unidentified_edits.contains(agent) || self.compacted_edit_keys.contains(key) {
             return Err(edit_unknown(None));
@@ -922,7 +923,7 @@ impl WorkspaceProjection {
                 (&edit.path, &edit.post_digest, edit.cost, Ok(Some(edit)))
             }
         };
-        if !self.active_leases.is_holder(agent, path, now_ms()) {
+        if !self.active_leases.is_holder(agent, path, now) {
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
                 "a current lease is required to disclose this edit",
@@ -1056,6 +1057,8 @@ pub struct WorkspaceProfile<'a> {
     // Set by a caller that already holds this profile's lock.
     pub(crate) held: Option<&'a WorkspaceLock>,
     pub(crate) live: Option<&'a LiveStores<'a>>,
+    /// The time for leases, in place of the clock.
+    pub(crate) now_ms: Option<u64>,
 }
 
 /// The stores of a running server, lent to one call. Opening them again would
@@ -1131,7 +1134,12 @@ impl<'a> WorkspaceProfile<'a> {
             vault: None,
             held: None,
             live: None,
+            now_ms: None,
         }
+    }
+
+    fn now(self) -> u64 {
+        self.now_ms.unwrap_or_else(now_ms)
     }
 
     pub(crate) fn holding(self, lock: &'a WorkspaceLock) -> Self {
@@ -1881,7 +1889,7 @@ fn acquire_in(
     ttl_ms: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
-    let now = now_ms();
+    let now = writer.profile.now();
     let expires_at_ms = JsonValue::Int(end_of_lease(now, ttl_ms)? as i64);
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
@@ -2034,6 +2042,7 @@ fn release_in(
     rel_path: &str,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
+    let now = writer.profile.now();
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
     let (jail, witness, ..) = writer.stores()?;
@@ -2041,7 +2050,7 @@ fn release_in(
     let proj = WorkspaceProjection::replay(witness.records())?;
     proj.require_initialized(&ws)?;
 
-    let existing = own_lease(&proj.active_leases, agent, &norm_path, now_ms())?;
+    let existing = own_lease(&proj.active_leases, agent, &norm_path, now)?;
 
     let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
     let rec = witness
@@ -2079,9 +2088,9 @@ pub fn workspace_lease_renew<'a>(
     ttl_ms: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
-    let now = now_ms();
-    let until = end_of_lease(now, ttl_ms)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
+    let now = writer.profile.now();
+    let until = end_of_lease(now, ttl_ms)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
     let (jail, witness, ..) = writer.stores()?;
@@ -2116,11 +2125,12 @@ pub fn workspace_lease_renew<'a>(
 pub fn workspace_lease_list<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
 ) -> Result<JsonValue, WorkflowError> {
-    let (_jail, records, _guard) = read_profile(profile.into())?;
+    let profile = profile.into();
+    let (_jail, records, _guard) = read_profile(profile)?;
     let proj = WorkspaceProjection::replay(&records)?;
     let leases: Vec<JsonValue> = proj
         .active_leases
-        .live(now_ms())
+        .live(profile.now())
         .map(|l| {
             JsonValue::obj(vec![
                 ("path", JsonValue::str_val(&l.path)),
@@ -2245,7 +2255,7 @@ pub fn workspace_edit_status_scoped<'a>(
         key,
     );
     let edit = proj
-        .lookup_edit(agent, &commitment, None)?
+        .lookup_edit(agent, &commitment, None, profile.now())?
         .ok_or_else(|| edit_unknown(None))?;
     let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     Ok(edit_receipt(edit, &atlas))
@@ -2534,7 +2544,7 @@ fn edit_in_scoped(
             && let Some(k) = &key
             && let Some(EditDecision::Unresolved { op_id, path, .. }) = proj.edit_decisions.get(k)
         {
-            if !proj.active_leases.is_holder(agent, path, now_ms()) {
+            if !proj.active_leases.is_holder(agent, path, profile.now()) {
                 return Err(WorkflowError::new(
                     "LEASE_REQUIRED",
                     "a current lease is required to disclose this edit",
@@ -2547,14 +2557,15 @@ fn edit_in_scoped(
     }
     if !scope.dry_run
         && let Some(key) = &key
-        && let Some(edit) = proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)))?
+        && let Some(edit) =
+            proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)), profile.now())?
     {
         let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
         return Ok(edit_receipt(edit, &atlas));
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.
-    let lease = match proj.active_leases.covering(&norm_path, now_ms()) {
+    let lease = match proj.active_leases.covering(&norm_path, profile.now()) {
         Some(active) if active.holder == agent => active.clone(),
         Some(active) => return Err(lease_conflict(&norm_path, active)),
         None => {
@@ -3394,9 +3405,9 @@ pub(crate) fn live_swarm(
         // No agent has the empty name, so every lease is somebody else's.
         let leases = &proj.active_leases;
         let leased = if dir {
-            leases.covering(path, now_ms())
+            leases.covering(path, profile.now())
         } else {
-            leases.in_the_way("", path, now_ms())
+            leases.in_the_way("", path, profile.now())
         };
         if !available || leased.is_some() {
             return Err(WorkflowError::new(
@@ -3560,7 +3571,7 @@ pub fn workspace_situation<'a>(
         .collect();
     let active_leases: Vec<JsonValue> = proj
         .active_leases
-        .live(now_ms())
+        .live(profile.now())
         .map(|l| {
             JsonValue::obj(vec![
                 ("path", JsonValue::str_val(&l.path)),

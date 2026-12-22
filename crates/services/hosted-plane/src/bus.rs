@@ -121,8 +121,8 @@ pub struct FaultHooks {
     pub drop_next_mail_ack: bool,
     pub interrupt_after_intent_op: Option<String>,
     pub interrupt_after_commit_op: Option<String>,
-    /// The time for `lease.acquire`, in place of the clock. Two runs then write
-    /// the same records.
+    /// The time for every lease, in place of the clock. Two runs then write the
+    /// same records, and `shadow` replays calls at the time they were made.
     pub lease_clock_ms: Option<u64>,
 }
 
@@ -251,6 +251,14 @@ impl HostedState {
         let identity = IdentityAuthority::open("frankenos-hosted", "host-chal-v1", id_witness);
         let exposure_ledger = BudgetLedger::new(1000, 100, 50)
             .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
+        // A region number is recorded before its worker starts, so a new worker
+        // never gets the number and the socket of an old one.
+        let regions = witness.records().iter().filter_map(|rec| {
+            let receipt = rec.payload.get("receipt");
+            let restarted = receipt.and_then(|receipt| receipt.get("new_region"));
+            rec.payload.get("region_id").or(restarted)?.as_u64()
+        });
+        let next_service_region_id = regions.fold(10, |next, used| next.max(used + 1));
         let mut state = Self {
             jail,
             workspace_root,
@@ -263,7 +271,7 @@ impl HostedState {
             faults: FaultHooks::default(),
             services: BTreeMap::new(),
             revoked_service_tokens: BTreeSet::new(),
-            next_service_region_id: 10,
+            next_service_region_id,
             approvals,
             vault,
             config,
@@ -438,6 +446,29 @@ impl HostedState {
 
     pub fn faults_mut(&mut self) -> &mut FaultHooks {
         &mut self.faults
+    }
+
+    /// One request of this process, with the time that leases see.
+    pub(crate) fn answer_at(
+        &mut self,
+        at_ms: u64,
+        principal: &str,
+        op_id: &str,
+        method: &str,
+        args: &JsonValue,
+    ) -> JsonValue {
+        self.faults.lease_clock_ms = Some(at_ms);
+        match self.dispatch_method("fos", op_id, principal, true, op_id, method, args) {
+            DispatchOutcome::Reply(reply) => reply,
+            DispatchOutcome::DropConnection => Self::err_envelope(
+                op_id,
+                MediationPosture::from_participating(true),
+                "fos",
+                "NO_REPLY",
+                "the connection was dropped",
+                JsonValue::Null,
+            ),
+        }
     }
 
     fn meta_json(request_id: &str, posture: MediationPosture, surface: &str) -> JsonValue {
@@ -1323,9 +1354,10 @@ impl HostedState {
                                             .flatten()
                                     })
                                 });
+                            let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
                             let lease_ok = target_path.is_some_and(|path| {
                                 WorkspaceProjection::replay(self.witness.records()).is_ok_and(
-                                    |proj| proj.active_leases.is_holder(principal, path, now_ms()),
+                                    |proj| proj.active_leases.is_holder(principal, path, now),
                                 )
                             });
                             if !lease_ok {
@@ -1569,6 +1601,7 @@ impl HostedState {
                     vault: Some(&self.vault),
                     held: Some(lock),
                     live: Some(&live),
+                    now_ms: self.faults.lease_clock_ms,
                 };
                 let res: Result<JsonValue, WorkflowError> = match method {
                     "workspace.situation" => workspace_situation(profile, &ws_root),
@@ -1861,6 +1894,7 @@ impl HostedState {
                             vault: Some(&self.vault),
                             held: Some(lock),
                             live: Some(&live),
+                            now_ms: self.faults.lease_clock_ms,
                         };
                         let promo = workspace_promote(profile, &ws_root, branch, principal, force);
                         promo.map_err(|mut e| {
@@ -3100,7 +3134,8 @@ impl HostedState {
                 &generation.to_string(),
             ])
             .env("FOS_SERVICE_TOKEN", token)
-            .stdin(Stdio::null())
+            // Kept in `Child`. The kernel closes it when this process ends.
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -3653,6 +3688,8 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        let new_region = self.next_service_region_id;
+        self.next_service_region_id = self.next_service_region_id.saturating_add(1);
         if let Err(e) = self.record_and_apply(
             op_id,
             principal,
@@ -3660,6 +3697,7 @@ impl HostedState {
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("service.restart")),
                 ("service", JsonValue::str_val(name)),
+                ("region_id", JsonValue::Int(new_region as i64)),
             ]),
         ) {
             return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
@@ -3705,8 +3743,6 @@ impl HostedState {
         }
         let prev_gen = self.services.get(name).map_or(0, |s| s.generation);
         let prev_restarts = self.services.get(name).map_or(0, |s| s.restarts);
-        let new_region = self.next_service_region_id;
-        self.next_service_region_id = self.next_service_region_id.saturating_add(1);
         let generation = prev_gen.saturating_add(1);
         let restarts = prev_restarts.saturating_add(1);
         let new_token = format!(
