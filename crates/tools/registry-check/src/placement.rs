@@ -256,7 +256,10 @@ impl PlacementBoundaryManifest {
         authorized_kernel_modules.insert("fos-nucleus-object".to_owned(), BTreeSet::new());
         authorized_kernel_modules.insert(
             "fos-nucleus-sched".to_owned(),
-            ["port", "timer"].into_iter().map(str::to_owned).collect(),
+            ["port", "smp", "timer"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         );
         authorized_kernel_modules.insert(
             "fos-nucleus-vm".to_owned(),
@@ -778,7 +781,7 @@ impl PlacementReport {
     }
 }
 
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -803,7 +806,7 @@ fn json_str(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum TokKind {
+pub(crate) enum TokKind {
     Ident(String),
     StrLit(String),
     ColonColon,
@@ -823,9 +826,9 @@ enum TokKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Token {
-    kind: TokKind,
-    line: u64,
+pub(crate) struct Token {
+    pub(crate) kind: TokKind,
+    pub(crate) line: u64,
 }
 
 fn skip_raw_string_lit(bytes: &[u8], start: usize) -> Option<(usize, u64, String)> {
@@ -869,7 +872,7 @@ fn skip_raw_string_lit(bytes: &[u8], start: usize) -> Option<(usize, u64, String
     Some((bytes.len(), lines, String::new()))
 }
 
-fn tokenize_rust(source: &str) -> Vec<Token> {
+pub(crate) fn tokenize_rust(source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -1174,11 +1177,11 @@ struct FileFacts {
     block_parents: BTreeMap<usize, usize>,
 }
 
-fn is_ident(tok: Option<&Token>, expected: &str) -> bool {
+pub(crate) fn is_ident(tok: Option<&Token>, expected: &str) -> bool {
     matches!(tok, Some(Token { kind: TokKind::Ident(s), .. }) if s == expected)
 }
 
-fn render_attr_tokens(tokens: &[Token]) -> String {
+pub(crate) fn render_attr_tokens(tokens: &[Token]) -> String {
     let mut out = String::new();
     for tok in tokens {
         match &tok.kind {
@@ -1219,7 +1222,7 @@ fn render_attr_tokens(tokens: &[Token]) -> String {
 const MAX_CFG_PARSE_DEPTH: usize = 32;
 const MAX_MACRO_SCAN_DEPTH: usize = 32;
 
-fn is_cfg_test_expr(expr: &str) -> bool {
+pub(crate) fn is_cfg_test_expr(expr: &str) -> bool {
     is_cfg_test_expr_inner(expr, 0)
 }
 
@@ -1283,7 +1286,7 @@ fn is_cfg_test_expr_inner(expr: &str, depth: usize) -> bool {
         .any(|part| is_cfg_test_expr_inner(part, depth + 1))
 }
 
-fn combine_cfg_expr(prev: Option<String>, next: String) -> String {
+pub(crate) fn combine_cfg_expr(prev: Option<String>, next: String) -> String {
     match prev {
         Some(p) => format!("all({p}, {next})"),
         None => next,
@@ -1320,7 +1323,7 @@ fn is_scannable_expr_macro(name: &str) -> bool {
     )
 }
 
-fn find_matching_delim(tokens: &[Token], open_idx: usize) -> Option<usize> {
+pub(crate) fn find_matching_delim(tokens: &[Token], open_idx: usize) -> Option<usize> {
     let (open, close) = match tokens.get(open_idx)?.kind {
         TokKind::LBracket => (&TokKind::LBracket, &TokKind::RBracket),
         TokKind::LParen => (&TokKind::LParen, &TokKind::RParen),
@@ -2619,7 +2622,7 @@ fn is_known_workspace_crate_ident(ident: &str) -> bool {
         )
 }
 
-fn is_standard_non_import_macro(name: &str) -> bool {
+pub(crate) fn is_standard_non_import_macro(name: &str) -> bool {
     matches!(
         name,
         "vec"

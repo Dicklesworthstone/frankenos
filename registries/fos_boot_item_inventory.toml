@@ -1,0 +1,7941 @@
+# GOV.02 G1 item-level placement inventory for `fos-boot` (fos-gmu0o.3.1, Plan §§5.3, 32.1).
+# Every non-`#[cfg(test)]` module-level item across `crates/frame/fos-boot/src/` is listed.
+# - Unclassified new items in `fos-boot` fail closed (`UnclassifiedItem`).
+# - Removing or renaming a listed item without updating this table fails closed (`StaleInventoryEntry`).
+# - Misplaced `service_policy_or_protocol`, `confined_graft`, and `driver` items are tracked as `open`
+#   with their rightful external owner and removal bead so the gate stays usable without calling the tree clean.
+
+[meta]
+schema = "fos.boot.item_inventory.v1"
+package = "fos-boot"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "ARCHIVE_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "COLD_SEGMENT_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "EXTENT"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "FRAMING"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "HEADER"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "MAX_PROBE_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "N"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "PROBE_KEY"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "STAGE_RECORD_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "const"
+name = "STAGE_SIGNATURE_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "fn"
+name = "authenticate"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "fn"
+name = "field"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "fn"
+name = "validate_probe"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "fn"
+name = "verify_probe_bundle"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "fn"
+name = "word"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "struct"
+name = "BootSeal"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "struct"
+name = "Span"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "struct"
+name = "Staging"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot_info.rs"
+module = "crate::boot_info"
+kind = "type"
+name = "Check"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "DEFAULT_ATTEMPT_ARM"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "DEFAULT_ATTEMPT_X86"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "IMAGE_SCN_MEM_EXECUTE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "IMAGE_SCN_MEM_WRITE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "MAX_ATTEMPT_LEN"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "MAX_CFG_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "const"
+name = "PE_HEADER_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "enum"
+name = "BootCfgError"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "parse_bool01"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "parse_pe_exec_range"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "parse_port"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "read_bounded"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "read_u16_le"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "fn"
+name = "read_u32_le"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "struct"
+name = "BootCfg"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cfg.rs"
+module = "crate::cfg"
+kind = "struct"
+name = "PeTextRange"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "DEFAULT_TRIAL_ATTEMPTS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "DEV_CERT_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "DEV_CERT_DOMAIN"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "MAC_DOMAIN"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "MAGIC"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "PARTITION_MIN_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_AB_DEV_SELECTOR_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_AB_SELECTOR_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_DEV_ROOT"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_DEV_SELECTOR_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_JOURNAL"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_MAX_SELECTOR_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_RELEASE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "QEMU_SELECTOR_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "SEG0_OFFSET"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "SEG1_OFFSET"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "const"
+name = "SEGMENT_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "enum"
+name = "Authority"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "enum"
+name = "BootMode"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "enum"
+name = "SlotPlan"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "dev_certificate_message"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "packed_file"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "read_u64"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "recover"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "sector_at"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "sign_sector"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "validate_sector"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "verify_dev_grant"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "verify_mac"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "fn"
+name = "write_u64"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "CommittedSelection"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "CommittedSlot"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "JournalUpdate"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "QemuSelection"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "TrialCredit"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/cold.rs"
+module = "crate::cold"
+kind = "struct"
+name = "VerifiedSlotSummary"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "const"
+name = "SECTOR"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "enum"
+name = "EspError"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "fn"
+name = "u16_at"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "struct"
+name = "EspFile"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "struct"
+name = "Fat16"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/esp.rs"
+module = "crate::esp"
+kind = "type"
+name = "ReadBlock"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "ELF_HEADER"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "MAX_HEADERS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "MAX_IMAGE_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "N"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "PAGE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "const"
+name = "PROGRAM_HEADER"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "enum"
+name = "Architecture"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "enum"
+name = "Permissions"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "fn"
+name = "field"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "fn"
+name = "size"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "struct"
+name = "KernelImage"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "struct"
+name = "Segment"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/kernel.rs"
+module = "crate::kernel"
+kind = "type"
+name = "Result"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "const"
+name = "LAB_ORDER_PATH_UTF16"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "const"
+name = "MAX_LAB_ORDER_BYTES"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "enum"
+name = "LabOrderAction"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "fn"
+name = "deterministic_checkpoint_window"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "fn"
+name = "emit_and_poweroff"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "fn"
+name = "load"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/lab_order.rs"
+module = "crate::lab_order"
+kind = "fn"
+name = "maybe_inject"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "arm_boot_ap_main"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "arm_bsp_smp_sched"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "enter_nucleus"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "heap_range"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "inspect_kernel"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "json_path"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "main"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "programs"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "report_raw_slot"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "report_route"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "report_supervision"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "x86_boot_ap_main"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "fn"
+name = "x86_bsp_smp_sched"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "static"
+name = "BSP_HEAP"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate"
+kind = "struct"
+name = "BspHeap"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "const"
+name = "EFI_GOP_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "const"
+name = "EFI_SUCCESS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "fn"
+name = "attach_gop"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "fn"
+name = "mcfg_or_probe"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "fn"
+name = "on_loader_fail"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "fn"
+name = "record_x86_oq60"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "fn"
+name = "try_read_x86_gop"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "struct"
+name = "EfiGop"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "struct"
+name = "EfiGopMode"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "struct"
+name = "EfiGopModeInfo"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::gop_uefi"
+kind = "struct"
+name = "EfiPixelBitmask"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "BOOT_CFG_PATH_UTF16"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_ACPI_20_TABLE_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_ACPI_TABLE_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_DTB_TABLE_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_FILE_MODE_READ"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_LOADED_IMAGE_PROTOCOL_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_NOT_FOUND"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_RESET_SHUTDOWN"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_RNG_PROTOCOL_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_SUCCESS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "EFI_VAR_NV_BS_RT"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "FOS_OQ60_VAR_NAME"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "FOS_OQ60_VENDOR_GUID"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "const"
+name = "MAP_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "enum"
+name = "ArmTopology"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "allocate_below"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "arm_discover"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "arm_resources"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "arm_topology"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "con_out_write_ascii"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "efi_main"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "emit_early_loader_marker"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "exit_to_frames"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "find_firmware_tables"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "firmware_probe"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "firmware_table"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "frames_slot"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "memory_map"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "panic"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "raw_selection"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "read_probe"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "try_exit"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "try_read_efi_rng"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "try_read_esp_file"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "try_read_loaded_image"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "with_map_buffer"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "with_scratch"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "write_oq60_nvram"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "x86_ecam"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "x86_platform"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "fn"
+name = "x86_topology"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "static"
+name = "FRAMES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "static"
+name = "MAP_SCRATCH"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiBootServices"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiConfigurationTable"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiFileProtocol"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiGuid"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiLoadedImageProtocol"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiRngProtocol"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiRuntimeServices"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiSimpleFileSystemProtocol"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiSimpleTextOutputProtocol"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiSystemTable"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "EfiTableHeader"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "FramesSlot"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "struct"
+name = "MapScratch"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "ArmFound"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "ArmTables"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "EfiHandle"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "EfiStatus"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "GetVariable"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "ProbeLines"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/main.rs"
+module = "crate::uefi_entry"
+kind = "type"
+name = "X86Tables"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "enum"
+name = "BootRam"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "enum"
+name = "Exit"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "descriptor"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "exit_with_map"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "free_frames"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "free_frames_into"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "hole_unused"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "fn"
+name = "summarize_map"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "struct"
+name = "Descriptor"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/memory_map.rs"
+module = "crate::memory_map"
+kind = "struct"
+name = "MemMapSummary"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "AUDIT_HEAD_MAGIC"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "AUDIT_LAST"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "AUDIT_LINE"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "AUDIT_PER_BLOCK"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "AUDIT_TYPE"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOTFS_PATH"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_EPOLL_MAX_ENTRIES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_LANDLOCK_ABI_VERSION"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_MAX_EPOLLS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_MAX_FDS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_MAX_NORM_PATH"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_MAX_PARTS"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_MAX_PIPES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_PIPE_ATOMIC"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_PIPE_CAP"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_SECCOMP_MAX_INSNS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_SERVER_RX_MAX"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_SERVER_TX_MAX"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "BOOT_UDP_MAX"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "CLOSE_PATIENCE"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "CONSOLE_LINE"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "CONSOLE_POLLS"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "CONSOLE_RX_POLLS"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "DATA_MAGIC"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "DATA_TYPE"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "DISK_POLLS"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "ESP_TYPE"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "ETH_MIN"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EVIDENCE_SVC_BLOCKD"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EVIDENCE_SVC_WITNESSD"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXEC_BYTES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXEC_STRINGS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_BLOCK_BYTES"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_COMPAT_HAS_JOURNAL"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_DATA_OFFSET_SECTORS"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_DIR_LAYOUT"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_EXTENTS_FL"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_EXTENT_MAGIC"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_FT_CHRDEV"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_FT_DIR"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_FT_REG_FILE"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_INCOMPAT_KNOWN"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_INDEX_FL"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_MAX_FILE_BLOCKS"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_MAX_FILE_BYTES"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_REFUSALS"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_ROOT_INO"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_RO_COMPAT_KNOWN"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_SECTORS_PER_BLOCK"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_SUPER_MAGIC"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "EXT4_WRITTEN_MAX"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "FULL_MINOR"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "GATEWAY"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "GUEST_CALL_COUNT"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "GUEST_GRANT"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "GUEST_ID"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "INIT_PID"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "KILLED_THREAD"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LABEL_PROC_NODE"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LABEL_SINK_FS_GENERAL"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LABEL_SINK_FS_PROTECTED"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LABEL_SINK_NET"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LAB_GATEWAY"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LAB_IP"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LAST_PAGE"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_ABI_CAPS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_ARGS_PAGES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_CALL_COUNT"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_ENTRIES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_FILE_MAX"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_GRANT"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_MEMORY"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_NAME"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_RESTARTS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_ROOT_UNITS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_RUN"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_SERVICE"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_STACK_PAGES"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_THREAD"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "LOADED_VALUE"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MAILBOX_RIGHTS"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MAX_CHILDREN"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MAX_LOADED_CHANNELS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MAX_LOADED_ESCROW"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MAX_LOADED_SUBREGIONS"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MEMORY_DEVICES"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "MEMORY_INO"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NET_HTTP_GET_PATH"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NET_LOOK_POLLS"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NET_POLLS"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NET_TCP_ECHO_PAYLOAD"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NET_TCP_RX_POLLS"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "NULL_MINOR"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "PAGE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "PIN_ARGS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "PIN_PATH"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "PROGRAM_ARGS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "PROGRAM_ARG_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "QEMU_DNS_IP"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "RANDOM_MINOR"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "SEALED_INIT"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "SEALED_INIT_PAGES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "SEALED_SERVICE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "STREAM_PATIENCE"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "TURN_CALLS"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "URANDOM_MINOR"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "USER_CALLS"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "USER_ENTRIES"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "USER_GRANT"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "VIRTUAL_DIR_BYTES"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WALL_CLOCK_START"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_BROKER_DENIED"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_BROKER_FS"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_BROKER_NET_ANY"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_BROKER_NET_PORT_BASE"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_DEFAULT_FS_USES"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WARDEN_DEFAULT_NET_USES"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_DATA_OFFSET_SECTORS"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_DECISION_ALLOW"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_DECISION_DENY"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_ATLAS_QUERY"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_EXT4_CHMOD"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_EXT4_FSYNC"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_EXT4_MKDIR"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_EXT4_RENAME"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_EXT4_UNLINK"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_LABEL_RAISE"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_LINUX_GAP"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_MCP_CALL"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_NET_CONNECT"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_NET_DNS"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_NET_SERVE"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_NET_UDP"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_POLICY_DENY"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_SANDBOX_LOAD"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_KIND_SLOT_COMMIT"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_MAGIC"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_REC_BYTES"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "const"
+name = "WITNESS_SECTORS"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "AuditDegradedProbe"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "Ext4Access"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "Ext4Change"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "FileBody"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LinuxFd"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LinuxGap"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LinuxTurn"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LinuxWake"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LoadedDefect"
+class = "boot_only_test"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LoadedFile"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "LoadedPin"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "ProgramSource"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "SealedProgram"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "enum"
+name = "ServiceKind"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "abi_err_bits"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "alloc_linux_proc_state"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "alloc_probe_warden"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "alloc_zeroed_buf"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ap_smp_sched_worker"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "arp_request"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "atlas_rebuild_from_witness"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "attach_service_channel"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_block"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_check"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_first"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_line"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_read"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "audit_write"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "bind_space"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "bind_user"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "boot_volumes"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "boot_volumes_full"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "boot_volumes_with_slot"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "bound"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "bytes_contain"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "check_raw_slot"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "claimed_layout"
+class = "driver"
+owner = "fos-drv-virtio"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "close_region_steps"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "compose_loaded"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "compose_program"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "console_line"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "consume_boot_csprng"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "copy_label_prefix"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "data_record"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "decode_linux_syscall"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "dispatch_user"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "dns_resolve_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ensure_loaded_ipc"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "exercise_native_audit_degraded"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_add_to_dir"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_alloc_bit"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_alloc_contiguous"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_append_dir_entry_typed"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_bit_is_free"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_change_file_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_clear_past_end"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_count_blocks"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_dir_block_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_dir_is_empty"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_find_in_dir"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_flush_sb_gd"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_free_bit"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_free_inode_blocks_and_ino"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_inode_extents"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_inode_loc"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_load_dir"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_load_file"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_mkdir_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_open_file_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_probe_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_put_u16"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_put_u32"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_read_block"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_read_file_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_read_file_blocks_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_read_run"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_record"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_refusal"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_remove_dir_entry"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_rename_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_resolve_dir"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_set_mode_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_slice_extent"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_split_parent"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_stat_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_u16"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_u32"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_unlink_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_write_block_fua"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "ext4_write_sync_file_backend"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "format_atlas_proc"
+class = "service_policy_or_protocol"
+owner = "atlasd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "format_ipv4_port"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "gateway_reply"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "grant_loaded"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "grant_mailbox"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "handle_service_send"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "http_fetch_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "http_get_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "idle_until"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "init_kernel_evidence"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_accept"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_access"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_arch_prctl"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_await"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_bind"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_build_status"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_call"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_chdir"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_chmodat"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_clock_base"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_clock_gettime"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_clone_lends"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_close"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_connect"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_copy_vec"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_data_path"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_dispatch_syscall"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_dup_from"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_dup_to"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_encode_stat"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_end_child"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_end_others"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_epoll_create1"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_epoll_ctl"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_epoll_wait"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_eventfd2"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_exec_file"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_execve"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_ext4_ready"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_faccessat"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fchmod"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fcntl"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fd_of_path"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fd_poll_mask"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_file_flags"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_file_wait"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_flush_server_reply"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_follow_name"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fork"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_from_ms"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_from_timespec"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_fsync"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_gap"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_getcwd"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_getdents64"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_getsock_or_peer_name"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_go_on"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_hear_streams"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_install_seccomp_filter"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_landlock_add_rule"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_landlock_check_path"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_landlock_check_port"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_landlock_create_ruleset"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_landlock_restrict_self"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_lender"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_listen"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_make_large"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_map_ext4_err"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_mcp_execute"
+class = "service_policy_or_protocol"
+owner = "hosted-plane"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_mkdirat"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_mmap"
+class = "confined_graft"
+owner = "fos-nucleus-vm"
+status = "open"
+removal_bead = "fos-gmu0o.3.3"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_move"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_mprotect"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_munmap"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_new_fd_flags"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_newfstatat"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_open_again"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_open_dir"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_openat"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_path_error"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_permit_write"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_pipe2"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_pipe_write"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_poll"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_prctl"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_protect"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_cstr"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_fd"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_large"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_memory"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_parts"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_path"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_read_user"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_recvfrom"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_release_lender"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_renameat"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_resolve_path"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_resolve_stat"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_seccomp"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_sendto"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_set_mode"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_settle_file"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_share_back"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_sink"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_sleep"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_socketpair"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_stat_of_fd"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_stream_errno"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_switch"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_sync_file"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_timer_spec"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_timerfd_create"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_timerfd_gettime"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_timerfd_settime"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_to_timespec"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_turn"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_udp_sendto"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_uname"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_unix_readv_msg"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_unlinkat"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_virtual_dir"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_wait4"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_waiting_clock"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_witness_preflight"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_witness_record"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_write_fd"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_write_large"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_write_sockaddr_in"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_write_user"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "linux_zero_user_pages"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_channel_create"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_channel_receive"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_channel_send"
+class = "service_policy_or_protocol"
+owner = "hosted-plane"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_grant"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_handle_revoke"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_region_close"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "loaded_region_open"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "map_channel_err"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "map_cold_error"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "map_obj_err"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "map_region_err"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "memory_device"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "memory_stat"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "mount_handoff"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "native_call_name"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "native_request"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "net_err_reason"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "open_release"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "open_service_endpoint"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "pack_dir_path"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "parse_hex_u32_prefix"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "parse_u64_ascii"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "parse_witness_kind_code"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "print_console"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "probe_reason"
+class = "driver"
+owner = "fos-drv-virtio"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "push_hex8"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_and_verify_ab_slot"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_boot_disk"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_boot_disk_context"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_boot_disk_with_slot"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_boot_volume"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_console_dev"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_disk"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_esp"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_os_release_from_bootfs"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_program_pin"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_raw"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_sealed_elf"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "read_sealed_service"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "rel_matches_prefix"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "reread_reason"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "resolve_boot_gateway"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "resolve_gateway"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "retire_user"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_bsp_smp_sched"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_instance"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_linux_instance"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_loaded"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_nic_session"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_programs"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "run_programs_with_audit_probe"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "select_loaded_source"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "select_pair"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "slot_partition"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "source_from_sealed"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "supported_landlock_fs_mask"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "tcp_accept_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "tcp_echo_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "tcp_exchange_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "tcp_reply_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "teardown_loaded_ipc"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "udp_exchange_on_nic"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "user_blk_read_on_disk"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "user_blk_write_on_disk"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "valid_ext4_name"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "valid_ext4_relpath"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "verify_copy"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "verify_sealed_manifest"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "verify_slot_bootfs_and_init"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "volume_error"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "with_disk_backend"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "witness_append_backend"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "witness_hash_record"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "witness_kind_name"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "witness_read_text_backend"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "write_boot_console"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "write_boot_data"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "write_data_partition"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "write_raw_journal_sector"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "fn"
+name = "write_supervision_line"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "static"
+name = "SMP_SCHED"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "static"
+name = "SMP_SCHED_DONE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "static"
+name = "SMP_SCHED_PHASE"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "static"
+name = "SMP_SCHED_READY"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "AuditArea"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "BootDiskContext"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "BootHeap"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Borrowed"
+class = "driver"
+owner = "fos-drv-virtio"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "BoundedSlice"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "ByRef"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "ComposedProgram"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "DataArea"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "DeadInstance"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "DiskHandoff"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4ChangeOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Dir"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4DirBlockOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Extent"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4File"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Found"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4MkdirOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4OpenOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4ProbeOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4ReadBlocksOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4ReadOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Record"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4RenameOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4SetModeOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Stat"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4StatOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4Super"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4UnlinkOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Ext4WriteSyncOp"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "HeapFrames"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Instance"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "KernelAgentPlane"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "KernelLandlockLayer"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "KernelSandbox"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "KernelWarden"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LargeFile"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LineBuf"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxEnded"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxEpollEntry"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxEpollTable"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxParked"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxPipe"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxProcState"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxStrings"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxTask"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LinuxWait"
+class = "confined_graft"
+owner = "fos-graft-core"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LoadedIpcState"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LoadedProgram"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LoadedRun"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "LoadedSupervisor"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "ManifestBuf"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "NativeLoadedIo"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "NetHttpReport"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "NetTcpReport"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "NoLoadedIo"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "OpenFile"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "PageRuns"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "ProgramPin"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "SandboxBinds"
+class = "service_policy_or_protocol"
+owner = "wardend"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "SealedName"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "Session"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "TrialCommitContext"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "TrialCommitResult"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "TrialCreditOp"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "UserBlkReadOp"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "UserBlkWriteOp"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "UserHandles"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "UserProgram"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "WitnessAppendOp"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "WitnessReadOp"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "struct"
+name = "WitnessSummary"
+class = "service_policy_or_protocol"
+owner = "witnessd"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "trait"
+name = "DiskBackendOp"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "trait"
+name = "LoadedIo"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "BootVolume"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "BootVolumesFull"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "BootVolumesResult"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "DataVolume"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "DataWrite"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "DiskBootRead"
+class = "service_policy_or_protocol"
+owner = "blockd"
+status = "open"
+removal_bead = "fos-gmu0o.3.8"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "EscrowEntry"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "ProgramStrings"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "RawSlotCheck"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "ReadElfResult"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "SealedInit"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "SupervisionSink"
+class = "service_policy_or_protocol"
+owner = "ffsd"
+status = "open"
+removal_bead = "fos-gmu0o.3.5"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus.rs"
+module = "crate::nucleus"
+kind = "type"
+name = "VirtualDirItem"
+class = "service_policy_or_protocol"
+owner = "fos-sh"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "CLIENT_EP"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "NOT_PERFORMED"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "NOT_READY"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "PAIR"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "PAIR_GRANT"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "READY"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "REGION"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "SCHED"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "SERVICE_THREADS"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "SLOT"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "SUSPENDED_YIELDS"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "const"
+name = "UNCERTAIN"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "enum"
+name = "Call"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "enum"
+name = "Live"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "enum"
+name = "PairFault"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "admit"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "channel_thread"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "close_native"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "dispatch"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "end_run"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "endpoint_index"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "endpoint_object"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "open_pair"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "print_route"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "put"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "retire_both"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "run_pair"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "running"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "spawn_native"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "start_run"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "take"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "fn"
+name = "write_route_line"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "struct"
+name = "Native"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "struct"
+name = "PairRun"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "struct"
+name = "PairService"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "struct"
+name = "Run"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/pair.rs"
+module = "crate::nucleus::pair"
+kind = "type"
+name = "RouteSink"
+class = "service_policy_or_protocol"
+owner = "init"
+status = "open"
+removal_bead = "fos-gmu0o.3.4"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "ACTION_BYTES"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "ALWAYS"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "ARM"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "ARM_FRAME"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "ARM_PAIR"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "FRAME_MOST"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "FXSAVE"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "IGNORED"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "NS"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "RED_ZONE"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "SIGNALS"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "STACK_BYTES"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "STOPS"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "X86"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "const"
+name = "X86_FRAME"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "alarm"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "arm_sigreturn_trampoline"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "bit"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "block_meanwhile"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "handle"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "itimer"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "kill"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "least_stack"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_after_tick"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_deliver"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_interrupt"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_signal_call"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_sigreturn"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_sigsuspend"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_wait_mask"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "linux_write_signals"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "put"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "rt_sigaction"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "rt_sigprocmask"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "sigaltstack"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "signals_after"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "fn"
+name = "word"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "macro_rules"
+name = "places"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Action"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Actions"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Frame"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Info"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "OtherStack"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Places"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/nucleus/signal.rs"
+module = "crate::nucleus::signal"
+kind = "struct"
+name = "Signals"
+class = "confined_graft"
+owner = "fos-graft-signal"
+status = "open"
+removal_bead = "fos-gmu0o.3.7"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "const"
+name = "BODY"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "const"
+name = "CHAIN_BYTES"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "const"
+name = "FRAMING"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "fn"
+name = "number"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "fn"
+name = "records"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "struct"
+name = "Selection"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "type"
+name = "Check"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "type"
+name = "Key"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/release.rs"
+module = "crate::release"
+kind = "type"
+name = "Record"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"

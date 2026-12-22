@@ -299,6 +299,15 @@ owner = "FRM.06"
 entry = "import:scripts/test_lab06_e2e.py"
 
 [[scripts]]
+path = "scripts/test_frm06_cross_cpu_e2e.py"
+disposition = "scheduled"
+owner = "FRM.06"
+cadence_days = 14
+last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
+last_pass_date = "2026-12-22"
+reason = "Dual-ISA QEMU cross-CPU monotonic clock audit (fos-i1e28); scheduled bi-weekly alongside Frame SMP lanes."
+
+[[scripts]]
 path = "scripts/test_frm07_e2e.py"
 disposition = "scheduled"
 owner = "FRM.07"
@@ -698,6 +707,15 @@ disposition = "superseded"
 owner = "NUC.03"
 replaced_by = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs"
 reason = "All 10 nuc03 scheduler tests run directly in scripts/landing_gate.py."
+
+[[scripts]]
+path = "scripts/test_nuc03_smp_e2e.py"
+disposition = "scheduled"
+owner = "NUC.03"
+cadence_days = 14
+last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
+last_pass_date = "2026-12-22"
+reason = "Dual-ISA QEMU lock-sharded per-CPU multicore scheduler verifier (fos-gmu0o.3.2); scheduled bi-weekly alongside Frame SMP lanes."
 
 [[scripts]]
 path = "scripts/test_nuc05_e2e.py"

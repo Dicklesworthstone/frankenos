@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use registry_check::boot_inventory::{
+    BootItemInventory, BootItemReport, check_fos_boot_items, check_placement_units_boot_items,
+};
 use registry_check::json::MAX_JSON_BYTES;
 use registry_check::placement::{
     PlacementBoundaryManifest, SourceFileUnit, TargetPlacementUnit, check_workspace_placement,
@@ -733,6 +736,9 @@ fn run() -> ExitCode {
     let mut placement_manifest_path: Option<PathBuf> = None;
     let mut placement_json_path: Option<PathBuf> = None;
     let mut placement_inventory_only = false;
+    let mut boot_item_inventory_path: Option<PathBuf> = None;
+    let mut boot_inventory_json_path: Option<PathBuf> = None;
+    let mut allow_open_boot_items = false;
     let mut perf_ledger_path: Option<PathBuf> = None;
     let mut target_gate: Option<String> = None;
     let mut plan_path: Option<PathBuf> = None;
@@ -835,6 +841,27 @@ fn run() -> ExitCode {
             Some("--placement-inventory-only") => {
                 placement_inventory_only = true;
             }
+            Some("--boot-item-inventory") => {
+                let Some(val) = args.next() else {
+                    eprintln!(
+                        "registry-check status=unavailable reason=MissingBootItemInventoryArg"
+                    );
+                    return ExitCode::from(2);
+                };
+                boot_item_inventory_path = Some(PathBuf::from(val));
+            }
+            Some("--boot-inventory-json") => {
+                let Some(val) = args.next() else {
+                    eprintln!(
+                        "registry-check status=unavailable reason=MissingBootInventoryJsonArg"
+                    );
+                    return ExitCode::from(2);
+                };
+                boot_inventory_json_path = Some(PathBuf::from(val));
+            }
+            Some("--allow-open-boot-items") => {
+                allow_open_boot_items = true;
+            }
             Some("--perf-ledger") => {
                 let Some(val) = args.next() else {
                     eprintln!("registry-check status=unavailable reason=MissingPerfLedgerArg");
@@ -901,59 +928,107 @@ fn run() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    if (boot_inventory_json_path.is_some() || allow_open_boot_items)
+        && boot_item_inventory_path.is_none()
+    {
+        eprintln!(
+            "registry-check status=unavailable group=BootItemInventory reason=MissingBootItemInventory"
+        );
+        return ExitCode::from(2);
+    }
 
-    let evaluate_placement =
-        |p_path: &Path| -> Result<registry_check::placement::PlacementReport, ExitCode> {
-            let manifest = match placement_manifest_path {
-                Some(ref m_path) => match fs::read_to_string(m_path) {
-                    Ok(raw) => match PlacementBoundaryManifest::parse_toml(&raw) {
-                        Ok(m) => m,
-                        Err(_) => {
-                            eprintln!(
-                                "registry-check status=unavailable group=Placement reason=InvalidManifest"
-                            );
-                            return Err(ExitCode::from(2));
-                        }
-                    },
+    let evaluate_placement = |p_path: &Path|
+     -> Result<(registry_check::placement::PlacementReport, Option<BootItemReport>), ExitCode> {
+        let manifest = match placement_manifest_path {
+            Some(ref m_path) => match fs::read_to_string(m_path) {
+                Ok(raw) => match PlacementBoundaryManifest::parse_toml(&raw) {
+                    Ok(m) => m,
                     Err(_) => {
                         eprintln!(
-                            "registry-check status=unavailable group=Placement reason=MissingManifest"
+                            "registry-check status=unavailable group=Placement reason=InvalidManifest"
                         );
                         return Err(ExitCode::from(2));
                     }
                 },
-                None => PlacementBoundaryManifest::canonical_g1(),
-            };
-            let rows = match parse_placement_targets_tsv(p_path) {
-                Ok(v) => v,
                 Err(_) => {
                     eprintln!(
-                        "registry-check status=unavailable group=Placement reason=MissingFile"
+                        "registry-check status=unavailable group=Placement reason=MissingManifest"
+                    );
+                    return Err(ExitCode::from(2));
+                }
+            },
+            None => PlacementBoundaryManifest::canonical_g1(),
+        };
+        let rows = match parse_placement_targets_tsv(p_path) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=Placement reason=MissingFile"
+                );
+                return Err(ExitCode::from(2));
+            }
+        };
+        let units = match load_placement_units(&root, &rows) {
+            Ok(u) => u,
+            Err(_) => {
+                eprintln!("registry-check status=unavailable group=Placement reason=ScanError");
+                return Err(ExitCode::from(2));
+            }
+        };
+        let report = check_workspace_placement(&manifest, &units);
+        if let Some(ref json_out) = placement_json_path {
+            let payload = report.to_json();
+            if json_out.as_os_str() == "-" {
+                print!("{payload}");
+            } else if fs::write(json_out, payload).is_err() {
+                eprintln!(
+                    "registry-check status=unavailable group=Placement reason=WriteError"
+                );
+                return Err(ExitCode::from(2));
+            }
+        }
+        let boot_report = if let Some(ref inv_path) = boot_item_inventory_path {
+            let raw = match fs::read_to_string(inv_path) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!(
+                        "registry-check status=unavailable group=BootItemInventory reason=MissingInventory"
                     );
                     return Err(ExitCode::from(2));
                 }
             };
-            let units = match load_placement_units(&root, &rows) {
-                Ok(u) => u,
+            let inv = match BootItemInventory::parse_toml(&raw) {
+                Ok(i) => i,
                 Err(_) => {
-                    eprintln!("registry-check status=unavailable group=Placement reason=ScanError");
+                    eprintln!(
+                        "registry-check status=unavailable group=BootItemInventory reason=InvalidInventory"
+                    );
                     return Err(ExitCode::from(2));
                 }
             };
-            let report = check_workspace_placement(&manifest, &units);
-            if let Some(ref json_out) = placement_json_path {
-                let payload = report.to_json();
-                if json_out.as_os_str() == "-" {
+            let Some(br) = check_placement_units_boot_items(&units, &inv) else {
+                eprintln!(
+                    "registry-check status=unavailable group=BootItemInventory reason=NoFosBootTargets"
+                );
+                return Err(ExitCode::from(2));
+            };
+            if let Some(ref bjson) = boot_inventory_json_path {
+                let payload = br.to_json();
+                if bjson.as_os_str() == "-" {
                     print!("{payload}");
-                } else if fs::write(json_out, payload).is_err() {
+                } else if fs::write(bjson, payload).is_err() {
                     eprintln!(
-                        "registry-check status=unavailable group=Placement reason=WriteError"
+                        "registry-check status=unavailable group=BootItemInventory reason=WriteError"
                     );
                     return Err(ExitCode::from(2));
                 }
             }
-            Ok(report)
+            Some(br)
+        } else {
+            None
         };
+        Ok((report, boot_report))
+    };
 
     // Standalone script reachability & disposition check mode (`fos-gmu0o.6`: `--check-scripts`).
     if check_scripts
@@ -1107,16 +1182,128 @@ fn run() -> ExitCode {
         };
     }
 
+    // Standalone `fos-boot` item-level inventory check mode (`fos-gmu0o.3.1`).
+    if let Some(ref inv_path) = boot_item_inventory_path
+        && placement_targets_path.is_none()
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let raw = match fs::read_to_string(inv_path) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=BootItemInventory reason=MissingInventory"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let inv = match BootItemInventory::parse_toml(&raw) {
+            Ok(i) => i,
+            Err(_) => {
+                eprintln!(
+                    "registry-check status=unavailable group=BootItemInventory reason=InvalidInventory"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let boot_src = root.join("crates/frame/fos-boot/src");
+        if !boot_src.is_dir() {
+            eprintln!(
+                "registry-check status=unavailable group=BootItemInventory reason=MissingFosBootSrc"
+            );
+            return ExitCode::from(2);
+        }
+        let mut files = Vec::new();
+        let mut rs_paths = BTreeMap::new();
+        if collect_rust_files_recursive(&root, &boot_src, &mut rs_paths).is_err() {
+            eprintln!(
+                "registry-check status=unavailable group=BootItemInventory reason=ScanError"
+            );
+            return ExitCode::from(2);
+        }
+        for (rel_path, source) in rs_paths {
+            let full = root.join(&rel_path);
+            let module_path = module_path_for_file(&boot_src, &full);
+            files.push(SourceFileUnit {
+                rel_path,
+                module_path,
+                source,
+            });
+        }
+        let br = check_fos_boot_items(
+            &files,
+            &inv,
+            &[
+                "x86_64-unknown-uefi".to_owned(),
+                "aarch64-unknown-uefi".to_owned(),
+            ],
+        );
+        if let Some(ref bjson) = boot_inventory_json_path {
+            let payload = br.to_json();
+            if bjson.as_os_str() == "-" {
+                print!("{payload}");
+            } else if fs::write(bjson, payload).is_err() {
+                eprintln!(
+                    "registry-check status=unavailable group=BootItemInventory reason=WriteError"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        if br.blocking_violations() > 0 {
+            if let Some(first) = br.first_blocking() {
+                eprintln!("registry-check status=failed {first}");
+            }
+            return ExitCode::from(1);
+        }
+        if br.open_misplaced_items > 0 && !allow_open_boot_items {
+            if let Some(first) = br.first_finding() {
+                eprintln!("registry-check status=failed {first}");
+            }
+            return ExitCode::from(1);
+        }
+        println!(
+            "registry-check status={} group=BootItemInventory tree_clean={} files={} items={} entries={} permitted_mech={} permitted_test={} open_misplaced={} unclassified=0 stale=0 invalid=0",
+            if br.tree_is_clean() {
+                "passed"
+            } else {
+                "open_findings"
+            },
+            br.tree_is_clean(),
+            br.files_scanned,
+            br.items_observed,
+            br.inventory_entries,
+            br.permitted_mechanism_items,
+            br.permitted_boot_test_items,
+            br.open_misplaced_items
+        );
+        return ExitCode::SUCCESS;
+    }
+
     // Standalone GOV.02 G1 placement & expanded-code check mode when no G0 edges/sites args are supplied.
     if let Some(ref p_path) = placement_targets_path
         && edges_path.is_none()
         && sites_path.is_none()
         && targets_path.is_none()
     {
-        let report = match evaluate_placement(p_path) {
+        let (report, boot_report) = match evaluate_placement(p_path) {
             Ok(r) => r,
             Err(code) => return code,
         };
+        if let Some(ref br) = boot_report {
+            if br.blocking_violations() > 0 {
+                if let Some(first) = br.first_blocking() {
+                    eprintln!("registry-check status=failed {first}");
+                }
+                return ExitCode::from(1);
+            }
+            if !placement_inventory_only && !allow_open_boot_items && br.open_misplaced_items > 0 {
+                if let Some(first) = br.first_finding() {
+                    eprintln!("registry-check status=failed {first}");
+                }
+                return ExitCode::from(1);
+            }
+        }
         if placement_inventory_only {
             println!(
                 "registry-check status=inventory group=Placement targets={} files={} edges={} authorized_mods={} misplaced_service={} misplaced_graft={} misplaced_lab={} violations={}",
@@ -1134,6 +1321,19 @@ fn run() -> ExitCode {
         if let Some(first) = report.first_finding() {
             eprintln!("registry-check status=failed {first}");
             return ExitCode::from(1);
+        }
+        if let Some(ref br) = boot_report
+            && br.open_misplaced_items > 0
+        {
+            println!(
+                "registry-check status=open_findings group=Placement targets={} files={} edges={} authorized_mods={} misplaced_service=0 misplaced_graft=0 misplaced_lab=0 violations=0 boot_tree_clean=false boot_open_misplaced={}",
+                report.targets_scanned,
+                report.files_scanned,
+                report.edges_observed,
+                report.authorized_mechanism_modules,
+                br.open_misplaced_items
+            );
+            return ExitCode::SUCCESS;
         }
         println!(
             "registry-check status=passed group=Placement targets={} files={} edges={} authorized_mods={} misplaced_service=0 misplaced_graft=0 misplaced_lab=0 violations=0",
@@ -1324,10 +1524,27 @@ fn run() -> ExitCode {
     match check_registry_texts(&texts, &sites, &edges) {
         Ok(report) => {
             if let Some(ref p_path) = placement_targets_path {
-                let p_report = match evaluate_placement(p_path) {
+                let (p_report, boot_report) = match evaluate_placement(p_path) {
                     Ok(r) => r,
                     Err(code) => return code,
                 };
+                if let Some(ref br) = boot_report {
+                    if br.blocking_violations() > 0 {
+                        if let Some(first) = br.first_blocking() {
+                            eprintln!("registry-check status=failed {first}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    if !placement_inventory_only
+                        && !allow_open_boot_items
+                        && br.open_misplaced_items > 0
+                    {
+                        if let Some(first) = br.first_finding() {
+                            eprintln!("registry-check status=failed {first}");
+                        }
+                        return ExitCode::from(1);
+                    }
+                }
                 if !placement_inventory_only && let Some(first) = p_report.first_finding() {
                     eprintln!("registry-check status=failed {first}");
                     return ExitCode::from(1);

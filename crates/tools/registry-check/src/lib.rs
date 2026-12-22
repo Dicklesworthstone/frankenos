@@ -1,6 +1,7 @@
 //! GOV.02 checks on normalized rows, before any gate can use them as evidence.
 #![forbid(unsafe_code)]
 
+pub mod boot_inventory;
 pub mod json;
 pub mod placement;
 pub mod registries;

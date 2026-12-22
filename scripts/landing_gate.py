@@ -86,7 +86,7 @@ TARGETS = {
     "services": ("lab/fos-seam-hosted/tests/services.rs", 11, "Hosted+Simulated"),
     "Evidence": ("lab/fos-seam/src/lib.rs", 7, "CompileFail"),
     "Hosted": ("lab/fos-seam-hosted/src/lib.rs", 4, "CompileFail"),
-    "registry-check": ("tools/registry-check/src/tests.rs", 28, "Static"),
+    "registry-check": ("tools/registry-check/src/tests.rs", 29, "Static"),
     "gov02_e2e": ("tools/registry-check/tests/gov02_e2e.rs", 1, "Static"),
     "graft": ("tools/registry-check/tests/graft.rs", 4, "Hosted"),
 }
@@ -1606,6 +1606,7 @@ CASES = {
         "tests::gov02_tests::sta01_perf_ledger_accepts_hosted_pl_effect_and_rejects_promotion_or_missing_barriers",
         "tests::gov02_tests::gov02_g1_invariants_appendix_c_derivation_seeded_liveness_and_missing_gate_controls",
         "tests::gov02_tests::gov05_g1_script_reachability_and_dispositions_enforces_imports_comments_orphans_and_overdue",
+        "tests::gov02_tests::fos_gmu0o_3_1_boot_item_inventory_live_and_seeded_controls",
     ],
 }
 

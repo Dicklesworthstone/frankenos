@@ -3354,12 +3354,293 @@ reason = "Scheduled weekly."
         }
         let mut live_rs = BTreeMap::new();
         walk_rs(&root, &root.join("crates"), &mut live_rs);
-        let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-21")
+        let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-22")
             .expect("live workspace script dispositions must pass");
-        assert_eq!(rep.total, 158);
+        assert_eq!(rep.total, 160);
         assert_eq!(rep.gated, 122);
-        assert_eq!(rep.scheduled, 28);
+        assert_eq!(rep.scheduled, 30);
         assert_eq!(rep.superseded, 8);
         assert!(rep.overdue_scheduled.is_empty());
+    }
+
+    #[test]
+    fn fos_gmu0o_3_1_boot_item_inventory_live_and_seeded_controls() {
+        use crate::boot_inventory::{
+            BootItemFindingKind, BootItemInventory, check_fos_boot_items,
+        };
+        use crate::placement::SourceFileUnit;
+
+        // 1. Live workspace registries/fos_boot_item_inventory.toml reconciles every
+        //    non-test item in crates/frame/fos-boot/src/ with zero unclassified/stale/invalid
+        //    entries while explicitly surfacing open misplaced ext4 (ffsd) and TCP/HTTP (netd)
+        //    findings without calling the tree clean.
+        let root = repo_root();
+        let inv_raw = fs::read_to_string(root.join("registries/fos_boot_item_inventory.toml"))
+            .expect("read registries/fos_boot_item_inventory.toml");
+        let live_inv = BootItemInventory::parse_toml(&inv_raw)
+            .expect("parse live fos_boot_item_inventory.toml");
+
+        fn collect_boot_units(base: &Path, src_root: &Path, dir: &Path, out: &mut Vec<SourceFileUnit>) {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .expect("read fos-boot src dir")
+                .map(|e| e.expect("entry").path())
+                .collect();
+            entries.sort();
+            for p in entries {
+                if p.is_dir() {
+                    collect_boot_units(base, src_root, &p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let rel_path = p
+                        .strip_prefix(base)
+                        .unwrap()
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let mut parts: Vec<String> = p
+                        .strip_prefix(src_root)
+                        .unwrap()
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    if let Some(last) = parts.last_mut()
+                        && let Some(stem) = last.strip_suffix(".rs")
+                    {
+                        *last = stem.to_owned();
+                    }
+                    if matches!(
+                        parts.last().map(String::as_str),
+                        Some("mod" | "lib" | "main")
+                    ) {
+                        parts.pop();
+                    }
+                    let module_path = if parts.is_empty() {
+                        "crate".to_owned()
+                    } else {
+                        format!("crate::{}", parts.join("::"))
+                    };
+                    out.push(SourceFileUnit {
+                        rel_path,
+                        module_path,
+                        source: fs::read_to_string(&p).expect("read boot rs"),
+                    });
+                }
+            }
+        }
+
+        let boot_src = root.join("crates/frame/fos-boot/src");
+        let mut live_files = Vec::new();
+        collect_boot_units(&root, &boot_src, &boot_src, &mut live_files);
+        let live_triples = vec![
+            "x86_64-unknown-uefi".to_owned(),
+            "aarch64-unknown-uefi".to_owned(),
+        ];
+        let live_rep = check_fos_boot_items(&live_files, &live_inv, &live_triples);
+        assert_eq!(
+            live_rep.unclassified_items, 0,
+            "unexpected unclassified items: {:?}",
+            live_rep
+                .findings
+                .iter()
+                .filter(|f| f.kind == BootItemFindingKind::UnclassifiedItem)
+                .take(10)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            live_rep.stale_entries, 0,
+            "unexpected stale entries: {:?}",
+            live_rep
+                .findings
+                .iter()
+                .filter(|f| f.kind == BootItemFindingKind::StaleInventoryEntry)
+                .take(10)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(live_rep.invalid_entries, 0);
+        assert_eq!(live_rep.blocking_violations(), 0);
+        assert!(live_rep.gate_usable());
+        assert!(
+            !live_rep.tree_is_clean(),
+            "tree must not be called clean while misplaced service items remain in fos-boot"
+        );
+        assert!(live_rep.permitted_mechanism_items > 0);
+        assert!(live_rep.open_misplaced_items > 0);
+        assert!(
+            live_rep.open_findings_by_owner.get("ffsd").copied().unwrap_or(0) > 0,
+            "inventory must report in-file ext4 items owned by ffsd"
+        );
+        assert!(
+            live_rep.open_findings_by_owner.get("netd").copied().unwrap_or(0) > 0,
+            "inventory must report in-file TCP/HTTP items owned by netd"
+        );
+        assert!(
+            live_rep.findings.iter().any(|f| {
+                f.kind == BootItemFindingKind::MisplacedOpenItem
+                    && f.owner == "ffsd"
+                    && f.name == "EXT4_BLOCK_BYTES"
+                    && f.removal_bead.as_deref() == Some("fos-gmu0o.3.5")
+            }),
+            "missing ffsd ext4 open finding"
+        );
+        assert!(
+            live_rep.findings.iter().any(|f| {
+                f.kind == BootItemFindingKind::MisplacedOpenItem
+                    && f.owner == "netd"
+                    && f.name == "tcp_echo_on_nic"
+                    && f.removal_bead.as_deref() == Some("fos-gmu0o.3.6")
+            }),
+            "missing netd TCP open finding"
+        );
+        assert!(
+            live_rep.findings.iter().any(|f| {
+                f.kind == BootItemFindingKind::MisplacedOpenItem
+                    && f.owner == "netd"
+                    && f.name == "http_get_on_nic"
+                    && f.removal_bead.as_deref() == Some("fos-gmu0o.3.6")
+            }),
+            "missing netd HTTP open finding"
+        );
+        // Permitted kernel mechanism items are never emitted as findings.
+        assert!(
+            !live_rep
+                .findings
+                .iter()
+                .any(|f| f.name == "run_bsp_smp_sched" || f.name == "ap_smp_sched_worker")
+        );
+
+        // 2. Seeded controls on synthetic fos-boot files.
+        let base_toml = r#"
+[meta]
+schema = "fos.boot.item_inventory.v1"
+package = "fos-boot"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot.rs"
+module = "crate::boot"
+kind = "fn"
+name = "handoff_entry"
+class = "kernel_mechanism"
+owner = "fos-boot"
+status = "permitted"
+
+[[item]]
+file = "crates/frame/fos-boot/src/boot.rs"
+module = "crate::boot"
+kind = "fn"
+name = "legacy_http_get"
+class = "service_policy_or_protocol"
+owner = "netd"
+status = "open"
+removal_bead = "fos-gmu0o.3.6"
+"#;
+        let base_inv = BootItemInventory::parse_toml(base_toml).expect("parse base");
+        let base_src = r#"
+pub fn handoff_entry() {}
+pub fn legacy_http_get() {}
+#[cfg(test)]
+mod tests {
+    fn unit_helper_ignored() {}
+}
+"#;
+        let clean_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: base_src.to_owned(),
+        }];
+        let base_rep = check_fos_boot_items(&clean_unit, &base_inv, &live_triples);
+        assert_eq!(base_rep.blocking_violations(), 0);
+        assert_eq!(base_rep.permitted_mechanism_items, 1);
+        assert_eq!(base_rep.open_misplaced_items, 1);
+        assert!(!base_rep.tree_is_clean());
+        assert!(!base_rep.findings.iter().any(|f| f.name == "handoff_entry"));
+
+        // 2a. Policy function pasted under a new innocent name -> caught with suspected owner.
+        let pasted_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!(
+                "{base_src}\nfn totally_innocent_helper_v9() {{ let _ = http_get_l2(); }}\n"
+            ),
+        }];
+        let pasted_rep = check_fos_boot_items(&pasted_unit, &base_inv, &live_triples);
+        assert_eq!(pasted_rep.unclassified_items, 1);
+        assert!(!pasted_rep.gate_usable());
+        assert!(pasted_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.name == "totally_innocent_helper_v9"
+                && f.owner == "netd"
+        }));
+
+        // 2b. Policy function pasted through a macro (both literal body and metavar invocation).
+        let macro_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!(
+                "{base_src}\nmacro_rules! smuggle_ext4 {{ () => {{ fn pasted_ext4_reader() {{}} }}; }}\nmacro_rules! emit_srv {{ ($n:ident) => {{ fn $n() {{}} }}; }}\nemit_srv!(sneaky_tcp_router);\n"
+            ),
+        }];
+        let macro_rep = check_fos_boot_items(&macro_unit, &base_inv, &live_triples);
+        assert!(macro_rep.unclassified_items >= 3);
+        assert!(macro_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.name == "pasted_ext4_reader"
+                && f.via_macro
+                && f.owner == "ffsd"
+        }));
+        assert!(macro_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.name == "emit_srv!sneaky_tcp_router"
+                && f.via_macro
+                && f.owner == "netd"
+        }));
+
+        // 2c. Policy function hidden behind a target #[cfg(...)] gate.
+        let cfg_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!(
+                "{base_src}\n#[cfg(all(target_arch = \"aarch64\", target_os = \"uefi\"))]\nfn hidden_arm_policy_gate() {{ let _ = ext4_mount(); }}\n"
+            ),
+        }];
+        let cfg_rep = check_fos_boot_items(&cfg_unit, &base_inv, &live_triples);
+        assert_eq!(cfg_rep.unclassified_items, 1);
+        assert!(cfg_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem
+                && f.name == "hidden_arm_policy_gate"
+                && f.cfg_gate.as_deref().is_some_and(|c| c.contains("aarch64"))
+                && f.owner == "ffsd"
+        }));
+
+        // 2d. Unclassified arbitrary new constant.
+        let unclass_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: format!("{base_src}\nconst UNREVIEWED_BOOT_MAGIC: u64 = 42;\n"),
+        }];
+        let unclass_rep = check_fos_boot_items(&unclass_unit, &base_inv, &live_triples);
+        assert_eq!(unclass_rep.unclassified_items, 1);
+        assert!(unclass_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::UnclassifiedItem && f.name == "UNREVIEWED_BOOT_MAGIC"
+        }));
+
+        // 2e. Removing a listed item without updating the table fails as StaleInventoryEntry.
+        let stale_unit = vec![SourceFileUnit {
+            rel_path: "crates/frame/fos-boot/src/boot.rs".to_owned(),
+            module_path: "crate::boot".to_owned(),
+            source: "pub fn handoff_entry() {}\n".to_owned(),
+        }];
+        let stale_rep = check_fos_boot_items(&stale_unit, &base_inv, &live_triples);
+        assert_eq!(stale_rep.stale_entries, 1);
+        assert!(!stale_rep.gate_usable());
+        assert!(stale_rep.findings.iter().any(|f| {
+            f.kind == BootItemFindingKind::StaleInventoryEntry && f.name == "legacy_http_get"
+        }));
+
+        // 2f. Marking a service_policy_or_protocol item `permitted` fails as InvalidInventoryEntry.
+        let bad_toml = base_toml.replace("status = \"open\"", "status = \"permitted\"");
+        let bad_inv = BootItemInventory::parse_toml(&bad_toml).expect("parse bad status");
+        let bad_rep = check_fos_boot_items(&clean_unit, &bad_inv, &live_triples);
+        assert!(bad_rep.invalid_entries >= 1);
+        assert!(!bad_rep.gate_usable());
     }
 }

@@ -369,6 +369,8 @@ def run_inventory_rows(
     *,
     require_expanded: bool = False,
     source_commit_override: str | None = None,
+    boot_inventory_path: Path | None = None,
+    allow_open_boot_items: bool = False,
 ) -> tuple[int, dict, str]:
     if not binary.is_file():
         return (
@@ -402,10 +404,18 @@ def run_inventory_rows(
         tmp = Path(td)
         tsv_path = tmp / "placement_targets.tsv"
         json_out = tmp / "placement_report.json"
+        boot_json_out = tmp / "boot_item_inventory_report.json"
         tsv_lines = ["\t".join(r) for r in rows]
         tsv_text = "\n".join(tsv_lines) + "\n"
         tsv_path.write_text(tsv_text, encoding="utf-8")
         profile_tsv_sha = hashlib.sha256(tsv_text.encode("utf-8")).hexdigest()
+
+        has_fos_boot = any(r[0] == "fos-boot" for r in rows)
+        effective_boot_inv: Path | None = boot_inventory_path
+        if effective_boot_inv is None and has_fos_boot:
+            cand = root / "registries" / "fos_boot_item_inventory.toml"
+            if cand.is_file():
+                effective_boot_inv = cand
 
         cmd = [
             str(binary),
@@ -420,8 +430,19 @@ def run_inventory_rows(
             cmd.extend(["--placement-manifest", str(manifest_path)])
         if inventory_only:
             cmd.append("--placement-inventory-only")
+        if effective_boot_inv is not None:
+            cmd.extend(
+                [
+                    "--boot-item-inventory",
+                    str(effective_boot_inv),
+                    "--boot-inventory-json",
+                    str(boot_json_out),
+                ]
+            )
+            if allow_open_boot_items:
+                cmd.append("--allow-open-boot-items")
 
-        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120, check=False)
         combined = (proc.stdout + proc.stderr).strip()
         if not json_out.is_file():
             if proc.returncode == 1:
@@ -436,6 +457,11 @@ def run_inventory_rows(
                 combined,
             )
         report = json.loads(json_out.read_text(encoding="utf-8"))
+        boot_item_report = (
+            json.loads(boot_json_out.read_text(encoding="utf-8"))
+            if boot_json_out.is_file()
+            else None
+        )
 
         # Compute per-module reachability matrix grouped by (package, embedding, target_triple)
         by_profile: dict[str, dict] = {}
@@ -466,9 +492,35 @@ def run_inventory_rows(
             else:
                 bucket["violating_edges"].append(entry)
 
+        boot_blocking = (
+            boot_item_report.get("blocking_violations", 0)
+            if isinstance(boot_item_report, dict)
+            else 0
+        )
+        boot_tree_clean = (
+            boot_item_report.get("tree_is_clean", True)
+            if isinstance(boot_item_report, dict)
+            else True
+        )
+        effective_verdict = (
+            "failed"
+            if (report["status"] != "passed" or boot_blocking > 0 or not boot_tree_clean)
+            else "passed"
+        )
+        if boot_blocking > 0:
+            effective_status = "failed"
+        elif inventory_only:
+            effective_status = "inventory"
+        elif report["status"] != "passed":
+            effective_status = report["status"]
+        elif not boot_tree_clean:
+            effective_status = "open_findings" if allow_open_boot_items else "failed"
+        else:
+            effective_status = "passed"
+
         envelope = {
-            "status": "inventory" if inventory_only else report["status"],
-            "checker_verdict": report["status"],
+            "status": effective_status,
+            "checker_verdict": effective_verdict,
             "profile": profile,
             "source_commit": source_commit_override or git_tree_digest(root),
             "checker_sha256": sha256_file(binary),
@@ -490,11 +542,14 @@ def run_inventory_rows(
             "closures": closures,
             "reachability_by_target": by_profile,
             "findings": report["findings"],
+            "boot_item_inventory": boot_item_report,
             "repro_cmd": (
                 f"python3 -IB scripts/gov02_placement_inventory.py --bin {binary} "
                 f"--profile {profile}"
                 + (" --require-expanded" if require_expanded else "")
                 + (" --inventory-only" if inventory_only else "")
+                + (f" --boot-item-inventory {boot_inventory_path}" if boot_inventory_path else "")
+                + (" --allow-open-boot-items" if allow_open_boot_items else "")
             ),
         }
         return proc.returncode, envelope, combined
@@ -509,6 +564,8 @@ def run_inventory(
     *,
     expanded_tsv: Path | None = None,
     require_expanded: bool = False,
+    boot_inventory_path: Path | None = None,
+    allow_open_boot_items: bool = False,
 ) -> tuple[int, dict, str]:
     rows, closures = collect_workspace_placement_rows(root, profile)
     missing_manifests = [
@@ -551,6 +608,8 @@ def run_inventory(
         manifest_path,
         inventory_only,
         require_expanded=require_expanded,
+        boot_inventory_path=boot_inventory_path,
+        allow_open_boot_items=allow_open_boot_items,
     )
 
 
@@ -565,6 +624,8 @@ def main() -> int:
     parser.add_argument("--expanded-tsv", type=Path, default=None)
     parser.add_argument("--require-expanded", action="store_true")
     parser.add_argument("--inventory-only", action="store_true")
+    parser.add_argument("--boot-item-inventory", type=Path, default=None)
+    parser.add_argument("--allow-open-boot-items", action="store_true")
     parser.add_argument("--json", dest="json_out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -577,6 +638,8 @@ def main() -> int:
             args.inventory_only,
             expanded_tsv=args.expanded_tsv.resolve() if args.expanded_tsv else None,
             require_expanded=args.require_expanded,
+            boot_inventory_path=args.boot_item_inventory.resolve() if args.boot_item_inventory else None,
+            allow_open_boot_items=args.allow_open_boot_items,
         )
     except Exception as exc:  # noqa: BLE001
         print(
@@ -608,6 +671,28 @@ def main() -> int:
         "misplaced_lab_modules": envelope.get("misplaced_lab_modules"),
         "violations_count": envelope.get("violations_count"),
         "first_prohibited_edge": envelope.get("first_prohibited_edge"),
+        "boot_item_inventory": (
+            {
+                "status": bi.get("status"),
+                "tree_is_clean": bi.get("tree_is_clean"),
+                "gate_usable": bi.get("gate_usable"),
+                "target_triples": bi.get("target_triples"),
+                "files_scanned": bi.get("files_scanned"),
+                "items_observed": bi.get("items_observed"),
+                "inventory_entries": bi.get("inventory_entries"),
+                "permitted_mechanism_items": bi.get("permitted_mechanism_items"),
+                "permitted_boot_test_items": bi.get("permitted_boot_test_items"),
+                "open_misplaced_items": bi.get("open_misplaced_items"),
+                "unclassified_items": bi.get("unclassified_items"),
+                "stale_entries": bi.get("stale_entries"),
+                "invalid_entries": bi.get("invalid_entries"),
+                "blocking_violations": bi.get("blocking_violations"),
+                "open_findings_by_owner": bi.get("open_findings_by_owner"),
+                "first_divergence": bi.get("first_divergence"),
+            }
+            if isinstance((bi := envelope.get("boot_item_inventory")), dict)
+            else None
+        ),
         "diagnostic": diag,
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
