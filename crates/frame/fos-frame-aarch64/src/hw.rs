@@ -889,6 +889,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     let _canary_draw = seed.next_u64();
     let sources = seed.provenance().source_count();
     let mut boot_seed = Some(seed.derive_purpose_seed(b"frame.nucleus.csprng.v1"));
+    keep_key_seed(seed.derive_purpose_seed(b"frame.el0.pointer_keys.v1"));
     seed.zeroize();
 
     if !cfg.loader_scratch.retired(cfg.frames) {
@@ -1676,6 +1677,11 @@ fn enter_el0(
     if watched {
         set_watches(thread.watch());
     }
+    // Always all of them, whoever ran here last: what an interrupted entry
+    // left in the registers does not count.
+    if signs_here() {
+        set_keys(thread.keys());
+    }
     // SAFETY: Only a plan `Arm64UserContext::validate` accepted (a linked or
     // loaded entry, a sealed gateway resume, or a tick's) reaches ERET, or the
     // probe's, whose SPSR_EL1 makes ERET stay at EL1 and run nothing.
@@ -1870,7 +1876,7 @@ impl LoadedRun {
             }
         };
         self.image = Some(image);
-        self.thread = crate::vectors::ThreadState::FRESH;
+        self.thread = crate::vectors::ThreadState::fresh(fresh_keys());
         self.enter(&image, plan, regs)
     }
 
@@ -2223,10 +2229,23 @@ mod user_stubs {
         "ldr x2, [x1]",
         "cmp x2, x30",
         "b.ne 4f",
+        // What the task's keys make of X30 and TPIDR_EL0 (`fos-vggb`). Each
+        // key signs the address with the last result, and the generic key takes
+        // that into the next one. X29 has bit 0 set where there are no keys.
+        "tbnz x29, #0, 8f",
+        "mov x1, x30",
+        ".irp sign,0xdac10022,0xdac10422,0xdac10822,0xdac10c22", // PACIA, PACIB, PACDA and PACDB X2, X1
+        "mrs x2, tpidr_el0",
+        ".inst \\sign",
+        ".inst 0x9ac13041", // PACGA X1, X2, X1
+        ".endr",
+        "cmp x1, x29",
+        "b.ne 7f",
+        "8: mrs x1, tpidr_el0",
         "ldr x2, [x1, #{other_watched}]",
         "ldr x2, [x2]", // the other task's watched word
         "mov x1, x0",
-        ".irp r,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29",
+        ".irp r,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28",
         "add x1, x1, #{step}, lsl #12",
         "cmp \\r, x1",
         "b.ne 5f",
@@ -2245,7 +2264,7 @@ mod user_stubs {
         "cmp x2, x1",
         "b.ne 6f",
         ".endr",
-        ".irp r,x0,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,x29,sp",
+        ".irp r,x0,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,x16,x17,x18,x19,x20,x21,x22,x23,x24,x25,x26,x27,x28,sp",
         "add \\r, \\r, #1",
         ".endr",
         "mov x2, #1",
@@ -2258,6 +2277,7 @@ mod user_stubs {
         "4: brk #{thread_pointer}",
         "5: brk #{integer}",
         "6: brk #{vector}",
+        "7: brk #{keys}", // X1 says what they make
         ".balign {task_words}, 0",
         ".global fos_el0_task_words",
         "fos_el0_task_words:",
@@ -2279,6 +2299,7 @@ mod user_stubs {
         thread_pointer = const TaskLoss::ThreadPointer as u32,
         integer = const TaskLoss::Integer as u32,
         vector = const TaskLoss::Vector as u32,
+        keys = const TaskLoss::Keys as u32,
         tick = const crate::vectors::TICK_SYNDROME,
         refused = const crate::vectors::REFUSED_RETURN,
         close_offset = const fos_frame_api::trap::HANDLE_CLOSE_OFFSET,
@@ -3838,7 +3859,7 @@ impl LoadedRun {
     }
 }
 
-use crate::vectors::TaskState;
+use crate::vectors::{KeyReport, PointerKeys, TaskState};
 use fos_frame_api::mmu::{
     PROBE_NEW, PROBE_OLD, ProbeCpu, ProbeGate, ProbeOwner, ProbePage, TaskLoss, TaskTurn,
 };
@@ -4031,6 +4052,7 @@ fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
     {
         pl011_write_str(line.as_str());
     }
+    emit_key_probe(cfg, &mut side, report.tasks.passed());
 }
 
 /// One of the two tasks, and whether a processor has it.
@@ -4080,36 +4102,79 @@ const TASK_TURNS: u32 = 12;
 /// registers all come from `state` and go back there, for the processor that
 /// has it next.
 fn run_task(turn: TaskTurn, task: usize, state: &mut TaskState) -> Option<TaskLoss> {
-    let words = &raw const fos_el0_task_words as u64 - &raw const fos_el0_tasks as u64;
-    let mut ticks = EL0_TICK.load(Ordering::Acquire) / 8;
-    if words != TaskState::WORDS || ticks == 0 {
+    let Some(ticks) = task_ticks() else {
         return Some(TaskLoss::Trap);
-    }
+    };
     if turn.first() {
         state.reset(task);
+        if !sign_task(task, state, ticks) {
+            return Some(TaskLoss::Keys);
+        }
     }
     if let Some(loss) = turn.damage() {
         state.damage(task, loss);
     }
+    task_rounds(task, state, ticks)
+        .or_else(|| watch_is_lost(task, state).then_some(TaskLoss::Watchpoint))
+}
+
+/// How long a task's first turn is, if its page is as `TaskState` says.
+fn task_ticks() -> Option<u64> {
+    let words = &raw const fos_el0_task_words as u64 - &raw const fos_el0_tasks as u64;
+    let ticks = EL0_TICK.load(Ordering::Acquire) / 8;
+    (words == TaskState::WORDS && ticks != 0).then_some(ticks)
+}
+
+/// One turn of a task at EL0, which the timer ends after `ticks`.
+fn task_turn(state: &mut TaskState, ticks: u64) -> Option<UserTrap> {
+    let plan = state.plan()?;
+    set_tick(Some(ticks));
+    let trap = finish_el0_tick(enter_el0(plan, state.regs, &mut state.thread));
+    set_tick(None);
+    Some(trap)
+}
+
+/// Run `task` until it has checked its registers as this processor has them,
+/// and return what it had lost.
+fn task_rounds(task: usize, state: &mut TaskState, mut ticks: u64) -> Option<TaskLoss> {
     let start = state.count();
     for _ in 0..TASK_TURNS {
-        let Some(plan) = state.plan() else {
+        let Some(trap) = task_turn(state, ticks) else {
             return Some(TaskLoss::Trap);
         };
-        set_tick(Some(ticks));
-        let trap = finish_el0_tick(enter_el0(plan, state.regs, &mut state.thread));
-        set_tick(None);
         if let Some(loss) = state.after(task, &trap) {
             return Some(loss);
         }
-        // The second round began here, so it checked every register as this
-        // processor has it.
+        // The second round began here.
         if state.count().wrapping_sub(start) >= 2 {
-            return watch_is_lost(task, state).then_some(TaskLoss::Watchpoint);
+            return None;
         }
         ticks = ticks.saturating_mul(2);
     }
     Some(TaskLoss::Stalled)
+}
+
+/// Have `task` say what its keys make, which it checks from then on. Nothing
+/// to do on a processor without keys.
+fn sign_task(task: usize, state: &mut TaskState, mut ticks: u64) -> bool {
+    if !signs_here() {
+        return true;
+    }
+    state.unsign();
+    for _ in 0..TASK_TURNS {
+        let Some(trap) = task_turn(state, ticks) else {
+            return false;
+        };
+        if state.sign(&trap) {
+            return true;
+        }
+        // Only the end of its turn lets the task try again.
+        if state.after(task, &trap).is_some() {
+            return false;
+        }
+        ticks = ticks.saturating_mul(2);
+    }
+    false
 }
 
 /// Whether `task` can read its watched word here without being stopped.
@@ -4149,7 +4214,7 @@ fn set_watches(watch: &DebugRegs) {
 
 /// Leave EL0 nothing of what ran on this processor before: no word in
 /// TPIDRRO_EL0, and no breakpoint or watchpoint. Then let the ones that
-/// `set_watches` installs trap.
+/// `set_watches` installs trap, and the keys that `set_keys` installs sign.
 #[allow(unsafe_code)]
 fn prepare_el0() {
     // SAFETY: At EL1. ID_AA64DFR0_EL1 says how many breakpoints and watchpoints
@@ -4182,6 +4247,7 @@ fn prepare_el0() {
             options(nomem, nostack),
         );
     }
+    prepare_keys();
 }
 
 /// Give a secondary what the boot processor has before it enters EL0
@@ -4260,4 +4326,150 @@ fn emit_return_probe(cfg: &HandoffConfig<'_>) {
     {
         pl011_write_str(line.as_str());
     }
+}
+
+/// What the keys of this boot's programs are drawn from, and how many
+/// programs have theirs (`fos-vggb`).
+static KEY_SEED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static KEY_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Keep the seed of the programs' keys, before the first program.
+fn keep_key_seed(mut seed: [u8; 32]) {
+    let (words, _) = seed.as_chunks::<8>();
+    for (kept, word) in KEY_SEED.iter().zip(words) {
+        kept.store(u64::from_le_bytes(*word), Ordering::Release);
+    }
+    crate::entropy::scrub_transfer_buffer(&mut seed);
+}
+
+/// Keys that no program had on this boot, for one that starts or replaces
+/// another.
+fn fresh_keys() -> PointerKeys {
+    let seed = [0, 1, 2, 3].map(|n: usize| KEY_SEED[n].load(Ordering::Acquire));
+    PointerKeys::draw(&seed, KEY_DRAWS.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Have this processor sign EL0's pointers when EL0 asks for it, if it can.
+/// The kernel itself is compiled without the instructions that do.
+#[allow(unsafe_code)]
+fn prepare_keys() {
+    let (isar1, isar2, control): (u64, u64, u64);
+    // SAFETY: Reads of ID registers and SCTLR_EL1 at EL1. A processor without
+    // ID_AA64ISAR2_EL1, S3_0_C0_C6_2, reads it as zero.
+    unsafe {
+        asm!(
+            "mrs {}, id_aa64isar1_el1", "mrs {}, s3_0_c0_c6_2", "mrs {}, sctlr_el1",
+            out(reg) isar1, out(reg) isar2, out(reg) control,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let control = if crate::vectors::signs_pointers(isar1, isar2) {
+        control | crate::vectors::SIGN_ADDRESSES
+    } else {
+        control & !crate::vectors::SIGN_ADDRESSES
+    };
+    // SAFETY: Only the four bits that let the signing instructions work are
+    // other than they were. No code at EL1 has such an instruction, and the
+    // firmware does not run again.
+    unsafe {
+        asm!("msr sctlr_el1, {}", "isb", in(reg) control,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Whether this processor signs EL0's pointers (`prepare_keys`).
+#[allow(unsafe_code)]
+fn signs_here() -> bool {
+    let control: u64;
+    // SAFETY: A read of SCTLR_EL1 at EL1.
+    unsafe {
+        asm!("mrs {}, sctlr_el1", out(reg) control, options(nomem, nostack, preserves_flags));
+    }
+    control & crate::vectors::SIGN_ADDRESSES != 0
+}
+
+/// Install all five keys, for the next entry to EL0 on a processor that has
+/// `signs_here`.
+#[allow(unsafe_code)]
+fn set_keys(keys: &PointerKeys) {
+    // SAFETY: Reads the ten words behind a live reference and writes the key
+    // registers, which `signs_here` says exist. No code at EL1 uses them, and
+    // the ERET to EL0 synchronizes them.
+    unsafe {
+        asm!(
+            "ldp {low}, {high}, [{at}]",
+            "msr s3_0_c2_c1_0, {low}", // APIAKeyLo_EL1
+            "msr s3_0_c2_c1_1, {high}",
+            "ldp {low}, {high}, [{at}, #16]",
+            "msr s3_0_c2_c1_2, {low}", // APIBKeyLo_EL1
+            "msr s3_0_c2_c1_3, {high}",
+            "ldp {low}, {high}, [{at}, #32]",
+            "msr s3_0_c2_c2_0, {low}", // APDAKeyLo_EL1
+            "msr s3_0_c2_c2_1, {high}",
+            "ldp {low}, {high}, [{at}, #48]",
+            "msr s3_0_c2_c2_2, {low}", // APDBKeyLo_EL1
+            "msr s3_0_c2_c2_3, {high}",
+            "ldp {low}, {high}, [{at}, #64]",
+            "msr s3_0_c2_c3_0, {low}", // APGAKeyLo_EL1
+            "msr s3_0_c2_c3_1, {high}",
+            at = in(reg) keys.words().as_ptr(),
+            low = out(reg) _,
+            high = out(reg) _,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
+
+/// `FRM.08` (`fos-vggb`): whether a task has all its keys and no other after
+/// the installation of another's was cut short, on one `FOS_TRAP:keys` line.
+/// The page of the tasks is free, and only this processor uses it.
+#[inline(never)]
+fn emit_key_probe(cfg: &HandoffConfig<'_>, side: &mut ProbeSide, free: bool) {
+    let mut report = KeyReport::new(signs_here());
+    if signs_here() && free && side.map(ProbePage::Tasks) {
+        let [first, second] = &PROBE_TASKS;
+        first.with(|first| second.with(|second| probe_keys([first, second], &mut report)));
+        if !side.map(ProbePage::Unmapped) {
+            report = KeyReport::new(true);
+        }
+    }
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && writeln!(
+            line,
+            "FOS_TRAP:keys arch=aarch64 attempt={} {report}",
+            cfg.attempt
+        )
+        .is_ok()
+    {
+        pl011_write_str(line.as_str());
+    }
+}
+
+/// Both tasks sign with their keys. Then the installation of one's keys ends
+/// after each number of words, and the other goes on until the timer stops it.
+/// At last one word of a task's keys is not its own, which it has to notice.
+fn probe_keys(mut tasks: [&mut TaskState; 2], report: &mut KeyReport) -> Option<()> {
+    let ticks = task_ticks()?;
+    for (task, state) in tasks.iter_mut().enumerate() {
+        state.reset(task);
+        if !sign_task(task, state, ticks) {
+            return None;
+        }
+    }
+    for cut in 0..=PointerKeys::WORDS {
+        for task in [0, 1] {
+            let other = *tasks[1 - task].thread.keys();
+            set_keys(&other.cut(cut, tasks[task].thread.keys()));
+            report.cut(task_rounds(task, tasks[task], ticks));
+        }
+    }
+    for word in 0..PointerKeys::WORDS {
+        // A check that fails ends the task with its registers half changed.
+        let whole = *tasks[0];
+        tasks[0].change_key(word);
+        report.changed(task_rounds(0, tasks[0], ticks));
+        *tasks[0] = whole;
+    }
+    Some(())
 }

@@ -18,6 +18,9 @@ Exercises:
    - Both ISAs `FOS_TRAP:migrate` on one and on four processors (`fos-zpsb`): two tasks that
      live in registers alone visit every processor and lose nothing. Then the guest gives one
      of them a single kind of the other's registers, kind by kind, and the task has to name it.
+   - `aarch64` `FOS_TRAP:keys` (`fos-vggb`): the installation of one task's pointer keys ends after
+     each number of words, the other task goes on and signs with its own five keys alone. It has
+     to notice every single word that is not its own. A processor without such keys has none.
    - `x86_64` `FOS_TRAP:nmi` (`fos-n1sn`, `fos-yr6x`), with `probe_nmi` in BOOT.CFG: each of two
      processors enters a program and copies from its page while the other sends it NMIs, which
      have to come in at every place where the GS bases, AC or the stack are not the kernel's
@@ -30,7 +33,7 @@ Exercises:
      (`lab-nmi-forget-last`). Without these images their cases do not run, and the exit is 2.
 3. Seeded negative controls over real captured serial logs (failed user isolation, unretired
    user, handle-table leak, insufficient worker switches, a register left behind, a seeded loss
-   not noticed, a return not caught, a place without an NMI, an NMI not taken, a hung component not ended, missing
+   not noticed, a return not caught, a key left behind or not missed, a place without an NMI, an NMI not taken, a hung component not ended, missing
    trap marker, missing EFI exit 2).
 
 Strict Doctrine C5 three-state exit contract:
@@ -81,6 +84,10 @@ NATIVE_CASES: tuple[str, ...] = (
     "fos-zpsb-aarch64-two-tasks-on-one-processor",
     "fos-zpsb-x86-two-tasks-on-four-processors",
     "fos-zpsb-aarch64-two-tasks-on-four-processors",
+    "fos-vggb-aarch64-keys-after-a-cut-installation",
+    "fos-vggb-aarch64-processor-without-keys",
+    "fos-vggb-neg-key-left-behind",
+    "fos-vggb-neg-changed-key-not-noticed",
     "fos-n1sn-x86-nmi-at-every-place",
     "fos-n1sn-x86-kept-ac-detected",
     "fos-n1sn-x86-forgotten-nmi-detected",
@@ -312,6 +319,21 @@ def migrate_divergence(arch: str, attempt: str, serial_text: str, cpus: int) -> 
     return first_difference(want, lines[0]), obs
 
 
+def keys_divergence(attempt: str, serial_text: str, signs: bool) -> tuple[str | None, str | None]:
+    """The first field of the guest's `FOS_TRAP:keys` line that is not what two tasks give that
+    keep their ten key words after a cut at every place and miss each of them, or None, and the
+    line. A processor that does not sign has nothing to count."""
+    lines = [ln.strip() for ln in serial_text.splitlines() if ln.strip().startswith("FOS_TRAP:keys ")]
+    if len(lines) != 1:
+        return f"{len(lines)} FOS_TRAP:keys lines", None
+    cuts, words = (22, 10) if signs else (0, 0)
+    want = (
+        f"FOS_TRAP:keys arch=aarch64 attempt={attempt} signs={int(signs)} cuts={cuts} kept={cuts} "
+        f"changed={words} caught={words} first=none ok"
+    )
+    return first_difference(want, lines[0]), lines[0]
+
+
 def nmi_divergence(attempt: str, serial_text: str, count: int, fault: str = "none") -> tuple[str | None, list[str]]:
     """The first thing in the guest's two `FOS_TRAP:nmi` lines that is not what `count` NMIs to
     each processor and two watchdogs give, or None, and the lines. With a `fault`, the first
@@ -379,6 +401,7 @@ def boot_qemu_capture_serial(
     smp_cpus: int | None = None,
     nmis: int = 0,
     accel: str | None = None,
+    cpu: str | None = None,
 ) -> tuple[int, str, str, str]:
     qemu_bin = shutil.which(lab06.QEMU_BINARIES[arch])
     fw_path = lab06.find_edk2_firmware(arch)
@@ -393,7 +416,7 @@ def boot_qemu_capture_serial(
     img_path = work_dir / f"{attempt}.img"
     lab06.build_lab05_esp_image(img_path, efi_bytes, efi_name_83, cfg_bytes, None, disk_signature=disk_sig)
     img_sha = sha256_file(img_path)
-    cpu = "host" if accel == "kvm" else None
+    cpu = "host" if accel == "kvm" else cpu
     argv = lab06.build_qemu_argv(arch, qemu_bin, fw_path, str(img_path.resolve()), cpu, smp_cpus=smp_cpus)
     if accel is not None:
         argv += NMI_ACCEL[accel]
@@ -730,6 +753,59 @@ def main(argv: list[str] | None = None) -> int:
                         "first_mismatch": None if matched else f"{found}",
                         "status": "passed" if matched else "failed",
                         "elapsed_ms": 0,
+                        "replay_cmd": replay_base,
+                        "tree": tree,
+                    }
+                )
+                step += 1
+
+            # The keys that sign a program's pointers (`fos-vggb`): on four processors, on one
+            # that has none, and the first line again with a key that was not the task's.
+            for case_name, cpu, old, new in (
+                ("fos-vggb-aarch64-keys-after-a-cut-installation", None, "", ""),
+                ("fos-vggb-aarch64-processor-without-keys", "max,pauth=off", "", ""),
+                ("fos-vggb-neg-key-left-behind", None, "kept=22", "kept=21"),
+                ("fos-vggb-neg-changed-key-not-noticed", None, "caught=10", "caught=9"),
+            ):
+                t0 = time.monotonic()
+                att, serial = four["aarch64"]
+                cpus, trace = 4, "ok"
+                if cpu is not None:
+                    att, cpus = f"frm08-cpu-{secrets.token_hex(3)}", 1
+                    rc, serial, _, _ = boot_qemu_capture_serial(
+                        work_dir, "aarch64", args.arm_efi, att, timeout_sec=args.timeout, cpu=cpu
+                    )
+                    # The tasks move and the boot goes on as ever.
+                    lost, _ = migrate_divergence("aarch64", att, serial, cpus)
+                    fine, why, _ = validate_trap_user_trace("aarch64", att, serial)
+                    trace = "ok" if fine and rc == 0 and lost is None else f"rc={rc} {why} {lost}"
+                judged = "\n".join(
+                    ln.replace(f" {old} ", f" {new} ", 1) if old and ln.startswith("FOS_TRAP:keys ") else ln
+                    for ln in serial.split("\n")
+                )
+                found, line = keys_divergence(att, judged, signs=cpu is None)
+                if found is None and trace != "ok":
+                    found = trace
+                want = f"{new} instead of {old}" if old else None
+                rows.append(
+                    {
+                        "run": run_id,
+                        "attempt": att,
+                        "case": case_name,
+                        "unit": "fos-vggb",
+                        "step": step,
+                        "embedding": "Static" if old else "Native",
+                        "isa": "aarch64",
+                        "cpu_feature_mask": f"seeded-fault:{new}" if old else cpu or "default-qemu-profile",
+                        "granule": 4096,
+                        "boot_id": att,
+                        "fixture_digest": sha256_bytes(judged.encode("utf-8")),
+                        "efi_sha256": sha256_file(args.arm_efi),
+                        "expected": {"cpus": cpus, "divergence": want},
+                        "observed": {"divergence": found, "line": line},
+                        "first_mismatch": None if found == want else f"{found}",
+                        "status": "passed" if found == want else "failed",
+                        "elapsed_ms": int((time.monotonic() - t0) * 1000),
                         "replay_cmd": replay_base,
                         "tree": tree,
                     }

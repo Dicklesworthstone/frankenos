@@ -346,7 +346,7 @@ impl TaskState {
             }
             TaskLoss::ThreadPointer => to.fs_base = from.fs_base,
             TaskLoss::Watchpoint => to.watch = from.watch,
-            TaskLoss::Stalled | TaskLoss::Trap => {}
+            TaskLoss::Stalled | TaskLoss::Trap | TaskLoss::Keys => {}
         }
     }
 

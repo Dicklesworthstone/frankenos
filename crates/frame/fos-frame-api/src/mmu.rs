@@ -1767,10 +1767,12 @@ pub enum TaskLoss {
     Stalled = 7,
     /// Something other than the timer ended the turn, or it never began.
     Trap = 8,
+    /// The keys that sign its pointers (`fos-vggb`).
+    Keys = 9,
 }
 
 impl TaskLoss {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Integer,
         Self::Vector,
         Self::X87,
@@ -1779,6 +1781,7 @@ impl TaskLoss {
         Self::Watchpoint,
         Self::Stalled,
         Self::Trap,
+        Self::Keys,
     ];
 
     pub fn from_code(code: u32) -> Option<Self> {
@@ -1795,6 +1798,7 @@ impl TaskLoss {
             Self::Watchpoint => "watchpoint",
             Self::Stalled => "stalled",
             Self::Trap => "trap",
+            Self::Keys => "keys",
         }
     }
 }

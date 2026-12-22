@@ -5774,7 +5774,7 @@ fn fos_zpsb_arm_tasks_differ_in_every_register_they_check() {
     let numbers = |task: &TaskState| -> Vec<u64> {
         let fp = saved(task);
         let halves = fp[16..512].as_chunks::<8>().0;
-        let registers = std::iter::once(0).chain(3..30).map(|reg| task.regs[reg]);
+        let registers = std::iter::once(0).chain(3..29).map(|reg| task.regs[reg]);
         let vectors = halves.iter().map(|half| u64::from_le_bytes(*half));
         registers.chain([task.sp]).chain(vectors).collect()
     };
@@ -5785,7 +5785,7 @@ fn fos_zpsb_arm_tasks_differ_in_every_register_they_check() {
     });
     for (task, state) in tasks.iter().enumerate() {
         let sequence = numbers(state);
-        assert_eq!(sequence.len(), 1 + 27 + 1 + 62);
+        assert_eq!(sequence.len(), 1 + 26 + 1 + 62);
         assert!(
             sequence
                 .windows(2)
@@ -5793,6 +5793,7 @@ fn fos_zpsb_arm_tasks_differ_in_every_register_they_check() {
         );
         let words = LOADED.base + 2048 + 64 * task as u64;
         assert_eq!(state.regs[30], TaskState::WORD[task]);
+        assert_eq!(state.regs[29], TaskState::UNSIGNED);
         assert_eq!(state.thread.thread_pointer(), words);
         assert_eq!(state.thread.watch().active_mask, 1 << task);
         assert_eq!(state.thread.watch().watch_addrs[task], words + 8);
@@ -5819,13 +5820,14 @@ fn fos_zpsb_arm_tasks_differ_in_every_register_they_check() {
                 thread.thread_pointer() != others.thread_pointer(),
             ),
             (TaskLoss::Watchpoint, thread.watch() != others.watch()),
+            (TaskLoss::Keys, thread.keys() != others.keys()),
         ]
         .into_iter()
         .filter_map(|(loss, changed)| changed.then_some(loss))
         .collect::<Vec<_>>()
     };
     let all = kinds(&tasks[0], &tasks[1]);
-    assert_eq!(all.len(), 5);
+    assert_eq!(all.len(), 6);
     for (task, own) in tasks.iter().enumerate() {
         for &loss in &all {
             let mut state = *own;
@@ -5847,12 +5849,13 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
     use fos_frame_aarch64::vectors::{SVC_SYNDROME, TICK_SYNDROME, TaskState};
     use fos_frame_api::mmu::TaskLoss;
     const WATCHPOINT: u64 = 0xD200_0022;
-    const LOSSES: [TaskLoss; 5] = [
+    const LOSSES: [TaskLoss; 6] = [
         TaskLoss::Integer,
         TaskLoss::Vector,
         TaskLoss::Control,
         TaskLoss::ThreadPointer,
         TaskLoss::Watchpoint,
+        TaskLoss::Keys,
     ];
     let brk = |code: u64| 0xF200_0000 | code;
     for task in [0, 1] {
@@ -5864,7 +5867,8 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
             (brk(5), TaskLoss::ThreadPointer),
             (brk(6), TaskLoss::Watchpoint),
             (brk(0), TaskLoss::Trap),
-            (brk(9), TaskLoss::Trap),
+            (brk(9), TaskLoss::Keys),
+            (brk(10), TaskLoss::Trap),
             (WATCHPOINT, TaskLoss::Watchpoint),
             // A read that faults, and then a fetch.
             (0x9200_0007, TaskLoss::ThreadPointer),
@@ -5898,6 +5902,8 @@ fn fos_zpsb_arm_a_task_says_what_it_lost() {
         for loss in LOSSES {
             let (mut stopped, mut fresh) = (start, start);
             assert_eq!(stopped.after(task, &tick), None);
+            // It keeps what its keys made.
+            fresh.regs[TaskState::SIGNED] = 9;
             stopped.damage(task, loss);
             fresh.damage(task, loss);
             assert_eq!((stopped, stopped.pc), (fresh, start.pc), "{loss:?}");
@@ -5937,4 +5943,164 @@ fn fos_10ij_arm_broken_returns_are_illegal_and_never_pass_the_check() {
     const {
         assert!(REFUSED_RETURN != TICK_SYNDROME && REFUSED_RETURN >> 26 != SVC_SYNDROME >> 26);
     }
+}
+
+/// `fos-vggb`: no two programs of a boot share a word of their keys, another
+/// seed gives other keys, and nothing prints them.
+#[test]
+fn fos_vggb_every_program_draws_keys_of_its_own() {
+    use fos_frame_aarch64::vectors::{PointerKeys, ThreadState};
+    use std::collections::HashSet;
+    const SEED: [u64; 4] = [0x1111, 0x2222, 0x3333, 0x4444];
+    let words: HashSet<u64> = (0..1000)
+        .flat_map(|draw| *PointerKeys::draw(&SEED, draw).words())
+        .collect();
+    assert_eq!(words.len(), 1000 * PointerKeys::WORDS);
+    assert_eq!(PointerKeys::draw(&SEED, 7), PointerKeys::draw(&SEED, 7));
+    for bit in 0..256 {
+        let mut seed = SEED;
+        seed[bit / 64] ^= 1 << (bit % 64);
+        let other = PointerKeys::draw(&seed, 0);
+        let known = |word: &u64| words.contains(word);
+        assert!(!other.words().iter().any(known), "seed bit {bit}");
+    }
+    let last = PointerKeys::draw(&SEED, 12_345);
+    assert!(!last.words().iter().any(|word| words.contains(word)));
+
+    let thread = ThreadState::fresh(last);
+    assert_eq!((thread.keys(), thread.thread_pointer()), (&last, 0));
+    let printed = format!("{thread:?}");
+    assert!(printed.contains("PointerKeys(..)"), "{printed}");
+    for word in last.words() {
+        assert!(!printed.contains(&word.to_string()), "{printed}");
+    }
+}
+
+/// `fos-vggb`: an installation that ends early leaves words of both sets, and
+/// each word has a change of its own.
+#[test]
+fn fos_vggb_a_cut_installation_mixes_two_sets_of_keys() {
+    use fos_frame_aarch64::vectors::PointerKeys;
+    let [own, other] = [0, 1].map(|draw| PointerKeys::draw(&[5, 6, 7, 8], draw));
+    for cut in 0..=PointerKeys::WORDS {
+        let mixed = other.cut(cut, &own);
+        for (n, word) in mixed.words().iter().enumerate() {
+            let from = if n < cut { &other } else { &own };
+            assert_eq!(*word, from.words()[n], "cut {cut} word {n}");
+        }
+    }
+    for n in 0..PointerKeys::WORDS {
+        let changed = own.changed(n);
+        for at in 0..PointerKeys::WORDS {
+            let differs = changed.words()[at] != own.words()[at];
+            assert_eq!(differs, at == n, "word {n} at {at}");
+        }
+        assert_eq!(changed.changed(n), own);
+    }
+}
+
+/// `fos-vggb`: a task learns what its keys make from the check that failed,
+/// and from no other trap. A generic signature is the upper half of a word.
+#[test]
+fn fos_vggb_a_task_signs_only_from_its_own_failed_check() {
+    use fos_frame_aarch64::vectors::{TICK_SYNDROME, TaskState};
+    const KEYS: u64 = 0xF200_0009;
+    const SIGNED: u64 = 0x89AB_CDEF << 32;
+    let mut start = TaskState::EMPTY;
+    start.reset(0);
+    start.unsign();
+    assert_eq!(start.regs[29], 0);
+    for (syndrome, signed, taken) in [
+        (KEYS, SIGNED, true),
+        (KEYS, 0, false),
+        (KEYS, SIGNED | 1, false),
+        (0xF200_0001, SIGNED, false),
+        (TICK_SYNDROME, SIGNED, false),
+        (9, SIGNED, false),
+    ] {
+        let mut trap = task_trap(syndrome, 0);
+        trap.regs[1] = signed;
+        let mut state = start;
+        assert_eq!(state.sign(&trap), taken, "{syndrome:#x} {signed:#x}");
+        let mut expected = start;
+        if taken {
+            expected.regs[29] = signed;
+        }
+        assert_eq!(state, expected);
+    }
+}
+
+/// `fos-vggb`: the probe passes only with every cut kept and every changed
+/// word noticed as such, and its line names the first that was not.
+#[test]
+fn fos_vggb_the_key_line_names_the_first_miss() {
+    use fos_frame_aarch64::vectors::KeyReport;
+    use fos_frame_api::mmu::TaskLoss;
+    let run = |cuts: u32, missed: Option<u32>, words: u32, unseen: Option<u32>| {
+        let mut report = KeyReport::new(true);
+        for cut in 0..cuts {
+            report.cut((missed == Some(cut)).then_some(TaskLoss::Keys));
+        }
+        for word in 0..words {
+            report.changed((unseen != Some(word)).then_some(TaskLoss::Keys));
+        }
+        report.to_string()
+    };
+    for (line, expected) in [
+        (
+            run(22, None, 10, None),
+            "signs=1 cuts=22 kept=22 changed=10 caught=10 first=none ok",
+        ),
+        (
+            run(22, Some(5), 10, Some(3)),
+            "signs=1 cuts=22 kept=21 changed=10 caught=9 first=cut:5:keys fail",
+        ),
+        (
+            run(22, None, 10, Some(3)),
+            "signs=1 cuts=22 kept=22 changed=10 caught=9 first=changed:3:nothing fail",
+        ),
+        (
+            run(21, None, 10, None),
+            "signs=1 cuts=21 kept=21 changed=10 caught=10 first=none fail",
+        ),
+        (
+            run(22, None, 9, None),
+            "signs=1 cuts=22 kept=22 changed=9 caught=9 first=none fail",
+        ),
+    ] {
+        assert_eq!(line, expected);
+    }
+    // Another loss is not the one that was seeded.
+    let mut report = KeyReport::new(true);
+    report.changed(Some(TaskLoss::Integer));
+    assert!(report.to_string().ends_with("first=changed:0:integer fail"));
+    // A processor without keys has nothing to show.
+    let mut report = KeyReport::new(false);
+    let none = "signs=0 cuts=0 kept=0 changed=0 caught=0 first=none ok";
+    assert_eq!(report.to_string(), none);
+    report.cut(None);
+    assert!(!report.passed());
+}
+
+/// `fos-vggb`: the fields of the ID registers and the control bits, after the
+/// Arm ARM.
+#[test]
+fn fos_vggb_a_processor_signs_with_both_kinds_of_keys_or_not_at_all() {
+    use fos_frame_aarch64::vectors::{SIGN_ADDRESSES, signs_pointers};
+    // APA, API, GPA and GPI of ID_AA64ISAR1_EL1, bits 4, 8, 24 and 28, then
+    // GPA3 and APA3 of ID_AA64ISAR2_EL1, bits 8 and 12.
+    for (isar1, isar2, signs) in [
+        (0x0100_0010, 0, true),
+        (0x1000_0100, 0, true),
+        (0, 0x1100, true),
+        (0x0100_0000, 0x1000, true),
+        (0, 0, false),
+        (0x0000_0110, 0, false),
+        (0x1100_0000, 0, false),
+        (!0xFF00_0FF0, !0xFF00, false),
+    ] {
+        assert_eq!(signs_pointers(isar1, isar2), signs, "{isar1:#x} {isar2:#x}");
+    }
+    // EnDB is bit 13, EnDA bit 27, EnIB bit 30 and EnIA bit 31.
+    assert_eq!(SIGN_ADDRESSES, 0xC800_2000);
 }

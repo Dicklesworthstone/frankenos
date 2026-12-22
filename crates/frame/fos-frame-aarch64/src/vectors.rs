@@ -63,7 +63,8 @@ pub struct UserTrap {
 /// What a loaded program keeps across its calls besides the integer registers
 /// (`fos-lsuqz`), at the offsets `fos_el0_enter` and `fos_el0_sync` use: its
 /// thread pointer TPIDR_EL0, FPCR, FPSR and, from byte 32, Q0..Q31. Its
-/// watchpoints follow, which `enter_el0` installs (`fos-zpsb`).
+/// watchpoints (`fos-zpsb`) and its keys (`fos-vggb`) follow, which
+/// `enter_el0` installs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct ThreadState {
@@ -73,6 +74,7 @@ pub struct ThreadState {
     reserved: u64,
     q: [[u64; 2]; 32],
     watch: DebugRegs,
+    keys: PointerKeys,
 }
 
 impl ThreadState {
@@ -84,7 +86,21 @@ impl ThreadState {
         reserved: 0,
         q: [[0; 2]; 32],
         watch: DebugRegs::empty(false),
+        keys: PointerKeys([0; PointerKeys::WORDS]),
     };
+
+    /// How a program starts that has `keys` for itself. A fork and a thread
+    /// copy the whole state, and with it the keys that signed their stack.
+    pub const fn fresh(keys: PointerKeys) -> Self {
+        Self {
+            keys,
+            ..Self::FRESH
+        }
+    }
+
+    pub const fn keys(&self) -> &PointerKeys {
+        &self.keys
+    }
 
     pub const fn thread_pointer(&self) -> u64 {
         self.tpidr_el0
@@ -104,6 +120,160 @@ impl ThreadState {
             && (self.watch)
                 .set_watchpoint(slot, addr, AddrWidth::Bits48)
                 .is_ok()
+    }
+}
+
+/// The five keys with which a processor signs and checks a program's pointers
+/// (`fos-vggb`), in the order of their registers: APIAKey, APIBKey, APDAKey,
+/// APDBKey and APGAKey, each with its low word first. No program can read
+/// them, and `Debug` does not show them.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PointerKeys([u64; Self::WORDS]);
+
+impl PointerKeys {
+    pub const WORDS: usize = 10;
+
+    /// The keys of the `draw`-th program to start, from this boot's `seed`:
+    /// each word comes from the whole seed, the draw and its own place.
+    pub fn draw(seed: &[u64; 4], draw: u64) -> Self {
+        Self(core::array::from_fn(|place| {
+            let start = draw
+                .wrapping_mul(Self::WORDS as u64)
+                .wrapping_add(place as u64);
+            // Scrambled first, or a bit of the seed would only swap two starts.
+            let start = scramble(start);
+            seed.iter().fold(start, |word, &part| scramble(word ^ part))
+        }))
+    }
+
+    pub const fn words(&self) -> &[u64; Self::WORDS] {
+        &self.0
+    }
+
+    /// What the registers hold if the installation of these keys ends after
+    /// `cut` words, with `before` in them.
+    pub fn cut(&self, cut: usize, before: &Self) -> Self {
+        Self(core::array::from_fn(|n| {
+            if n < cut { self.0[n] } else { before.0[n] }
+        }))
+    }
+
+    /// These keys with one bit of word `n` changed.
+    pub fn changed(mut self, n: usize) -> Self {
+        self.0[n] ^= 1 << (7 * n % 64);
+        self
+    }
+}
+
+impl core::fmt::Debug for PointerKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PointerKeys(..)")
+    }
+}
+
+/// The finalizer of SplitMix64, a bijection.
+const fn scramble(word: u64) -> u64 {
+    let word = word.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    word ^ (word >> 31)
+}
+
+/// Whether a processor with these `ID_AA64ISAR1_EL1` and `ID_AA64ISAR2_EL1`
+/// signs addresses (APA, API or APA3) and other words too (GPA, GPI or GPA3).
+/// One that does half of it counts as one that does none.
+pub const fn signs_pointers(isar1: u64, isar2: u64) -> bool {
+    let address = isar1 >> 4 & 0xff | isar2 >> 12 & 0xf;
+    let generic = isar1 >> 24 & 0xff | isar2 >> 8 & 0xf;
+    address != 0 && generic != 0
+}
+
+/// `SCTLR_EL1.{EnIA, EnIB, EnDA, EnDB}`: without them the instructions that
+/// sign an address leave it as it is.
+pub const SIGN_ADDRESSES: u64 = 1 << 31 | 1 << 30 | 1 << 27 | 1 << 13;
+
+/// What the probe of the keys found (`fos-vggb`): how often a task still had
+/// all its keys after the installation of the other's was cut short, and how
+/// often it noticed one changed word of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyReport {
+    /// Whether this processor signs pointers. Without that there is no key.
+    signs: bool,
+    cuts: u32,
+    kept: u32,
+    changed: u32,
+    caught: u32,
+    /// The first miss, a cut if true and a changed word if not, its number
+    /// and what the task said.
+    first: Option<(bool, u32, Option<TaskLoss>)>,
+}
+
+impl KeyReport {
+    pub const fn new(signs: bool) -> Self {
+        Self {
+            signs,
+            cuts: 0,
+            kept: 0,
+            changed: 0,
+            caught: 0,
+            first: None,
+        }
+    }
+
+    /// What a task lost after a cut.
+    pub fn cut(&mut self, lost: Option<TaskLoss>) {
+        if lost.is_none() {
+            self.kept += 1;
+        } else {
+            self.first = self.first.or(Some((true, self.cuts, lost)));
+        }
+        self.cuts += 1;
+    }
+
+    /// What a task with one changed word lost.
+    pub fn changed(&mut self, lost: Option<TaskLoss>) {
+        if lost == Some(TaskLoss::Keys) {
+            self.caught += 1;
+        } else {
+            self.first = self.first.or(Some((false, self.changed, lost)));
+        }
+        self.changed += 1;
+    }
+
+    /// Two tasks after a cut at every place, and each word changed once.
+    pub fn passed(&self) -> bool {
+        let words = PointerKeys::WORDS as u32;
+        let expected = if self.signs {
+            (2 * (words + 1), words)
+        } else {
+            (0, 0)
+        };
+        self.first.is_none() && (self.cuts, self.changed) == expected
+    }
+}
+
+impl core::fmt::Display for KeyReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "signs={} cuts={} kept={} changed={} caught={} first=",
+            u32::from(self.signs),
+            self.cuts,
+            self.kept,
+            self.changed,
+            self.caught
+        )?;
+        match self.first {
+            None => f.write_str("none")?,
+            Some((cut, n, lost)) => write!(
+                f,
+                "{}:{n}:{}",
+                if cut { "cut" } else { "changed" },
+                lost.map_or("nothing", TaskLoss::name)
+            )?,
+        }
+        f.write_str(if self.passed() { " ok" } else { " fail" })
     }
 }
 
@@ -162,9 +332,10 @@ const _: () = assert!(
 /// One of the two tasks that move between processors (`fos-zpsb`). It has a
 /// page of code and no memory it can write, so what it knows is in registers.
 /// They hold one sequence of numbers, [`TaskState::STEP`] apart: X0, the
-/// registers from X3 to X29, SP, then V1 to V31 with two numbers each. The task
+/// registers from X3 to X28, SP, then V1 to V31 with two numbers each. The task
 /// checks all of them against X0, adds one to each, and starts again. X30 holds
-/// the word that its TPIDR_EL0 leads to.
+/// the word that its TPIDR_EL0 leads to, and X29 what its five keys make of
+/// that word and TPIDR_EL0 (`fos-vggb`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskState {
     pub regs: [u64; 31],
@@ -193,6 +364,12 @@ impl TaskState {
     /// exception. Their instructions change neither register.
     const FPCR: [u64; 2] = [0b01 << 22, 0b10 << 22];
     const FPSR: [u64; 2] = [1, 1 << 4];
+    /// The register that holds what the task's keys make, the upper half of a
+    /// word, or [`Self::UNSIGNED`] on a processor without keys.
+    pub const SIGNED: usize = 29;
+    pub const UNSIGNED: u64 = 1;
+    /// What the tasks' keys are drawn from. They are the same on every boot.
+    const KEYS: [u64; 4] = [1, 2, 3, 4];
 
     pub const EMPTY: Self = Self {
         regs: [0; 31],
@@ -212,8 +389,9 @@ impl TaskState {
             value += Self::STEP;
             value
         };
-        self.regs[3..30].fill_with(&mut next);
+        self.regs[3..29].fill_with(&mut next);
         self.sp = next();
+        self.regs[Self::SIGNED] = Self::UNSIGNED;
         self.regs[30] = Self::WORD[task];
         self.pc = Self::PAGE + Self::LOOP;
         // V0 is the task's scratch register, as X1 and X2 are.
@@ -224,6 +402,31 @@ impl TaskState {
         self.thread.tpidr_el0 = words;
         // The address is in the window: it is not refused.
         self.thread.set_watch(task, words + Self::WATCHED);
+        self.thread.keys = PointerKeys::draw(&Self::KEYS, task as u64);
+    }
+
+    /// Have the task compare what its keys make with nothing, so that its
+    /// first check fails and says what they do make.
+    pub fn unsign(&mut self) {
+        self.regs[Self::SIGNED] = 0;
+    }
+
+    /// Take that from the `trap` of the failed check. False, changing nothing,
+    /// if it was another trap or no signature.
+    pub fn sign(&mut self, trap: &UserTrap) -> bool {
+        let signed = trap.regs[1];
+        let named = trap.syndrome & 0xFFFF == TaskLoss::Keys as u64;
+        let fine = exception_class(trap) == EC_BRK64 && named;
+        if !fine || signed == 0 || signed & 0xFFFF_FFFF != 0 {
+            return false;
+        }
+        self.regs[Self::SIGNED] = signed;
+        true
+    }
+
+    /// Change one bit of word `n` of the task's keys.
+    pub fn change_key(&mut self, n: usize) {
+        self.thread.keys = self.thread.keys.changed(n);
     }
 
     /// Where the words of `task` are.
@@ -236,17 +439,20 @@ impl TaskState {
     /// middle of a round, another check may come first and name something else.
     #[inline(never)]
     pub fn damage(&mut self, task: usize, loss: TaskLoss) {
+        let signed = self.regs[Self::SIGNED];
         self.reset(task);
+        self.regs[Self::SIGNED] = signed;
         let mut other = Self::EMPTY;
         other.reset(1 - task);
         let (to, from) = (&mut self.thread, &other.thread);
         match loss {
             // One register: all of them would only be another task's.
-            TaskLoss::Integer => self.regs[29] = other.regs[29],
+            TaskLoss::Integer => self.regs[28] = other.regs[28],
             TaskLoss::Vector => to.q[1..].copy_from_slice(&from.q[1..]),
             TaskLoss::Control => (to.fpcr, to.fpsr) = (from.fpcr, from.fpsr),
             TaskLoss::ThreadPointer => to.tpidr_el0 = from.tpidr_el0,
             TaskLoss::Watchpoint => to.watch = from.watch,
+            TaskLoss::Keys => to.keys = from.keys,
             TaskLoss::X87 | TaskLoss::Stalled | TaskLoss::Trap => {}
         }
     }
