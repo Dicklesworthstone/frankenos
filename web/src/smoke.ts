@@ -1,0 +1,275 @@
+/**
+ * Uses the site the way a visitor would, in Chrome, on a desktop and on a phone.
+ *
+ *   bun run smoke                       the build in out/
+ *   bun run smoke https://franken-os.com  the live site
+ */
+import assert from "node:assert/strict";
+import { chromium, type Page } from "playwright-core";
+import { gpu } from "./art";
+import { serve } from "./serve";
+
+const live = process.argv[2];
+const server = live ? undefined : serve();
+const base = (live ?? `http://localhost:${server!.port}`).replace(/\/$/, "");
+const chrome = process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: "chrome" };
+const browser = await chromium.launch({ ...chrome, args: gpu });
+const problems: string[] = [];
+
+async function visit(path: string, phone = false, from = browser) {
+  const context = await from.newContext(
+    phone
+      ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }
+      : { viewport: { width: 1440, height: 900 } },
+  );
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  page.on("pageerror", (e) => problems.push(`${path}: ${e.message}`));
+  page.on("console", (m) => m.type() === "error" && !/404|WebGL context/.test(m.text()) && problems.push(`${path}: ${m.text()}`));
+  await page.goto(base + path);
+  return page;
+}
+const text = (page: Page, selector: string) => page.locator(selector).first().innerText();
+/** Scrolls to a figure and waits until it runs. */
+async function figure(page: Page, name: string) {
+  const root = page.locator(`[data-fig="${name}"]`);
+  await root.scrollIntoViewIfNeeded();
+  await page.waitForSelector(`[data-fig="${name}"][data-ready]`);
+  return root;
+}
+const until = (page: Page, selector: string, pattern: RegExp) =>
+  page.waitForFunction(([s, p]) => new RegExp(p!).test(document.querySelector(s!)?.textContent ?? ""), [selector, pattern.source]);
+
+const checks: Record<string, () => Promise<void>> = {
+  async machine() {
+    const page = await visit("/");
+    await page.waitForSelector('[data-fig="machine"][data-ready]');
+    const console = page.locator(".console");
+    /** Free, reserved and spent units always make up the whole budget. */
+    const budget = async () => {
+      const parts = await page.locator(".budget-key [data-n]").allInnerTexts();
+      assert.equal(parts.reduce((n, s) => n + Number(s), 0), 256);
+      return parts.map(Number) as [free: number, held: number, spent: number];
+    };
+    await page.waitForSelector(".hero[data-live]");
+    await console.locator('[data-do="pause"]').click();
+    await page.waitForTimeout(1500);
+    const paused = await text(page, "[data-log]");
+    await page.waitForTimeout(1500);
+    assert.equal(await text(page, "[data-log]"), paused, "It went on after Pause.");
+    await budget();
+    await console.locator('[data-do="over"]').click();
+    await page.waitForSelector("[data-log] .bad");
+    const tag = page.locator('.agent-tag[data-state="live"]').first();
+    const name = await tag.locator("b").innerText();
+    await tag.press("Enter");
+    await until(page, ".console [data-say]", new RegExp(`Stopping ${name}`));
+    await page.waitForSelector('[data-do="stale"]:not([disabled])');
+    await console.locator('[data-do="stop"]').click();
+    await page.waitForFunction(() => !document.querySelector('.agent-tag:not([data-state="empty"])'), undefined, { timeout: 40_000 });
+    await console.locator('[data-do="stale"]').click();
+    await until(page, "[data-log]", /Stale/);
+    assert.equal((await budget())[1], 0, "Something is still reserved.");
+  },
+  async still() {
+    // Without WebGL the picture stays and the kernel still runs.
+    const plain = await chromium.launch({ ...chrome, args: ["--disable-gpu", "--disable-3d-apis"] });
+    try {
+      const page = await visit("/", false, plain);
+      await page.waitForSelector('[data-fig="machine"][data-ready]');
+      assert.equal(await page.locator(".hero[data-live]").count(), 0);
+      assert.ok(await page.locator(".stage img").evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0));
+      const before = await text(page, "[data-log]");
+      await page.waitForFunction((s) => document.querySelector<HTMLElement>("[data-log]")!.innerText !== s, before);
+    } finally {
+      await plain.close();
+    }
+  },
+  async reach() {
+    const page = await visit("/");
+    const f = await figure(page, "reach");
+    const open = f.locator('[data-n="open"]');
+    assert.equal(await open.innerText(), "12");
+    await f.locator('[data-v="fos"]').click();
+    assert.equal(await open.innerText(), "0");
+    await f.locator('td[data-col="box"]').first().click();
+    assert.match(await f.locator("[data-say]").innerText(), /^SSH keys: up to you/);
+    assert.equal(await f.locator('[data-v="box"]').getAttribute("aria-pressed"), "true");
+  },
+  async design() {
+    const page = await visit("/");
+    const l = await figure(page, "layers");
+    await l.locator('[data-layer="nucleus"]').click();
+    assert.equal(await l.locator(".layer:visible h4").innerText(), "Nucleus");
+    const f = await figure(page, "life");
+    await f.locator('[data-v="stop"]').click();
+    assert.equal(await f.locator("[data-trip]:visible").count(), 1);
+    // It plays by itself when it is first reached, and stops when asked.
+    await f.locator('[data-now]').waitFor();
+    await f.locator('[data-do="play"]').click();
+    assert.equal(await f.locator("[data-now]").count(), 0);
+  },
+  async regions() {
+    const page = await visit("/", true);
+    const f = await figure(page, "regions");
+    const left = async (node: number) => Number(await f.locator(`[data-node="${node}"] [data-free]`).innerText());
+    const [machine, swarm] = [await left(0), await left(1)];
+    await f.locator('[data-node="1"]').click();
+    await until(page, '[data-fig="regions"] [data-say]', /^swarm is closed, with the 5 regions inside it/);
+    assert.equal(await f.locator('[data-state="closed"].leaf').count(), 6);
+    assert.ok((await left(0)) > machine + swarm, "The helpers' budget didn't come back.");
+    await f.locator('[data-do="reset"]').click();
+    await page.waitForFunction(() => !document.querySelector('.leaf[data-state="closed"]'));
+  },
+  async map() {
+    const page = await visit("/", true);
+    const f = await figure(page, "map");
+    const count = Number((await f.locator(".k-unsafe b").innerText()).replace(/\D/g, ""));
+    assert.equal(await f.locator("[data-site]").count(), count);
+    await f.locator('[data-do="one"]').click();
+    assert.match(await f.locator("[data-say] code").innerText(), /\.rs/);
+  },
+  async why() {
+    for (const phone of [false, true]) {
+      const page = await visit("/", phone);
+      await figure(page, "why");
+      const items = page.locator(".why-item button");
+      await items.nth(6).click();
+      assert.equal(await page.locator(".why-panel:visible").count(), 1);
+      assert.equal(await items.nth(6).getAttribute("aria-expanded"), "true");
+    }
+  },
+  async secrets() {
+    const page = await visit("/");
+    const f = await figure(page, "secrets");
+    await f.locator('[data-read="repo"]').click();
+    await until(page, '[data-send="web"] .verdict', /closed/);
+    assert.equal(await text(page, '[data-send="staging"] .verdict'), "open");
+    await f.locator('[data-send="web"]').click();
+    assert.match(await text(page, ".flow-foot [data-say]"), /^Refused/);
+    await f.locator('[data-do="attack"]').click();
+    await until(page, ".flow-foot [data-say]", /^Refused.*private code/);
+  },
+  async approvals() {
+    const page = await visit("/", true);
+    const f = await figure(page, "approvals");
+    const log = f.locator("[data-log] li");
+    await until(page, '[data-fig="approvals"] [data-log]', /No grant or approval covers main/);
+    await f.locator('[data-play="swap"]').click();
+    await until(page, '[data-fig="approvals"] [data-log]', /Pushed.*Refused.*You approved/s);
+    assert.equal(await log.count(), 3);
+    await f.locator('[data-play="lost"]').click();
+    await until(page, '[data-fig="approvals"] [data-log]', /Not sent again.*Unknown/s);
+    assert.equal(await text(page, '[data-of="arrived"]'), "1");
+    await f.locator("[data-look]").click();
+    await until(page, '[data-fig="approvals"] [data-log]', /Looked up/);
+    await f.locator('[data-play="audit"]').click();
+    await until(page, '[data-fig="approvals"] [data-log]', /losing records, nothing/);
+    // The log recovers, and the same push goes out.
+    await f.locator('[data-do="push"]').click();
+    await until(page, '[data-fig="approvals"] [data-log]', /Pushed/);
+  },
+  async stopping() {
+    const page = await visit("/");
+    const f = await figure(page, "stopping");
+    const slider = f.locator('input[type="range"]');
+    for (let at = 0; at <= 8; at++) {
+      await slider.fill(String(at));
+      await page.waitForFunction((n) => [...document.querySelectorAll("[data-track] li")].findIndex((x) => x.classList.contains("cut")) === n, at);
+      const spent = Number.parseInt(await text(page, '[data-of="spent"]'));
+      assert.equal(spent + Number.parseInt(await text(page, '[data-of="back"]')), 24);
+      assert.equal(await text(page, '[data-of="stale"]'), "refused as stale");
+    }
+  },
+  async calls() {
+    const page = await visit("/");
+    const f = await figure(page, "calls");
+    await f.locator("input").fill("futex");
+    assert.match(await text(page, ".calls-top [data-say]"), /^futex/);
+    await f.locator("input").fill("");
+    await f.locator(".cells .no").first().hover();
+    assert.match(await text(page, ".calls-top [data-say]"), /refused by design/);
+  },
+  async record() {
+    const page = await visit("/", true);
+    const f = await figure(page, "console");
+    for (let i = 0; i < 5; i++) await f.locator('[data-do="next"]').click();
+    assert.match(await text(page, ".turn[data-now]"), /witness matched=6/);
+    const c = await figure(page, "chain");
+    await c.locator("input").nth(2).fill("service-9");
+    await until(page, ".chain-foot [data-say]", /Record 3 was changed.*the 4 after it/);
+    await c.locator('[data-do="reset"]').click();
+    await until(page, ".chain-foot [data-say]", /All seven/);
+  },
+  async tools() {
+    const page = await visit("/");
+    const f = await figure(page, "tools");
+    await f.locator('[data-v="cli"]').click();
+    assert.match(await text(page, ".nerve-out code"), /^fos lease acquire/);
+    await f.locator('[data-do="break"]').click();
+    await until(page, ".nerve-out code", /MissingEffectClass/);
+    await f.locator('[data-do="reset"]').click();
+    await until(page, ".nerve-out code", /^fos lease acquire/);
+  },
+  async proof() {
+    const page = await visit("/");
+    const f = await figure(page, "proof");
+    await until(page, '[data-of="ops"]', /^64,000$/);
+    assert.equal(await text(page, '[data-of="bad"]'), "0");
+    await f.locator('[data-do="plant"]').click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-caught="true"]').length === 5);
+  },
+  async plan() {
+    const page = await visit("/plan/");
+    await page.locator("[data-filter] input").fill("undo");
+    assert.ok((await page.locator(".card:visible").count()) < 44);
+    await page.goto(`${base}/plan/22/`);
+    await page.keyboard.press("/");
+    await page.locator(".palette input").fill("session undo");
+    await page.waitForFunction(() => document.querySelectorAll(".palette .hit").length > 3);
+    await page.keyboard.press("Enter");
+    await page.waitForURL(/\/plan\/.+/);
+    const phone = await visit("/plan/7/", true);
+    await phone.locator("[data-sheet]").click();
+    await phone.waitForSelector(".sheet[open] a");
+  },
+  async pages() {
+    const missing = await (await browser.newPage()).goto(`${base}/no-such-page/`);
+    assert.equal(missing?.status(), 404);
+    // Nothing is wider than the screen it is on.
+    for (const path of ["/", "/plan/", "/plan/14/", "/plan/appendix-d/", "/search/?q=ext4"])
+      for (const phone of [false, true]) {
+        const page = await visit(path, phone);
+        await page.waitForTimeout(400);
+        const [wide, room] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
+        assert.ok(wide! <= room!, `${path} is ${wide}px wide in ${room}px`);
+        await page.context().close();
+      }
+    const menu = await visit("/", true);
+    await menu.locator(".menu summary").click();
+    await menu.locator('.menu a[href="#status"]').click();
+    await menu.waitForFunction(() => Math.abs(document.querySelector("#status")!.getBoundingClientRect().top) < 200);
+  },
+};
+
+let failed = 0;
+const queue = Object.entries(checks);
+await Promise.all(
+  Array.from({ length: 5 }, async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const [name, check] = next;
+      try {
+        await check();
+        console.log(`pass  ${name}`);
+      } catch (error) {
+        failed++;
+        console.log(`FAIL  ${name}: ${error instanceof Error ? error.message.split("\n").slice(0, 3).join(" ") : error}`);
+      }
+    }
+  }),
+);
+await browser.close();
+server?.stop(true);
+for (const p of new Set(problems)) console.log(`page error: ${p}`);
+console.log(`${Object.keys(checks).length - failed} of ${Object.keys(checks).length} passed at ${base}`);
+process.exit(failed || problems.length ? 1 : 0);

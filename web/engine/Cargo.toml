@@ -1,0 +1,30 @@
+[package]
+name = "fos-web"
+version = "0.0.1"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/frankenos"
+description = "The website's in-browser engine: FrankenOS crates compiled to a WASI command that reads one JSON request on stdin and writes one JSON response on stdout. It ships with the website only."
+publish = false
+
+# A workspace of its own: the engine is not a member of the kernel workspace,
+# its gates or its release, and is only built for wasm32-wasip1.
+[workspace]
+
+[dependencies]
+fos-frame-sync = { path = "../../crates/frame/fos-frame-sync" }
+fos-lab = { path = "../../crates/lab/fos-lab" }
+fos-nucleus-region = { path = "../../crates/nucleus/fos-nucleus-region" }
+fos-reference = { path = "../../crates/lab/fos-reference" }
+fos-refine = { path = "../../crates/lab/fos-refine" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

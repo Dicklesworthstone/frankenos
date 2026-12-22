@@ -1,0 +1,19 @@
+{
+  // The static build in out/, served at franken-os.com. worker.js runs first: it sends http and www. to
+  // the https apex and corrects two content types. Everything else comes straight from the assets.
+  "name": "frankenos",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "franken-os.com", "custom_domain": true },
+    { "pattern": "www.franken-os.com", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "not_found_handling": "404-page"
+  }
+}

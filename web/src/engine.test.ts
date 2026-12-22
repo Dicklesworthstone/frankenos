@@ -1,0 +1,211 @@
+/** What the page says about FrankenOS, checked against the engine it ships. */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { ask, type KernelOp, type Step } from "./client/engine";
+import { BUDGET, Machine } from "./driver";
+import { records } from "./session";
+import { treemap } from "./treemap";
+
+const root = join(import.meta.dir, "..");
+const engine = await WebAssembly.compile(readFileSync(join(root, "engine/fos-web.wasm")));
+const kernel = async (grant: number, ops: KernelOp[]) =>
+  (await ask<{ steps: Step[] }>(engine, "kernel", { grant, ops })).steps;
+interface Desk {
+  refused?: string;
+  receipt?: string;
+  existing?: number;
+  early?: string;
+  identity?: string;
+  arrived: number;
+  left: number;
+}
+const warden = async (steps: object[], uses = 3) =>
+  (await ask<{ steps: Desk[] }>(engine, "warden", { uses, steps })).steps;
+
+describe("the opening figure", () => {
+  const machine = () => {
+    let seed = 7;
+    const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    return new Machine(
+      async (ops, from) => (await ask<{ steps: Step[] }>(engine, "kernel", { grant: BUDGET, ops, from })).steps,
+      random,
+    );
+  };
+  test("no unit is lost, and finished work leaves nothing to do", async () => {
+    const m = machine();
+    let idle = 0;
+    for (let i = 0; i < 300; i++) {
+      await m.step();
+      const total = m.state.regions.reduce((n, [, phase, , free, spent, held]) => n + (phase === 4 ? 0 : free + spent + held), 0);
+      expect(total).toBe(BUDGET);
+      if (!m.busy) idle++;
+    }
+    // Pausing waits for this.
+    expect(idle).toBeGreaterThan(100);
+  });
+  test("an agent that asks for more than it has is refused, and nothing is lost", async () => {
+    const m = machine();
+    for (let i = 0; i < 40; i++) await m.step();
+    m.overspend(m.agents.findIndex((a) => a && !a.stopping));
+    let refused = false;
+    for (let i = 0; i < 200 && !refused; i++) refused = Boolean((await m.step())?.bad);
+    expect(refused).toBe(true);
+    expect(m.state.regions.reduce((n, [, phase, , free, spent, held]) => n + (phase === 4 ? 0 : free + spent + held), 0)).toBe(BUDGET);
+  });
+  test("stopping every agent empties the machine, and an old handle is stale", async () => {
+    const m = machine();
+    for (let i = 0; i < 60; i++) await m.step();
+    m.agents.forEach((_, i) => m.stop(i));
+    while (m.busy) await m.step();
+    expect(m.agents.every((a) => !a)).toBe(true);
+    m.tryOld();
+    expect((await m.step())?.reply).toBe("Stale");
+    expect(m.busy).toBe(false);
+  });
+});
+
+describe("regions and handles", () => {
+  test("closing a region returns the unspent units and stales its handles", async () => {
+    const steps = await kernel(64, [
+      ["carve", 0, 12],
+      ["create", 1, 7],
+      ["spend", 1, 3],
+      ["reserve", 1, 4],
+      ["read", 0, 1],
+      ["cancel", 1],
+      ["drain", 1],
+      ["finalize", 1],
+      ["abort", 0],
+      ["finalize", 1],
+      ["close", 1],
+      ["read", 0, 1],
+      ["create", 0, 9],
+    ]);
+    expect(steps[4]!.value).toBe(7);
+    // It cannot finish while a reservation is open.
+    expect(steps[7]!.refused).toBe("Busy");
+    const end = steps[10]!.state;
+    expect(end.regions[1]).toEqual([0, 4, 12, 0, 3, 0]);
+    expect(end.regions[0]!.slice(3)).toEqual([61, 3, 0]);
+    expect(end.handles).toEqual([]);
+    expect(steps[11]!.refused).toBe("Stale");
+    // The slot is used again under a new generation, so the old handle still names nothing.
+    expect(steps[12]!.handle).toEqual([0, 2]);
+  });
+  test("a child cannot spend past its grant", async () => {
+    const steps = await kernel(64, [["carve", 0, 12], ["spend", 1, 13], ["carve", 0, 53]]);
+    expect(steps[1]!.refused).toBe("Exhausted");
+    expect(steps[2]!.refused).toBe("Exhausted");
+  });
+});
+
+test("seeded schedules agree with the reference model on both page sizes", async () => {
+  for (const page of [4096, 16384]) {
+    const r = await ask<{ accepted: number; refused: Record<string, number> }>(engine, "campaign", {
+      first: 0,
+      count: 200,
+      page,
+    });
+    expect(r.accepted + Object.values(r.refused).reduce((a, b) => a + b, 0)).toBe(200 * 64);
+  }
+});
+
+test("the checker accepts each correct step and rejects each damaged one", async () => {
+  const { cases } = await ask<{ cases: { id: string; clean: boolean; fault: string | null }[] }>(engine, "oracle");
+  expect(cases.length).toBe(5);
+  for (const c of cases) {
+    expect(c.clean).toBe(true);
+    expect(c.fault).toBeTruthy();
+  }
+});
+
+describe("Warden", () => {
+  test("a staging grant does not reach main, and an approval covers one commit", async () => {
+    const r = await warden([
+      { do: "push", ref: "staging", commit: 1, key: 1 },
+      { do: "push", ref: "main", commit: 1, key: 2 },
+      { do: "approve", ref: "main", commit: 1 },
+      { do: "push", ref: "main", commit: 2, key: 3 },
+      { do: "push", ref: "main", commit: 1, key: 4 },
+      { do: "push", ref: "main", commit: 1, key: 5 },
+    ]);
+    expect(r.map((s) => s.refused ?? s.receipt ?? "")).toEqual([
+      "Confirmed",
+      "ScopeSubstitutionDenied",
+      "",
+      "ScopeSubstitutionDenied",
+      "Confirmed",
+      "ScopeSubstitutionDenied",
+    ]);
+    expect(r[0]!.early).toBe("IntentNotDurable");
+    expect(r.at(-1)!.arrived).toBe(2);
+  });
+  test("a retry after a lost reply does not push again", async () => {
+    const lost = { do: "push", ref: "staging", commit: 1, key: 1, lost: true };
+    const r = await warden([lost, lost, { ...lost, commit: 2 }, { do: "settle", intent: 1 }, lost]);
+    expect(r[0]!.receipt).toBe("Unknown");
+    expect(r[1]!.existing).toBe(1);
+    expect(r[1]!.receipt).toBe("Unknown");
+    expect(r[2]!.refused).toBe("ConflictingRetry");
+    expect(r[3]!.receipt).toBe("Confirmed");
+    expect(r[4]!.receipt).toBe("Confirmed");
+    expect(r.at(-1)!.arrived).toBe(1);
+    expect(r.at(-1)!.left).toBe(2);
+  });
+  test("no new push while the audit log is losing records", async () => {
+    const r = await warden([
+      { do: "audit", degraded: true },
+      { do: "push", ref: "staging", commit: 1, key: 1 },
+      { do: "audit", degraded: false },
+      { do: "push", ref: "staging", commit: 1, key: 1 },
+    ]);
+    expect(r[1]!.refused).toBe("AuditDegraded");
+    expect(r[3]!.receipt).toBe("Confirmed");
+  });
+});
+
+test("reading a stranger's page or a secret changes where the agent may send", async () => {
+  type Row = { refused?: string; conf: number; integrity: string; taint: number; sent: number };
+  const labels = async (steps: object[]) => (await ask<{ steps: Row[] }>(engine, "labels", { steps })).steps;
+  const send = (what: string) => ({ do: "send", what });
+  const read = (what: string) => ({ do: "read", what });
+  const all = [send("web"), send("staging"), send("main")];
+  const after = async (...what: string[]) =>
+    (await labels([...what.map(read), ...all])).slice(what.length).map((r) => r.refused ?? "sent");
+  expect(await after()).toEqual(["sent", "sent", "sent"]);
+  expect(await after("repo")).toEqual(["SinkDeniedConfidentiality", "sent", "sent"]);
+  expect(await after("web")).toEqual(["sent", "sent", "SinkDeniedUntrustedAncestry"]);
+  expect(await after("repo", "web")).toEqual(["SinkDeniedConfidentiality", "sent", "SinkDeniedUntrustedAncestry"]);
+  expect(await after("secret")).toEqual(Array(3).fill("SinkDeniedConfidentiality"));
+});
+
+test("the recorded session's hashes are the ones its records produce", async () => {
+  const { hashes } = await ask<{ hashes: string[] }>(engine, "witness", {
+    records: records.map(({ seq, kind, target }) => ({ seq, kind, target })),
+  });
+  expect(hashes).toEqual(records.map((r) => r.hash));
+});
+
+test("the lease interface compiles to all of its surfaces, and a bad one is explained", async () => {
+  const source = readFileSync(join(root, "../nerve/lease.nerve"), "utf8");
+  const good = await ask<{ files: Record<string, string> }>(engine, "nerve", { source });
+  expect(Object.keys(good.files).length).toBe(8);
+  expect(good.files["mcp_tools.json"]).toContain("fos_lease_acquire");
+  const bad = await ask<{ diagnostics: string[] }>(engine, "nerve", { source: source.replace("effect R1;", "") });
+  expect(bad.diagnostics.length).toBeGreaterThan(0);
+});
+
+test("the map of the code gives each crate its share of the space, with no overlaps", () => {
+  const weights = [95, 48, 43, 23, 22, 18, 9, 4, 1, 0.3];
+  const rects = treemap(weights, { x: 0, y: 0, w: 1000, h: 430 });
+  const total = weights.reduce((a, b) => a + b, 0);
+  rects.forEach((r, i) => {
+    expect(r.w * r.h).toBeCloseTo((weights[i]! / total) * 430_000, 3);
+    expect(Math.min(r.x, r.y)).toBeGreaterThan(-0.001);
+    expect(r.x + r.w).toBeLessThan(1000.001);
+    expect(r.y + r.h).toBeLessThan(430.001);
+    for (const o of rects.slice(i + 1))
+      expect(r.x + r.w <= o.x + 0.001 || o.x + o.w <= r.x + 0.001 || r.y + r.h <= o.y + 0.001 || o.y + o.h <= r.y + 0.001).toBe(true);
+  });
+});
