@@ -796,7 +796,8 @@ def main() -> int:
         err = p["error"]
         ok = (rc == 11 and p["ok"] is False and err["wrote"] == "unknown"
               and err["class"] == "unknown_outcome" and err["retryable"] is False
-              and err["fix"].startswith("fos lease status ") and "acquire" not in err["fix"]
+              and [c["command"].startswith("fos lease status ") and "acquire" not in c["command"]
+                   for c in err["fix"]] == [True]
               and p["meta"]["embedding"] == "Simulated")
     except (KeyError, ValueError, TypeError):
         ok = False
@@ -852,7 +853,7 @@ def main() -> int:
     for code, kind in classes.items():
         error = {"class": kind, "code": kind.upper(), "message": "test disposition",
                  "wrote": "unknown" if code == 11 else "none", "retryable": False,
-                 "fix": "fos capabilities"}
+                 "fix": [{"command": "fos capabilities", "rationale": "r", "effect": "R0", "destructive": False}]}
         envelope = dict(sample, ok=False, data=None, error=error)
         checks.extend([(code, envelope, 0), (1, envelope, 1), (0, envelope, 1),
                        (code, dict(envelope, error={**error, "class": "ok"}), 1)])
@@ -1587,7 +1588,7 @@ def main() -> int:
             "ok": False, "tool_version": "fos 1.0.0", "data": None,
             "meta": {"schema": "fos.lease.acquire.v1", "anchor": "hosted-live-cut-1", "embedding": "Hosted"},
             "warnings": [], "commands": [],
-            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "budget", "message": "lost", "wrote": "none", "retryable": True, "fix": "retry"},
+            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "budget", "message": "lost", "wrote": "none", "retryable": True, "fix": []},
         })
         r_bd, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "6"], stdin_bytes=bud_json.encode())
         if r_bd != 1:
@@ -1852,7 +1853,7 @@ def main() -> int:
                     stdin_bytes=b"", canary=canary,
                 )
                 leaked32 |= l_ep
-                fix_txt = json.loads(o_ep).get("error", {}).get("fix", "")
+                fix_txt = " ".join(c["command"] for c in json.loads(o_ep).get("error", {}).get("fix", []))
                 if "fos capabilities" in fix_txt:
                     r_fx, o_fx, _, _, _ = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), *extra_flags, "capabilities", "--format", "json"], stdin_bytes=b"")
                     if r_fx != 0 or json.loads(o_fx).get("ok") is not True:

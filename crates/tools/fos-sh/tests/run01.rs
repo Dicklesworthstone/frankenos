@@ -1347,12 +1347,12 @@ fn verify_ffsd_unix_socket_backend() {
     let no_ffsd = plain_sh
         .eval_script("fos watch register /home/agent")
         .expect("no-ffsd watch");
-    assert_eq!(no_ffsd.exit_code, 1);
+    assert_eq!(no_ffsd.exit_code, 7);
     assert!(no_ffsd.stderr.contains("requires live --ffsd-sock backend"));
     let no_ffsd_lease = plain_sh
         .eval_script("fos fs-lease acquire /home/agent")
         .expect("no-ffsd lease");
-    assert_eq!(no_ffsd_lease.exit_code, 1);
+    assert_eq!(no_ffsd_lease.exit_code, 7);
     assert!(
         no_ffsd_lease
             .stderr

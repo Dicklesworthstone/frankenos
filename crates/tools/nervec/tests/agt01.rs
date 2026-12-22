@@ -1,6 +1,7 @@
 //! AGT.01 G0 integration tests covering fos-gad, fos-ixi, fos-jdt, and fos-mqo.
 #![forbid(unsafe_code)]
 
+use agt02_g1_suite::{jobj, jstr};
 use nervec::check::check_evolution;
 use nervec::codegen::{
     REQUIRED_EIGHT_ARTIFACTS, generate_bundle, verify_bundle_inventory,
@@ -2035,7 +2036,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
                     }
                     let reply = match method {
                         "workspace.edit" if !leased => format!(
-                            "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\"}},\"error\":{{\"code\":\"LEASE_REQUIRED\",\"message\":\"lease required\"}}}}\n"
+                            "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\"}},\"error\":{{\"code\":\"LEASE_REQUIRED\",\"class\":\"denied\",\"message\":\"lease required\"}}}}\n"
                         ),
                         "workspace.lease.acquire" => {
                             leased = true;
@@ -2184,11 +2185,11 @@ mod agt02_g1_suite {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn jstr(s: &str) -> JsonValue {
+    pub(super) fn jstr(s: &str) -> JsonValue {
         JsonValue::Str(s.to_string())
     }
 
-    fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
+    pub(super) fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
         let mut map = BTreeMap::new();
         for (k, v) in pairs {
             map.insert(k.to_string(), v);
@@ -3191,7 +3192,10 @@ mod agt02_g1_suite {
                     ("retryable", JsonValue::Bool(false)),
                     (
                         "fix",
-                        JsonValue::Array(vec![jstr("fos lease revoke lease-0001")]),
+                        JsonValue::Array(vec![jobj(vec![(
+                            "command",
+                            jstr("fos lease revoke lease-0001"),
+                        )])]),
                     ),
                 ]),
             ),
@@ -4118,8 +4122,10 @@ mod agt02_g1_suite {
         // Strict canonical key shape on EpistemicValue variants prevents smuggling extra fields / hidden values.
         for bad_epistemic in [
             r#"{"state":"Unknown","reason":"x","value":"LEAK"}"#,
-            r#"{"state":"Pending","since":"2026-12-19T00:00:00Z","value":"LEAK"}"#,
-            r#"{"state":"Stale","as_of":"cut-1","value":"LEAK"}"#,
+            r#"{"state":"Pending","how":"fos op status","value":"LEAK"}"#,
+            r#"{"state":"Pending","since":"2026-12-19T00:00:00Z"}"#,
+            r#"{"state":"Stale","as_of":"cut-1"}"#,
+            r#"{"state":"Stale","as_of":"cut-1","value":"ok","secret":"LEAK"}"#,
             r#"{"state":"Withheld","how":"clearance","secret":"LEAK"}"#,
             r#"{"state":"Known","value":"ok","extra":1}"#,
         ] {
@@ -4130,4 +4136,277 @@ mod agt02_g1_suite {
             );
         }
     }
+}
+/// Reads the TOON that `fos` writes: objects by indentation, one scalar a line,
+/// and lists of JSON values. It shares no code with the writer.
+fn read_toon(lines: &[&str], depth: usize) -> std::collections::BTreeMap<String, JsonValue> {
+    let mut fields = std::collections::BTreeMap::new();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at].strip_prefix(&" ".repeat(depth)).expect("indent");
+        assert!(!line.starts_with(' '), "indent: {line:?}");
+        let deeper = |l: &&&str| l.starts_with(&" ".repeat(depth + 2));
+        let below = lines[at + 1..].iter().take_while(deeper).count();
+        let children = &lines[at + 1..at + 1 + below];
+        let (key, value) = match line.split_once(": ") {
+            Some((key, text)) => (key, read_scalar(text)),
+            None => {
+                let key = line.strip_suffix(':').expect("a key");
+                match key.split_once('[') {
+                    None => (key, JsonValue::Object(read_toon(children, depth + 2))),
+                    Some((key, count)) => {
+                        let rows = children.iter().map(|l| l[depth + 2..].strip_prefix("- "));
+                        let rows: Vec<_> = rows.map(|r| read_scalar(r.expect("row"))).collect();
+                        assert_eq!(count, format!("{}]", rows.len()), "{line}");
+                        (key, JsonValue::Array(rows))
+                    }
+                }
+            }
+        };
+        assert!(fields.insert(key.to_string(), value).is_none(), "{key}");
+        at += 1 + below;
+    }
+    fields
+}
+
+fn read_scalar(text: &str) -> JsonValue {
+    let number = text.strip_prefix('-').unwrap_or(text);
+    let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    match text {
+        "null" | "true" | "false" => parse_json(text).unwrap(),
+        _ if is_number || text.starts_with(['"', '{', '[']) => parse_json(text).unwrap(),
+        // TOON leaves only plain text without quotes.
+        _ => {
+            assert!(
+                text.parse::<f64>().is_err(),
+                "a number without quotes: {text}"
+            );
+            jstr(text)
+        }
+    }
+}
+
+#[test]
+fn fos_zckc7_5_each_state_survives_json_and_toon() {
+    use nervec::contract_kit::EpistemicValue as State;
+    use nervec::fos_cli::{OutputFormat, render_envelope};
+    let texts = [
+        "",
+        " ",
+        "a",
+        "a b",
+        " a",
+        "a ",
+        "true",
+        "null",
+        "0",
+        "-5",
+        "007",
+        "1.5",
+        "1e3",
+        "-",
+        "- a",
+        "a: b",
+        "a,b",
+        "a:",
+        "[1]",
+        "{}",
+        "[]",
+        "{\"a\":1}",
+        "\"",
+        "\\",
+        "\\n",
+        "a\nb: c",
+        "\t",
+        "é",
+        "state: Absent",
+    ];
+    let mut values: Vec<JsonValue> = texts.iter().map(|text| jstr(text)).collect();
+    values.extend([
+        JsonValue::Null,
+        JsonValue::Bool(true),
+        JsonValue::Int(-5),
+        JsonValue::Array(vec![]),
+        JsonValue::Array(vec![
+            jstr("-5"),
+            JsonValue::Int(-5),
+            jstr("{}"),
+            jobj(vec![]),
+        ]),
+        // Data that looks like a state stays data.
+        State::Absent.to_json(),
+        State::Known(State::Absent.to_json()).to_json(),
+    ]);
+    let mut states = vec![(State::Absent, "state")];
+    for value in values {
+        states.push((State::Known(value.clone()), "state value"));
+        let as_of = "w1_7_ab".to_string();
+        states.push((State::Stale { value, as_of }, "as_of state value"));
+    }
+    for text in texts.map(String::from) {
+        states.push((State::Pending { how: text.clone() }, "how state"));
+        states.push((
+            State::Unknown {
+                reason: text.clone(),
+            },
+            "reason state",
+        ));
+        states.push((State::Withheld { how: text }, "how state"));
+    }
+    for (state, fields) in &states {
+        let wire = state.to_json();
+        let names: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names.join(" "), *fields, "{state:?}");
+        let json = parse_json(&wire.to_canonical_string()).unwrap();
+        assert_eq!(State::from_json(&json).as_ref(), Ok(state), "JSON");
+
+        let data = jobj(vec![
+            ("health", wire.clone()),
+            ("many", JsonValue::Array(vec![wire.clone(), wire.clone()])),
+        ]);
+        let toon = render_envelope(&jobj(vec![("data", data.clone())]), OutputFormat::Toon);
+        let lines: Vec<&str> = toon.lines().collect();
+        assert_eq!(read_toon(&lines, 0).get("data"), Some(&data), "{toon}");
+
+        // Leases fit in a table only when it drops no field of the state.
+        let row = jobj(vec![
+            ("holder", wire),
+            ("id", jstr("ls_1")),
+            ("target", jstr("obj_1")),
+        ]);
+        let leases = jobj(vec![("leases", JsonValue::Array(vec![row.clone()]))]);
+        let toon = render_envelope(&jobj(vec![("data", leases.clone())]), OutputFormat::Toon);
+        let plain = match state {
+            State::Known(value) => value.as_object().is_none() && value.as_array().is_none(),
+            state => *state == State::Absent,
+        };
+        assert_eq!(toon.contains("holder_state,holder_value"), plain, "{toon}");
+        if !plain {
+            let lines: Vec<&str> = toon.lines().collect();
+            assert_eq!(read_toon(&lines, 0).get("data"), Some(&leases), "{toon}");
+        }
+    }
+    assert_eq!(states.len(), 1 + 2 * (texts.len() + 7) + 3 * texts.len());
+}
+
+#[test]
+fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+    // Appendix D.2, written by hand.
+    let classes = [
+        ("usage", 2),
+        ("not_found", 3),
+        ("conflict", 4),
+        ("denied", 5),
+        ("budget", 6),
+        ("unavailable", 7),
+        ("deadline", 8),
+        ("upstream", 9),
+        ("partial", 10),
+        ("unknown_outcome", 11),
+        ("pending", 12),
+        ("findings", 13),
+        ("integrity", 14),
+        ("unsupported", 15),
+        ("internal", 16),
+        ("challenge", 91),
+        ("sandbox", 92),
+        ("suspend", 93),
+        ("terminate", 94),
+        ("quarantine", 95),
+    ];
+    let edit = "workspace edit --path a --content x --idempotency-key my-own-key";
+    let read = "workspace doctor";
+    let refusal =
+        |error: String| format!(r#"{{"ok":false,"meta":{{"anchor":"w1_7_ab"}},"error":{error}}}"#);
+    let mut cases = Vec::new();
+    for (class, code) in classes {
+        let wrote = match class {
+            "unknown_outcome" => "unknown",
+            "partial" => "partial",
+            _ => "none",
+        };
+        let error = format!(
+            r#"{{"code":"ANY_NEW_WORD","class":"{class}","message":"m","wrote":"{wrote}","retryable":false}}"#
+        );
+        cases.push((edit, refusal(error), code, "ANY_NEW_WORD"));
+    }
+    // Without a class nothing is known: the change may have happened.
+    for error in [
+        r#"{"code":"LEASE_REQUIRED","message":"m"}"#,
+        r#"{"class":"new"}"#,
+        "null",
+    ] {
+        cases.push((edit, refusal(error.into()), 11, "OUTCOME_UNKNOWN"));
+        cases.push((read, refusal(error.into()), 16, "MALFORMED_PEER_REPLY"));
+    }
+    cases.push((edit, String::new(), 11, "OUTCOME_UNKNOWN"));
+    cases.push((read, String::new(), 7, "TRANSPORT_INTERRUPTED"));
+
+    let dir = socket_dir("classes");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let replies: Vec<String> = cases.iter().map(|(_, reply, ..)| reply.clone()).collect();
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            if !reply.is_empty() {
+                writeln!(&stream, "{reply}").expect("reply");
+            }
+        }
+    });
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("interface");
+    for (command, reply, code, name) in cases {
+        let words = command.split(' ').map(String::from);
+        let socket = ["--plane-socket", sock.to_str().unwrap(), "--format", "json"];
+        let args: Vec<String> = words.chain(socket.map(String::from)).collect();
+        let got = fos.execute(&args, None);
+        let at = format!("{command} -> {reply}: {}", got.rendered);
+        let error = got.envelope.get("error").expect(&at);
+        assert_eq!(
+            (got.exit_code, error.get("code")),
+            (code, Some(&jstr(name))),
+            "{at}"
+        );
+        assert_eq!(
+            verify_cli_stream(OutputFormat::Json, code, &got.rendered),
+            Ok(()),
+            "{at}"
+        );
+        assert!(!got.rendered.contains("my-own-key"), "{at}");
+        let fix = error.get("fix").and_then(JsonValue::as_array).expect(&at);
+        let first = fix
+            .first()
+            .and_then(|c| c.get("command")?.as_str())
+            .expect(&at);
+        if code == 11 {
+            let question = "fos workspace edit-status --idempotency-key <saved-key>";
+            assert_eq!(first, question, "{at}");
+            assert_eq!(error.get("wrote"), Some(&jstr("unknown")), "{at}");
+        }
+        if !reply.is_empty() {
+            let anchor = got.envelope.get("meta").and_then(|m| m.get("anchor"));
+            assert_eq!(anchor, Some(&jstr("w1_7_ab")), "{at}");
+        }
+        // The kit wants the exit code in the envelope too.
+        let mut envelope = got.envelope.as_object().unwrap().clone();
+        envelope.insert("exit_code".into(), JsonValue::Int(i64::from(code)));
+        let checked = validate_agent_envelope(&JsonValue::Object(envelope), &[]);
+        assert!(checked.is_ok(), "{checked:?} {at}");
+    }
+    peer.join().expect("peer");
 }

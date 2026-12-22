@@ -914,16 +914,17 @@ fn verify_durable_swarm_retries() {
                 assert_eq!(reply.get("data"), Some(saved));
             } else {
                 assert_eq!(code(&reply), JsonValue::str_val("OUTCOME_UNKNOWN"));
-                let details = reply.get("error").unwrap().get("details").unwrap();
+                let error = reply.get("error").unwrap();
+                let evidence = error.get("evidence").unwrap();
                 assert_eq!(
-                    details.get("intent_seq"),
+                    evidence.get("intent_seq"),
                     Some(&JsonValue::Int(first as i64 + 1))
                 );
                 assert_eq!(
-                    details.get("witness_head_seq"),
+                    evidence.get("witness_head_seq"),
                     Some(&JsonValue::Int(count as i64))
                 );
-                assert_eq!(details.get("retryable"), Some(&JsonValue::Bool(false)));
+                assert_eq!(error.get("retryable"), Some(&JsonValue::Bool(false)));
             }
         }
         assert!(server.shutdown().unwrap());
@@ -1307,13 +1308,14 @@ fn verify_durable_edit_retries() {
     let partial_cut = fs::read(partial.join("witness.log")).unwrap();
     let (rc, unknown) = status(&partial, "one");
     assert_eq!(rc, 11);
-    let details = unknown.get("error").unwrap().get("details").unwrap();
-    assert_eq!(details.get("retryable"), Some(&JsonValue::Bool(false)));
+    let error = unknown.get("error").unwrap();
+    assert_eq!(error.get("retryable"), Some(&JsonValue::Bool(false)));
     assert_eq!(
-        details.get("wrote").and_then(JsonValue::as_str),
+        error.get("wrote").and_then(JsonValue::as_str),
         Some("unknown")
     );
-    assert_eq!(details.get("op_id"), data.get("op_id"));
+    let evidence = error.get("evidence").unwrap();
+    assert_eq!(evidence.get("op_id"), data.get("op_id"));
     assert!(!partial.join("atlas.view").exists());
     assert!(!partial.join("depot").exists());
     let pending = WorkspaceProjection::replay(prefix).unwrap();
@@ -1595,7 +1597,8 @@ fn verify_durable_edit_retries() {
     )
     .unwrap();
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
-    assert_eq!(edit("first", "2", "B", "one").0, 1);
+    let (rc, refused) = edit("first", "2", "B", "one");
+    assert_eq!((rc, verdict(&refused)), (5, "LEASE_REQUIRED"));
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
     verify_zckc7_1_epoch_session_dry_run_and_compaction();
     verify_bus_hardening_n34();
@@ -2943,8 +2946,8 @@ fn verify_operational_workspace_cli_workflow(bin: &str) {
     assert_eq!(
         conflict
             .get("error")
-            .and_then(|e| e.get("details"))
-            .and_then(|d| d.get("holder"))
+            .and_then(|e| e.get("evidence"))
+            .and_then(|e| e.get("holder"))
             .and_then(JsonValue::as_str),
         Some("agent-alpha")
     );
@@ -3480,10 +3483,21 @@ fn verify_operational_workspace_cli_workflow(bin: &str) {
         "workspace-swarm failed: {}",
         swarm.to_canonical_string()
     );
-    assert_eq!(
-        swarm.get("all_passed").and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    for check in [
+        "over_carve_refused",
+        "lease_conflict_detected",
+        "fence_handoff_monotonic",
+        "escape_refused",
+        "unleased_refused",
+        "exfil_refused",
+        "zero_secret_leak",
+        "idempotency_replayed",
+        "atlas_rebuild_parity",
+        "undo_executed",
+    ] {
+        let passed = swarm.get("data").and_then(|d| d.get(check));
+        assert_eq!(passed, Some(&JsonValue::Bool(true)), "{check}");
+    }
     assert_eq!(
         swarm
             .get("data")
@@ -3999,7 +4013,7 @@ fn verify_workspace_fork_compare_promote_cli(bin: &str) {
         .expect("overlapping_paths");
     assert_eq!(overlaps.len(), 1);
     assert_eq!(
-        overlaps[0].get("path").and_then(JsonValue::as_str),
+        hosted_plane::reply::text_in(&overlaps[0], "path"),
         Some("src/lib.rs")
     );
 
@@ -5129,8 +5143,8 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
     for method in &methods {
         let reply = ask(method);
         assert_eq!(verdict(&reply), "WORKSPACE_BUSY", "{method}, taken");
-        let details = reply.get("error").and_then(|e| e.get("details")).unwrap();
-        assert_eq!(details.get("dispatched"), Some(&JsonValue::Bool(false)));
+        let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+        assert_eq!(evidence.get("dispatched"), Some(&JsonValue::Bool(false)));
     }
     held.unlock().unwrap();
     assert!(shared.files() == before, "a refused request left something");

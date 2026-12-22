@@ -5,7 +5,10 @@ use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
 use crate::ffsd_client::{Ext4Backend, FfsdClient, FfsdWatchDelivery};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
 use crate::parser::{AndOrOp, Command, CondExpr, RedirectKind, Word, WordPart, parse_script};
-use crate::plane_client::{JsonVal, PlaneClient, PlaneError, PlaneReply};
+use crate::plane_client::{
+    JsonVal, PlaneClient, PlaneError, PlaneReply, exit_for_class, only_reads, recovery_query,
+    refusal,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -2606,17 +2609,17 @@ impl ShellState {
                     stderr.push_str(
                         "PERMISSION_DENIED: host control plane unavailable inside confined zone\n",
                     );
-                    1
+                    DENIED
                 }
             };
         }
         if let Err(e) = self.reload_services_if_mounted() {
             stderr.push_str(&format!("fos: state reload failed: {e}\n"));
-            return 1;
+            return INTERNAL;
         }
         let Some((sub, rest)) = args.split_first() else {
             stderr.push_str(
-                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|watch|fs-lease|mcp|image|approval|secret|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
+                "usage: fos <situation|doctor|confinement|config|fsck|sync|service|zone|watch|fs-lease|mcp|image|approval|secret|op|atlas|budget|lease|edit|edit-status|undo|swarm|fork|fork-edit|compare|promote|discard> ...\n",
             );
             return 2;
         };
@@ -2778,7 +2781,7 @@ impl ShellState {
                         }
                         Err(e) => {
                             stderr.push_str(&format!("fos fsck: failed: {e}\n"));
-                            1
+                            ffsd_exit(&e)
                         }
                     }
                 } else if let Some(p) = self.ext4_root_path.as_deref() {
@@ -2798,12 +2801,12 @@ impl ShellState {
                         }
                         Err(e) => {
                             stderr.push_str(&format!("fos fsck: failed: {e}\n"));
-                            1
+                            INTEGRITY
                         }
                     }
                 } else {
                     stderr.push_str("fos fsck: no --root-image or --ffsd-sock ext4 mounted\n");
-                    1
+                    UNAVAILABLE
                 }
             }
             "sync" => {
@@ -2824,7 +2827,7 @@ impl ShellState {
                         }
                         Err(e) => {
                             stderr.push_str(&format!("fos sync: failed: {e}\n"));
-                            1
+                            ffsd_exit(&e)
                         }
                     }
                 } else if let Some(p) = self.ext4_root_path.as_deref() {
@@ -2842,12 +2845,12 @@ impl ShellState {
                         }
                         Err(e) => {
                             stderr.push_str(&format!("fos sync: failed: {e}\n"));
-                            1
+                            INTEGRITY
                         }
                     }
                 } else {
                     stderr.push_str("fos sync: no --root-image or --ffsd-sock ext4 mounted\n");
-                    1
+                    UNAVAILABLE
                 }
             }
             "service" => {
@@ -2878,7 +2881,7 @@ impl ShellState {
                         };
                         let Some(rec) = self.services.services.get(name) else {
                             stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return 1;
+                            return NOT_FOUND;
                         };
                         let tok = rec.active_token.as_deref().unwrap_or("-");
                         stdout.push_str(&format!(
@@ -2912,7 +2915,7 @@ impl ShellState {
                                 stderr.push_str(&format!(
                                     "fos service token: `{name}` has no active authority token\n"
                                 ));
-                                1
+                                NOT_FOUND
                             }
                         }
                     }
@@ -2923,7 +2926,7 @@ impl ShellState {
                         };
                         let Some(rec) = self.services.services.get_mut(name) else {
                             stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return 1;
+                            return NOT_FOUND;
                         };
                         let old_region = rec.region_id;
                         let retired = rec.active_token.take();
@@ -2941,7 +2944,7 @@ impl ShellState {
                         if let Err(e) = self.persist_services_if_mounted() {
                             stderr
                                 .push_str(&format!("fos service {action}: persist failed: {e}\n"));
-                            return 1;
+                            return INTERNAL;
                         }
                         stdout.push_str(&format!(
                             "{action}={name} retired_region={old_region} retired_token={}\n",
@@ -2957,12 +2960,12 @@ impl ShellState {
                         let next_region = self.services.next_region_id;
                         let Some(rec) = self.services.services.get_mut(name) else {
                             stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return 1;
+                            return NOT_FOUND;
                         };
                         if rec.state == "ready" {
                             stderr
                                 .push_str(&format!("fos service start: `{name}` already ready\n"));
-                            return 1;
+                            return CONFLICT;
                         }
                         self.services.next_region_id += 1;
                         rec.generation = rec.generation.saturating_add(1);
@@ -2973,7 +2976,7 @@ impl ShellState {
                         let generation = rec.generation;
                         if let Err(e) = self.persist_services_if_mounted() {
                             stderr.push_str(&format!("fos service start: persist failed: {e}\n"));
-                            return 1;
+                            return INTERNAL;
                         }
                         stdout.push_str(&format!(
                             "started={name} region={next_region} gen={generation} active_token={new_tok}\n"
@@ -2988,7 +2991,7 @@ impl ShellState {
                         let next_region = self.services.next_region_id;
                         let Some(rec) = self.services.services.get_mut(name) else {
                             stderr.push_str(&format!("fos service: unknown service `{name}`\n"));
-                            return 1;
+                            return NOT_FOUND;
                         };
                         // Non-overlapping restart (`FOS-INV-04`): retire predecessor region and
                         // permanently revoke its authority token BEFORE launching replacement!
@@ -3009,7 +3012,7 @@ impl ShellState {
                         }
                         if let Err(e) = self.persist_services_if_mounted() {
                             stderr.push_str(&format!("fos service restart: persist failed: {e}\n"));
-                            return 1;
+                            return INTERNAL;
                         }
                         stdout.push_str(&format!(
                             "restarted={name} old_region={old_region} new_region={next_region} gen={generation} retired_token={} active_token={new_tok}\n",
@@ -3026,7 +3029,7 @@ impl ShellState {
                         let token = &sargs[1];
                         if self.services.revoked_tokens.contains(token) {
                             stdout.push_str(&format!("REVOKED_AUTHORITY {name} {token}\n"));
-                            return 1;
+                            return DENIED;
                         }
                         match self.services.services.get(name) {
                             Some(rec)
@@ -3038,7 +3041,7 @@ impl ShellState {
                             }
                             _ => {
                                 stdout.push_str(&format!("DENIED {name} {token}\n"));
-                                1
+                                DENIED
                             }
                         }
                     }
@@ -3063,7 +3066,7 @@ impl ShellState {
             }
             "doctor" | "confinement" | "config" | "audit" | "crash" | "graph" | "identity"
             | "anchor" | "exposure" | "capsule" | "approval" | "secret" | "image" | "atlas"
-            | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm" | "fork"
+            | "op" | "budget" | "lease" | "edit" | "edit-status" | "undo" | "swarm" | "fork"
             | "fork-edit" | "compare" | "promote" | "discard" => {
                 self.builtin_fos_plane(sub.as_str(), rest, stdout, stderr)
             }
@@ -3099,7 +3102,7 @@ impl ShellState {
         };
         let Some(client) = &self.ffsd_client else {
             stderr.push_str("fos watch: requires live --ffsd-sock backend\n");
-            return 1;
+            return UNAVAILABLE;
         };
         match action.as_str() {
             "register" => {
@@ -3171,7 +3174,7 @@ impl ShellState {
                     Ok(pair) => pair,
                     Err(e) => {
                         stderr.push_str(&format!("fos watch register: {e}\n"));
-                        return 1;
+                        return ffsd_exit(&e);
                     }
                 };
                 match client.watch_register(&physical, recursive, capacity) {
@@ -3210,7 +3213,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos watch register: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -3283,7 +3286,7 @@ impl ShellState {
                                         Ok(mapped) => *p = mapped,
                                         Err(e) => {
                                             stderr.push_str(&format!("fos watch poll: {e}\n"));
-                                            return 1;
+                                            return INTERNAL;
                                         }
                                     }
                                 }
@@ -3292,7 +3295,7 @@ impl ShellState {
                                         Ok(mapped) => *op = mapped,
                                         Err(e) => {
                                             stderr.push_str(&format!("fos watch poll: {e}\n"));
-                                            return 1;
+                                            return INTERNAL;
                                         }
                                     }
                                 }
@@ -3301,7 +3304,7 @@ impl ShellState {
                                         Ok(mapped) => *np = mapped,
                                         Err(e) => {
                                             stderr.push_str(&format!("fos watch poll: {e}\n"));
-                                            return 1;
+                                            return INTERNAL;
                                         }
                                     }
                                 }
@@ -3425,7 +3428,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos watch poll: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -3485,7 +3488,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos watch close: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -3509,7 +3512,7 @@ impl ShellState {
         };
         let Some(client) = &self.ffsd_client else {
             stderr.push_str("fos fs-lease: requires live --ffsd-sock backend\n");
-            return 1;
+            return UNAVAILABLE;
         };
         match action.as_str() {
             "acquire" => {
@@ -3564,13 +3567,13 @@ impl ShellState {
                 };
                 if let Err(e) = self.check_zone_writable() {
                     stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
-                    return 1;
+                    return ffsd_exit(&e);
                 }
                 let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
                     Ok(pair) => pair,
                     Err(e) => {
                         stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
-                        return 1;
+                        return ffsd_exit(&e);
                     }
                 };
                 match client.lease_acquire(&physical, reason.as_deref()) {
@@ -3608,7 +3611,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -3669,7 +3672,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos fs-lease release: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -3707,7 +3710,7 @@ impl ShellState {
                         Ok((_, phys)) => Some(phys),
                         Err(e) => {
                             stderr.push_str(&format!("fos fs-lease list: {e}\n"));
-                            return 1;
+                            return ffsd_exit(&e);
                         }
                     }
                 } else {
@@ -3759,7 +3762,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("fos fs-lease list: {e}\n"));
-                        1
+                        ffsd_exit(&e)
                     }
                 }
             }
@@ -4156,113 +4159,64 @@ impl ShellState {
         stdout: &mut String,
         stderr: &mut String,
     ) -> Result<PlaneReply, i32> {
-        let swarm = matches!(method, "workspace.swarm.run" | "workspace.swarm.status");
-        let edit_op = matches!(method, "workspace.edit" | "workspace.edit.status");
-        let strict_d2 = swarm || edit_op;
-        let reply = match self.plane_client.as_mut() {
-            Some(client) => client.call(principal, method, args),
-            None if strict_d2 => Err(PlaneError::BeforeDispatch("no hosted connection".into())),
-            None => {
-                stderr.push_str(
-                    "PLANE_UNAVAILABLE: connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK\n",
-                );
-                return Err(1);
+        let (reply, op_id) = match self.plane_client.as_mut() {
+            Some(client) => {
+                let reply = client.call(principal, method, args);
+                (reply, client.last_op_id().to_string())
             }
+            None => (Err(PlaneError::NotConnected), String::new()),
         };
-        match reply {
+        let error = match reply {
             Ok(rep) => {
                 if emit_raw_json {
                     stdout.push_str(&rep.raw_envelope);
                     stdout.push('\n');
                 }
-                Ok(rep)
+                return Ok(rep);
             }
-            Err(PlaneError::Remote {
+            Err(error) => error,
+        };
+        let (class, line, envelope) = match error {
+            PlaneError::Remote {
                 code,
+                class,
                 message,
                 raw_envelope,
-            }) => {
-                if emit_raw_json {
-                    stdout.push_str(&raw_envelope);
-                    stdout.push('\n');
-                } else {
-                    stderr.push_str(&format!("{code}: {message}\n"));
+            } => (class, format!("{code}: {message}"), raw_envelope),
+            // The plane may have done it. Only a question can tell.
+            lost if lost.after_dispatch() && !only_reads(method) => {
+                let query = recovery_query(principal, method, &op_id);
+                let message = format!(
+                    "no valid reply ({lost}). The change may have happened. Do not repeat it"
+                );
+                let mut line = format!("OUTCOME_UNKNOWN: {message}");
+                if let Some(query) = &query {
+                    line.push_str(&format!("\nask what became of it: {query}"));
                 }
-                Err(match (method, code.as_str()) {
-                    (_, "OUTCOME_UNKNOWN") if strict_d2 => 11,
-                    (_, "INVALID_ARGUMENT" | "INVALID_INPUT") if strict_d2 => 2,
-                    (_, "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "LEASE_REQUIRED")
-                        if strict_d2 =>
-                    {
-                        4
-                    }
-                    (_, "BUDGET_EXCEEDED") if strict_d2 => 6,
-                    (_, "WORKSPACE_BUSY" | "CUSTODY_UNAVAILABLE" | "WORKSPACE_NOT_BOUND")
-                        if strict_d2 =>
-                    {
-                        7
-                    }
-                    (_, "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR") if strict_d2 => 14,
-                    _ if swarm => 16,
-                    _ => 1,
-                })
+                let class = "unknown_outcome";
+                let fix = query.as_deref();
+                let envelope = refusal("OUTCOME_UNKNOWN", class, &message, "unknown", false, fix);
+                (class.into(), line, envelope)
             }
-            Err(e) if strict_d2 => {
-                let uncertain = matches!(method, "workspace.edit" | "workspace.swarm.run")
-                    && !matches!(e, PlaneError::BeforeDispatch(_));
-                let (code, message, wrote, exit) = if uncertain && swarm {
-                    (
-                        "OUTCOME_UNKNOWN",
-                        "Swarm reply lost or invalid. Use fos swarm status --run-id ID with the original actor. Do not resubmit.",
-                        "unknown",
-                        11,
-                    )
-                } else if uncertain {
-                    (
-                        "OUTCOME_UNKNOWN",
-                        "Edit reply lost or invalid. Use fos edit-status with the original agent and saved key. Do not repeat the edit blindly.",
-                        "unknown",
-                        11,
-                    )
-                } else {
-                    (
-                        "TRANSPORT_INTERRUPTED",
-                        "Could not complete the request. Check the hosted connection.",
-                        "none",
-                        7,
-                    )
+            other => {
+                let (code, class, again) = match other {
+                    PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false),
+                    PlaneError::RequestTooLarge => ("REQUEST_TOO_LARGE", "usage", false),
+                    _ => ("TRANSPORT_INTERRUPTED", "unavailable", true),
                 };
-                if emit_raw_json {
-                    let error = JsonVal::obj(vec![
-                        ("code", JsonVal::s(code)),
-                        ("message", JsonVal::s(message)),
-                        (
-                            "details",
-                            JsonVal::obj(vec![
-                                ("wrote", JsonVal::s(wrote)),
-                                ("retryable", JsonVal::Bool(!uncertain)),
-                            ]),
-                        ),
-                    ]);
-                    stdout.push_str(
-                        &JsonVal::obj(vec![
-                            ("ok", JsonVal::Bool(false)),
-                            ("error", error),
-                            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
-                        ])
-                        .to_json_string(),
-                    );
-                    stdout.push('\n');
-                } else {
-                    stderr.push_str(&format!("{code}: {message}\n"));
-                }
-                Err(exit)
+                let message = other.to_string();
+                let envelope = refusal(code, class, &message, "none", again, None);
+                (class.into(), format!("{code}: {message}"), envelope)
             }
-            Err(e) => {
-                stderr.push_str(&format!("{e}\n"));
-                Err(1)
-            }
+        };
+        if emit_raw_json {
+            stdout.push_str(&envelope);
+            stdout.push('\n');
+        } else {
+            stderr.push_str(&line);
+            stderr.push('\n');
         }
+        Err(exit_for_class(&class))
     }
 
     fn builtin_fos_plane(
@@ -4393,7 +4347,7 @@ impl ShellState {
                                         stderr.push_str(&format!(
                                             "fos image import: read `{spec}`: {e}\n"
                                         ));
-                                        return 1;
+                                        return NOT_FOUND;
                                     }
                                 };
                                 (spec.clone(), sha256_hex(&bytes))
@@ -4465,6 +4419,37 @@ impl ShellState {
                         stderr.push_str(&format!("fos image: unknown action `{other}`\n"));
                         2
                     }
+                }
+            }
+            "op" => {
+                let [action, principal, name] = filtered.as_slice() else {
+                    stderr.push_str("usage: fos op status <principal> <op_id> [--json]\n");
+                    return 2;
+                };
+                if action != "status" {
+                    stderr.push_str(&format!("fos op: unknown action `{action}`\n"));
+                    return 2;
+                }
+                match self.call_hosted_plane(
+                    principal,
+                    "op.reconcile",
+                    JsonVal::obj(vec![("op_id", JsonVal::s(name))]),
+                    want_json,
+                    stdout,
+                    stderr,
+                ) {
+                    Ok(rep) => {
+                        if !want_json {
+                            let text = |key| rep.data.get(key).and_then(JsonVal::as_str);
+                            stdout.push_str(&format!(
+                                "op={name} status={} method={}\n",
+                                text("status").unwrap_or("-"),
+                                text("method").unwrap_or("-"),
+                            ));
+                        }
+                        0
+                    }
+                    Err(c) => c,
                 }
             }
             "atlas" => {
@@ -4632,7 +4617,12 @@ impl ShellState {
                                     .unwrap_or(&[]);
                                 stdout.push_str(&format!("active_leases={}\n", leases.len()));
                                 for l in leases {
-                                    let p = l.get("path").and_then(JsonVal::as_str).unwrap_or("-");
+                                    // The holder chose the path. It must not write to
+                                    // the terminal of the one who lists it.
+                                    let path = l.get("path").and_then(|p| p.get("value"));
+                                    let path = path.and_then(|p| p.get("untrusted"));
+                                    let p = path.and_then(JsonVal::as_str).unwrap_or("-");
+                                    let p = p.escape_debug();
                                     let h =
                                         l.get("holder").and_then(JsonVal::as_str).unwrap_or("-");
                                     let tok =
@@ -8267,7 +8257,7 @@ impl ShellState {
                     .is_some_and(|z| z.state == "open")
                 {
                     stderr.push_str(&format!("ZONE_EXISTS: zone `{name}` is already open\n"));
-                    return 1;
+                    return CONFLICT;
                 }
                 let prev_gen = self.zones.zones.get(name).map_or(0, |z| z.generation);
                 let generation = prev_gen.saturating_add(1);
@@ -8298,13 +8288,13 @@ impl ShellState {
                     };
                     let Some(zroot) = rep.data.get("zone_root").and_then(JsonVal::as_str) else {
                         stderr.push_str("fos zone create: oci.materialize missing zone_root\n");
-                        return 1;
+                        return INTERNAL;
                     };
                     if let Err(e) = validate_zone_host_root(zroot) {
                         stderr.push_str(&format!(
                             "fos zone create: oci.materialize returned invalid zone_root: {e}\n"
                         ));
-                        return 1;
+                        return INTERNAL;
                     }
                     oci_root_reported = Some(zroot.to_string());
                     if self.has_ext4_root() {
@@ -8315,7 +8305,7 @@ impl ShellState {
                             stderr.push_str(&format!(
                                 "fos zone create: ext4 OCI import failed: {e}\n"
                             ));
-                            return 1;
+                            return INTERNAL;
                         }
                         // Once imported into the ext4 root, the ext4 subtree is authoritative;
                         // do NOT retain a live host_root fallback.
@@ -8336,7 +8326,7 @@ impl ShellState {
                     });
                     if let Err(e) = seed_res {
                         stderr.push_str(&format!("fos zone create: ext4 seed failed: {e}\n"));
-                        return 1;
+                        return INTERNAL;
                     }
                 }
                 self.zones.next_region_id += 1;
@@ -8358,7 +8348,7 @@ impl ShellState {
                 );
                 if let Err(e) = self.persist_zones_if_mounted() {
                     stderr.push_str(&format!("fos zone create: persist failed: {e}\n"));
-                    return 1;
+                    return INTERNAL;
                 }
                 if let Some(ref hr) = oci_root_reported {
                     stdout.push_str(&format!(
@@ -8396,7 +8386,7 @@ impl ShellState {
                 };
                 let Some(rec) = self.zones.zones.get(name) else {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
-                    return 1;
+                    return NOT_FOUND;
                 };
                 let tok = rec.active_token.as_deref().unwrap_or("-");
                 stdout.push_str(&format!(
@@ -8431,7 +8421,7 @@ impl ShellState {
                     }
                     None => {
                         stderr.push_str(&format!("fos zone token: `{name}` has no active token\n"));
-                        1
+                        NOT_FOUND
                     }
                 }
             }
@@ -8444,7 +8434,7 @@ impl ShellState {
                 let token = &zargs[1];
                 if self.zones.revoked_tokens.contains(token) {
                     stdout.push_str(&format!("REVOKED_AUTHORITY {name} {token}\n"));
-                    return 1;
+                    return DENIED;
                 }
                 match self.zones.zones.get(name) {
                     Some(rec)
@@ -8456,7 +8446,7 @@ impl ShellState {
                     }
                     _ => {
                         stdout.push_str(&format!("DENIED {name} {token}\n"));
-                        1
+                        DENIED
                     }
                 }
             }
@@ -8472,22 +8462,22 @@ impl ShellState {
                 let host_src = &zargs[2];
                 let Some(rec) = self.zones.zones.get(name).cloned() else {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
-                    return 1;
+                    return NOT_FOUND;
                 };
                 if rec.state != "open" {
                     stderr.push_str(&format!("ZONE_CLOSED: `{name}`\n"));
-                    return 1;
+                    return CONFLICT;
                 }
                 let bytes = match fs::read(host_src) {
                     Ok(b) => b,
                     Err(e) => {
                         stderr.push_str(&format!("fos zone install-elf: read {host_src}: {e}\n"));
-                        return 1;
+                        return NOT_FOUND;
                     }
                 };
                 if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
                     stderr.push_str("fos zone install-elf: source is not an ELF binary\n");
-                    return 1;
+                    return 2;
                 }
                 let mut child = self.make_confined_zone_shell(&rec);
                 child.zone_read_only = false; // host operator installation
@@ -8495,7 +8485,7 @@ impl ShellState {
                     Ok(p) => p,
                     Err(e) => {
                         stderr.push_str(&format!("fos zone install-elf: {e}\n"));
-                        return 1;
+                        return DENIED;
                     }
                 };
                 if self.has_ext4_root() {
@@ -8509,7 +8499,7 @@ impl ShellState {
                     });
                     if let Err(e) = res {
                         stderr.push_str(&format!("fos zone install-elf: ext4 write failed: {e}\n"));
-                        return 1;
+                        return INTERNAL;
                     }
                 } else if rec.host_root.is_some() {
                     let res = child.resolve_host_zone_path(zone_dst).and_then(|hp| {
@@ -8522,12 +8512,12 @@ impl ShellState {
                         stderr.push_str(&format!(
                             "fos zone install-elf: host zone write failed: {e}\n"
                         ));
-                        return 1;
+                        return INTERNAL;
                     }
                 } else {
                     stderr
                         .push_str("fos zone install-elf: zone has no mounted ext4 or host root\n");
-                    return 1;
+                    return UNAVAILABLE;
                 }
                 stdout.push_str(&format!(
                     "installed_elf={name} path={zone_dst} bytes={}\n",
@@ -8550,11 +8540,11 @@ impl ShellState {
                 }
                 let Some(rec) = self.zones.zones.get(name).cloned() else {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
-                    return 1;
+                    return NOT_FOUND;
                 };
                 if rec.state != "open" {
                     stderr.push_str(&format!("ZONE_CLOSED: zone `{name}` is retired\n"));
-                    return 1;
+                    return CONFLICT;
                 }
                 let cmd = &cmd_slice[0];
                 let cmd_args = &cmd_slice[1..];
@@ -8648,7 +8638,7 @@ impl ShellState {
                 let (old_region, old_gen) = {
                     let Some(rec) = self.zones.zones.get(name) else {
                         stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
-                        return 1;
+                        return NOT_FOUND;
                     };
                     (rec.region_id, rec.generation)
                 };
@@ -8663,12 +8653,12 @@ impl ShellState {
                         stderr.push_str(&format!(
                             "fos zone destroy: ffsd cancel_client failed: {e}\n"
                         ));
-                        return 1;
+                        return ffsd_exit(&e);
                     }
                 }
                 let Some(rec) = self.zones.zones.get_mut(name) else {
                     stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
-                    return 1;
+                    return NOT_FOUND;
                 };
                 let retired = rec.active_token.take();
                 rec.state = "closed".into();
@@ -8680,7 +8670,7 @@ impl ShellState {
                 }
                 if let Err(e) = self.persist_zones_if_mounted() {
                     stderr.push_str(&format!("fos zone destroy: persist failed: {e}\n"));
-                    return 1;
+                    return INTERNAL;
                 }
                 stdout.push_str(&format!(
                     "destroyed={name} retired_region={old_region} retired_token={}\n",
@@ -9008,19 +8998,39 @@ fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<
     }
 }
 
+// Exit codes of plan Appendix D.2. `fos` itself never exits with 1.
+const NOT_FOUND: i32 = 3;
+const CONFLICT: i32 = 4;
+const DENIED: i32 = 5;
+const UNAVAILABLE: i32 = 7;
+const INTEGRITY: i32 = 14;
+const INTERNAL: i32 = 16;
+
+/// The exit code for a refusal of the file service or of a path, which starts
+/// with its code.
+fn ffsd_exit(refusal: &str) -> i32 {
+    match refusal.split(':').next().unwrap_or_default() {
+        "BAD_REQUEST" | "FRAME_TOO_LARGE" => 2,
+        "LEASE_NOT_FOUND" | "WATCH_NOT_FOUND" => NOT_FOUND,
+        "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "STALE_MOUNT_GEN" => CONFLICT,
+        "EACCES" | "PERMISSION_DENIED" => DENIED,
+        "LEASE_LIMIT_EXCEEDED" | "WATCH_LIMIT_EXCEEDED" => 6,
+        "FS_ERROR" | "IO_ERROR" => 9,
+        "TRACE_UNAVAILABLE" | "UNKNOWN_OP" => 15,
+        _ => UNAVAILABLE,
+    }
+}
+
 fn emit_invalid_plane_arg(usage: &str, want_json: bool, stdout: &mut String, stderr: &mut String) {
     if want_json {
-        let error = JsonVal::obj(vec![
-            ("code", JsonVal::s("INVALID_ARGUMENT")),
-            ("message", JsonVal::s(usage)),
-            ("details", JsonVal::obj(vec![("wrote", JsonVal::s("none"))])),
-        ]);
-        let envelope = JsonVal::obj(vec![
-            ("ok", JsonVal::Bool(false)),
-            ("error", error),
-            ("meta", JsonVal::obj(vec![("source", JsonVal::s("fos-sh"))])),
-        ]);
-        stdout.push_str(&envelope.to_json_string());
+        stdout.push_str(&refusal(
+            "INVALID_ARGUMENT",
+            "usage",
+            usage,
+            "none",
+            false,
+            None,
+        ));
         stdout.push('\n');
     } else {
         stderr.push_str(usage);

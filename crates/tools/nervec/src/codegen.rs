@@ -432,7 +432,7 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out.push_str("\"#;\n\n");
 
     out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
-    out.push_str("pub enum Epistemic<T> {\n    Known(T),\n    Absent,\n    Withheld(String),\n    Unknown,\n    Stale(T),\n    Unavailable,\n}\n\n");
+    out.push_str("pub enum Epistemic<T> {\n    Known(T),\n    Pending { how: String },\n    Unknown { reason: String },\n    Withheld { how: String },\n    Stale { value: T, as_of: String },\n    Absent,\n}\n\n");
     out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
     out.push_str("pub struct Untrusted<T> {\n    pub value: T,\n    pub origin: String,\n}\n\n");
 

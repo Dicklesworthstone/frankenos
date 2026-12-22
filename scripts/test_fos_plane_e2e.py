@@ -19,10 +19,10 @@ communicating over a live Unix domain socket (`nerve.sock`):
      - `fos undo --agent alice` (verified real disk reverted!)
      - `fos fork exp-drop` + `fos discard exp-drop`
   4. Independent negative controls:
-     - `fos atlas query` with NO `--nerve-sock` -> exit 1 (`PLANE_UNAVAILABLE`)
+     - `fos atlas query` with NO `--nerve-sock` -> exit 7 (`PLANE_UNAVAILABLE`)
      - `fos zone create dev` + `fos zone exec dev -- fos situation` with `FOS_NERVE_SOCK` set ->
-       exit 1 (`PERMISSION_DENIED`, Doctrine C12 zone confinement!)
-     - Hostile mock `nerve.sock` returning mismatched `request_id` -> exit 1 (`MISMATCHED_REQUEST_ID`!)
+       exit 5 (`PERMISSION_DENIED`, Doctrine C12 zone confinement!)
+     - Hostile mock `nerve.sock` returning mismatched `request_id` -> exit 7 (`MISMATCHED_REQUEST_ID`!)
   5. The MCP stdio adapter lists and calls the bound workspace observer and refuses a hidden write.
      With nervec, compare the live catalogue with the generated workspace descriptor.
      With --fastmcp, also require legacy and modern discovery and invocation by that CLI.
@@ -160,7 +160,7 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
                 or b"CANARY_E2E_CORE" in raw or partition.exists()):
             raise ValueError(f"client field {field} reached crash capture")
     missing = run_fos(fos, server, "fos crash seal-core absent k1")
-    if missing.returncode != 1 or "CRASH_NOT_FOUND" not in missing.stderr or partition.exists():
+    if missing.returncode != 3 or "CRASH_NOT_FOUND" not in missing.stderr or partition.exists():
         raise ValueError("unknown crash accepted")
     sealed = call(f"seal-core {crash_id} k1")
     opaque = partition.read_bytes()
@@ -168,7 +168,7 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
             or sealed["record_digest"] != record["record_digest"] or "boot_slot" in sealed):
         raise ValueError("sealed evidence mismatch")
     second = run_fos(fos, server, f"fos crash seal-core {crashes[1]['crash_id']} k1")
-    if second.returncode != 1 or "CRASH_CONFLICT" not in second.stderr or partition.read_bytes() != opaque:
+    if second.returncode != 4 or "CRASH_CONFLICT" not in second.stderr or partition.read_bytes() != opaque:
         raise ValueError("unharvested evidence overwritten")
     if call("harvest --slot slot-a")["crash_id"] != crash_id:
         raise ValueError("harvested a different record")
@@ -251,8 +251,8 @@ def check_edit_retry(
     require(original["charged"] == 2 and original["replayed"] is False, "first charge")
     require(lost.returncode == 11 and key not in lost.stdout + lost.stderr, "lost reply")
     error = json.loads(lost.stdout)["error"]
-    require(error["code"] == "OUTCOME_UNKNOWN" and error["details"]["wrote"] == "unknown"
-            and error["details"]["retryable"] is False, "unknown disposition")
+    require(error["code"] == "OUTCOME_UNKNOWN" and error["wrote"] == "unknown"
+            and error["retryable"] is False, "unknown disposition")
     cut = journal.read_bytes()
     require(key.encode() not in cut, "key disclosure")
     status = run_fos(fos, server, f"fos edit-status alice --idem {key} --json")
@@ -400,7 +400,7 @@ def check_edit_retry(
     budget = [r["budget"] for r in view["child_budgets"] if r["agent"] == "alice"]
     require(len(budget) == 1 and budget[0]["spent"] == 2 and budget[0]["available"] == 88
             and view["committed_edits_total"] == 1 and view["atlas_applied_seq"] == len(rows)
-            and sorted((r["path"], r["holder"]) for r in view["active_leases"])
+            and sorted((r["path"]["value"]["untrusted"], r["holder"]) for r in view["active_leases"])
             == [("src/app.rs", "alice"), (other, "alice")], "balance and leases")
     fresh = f"fos edit alice {other} next --cost 2 --idem {os.urandom(16).hex()}"
     start = threading.Barrier(2, timeout=5)
@@ -444,11 +444,11 @@ def check_edit_retry(
         disc = run_fos(fos, absent, cmd)
         derr = json.loads(disc.stdout)["error"]
         require(disc.returncode == 7 and derr["code"] == "TRANSPORT_INTERRUPTED"
-                and derr["details"]["wrote"] == "none" and derr["details"]["retryable"] is True,
+                and derr["wrote"] == "none" and derr["retryable"] is True,
                 f"disconnected {cmd}")
     unleased = run_fos(fos, server, f"fos edit bob {other} nope --json")
-    require(unleased.returncode == 4 and json.loads(unleased.stdout)["error"]["code"] == "LEASE_REQUIRED",
-            "unleased edit D.2 exit 4")
+    require(unleased.returncode == 5 and json.loads(unleased.stdout)["error"]["code"] == "LEASE_REQUIRED",
+            "unleased edit D.2 exit 5")
     contended = run_fos(fos, server, "fos edit bob src/app.rs nope --json")
     require(contended.returncode == 4 and json.loads(contended.stdout)["error"]["code"] == "LEASE_CONFLICT",
             "contended edit D.2 exit 4")
@@ -1382,8 +1382,8 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
         error = json.loads(reply.stdout)["error"]
         require(reply.returncode == (11 if unknown else 7)
                 and error["code"] == ("OUTCOME_UNKNOWN" if unknown else "TRANSPORT_INTERRUPTED")
-                and error["details"]["wrote"] == ("unknown" if unknown else "none")
-                and error["details"]["retryable"] is not unknown, "transport outcome")
+                and error["wrote"] == ("unknown" if unknown else "none")
+                and error["retryable"] is not unknown, "transport outcome")
 
     before = journal.read_bytes()
     check_transport(run_fos(fos, root / "absent.sock", start), False)
@@ -1567,7 +1567,7 @@ def run_mismatch_socket_control(fos_bin: Path, scratch: Path) -> tuple[bool, str
     t.start()
     res = run_fos(fos_bin, sock_path, "fos atlas query")
     t.join(timeout=5.0)
-    ok = res.returncode == 1 and "MISMATCHED_REQUEST_ID" in res.stderr and len(seen) == 1
+    ok = res.returncode == 7 and "MISMATCHED_REQUEST_ID" in res.stderr and len(seen) == 1
     return ok, f"rc={res.returncode} stderr={res.stderr.strip()!r}"
 
 
@@ -2005,7 +2005,7 @@ def main() -> int:
                 errors.append(f"budget/lease setup failed: {r_ca.stderr} {r_cb.stderr} {r_la.stderr}")
             if r_ll.returncode != 0 or "active_leases=1" not in r_ll.stdout or "holder=alice" not in r_ll.stdout:
                 errors.append(f"fos lease list unexpected: {r_ll.stdout!r} {r_ll.stderr!r}")
-            if r_conflict.returncode != 1 or "LEASE_CONFLICT" not in r_conflict.stderr:
+            if r_conflict.returncode != 4 or "LEASE_CONFLICT" not in r_conflict.stderr:
                 errors.append(f"expected LEASE_CONFLICT for bob, got rc={r_conflict.returncode} err={r_conflict.stderr!r}")
 
             # 5. Live guarded edit + disk verification + cross-surface agreement
@@ -2080,7 +2080,7 @@ def main() -> int:
 
             # 10. Negative control: unconnected shell fails closed!
             r_unconn = run_fos(fos_bin, None, "fos atlas query")
-            if r_unconn.returncode != 1 or "PLANE_UNAVAILABLE" not in r_unconn.stderr:
+            if r_unconn.returncode != 7 or "PLANE_UNAVAILABLE" not in r_unconn.stderr:
                 errors.append(f"unconnected control failed: rc={r_unconn.returncode} err={r_unconn.stderr!r}")
 
             # 11. Negative control: confined zone cannot reach host nerve.sock (Doctrine C12)!
@@ -2090,7 +2090,7 @@ def main() -> int:
                 "fos zone create confined-min && fos zone exec confined-min -- fos situation",
                 env_extra={"FOS_NERVE_SOCK": str(nerve_sock)},
             )
-            if r_zone.returncode != 1 or "PERMISSION_DENIED" not in r_zone.stderr:
+            if r_zone.returncode != 5 or "PERMISSION_DENIED" not in r_zone.stderr:
                 errors.append(f"zone confinement control failed: rc={r_zone.returncode} out={r_zone.stdout!r} err={r_zone.stderr!r}")
 
             # 12. Negative control: hostile nerve.sock mismatched request_id fails closed!
@@ -2120,7 +2120,7 @@ def main() -> int:
             bad_sha = ("1" if overlay_sha[0] == "0" else "0") + overlay_sha[1:]
 
             r_bad_oci = run_fos(fos_bin, nerve_sock, f"fos image import debian:stable layers/base.tar@{base_sha} layers/overlay.tar@{bad_sha}")
-            if r_bad_oci.returncode != 1 or "INVALID_LAYER" not in r_bad_oci.stderr:
+            if r_bad_oci.returncode != 2 or "INVALID_LAYER" not in r_bad_oci.stderr:
                 errors.append(f"OCI tamper negative failed: rc={r_bad_oci.returncode} err={r_bad_oci.stderr!r}")
 
             r_imp = run_fos(fos_bin, nerve_sock, f"fos image import debian:stable layers/base.tar@{base_sha} layers/overlay.tar@{overlay_sha}")
@@ -2128,7 +2128,7 @@ def main() -> int:
                 errors.append(f"OCI import failed: rc={r_imp.returncode} out={r_imp.stdout!r} err={r_imp.stderr!r}")
 
             r_miss = run_fos(fos_bin, nerve_sock, "fos zone create ghost --image nonexistent:latest")
-            if r_miss.returncode != 1 or "OCI_IMAGE_NOT_FOUND" not in r_miss.stderr:
+            if r_miss.returncode != 3 or "OCI_IMAGE_NOT_FOUND" not in r_miss.stderr:
                 errors.append(f"missing OCI zone negative failed: rc={r_miss.returncode} err={r_miss.stderr!r}")
 
             r_zc = run_fos(fos_bin, nerve_sock, "fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release")
@@ -2169,7 +2169,7 @@ def main() -> int:
                     if pid2 == pid1 or s2.get("old_pid") != pid1:
                         errors.append(f"service restart did not replace OS PID: {s2!r}")
                     r_old_auth = run_fos(fos_bin, nerve_sock, f"fos service check-auth example {tok1}")
-                    if r_old_auth.returncode != 1 or "REVOKED_AUTHORITY" not in r_old_auth.stderr:
+                    if r_old_auth.returncode != 5 or "REVOKED_AUTHORITY" not in r_old_auth.stderr:
                         errors.append(f"old service authority not revoked: rc={r_old_auth.returncode} err={r_old_auth.stderr!r}")
                 r_flt = run_fos(fos_bin, nerve_sock, "fos service fault example")
                 if r_flt.returncode != 0 or "reaped=true" not in r_flt.stdout:
@@ -2178,7 +2178,7 @@ def main() -> int:
             # 21-23. Live Warden R2/R3 approval gate on service fault (SEC.06 / fos-w7zqs)
             r_svc4 = run_fos(fos_bin, nerve_sock, "fos service start example --json")
             r_unapp = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
-            if r_svc4.returncode != 0 or r_unapp.returncode != 1 or "APPROVAL_REQUIRED" not in r_unapp.stderr:
+            if r_svc4.returncode != 0 or r_unapp.returncode != 91 or "APPROVAL_REQUIRED" not in r_unapp.stderr:
                 errors.append(f"unapproved service fault gate failed: start={r_svc4.stderr!r} unapp={r_unapp.stderr!r}")
             r_ch = run_fos(
                 fos_bin,
@@ -2201,9 +2201,9 @@ def main() -> int:
                 )
                 r_other = run_fos(fos_bin, nerve_sock, "fos service stop example --require-approval op-e2e-1")
                 r_app = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
-                if r_other.returncode != 1 or "APPROVAL_EFFECT_MISMATCH" not in r_other.stderr:
+                if r_other.returncode != 91 or "APPROVAL_EFFECT_MISMATCH" not in r_other.stderr:
                     errors.append(f"approval of a fault stopped the service: {r_other.stdout!r} {r_other.stderr!r}")
-                if r_self.returncode != 1 or "DEPENDENT_REVIEWER_REFUSED" not in r_self.stderr:
+                if r_self.returncode != 5 or "DEPENDENT_REVIEWER_REFUSED" not in r_self.stderr:
                     errors.append(f"self-approval negative failed: {r_self.stderr!r}")
                 if r_okv.returncode != 0 or "admitted=1 ready=true" not in r_okv.stdout:
                     errors.append(f"independent approval failed: {r_okv.stdout!r} {r_okv.stderr!r}")
@@ -2224,7 +2224,7 @@ def main() -> int:
             r_s3 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1")
             if r_ul.returncode != 0 or r_sa.returncode != 0 or r_ir.returncode != 0 or r_rot.returncode != 0 or r_rev.returncode != 0:
                 errors.append(f"secret lifecycle failed: ul={r_ul.stderr!r} sa={r_sa.stderr!r} ir={r_ir.stderr!r} rot={r_rot.stderr!r} rev={r_rev.stderr!r}")
-            if r_raw.returncode != 1 or "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY" not in r_raw.stderr:
+            if r_raw.returncode != 5 or "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY" not in r_raw.stderr:
                 errors.append(f"secret raw export refusal failed: {r_raw.stderr!r}")
             if r_s1.returncode == 0 and r_s2.returncode == 0:
                 sig1 = json.loads(r_s1.stdout).get("data", {}).get("signature_hex", "")
@@ -2233,7 +2233,7 @@ def main() -> int:
                     errors.append("secret rotation did not change broker signature")
             else:
                 errors.append(f"secret sign failed: s1={r_s1.stderr!r} s2={r_s2.stderr!r}")
-            if r_s3.returncode != 1 or "SECRET_REVOKED" not in r_s3.stderr:
+            if r_s3.returncode != 5 or "SECRET_REVOKED" not in r_s3.stderr:
                 errors.append(f"revoked secret refusal failed: {r_s3.stderr!r}")
             wlog = (profile / "witness.log").read_text(encoding="utf-8", errors="replace")
             slog = (profile / "secrets-witness.log").read_text(encoding="utf-8", errors="replace") if (profile / "secrets-witness.log").exists() else ""
@@ -2262,7 +2262,7 @@ def main() -> int:
             else:
                 head0 = json.loads(r_c0.stdout).get("data", {}).get("authority_head", "")
                 r_own = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 1.1.1.1 --expected-head {head0} --actor alice")
-                if r_own.returncode != 1 or "OWNER_PERMISSION_DENIED" not in r_own.stderr:
+                if r_own.returncode != 5 or "OWNER_PERMISSION_DENIED" not in r_own.stderr:
                     errors.append(f"config wrong-owner negative failed: {r_own.stderr!r}")
                 r_c1 = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver=1.1.1.1 zone.hostname=franken-dev --expected-head {head0} --actor admin:net --json")
                 if r_c1.returncode != 0:
@@ -2270,13 +2270,13 @@ def main() -> int:
                 else:
                     head1 = json.loads(r_c1.stdout).get("data", {}).get("new_head", "")
                     r_cas = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 8.8.8.8 --expected-head {head0} --actor admin:net")
-                    if r_cas.returncode != 1 or "AUTHORITY_HEAD_MISMATCH" not in r_cas.stderr:
+                    if r_cas.returncode != 4 or "AUTHORITY_HEAD_MISMATCH" not in r_cas.stderr:
                         errors.append(f"config stale CAS negative failed: {r_cas.stderr!r}")
                     r_zcfg = run_fos(fos_bin, nerve_sock, "fos zone create cfgzone --image debian:stable && fos config views --zone cfgzone && fos zone exec cfgzone -- cat /etc/resolv.conf")
                     if r_zcfg.returncode != 0 or "nameserver 1.1.1.1" not in r_zcfg.stdout:
                         errors.append(f"config zone view sync failed: {r_zcfg.stdout!r} {r_zcfg.stderr!r}")
                     r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")
-                    if r_rev_imp.returncode != 1 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
+                    if r_rev_imp.returncode != 5 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
                         errors.append(f"config reverse import negative failed: {r_rev_imp.stderr!r}")
                     r_tr = run_fos(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
                     if r_tr.returncode != 0 or "outcome=reverted revision=3" not in r_tr.stdout:
@@ -2348,7 +2348,7 @@ def main() -> int:
             if r_id.returncode != 0 or '"epistemic_tag":"declared"' not in r_id.stdout or '"verified_fact":false' not in r_id.stdout:
                 errors.append(f"identity enroll/delegate/bind failed: {r_id.stdout!r} {r_id.stderr!r}")
             r_pw = run_fos(fos_bin, nerve_sock, "fos identity password-login admin")
-            if r_pw.returncode != 1 or "REMOTE_PASSWORD_AUTH_FORBIDDEN" not in r_pw.stderr:
+            if r_pw.returncode != 5 or "REMOTE_PASSWORD_AUTH_FORBIDDEN" not in r_pw.stderr:
                 errors.append(f"remote password refusal failed: {r_pw.stderr!r}")
 
             r_an = run_fos(fos_bin, nerve_sock, "fos anchor capture a1 1 && fos anchor verify a1 --json && fos anchor export-verify --json")
@@ -2363,7 +2363,7 @@ def main() -> int:
             if (
                 r_ex.returncode != 0
                 or '"actual_spent":200' not in r_ex.stdout
-                or '"epistemic":"Withheld"' not in r_ex.stdout
+                or '"state":"Withheld"' not in r_ex.stdout
                 or "CAPSULE_SECRET_CANARY_777" in r_ex.stdout
             ):
                 errors.append(f"exposure/capsule check failed: {r_ex.stdout!r} {r_ex.stderr!r}")

@@ -15,13 +15,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::agent_plane::{BudgetError, BudgetLedger};
+use crate::agent_plane::{BudgetError, BudgetLedger, EpistemicValue};
 use crate::approvals::Effect;
 use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::config::trial_op_id;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
 use crate::json::JsonValue;
+use crate::reply;
 use crate::secrets::SecretsVault;
 use crate::witness::{
     CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, now_ms,
@@ -140,18 +141,8 @@ impl WorkflowError {
     }
 
     pub fn to_envelope(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("ok", JsonValue::Bool(false)),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("code", JsonValue::str_val(self.code)),
-                    ("message", JsonValue::str_val(&self.message)),
-                    ("details", self.details.clone()),
-                ]),
-            ),
-            ("meta", hosted_meta("COOPERATIVE_GATE")),
-        ])
+        let meta = hosted_meta("COOPERATIVE_GATE");
+        reply::refusal(meta, self.code, &self.message, self.details.clone())
     }
 }
 
@@ -169,15 +160,19 @@ fn hosted_meta(posture: &str) -> JsonValue {
         ("os", JsonValue::str_val(host_os_name())),
         ("posture", JsonValue::str_val(posture)),
         ("kernel_fencing", JsonValue::Bool(false)),
+        ("schema", JsonValue::str_val(reply::ERROR_SCHEMA)),
+        (
+            "anchor",
+            EpistemicValue::Unknown {
+                reason: "a command without a server".into(),
+            }
+            .to_json(),
+        ),
     ])
 }
 
 fn ok_envelope(posture: &str, data: JsonValue) -> JsonValue {
-    JsonValue::obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        ("data", data),
-        ("meta", hosted_meta(posture)),
-    ])
+    reply::success(hosted_meta(posture), data)
 }
 
 fn is_forbidden_workspace_root(path: &Path) -> bool {
@@ -483,8 +478,6 @@ fn stale_epoch_err(presented: u64, current: u64) -> WorkflowError {
         "STALE_EPOCH",
         format!("idempotency epoch {presented} is behind current authenticated epoch {current}"),
         JsonValue::obj(vec![
-            ("wrote", JsonValue::str_val("none")),
-            ("retryable", JsonValue::Bool(false)),
             ("presented_epoch", JsonValue::Int(presented as i64)),
             ("current_epoch", JsonValue::Int(current as i64)),
         ]),
@@ -495,11 +488,10 @@ fn edit_unknown(op_id: Option<&str>) -> WorkflowError {
     WorkflowError::new(
         "OUTCOME_UNKNOWN",
         "edit outcome is uncertain. Query workspace-edit-status with the original key before taking further action",
-        JsonValue::obj(vec![
-            ("wrote", JsonValue::str_val("unknown")),
-            ("retryable", JsonValue::Bool(false)),
-            ("op_id", op_id.map_or(JsonValue::Null, JsonValue::str_val)),
-        ]),
+        JsonValue::obj(vec![(
+            "op_id",
+            op_id.map_or(JsonValue::Null, JsonValue::str_val),
+        )]),
     )
 }
 
@@ -1869,17 +1861,18 @@ pub fn workspace_lease_acquire<'a>(
     )
 }
 
-/// The refusal of a change to `path`, which this lease of somebody else covers.
-pub(crate) fn lease_conflict(path: &str, lease: &Lease) -> WorkflowError {
+/// The refusal of a change to `path`, which `author` chose and which this lease
+/// of somebody else covers.
+pub(crate) fn lease_conflict(path: &str, author: &str, lease: &Lease) -> WorkflowError {
     WorkflowError::new(
         "LEASE_CONFLICT",
         format!(
-            "path `{path}` is currently leased by `{}` ({} on `{}`)",
-            lease.holder, lease.lease_id, lease.path
+            "`{}` holds a lease on this path ({}). `evidence` names both paths",
+            lease.holder, lease.lease_id
         ),
         JsonValue::obj(vec![
-            ("path", JsonValue::str_val(path)),
-            ("leased_path", JsonValue::str_val(&lease.path)),
+            ("path", reply::untrusted(path, author)),
+            ("leased_path", reply::untrusted(&lease.path, &lease.holder)),
             ("holder", JsonValue::str_val(&lease.holder)),
             ("lease_id", JsonValue::str_val(&lease.lease_id)),
             ("fence_token", JsonValue::Int(lease.fence_token as i64)),
@@ -1895,6 +1888,7 @@ pub(crate) fn lease_conflict(path: &str, lease: &Lease) -> WorkflowError {
 fn overridden_leases<'p>(
     leases: &LeaseTable,
     agent: &str,
+    author: &str,
     paths: impl IntoIterator<Item = &'p str>,
     now: u64,
     force: bool,
@@ -1903,7 +1897,7 @@ fn overridden_leases<'p>(
     for path in paths {
         let others = leases.against(agent, path, now);
         if let (Some(nearest), false) = (others.last(), force) {
-            return Err(lease_conflict(path, nearest));
+            return Err(lease_conflict(path, author, nearest));
         }
         for lease in others {
             let name = JsonValue::obj(vec![
@@ -2028,7 +2022,7 @@ fn acquire_in(
             )
             .map_err(WorkflowError::from_plane)?;
         writer.cut_digest()?;
-        return Err(lease_conflict(&norm_path, existing));
+        return Err(lease_conflict(&norm_path, agent, existing));
     }
 
     for ended in proj.active_leases.expirations(&norm_path, now) {
@@ -2213,12 +2207,12 @@ pub fn workspace_lease_list<'a>(
         .live(profile.now())
         .map(|l| {
             JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&l.path)),
+                ("path", reply::untrusted(&l.path, &l.holder)),
                 ("lease_id", JsonValue::str_val(&l.lease_id)),
                 ("holder", JsonValue::str_val(&l.holder)),
                 ("fence_token", JsonValue::Int(l.fence_token as i64)),
                 ("expires_at_ms", l.end_json()),
-                ("reason", JsonValue::str_val(&l.reason)),
+                ("reason", reply::untrusted(&l.reason, &l.holder)),
                 ("acquired_seq", JsonValue::Int(l.acquired_seq as i64)),
             ])
         })
@@ -2647,7 +2641,7 @@ fn edit_in_scoped(
     // 2. Lease check: caller MUST hold an active advisory lease on the target path.
     let lease = match proj.active_leases.covering(&norm_path, profile.now()) {
         Some(active) if active.holder == agent => active.clone(),
-        Some(active) => return Err(lease_conflict(&norm_path, active)),
+        Some(active) => return Err(lease_conflict(&norm_path, agent, active)),
         None => {
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
@@ -3039,11 +3033,12 @@ fn undo_in(
 
     let leases = &proj.active_leases;
     let paths = plan.iter().map(|step| step.edit.path.as_str());
-    let overridden = overridden_leases(leases, actor, paths, now, force)?;
+    let overridden = overridden_leases(leases, actor, actor, paths, now, force)?;
 
     let mut restored_records: Vec<JsonValue> = Vec::with_capacity(plan.len());
     for step in plan {
-        let against = overridden_leases(leases, actor, [step.edit.path.as_str()], now, true)?;
+        let path = [step.edit.path.as_str()];
+        let against = overridden_leases(leases, actor, actor, path, now, true)?;
         let undo_seq = witness.head_seq() + 1;
         let undo_op_id = format!("op-undo-{undo_seq}");
         witness
@@ -3117,7 +3112,7 @@ fn undo_in(
         JsonValue::obj(vec![
             ("undone_count", JsonValue::Int(restored_records.len() as i64)),
             ("restored", JsonValue::Array(restored_records)),
-            ("overridden_leases", overridden),
+            ("overridden_leases", reply::mark_texts(overridden, actor)),
             ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
             ("workspace_file_count", JsonValue::Int(file_count as i64)),
             ("matches_initial_tree", JsonValue::Bool(matches_initial)),
@@ -3136,14 +3131,10 @@ fn swarm_files(run_id: &str, agents: i64) -> Vec<String> {
 }
 
 fn swarm_unknown(intent: Option<&WitnessRecord>, head: u64) -> WorkflowError {
-    let mut fields = vec![
-        ("wrote", JsonValue::str_val("unknown")),
-        ("retryable", JsonValue::Bool(false)),
-        (
-            "status_method",
-            JsonValue::str_val("workspace.swarm.status"),
-        ),
-    ];
+    let mut fields = vec![(
+        "status_method",
+        JsonValue::str_val("workspace.swarm.status"),
+    )];
     if let Some(record) = intent {
         fields.extend([
             ("op_id", JsonValue::str_val(&record.op_id)),
@@ -3663,7 +3654,7 @@ pub fn workspace_situation<'a>(
         .live(profile.now())
         .map(|l| {
             JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&l.path)),
+                ("path", reply::untrusted(&l.path, &l.holder)),
                 ("lease_id", JsonValue::str_val(&l.lease_id)),
                 ("holder", JsonValue::str_val(&l.holder)),
                 ("fence_token", JsonValue::Int(l.fence_token as i64)),
@@ -3785,13 +3776,16 @@ pub(crate) fn query_workspace_records<'a>(
                 direct || receipt
             })
         })
-        .map(WitnessRecord::to_json)
+        .map(|rec| reply::mark_texts(rec.to_json(), &rec.principal))
         .collect();
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
             ("rebuilt_from_empty_view", JsonValue::Bool(reset_view)),
-            ("atlas", atlas.to_query_json()),
+            (
+                "atlas",
+                reply::mark_texts(atlas.to_query_json(), "hosted-plane"),
+            ),
             ("matched_records", JsonValue::Int(matches.len() as i64)),
             ("records", JsonValue::Array(matches)),
         ]),
@@ -4045,12 +4039,7 @@ pub fn workspace_swarm_run(
         && zero_secret_leak
         && (!undo_at_end || undo_restored_exact_tree);
 
-    Ok(JsonValue::obj(vec![
-        ("ok", JsonValue::Bool(all_passed)),
-        ("all_passed", JsonValue::Bool(all_passed)),
-        (
-            "data",
-            JsonValue::obj(vec![
+    let report = JsonValue::obj(vec![
                 ("agents", JsonValue::Int(agent_count as i64)),
                 ("initial_tree_digest", JsonValue::str_val(&initial_tree_digest)),
                 ("over_carve_refused", JsonValue::Bool(over_carve_refused)),
@@ -4065,10 +4054,12 @@ pub fn workspace_swarm_run(
                 ("undo_executed", JsonValue::Bool(undo_at_end)),
                 ("undo_restored_exact_tree", JsonValue::Bool(undo_restored_exact_tree)),
                 ("situation", final_sit.get("data").cloned().unwrap_or(JsonValue::Null)),
-            ]),
-        ),
-        ("meta", hosted_meta("COOPERATIVE_GATE")),
-    ]))
+    ]);
+    if !all_passed {
+        let message = "a check of the swarm run failed. The evidence says which";
+        return Err(WorkflowError::new("SWARM_CHECK_FAILED", message, report));
+    }
+    Ok(ok_envelope("COOPERATIVE_GATE", report))
 }
 
 fn validate_branch_name(branch: &str) -> Result<(), WorkflowError> {
@@ -4180,7 +4171,9 @@ pub fn workspace_fork<'a>(
         let (_n1, src) = ws.resolve_rel(rel)?;
         let (_n2, dst) = fork_jail.resolve_rel(rel)?;
         let bytes = fs::read(&src).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("read source {rel} failed: {e}"), JsonValue::Null)
+            let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
+            let why = format!("reading a file of the workspace failed: {e}");
+            WorkflowError::new("IO_ERROR", why, JsonValue::obj(path))
         })?;
         atomic_write_file(&dst, &bytes, op_seq)?;
     }
@@ -4540,8 +4533,14 @@ pub fn workspace_compare<'a>(
             ("primary_tree_digest", JsonValue::str_val(&primary_tree_digest)),
             ("primary_file_count", JsonValue::Int(primary_files as i64)),
             ("compared_count", JsonValue::Int(comparisons.len() as i64)),
-            ("branches", JsonValue::Array(comparisons)),
-            ("overlapping_paths", JsonValue::Array(conflicts)),
+            (
+                "branches",
+                reply::mark_texts(JsonValue::Array(comparisons), "hosted-plane"),
+            ),
+            (
+                "overlapping_paths",
+                reply::mark_texts(JsonValue::Array(conflicts), "hosted-plane"),
+            ),
         ]),
     ))
 }
@@ -4565,6 +4564,7 @@ enum PromoteChange {
 
 /// The files that a promotion changes, and the leases that it overrides.
 struct Promotion {
+    author: String,
     changes: Vec<PromoteChange>,
     overridden: JsonValue,
 }
@@ -4601,6 +4601,8 @@ fn promotion_of(branch: &str, force: bool, plan: &Promotion) -> Effect {
         method: "workspace.promote".into(),
         target: branch.into(),
         details: JsonValue::obj(vec![
+            // Who chose the paths.
+            ("agent", JsonValue::str_val(&plan.author)),
             ("force", JsonValue::Bool(force)),
             ("files_changed", JsonValue::Int(changes.len() as i64)),
             (
@@ -4673,6 +4675,21 @@ fn plan_promotion(
     let primary_map = ws.tree_map()?;
     let branch_map = fork_jail.tree_map()?;
 
+    // The author of the branch chose the paths. They have no place in the words
+    // that the one who promotes it reads (FOS-INV-38).
+    let refused = |code, why: String, rel: &str| {
+        let path = reply::untrusted(rel, &br.agent);
+        let why = format!("{why}. `evidence.path` names it");
+        WorkflowError::new(code, why, JsonValue::obj(vec![("path", path)]))
+    };
+    let outside = |e: WorkflowError, rel: &str| {
+        refused(
+            e.code,
+            "a file of the branch has no place in the workspace".into(),
+            rel,
+        )
+    };
+
     // Collect removals first so file->dir and dir->file transitions execute cleanly
     // (removals clear old paths and empty parent dirs before writes create replacements)
     // and compose symmetrically with reverse-order `workspace_undo`.
@@ -4680,14 +4697,9 @@ fn plan_promotion(
     let mut removed_paths: BTreeSet<String> = BTreeSet::new();
     for rel in primary_map.keys() {
         if !branch_map.contains_key(rel) {
-            let (_n, p_phys) = ws.resolve_rel(rel)?;
-            let pre_bytes = fs::read(&p_phys).map_err(|e| {
-                WorkflowError::new(
-                    "IO_ERROR",
-                    format!("read primary file {rel} failed: {e}"),
-                    JsonValue::Null,
-                )
-            })?;
+            let (_n, p_phys) = ws.resolve_rel(rel).map_err(|e| outside(e, rel))?;
+            let pre_bytes = fs::read(&p_phys)
+                .map_err(|e| refused("IO_ERROR", format!("reading a file failed: {e}"), rel))?;
             removed_paths.insert(rel.clone());
             changes.push(PromoteChange::Remove {
                 rel: rel.clone(),
@@ -4700,40 +4712,39 @@ fn plan_promotion(
         if primary_map.get(rel) == Some(b_digest) {
             continue;
         }
-        let (_n1, b_phys) = fork_jail.resolve_rel(rel)?;
-        let (_n2, p_phys) = ws.resolve_rel(rel)?;
+        let (_n1, b_phys) = fork_jail.resolve_rel(rel).map_err(|e| outside(e, rel))?;
+        let (_n2, p_phys) = ws.resolve_rel(rel).map_err(|e| outside(e, rel))?;
         let b_meta = fs::symlink_metadata(&b_phys).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("stat fork file {rel} failed: {e}"), JsonValue::Null)
+            refused(
+                "IO_ERROR",
+                format!("reading a file of the branch failed: {e}"),
+                rel,
+            )
         })?;
         if b_meta.file_type().is_symlink() || !b_meta.is_file() {
-            return Err(WorkflowError::new(
+            return Err(refused(
                 "WORKSPACE_ESCAPE_REFUSED",
-                format!("fork target `{rel}` is not a regular file"),
-                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                "a target in the branch is not a regular file".into(),
+                rel,
             ));
         }
         if b_meta.len() > MAX_EDIT_BYTES as u64 {
-            return Err(WorkflowError::new(
-                "EDIT_TOO_LARGE",
-                format!(
-                    "fork file `{rel}` ({} bytes) exceeds limit {MAX_EDIT_BYTES}",
-                    b_meta.len()
-                ),
-                JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
-            ));
+            let why = format!(
+                "a file of the branch ({} bytes) exceeds the limit of {MAX_EDIT_BYTES}",
+                b_meta.len()
+            );
+            return Err(refused("EDIT_TOO_LARGE", why, rel));
         }
         let new_bytes = fs::read(&b_phys).map_err(|e| {
-            WorkflowError::new("IO_ERROR", format!("read fork file {rel} failed: {e}"), JsonValue::Null)
+            refused(
+                "IO_ERROR",
+                format!("reading a file of the branch failed: {e}"),
+                rel,
+            )
         })?;
         if is_protected(profile.vault, &new_bytes) {
-            return Err(WorkflowError::new(
-                "EXFIL_REFUSED",
-                format!("refused promoting protected material in `{branch}:{rel}`"),
-                JsonValue::obj(vec![
-                    ("branch", JsonValue::str_val(branch)),
-                    ("path", JsonValue::str_val(rel)),
-                ]),
-            ));
+            let why = format!("a file of `{branch}` holds protected material");
+            return Err(refused("EXFIL_REFUSED", why, rel));
         }
         let (pre_existed, pre_bytes) = match fs::symlink_metadata(&p_phys) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
@@ -4748,28 +4759,21 @@ fn plan_promotion(
                     cursor = parent;
                 }
                 if !ancestor_removed {
-                    return Err(WorkflowError::new(
+                    return Err(refused(
                         "WORKSPACE_ESCAPE_REFUSED",
-                        format!("ancestor of `{rel}` is not a directory"),
-                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                        "a target lies below a file".into(),
+                        rel,
                     ));
                 }
                 (false, None)
             }
             Err(e) => {
-                return Err(WorkflowError::new(
-                    "IO_ERROR",
-                    format!("stat primary file {rel} failed: {e}"),
-                    JsonValue::Null,
-                ));
+                let why = format!("reading a target failed: {e}");
+                return Err(refused("IO_ERROR", why, rel));
             }
             Ok(meta) if meta.is_file() => {
                 let b = fs::read(&p_phys).map_err(|e| {
-                    WorkflowError::new(
-                        "IO_ERROR",
-                        format!("read primary file {rel} failed: {e}"),
-                        JsonValue::Null,
-                    )
+                    refused("IO_ERROR", format!("reading a target failed: {e}"), rel)
                 })?;
                 (true, Some(b))
             }
@@ -4780,19 +4784,19 @@ fn plan_promotion(
                     .any(|p| p.starts_with(&prefix) && removed_paths.contains(p))
                     && !branch_map.keys().any(|p| p.starts_with(&prefix));
                 if !cleared_by_removes {
-                    return Err(WorkflowError::new(
+                    return Err(refused(
                         "WORKSPACE_ESCAPE_REFUSED",
-                        format!("primary target `{rel}` is an existing directory"),
-                        JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                        "a target is an existing directory".into(),
+                        rel,
                     ));
                 }
                 (false, None)
             }
             Ok(_) => {
-                return Err(WorkflowError::new(
+                return Err(refused(
                     "WORKSPACE_ESCAPE_REFUSED",
-                    format!("primary target `{rel}` is not a regular file"),
-                    JsonValue::obj(vec![("path", JsonValue::str_val(rel))]),
+                    "a target is not a regular file".into(),
+                    rel,
                 ));
             }
         };
@@ -4807,8 +4811,10 @@ fn plan_promotion(
     let paths = changes.iter().map(|change| match change {
         PromoteChange::Write { rel, .. } | PromoteChange::Remove { rel, .. } => rel.as_str(),
     });
-    let overridden = overridden_leases(&proj.active_leases, actor, paths, profile.now(), force)?;
+    let (leases, now) = (&proj.active_leases, profile.now());
+    let overridden = overridden_leases(leases, actor, &br.agent, paths, now, force)?;
     Ok(Promotion {
+        author: br.agent,
         changes,
         overridden,
     })
@@ -4864,6 +4870,7 @@ pub fn workspace_promote(
     }
     profile.require_custody(&jail)?;
     let Promotion {
+        author,
         changes,
         overridden,
     } = plan;
@@ -4961,7 +4968,7 @@ pub fn workspace_promote(
                         ]),
                     )
                     .map_err(WorkflowError::from_plane)?;
-                applied_paths.push(JsonValue::str_val(&rel));
+                applied_paths.push(reply::untrusted(&rel, &author));
             }
             PromoteChange::Remove {
                 rel,
@@ -4992,7 +4999,7 @@ pub fn workspace_promote(
                     fs::remove_file(&phys_primary).map_err(|e| {
                         WorkflowError::new(
                             "IO_ERROR",
-                            format!("remove promoted deleted file {rel} failed: {e}"),
+                            format!("removing a file failed: {e}"),
                             JsonValue::Null,
                         )
                     })?;
@@ -5024,7 +5031,7 @@ pub fn workspace_promote(
                         ]),
                     )
                     .map_err(WorkflowError::from_plane)?;
-                applied_paths.push(JsonValue::str_val(&rel));
+                applied_paths.push(reply::untrusted(&rel, &author));
             }
         }
     }
@@ -5055,7 +5062,7 @@ pub fn workspace_promote(
         JsonValue::obj(vec![
             ("branch", JsonValue::str_val(branch)),
             ("status", JsonValue::str_val(BranchStatus::Promoted.as_str())),
-            ("overridden_leases", overridden),
+            ("overridden_leases", reply::mark_texts(overridden, actor)),
             ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
             ("applied_paths", JsonValue::Array(applied_paths)),
             ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),

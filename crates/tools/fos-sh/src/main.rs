@@ -560,7 +560,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             .arg(&profile)
             .arg("--workspace")
             .arg(&workspace)
-            .args(["--timeout-secs", "30"])
+            .args(["--timeout-secs", "600"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -644,7 +644,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // 4. Negative control: bob contends alice's active lease -> LEASE_CONFLICT
         let (code, out, err) =
             eval_cmd(&mut sh, "fos lease acquire bob src/app.rs --reason contend")?;
-        if code != 1 || !err.contains("LEASE_CONFLICT") {
+        if code != 4 || !err.contains("LEASE_CONFLICT") {
             return Err(format!(
                 "T4 lease conflict negative failed: code={code} out={out} err={err}"
             ));
@@ -794,7 +794,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // 11. Negative controls: disconnected shell + confined zone refusal
         let mut disconnected = ShellState::new();
         let (code, _out, err) = eval_cmd(&mut disconnected, "fos atlas query")?;
-        if code != 1 || !err.contains("PLANE_UNAVAILABLE") {
+        if code != 7 || !err.contains("PLANE_UNAVAILABLE") {
             return Err(format!(
                 "T11 disconnected negative failed: code={code} err={err}"
             ));
@@ -803,7 +803,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos zone create confined-min && fos zone exec confined-min -- fos situation",
         )?;
-        if code != 1 || !err.contains("PERMISSION_DENIED") {
+        if code != 5 || !err.contains("PERMISSION_DENIED") {
             return Err(format!(
                 "T11 zone confinement negative failed: code={code} err={err}"
             ));
@@ -828,7 +828,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         hostile_sh.set_nerve_socket(hostile_sock);
         let (code, _out, err) = eval_cmd(&mut hostile_sh, "fos situation")?;
         let _ = srv.join();
-        if code != 1 || !err.contains("MISMATCHED_REQUEST_ID") {
+        if code != 7 || !err.contains("MISMATCHED_REQUEST_ID") {
             return Err(format!(
                 "T12 hostile request_id negative failed: code={code} err={err}"
             ));
@@ -873,7 +873,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos image import debian:stable layers/base.tar@{base_sha} layers/overlay.tar@{bad_overlay_sha}"
             ),
         )?;
-        if code != 1 || !err.contains("INVALID_LAYER") {
+        if code != 2 || !err.contains("INVALID_LAYER") {
             return Err(format!(
                 "T13 tampered OCI SHA-256 negative failed: code={code} err={err}"
             ));
@@ -908,7 +908,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) =
             eval_cmd(&mut sh, "fos zone create ghost --image nonexistent:latest")?;
-        if code != 1 || !err.contains("OCI_IMAGE_NOT_FOUND") {
+        if code != 3 || !err.contains("OCI_IMAGE_NOT_FOUND") {
             return Err(format!(
                 "T14 missing OCI image negative failed: code={code} err={err}"
             ));
@@ -978,13 +978,13 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, out, err) = eval_cmd(&mut sh, &format!("fos zone check-auth dev {old_tok}"))?;
-        if code != 1 || !out.contains("REVOKED_AUTHORITY") {
+        if code != 5 || !out.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T16 revoked authority check failed: code={code} out={out} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos zone exec dev -- /bin/probe")?;
-        if code != 1 || !err.contains("ZONE_CLOSED") {
+        if code != 4 || !err.contains("ZONE_CLOSED") {
             return Err(format!(
                 "T16 closed zone exec negative failed: code={code} err={err}"
             ));
@@ -1050,7 +1050,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) =
             eval_cmd(&mut sh, &format!("fos service check-auth example {tok_1}"))?;
-        if code != 1 || !err.contains("REVOKED_AUTHORITY") {
+        if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T18 old authority must be revoked after restart: code={code} err={err}"
             ));
@@ -1073,14 +1073,14 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos service ping example")?;
-        if code != 1 || !err.contains("SERVICE_NOT_RUNNING") {
+        if code != 4 || !err.contains("SERVICE_NOT_RUNNING") {
             return Err(format!(
                 "T19 faulted service ping must fail closed: code={code} err={err}"
             ));
         }
         let (code, _out, err) =
             eval_cmd(&mut sh, &format!("fos service check-auth example {tok_2}"))?;
-        if code != 1 || !err.contains("REVOKED_AUTHORITY") {
+        if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T19 faulted authority must be revoked: code={code} err={err}"
             ));
@@ -1116,7 +1116,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         thread::sleep(std::time::Duration::from_millis(50));
         let (code, _out, err) =
             eval_cmd(&mut sh, &format!("fos service check-auth example {tok_3}"))?;
-        if code != 1 || !err.contains("REVOKED_AUTHORITY") {
+        if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T20 external crash must auto-revoke tok_3: code={code} err={err}"
             ));
@@ -1146,7 +1146,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos service fault example --require-approval op-gate-1",
         )?;
-        if code != 1 || !err.contains("APPROVAL_REQUIRED") {
+        if code != 91 || !err.contains("APPROVAL_REQUIRED") {
             return Err(format!(
                 "T21 unapproved gated fault must fail with APPROVAL_REQUIRED: code={code} err={err}"
             ));
@@ -1182,7 +1182,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer alice"
             ),
         )?;
-        if code != 1 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
+        if code != 5 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
             return Err(format!(
                 "T22 self-vote must fail with DEPENDENT_REVIEWER_REFUSED: code={code} err={err}"
             ));
@@ -1193,7 +1193,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer helper --controller alice"
             ),
         )?;
-        if code != 1 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
+        if code != 5 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
             return Err(format!(
                 "T22 proposer-controlled reviewer must fail: code={code} err={err}"
             ));
@@ -1204,7 +1204,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos approval vote op-gate-1 {dig_1} no-rollback-mutated nonce-gate-1 --reviewer op-bob"
             ),
         )?;
-        if code != 1 || !err.contains("CHALLENGE_SUMMARY_MISMATCH") {
+        if code != 4 || !err.contains("CHALLENGE_SUMMARY_MISMATCH") {
             return Err(format!(
                 "T22 mutated compensation summary must fail: code={code} err={err}"
             ));
@@ -1226,7 +1226,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer op-carol --spawner init.supervisor"
             ),
         )?;
-        if code != 1 || !err.contains("STALE_PRESENCE_REPLAY") {
+        if code != 5 || !err.contains("STALE_PRESENCE_REPLAY") {
             return Err(format!(
                 "T22 replayed presence nonce must fail: code={code} err={err}"
             ));
@@ -1237,7 +1237,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos service stop example --require-approval op-gate-1",
         )?;
-        if code != 1 || !err.contains("APPROVAL_EFFECT_MISMATCH") {
+        if code != 91 || !err.contains("APPROVAL_EFFECT_MISMATCH") {
             return Err(format!(
                 "T22 an approval of a fault must not stop the service: code={code} err={err}"
             ));
@@ -1283,7 +1283,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos service fault example --require-approval op-gate-1",
         )?;
-        if code != 1 || !err.contains("APPROVAL_ALREADY_CONSUMED") {
+        if code != 4 || !err.contains("APPROVAL_ALREADY_CONSUMED") {
             return Err(format!(
                 "T23 consumed approval replay must fail: code={code} err={err}"
             ));
@@ -1294,13 +1294,13 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         const CANARY_V1: &str = "CANARY_SEC05_LIVE_DO_NOT_LEAK";
         const CANARY_V2: &str = "CANARY_SEC05_ROTATED_V2";
         let (code, _out, err) = eval_cmd(&mut sh, &format!("fos secret add api-key {CANARY_V1}"))?;
-        if code != 1 || !err.contains("VAULT_LOCKED") {
+        if code != 5 || !err.contains("VAULT_LOCKED") {
             return Err(format!(
                 "T24 locked vault must refuse add: code={code} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos secret unlock wrong-passphrase")?;
-        if code != 1 || !err.contains("INVALID_OPERATOR_PASSPHRASE") {
+        if code != 5 || !err.contains("INVALID_OPERATOR_PASSPHRASE") {
             return Err(format!(
                 "T24 wrong passphrase must fail: code={code} err={err}"
             ));
@@ -1309,7 +1309,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos secret unlock frankenos-operator-unlock --role broker",
         )?;
-        if code != 1 || !err.contains("OPERATOR_ROLE_REQUIRED") {
+        if code != 5 || !err.contains("OPERATOR_ROLE_REQUIRED") {
             return Err(format!(
                 "T24 broker role unlock must fail: code={code} err={err}"
             ));
@@ -1339,7 +1339,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos secret export-raw api-key")?;
-        if code != 1 || !err.contains("RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY") {
+        if code != 5 || !err.contains("RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY") {
             return Err(format!(
                 "T24 raw secret export must fail closed: code={code} err={err}"
             ));
@@ -1359,7 +1359,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos secret sign ref-1 agent-a https://evil.example sess-1 digest-abc",
         )?;
-        if code != 1 || !err.contains("DESTINATION_NOT_AUTHORIZED") {
+        if code != 5 || !err.contains("DESTINATION_NOT_AUTHORIZED") {
             return Err(format!(
                 "T25 wrong destination must fail: code={code} err={err}"
             ));
@@ -1368,7 +1368,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos secret sign ref-1 agent-a https://api.example sess-wrong digest-abc",
         )?;
-        if code != 1 || !err.contains("SESSION_BINDING_MISMATCH") {
+        if code != 5 || !err.contains("SESSION_BINDING_MISMATCH") {
             return Err(format!(
                 "T25 wrong session must fail: code={code} err={err}"
             ));
@@ -1448,7 +1448,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc",
         )?;
-        if code != 1 || !err.contains("SECRET_REVOKED") {
+        if code != 5 || !err.contains("SECRET_REVOKED") {
             return Err(format!(
                 "T26 revoked secret must refuse sign: code={code} err={err}"
             ));
@@ -1550,7 +1550,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos config set net.dns.nameserver 1.1.1.1 --expected-head {cfg_head_0} --actor alice"
             ),
         )?;
-        if code != 1 || !err.contains("OWNER_PERMISSION_DENIED") {
+        if code != 5 || !err.contains("OWNER_PERMISSION_DENIED") {
             return Err(format!("T30 wrong owner must fail: code={code} err={err}"));
         }
         let (code, _out, err) = eval_cmd(
@@ -1559,7 +1559,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos config set service.ffsd.max_dirty_mb 99999 --expected-head {cfg_head_0} --actor admin:sys"
             ),
         )?;
-        if code != 1 || !err.contains("SCHEMA_VIOLATION") {
+        if code != 2 || !err.contains("SCHEMA_VIOLATION") {
             return Err(format!(
                 "T30 out-of-range uint must fail: code={code} err={err}"
             ));
@@ -1594,7 +1594,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "fos config set net.dns.nameserver 8.8.8.8 --expected-head {cfg_head_0} --actor admin:net"
             ),
         )?;
-        if code != 1 || !err.contains("AUTHORITY_HEAD_MISMATCH") {
+        if code != 4 || !err.contains("AUTHORITY_HEAD_MISMATCH") {
             return Err(format!(
                 "T30 stale expected_head CAS must fail: code={code} err={err}"
             ));
@@ -1630,7 +1630,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos config import-view resolv.conf 'nameserver 8.8.8.8'",
         )?;
-        if code != 1 || !err.contains("GENERATED_VIEW_READ_ONLY") {
+        if code != 5 || !err.contains("GENERATED_VIEW_READ_ONLY") {
             return Err(format!(
                 "T31 reverse import of generated view must fail closed: code={code} err={err}"
             ));
@@ -1968,7 +1968,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             &format!("fos crash view {auto_crash_id} --clearance private_secret"),
         )?;
-        if code != 1 || !err.contains("VAULT_LOCKED") {
+        if code != 5 || !err.contains("VAULT_LOCKED") {
             return Err(format!(
                 "T38 private_secret view before vault unlock must fail closed: code={code} err={err}"
             ));
@@ -2023,13 +2023,13 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos crash harvest --slot slot-a")?;
-        if code != 1 || !err.contains("CRASH_NOT_FOUND") {
+        if code != 3 || !err.contains("CRASH_NOT_FOUND") {
             return Err(format!(
                 "T39 second empty partition harvest must fail: code={code} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos crash harvest --slot slot-a --replay")?;
-        if code != 1 || !err.contains("ALREADY_HARVESTED") {
+        if code != 4 || !err.contains("ALREADY_HARVESTED") {
             return Err(format!(
                 "T39 duplicate blob replay harvest must fail closed: code={code} err={err}"
             ));
@@ -2041,7 +2041,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             &format!("fos crash open-harvest {auto_crash_id} --clearance operator"),
         )?;
-        if code != 1 || !err.contains("VAULT_LOCKED") {
+        if code != 5 || !err.contains("VAULT_LOCKED") {
             return Err(format!(
                 "T40 locked vault must refuse open: code={code} err={err}"
             ));
@@ -2054,7 +2054,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             &format!("fos crash open-harvest {auto_crash_id} --clearance operator"),
         )?;
-        if code != 1 || !err.contains("TAMPERED_RECORD") {
+        if code != 14 || !err.contains("TAMPERED_RECORD") {
             return Err(format!(
                 "T40 wrong seal key must fail MAC check: code={code} err={err}"
             ));
@@ -2067,7 +2067,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             &format!("fos crash open-harvest {auto_crash_id} --clearance public"),
         )?;
-        if code != 1 || !err.contains("UNAUTHORIZED_READER") {
+        if code != 5 || !err.contains("UNAUTHORIZED_READER") {
             return Err(format!(
                 "T40 public reader on harvested core fault must fail: code={code} err={err}"
             ));
@@ -2076,7 +2076,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             &format!("fos crash open-harvest {auto_crash_id} --clearance operator --key wrong-key"),
         )?;
-        if code != 1 || !err.contains("WRONG_VAULT_KEY") {
+        if code != 5 || !err.contains("WRONG_VAULT_KEY") {
             return Err(format!(
                 "T40 wrong provided key must fail: code={code} err={err}"
             ));
@@ -2291,7 +2291,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // enrollment, distinct keys, remote password refusal, and login self-approval refusal!
         let (code, _out, err) =
             eval_cmd(&mut sh, "fos identity enroll enr-bad k1:fp1 k1:fp2 k3:fp3")?;
-        if code != 1 || !err.contains("DISTINCT_KEYS_REQUIRED") {
+        if code != 5 || !err.contains("DISTINCT_KEYS_REQUIRED") {
             return Err(format!(
                 "T44 duplicate keys must fail: code={code} err={err}"
             ));
@@ -2309,19 +2309,19 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos identity enroll enr-1 k-login:fp-l k-approve:fp-a k-recov:fp-r",
         )?;
-        if code != 1 || !err.contains("ENROLLMENT_ALREADY_CONSUMED") {
+        if code != 4 || !err.contains("ENROLLMENT_ALREADY_CONSUMED") {
             return Err(format!(
                 "T44 replay enroll must fail: code={code} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos identity password-login admin")?;
-        if code != 1 || !err.contains("REMOTE_PASSWORD_AUTH_FORBIDDEN") {
+        if code != 5 || !err.contains("REMOTE_PASSWORD_AUTH_FORBIDDEN") {
             return Err(format!(
                 "T44 remote password must fail: code={code} err={err}"
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos identity grant-approval k-login")?;
-        if code != 1 || !err.contains("SELF_APPROVAL_FORBIDDEN") {
+        if code != 5 || !err.contains("SELF_APPROVAL_FORBIDDEN") {
             return Err(format!(
                 "T44 self-approval with login key must fail: code={code} err={err}"
             ));
@@ -2371,7 +2371,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos identity bind-agent k-agent-2 manifest-sha-2 claude-opus-4-6",
         )?;
-        if code != 1 || !err.contains("DELEGATED_KEY_REVOKED_BEFORE_BIND") {
+        if code != 5 || !err.contains("DELEGATED_KEY_REVOKED_BEFORE_BIND") {
             return Err(format!(
                 "T45 revoked delegated bind must fail: code={code} err={err}"
             ));
@@ -2386,7 +2386,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos identity auth k-login")?;
-        if code != 1 || !err.contains("KEY_REVOKED_AUTHORITATIVELY") {
+        if code != 5 || !err.contains("KEY_REVOKED_AUTHORITATIVELY") {
             return Err(format!(
                 "T45 revoked login key must fail authoritatively despite stale Atlas: code={code} err={err}"
             ));
@@ -2397,7 +2397,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos identity auth k-recov --transport remote --epoch 3",
         )?;
-        if code != 1 || !err.contains("CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY") {
+        if code != 5 || !err.contains("CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY") {
             return Err(format!(
                 "T46 remote recovery key must fail: code={code} err={err}"
             ));
@@ -2406,7 +2406,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos identity auth k-recov --transport local-console --epoch 1",
         )?;
-        if code != 1 || !err.contains("RECOVERY_EPOCH_MISMATCH") {
+        if code != 4 || !err.contains("RECOVERY_EPOCH_MISMATCH") {
             return Err(format!(
                 "T46 stale recovery epoch must fail: code={code} err={err}"
             ));
@@ -2478,7 +2478,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             &mut sh,
             "fos anchor verify anc-1 --tamper-cut-hash blake3:0000000000000000",
         )?;
-        if code != 1 || !err.contains("CHAIN_TAMPERED") {
+        if code != 14 || !err.contains("CHAIN_TAMPERED") {
             return Err(format!(
                 "T47 divergent chain anchor must fail closed: code={code} err={err}"
             ));
@@ -2496,7 +2496,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos anchor export-verify --tamper")?;
-        if code != 1 || (!err.contains("CHAIN_TAMPERED") && !err.contains("EXPORT_TAMPERED")) {
+        if code != 14 || (!err.contains("CHAIN_TAMPERED") && !err.contains("EXPORT_TAMPERED")) {
             return Err(format!(
                 "T48 tampered export bundle must fail closed: code={code} err={err}"
             ));
@@ -2505,7 +2505,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         // T49: Conserved External Exposure Ledger (`AGT.08` / `fos-isw9w`): reserve-protection,
         // unknown-usage cancel conservative charge, refund on known usage, anti-double-release!
         let (code, _out, err) = eval_cmd(&mut sh, "fos exposure reserve exp-over 900")?;
-        if code != 1 || !err.contains("INSUFFICIENT_AVAILABLE_BUDGET") {
+        if code != 6 || !err.contains("INSUFFICIENT_AVAILABLE_BUDGET") {
             return Err(format!(
                 "T49 encroaching protected cleanup/final reserves must fail: code={code} err={err}"
             ));
@@ -2533,7 +2533,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
         let (code, _out, err) = eval_cmd(&mut sh, "fos exposure reconcile exp-1 --actual 0")?;
-        if code != 1 || !err.contains("RESERVATION_ALREADY_SETTLED") {
+        if code != 4 || !err.contains("RESERVATION_ALREADY_SETTLED") {
             return Err(format!(
                 "T49 double-release reconcile must fail closed: code={code} err={err}"
             ));
@@ -2557,10 +2557,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
 
         // T50: Clearance-Scoped Situation Capsule (`AGT.09` / `fos-86dfk`): stale capture refusal
-        // + all 5 epistemic states (`Known`, `Stale`, `Missing`, `Unknown`, `Withheld`)!
+        // + all 5 epistemic states (`Known`, `Stale`, `Absent`, `Unknown`, `Withheld`)!
         let (code, _out, err) =
             eval_cmd(&mut sh, "fos capsule --clearance public --expected-seq 1")?;
-        if code != 1 || !err.contains("FRESH_LIVE_CAPTURE_REQUIRED") {
+        if code != 4 || !err.contains("FRESH_LIVE_CAPTURE_REQUIRED") {
             return Err(format!(
                 "T50 stale live_capture_seq must be refused: code={code} err={err}"
             ));
@@ -2568,11 +2568,11 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, cap_pub_raw, err) = eval_cmd(&mut sh, "fos capsule --clearance public --json")?;
         if code != 0
             || !cap_pub_raw.contains("\"receipt_verified\":true")
-            || !cap_pub_raw.contains("\"epistemic\":\"Known\"")
-            || !cap_pub_raw.contains("\"epistemic\":\"Stale\"")
-            || !cap_pub_raw.contains("\"epistemic\":\"Missing\"")
-            || !cap_pub_raw.contains("\"epistemic\":\"Unknown\"")
-            || !cap_pub_raw.contains("\"epistemic\":\"Withheld\"")
+            || !cap_pub_raw.contains("\"state\":\"Known\"")
+            || !cap_pub_raw.contains("\"state\":\"Stale\"")
+            || !cap_pub_raw.contains("\"state\":\"Absent\"")
+            || !cap_pub_raw.contains("\"state\":\"Unknown\"")
+            || !cap_pub_raw.contains("\"state\":\"Withheld\"")
             || cap_pub_raw.contains("CAPSULE_SECRET_CANARY_777")
         {
             return Err(format!(

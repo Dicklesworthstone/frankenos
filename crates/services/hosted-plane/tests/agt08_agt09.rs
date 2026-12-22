@@ -148,16 +148,15 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
         !raw1.contains(canary),
         "Withheld field MUST NOT leak secret text"
     );
-    assert_eq!(cap1.fields["absent"].tag(), "Missing");
+    assert_eq!(cap1.fields["absent"].tag(), "Absent");
     assert_eq!(cap1.fields["secret_key"].tag(), "Withheld");
     assert_eq!(cap1.fields["lagging"].tag(), "Stale");
     assert_eq!(cap1.fields["lost_live"].tag(), "Unknown");
     assert_eq!(
         cap1.fields["lagging"],
         EpistemicValue::Stale {
-            field_key: "lagging".into(),
-            observed_cut: 1,
-            current_cut: 2,
+            value: JsonValue::str_val("v1"),
+            as_of: "witness_seq:1".into(),
         }
     );
 
@@ -301,9 +300,8 @@ fn fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt() {
     bad_stale_cap.fields.insert(
         "lagging".into(),
         EpistemicValue::Stale {
-            field_key: "other".into(),
-            observed_cut: 2,
-            current_cut: 2,
+            value: JsonValue::str_val("v1"),
+            as_of: "witness_seq:2".into(),
         },
     );
     let mut parsed2 =

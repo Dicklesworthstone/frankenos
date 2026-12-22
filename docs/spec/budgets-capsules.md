@@ -10,7 +10,7 @@
 * **Supported increment:**
   1. Hierarchical budget carving with cleanup and final-turn protection (`fos-ocvk`): races two child grant carvings against one remaining slice so at most one succeeds, preserving `parent_available + sum(child_carves) + cleanup_reserve + final_turn_reserve + reserved_exposure + spent == total_grant` (`FOS-INV-07`) at every step while never breaching cleanup or final-turn reserves.
   2. Cancellation with unknown provider exposure reconciliation (`fos-dbon`): reserves maximum provider exposure, cancels while remote outcome is unknown, holds the unresolved charge conservatively until settled, settles exact observed usage (or retains conservative charge if unknown), and refuses double-release (`AlreadySettled`).
-  3. Four strictly distinct epistemic states (`fos-gy2p`): compares an absent object (`Missing`), a clearance-denied field (`Withheld`—omitting secret values and foreign text per `FOS-INV-38`), a lagging projection (`Stale`), and a lost/unrecorded live capture (`Unknown`), verifying all four emit distinct typed tags and semantics.
+  3. Four strictly distinct epistemic states (`fos-gy2p`): compares an absent object (`Absent`), a clearance-denied field (`Withheld`—omitting secret values and foreign text per `FOS-INV-38`), a lagging projection (`Stale`, with the last value and its place in the log), and a lost/unrecorded live capture (`Unknown`), verifying all four emit distinct typed tags and semantics.
   4. Live budget-spend capture vs historical receipt reproduction (`fos-iqra`): spends budget without advancing Witness, verifying that a fresh situation capsule requires a fresh live capture (`live_capture_seq` / `live_budget_spent`) while an earlier stored capsule receipt still reproduces its exact original bytes (`receipt_digest`).
 * **Exclusions:** Native kernel `Cx` budget-enforcement syscalls (`AGT.16`, `NUC.13` kernel wiring) and remote LLM provider HTTP token metering (`NET.13`).
 
@@ -18,7 +18,7 @@
 
 * **`BudgetLedger`:** Owns `total_grant`, `cleanup_reserve`, `final_turn_reserve`, `spent`, `child_carves: BTreeMap<String, u64>`, and `reservations: BTreeMap<String, ExposureReservation>`. Enforces `verify_conservation()` after every transition (`FOS-INV-07`).
 * **`ExposureReservation`:** Transitions `Reserved { max_exposure } -> CancelledPendingReconcile { max_exposure } -> Settled { actual_spent, refunded }`. Once `Settled`, any second release or refund fails closed with `ReservationAlreadySettled` (`fos-dbon`).
-* **`EpistemicState`:** Typed 4-variant enum `Missing`, `Withheld`, `Stale { observed_cut, current_cut }`, `Unknown { reason }` beside `Known(value)` (`fos-gy2p`).
+* **`EpistemicState`:** The six states of plan Appendix D.4 under the key `state`: `Known {value}`, `Pending {how}`, `Unknown {reason}`, `Withheld {how}`, `Stale {value, as_of}`, `Absent` (`fos-gy2p`, `fos-zckc7.5`).
 * **`SituationCapsule`:** Assembled from one verified Witness/Atlas cut `(witness_seq, witness_hash)` plus a versioned `LiveCapture` `(capture_seq, budget_spent_snapshot)` bound to caller `Clearance`. Sealed into canonical bytes with an immutable `capsule_digest` so historical receipts reproduce byte-for-byte (`fos-iqra`).
 
 ## Invariants
@@ -42,7 +42,7 @@
 ## Lab scenarios
 
 1. `fos_ocvk_fos_dbon_budget_carve_race_cleanup_protection_and_cancel_reconcile`: Races two child grants against one remaining slice (protecting cleanup & final turn), verifies conservation equation, reserves max exposure, cancels, reconciles conservatively, and refuses double release.
-2. `fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt`: Verifies four distinct epistemic states (`Missing`, `Withheld` with zero secret leak, `Stale`, `Unknown`), spends budget without advancing Witness, requires fresh live capture for new capsules, and proves old receipt reproduces exact original bytes.
+2. `fos_gy2p_fos_iqra_four_epistemic_states_and_live_capture_vs_old_receipt`: Verifies four distinct epistemic states (`Absent`, `Withheld` with zero secret leak, `Stale`, `Unknown`), spends budget without advancing Witness, requires fresh live capture for new capsules, and proves old receipt reproduces exact original bytes.
 3. `fos_ilfr_fos_6ybf_python_e2e_harness_passes`: Executes `scripts/test_agt08_agt09_e2e.py` across two clean attempts over isolated temp profile directories (`Embedding: Hosted`).
 
 ## Open questions

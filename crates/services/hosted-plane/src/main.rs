@@ -15,6 +15,7 @@ use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
+use hosted_plane::reply;
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::shadow::{Verdict, shadow_compare, shadow_record};
 use hosted_plane::witness::{DEFAULT_HOSTED_STREAM_ID, ProfileJail, bench_hosted_witness_sync};
@@ -307,13 +308,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_init(
-                &p,
-                &w,
-                budget,
-                cleanup_reserve,
-                final_turn_reserve,
-            ))
+            emit_workflow_result(
+                "fos.workspace.init.v1",
+                workspace_init(&p, &w, budget, cleanup_reserve, final_turn_reserve),
+            )
         }
         "workspace-budget-carve" => {
             let mut profile: Option<PathBuf> = None;
@@ -380,14 +378,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_budget_carve(
-                &p,
-                &w,
-                &a,
-                amt,
-                cleanup_reserve,
-                final_turn_reserve,
-            ))
+            emit_workflow_result(
+                "fos.workspace.budget.carve.v1",
+                workspace_budget_carve(&p, &w, &a, amt, cleanup_reserve, final_turn_reserve),
+            )
         }
         "workspace-lease" => {
             let Some((sub, sub_rest)) = rest.split_first() else {
@@ -451,11 +445,14 @@ fn main() -> ExitCode {
                         );
                         return ExitCode::from(2);
                     };
-                    emit_workflow_result(if sub == "renew" {
-                        workspace_lease_renew(&p, &w, &a, &rel, ttl_ms)
-                    } else {
-                        workspace_lease_acquire(&p, &w, &a, &rel, &reason, ttl_ms)
-                    })
+                    emit_workflow_result(
+                        &format!("fos.workspace.lease.{sub}.v1"),
+                        if sub == "renew" {
+                            workspace_lease_renew(&p, &w, &a, &rel, ttl_ms)
+                        } else {
+                            workspace_lease_acquire(&p, &w, &a, &rel, &reason, ttl_ms)
+                        },
+                    )
                 }
                 "release" => {
                     let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
@@ -465,14 +462,17 @@ fn main() -> ExitCode {
                         );
                         return ExitCode::from(2);
                     };
-                    emit_workflow_result(workspace_lease_release(&p, &w, &a, &rel))
+                    emit_workflow_result(
+                        "fos.workspace.lease.release.v1",
+                        workspace_lease_release(&p, &w, &a, &rel),
+                    )
                 }
                 "list" => {
                     let Some(p) = profile else {
                         eprintln!("usage: hosted-plane workspace-lease list --profile <dir>");
                         return ExitCode::from(2);
                     };
-                    emit_workflow_result(workspace_lease_list(&p))
+                    emit_workflow_result("fos.workspace.lease.list.v1", workspace_lease_list(&p))
                 }
                 other => {
                     eprintln!("unknown workspace-lease action `{other}`");
@@ -601,14 +601,10 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 };
-                return emit_workflow_result(workspace_edit_status_scoped(
-                    &p,
-                    &w,
-                    &a,
-                    &key,
-                    session.as_deref(),
-                    epoch,
-                ));
+                return emit_workflow_result(
+                    "fos.workspace.edit.status.v1",
+                    workspace_edit_status_scoped(&p, &w, &a, &key, session.as_deref(), epoch),
+                );
             }
             let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path) else {
                 eprintln!(
@@ -630,20 +626,23 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            emit_workflow_result(workspace_edit_scoped(
-                WorkspaceProfile::offline(&p),
-                &w,
-                &a,
-                &rel,
-                &bytes,
-                cost,
-                idempotency_key.as_deref(),
-                EditKeyScope {
-                    session: session.as_deref(),
-                    epoch,
-                    dry_run,
-                },
-            ))
+            emit_workflow_result(
+                "fos.workspace.edit.v1",
+                workspace_edit_scoped(
+                    WorkspaceProfile::offline(&p),
+                    &w,
+                    &a,
+                    &rel,
+                    &bytes,
+                    cost,
+                    idempotency_key.as_deref(),
+                    EditKeyScope {
+                        session: session.as_deref(),
+                        epoch,
+                        dry_run,
+                    },
+                ),
+            )
         }
         "workspace-epoch-advance" | "workspace-idem-compact" => {
             let is_epoch = cmd == "workspace-epoch-advance";
@@ -707,9 +706,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             if is_epoch {
-                emit_workflow_result(workspace_epoch_advance(&p, &w, &actor, v))
+                emit_workflow_result(
+                    "fos.workspace.epoch.advance.v1",
+                    workspace_epoch_advance(&p, &w, &actor, v),
+                )
             } else {
-                emit_workflow_result(workspace_idem_compact(&p, &w, &actor, v))
+                emit_workflow_result(
+                    "fos.workspace.idem.compact.v1",
+                    workspace_idem_compact(&p, &w, &actor, v),
+                )
             }
         }
         "workspace-undo" => {
@@ -766,14 +771,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_undo(
-                &p,
-                &w,
-                &actor,
-                filter_agent.as_deref(),
-                to_seq,
-                force,
-            ))
+            emit_workflow_result(
+                "fos.workspace.undo.v1",
+                workspace_undo(&p, &w, &actor, filter_agent.as_deref(), to_seq, force),
+            )
         }
         "workspace-situation" => {
             let mut profile: Option<PathBuf> = None;
@@ -802,7 +803,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_situation(&p, &w))
+            emit_workflow_result("fos.workspace.situation.v1", workspace_situation(&p, &w))
         }
         "workspace-atlas" => {
             let mut profile: Option<PathBuf> = None;
@@ -845,13 +846,16 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_atlas_query(
-                &p,
-                kind.as_deref(),
-                agent.as_deref(),
-                path.as_deref(),
-                reset_view,
-            ))
+            emit_workflow_result(
+                "fos.workspace.atlas.v1",
+                workspace_atlas_query(
+                    &p,
+                    kind.as_deref(),
+                    agent.as_deref(),
+                    path.as_deref(),
+                    reset_view,
+                ),
+            )
         }
         "workspace-swarm" => {
             let mut profile: Option<PathBuf> = None;
@@ -906,7 +910,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_swarm_run(&p, &w, agents, budget, !keep_edits))
+            emit_workflow_result(
+                "fos.workspace.swarm.run.v1",
+                workspace_swarm_run(&p, &w, agents, budget, !keep_edits),
+            )
         }
         "workspace-fork" => {
             let mut profile: Option<PathBuf> = None;
@@ -945,7 +952,7 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_fork(&p, &w, &b, &a))
+            emit_workflow_result("fos.workspace.fork.v1", workspace_fork(&p, &w, &b, &a))
         }
         "workspace-fork-edit" => {
             let mut profile: Option<PathBuf> = None;
@@ -1026,15 +1033,18 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            emit_workflow_result(workspace_fork_edit(
-                WorkspaceProfile::offline(&p),
-                &w,
-                &b,
-                &a,
-                &rel,
-                &bytes,
-                cost,
-            ))
+            emit_workflow_result(
+                "fos.workspace.fork.edit.v1",
+                workspace_fork_edit(
+                    WorkspaceProfile::offline(&p),
+                    &w,
+                    &b,
+                    &a,
+                    &rel,
+                    &bytes,
+                    cost,
+                ),
+            )
         }
         "workspace-compare" => {
             let mut profile: Option<PathBuf> = None;
@@ -1076,7 +1086,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_compare(&p, &w, branches.as_deref()))
+            emit_workflow_result(
+                "fos.workspace.compare.v1",
+                workspace_compare(&p, &w, branches.as_deref()),
+            )
         }
         "workspace-promote" => {
             let mut profile: Option<PathBuf> = None;
@@ -1121,14 +1134,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_promote(
-                WorkspaceProfile::offline(&p),
-                &w,
-                &b,
-                &actor,
-                force,
-                None,
-            ))
+            emit_workflow_result(
+                "fos.workspace.promote.v1",
+                workspace_promote(WorkspaceProfile::offline(&p), &w, &b, &actor, force, None),
+            )
         }
         "workspace-discard" => {
             let mut profile: Option<PathBuf> = None;
@@ -1169,7 +1178,10 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            emit_workflow_result(workspace_discard(&p, &w, &b, &actor))
+            emit_workflow_result(
+                "fos.workspace.discard.v1",
+                workspace_discard(&p, &w, &b, &actor),
+            )
         }
         "workspace-serve" => {
             let mut profile: Option<PathBuf> = None;
@@ -1510,24 +1522,14 @@ fn parse_u64_arg(flag: &str, raw: Option<&String>) -> Result<u64, String> {
         .map_err(|_| format!("invalid unsigned integer `{s}` for {flag}"))
 }
 
-fn emit_workflow_result(res: Result<hosted_plane::json::JsonValue, WorkflowError>) -> ExitCode {
-    match res {
-        Ok(env) => {
-            println!("{}", env.to_canonical_string());
-            if env.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
+fn emit_workflow_result(schema: &str, res: Result<JsonValue, WorkflowError>) -> ExitCode {
+    let env = match res {
+        Ok(mut env) => {
+            reply::set_meta(&mut env, "schema", JsonValue::str_val(schema));
+            env
         }
-        Err(err) => {
-            println!("{}", err.to_envelope().to_canonical_string());
-            ExitCode::from(match err.code {
-                "IDEMPOTENCY_CONFLICT" => 4,
-                "STALE_EPOCH" => 5,
-                "OUTCOME_UNKNOWN" => 11,
-                _ => 1,
-            })
-        }
-    }
+        Err(err) => err.to_envelope(),
+    };
+    println!("{}", reply::to_wire(&env));
+    ExitCode::from(reply::exit_code(&env))
 }

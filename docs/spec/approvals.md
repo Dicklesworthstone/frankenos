@@ -51,10 +51,10 @@ ready again. It is written only if the effect was refused and the log shows that
   server works out the effect by a dry run. The server works it out again when the approval is used.
   Another effect is refused before anything is recorded, and the approval stays unused. The details
   are:
-  - `workspace.promote`: `force`, and each file with its digest before and after. The effect names
-    at most 50 files and says how many it left out. Its digest covers all of them. The effect also
-    names each lease of another agent that `force` overrides. All of this is compared once more when
-    the promotion has read the files.
+  - `workspace.promote`: `force`, the agent of the branch, and each file with its digest before and
+    after. The effect names at most 50 files and says how many it left out. Its digest covers all of
+    them. The effect also names each lease of another agent that `force` overrides. All of this is
+    compared once more when the promotion has read the files.
   - `config.commit`: the head of the settings, and each changed key with its value before and after.
   - `config.rollback`: the revision, the head of the settings, and each key that would change.
   - `service.stop` and `service.fault`: the region and the generation of the running instance.

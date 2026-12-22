@@ -32,10 +32,10 @@ fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EpistemicValue {
     Known(JsonValue),
-    Pending { since: String },
+    Pending { how: String },
     Unknown { reason: String },
     Withheld { how: String },
-    Stale { as_of: String },
+    Stale { value: JsonValue, as_of: String },
     Absent,
 }
 
@@ -43,14 +43,16 @@ impl EpistemicValue {
     pub fn to_json(&self) -> JsonValue {
         match self {
             Self::Known(v) => jobj(vec![("state", jstr("Known")), ("value", v.clone())]),
-            Self::Pending { since } => {
-                jobj(vec![("state", jstr("Pending")), ("since", jstr(since))])
-            }
+            Self::Pending { how } => jobj(vec![("state", jstr("Pending")), ("how", jstr(how))]),
             Self::Unknown { reason } => {
                 jobj(vec![("state", jstr("Unknown")), ("reason", jstr(reason))])
             }
             Self::Withheld { how } => jobj(vec![("state", jstr("Withheld")), ("how", jstr(how))]),
-            Self::Stale { as_of } => jobj(vec![("state", jstr("Stale")), ("as_of", jstr(as_of))]),
+            Self::Stale { value, as_of } => jobj(vec![
+                ("state", jstr("Stale")),
+                ("value", value.clone()),
+                ("as_of", jstr(as_of)),
+            ]),
             Self::Absent => jobj(vec![("state", jstr("Absent"))]),
         }
     }
@@ -79,13 +81,13 @@ impl EpistemicValue {
             }
             "Pending" => {
                 if obj.len() != 2 {
-                    return Err("Pending variant must carry only `state` and `since`".into());
+                    return Err("Pending variant must carry only `state` and `how`".into());
                 }
                 Ok(Self::Pending {
-                    since: obj
-                        .get("since")
+                    how: obj
+                        .get("how")
                         .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "Pending variant missing `since`".to_string())?
+                        .ok_or_else(|| "Pending variant missing `how`".to_string())?
                         .to_string(),
                 })
             }
@@ -117,10 +119,14 @@ impl EpistemicValue {
                 })
             }
             "Stale" => {
-                if obj.len() != 2 {
-                    return Err("Stale variant must carry only `state` and `as_of`".into());
+                if obj.len() != 3 {
+                    return Err("Stale variant must carry `state`, `value` and `as_of`".into());
                 }
                 Ok(Self::Stale {
+                    value: obj
+                        .get("value")
+                        .ok_or_else(|| "Stale variant missing `value`".to_string())?
+                        .clone(),
                     as_of: obj
                         .get("as_of")
                         .and_then(JsonValue::as_str)
@@ -172,6 +178,11 @@ pub(crate) fn exit_class(code: i64) -> Option<&'static str> {
         95 => "quarantine",
         _ => return None,
     })
+}
+
+/// The one exit code of a class of refusal.
+pub(crate) fn class_exit(class: &str) -> Option<u8> {
+    (2..=95).find(|&code| exit_class(i64::from(code)) == Some(class))
 }
 
 pub(crate) fn valid_disposition(
@@ -679,7 +690,7 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     let epistemic_samples = [
         EpistemicValue::Known(jstr("healthy-verified")),
         EpistemicValue::Pending {
-            since: "2026-12-14T00:00:00Z".into(),
+            how: "fos op status agent/a op_1".into(),
         },
         EpistemicValue::Unknown {
             reason: "peer_reconnecting".into(),
@@ -688,6 +699,7 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
             how: "fos lease show --clearance explicit".into(),
         },
         EpistemicValue::Stale {
+            value: jstr("healthy-verified"),
             as_of: "cut-900".into(),
         },
         EpistemicValue::Absent,

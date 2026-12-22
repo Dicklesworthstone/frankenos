@@ -7,7 +7,7 @@
 
 use crate::ast::{EffectClass, InterfaceDef, MethodDef, ServiceDef, TypeExpr};
 use crate::codegen::{cli_commands, is_valid_duration_str};
-use crate::contract_kit::{exit_class, valid_disposition, validate_agent_envelope};
+use crate::contract_kit::{class_exit, exit_class, valid_disposition, validate_agent_envelope};
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
     valid_lease_path, valid_lease_timestamp,
@@ -153,6 +153,8 @@ pub struct FosRuntime {
     pub narrow_clearance: bool,
     pub projection_gen: u64,
     pub projection_seq: u64,
+    /// The cut that the peer named in its last reply.
+    peer_anchor: Option<String>,
     commands: Vec<CommandSpec>,
     pub leases: Vec<LeaseItem>,
     pub mutations: usize,
@@ -909,54 +911,30 @@ fn resolve_dynamic_wire_method(iface: &InterfaceDef, svc: &ServiceDef, m: &Metho
     format!("{}.{}", svc.name.to_ascii_lowercase(), m.name)
 }
 
-fn map_plane_error_exit(code: &str) -> (u8, &'static str) {
-    match code {
-        "INVALID_ARGUMENT"
-        | "INVALID_REQUEST"
-        | "INVALID_INPUT"
-        | "INVALID_BUDGET_RESERVES"
-        | "EDIT_TOO_LARGE"
-        | "PROFILE_WORKSPACE_OVERLAP"
-        | "WORKSPACE_MISMATCH"
-        | "MALFORMED_JSON"
-        | "UNKNOWN_METHOD" => (2, "usage"),
-        "NOT_FOUND" | "BRANCH_NOT_FOUND" | "SERVICE_NOT_FOUND" | "WORKSPACE_NOT_FOUND" => {
-            (3, "not_found")
+/// The command that asks what became of a change of this service whose reply was
+/// lost. The caller has the values; the command only names them.
+fn status_query(service: &ServiceDef, method: &str) -> String {
+    let short = method.strip_suffix("_run").unwrap_or(method);
+    let of_method = [format!("{method}_status"), format!("{short}_status")];
+    let general = ["status", "atlas"].map(String::from);
+    let mut names = of_method.into_iter().chain(general);
+    let question = names.find_map(|name| service.methods.iter().find(|m| m.name == name));
+    let Some(question) = question else {
+        return "fos capabilities".into();
+    };
+    let kebab = |name: &str| name.to_ascii_lowercase().replace('_', "-");
+    let mut command = format!("fos {} {}", kebab(&service.name), kebab(&question.name));
+    for p in &question.params {
+        if p.ty.is_optional() || p.default_value.is_some() || is_dir_handle_type(&p.ty) {
+            continue;
         }
-        "CONFLICT"
-        | "LEASE_CONFLICT"
-        | "WORKSPACE_CONFLICT"
-        | "WORKSPACE_BUSY"
-        | "WORKSPACE_ALREADY_INITIALIZED"
-        | "BRANCH_ALREADY_EXISTS"
-        | "BRANCH_NOT_ACTIVE"
-        | "DUPLICATE_CHILD_BUDGET"
-        | "EXTERNAL_MODIFICATION_CONFLICT"
-        | "PROMOTE_BASE_CONFLICT"
-        | "UNDO_ORDER_CONFLICT"
-        | "IDEMPOTENCY_CONFLICT"
-        | "ALREADY_EXISTS"
-        | "STALE_FENCE" => (4, "conflict"),
-        "PERMISSION_DENIED"
-        | "LEASE_REQUIRED"
-        | "LEASE_NOT_HELD"
-        | "LEASE_HOLDER_MISMATCH"
-        | "EXFIL_REFUSED"
-        | "WORKSPACE_ESCAPE_REFUSED"
-        | "LIVE_PATH_FORBIDDEN"
-        | "UNSUPPORTED_POSTURE_CLAIM"
-        | "SECRET_REFUSED"
-        | "CUSTODY_UNAVAILABLE"
-        | "STALE_AUTHORITY"
-        | "STALE_SESSION_OR_EPOCH"
-        | "UNTRUSTED_OR_DENIED" => (5, "denied"),
-        "BUDGET_EXHAUSTED" | "BUDGET_EXCEEDED" | "BUDGET_ERROR" => (6, "budget"),
-        "WORKSPACE_NOT_BOUND" | "WORKSPACE_NOT_INITIALIZED" | "UNAVAILABLE" => (7, "unavailable"),
-        "OUTCOME_UNKNOWN" => (11, "unknown_outcome"),
-        "WITNESS_CHAIN_TAMPERED" | "DEPOT_INTEGRITY_ERROR" => (14, "integrity"),
-        "APPROVAL_REQUIRED" | "APPROVAL_EFFECT_MISMATCH" => (91, "challenge"),
-        _ => (16, "internal"),
+        let value = match p.name.as_str() {
+            "idempotency_key" => "saved-key".into(),
+            name => kebab(name),
+        };
+        command.push_str(&format!(" --{} <{value}>", kebab(&p.name)));
     }
+    command
 }
 
 impl FosRuntime {
@@ -997,6 +975,7 @@ impl FosRuntime {
             narrow_clearance,
             projection_gen: 1,
             projection_seq: 10,
+            peer_anchor: None,
             commands,
             leases: vec![],
             mutations: 0,
@@ -1559,7 +1538,7 @@ impl FosRuntime {
                 let fix = if safe_visible.is_empty() {
                     "Run `fos capabilities` to list reachable commands".to_string()
                 } else {
-                    format!("Did you mean one of: {}", safe_visible.join(", "))
+                    format!("Did you mean one of: `{}`", safe_visible.join("`, `"))
                 };
                 self.err_reply(
                     2,
@@ -1694,7 +1673,7 @@ impl FosRuntime {
             let fix = if safe_visible.is_empty() {
                 "Run `fos capabilities` to list reachable commands".to_string()
             } else {
-                format!("Did you mean one of: {}", safe_visible.join(", "))
+                format!("Did you mean one of: `{}`", safe_visible.join("`, `"))
             };
             return self.err_reply(
                 2,
@@ -2148,6 +2127,7 @@ impl FosRuntime {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let is_live_mutation = spec.effect != "R0" && !dry_run;
+        let ask = status_query(svc_def, &method_def.name);
         if let Err(e) = stream
             .write_all(wire_line.as_bytes())
             .and_then(|()| stream.flush())
@@ -2163,7 +2143,7 @@ impl FosRuntime {
                     &spec.interface,
                     "unknown",
                     false,
-                    "Query operation status by saved key before retrying",
+                    &ask,
                     format,
                     meta_full,
                 );
@@ -2205,7 +2185,7 @@ impl FosRuntime {
                         &spec.interface,
                         "unknown",
                         false,
-                        "Query operation status by saved key before retrying",
+                        &ask,
                         format,
                         meta_full,
                     );
@@ -2235,7 +2215,7 @@ impl FosRuntime {
                     &spec.interface,
                     "unknown",
                     false,
-                    "Query operation status by saved key before retrying",
+                    &ask,
                     format,
                     meta_full,
                 );
@@ -2268,7 +2248,7 @@ impl FosRuntime {
                     &spec.interface,
                     "unknown",
                     false,
-                    "Query operation status by saved key before retrying",
+                    &ask,
                     format,
                     meta_full,
                 );
@@ -2288,8 +2268,22 @@ impl FosRuntime {
         }
 
         self.embedding = "Hosted";
-        let ok = parsed.get("ok").and_then(JsonValue::as_bool);
+        self.peer_anchor = parsed
+            .get("meta")
+            .and_then(|m| m.get("anchor")?.as_str())
+            .filter(|anchor| valid_identifier(anchor))
+            .map(String::from);
+        let mut ok = parsed.get("ok").and_then(JsonValue::as_bool);
         let schema = format!("{}.{}.v{}", iface.name, method_def.name, iface.major);
+        // The class of a refusal decides the exit code. A reply without one says
+        // nothing that can be relied on.
+        let err_obj = parsed.get("error");
+        let refused = err_obj
+            .and_then(|e| e.get("class")?.as_str())
+            .and_then(|class| Some((class_exit(class)?, class)));
+        if ok == Some(false) && refused.is_none() {
+            ok = None;
+        }
         match ok {
             Some(true) => {
                 let raw_data = parsed.get("data").cloned().unwrap_or(JsonValue::Null);
@@ -2302,7 +2296,8 @@ impl FosRuntime {
                     .or_else(|| data.get("witness_seq"))
                     .and_then(|v| v.as_i64().and_then(|n| u64::try_from(n).ok()))
                     .unwrap_or(self.projection_seq);
-                let anchor = format_anchor(self.projection_gen, seq);
+                let anchor = self.peer_anchor.clone();
+                let anchor = anchor.unwrap_or_else(|| format_anchor(self.projection_gen, seq));
                 if is_live_mutation {
                     self.mutations += 1;
                 }
@@ -2320,8 +2315,6 @@ impl FosRuntime {
                 )
             }
             Some(false) => {
-                let err_obj = parsed.get("error");
-                let err_details = err_obj.and_then(|e| e.get("details"));
                 let err_code = err_obj
                     .and_then(|e| e.get("code"))
                     .and_then(JsonValue::as_str)
@@ -2330,16 +2323,9 @@ impl FosRuntime {
                     .and_then(|e| e.get("message"))
                     .and_then(JsonValue::as_str)
                     .unwrap_or("peer refused operation");
-                let (mut exit_code, mut class) = parsed
-                    .get("exit_code")
-                    .and_then(JsonValue::as_i64)
-                    .and_then(|c| u8::try_from(c).ok())
-                    .filter(|&c| c != 0 && exit_class(i64::from(c)).is_some())
-                    .map(|c| (c, exit_class(i64::from(c)).unwrap_or("internal")))
-                    .unwrap_or_else(|| map_plane_error_exit(err_code));
+                let (mut exit_code, mut class) = refused.unwrap_or((16, "internal"));
                 let raw_wrote = err_obj
                     .and_then(|e| e.get("wrote"))
-                    .or_else(|| err_details.and_then(|d| d.get("wrote")))
                     .and_then(JsonValue::as_str)
                     .filter(|w| matches!(*w, "none" | "partial" | "complete" | "unknown"));
                 if raw_wrote == Some("unknown") && exit_code != 11 {
@@ -2355,13 +2341,12 @@ impl FosRuntime {
                 };
                 let retryable = err_obj
                     .and_then(|e| e.get("retryable"))
-                    .or_else(|| err_details.and_then(|d| d.get("retryable")))
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false)
                     && wrote == "none"
                     && !matches!(exit_code, 5 | 11 | 12 | 14 | 16 | 91..=95);
                 let fix = if exit_code == 11 {
-                    "Query operation status by saved key before retrying"
+                    ask.as_str()
                 } else {
                     "fos capabilities"
                 };
@@ -2384,11 +2369,11 @@ impl FosRuntime {
                         11,
                         "OUTCOME_UNKNOWN",
                         "unknown_outcome",
-                        "peer reply missing boolean `ok` disposition after mutation dispatch",
+                        "peer reply has no valid disposition after mutation dispatch",
                         &spec.interface,
                         "unknown",
                         false,
-                        "Query operation status by saved key before retrying",
+                        &ask,
                         format,
                         meta_full,
                     );
@@ -2397,7 +2382,7 @@ impl FosRuntime {
                     16,
                     "MALFORMED_PEER_REPLY",
                     "internal",
-                    "peer reply missing boolean `ok` disposition",
+                    "peer reply has no valid disposition",
                     &spec.interface,
                     "none",
                     false,
@@ -2498,6 +2483,19 @@ impl FosRuntime {
         }
     }
 
+    /// One command of `fix`, with the effect that its method has.
+    fn repair(&self, command: &str) -> JsonValue {
+        let mut known = self.commands.iter();
+        let spec = known.find(|spec| command.starts_with(&spec.cli_form()));
+        let effect = spec.map_or("R0", |spec| spec.effect.as_str());
+        jobj(vec![
+            ("command", jstr(command)),
+            ("rationale", jstr("Resolve this refusal")),
+            ("effect", jstr(effect)),
+            ("destructive", JsonValue::Bool(effect == "R3")),
+        ])
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn err_reply(
         &self,
@@ -2513,16 +2511,33 @@ impl FosRuntime {
         meta_full: bool,
     ) -> FosReply {
         let data = JsonValue::Null;
-        let anchor = format_anchor(self.projection_gen, self.projection_seq);
+        let anchor = self
+            .peer_anchor
+            .clone()
+            .unwrap_or_else(|| format_anchor(self.projection_gen, self.projection_seq));
         let meta = self.build_meta("fos.error.v1", &anchor, None, None, meta_full, &data);
+        // `fix` holds commands. Advice that says more belongs in the message.
+        let (message, commands) = if fix.starts_with("fos ") {
+            (what.to_string(), vec![fix])
+        } else {
+            let quoted = fix.split('`').skip(1).step_by(2);
+            let commands: Vec<&str> = quoted.filter(|c| c.starts_with("fos ")).collect();
+            (format!("{what}. {fix}"), commands)
+        };
+        let commands = match (commands.is_empty(), exit_code) {
+            (false, _) => commands,
+            (true, 2) => vec!["fos robot-docs guide"],
+            (true, _) => vec!["fos capabilities"],
+        };
+        let commands = commands.into_iter().map(|c| self.repair(c)).collect();
         let err_obj = jobj(vec![
             ("code", jstr(code)),
             ("class", jstr(class)),
-            ("message", jstr(what)),
+            ("message", jstr(&message)),
             ("where", jstr(where_)),
             ("wrote", jstr(wrote)),
             ("retryable", JsonValue::Bool(retryable)),
-            ("fix", jstr(fix)),
+            ("fix", JsonValue::Array(commands)),
             ("safe_alternative", jstr("fos capabilities")),
         ]);
         let env = jobj(vec![
@@ -2624,16 +2639,13 @@ impl FosRuntime {
                 (
                     "message",
                     jstr(&format!(
-                        "projection cut {anchor} lags behind required --min-anchor {req_raw} by {lag} steps"
+                        "projection cut {anchor} lags behind required --min-anchor {req_raw} by {lag} steps. Retry once it has caught up"
                     )),
                 ),
                 ("where", jstr("cli.causal_read")),
                 ("wrote", jstr("none")),
                 ("retryable", JsonValue::Bool(true)),
-                (
-                    "fix",
-                    jstr(&format!("Retry after catch-up with --min-anchor {req_raw}")),
-                ),
+                ("fix", JsonValue::Array(vec![self.repair("fos situation")])),
                 ("safe_alternative", jstr("fos situation")),
             ]);
             let env = jobj(vec![
@@ -3995,12 +4007,9 @@ fn toon_scalar(v: &JsonValue) -> String {
                 || s.trim() != s
                 || s.chars().any(char::is_control)
                 || matches!(s.as_str(), "true" | "false" | "null")
-                || s.contains(':')
-                || s.contains(',')
-                || s.contains('\n')
-                || s.contains('\r')
-                || s.contains('"')
-                || s.chars().all(|c| c.is_ascii_digit());
+                || s.starts_with('-')
+                || s.contains([':', ',', '"', '\\', '[', ']', '{', '}'])
+                || s.parse::<f64>().is_ok();
             if needs_quote {
                 JsonValue::Str(s.clone()).to_canonical_string()
             } else {
@@ -4023,13 +4032,27 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                 let has_nested_foreign = items
                     .iter()
                     .any(|it| it.get("path").is_some() || it.get("reason").is_some());
+                // Two columns hold a value or its absence. Every other state has
+                // a field that the table would drop (D.4).
+                let fits_two_columns = |it: &JsonValue| {
+                    let holder = it.get("holder");
+                    match holder.and_then(|h| h.get("state")?.as_str()) {
+                        Some("Known") => holder.is_some_and(|h| {
+                            !matches!(
+                                h.get("value"),
+                                None | Some(JsonValue::Object(_) | JsonValue::Array(_))
+                            )
+                        }),
+                        state => state == Some("Absent"),
+                    }
+                };
                 if indent == 2
                     && k == "leases"
                     && !items.is_empty()
                     && !has_nested_foreign
                     && items
                         .iter()
-                        .all(|it| it.get("id").is_some() && it.get("holder").is_some())
+                        .all(|it| it.get("id").is_some() && fits_two_columns(it))
                 {
                     out.push_str(&format!(
                         "{pad}leases[{}]{{id,target,holder_state,holder_value,token,expires}}:\n",
@@ -4063,9 +4086,11 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                             "{pad}  {id},{target},{h_state},{h_val},{tok},{exp}\n"
                         ));
                     }
-                } else if indent == 0 && k == "commands" && !items.is_empty() {
+                } else if !items.is_empty()
+                    && ((indent == 0 && k == "commands") || (indent == 2 && k == "fix"))
+                {
                     out.push_str(&format!(
-                        "{pad}commands[{}]{{command,rationale,effect,destructive}}:\n",
+                        "{pad}{k}[{}]{{command,rationale,effect,destructive}}:\n",
                         items.len()
                     ));
                     for item in items {
@@ -4175,8 +4200,10 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
                     .and_then(JsonValue::as_str)
                     .unwrap_or("ERROR");
                 let msg = err.get("message").and_then(JsonValue::as_str).unwrap_or("");
-                let fix = err.get("fix").and_then(JsonValue::as_str).unwrap_or("");
-                out.push_str(&format!("ERROR {code}: {msg}\nFIX: {fix}\n"));
+                out.push_str(&format!("ERROR {code}: {msg}\n"));
+                for command in repair_commands(err).unwrap_or_default() {
+                    out.push_str(&format!("FIX: {command}\n"));
+                }
             } else if let Some(data) = env.get("data") {
                 out.push_str(&format!("{}\n", data.to_canonical_string()));
             }
@@ -4190,6 +4217,13 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
 /// and child statuses incorrectly used as Appendix D.2 outcomes.
 pub fn verify_cli_stream(format: OutputFormat, exit_code: u8, stdout: &str) -> Result<(), String> {
     verify_cli_stream_with_options(format, exit_code, stdout, None, None)
+}
+
+/// The commands of `error.fix`, or nothing when it is not a list of them.
+fn repair_commands(error: &JsonValue) -> Option<Vec<&str>> {
+    let fix = error.get("fix")?.as_array()?.iter();
+    fix.map(|c| c.get("command")?.as_str().filter(|c| !c.trim().is_empty()))
+        .collect()
 }
 
 fn advises_mutator_resend(fix_text: &str) -> bool {
@@ -4296,17 +4330,14 @@ pub fn verify_cli_stream_with_options(
                 ) {
                     return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
                 }
-                if code == 11 {
-                    let fix_str = error
-                        .get("fix")
-                        .map(JsonValue::to_canonical_string)
-                        .unwrap_or_default();
-                    if advises_mutator_resend(&fix_str) {
-                        return Err(
-                            "RESEND_ADVICE_FORBIDDEN: unknown outcome (exit 11) must advise status/probe, never resend"
-                                .into(),
-                        );
-                    }
+                let Some(repair) = repair_commands(error) else {
+                    return Err("INVALID_ENVELOPE: `fix` is not a list of commands".into());
+                };
+                if code == 11 && advises_mutator_resend(&repair.join("\n")) {
+                    return Err(
+                        "RESEND_ADVICE_FORBIDDEN: unknown outcome (exit 11) must advise status/probe, never resend"
+                            .into(),
+                    );
                 }
                 if code == 6 {
                     let err_code = error
@@ -4426,16 +4457,33 @@ pub fn verify_cli_stream_with_options(
                     return Err("MISSING_ERROR".into());
                 };
                 let mut fields = BTreeMap::new();
+                let (mut repair, mut announced) = (Vec::new(), None);
                 for line in &lines[start + 1..] {
                     let Some(field) = line.strip_prefix("  ") else {
                         return Err("INVALID_ENVELOPE: duplicate or interleaved error".into());
                     };
+                    if let Some(row) = field.strip_prefix("  ") {
+                        repair.push(row);
+                        continue;
+                    }
+                    if let Some(count) = field
+                        .strip_prefix("fix[")
+                        .and_then(|f| f.strip_suffix("]{command,rationale,effect,destructive}:"))
+                        && announced.is_none()
+                        && repair.is_empty()
+                    {
+                        announced = Some(count);
+                        continue;
+                    }
                     let Some((key, value)) = field.split_once(": ") else {
                         return Err("INVALID_ENVELOPE: malformed error field".into());
                     };
                     if key.trim() != key || fields.insert(key, value).is_some() {
                         return Err("INVALID_ENVELOPE: malformed or duplicate error field".into());
                     }
+                }
+                if announced != Some(repair.len().to_string().as_str()) {
+                    return Err("INVALID_ENVELOPE: `fix` is not a list of commands".into());
                 }
                 let value = |key| fields.get(key).copied().unwrap_or("");
                 if ["code", "message"]
@@ -4450,7 +4498,7 @@ pub fn verify_cli_stream_with_options(
                 {
                     return Err("INVALID_DISPOSITION: error conflicts with Appendix D.2".into());
                 }
-                if code == 11 && advises_mutator_resend(value("fix")) {
+                if code == 11 && advises_mutator_resend(&repair.join("\n")) {
                     return Err(
                         "RESEND_ADVICE_FORBIDDEN: TOON unknown outcome (exit 11) must advise status/probe, never resend"
                             .into(),

@@ -295,69 +295,81 @@ pub enum Clearance {
     Secret = 2,
 }
 
-/// Four strictly distinct non-known epistemic states beside `Known` (`AGT.09`, `fos-gy2p`).
+/// The states of plan Appendix D.4 (`AGT.09`, `fos-gy2p`), each with exactly its own fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EpistemicValue {
-    Known(String),
-    Missing {
-        object_key: String,
-    },
-    /// Exists, but caller lacks clearance — NEVER discloses secret value (`FOS-INV-38`).
-    Withheld {
-        field_key: String,
-    },
-    Stale {
-        field_key: String,
-        observed_cut: u64,
-        current_cut: u64,
+    Known(JsonValue),
+    /// `how` is the command that asks for the value.
+    Pending {
+        how: String,
     },
     Unknown {
-        field_key: String,
         reason: String,
     },
+    /// Exists, but caller lacks clearance. NEVER discloses the value (`FOS-INV-38`).
+    /// `how` says what authority would reveal it.
+    Withheld {
+        how: String,
+    },
+    Stale {
+        value: JsonValue,
+        as_of: String,
+    },
+    Absent,
+}
+
+/// A place in the log, as `Stale` names it.
+fn log_place(seq: u64) -> String {
+    format!("witness_seq:{seq}")
 }
 
 impl EpistemicValue {
     pub fn tag(&self) -> &'static str {
         match self {
             Self::Known(_) => "Known",
-            Self::Missing { .. } => "Missing",
+            Self::Pending { .. } => "Pending",
+            Self::Unknown { .. } => "Unknown",
             Self::Withheld { .. } => "Withheld",
             Self::Stale { .. } => "Stale",
-            Self::Unknown { .. } => "Unknown",
+            Self::Absent => "Absent",
         }
     }
 
     pub fn to_json(&self) -> JsonValue {
+        let mut fields = vec![("state", JsonValue::str_val(self.tag()))];
         match self {
-            Self::Known(v) => JsonValue::obj(vec![
-                ("epistemic", JsonValue::str_val("Known")),
-                ("value", JsonValue::str_val(v)),
-            ]),
-            Self::Missing { object_key } => JsonValue::obj(vec![
-                ("epistemic", JsonValue::str_val("Missing")),
-                ("object_key", JsonValue::str_val(object_key)),
-            ]),
-            Self::Withheld { field_key } => JsonValue::obj(vec![
-                ("epistemic", JsonValue::str_val("Withheld")),
-                ("field_key", JsonValue::str_val(field_key)),
-            ]),
-            Self::Stale {
-                field_key,
-                observed_cut,
-                current_cut,
-            } => JsonValue::obj(vec![
-                ("epistemic", JsonValue::str_val("Stale")),
-                ("field_key", JsonValue::str_val(field_key)),
-                ("observed_cut", JsonValue::Int(*observed_cut as i64)),
-                ("current_cut", JsonValue::Int(*current_cut as i64)),
-            ]),
-            Self::Unknown { field_key, reason } => JsonValue::obj(vec![
-                ("epistemic", JsonValue::str_val("Unknown")),
-                ("field_key", JsonValue::str_val(field_key)),
-                ("reason", JsonValue::str_val(reason)),
-            ]),
+            Self::Known(value) => fields.push(("value", value.clone())),
+            Self::Pending { how } | Self::Withheld { how } => {
+                fields.push(("how", JsonValue::str_val(how)));
+            }
+            Self::Unknown { reason } => fields.push(("reason", JsonValue::str_val(reason))),
+            Self::Stale { value, as_of } => {
+                fields.push(("value", value.clone()));
+                fields.push(("as_of", JsonValue::str_val(as_of)));
+            }
+            Self::Absent => {}
         }
+        JsonValue::obj(fields)
+    }
+
+    /// Reads what `to_json` writes and nothing else.
+    pub fn from_json(json: &JsonValue) -> Option<Self> {
+        let text = |field| json.get(field)?.as_str().map(String::from);
+        let read = match json.get("state")?.as_str()? {
+            "Known" => Self::Known(json.get("value")?.clone()),
+            "Pending" => Self::Pending { how: text("how")? },
+            "Unknown" => Self::Unknown {
+                reason: text("reason")?,
+            },
+            "Withheld" => Self::Withheld { how: text("how")? },
+            "Stale" => Self::Stale {
+                value: json.get("value")?.clone(),
+                as_of: text("as_of")?,
+            },
+            "Absent" => Self::Absent,
+            _ => return None,
+        };
+        (read.to_json() == *json).then_some(read)
     }
 }
 
@@ -425,38 +437,32 @@ pub fn assemble_situation_capsule(
         let ev = if caller_clearance < spec.required_clearance {
             // Strictly omit secret value AND existence/staleness/cut oracle (`FOS-INV-38`).
             EpistemicValue::Withheld {
-                field_key: spec.key.clone(),
+                how: "a higher clearance".into(),
             }
         } else if spec.capture_lost {
             EpistemicValue::Unknown {
-                field_key: spec.key.clone(),
                 reason: "live_capture_lost".into(),
             }
         } else if spec.observed_cut < current_cut {
-            let _ = u64_to_json_i64(spec.observed_cut, "observed_cut")?;
             EpistemicValue::Stale {
-                field_key: spec.key.clone(),
-                observed_cut: spec.observed_cut,
-                current_cut,
+                value: JsonValue::str_val(&spec.value),
+                as_of: log_place(spec.observed_cut),
             }
         } else if spec.observed_cut > current_cut {
             EpistemicValue::Unknown {
-                field_key: spec.key.clone(),
                 reason: "observed_cut_ahead_of_witness".into(),
             }
         } else if !spec.present {
-            EpistemicValue::Missing {
-                object_key: spec.key.clone(),
-            }
+            EpistemicValue::Absent
         } else {
-            EpistemicValue::Known(spec.value.clone())
+            EpistemicValue::Known(JsonValue::str_val(&spec.value))
         };
         json_fields.push((spec.key.as_str(), ev.to_json()));
         fields.insert(spec.key.clone(), ev);
     }
 
     let doc = JsonValue::obj(vec![
-        ("schema", JsonValue::Int(1)),
+        ("schema", JsonValue::Int(2)),
         ("witness_seq", JsonValue::Int(current_cut_i64)),
         ("witness_hash", JsonValue::str_val(&witness_hash)),
         ("live_capture_seq", JsonValue::Int(live_capture_seq_i64)),
@@ -498,7 +504,7 @@ pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
     {
         return false;
     }
-    if doc.get("schema").and_then(JsonValue::as_u64) != Some(1)
+    if doc.get("schema").and_then(JsonValue::as_u64) != Some(2)
         || doc.get("witness_seq").and_then(JsonValue::as_u64) != Some(receipt.witness_seq)
         || doc.get("witness_hash").and_then(JsonValue::as_str)
             != Some(receipt.witness_hash.as_str())
@@ -520,21 +526,15 @@ pub fn verify_capsule_receipt(receipt: &SituationCapsuleReceipt) -> bool {
     }
     for (k, ev) in &receipt.fields {
         let valid_ev = match ev {
-            EpistemicValue::Known(_) => true,
-            EpistemicValue::Missing { object_key } => object_key == k,
-            EpistemicValue::Withheld { field_key } => field_key == k,
-            EpistemicValue::Unknown { field_key, reason } => field_key == k && !reason.is_empty(),
-            EpistemicValue::Stale {
-                field_key,
-                observed_cut,
-                current_cut,
-            } => {
-                field_key == k
-                    && *observed_cut < *current_cut
-                    && *current_cut == receipt.witness_seq
-                    && i64::try_from(*observed_cut).is_ok()
-                    && i64::try_from(*current_cut).is_ok()
-            }
+            EpistemicValue::Known(_) | EpistemicValue::Absent => true,
+            EpistemicValue::Withheld { how: said }
+            | EpistemicValue::Pending { how: said }
+            | EpistemicValue::Unknown { reason: said } => !said.is_empty(),
+            // Behind the cut that the receipt names.
+            EpistemicValue::Stale { as_of, .. } => as_of
+                .strip_prefix("witness_seq:")
+                .and_then(|seq| seq.parse().ok())
+                .is_some_and(|seq| seq < receipt.witness_seq && *as_of == log_place(seq)),
         };
         if !valid_ev || encoded_fields.get(k) != Some(&ev.to_json()) {
             return false;
@@ -653,7 +653,7 @@ pub fn run_agt08_agt09_integrated(
     };
     let cap1 = assemble_situation_capsule(&witness, Clearance::Internal, &live1, 1, &specs)?;
     let cap1_text = std::str::from_utf8(&cap1.canonical_bytes).unwrap_or("");
-    let gy2p_ok = cap1.fields.get("absent_obj").map(EpistemicValue::tag) == Some("Missing")
+    let gy2p_ok = cap1.fields.get("absent_obj").map(EpistemicValue::tag) == Some("Absent")
         && cap1.fields.get("denied_secret").map(EpistemicValue::tag) == Some("Withheld")
         && cap1.fields.get("lagging_view").map(EpistemicValue::tag) == Some("Stale")
         && cap1.fields.get("lost_capture").map(EpistemicValue::tag) == Some("Unknown")

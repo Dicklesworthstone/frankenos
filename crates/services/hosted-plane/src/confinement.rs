@@ -4,8 +4,10 @@
 //! per-zone trust anchors, §22.13 prompt-injection exfiltration refusal, mid-session grant
 //! withdrawal, and independent loopback `ObservingPeer` / `EffectObserver` bypass detection.
 
+use crate::agent_plane::EpistemicValue;
 use crate::bus::host_os_name;
 use crate::json::{JsonValue, parse_json};
+use crate::reply;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
@@ -533,7 +535,7 @@ impl BrokerState {
         )
     }
 
-    fn meta(&self, req_id: &str) -> JsonValue {
+    fn meta(&self, req_id: &str, schema: &str) -> JsonValue {
         JsonValue::obj(vec![
             ("embedding", JsonValue::str_val("Hosted")),
             ("os", JsonValue::str_val(&self.confinement.os)),
@@ -544,21 +546,20 @@ impl BrokerState {
             ),
             ("kernel_fencing", JsonValue::Bool(false)),
             ("request_id", JsonValue::str_val(req_id)),
+            ("schema", JsonValue::str_val(schema)),
+            (
+                "anchor",
+                EpistemicValue::Unknown {
+                    reason: "live-only".into(),
+                }
+                .to_json(),
+            ),
         ])
     }
 
     fn err(&self, req_id: &str, code: &str, msg: &str) -> JsonValue {
-        JsonValue::obj(vec![
-            ("ok", JsonValue::Bool(false)),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("code", JsonValue::str_val(code)),
-                    ("message", JsonValue::str_val(msg)),
-                ]),
-            ),
-            ("meta", self.meta(req_id)),
-        ])
+        let meta = self.meta(req_id, reply::ERROR_SCHEMA);
+        reply::refusal(meta, code, msg, JsonValue::Null)
     }
 
     fn handle_request(&mut self, line: &str) -> JsonValue {
@@ -578,11 +579,10 @@ impl BrokerState {
             .unwrap_or_else(|| JsonValue::obj(vec![]));
 
         match method {
-            "confinement.probe" => JsonValue::obj(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("data", self.confinement.to_json()),
-                ("meta", self.meta(&req_id)),
-            ]),
+            "confinement.probe" => reply::success(
+                self.meta(&req_id, "fos.confinement.probe.v1"),
+                self.confinement.to_json(),
+            ),
             "egress.dispatch" => {
                 let zone_id = args
                     .get("zone_id")
@@ -713,19 +713,15 @@ impl BrokerState {
                         broker_tag,
                     },
                 );
-                JsonValue::obj(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    (
-                        "data",
-                        JsonValue::obj(vec![
-                            ("receipt_id", JsonValue::str_val(&receipt_id)),
-                            ("destination", JsonValue::str_val(destination)),
-                            ("payload_digest", JsonValue::str_val(&payload_digest)),
-                            ("delivered_via_broker", JsonValue::Bool(true)),
-                        ]),
-                    ),
-                    ("meta", self.meta(&req_id)),
-                ])
+                reply::success(
+                    self.meta(&req_id, "fos.egress.dispatch.v1"),
+                    JsonValue::obj(vec![
+                        ("receipt_id", JsonValue::str_val(&receipt_id)),
+                        ("destination", JsonValue::str_val(destination)),
+                        ("payload_digest", JsonValue::str_val(&payload_digest)),
+                        ("delivered_via_broker", JsonValue::Bool(true)),
+                    ]),
+                )
             }
             other => self.err(
                 &req_id,

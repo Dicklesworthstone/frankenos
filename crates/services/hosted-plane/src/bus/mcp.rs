@@ -93,7 +93,7 @@ fn frame(reader: &mut impl BufRead) -> io::Result<String> {
 }
 
 fn send(writer: &mut impl Write, message: &J) -> io::Result<()> {
-    let mut wire = message.to_canonical_string();
+    let mut wire = super::reply::to_wire(message);
     wire.push('\n');
     if wire.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -412,7 +412,7 @@ fn dispatch(
     } else {
         let text = J::obj(vec![
             ("type", J::str_val("text")),
-            ("text", J::str_val(env.to_canonical_string())),
+            ("text", J::str_val(super::reply::to_wire(&env))),
         ]);
         fields.extend([
             ("content", J::Array(vec![text])),
@@ -423,29 +423,15 @@ fn dispatch(
 }
 
 fn observer_reply(key: &str, mut envelope: J) -> DispatchOutcome {
-    if let J::Object(object) = &mut envelope {
-        object.insert(
-            "tool_version".into(),
-            J::str_val(concat!("hosted-plane/", env!("CARGO_PKG_VERSION"))),
-        );
-        object.insert("warnings".into(), J::Array(vec![]));
-        object.insert("commands".into(), J::Array(vec![]));
-        object.entry("data".into()).or_insert(J::Null);
-        let has_report = object.get("ok").and_then(J::as_bool) == Some(true);
-        if let Some(J::Object(meta)) = object.get_mut("meta") {
-            meta.insert("request_id".into(), J::str_val(key));
-            if has_report {
-                meta.insert("schema".into(), J::str_val("fos.workspace.situation.v2"));
-            }
-            meta.insert(
-                "anchor".into(),
-                J::obj(vec![
-                    ("state", J::str_val("Unknown")),
-                    ("reason", J::str_val("live-only")),
-                ]),
-            );
-        }
+    super::reply::set_meta(&mut envelope, "request_id", J::str_val(key));
+    if envelope.get("ok").and_then(J::as_bool) == Some(true) {
+        let schema = J::str_val("fos.workspace.situation.v2");
+        super::reply::set_meta(&mut envelope, "schema", schema);
     }
+    let live_only = super::EpistemicValue::Unknown {
+        reason: "live-only".into(),
+    };
+    super::reply::set_meta(&mut envelope, "anchor", live_only.to_json());
     DispatchOutcome::Reply(envelope)
 }
 

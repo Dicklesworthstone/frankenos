@@ -1357,7 +1357,7 @@ def run_suite(run: Cases) -> None:
             "ok": False, "tool_version": "fos 1.0.0", "data": None,
             "meta": {"schema": "fos.lease.revoke.v1", "anchor": "hosted-live-cut-1", "embedding": "Hosted"},
             "warnings": [], "commands": [],
-            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "unknown_outcome", "message": "lost", "wrote": "unknown", "retryable": False, "fix": "fos lease revoke lease-0001"},
+            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "unknown_outcome", "message": "lost", "wrote": "unknown", "retryable": False, "fix": [{"command": "fos lease revoke lease-0001", "rationale": "r", "effect": "R0", "destructive": False}]},
         }
         check_validator2_fails("resend", 11, e_resend)
         defects_caught += 1
@@ -1378,7 +1378,7 @@ def run_suite(run: Cases) -> None:
             "ok": False, "tool_version": "fos 1.0.0", "data": None,
             "meta": {"schema": "fos.lease.acquire.v1", "anchor": "hosted-live-cut-1", "embedding": "Hosted"},
             "warnings": [], "commands": [],
-            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "budget", "message": "lost", "wrote": "none", "retryable": True, "fix": "retry"},
+            "error": {"code": "REPLY_LOST_UNKNOWN", "class": "budget", "message": "lost", "wrote": "none", "retryable": True, "fix": []},
         }
         check_validator2_fails("budget", 6, e_bud)
         defects_caught += 1

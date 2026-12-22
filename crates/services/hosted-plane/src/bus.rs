@@ -4,7 +4,7 @@
 //! (`HST.02` G1: `fos-b327`, `fos-m58s`, `fos-p7br`, `fos-go0s`).
 
 use crate::agent_plane::{
-    BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, LiveBudgetCapture,
+    BudgetError, BudgetLedger, CapsuleFieldSpec, Clearance, EpistemicValue, LiveBudgetCapture,
     assemble_situation_capsule, verify_capsule_receipt,
 };
 use crate::anchors::{
@@ -14,7 +14,7 @@ use crate::anchors::{
 use crate::approvals::{
     ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, Effect, ReviewerIdentity, Spend,
 };
-use crate::atlas::{HostedAtlas, OpLifecycle, lease_end, workspace_path};
+use crate::atlas::{HostedAtlas, OpLifecycle, OpProjection, lease_end, workspace_path};
 use crate::audit::{
     AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict, WitnessAuditVerifier,
 };
@@ -31,6 +31,7 @@ use crate::identity::{
     StaleAtlasIdentityCache, assert_no_untagged_declared_model,
 };
 use crate::json::{JsonValue, parse_json};
+use crate::reply;
 use crate::secrets::{
     BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
     SimulatedSealPolicy, VaultRole,
@@ -570,6 +571,14 @@ impl HostedState {
             ("posture", JsonValue::str_val(posture.as_str())),
             ("kernel_fencing", JsonValue::Bool(false)),
             ("request_id", JsonValue::str_val(request_id)),
+            ("schema", JsonValue::str_val(reply::ERROR_SCHEMA)),
+            (
+                "anchor",
+                EpistemicValue::Unknown {
+                    reason: "the log was not read".into(),
+                }
+                .to_json(),
+            ),
         ])
     }
 
@@ -579,11 +588,7 @@ impl HostedState {
         surface: &str,
         data: JsonValue,
     ) -> JsonValue {
-        JsonValue::obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("data", data),
-            ("meta", Self::meta_json(request_id, posture, surface)),
-        ])
+        reply::success(Self::meta_json(request_id, posture, surface), data)
     }
 
     fn err_envelope(
@@ -592,20 +597,69 @@ impl HostedState {
         surface: &str,
         code: &str,
         message: &str,
-        details: JsonValue,
+        evidence: JsonValue,
     ) -> JsonValue {
-        JsonValue::obj(vec![
-            ("ok", JsonValue::Bool(false)),
-            (
-                "error",
-                JsonValue::obj(vec![
-                    ("code", JsonValue::str_val(code)),
-                    ("message", JsonValue::str_val(message)),
-                    ("details", details),
-                ]),
-            ),
-            ("meta", Self::meta_json(request_id, posture, surface)),
-        ])
+        let meta = Self::meta_json(request_id, posture, surface);
+        reply::refusal(meta, code, message, evidence)
+    }
+
+    /// The first change after this place in the log that has a beginning and no
+    /// end. The request for an approval has no other end than its use.
+    fn unfinished_since(&self, seq: u64) -> Option<&str> {
+        let new = self.witness.records().get(seq as usize..)?;
+        let ended = |op_id: &str| {
+            let mut ends = new.iter().filter(|r| r.kind == WitnessKind::OpCommit);
+            ends.any(|r| r.op_id == op_id)
+        };
+        let open = new.iter().find(|r| {
+            r.kind == WitnessKind::OpIntent
+                && r.payload.get("method").and_then(JsonValue::as_str) != Some("approval.challenge")
+                && !ended(&r.op_id)
+        });
+        open.map(|r| r.op_id.as_str())
+    }
+
+    /// What only the end of a request can say: which method answered, from which
+    /// cut of the log, and how to ask about the operation later.
+    fn sign_off(&self, reply: &mut JsonValue, principal: &str, op_id: &str, method: &str) {
+        let ok = reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
+        if ok {
+            let schema = JsonValue::str_val(format!("fos.{method}.v1"));
+            reply::set_meta(reply, "schema", schema);
+        }
+        let head = self.witness.head_hash();
+        let hash = head.get(..32).unwrap_or(head);
+        let anchor = format!("w1_{}_{hash}", self.witness.head_seq());
+        reply::set_meta(reply, "anchor", JsonValue::str_val(anchor));
+        // Workspace changes have operations of their own. Their refusals name them.
+        let own = reply.get("error").and_then(|e| e.get("evidence"));
+        let own = own.and_then(|e| e.get("op_id")).and_then(JsonValue::as_str);
+        let op_id = own.unwrap_or(op_id).to_string();
+        let operation = reply::operation_ref(principal, &op_id);
+        let known = self.atlas.operations.get(&op_id);
+        if known.is_some_and(|op| op.principal == principal) {
+            let replayed = reply.get("data").and_then(|d| d.get("replayed"));
+            let replayed = replayed.and_then(JsonValue::as_bool) == Some(true);
+            let key = JsonValue::obj(vec![
+                ("key", JsonValue::str_val(&operation)),
+                ("replayed", JsonValue::Bool(replayed)),
+            ]);
+            reply::set_meta(reply, "idempotency", key);
+        }
+        reply::name_status_query(reply, principal, &operation);
+    }
+
+    /// The operation of this principal that a caller names by its key or by the
+    /// reference that a reply gave.
+    fn operation_named(&self, principal: &str, name: &str) -> Option<&OpProjection> {
+        let own = |op: &&OpProjection| op.principal == principal;
+        let by_key = self.atlas.operations.get(name).filter(own);
+        by_key.or_else(|| {
+            let mut all = self.atlas.operations.values().filter(own);
+            all.find(|op| {
+                name.starts_with("op_") && reply::operation_ref(principal, &op.op_id) == name
+            })
+        })
     }
 
     fn record_and_apply(
@@ -731,6 +785,23 @@ impl HostedState {
         args: &JsonValue,
     ) -> DispatchOutcome {
         let posture = MediationPosture::from_participating(participating);
+        let frame = [("principal", principal), ("op_id", op_id)];
+        let frame = frame.into_iter().find(|(_, name)| !reply::is_name(name));
+        if let Some(key) = frame.map(|(key, _)| key).or(reply::misnamed(args)) {
+            let key = Some(key).filter(|key| reply::is_name(key));
+            let why = format!(
+                "{} is a name: at most 256 visible ASCII characters and no spaces",
+                key.map_or("an argument".into(), |key| format!("`{key}`"))
+            );
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                &why,
+                JsonValue::Null,
+            ));
+        }
         if let Err(PlaneError::UnsupportedPostureClaim(msg)) = Self::validate_posture_claim(args) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -744,16 +815,31 @@ impl HostedState {
 
         let ready = lock_stores(&self.jail).and_then(|lock| self.refresh().map(|()| lock));
         match ready {
-            Ok(lock) => self.dispatch_locked(
-                &lock,
-                surface,
-                request_id,
-                principal,
-                participating,
-                op_id,
-                method,
-                args,
-            ),
+            Ok(lock) => {
+                let before = self.witness.head_seq();
+                let mut outcome = self.dispatch_locked(
+                    &lock,
+                    surface,
+                    request_id,
+                    principal,
+                    participating,
+                    op_id,
+                    method,
+                    args,
+                );
+                if let DispatchOutcome::Reply(reply) = &mut outcome {
+                    let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
+                    let open = self.unfinished_since(before).filter(|_| refused);
+                    if open.is_some()
+                        && reply::class_in(reply) != Some(reply::Class::UnknownOutcome)
+                    {
+                        reply::began(reply);
+                    }
+                    let op_id = open.unwrap_or(op_id);
+                    self.sign_off(reply, principal, op_id, method);
+                }
+                outcome
+            }
             Err(e) => {
                 let refusal = WorkflowError::from_plane(e);
                 DispatchOutcome::Reply(Self::err_envelope(
@@ -1048,7 +1134,7 @@ impl HostedState {
                             request_id, posture, surface, &e,
                         ));
                     }
-                    let refusal = lease_conflict(&path, &existing);
+                    let refusal = lease_conflict(&path, principal, &existing);
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -1320,16 +1406,10 @@ impl HostedState {
                     self.faults.interrupt_after_commit_op = None;
                     return DispatchOutcome::DropConnection;
                 }
-                if let Err(e) = self.record_and_apply(
-                    op_id,
-                    principal,
-                    WitnessKind::MailAck,
-                    JsonValue::obj(vec![("message_id", JsonValue::str_val(&message_id))]),
-                ) {
-                    return DispatchOutcome::Reply(Self::record_error(
-                        request_id, posture, surface, &e,
-                    ));
-                }
+                // The message is delivered and committed. So the reply is a success
+                // even without this last record, and a retry with the same key adds it.
+                let ack = JsonValue::obj(vec![("message_id", JsonValue::str_val(&message_id))]);
+                let acked = self.record_and_apply(op_id, principal, WitnessKind::MailAck, ack);
                 DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
                     posture,
@@ -1342,7 +1422,7 @@ impl HostedState {
                         ("body_digest", JsonValue::str_val(&body_digest)),
                         ("delivered_count", JsonValue::Int(1)),
                         ("replayed", JsonValue::Bool(false)),
-                        ("acked", JsonValue::Bool(true)),
+                        ("acked", JsonValue::Bool(acked.is_ok())),
                     ]),
                 ))
             }
@@ -1350,7 +1430,7 @@ impl HostedState {
                 request_id,
                 posture,
                 surface,
-                self.atlas.to_query_json(),
+                reply::mark_texts(self.atlas.to_query_json(), "hosted-plane"),
             )),
             "atlas.rebuild" => {
                 if let Err(e) = HostedAtlas::reset_view_file(&self.jail, ATLAS_FILE) {
@@ -1478,12 +1558,7 @@ impl HostedState {
                         ));
                     }
                 };
-                match self
-                    .atlas
-                    .operations
-                    .get(target_op)
-                    .filter(|op| op.principal == principal)
-                {
+                match self.operation_named(principal, target_op) {
                     Some(op) => {
                         if op.method == "workspace.edit" {
                             let target_path = op
@@ -1531,7 +1606,8 @@ impl HostedState {
                                         .flatten()
                                 })
                                 .filter(|r| {
-                                    r.get("op_id").and_then(JsonValue::as_str) == Some(target_op)
+                                    r.get("op_id").and_then(JsonValue::as_str)
+                                        == Some(op.op_id.as_str())
                                 });
                             let Some(receipt) = saved else {
                                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -1540,10 +1616,7 @@ impl HostedState {
                                     surface,
                                     "OUTCOME_UNKNOWN",
                                     "could not confirm swarm receipt against Witness",
-                                    JsonValue::obj(vec![
-                                        ("wrote", JsonValue::str_val("unknown")),
-                                        ("retryable", JsonValue::Bool(false)),
-                                    ]),
+                                    JsonValue::Null,
                                 ));
                             };
                             receipt
@@ -2065,38 +2138,32 @@ impl HostedState {
                 };
                 // The call wrote to the log, but not to everything derived from it.
                 if let Err(e) = self.refresh() {
-                    if method == "workspace.swarm.run" {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
+                    let (code, why) = match method {
+                        "workspace.situation"
+                        | "workspace.atlas"
+                        | "workspace.lease.list"
+                        | "workspace.compare"
+                        | "workspace.edit.status"
+                        | "workspace.swarm.status" => ("WITNESS_RELOAD_ERROR", e.to_string()),
+                        "workspace.swarm.run" => (
                             "OUTCOME_UNKNOWN",
-                            "could not refresh swarm state. Query workspace.swarm.status with the saved run ID",
-                            JsonValue::obj(vec![
-                                ("wrote", JsonValue::str_val("unknown")),
-                                ("retryable", JsonValue::Bool(false)),
-                            ]),
-                        ));
-                    }
-                    if method == "workspace.edit" {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
+                            "could not refresh swarm state. Query workspace.swarm.status with the saved run ID".into(),
+                        ),
+                        "workspace.edit" => (
                             "OUTCOME_UNKNOWN",
-                            "could not refresh the edit result. Query workspace.edit.status with the saved key",
-                            JsonValue::obj(vec![
-                                ("wrote", JsonValue::str_val("unknown")),
-                                ("retryable", JsonValue::Bool(false)),
-                            ]),
-                        ));
-                    }
+                            "could not refresh the edit result. Query workspace.edit.status with the saved key".into(),
+                        ),
+                        _ => (
+                            "OUTCOME_UNKNOWN",
+                            format!("the log could not be read again after this change: {e}"),
+                        ),
+                    };
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
                         surface,
-                        "WITNESS_RELOAD_ERROR",
-                        &e.to_string(),
+                        code,
+                        &why,
                         JsonValue::Null,
                     ));
                 }
@@ -4725,7 +4792,7 @@ impl HostedState {
                 JsonValue::obj(vec![
                     ("operation_id", JsonValue::str_val(&ch.operation_id)),
                     ("proposer_id", JsonValue::str_val(&ch.proposer_id)),
-                    ("effect", effect_json),
+                    ("effect", reply::mark_texts(effect_json, &ch.proposer_id)),
                     ("effect_identity", JsonValue::str_val(&ch.effect_identity)),
                     ("target_summary", JsonValue::str_val(&ch.target_summary)),
                     (
@@ -4963,29 +5030,31 @@ impl HostedState {
             challenge.map_or(JsonValue::Null, |ch| JsonValue::str_val(of(ch)))
         };
         let effect = challenge.and_then(|ch| ch.effect.as_ref());
+        let proposer = challenge.map_or("hosted-plane", |ch| &ch.proposer_id);
+        let status = JsonValue::obj(vec![
+            ("operation_id", JsonValue::str_val(operation_id)),
+            (
+                "expires_at_ms",
+                expires_at_ms.map_or(JsonValue::Null, |ms| JsonValue::Int(ms as i64)),
+            ),
+            ("admitted_count", JsonValue::Int(admitted_count as i64)),
+            ("consumed", JsonValue::Bool(consumed)),
+            ("spent", self.spend_json(operation_id)),
+            (
+                "ready_for_execution",
+                JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
+            ),
+            ("proposer_id", term(|ch| &ch.proposer_id)),
+            ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
+            ("effect_identity", term(|ch| &ch.effect_identity)),
+            ("compensation_summary", term(|ch| &ch.compensation_summary)),
+            ("canonical_digest", term(|ch| &ch.canonical_digest)),
+        ]);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
             surface,
-            JsonValue::obj(vec![
-                ("operation_id", JsonValue::str_val(operation_id)),
-                (
-                    "expires_at_ms",
-                    expires_at_ms.map_or(JsonValue::Null, |ms| JsonValue::Int(ms as i64)),
-                ),
-                ("admitted_count", JsonValue::Int(admitted_count as i64)),
-                ("consumed", JsonValue::Bool(consumed)),
-                ("spent", self.spend_json(operation_id)),
-                (
-                    "ready_for_execution",
-                    JsonValue::Bool(self.check_approval_ready(operation_id).is_ok()),
-                ),
-                ("proposer_id", term(|ch| &ch.proposer_id)),
-                ("effect", effect.map_or(JsonValue::Null, Effect::to_json)),
-                ("effect_identity", term(|ch| &ch.effect_identity)),
-                ("compensation_summary", term(|ch| &ch.compensation_summary)),
-                ("canonical_digest", term(|ch| &ch.canonical_digest)),
-            ]),
+            reply::mark_texts(status, proposer),
         ))
     }
 
@@ -9757,7 +9826,7 @@ fn serve_nerve_connection(
     // DropConnection) is guaranteed to see the updated `handled_requests()` count.
     handled.fetch_add(1, Ordering::SeqCst);
     if let DispatchOutcome::Reply(reply) = outcome {
-        let mut wire = reply.to_canonical_string();
+        let mut wire = reply::to_wire(&reply);
         wire.push('\n');
         if wire.len() > MAX_REPLY_FRAME_BYTES {
             let req_id = reply
@@ -9773,7 +9842,7 @@ fn serve_nerve_connection(
                 "reply exceeded MAX_REPLY_FRAME_BYTES",
                 JsonValue::Null,
             );
-            wire = fallback.to_canonical_string();
+            wire = reply::to_wire(&fallback);
             wire.push('\n');
         }
         let _ = stream.write_all(wire.as_bytes());
@@ -10400,8 +10469,8 @@ mod settle_tests {
         let (root, jail) = profile("replies");
         let mut state = HostedState::open(jail.clone()).unwrap();
         let recorded = |reply: &JsonValue| {
-            let details = reply.get("error").and_then(|e| e.get("details")).cloned();
-            details.and_then(|d| d.get("recorded").cloned())
+            let evidence = reply.get("error").and_then(|e| e.get("evidence"));
+            evidence.and_then(|e| e.get("recorded")).cloned()
         };
         let in_log = |state: &HostedState, op_id: &str| {
             let read = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
@@ -10694,11 +10763,7 @@ mod lease_tests {
         let Some(JsonValue::Array(rows)) = reply.get("data").and_then(|d| d.get("leases")) else {
             panic!("{reply:?}");
         };
-        let path = |row: &JsonValue| {
-            row.get("path")
-                .and_then(JsonValue::as_str)
-                .map(String::from)
-        };
+        let path = |row: &JsonValue| reply::text_in(row, "path").map(String::from);
         rows.iter()
             .map(|row| (path(row).unwrap(), lease(row)))
             .collect()
@@ -10996,9 +11061,10 @@ mod lease_tests {
                 let part = |of: &JsonValue, key| of.get(key).unwrap().clone();
                 if in_the_way && !force {
                     assert_eq!(code(&reply), "LEASE_CONFLICT", "{case}: {reply:?}");
-                    let details = part(&part(&reply, "error"), "details");
-                    assert_eq!(part(&details, "leased_path"), text(path), "{case}");
-                    assert_eq!(part(&details, "lease_id"), text(&lease.1), "{case}");
+                    let evidence = part(&part(&reply, "error"), "evidence");
+                    let theirs = reply::untrusted(path, holder);
+                    assert_eq!(part(&evidence, "leased_path"), theirs, "{case}");
+                    assert_eq!(part(&evidence, "lease_id"), text(&lease.1), "{case}");
                     assert_eq!(now, there, "{case}");
                     assert_eq!(plane.state.witness.head_seq(), before, "{case}");
                 } else {
@@ -11010,7 +11076,8 @@ mod lease_tests {
                         .filter_map(|r| r.payload.get("overridden_leases"));
                     let named: Vec<_> = named.flat_map(|n| n.as_array().unwrap()).collect();
                     let told = part(&part(&reply, "data"), "overridden_leases");
-                    assert!(told.as_array().unwrap().iter().eq(named.iter().copied()));
+                    let marked = named.iter().map(|&n| reply::mark_texts(n.clone(), "log"));
+                    assert!(told.as_array().unwrap().iter().cloned().eq(marked));
                     assert_eq!(named.len(), usize::from(in_the_way), "{case}: {named:?}");
                     for name in named {
                         assert_eq!(part(name, "holder"), text(holder), "{case}");
@@ -11034,8 +11101,8 @@ mod lease_tests {
             for path in ["d", "d/e", "d/e/f", "d/e/f/g"] {
                 let refused = plane.ask("eve", method, path);
                 assert_eq!(code(&refused), "LEASE_CONFLICT", "{path}");
-                let details = refused.get("error").and_then(|e| e.get("details"));
-                let named = |key| details.unwrap().get(key).and_then(JsonValue::as_str);
+                let evidence = refused.get("error").and_then(|e| e.get("evidence"));
+                let named = |key| reply::text_in(evidence.unwrap(), key);
                 let both = (named("path"), named("leased_path"));
                 assert_eq!(both, (Some(path), Some("d/e")));
             }
@@ -11310,8 +11377,8 @@ mod approval_tests {
     /// Which request a refusal names, and what it says about the effect.
     fn spent_by(refusal: &JsonValue) -> (String, String) {
         assert_eq!(code(refusal), SPENT, "{refusal:?}");
-        let details = refusal.get("error").and_then(|e| e.get("details"));
-        let spent = details.and_then(|d| d.get("spent")).unwrap();
+        let evidence = refusal.get("error").and_then(|e| e.get("evidence"));
+        let spent = evidence.and_then(|e| e.get("spent")).unwrap();
         (text(spent, "op_id"), text(spent, "outcome"))
     }
 
@@ -11403,7 +11470,7 @@ mod approval_tests {
         fail(&[Write]);
         assert_ne!(code(&commit(&mut plane, "ap", &first)), "ok");
         assert_eq!(status(&mut plane, "ap"), "ready");
-        let stale = commit(&mut plane, "ap", "another head");
+        let stale = commit(&mut plane, "ap", "another-head");
         assert_eq!(code(&stale), "AUTHORITY_HEAD_MISMATCH", "{stale:?}");
         assert_eq!(status(&mut plane, "ap"), "ready");
         plane.restart();
@@ -11635,8 +11702,8 @@ mod approval_tests {
                 let at = format!("the approval of {given}, used for {used}");
                 let reply = send(&mut plane, method, args.clone(), &format!("a{given}"));
                 assert_eq!(code(&reply), MISMATCH, "{at}: {reply:?}");
-                let details = reply.get("error").and_then(|e| e.get("details")).unwrap();
-                let identity = |key| text(details.get(key).unwrap(), "effect_identity");
+                let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+                let identity = |key| text(evidence.get(key).unwrap(), "effect_identity");
                 assert_eq!(identity("approved"), *approved, "{at}");
                 assert_eq!(identity("requested"), identities[used], "{at}");
                 assert!(
@@ -11864,7 +11931,7 @@ mod approval_tests {
                 let pick = dice(seed, step);
                 let id = ["x", "y"][pick(0, 2)];
                 let row = table.entry(id).or_default();
-                let at = format!("seed {seed} step {step} {id}");
+                let at = format!("seed-{seed}-step-{step}-{id}");
                 let (call, got, expected) = match (pick(2, 8), row.challenge.clone()) {
                     (0, _) => {
                         plane.restart();
@@ -11949,7 +12016,7 @@ mod recorded_tests {
     use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::{Cut, Sync, Write};
-    use crate::witness::settle_tests::fail;
+    use crate::witness::settle_tests::{fail, fail_after};
 
     const NET: &str = "admin:net";
     const SYS: &str = "admin:sys";
@@ -12300,6 +12367,96 @@ mod recorded_tests {
             for outcome in ["ok", "ok, restart", "WITNESS_ERROR", "OUTCOME_UNKNOWN"] {
                 let name = format!("{method} {outcome}");
                 assert!(counts.contains_key(&name), "did not occur: {name}");
+            }
+        }
+    }
+
+    /// The disk fails at each record of a change in turn. The reply says what the
+    /// log shows: that nothing was written, or how to ask about what began.
+    #[test]
+    fn fos_zckc7_5_a_refusal_says_what_was_written() {
+        let file = |content: &str| {
+            vec![
+                ("path", text("a")),
+                ("content", text(content)),
+                ("idempotency_key", text(content)),
+            ]
+        };
+        let branch = |name: &str| vec![("branch", text(name))];
+        let mail = vec![
+            ("recipient", text("bob")),
+            ("idempotency_key", text("m")),
+            ("subject", text("s")),
+            ("body", text("b")),
+        ];
+        let calls: [(&str, Args); 6] = [
+            ("mail.send", mail),
+            ("workspace.edit", file("two")),
+            ("workspace.undo", vec![]),
+            ("workspace.fork", branch("new")),
+            ("workspace.promote", branch("old")),
+            ("workspace.discard", branch("old")),
+        ];
+        for (method, args) in calls {
+            let mut unknown = 0;
+            for passes in 0.. {
+                let name = method.replace('.', "-");
+                let mut plane = Plane::new(&format!("began-{name}-{passes}"));
+                let amount = vec![("agent", text("ann")), ("amount", JsonValue::Int(90))];
+                data(&plane.call("ann", "workspace.budget.carve", amount));
+                data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
+                data(&plane.call("ann", "workspace.edit", file("one")));
+                data(&plane.call("ann", "workspace.fork", branch("old")));
+                let mut change = file("three");
+                change.extend(branch("old"));
+                change.retain(|(key, _)| *key != "idempotency_key");
+                data(&plane.call("ann", "workspace.fork.edit", change));
+
+                let before = plane.state.witness.records().len();
+                fail_after(passes, &[Write]);
+                let reply = plane.call("ann", method, args.clone());
+                fail(&[]);
+                let at = format!("{method} after {passes}: {reply:?}");
+                if code(&reply) == "ok" {
+                    assert!(unknown > 0, "no record failed after a beginning: {at}");
+                    if method == "mail.send" {
+                        // Only the acknowledgement is missing. The same request adds it.
+                        let acked = |reply: &JsonValue| data(reply).get("acked").cloned();
+                        assert_eq!(acked(&reply), Some(JsonValue::Bool(false)), "{at}");
+                        let again = plane.call("ann", method, args.clone());
+                        assert_eq!(acked(&again), Some(JsonValue::Bool(true)), "{again:?}");
+                    }
+                    plane.remove();
+                    break;
+                }
+                let new = &plane.state.witness.records()[before..];
+                let kind = |kind| new.iter().filter(move |r| r.kind == kind);
+                let ended = |id: &str| kind(WitnessKind::OpCommit).any(|r| r.op_id == id);
+                let open = kind(WitnessKind::OpIntent).find(|r| !ended(&r.op_id));
+                let error = reply.get("error").unwrap();
+                let wrote = error.get("wrote").and_then(JsonValue::as_str);
+                let Some(open) = open else {
+                    assert_eq!(wrote, Some("none"), "{at}");
+                    assert_eq!(kind(WitnessKind::OpCommit).count(), 0, "{at}");
+                    plane.remove();
+                    continue;
+                };
+                unknown += 1;
+                assert_eq!(wrote, Some("unknown"), "{at}");
+                assert_eq!(
+                    error.get("retryable"),
+                    Some(&JsonValue::Bool(false)),
+                    "{at}"
+                );
+                assert_eq!(reply::exit_code(&reply), 11, "{at}");
+                let name = reply::operation_ref("ann", &open.op_id);
+                let fix = error.get("fix").and_then(JsonValue::as_array).unwrap();
+                let fix = fix[0].get("command").and_then(JsonValue::as_str);
+                assert_eq!(fix, Some(&*format!("fos op status ann {name}")), "{at}");
+                let found = plane.call("ann", "op.reconcile", vec![("op_id", text(&name))]);
+                let status = data(&found).get("status").cloned();
+                assert_eq!(status, Some(text("UnresolvedAfterDurableIntent")), "{at}");
+                plane.remove();
             }
         }
     }

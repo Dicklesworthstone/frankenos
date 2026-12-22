@@ -2384,6 +2384,7 @@ pub(crate) mod settle_tests {
 
     thread_local! {
         static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
+        static PASSES: Cell<usize> = const { Cell::new(0) };
         /// How often this thread checked all lines of a log that has any.
         pub(crate) static WHOLE_READS: Cell<u64> = const { Cell::new(0) };
         /// What `now_ms` answers in this thread, in place of the real time.
@@ -2392,12 +2393,22 @@ pub(crate) mod settle_tests {
 
     /// Each planned step fails once, in this order.
     pub(crate) fn fail(plan: &[DiskStep]) {
+        fail_after(0, plan);
+    }
+
+    /// The same, after the first planned step went well so many times.
+    pub(crate) fn fail_after(passes: usize, plan: &[DiskStep]) {
+        PASSES.set(passes);
         PLAN.set(plan.to_vec());
     }
 
     pub(crate) fn disk(step: DiskStep) -> io::Result<()> {
         PLAN.with_borrow_mut(|plan| {
             if plan.first() != Some(&step) {
+                return Ok(());
+            }
+            if let Some(left) = PASSES.get().checked_sub(1) {
+                PASSES.set(left);
                 return Ok(());
             }
             plan.remove(0);

@@ -12,6 +12,7 @@
 use crate::atlas::workspace_path;
 use crate::bus::HostedState;
 use crate::json::{JsonValue, parse_json};
+use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, now_ms};
 use crate::workflow::workspace_init;
 use depotd::blake3_hex;
@@ -1015,7 +1016,7 @@ impl Planes {
             let field = |key| lease.get(key).and_then(JsonValue::as_str);
             Some(Answer::Held {
                 holder: field("holder")?.to_owned(),
-                path: field(path)?.to_owned(),
+                path: reply::text_in(lease, path)?.to_owned(),
                 end_ms: lease.get("expires_at_ms")?.as_u64()?,
                 again: lease.get("reentrant").and_then(JsonValue::as_bool) == Some(true),
             })
@@ -1027,17 +1028,15 @@ impl Planes {
         let data = reply.get("data");
         let answer = match (question.call, code) {
             (Call::Acquire { .. }, Some("LEASE_CONFLICT")) => error
-                .and_then(|error| error.get("details"))
-                .and_then(|details| lease(details, "leased_path")),
+                .and_then(|error| error.get("evidence"))
+                .and_then(|evidence| lease(evidence, "leased_path")),
             (_, Some(code)) => Some(Answer::Failed(code.to_owned())),
             (Call::Release, None) => Some(Answer::Free),
             (Call::Show, None) => data
                 .and_then(|data| data.get("leases"))
                 .and_then(JsonValue::as_array)
                 .map(|leases| {
-                    let here = |l: &&JsonValue| {
-                        l.get("path").and_then(JsonValue::as_str) == Some(question.path)
-                    };
+                    let here = |l: &&JsonValue| reply::text_in(l, "path") == Some(question.path);
                     let held = leases.iter().find(here);
                     held.and_then(|l| lease(l, "path")).unwrap_or(Answer::Free)
                 }),

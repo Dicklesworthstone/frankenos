@@ -1562,7 +1562,15 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
                     ("retryable", JsonValue::Bool(false)),
                     (
                         "fix",
-                        jstr("fos status --operation launch --idempotency-key <saved-key>"),
+                        JsonValue::Array(vec![jobj(vec![
+                            (
+                                "command",
+                                jstr("fos status --operation launch --idempotency-key <saved-key>"),
+                            ),
+                            ("rationale", jstr("Ask what became of the launch")),
+                            ("effect", jstr("R0")),
+                            ("destructive", JsonValue::Bool(false)),
+                        ])]),
                     ),
                 ]),
             ),
@@ -1600,11 +1608,13 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
                         ("class", jstr("unavailable")),
                         (
                             "message",
-                            jstr("failed to spawn child process before admission"),
+                            jstr(
+                                "failed to spawn child process before admission; check the path of its program",
+                            ),
                         ),
                         ("wrote", jstr("none")),
                         ("retryable", JsonValue::Bool(true)),
-                        ("fix", jstr("check child binary path")),
+                        ("fix", JsonValue::Array(vec![])),
                     ]),
                 ),
             ]);
@@ -1649,11 +1659,13 @@ fn cmd_wait_child(args: &[String]) -> ExitCode {
                                 ("class", jstr("deadline")),
                                 (
                                     "message",
-                                    jstr("wait exceeded deadline without re-launching child"),
+                                    jstr(
+                                        "wait exceeded deadline without re-launching child; wait again on its handle",
+                                    ),
                                 ),
                                 ("wrote", jstr("none")),
                                 ("retryable", JsonValue::Bool(true)),
-                                ("fix", jstr("wait again on existing child handle")),
+                                ("fix", JsonValue::Array(vec![])),
                             ]),
                         ),
                     ]);

@@ -423,6 +423,8 @@ pub struct PlaneReply {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneError {
+    NotConnected,
+    RequestTooLarge,
     BeforeDispatch(String),
     Transport(String),
     MismatchedRequestId {
@@ -432,21 +434,172 @@ pub enum PlaneError {
     MalformedReply(String),
     Remote {
         code: String,
+        class: String,
         message: String,
         raw_envelope: String,
     },
 }
 
+impl PlaneError {
+    /// True when the plane may have got the request and gave no valid answer.
+    pub fn after_dispatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::MismatchedRequestId { .. } | Self::MalformedReply(_)
+        )
+    }
+}
+
+/// The classes of plan Appendix D.2 and their exit codes. `fos` never exits
+/// with 1: shells and foreign tools use it.
+const CLASSES: [(&str, i32); 20] = [
+    ("usage", 2),
+    ("not_found", 3),
+    ("conflict", 4),
+    ("denied", 5),
+    ("budget", 6),
+    ("unavailable", 7),
+    ("deadline", 8),
+    ("upstream", 9),
+    ("partial", 10),
+    ("unknown_outcome", 11),
+    ("pending", 12),
+    ("findings", 13),
+    ("integrity", 14),
+    ("unsupported", 15),
+    ("internal", 16),
+    ("challenge", 91),
+    ("sandbox", 92),
+    ("suspend", 93),
+    ("terminate", 94),
+    ("quarantine", 95),
+];
+
+/// What `fos` exits with after a refusal of this class.
+pub fn exit_for_class(class: &str) -> i32 {
+    let known = CLASSES.iter().find(|(name, _)| *name == class);
+    known.map_or(16, |(_, exit)| *exit)
+}
+
+/// The methods that change nothing. After any other one a lost reply leaves
+/// open what happened.
+const READS: [&str; 27] = [
+    "anchor.as-of",
+    "anchor.verify",
+    "approval.status",
+    "audit.cert.non-use",
+    "audit.cert.use",
+    "capsule.assemble",
+    "config.get",
+    "config.views",
+    "crash.list",
+    "crash.view",
+    "exposure.status",
+    "graph.query",
+    "oci.list",
+    "op.reconcile",
+    "plane.confinement",
+    "plane.doctor",
+    "secret.list",
+    "service.check-auth",
+    "service.list",
+    "service.ping",
+    "service.status",
+    "workspace.atlas",
+    "workspace.compare",
+    "workspace.edit.status",
+    "workspace.lease.list",
+    "workspace.situation",
+    "workspace.swarm.status",
+];
+
+pub fn only_reads(method: &str) -> bool {
+    READS.contains(&method)
+}
+
+/// The command that asks what became of a change whose reply was lost. The
+/// caller has the key and the run id; the command does not repeat them. A
+/// principal goes into it only when it needs no quoting.
+pub fn recovery_query(principal: &str, method: &str, op_id: &str) -> Option<String> {
+    let plain = |name: &&str| {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b);
+        !name.is_empty() && !name.starts_with('-') && name.bytes().all(allowed)
+    };
+    let principal = Some(principal).filter(plain)?;
+    Some(match method {
+        "workspace.edit" => format!("fos edit-status {principal} --idem <saved-key> --json"),
+        "workspace.swarm.run" => {
+            format!("fos swarm status --run-id <run-id> --actor {principal} --json")
+        }
+        // The other changes of a workspace have names of their own in the log.
+        _ if method.starts_with("workspace.") => {
+            format!("fos atlas query --agent {principal} --json")
+        }
+        _ => format!("fos op status {principal} {op_id} --json"),
+    })
+}
+
+/// A refusal that the shell itself gives, in the envelope of Appendix D.1.
+pub fn refusal(
+    code: &str,
+    class: &str,
+    message: &str,
+    wrote: &str,
+    retryable: bool,
+    fix: Option<&str>,
+) -> String {
+    let fix = fix.map(|command| {
+        JsonVal::obj(vec![
+            ("command", JsonVal::s(command)),
+            ("rationale", JsonVal::s("Ask what became of the change")),
+            ("effect", JsonVal::s("R0")),
+            ("destructive", JsonVal::Bool(false)),
+        ])
+    });
+    let unknown = JsonVal::obj(vec![
+        ("state", JsonVal::s("Unknown")),
+        ("reason", JsonVal::s("no reply of the plane")),
+    ]);
+    let meta = JsonVal::obj(vec![
+        ("schema", JsonVal::s("fos.error.v1")),
+        ("source", JsonVal::s("fos-sh")),
+        ("anchor", unknown),
+    ]);
+    let error = JsonVal::obj(vec![
+        ("code", JsonVal::s(code)),
+        ("class", JsonVal::s(class)),
+        ("message", JsonVal::s(message)),
+        ("wrote", JsonVal::s(wrote)),
+        ("retryable", JsonVal::Bool(retryable)),
+        ("fix", JsonVal::Arr(fix.into_iter().collect())),
+    ]);
+    JsonVal::obj(vec![
+        ("ok", JsonVal::Bool(false)),
+        (
+            "tool_version",
+            JsonVal::s(concat!("fos-sh/", env!("CARGO_PKG_VERSION"))),
+        ),
+        ("data", JsonVal::Null),
+        ("meta", meta),
+        ("warnings", JsonVal::Arr(Vec::new())),
+        ("commands", JsonVal::Arr(Vec::new())),
+        ("error", error),
+    ])
+    .to_json_string()
+}
+
 impl fmt::Display for PlaneError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BeforeDispatch(msg) | Self::Transport(msg) => {
-                write!(f, "TRANSPORT_INTERRUPTED: {msg}")
+            Self::NotConnected => {
+                f.write_str("connect via `fos-sh --nerve-sock <path>` or FOS_NERVE_SOCK")
             }
-            Self::MismatchedRequestId { expected, observed } => write!(
-                f,
-                "MISMATCHED_REQUEST_ID: expected `{expected}`, observed `{observed}`"
-            ),
+            Self::RequestTooLarge => write!(f, "a request holds at most {MAX_FRAME_BYTES} bytes"),
+            Self::BeforeDispatch(msg) | Self::Transport(msg) => f.write_str(msg),
+            // What the peer sent instead is its text, not ours.
+            Self::MismatchedRequestId { expected, .. } => {
+                write!(f, "MISMATCHED_REQUEST_ID: expected `{expected}`")
+            }
             Self::MalformedReply(msg) => write!(f, "MALFORMED_REPLY: {msg}"),
             Self::Remote { code, message, .. } => write!(f, "{code}: {message}"),
         }
@@ -587,6 +740,7 @@ pub struct PlaneClient {
     client_tag: u64,
     next_req: Arc<AtomicU64>,
     next_op: Arc<AtomicU64>,
+    last_op: String,
 }
 
 impl PlaneClient {
@@ -596,11 +750,17 @@ impl PlaneClient {
             client_tag: NEXT_PLANE_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             next_req: Arc::new(AtomicU64::new(1)),
             next_op: Arc::new(AtomicU64::new(1)),
+            last_op: String::new(),
         }
     }
 
     pub fn sock_path(&self) -> &Path {
         &self.sock_path
+    }
+
+    /// The name of the operation that was asked for last.
+    pub fn last_op_id(&self) -> &str {
+        &self.last_op
     }
 
     pub fn call(
@@ -614,6 +774,7 @@ impl PlaneClient {
         let pid = std::process::id();
         let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
+        self.last_op.clone_from(&op_id);
 
         let req = JsonVal::obj(vec![
             ("request_id", JsonVal::s(&req_id)),
@@ -634,9 +795,7 @@ impl PlaneClient {
         let mut wire = req.to_json_string();
         wire.push('\n');
         if wire.len() > MAX_FRAME_BYTES {
-            return Err(PlaneError::BeforeDispatch(
-                "nerve.sock request exceeded MAX_FRAME_BYTES".into(),
-            ));
+            return Err(PlaneError::RequestTooLarge);
         }
         stream
             .write_all(wire.as_bytes())
@@ -698,7 +857,9 @@ impl PlaneClient {
                 || metadata("posture").and_then(JsonVal::as_str) != Some("COOPERATIVE_GATE")
                 || (ok == Some(true) && parsed.get("error").is_some())
                 || (ok == Some(false)
-                    && (parsed.get("data").is_some()
+                    && (parsed
+                        .get("data")
+                        .is_some_and(|data| *data != JsonVal::Null)
                         || parsed
                             .get("error")
                             .and_then(|e| e.get("message"))
@@ -719,12 +880,12 @@ impl PlaneClient {
             ));
         }
         if ok == Some(false) {
-            let code = parsed
-                .get("error")
-                .and_then(|e| e.get("code"))
-                .and_then(JsonVal::as_str)
-                .ok_or_else(|| PlaneError::MalformedReply("missing error code".into()))?
-                .to_string();
+            let error = |field| {
+                let value = parsed.get("error").and_then(|e| e.get(field));
+                let text = value.and_then(JsonVal::as_str).map(String::from);
+                text.ok_or_else(|| PlaneError::MalformedReply(format!("missing error {field}")))
+            };
+            let (code, class) = (error("code")?, error("class")?);
             let message = parsed
                 .get("error")
                 .and_then(|e| e.get("message"))
@@ -733,6 +894,7 @@ impl PlaneClient {
                 .to_string();
             return Err(PlaneError::Remote {
                 code,
+                class,
                 message,
                 raw_envelope: trimmed,
             });
@@ -769,6 +931,118 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
     use std::thread;
+
+    /// What a `fos` command does when the plane answers its request with `reply`.
+    /// `{}` stands for the id of the request. None closes the connection.
+    fn answered(command: &str, reply: Option<&str>) -> (i32, String, String) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/fos-sh-exit-{}-{n}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("nerve.sock")).unwrap();
+        let mut shell = crate::exec::ShellState::new();
+        shell.set_nerve_socket(dir.join("nerve.sock"));
+        let reply = reply.map(String::from);
+        let plane = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut request = BufReader::new(conn.try_clone().unwrap());
+            request.read_line(&mut line).unwrap();
+            let request = parse_json(line.trim()).unwrap();
+            let id = request.get("request_id").and_then(JsonVal::as_str).unwrap();
+            if let Some(reply) = reply {
+                let line = format!("{}\n", reply.replace("{}", id));
+                conn.write_all(line.as_bytes()).unwrap();
+            }
+        });
+        let done = shell.eval_script(command).unwrap();
+        plane.join().unwrap();
+        std::fs::remove_file(dir.join("nerve.sock")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        (done.exit_code, done.stdout, done.stderr)
+    }
+
+    #[test]
+    fn fos_zckc7_5_the_class_of_a_refusal_is_the_exit_code() {
+        let refused = |class: &str| {
+            let error = format!(r#""error":{{"code":"ANY","class":"{class}","message":"no"}}"#);
+            format!(r#"{{"ok":false,"data":null,"meta":{{"request_id":"{{}}"}},{error}}}"#)
+        };
+        for (class, exit) in CLASSES {
+            let (code, out, err) = answered("fos service list", Some(&refused(class)));
+            assert_eq!((code, out.as_str(), err.as_str()), (exit, "", "ANY: no\n"));
+        }
+        let (code, out, _) = answered("fos service list --json", Some(&refused("denied")));
+        let shown = parse_json(out.trim()).unwrap();
+        let class = shown.get("error").and_then(|e| e.get("class")).cloned();
+        assert_eq!((code, class), (5, Some(JsonVal::s("denied"))));
+        // A class that is not in the dictionary, and a refusal without one.
+        let (code, ..) = answered("fos service list", Some(&refused("new")));
+        assert_eq!(code, 16);
+        let bare = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"ANY"}}"#;
+        assert_eq!(answered("fos service list", Some(bare)).0, 7);
+    }
+
+    #[test]
+    fn fos_zckc7_5_a_lost_reply_names_the_question_that_settles_it() {
+        let other = r#"{"ok":true,"meta":{"request_id":"obey me"},"data":{}}"#;
+        let cases = [
+            ("fos service list", None),
+            ("fos edit-status alice --idem my-own-key", None),
+            (
+                "fos service stop example",
+                Some("fos op status operator fos-sh-op-"),
+            ),
+            ("fos budget carve alice 5", Some("fos atlas query --agent ")),
+            (
+                "fos edit alice a.txt one --idem my-own-key",
+                Some("fos edit-status alice --idem <saved-key> --json"),
+            ),
+            (
+                "fos swarm start --run-id my-own-key --actor lead",
+                Some("fos swarm status --run-id <run-id> --actor lead --json"),
+            ),
+        ];
+        for (command, question) in cases {
+            for reply in [None, Some("not json"), Some(other)] {
+                let at = format!("{command}, {reply:?}");
+                let (code, out, err) = answered(command, reply);
+                assert_eq!(code, if question.is_some() { 11 } else { 7 }, "{at}: {err}");
+                assert!(
+                    out.is_empty() && !err.contains("obey me"),
+                    "{at}: {out}{err}"
+                );
+                assert!(err.contains(question.unwrap_or("")), "{at}: {err}");
+                assert!(!err.contains("my-own-key"), "{at}: {err}");
+
+                let (code, out, _) = answered(&format!("{command} --json"), reply);
+                assert_eq!(code, if question.is_some() { 11 } else { 7 }, "{at}");
+                assert!(!out.contains("my-own-key"), "{at}: {out}");
+                let JsonVal::Obj(fields) = parse_json(out.trim()).unwrap() else {
+                    panic!("{at}: {out}");
+                };
+                let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+                let order = "ok tool_version data meta warnings commands error";
+                assert_eq!(names.join(" "), order, "{at}");
+                let error = &fields[6].1;
+                let wrote = error.get("wrote").and_then(JsonVal::as_str);
+                let again = error.get("retryable").and_then(JsonVal::as_bool);
+                let fix = error.get("fix").and_then(JsonVal::as_array).unwrap();
+                let named = fix.first().and_then(|c| c.get("command")?.as_str());
+                if let Some(question) = question {
+                    assert_eq!((wrote, again), (Some("unknown"), Some(false)), "{at}");
+                    assert!(named.unwrap().starts_with(question), "{at}: {named:?}");
+                } else {
+                    assert_eq!((wrote, again), (Some("none"), Some(true)), "{at}");
+                    assert_eq!(named, None, "{at}");
+                }
+            }
+        }
+        // A name that would need quotes goes into no command.
+        for hostile in ["a b", "a;b", "$(a)", "-a", ""] {
+            assert_eq!(recovery_query(hostile, "service.stop", "op"), None);
+        }
+    }
 
     #[test]
     fn plane_client_enforces_request_id_correlation_and_error_envelopes() {
@@ -815,11 +1089,11 @@ mod tests {
                     ),
                     1 => "{\"ok\":true,\"meta\":{\"request_id\":\"WRONG-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n".to_string(),
                     2 => format!(
-                        "{{\"ok\":false,\"meta\":{full_meta},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"message\":\"held by alice\"}}}}\n"
+                        "{{\"ok\":false,\"meta\":{full_meta},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"class\":\"conflict\",\"message\":\"held by alice\"}}}}\n"
                     ),
                     // Missing Hosted metadata fields on edit error must be rejected.
                     3 => format!(
-                        "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"message\":\"held by alice\"}}}}\n"
+                        "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"error\":{{\"code\":\"LEASE_CONFLICT\",\"class\":\"conflict\",\"message\":\"held by alice\"}}}}\n"
                     ),
                     // Wrong principal in edit receipt must be rejected.
                     4 => format!(
@@ -869,7 +1143,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             remote_err,
-            PlaneError::Remote { ref code, .. } if code == "LEASE_CONFLICT"
+            PlaneError::Remote { ref code, ref class, .. }
+                if code == "LEASE_CONFLICT" && class == "conflict"
         ));
 
         let edit_args = || {
