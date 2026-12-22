@@ -10,6 +10,7 @@ use depotd::blake3_hex;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::ops::Deref;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,12 +27,127 @@ pub struct SessionProjection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LeaseProjection {
+pub struct Lease {
     pub path: String,
     pub lease_id: String,
     pub holder: String,
     pub fence_token: u64,
+    pub reason: String,
+    pub acquired_seq: u64,
     pub conflicts: u64,
+}
+
+/// The leases that are held now, and the highest numbers the log ever gave out.
+/// Atlas and the workspace replay both keep it, from the same records, so
+/// `lease.acquire` and `workspace.lease.acquire` see the same leases.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaseTable {
+    held: BTreeMap<String, Lease>,
+    last_number: u64,
+    last_token: u64,
+}
+
+/// Reading only. The table changes through [`LeaseTable::apply`] alone.
+impl Deref for LeaseTable {
+    type Target = BTreeMap<String, Lease>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.held
+    }
+}
+
+impl LeaseTable {
+    /// Take in one record. A record about something else changes nothing.
+    pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let event = rec.payload.get("event").and_then(JsonValue::as_str);
+        let release = rec.kind == WitnessKind::SessionEvent && event == Some("lease.release");
+        let conflict = rec.kind == WitnessKind::LeaseConflict;
+        if !release && !conflict && rec.kind != WitnessKind::LeaseAcquire {
+            return Ok(());
+        }
+        // Older logs hold a path the way its caller wrote it.
+        let path = req_str(&rec.payload, "path")?;
+        let path = workspace_path(&path).unwrap_or(path);
+        if release {
+            self.held.remove(&path);
+            return Ok(());
+        }
+        if conflict {
+            if let Some(lease) = self.held.get_mut(&path) {
+                lease.conflicts = lease.conflicts.saturating_add(1);
+            }
+            return Ok(());
+        }
+        let lease_id = req_str(&rec.payload, "lease_id")?;
+        let fence_token = rec
+            .payload
+            .get("fence_token")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| PlaneError::ChainTampered("missing fence_token".into()))?;
+        // Released leases count too: their numbers must never come back.
+        self.last_token = self.last_token.max(fence_token);
+        let number = lease_id
+            .strip_prefix("lease")
+            .and_then(|rest| rest.strip_prefix(['-', '_']))
+            .and_then(|number| number.parse().ok());
+        self.last_number = self.last_number.max(number.unwrap_or(0));
+        let before = self.held.get(&path);
+        if before.is_some_and(|l| {
+            l.holder == rec.principal && l.lease_id == lease_id && l.fence_token == fence_token
+        }) {
+            // The holder asked again and still has the same lease.
+            return Ok(());
+        }
+        let conflicts = before.map_or(0, |l| l.conflicts);
+        let reason = rec.payload.get("reason").and_then(JsonValue::as_str);
+        let lease = Lease {
+            path: path.clone(),
+            lease_id,
+            holder: rec.principal.clone(),
+            fence_token,
+            reason: reason.unwrap_or("").to_owned(),
+            acquired_seq: rec.seq,
+            conflicts,
+        };
+        self.held.insert(path, lease);
+        Ok(())
+    }
+
+    /// The id and the fence token of the next lease, above all earlier ones.
+    pub fn next_numbers(&self) -> Result<(String, u64), PlaneError> {
+        let after = |last: u64| last.checked_add(1).filter(|n| i64::try_from(*n).is_ok());
+        match (after(self.last_number), after(self.last_token)) {
+            (Some(number), Some(token)) => Ok((format!("lease-{number}"), token)),
+            _ => Err(PlaneError::InvalidInput(
+                "no lease number is left above those in the log".into(),
+            )),
+        }
+    }
+}
+
+/// The one spelling of a path below the workspace root: `./a`, `a/` and `a` are
+/// the same path. The error says why a path names nothing in the workspace.
+pub fn workspace_path(path: &str) -> Result<String, &'static str> {
+    if path.contains(['\0', '\\']) {
+        return Err("invalid workspace path");
+    }
+    if path.starts_with('/') {
+        return Err("absolute path refused inside workspace");
+    }
+    let parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    if parts.is_empty() {
+        return Err("path names nothing inside the workspace");
+    }
+    if parts.contains(&"..") {
+        return Err("workspace escape component refused");
+    }
+    if parts.iter().any(|part| part.starts_with(".fos-tmp-")) {
+        return Err("reserved temporary staging prefix refused");
+    }
+    Ok(parts.join("/"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +204,7 @@ pub struct HostedAtlas {
     pub applied_seq: u64,
     pub witness_head_hash: String,
     pub sessions: BTreeMap<String, SessionProjection>,
-    pub leases: BTreeMap<String, LeaseProjection>,
+    pub leases: LeaseTable,
     pub mail: BTreeMap<String, MailProjection>,
     pub mail_by_idem: BTreeMap<(String, String), String>,
     pub depot_roots: BTreeMap<(String, String), DepotRootProjection>,
@@ -102,7 +218,7 @@ impl HostedAtlas {
             applied_seq: 0,
             witness_head_hash: GENESIS_HASH.to_string(),
             sessions: BTreeMap::new(),
-            leases: BTreeMap::new(),
+            leases: LeaseTable::default(),
             mail: BTreeMap::new(),
             mail_by_idem: BTreeMap::new(),
             depot_roots: BTreeMap::new(),
@@ -193,35 +309,11 @@ impl HostedAtlas {
                     },
                 );
             }
-            WitnessKind::LeaseAcquire => {
-                let path = req_str(&rec.payload, "path")?;
-                let lease_id = req_str(&rec.payload, "lease_id")?;
-                let fence_token = rec
-                    .payload
-                    .get("fence_token")
-                    .and_then(JsonValue::as_u64)
-                    .ok_or_else(|| PlaneError::ChainTampered("missing fence_token".into()))?;
-                let prev_conflicts = self.leases.get(&path).map_or(0, |l| l.conflicts);
-                self.leases.insert(
-                    path.clone(),
-                    LeaseProjection {
-                        path,
-                        lease_id,
-                        holder: rec.principal.clone(),
-                        fence_token,
-                        conflicts: prev_conflicts,
-                    },
-                );
-                self.record_session_seq(&rec.principal, rec.seq);
-            }
-            WitnessKind::LeaseConflict => {
-                let path = req_str(&rec.payload, "path")?;
-                if let Some(lease) = self.leases.get_mut(&path) {
-                    lease.conflicts = lease.conflicts.saturating_add(1);
-                }
-                self.record_session_seq(&rec.principal, rec.seq);
-            }
-            WitnessKind::MailIntent => {
+            WitnessKind::LeaseAcquire
+            | WitnessKind::LeaseConflict
+            | WitnessKind::MailIntent
+            | WitnessKind::SessionEvent => {
+                self.leases.apply(rec)?;
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::MailDeliver => {
@@ -304,9 +396,6 @@ impl HostedAtlas {
                 entry.commit_seq = Some(rec.seq);
                 entry.execution_count = entry.execution_count.saturating_add(1);
                 entry.receipt = receipt;
-                self.record_session_seq(&rec.principal, rec.seq);
-            }
-            WitnessKind::SessionEvent => {
                 self.record_session_seq(&rec.principal, rec.seq);
             }
         }

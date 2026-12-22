@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::json::JsonValue;
-use crate::witness::{PlaneError, ProfileJail};
+use crate::witness::{PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -66,6 +66,64 @@ impl ApprovalChallenge {
             .as_bytes(),
         )
     }
+
+    /// The record of this challenge in the Witness log. It holds everything that
+    /// a restart needs to judge a vote as this server would.
+    pub fn to_record(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val(CHALLENGE)),
+            ("operation_id", JsonValue::str_val(&self.operation_id)),
+            ("proposer_id", JsonValue::str_val(&self.proposer_id)),
+            ("effect_identity", JsonValue::str_val(&self.effect_identity)),
+            ("target_summary", JsonValue::str_val(&self.target_summary)),
+            (
+                "compensation_summary",
+                JsonValue::str_val(&self.compensation_summary),
+            ),
+            ("presence_nonce", JsonValue::str_val(&self.presence_nonce)),
+            ("issued_at_ms", JsonValue::Int(self.issued_at_ms as i64)),
+            ("expires_at_ms", JsonValue::Int(self.expires_at_ms as i64)),
+            (
+                "canonical_digest",
+                JsonValue::str_val(&self.canonical_digest),
+            ),
+        ])
+    }
+}
+
+const CHALLENGE: &str = "approval.challenge";
+const VOTE: &str = "approval.vote";
+const SPEND: &str = "approval.spend";
+const RETURN: &str = "approval.return";
+
+/// The request that used an approval up. It is recorded before the effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spend {
+    pub op_id: String,
+    pub principal: String,
+    pub method: String,
+    pub target: String,
+    /// Where the log says so. What the effect recorded comes right after it.
+    pub seq: u64,
+}
+
+impl Spend {
+    pub fn to_record(operation_id: &str, method: &str, target: &str) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val(SPEND)),
+            ("operation_id", JsonValue::str_val(operation_id)),
+            ("method", JsonValue::str_val(method)),
+            ("target", JsonValue::str_val(target)),
+        ])
+    }
+
+    /// The effect was refused before it began, so the approval can be used again.
+    pub fn return_record(operation_id: &str) -> JsonValue {
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val(RETURN)),
+            ("operation_id", JsonValue::str_val(operation_id)),
+        ])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +135,38 @@ pub struct ApprovalVote {
     pub reviewer: ReviewerIdentity,
     pub approved: bool,
     pub cast_at_ms: u64,
+}
+
+impl ApprovalVote {
+    /// The record of this vote in the Witness log, with the count it led to.
+    pub fn to_record(&self, admitted_count: usize) -> JsonValue {
+        let chain = self.reviewer.controller_chain.iter();
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val(VOTE)),
+            ("operation_id", JsonValue::str_val(&self.operation_id)),
+            (
+                "reviewer_id",
+                JsonValue::str_val(&self.reviewer.principal_id),
+            ),
+            (
+                "controller_chain",
+                JsonValue::Array(chain.map(JsonValue::str_val).collect()),
+            ),
+            ("spawner_id", JsonValue::str_val(&self.reviewer.spawner_id)),
+            (
+                "presented_compensation_summary",
+                JsonValue::str_val(&self.presented_compensation_summary),
+            ),
+            (
+                "signed_challenge_digest",
+                JsonValue::str_val(&self.signed_challenge_digest),
+            ),
+            ("presence_nonce", JsonValue::str_val(&self.presence_nonce)),
+            ("approved", JsonValue::Bool(self.approved)),
+            ("cast_at_ms", JsonValue::Int(self.cast_at_ms as i64)),
+            ("admitted_count", JsonValue::Int(admitted_count as i64)),
+        ])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +217,9 @@ impl std::fmt::Display for ApprovalError {
 
 impl std::error::Error for ApprovalError {}
 
-#[derive(Debug, Default)]
+/// Challenges, votes and spent approvals. A server keeps it equal to its Witness
+/// log: it drafts a change on a copy, records it, and then applies the record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalBroker {
     challenges: BTreeMap<String, ApprovalChallenge>,
     spent_nonces: BTreeSet<String>,
@@ -135,11 +227,130 @@ pub struct ApprovalBroker {
     /// re-issuing a challenge after expiry can never resurrect or extend prior votes.
     admitted_votes: BTreeMap<String, Vec<(String, u64)>>,
     neutral_spawners: BTreeSet<String>,
+    spends: BTreeMap<String, Spend>,
 }
 
 impl ApprovalBroker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The approvals that the log of a hosted server holds.
+    pub fn from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+        let mut broker = Self::new();
+        broker.register_neutral_spawner("init.supervisor");
+        for rec in records {
+            broker.apply(rec)?;
+        }
+        Ok(broker)
+    }
+
+    /// Take in one record. A vote is judged again in full, so a record that this
+    /// broker would not have written is refused and never becomes an approval.
+    pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let damaged = |why: String| {
+            PlaneError::ChainTampered(format!("approval record at seq {}: {why}", rec.seq))
+        };
+        let field = |key: &str| rec.payload.get(key);
+        let text = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_str).map(String::from);
+            value.ok_or_else(|| damaged(format!("no text `{key}`")))
+        };
+        let number = |key: &str| {
+            let value = field(key).and_then(JsonValue::as_u64);
+            value.ok_or_else(|| damaged(format!("no number `{key}`")))
+        };
+        // Until fos-zckc7.3 the log had only a summary. Those approvals ended with
+        // their server, and nothing can bring them back.
+        let summary_only = |keys: [&str; 3]| keys.iter().all(|key| field(key).is_none());
+        let name = match rec.kind {
+            WitnessKind::OpIntent | WitnessKind::OpCommit => field("method"),
+            WitnessKind::SessionEvent => field("event"),
+            _ => None,
+        };
+        match (rec.kind, name.and_then(JsonValue::as_str)) {
+            (WitnessKind::OpIntent, Some(CHALLENGE)) => {
+                if summary_only(["effect_identity", "presence_nonce", "issued_at_ms"]) {
+                    return Ok(());
+                }
+                let ch = ApprovalChallenge {
+                    operation_id: text("operation_id")?,
+                    proposer_id: text("proposer_id")?,
+                    effect_identity: text("effect_identity")?,
+                    target_summary: text("target_summary")?,
+                    compensation_summary: text("compensation_summary")?,
+                    presence_nonce: text("presence_nonce")?,
+                    issued_at_ms: number("issued_at_ms")?,
+                    expires_at_ms: number("expires_at_ms")?,
+                    canonical_digest: text("canonical_digest")?,
+                };
+                let digest = ApprovalChallenge::compute_digest(
+                    &ch.operation_id,
+                    &ch.proposer_id,
+                    &ch.effect_identity,
+                    &ch.target_summary,
+                    &ch.compensation_summary,
+                    &ch.presence_nonce,
+                    ch.expires_at_ms,
+                );
+                if digest != ch.canonical_digest || ch.proposer_id != rec.principal {
+                    return Err(damaged("the challenge does not match its digest".into()));
+                }
+                self.install(ch);
+            }
+            (WitnessKind::OpCommit, Some(VOTE)) => {
+                if summary_only(["signed_challenge_digest", "presence_nonce", "cast_at_ms"]) {
+                    return Ok(());
+                }
+                let chain = field("controller_chain").and_then(JsonValue::as_array);
+                let chain = chain.and_then(|ids| {
+                    let ids = ids.iter().map(|id| id.as_str().map(String::from));
+                    ids.collect::<Option<Vec<_>>>()
+                });
+                let approved = field("approved").and_then(JsonValue::as_bool);
+                let vote = ApprovalVote {
+                    operation_id: text("operation_id")?,
+                    presented_compensation_summary: text("presented_compensation_summary")?,
+                    signed_challenge_digest: text("signed_challenge_digest")?,
+                    presence_nonce: text("presence_nonce")?,
+                    reviewer: ReviewerIdentity {
+                        principal_id: text("reviewer_id")?,
+                        controller_chain: chain
+                            .ok_or_else(|| damaged("no list `controller_chain`".into()))?,
+                        spawner_id: text("spawner_id")?,
+                    },
+                    approved: approved.ok_or_else(|| damaged("no answer `approved`".into()))?,
+                    cast_at_ms: number("cast_at_ms")?,
+                };
+                let admitted = self.submit_vote(&vote);
+                let admitted = admitted.map_err(|e| damaged(e.to_string()))?;
+                if admitted as u64 != number("admitted_count")?
+                    || vote.reviewer.principal_id != rec.principal
+                {
+                    return Err(damaged("the vote does not lead to its count".into()));
+                }
+            }
+            (WitnessKind::SessionEvent, Some(SPEND)) => {
+                let spend = Spend {
+                    op_id: rec.op_id.clone(),
+                    principal: rec.principal.clone(),
+                    method: text("method")?,
+                    target: text("target")?,
+                    seq: rec.seq,
+                };
+                self.spends.insert(text("operation_id")?, spend);
+            }
+            (WitnessKind::SessionEvent, Some(RETURN)) => {
+                self.spends.remove(&text("operation_id")?);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The request that used this approval up, if one did.
+    pub fn spend(&self, operation_id: &str) -> Option<&Spend> {
+        self.spends.get(operation_id)
     }
 
     pub fn register_neutral_spawner(&mut self, spawner_id: &str) {
@@ -179,19 +390,23 @@ impl ApprovalBroker {
             expires_at_ms,
             canonical_digest,
         };
-        let terms_changed = self.challenges.get(operation_id).is_some_and(|prev| {
-            prev.proposer_id != proposer_id
-                || prev.effect_identity != effect_identity
-                || prev.target_summary != target_summary
-                || prev.compensation_summary != compensation_summary
+        self.install(ch.clone());
+        ch
+    }
+
+    fn install(&mut self, ch: ApprovalChallenge) {
+        let terms_changed = self.challenges.get(&ch.operation_id).is_some_and(|prev| {
+            prev.proposer_id != ch.proposer_id
+                || prev.effect_identity != ch.effect_identity
+                || prev.target_summary != ch.target_summary
+                || prev.compensation_summary != ch.compensation_summary
         });
         if terms_changed {
-            self.admitted_votes.remove(operation_id);
-        } else if let Some(votes) = self.admitted_votes.get_mut(operation_id) {
-            votes.retain(|(_, vote_exp)| *vote_exp >= issued_at_ms);
+            self.admitted_votes.remove(&ch.operation_id);
+        } else if let Some(votes) = self.admitted_votes.get_mut(&ch.operation_id) {
+            votes.retain(|(_, vote_exp)| *vote_exp >= ch.issued_at_ms);
         }
-        self.challenges.insert(operation_id.to_string(), ch.clone());
-        ch
+        self.challenges.insert(ch.operation_id.clone(), ch);
     }
 
     /// Submit a presence-signed review vote:
@@ -328,7 +543,18 @@ impl ApprovalBroker {
         Ok(list.len())
     }
 
+    /// When this request stops waiting for votes, if it is known.
+    pub fn expires_at_ms(&self, operation_id: &str) -> Option<u64> {
+        self.challenges.get(operation_id).map(|ch| ch.expires_at_ms)
+    }
+
+    /// The votes that count now. None do on a clock that was set back to before
+    /// the challenge, because expiry cannot be judged on it.
     pub fn admitted_count_at(&self, operation_id: &str, now_ms: u64) -> usize {
+        let challenge = self.challenges.get(operation_id);
+        if challenge.is_none_or(|ch| ch.issued_at_ms > now_ms) {
+            return 0;
+        }
         self.admitted_votes.get(operation_id).map_or(0, |votes| {
             votes.iter().filter(|(_, exp)| *exp >= now_ms).count()
         })

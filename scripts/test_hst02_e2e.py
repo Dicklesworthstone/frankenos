@@ -178,7 +178,8 @@ def shared_profile(binary, root, seed, steps):
         # Kill edits at random points. The server goes on writing to Depot in between.
         rng = random.Random(f"{seed}-kill")
         start = time.monotonic()
-        command("workspace-situation", [])
+        command("workspace-edit", [], "--agent", "eve", "--path", "eve",
+                "--content", "whole", "--idempotency-key", "whole")
         whole = max(time.monotonic() - start, 0.02)
         finished, published = 0, []
         for n in range(SHARED_OPS):
@@ -217,7 +218,82 @@ def shared_profile(binary, root, seed, steps):
         check("answers again", code(request("dan", "last", "atlas.query")) == "ok")
         steps.append(("counts", True, {
             "records": len(records), "busy": [busy for _, busy in results],
-            "edits_acknowledged": finished, "edits_started": SHARED_OPS}))
+            "edits_not_killed": finished, "edits_to_kill": SHARED_OPS}))
+    finally:
+        plane.close()
+
+
+def one_lease_table(binary, root, seed, steps):
+    """Leases through both calls and from commands on one served plane (fos-zckc7.9)."""
+    workspace = root / "lw"
+    workspace.mkdir()
+    plane = Plane(binary, root / "lp", workspace)
+    replies, held, ids, last = [], {}, set(), 0
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def ask(who, method, path):
+        """The outcome, with the lease if there is one. Every new token has to be the highest so far."""
+        nonlocal last
+        reply = plane.request(who, f"{who}-{len(replies)}", method, path=path)
+        replies.append(reply)
+        if not reply.get("ok"):
+            return code(reply), None
+        if method == release:
+            held.clear()
+            return "ok", None
+        lease = tuple(reply["data"][k] for k in ("holder", "lease_id", "fence_token"))
+        if held.get("lease") != lease:
+            check(f"new numbers {len(replies)}", lease[2] > last and lease[1] not in ids, (lease, last))
+            held["lease"], last = lease, lease[2]
+            ids.add(lease[1])
+        return "ok", lease
+
+    def tables():
+        """What Atlas and what the workspace says is held."""
+        both = [plane.request("op", f"op-{m}-{len(replies)}", m)["data"]["leases"]
+                for m in ("atlas.query", "workspace.lease.list")]
+        return [{r["path"]: (r["holder"], r["lease_id"], r["fence_token"]) for r in rows} for rows in both]
+
+    plain, workspace_call, release = "lease.acquire", "workspace.lease.acquire", "workspace.lease.release"
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok")):
+            return
+        for first, second in ((plain, workspace_call), (workspace_call, plain)):
+            for spelled in ("a", "./a", "b//c/"):
+                step = f"{first} {spelled}"
+                path = {"b//c/": "b/c"}.get(spelled, "a")
+                got, lease = ask("ann", first, spelled)
+                check(f"{step}: granted", got == "ok", got)
+                check(f"{step}: the same lease again", ask("ann", second, path) == ("ok", lease), lease)
+                check(f"{step}: one holder", ask("eve", second, path)[0] == "LEASE_CONFLICT")
+                check(f"{step}: both tables", tables() == [{path: lease}] * 2, tables())
+                check(f"{step}: released", ask("ann", release, path)[0] == "ok")
+                got, lease = ask("eve", second, path)
+                check(f"{step}: free for others", got == "ok", got)
+                plane.kill()
+                check(f"{step}: starts again", plane.serve().get("ok"))
+                check(f"{step}: still held", tables() == [{path: lease}] * 2, tables())
+                # A command beside the server takes its numbers from the same log.
+                other = plane.command("workspace-lease", ["acquire"], "--agent", "bob", "--path", "z")["data"]
+                token = other["fence_token"]
+                check(f"{step}: number for a command", token > last and other["lease_id"] not in ids, (other, last))
+                last = token
+                ids.add(other["lease_id"])
+                plane.command("workspace-lease", ["release"], "--agent", "bob", "--path", "z")
+                check(f"{step}: released again", ask("eve", release, path)[0] == "ok")
+                check(f"{step}: nothing held", tables() == [{}, {}], tables())
+        plane.kill()
+        records, broken = plane.chain()
+        granted = [r["payload"] for r in records if r["kind"] == "LeaseAcquire"]
+        numbers = {(p["lease_id"], p["fence_token"]) for p in granted}
+        check("no number twice", not broken and len(numbers) == len({i for i, _ in numbers})
+              == len({t for _, t in numbers}), sorted(numbers))
+        steps.append(("counts", True, {"replies": len(replies), "records": len(records),
+                                       "leases": len(numbers), "highest_token": last}))
     finally:
         plane.close()
 
@@ -272,11 +348,15 @@ def crashed_profile(binary, root, seed, steps):
             log = LOGS[n % len(LOGS)]
             whole = (profile / log).read_bytes()
             whole = whole[:whole.rindex(b"\n") + 1]
-            line = whole[whole.rindex(b"\n", 0, -1) + 1:]
+            line = whole[whole[:-1].rfind(b"\n") + 1:]
             torn = line[:rng.randrange(1, len(line))]
             (profile / log).write_bytes(whole + torn)
             planted.append((log, len(whole), len(torn), True))
-            (profile / f".s{n + 1}").mkdir(exist_ok=True)
+            # Killed between making a socket and giving it its name.
+            left = profile / ".s/s"
+            if not left.exists():
+                with socket.socket(socket.AF_UNIX) as stale:
+                    stale.bind(str(left))
         refused = {op: c for op, c in kept.items() if c != "ok"}
         check("requests answered", not refused and answered >= CRASHES, (answered, refused))
 
@@ -342,6 +422,9 @@ def full_volume(binary, volume, workspace, steps):
     def logs():
         return request("op", "status", "plane.doctor")["data"]["logs"]
 
+    def no_sockets(reply):
+        return "sock" in reply.get("error", {}).get("message", "")
+
     try:
         plane.command("workspace-init", [], "--budget", "1000")
         plane.serve()
@@ -353,16 +436,22 @@ def full_volume(binary, volume, workspace, steps):
             with open(profile / log, "ab") as stream:
                 stream.write(unfinished)
         fill(volume)
-        reply = plane.serve()
+        reply, freed = plane.serve(), 0
+        while no_sockets(reply) and freed < 1 << 16:
+            # This file system needs a free block for a name. Give back one at a time.
+            freed += 1 << 12
+            os.truncate(volume / "fill", (volume / "fill").stat().st_size - (1 << 12))
+            reply = plane.serve()
         if not check("starts on a full volume", reply.get("ok"), reply):
             return
         status = logs()
-        check("status shows the cuts and what is refused",
-              {c["log"] for c in status["cut_lines"]} == set(torn) and status["not_writable"], status)
+        check("status shows the cuts", {c["log"] for c in status["cut_lines"]} == set(torn), status)
         check("reads", code(request("dan", "q", "atlas.query")) == "ok")
         codes = [change(f"f{n}", ("session.register", "depot.publish")[n % 2]) for n in range(60)]
         check("refuses changes", set(codes[-10:]).isdisjoint({"ok", "RECORDED_VIEW_NOT_UPDATED"}), codes)
         check("still reads", code(request("dan", "q", "atlas.query")) == "ok")
+        status = logs()
+        check("status shows what is refused", status["not_writable"], status)
         os.truncate(volume / "fill", 0)
         codes = [change("s2"), change("d2", "depot.publish")]
         check("changes work again without a restart", codes == ["ok", "ok"], codes)
@@ -388,8 +477,7 @@ def full_volume(binary, volume, workspace, steps):
             names.pop()
             check("no room for a name", e.errno == errno.ENOSPC, repr(e))
         reply = plane.serve()
-        message = reply.get("error", {}).get("message", "")
-        check("says that it cannot create its sockets", not reply.get("ok") and "sock" in message, reply)
+        check("says that it cannot create its sockets", no_sockets(reply), reply)
         plane.kill()
         for name in names:
             name.unlink()
@@ -397,7 +485,7 @@ def full_volume(binary, volume, workspace, steps):
         reply = plane.serve()
         check("starts once there is space", reply.get("ok") and change("s3") == "ok", reply)
         steps.append(("counts", True, {"replies": len(replies), "records": len(records),
-                                       "names": len(names)}))
+                                       "freed": freed, "names": len(names)}))
     finally:
         plane.close()
 
@@ -614,8 +702,8 @@ def main():
                 stream.write(json.dumps(neg_ev) + "\n")
 
             counts = {}
-            for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.8", crashed_profile),
-                                   ("fos-zckc7.8", on_small_volume)):
+            for case, scenario in (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
+                                   ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume)):
                 steps = []
                 try:
                     scenario(binary, root, args.seed, steps)

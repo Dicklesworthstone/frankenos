@@ -59,7 +59,7 @@
 * **Methods / Tools:**
   * `session.register` (R1): register hosted agent session principal and return opaque `session_id` + honest posture.
   * `depot.publish` (R1): store and publish a BLAKE3-verified artifact root in isolated `depotd`.
-  * `lease.acquire` (R1, advisory): acquire an advisory path lease or return explicit `LEASE_CONFLICT` with active holder and fence token.
+  * `lease.acquire` (R1, advisory): acquire an advisory path lease or return explicit `LEASE_CONFLICT` with active holder and fence token. It shares one table with `workspace.lease.acquire` and `workspace.lease.release` (`fos-zckc7.9`). The table and its numbers come from the Witness log alone. A new lease gets a number and a fence token above all earlier ones, released leases included. Both calls accept a path below the workspace root and take `./a`, `a/` and `a` as one path. Absolute paths, `..` and the empty path are refused.
   * `mail.send` (R1, idempotent): durably record intent + deliver mail keyed by `(principal, idempotency_key)` so retries never double-deliver.
   * `atlas.query` (R0): read current derived Atlas projection (`applied_seq`, `cut_digest`, sessions, leases, mail, depot roots).
   * `atlas.rebuild` (R1): wipe/reset Atlas view and rebuild strictly from isolated `witness.log`.
