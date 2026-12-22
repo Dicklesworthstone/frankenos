@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest import mock
@@ -2710,6 +2711,59 @@ class Landing(unittest.TestCase):
                 report = gate.execute(manifest, [])
             self.assertEqual(calls, [build, lane] if launched else [build])
             self.assertEqual(gate.judge(manifest, report)[gate.LAB02_LANE], gate.MISSING)
+
+    def test_only_a_refused_lane_is_offloaded_again(self):
+        unconfirmed = "[RCH] remote ts1 completion unconfirmed; job 7\n"
+        # What rch exits with at each try and says at the last one, and the tries that are made.
+        for exits, said, tries in (
+            ([0], "", 1),
+            ([103, 120, 0], "", 3),
+            ([103, 101], "", 2),
+            ([101, 0], "", 1),
+            ([102, 0], "", 1),
+            ([124, 0], "", 1),
+            ([103, 0], unconfirmed, 1),
+            ([103] * 20, "", gate.OFFLOAD_TRIES),
+        ):
+            calls = []
+
+            def invoke(command, **options):
+                calls.append(command)
+                return subprocess.CompletedProcess(command, exits[len(calls) - 1], said.encode())
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                    mock.patch.object(gate, "matching_overlay", return_value=True), \
+                    mock.patch.object(gate.time, "sleep") as pause, mock.patch("builtins.print"):
+                log, rc = gate.offload("fos-abi", ["rch", "exec"], self.expected, [], 5)
+            self.assertEqual((len(calls), rc, log), (tries, exits[tries - 1], said))
+            self.assertEqual(pause.call_count, tries - 1)
+
+    def test_offloaded_lanes_run_side_by_side_and_are_reported_in_order(self):
+        names = [f"lane-{at}" for at in range(gate.OFFLOAD_AT_ONCE)]
+        manifest = dict(self.expected, commands={name: ["rch", name] for name in names})
+        # Each lane waits until all of them are running, and the last one ends first.
+        together = threading.Barrier(len(names), timeout=30)
+        ended = [threading.Event() for _ in range(len(names) + 1)]
+        ended[-1].set()
+
+        def invoke(command, **options):
+            at = names.index(command[1])
+            together.wait()
+            self.assertTrue(ended[at + 1].wait(30))
+            ended[at].set()
+            if at == 1:
+                raise subprocess.TimeoutExpired(command, options["timeout"], output=b"partial")
+            return subprocess.CompletedProcess(command, 101 if at == 2 else 0, command[1].encode())
+
+        with mock.patch.object(gate.subprocess, "run", side_effect=invoke), \
+                mock.patch.object(gate, "matching_overlay", return_value=True), \
+                mock.patch.object(gate, "record", side_effect=lambda manifest, *receipt: receipt), \
+                mock.patch("builtins.print"):
+            receipts = gate.execute(manifest, [])["receipts"]
+        want = [(name, 0, name) for name in names]
+        want[1] = (names[1], None, "partial\nrunner timeout")
+        want[2] = (names[2], 101, names[2])
+        self.assertEqual(receipts, want)
 
     def test_frame_rechecks_guest_identity_and_first_divergence(self):
         manifest = dict(self.expected, run=str(uuid.uuid4()))

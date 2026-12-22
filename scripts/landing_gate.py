@@ -2,6 +2,7 @@
 import argparse
 import ast
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import io
@@ -53,6 +54,13 @@ LAB10_LANE = "LAB.10 bounded readiness"
 G2_BUILD = "fos-mir-gate-darwin-build"
 G2_WORKER = "vmi1152480"
 G2_WORKERS = "ts1,vmi1152480"
+# What `rch exec --require-remote` exits with when it has started nothing: no worker was free in time, or none
+# would take the job. On a shared fleet that says nothing about the lane, so it is asked again.
+OFFLOAD_REFUSED = (103, 120)
+OFFLOAD_TRIES = 12
+OFFLOAD_PAUSE = 30
+# Lanes that this machine sends out at the same time.
+OFFLOAD_AT_ONCE = 8
 G2_TARGET_DIR = "target-g2"
 G2_BIN = f"{G2_TARGET_DIR}/aarch64-apple-darwin/debug/fos-mir-gate"
 LAB02_BUILD = "fos-lab-host-build"
@@ -1159,7 +1167,7 @@ ISOLATED = {
     ),
 }
 PYTHON_SUITES = {
-    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 87),
+    "runner-controls": ("scripts/test_landing_gate.py", "Landing", 89),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -4176,7 +4184,57 @@ def program_product(arch):
     return sha(path) if path.is_file() and path.resolve() == path and path.stat().st_size else None
 
 
-def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False, agt01_only=False):
+def build_environment(name, manifest):
+    """The environment of an offloaded lane. A build whose product this run uses gets its own fresh directory."""
+    env = dict(os.environ)
+    if name in frame.BUILDS:
+        what, directory = "Frame", ROOT / ("target-frame-" + frame.BUILDS[name])
+    elif name in frame.PROGRAMS:
+        what, directory = "the Linux program", ROOT / ("target-program-" + frame.PROGRAMS[name])
+    elif name == LAB02_BUILD:
+        what, directory = "LAB.02", ROOT / LAB02_DIR
+    elif name == REL01_BUILD:
+        what, directory = "REL.01", ROOT / REL01_DIR
+    elif name == G2_BUILD:
+        # RCH returns the artifacts here, inside this run's fresh export,
+        # from whichever darwin-capable worker is free.
+        return {**env, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR), "RCH_WORKER": G2_WORKERS}
+    else:
+        return env
+    if directory.exists() or directory.is_symlink():
+        raise OSError(f"{what} requires a fresh export")
+    env["CARGO_TARGET_DIR"] = str(directory)
+    if name == REL01_BUILD and manifest["lab02_target"].endswith("-darwin"):
+        env["RCH_WORKER"] = G2_WORKERS
+    return env
+
+
+def offload(name, command, manifest, paths, timeout):
+    """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES."""
+    env = build_environment(name, manifest)
+    for attempt in range(1, OFFLOAD_TRIES + 1):
+        if not matching_overlay(paths):
+            raise OSError("working overlay differs from staged tree")
+        began = time.monotonic()
+        p = subprocess.run(command, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        took = time.monotonic() - began
+        log, rc = p.stdout.decode(errors="replace"), p.returncode
+        print(f"offloaded {name} try={attempt} exit={rc} {took:.0f}s", flush=True)
+        if rc not in OFFLOAD_REFUSED or RCH_UNCONFIRMED.search(log) or attempt == OFFLOAD_TRIES:
+            break
+        if "requires a probe after budget release" in log:
+            try:
+                subprocess.run(["rch", "workers", "capabilities", "--refresh"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        time.sleep(max(0, OFFLOAD_PAUSE - took))
+    if not matching_overlay(paths):
+        return log + "\nworking overlay changed during transfer", None
+    return log, rc
+
+
+def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=False, agt01_only=False):
     records = []
     verified_lab02 = None
     verified_efi = {}
@@ -4184,70 +4242,48 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
     verified_programs = {}
     # Every QEMU lane boots the EFI this run built and verified, from the export.
     guests = frame.LANES | frame.NIC_LANES | frame.REL_LANES
-    for name, command in manifest["commands"].items():
+
+    def is_local(name):
+        return (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
+                or name in PYTHON_SUITES or name in guests or name in LOCAL_STATIC_G0_LANES)
+
+    def skipped(name):
         if agt01_only and name != agt01.LANE:
-            records.append(record(manifest, name, None, "not executed in --agt01-only mode"))
-            continue
+            return "not executed in --agt01-only mode"
         if (frame_only and name not in frame.BUILDS and name not in frame.PROGRAMS and name not in guests
                 and name != REL01_BUILD):
-            records.append(record(manifest, name, None, "not executed in --frame-only mode"))
-            continue
+            return "not executed in --frame-only mode"
         if (static_only and name not in ("fmt", LAB10_LANE)
                 and name not in PYTHON_SUITES and name not in LOCAL_STATIC_G0_LANES):
-            records.append(record(manifest, name, None, "not executed in --static-only mode"))
+            return "not executed in --static-only mode"
+        return None
+
+    # The build workers take several lanes at once. This machine runs its own one after the other,
+    # each after the builds whose products it uses.
+    pool = ThreadPoolExecutor(OFFLOAD_AT_ONCE)
+    offloaded = {name: pool.submit(offload, name, command, manifest, paths, timeout)
+                 for name, command in manifest["commands"].items() if not is_local(name) and not skipped(name)}
+    for name, command in manifest["commands"].items():
+        if reason := skipped(name):
+            records.append(record(manifest, name, None, reason))
             continue
-        print(f"running {name}", flush=True)
         try:
-            local = (name in ("fmt", mir.G2_LANE, LAB02_LANE, LAB10_LANE)
-                     or name in PYTHON_SUITES or name in guests
-                     or name in LOCAL_STATIC_G0_LANES)
-            if not local and not matching_overlay(paths):
-                raise OSError("working overlay differs from staged tree")
             # unittest owns stderr. Diagnostic stdout, including a partial
             # line at interruption, must never create or obscure a verdict.
             stderr = subprocess.PIPE if name in PYTHON_SUITES else subprocess.STDOUT
-            env = None
-            cwd = ROOT if local else None
-            if name in frame.BUILDS:
-                arch = frame.BUILDS[name]
-                directory = ROOT / ("target-frame-" + arch)
-                if directory.exists() or directory.is_symlink():
-                    raise OSError("Frame requires a fresh export")
-                env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
-            if name in frame.PROGRAMS:
-                arch = frame.PROGRAMS[name]
-                directory = ROOT / ("target-program-" + arch)
-                if directory.exists() or directory.is_symlink():
-                    raise OSError("the Linux program requires a fresh export")
-                env = {**os.environ, "CARGO_TARGET_DIR": str(directory)}
+            env, cwd = None, ROOT
+            arch = frame.BUILDS.get(name) or frame.PROGRAMS.get(name)
             if name in guests:
                 arch = guests[name]
                 if arch not in verified_efi or efi_product(arch) != verified_efi[arch]:
                     raise OSError("EFI unavailable or changed")
                 env = {**os.environ, "FOS_FRAME_RUN": manifest["run"], "FOS_SOURCE_TREE": manifest["tree"]}
             if name in (LAB02_BUILD, LAB02_LANE):
-                lab_dir = ROOT / LAB02_DIR
-                bin_dir = lab_dir / manifest["lab02_target"] / "debug"
-                if name == LAB02_BUILD:
-                    if lab_dir.exists() or lab_dir.is_symlink():
-                        raise OSError("LAB.02 requires a fresh export")
-                    env = {**os.environ, "CARGO_TARGET_DIR": str(lab_dir)}
-                else:
+                bin_dir = ROOT / LAB02_DIR / manifest["lab02_target"] / "debug"
+                if name == LAB02_LANE:
                     if not verified_lab02 or verified_lab02 != lab02_products(bin_dir):
                         raise OSError("LAB.02 products unavailable or changed")
                     cwd = bin_dir
-            if name == G2_BUILD:
-                # RCH returns the artifacts here, inside this run's fresh export,
-                # from whichever darwin-capable worker is free.
-                env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / G2_TARGET_DIR),
-                       "RCH_WORKER": G2_WORKERS}
-            if name == REL01_BUILD:
-                rel_dir = ROOT / REL01_DIR
-                if rel_dir.exists() or rel_dir.is_symlink():
-                    raise OSError("REL.01 requires a fresh export")
-                env = {**os.environ, "CARGO_TARGET_DIR": str(rel_dir)}
-                if manifest["lab02_target"].endswith("-darwin"):
-                    env["RCH_WORKER"] = G2_WORKERS
             if name in frame.REL_LANES and (
                     not verified_rel01 or rel01_product(manifest["lab02_target"]) != verified_rel01):
                 raise OSError("fos-image unavailable or changed")
@@ -4257,26 +4293,14 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
             if name == mir.G2_LANE:
                 env = {**os.environ, "FOS_GENMC_RUN": manifest["run"],
                        "RCH_BUILD_SOURCE": manifest["tree"]}
-            p = subprocess.run(command, cwd=cwd, timeout=timeout,
-                               stdout=subprocess.PIPE, stderr=stderr, env=env)
-            output = p.stderr if name in PYTHON_SUITES else p.stdout
-            log, rc = output.decode(errors="replace"), p.returncode
-            if (not local and command and command[0] == "rch" and rc == 103
-                    and "requires a probe after budget release" in log
-                    and matching_overlay(paths)):
-                try:
-                    subprocess.run(["rch", "workers", "capabilities", "--refresh"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-                p = subprocess.run(command, cwd=None, timeout=timeout,
+            if name in offloaded:
+                log, rc = offloaded[name].result()
+            else:
+                print(f"running {name}", flush=True)
+                p = subprocess.run(command, cwd=cwd, timeout=timeout,
                                    stdout=subprocess.PIPE, stderr=stderr, env=env)
-                output = p.stdout
+                output = p.stderr if name in PYTHON_SUITES else p.stdout
                 log, rc = output.decode(errors="replace"), p.returncode
-            if not local and not matching_overlay(paths):
-                rc = None
-                log += "\nworking overlay changed during transfer"
             if name in frame.BUILDS and rc == 0:
                 digest = efi_product(arch)
                 if not digest or not verify_source(log, command, manifest["files"]):
@@ -4320,6 +4344,7 @@ def execute(manifest, paths, *, timeout=600, static_only=False, frame_only=False
         records.append(record(manifest, name, rc, log))
         if rc != 0:
             print(f"{name} exit={rc}", file=sys.stderr)
+    pool.shutdown()
     return dict(manifest=manifest, receipts=records)
 
 
