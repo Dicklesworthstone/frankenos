@@ -573,6 +573,93 @@ impl ObservedBlockStream {
         }
         Ok(durable)
     }
+
+    /// Compute the exact `blake3_hex` durable image digest for every cut `1..=self.events.len()`
+    /// in one linear pass (isomorphic to calling [`Self::materialize_durable_cut`] for each cut).
+    pub fn durable_cut_digests_all(
+        &self,
+        base_image_bytes: &[u8],
+    ) -> Result<Vec<String>, FfsdError> {
+        if base_image_bytes.len() < BLOCK_SIZE || !base_image_bytes.len().is_multiple_of(BLOCK_SIZE)
+        {
+            return Err(FfsdError::CorruptSuperblock(
+                "invalid base image length for cut materialization".into(),
+            ));
+        }
+        let mut durable = base_image_bytes.to_vec();
+        let mut volatile = base_image_bytes.to_vec();
+        let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut durable_digest = blake3_hex(&durable);
+        let mut digests = Vec::with_capacity(self.events.len());
+        for ev in &self.events {
+            match ev.kind {
+                TraceEventKind::WriteBlock => {
+                    let Some(lba) = ev.lba else {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} missing LBA",
+                            ev.seq
+                        )));
+                    };
+                    let Some(ref bytes) = ev.post_block_bytes else {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} missing block payload for cut replay",
+                            ev.seq
+                        )));
+                    };
+                    if bytes.len() != BLOCK_SIZE {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} invalid block payload length {}",
+                            ev.seq,
+                            bytes.len()
+                        )));
+                    }
+                    let start = (lba as usize)
+                        .checked_mul(BLOCK_SIZE)
+                        .ok_or(FfsdError::OutOfBounds(lba))?;
+                    if start + BLOCK_SIZE > durable.len() {
+                        return Err(FfsdError::OutOfBounds(lba));
+                    }
+                    let expected_pre = blake3_hex(&volatile[start..start + BLOCK_SIZE]);
+                    if ev.pre_block_digest.as_deref() != Some(expected_pre.as_str()) {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} pre_block_digest chain broken at lba {lba}",
+                            ev.seq
+                        )));
+                    }
+                    if blake3_hex(bytes) != ev.post_block_digest.as_deref().unwrap_or("") {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} payload digest mismatch",
+                            ev.seq
+                        )));
+                    }
+                    if ev.durable_prefix_digest != durable_digest {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "write event {} durable_prefix_digest mismatch",
+                            ev.seq
+                        )));
+                    }
+                    volatile[start..start + BLOCK_SIZE].copy_from_slice(bytes);
+                    pending.insert(start, bytes.clone());
+                }
+                TraceEventKind::Flush => {
+                    if ev.flushed_durably && !pending.is_empty() {
+                        for (start, blk) in std::mem::take(&mut pending) {
+                            durable[start..start + BLOCK_SIZE].copy_from_slice(&blk);
+                        }
+                        durable_digest = blake3_hex(&durable);
+                    }
+                    if ev.durable_prefix_digest != durable_digest {
+                        return Err(FfsdError::OracleViolation(format!(
+                            "flush event {} durable_prefix_digest mismatch",
+                            ev.seq
+                        )));
+                    }
+                }
+            }
+            digests.push(durable_digest.clone());
+        }
+        Ok(digests)
+    }
 }
 
 /// Live write/flush observer attached to `Ext4Volume` so every serving adapter mutation
@@ -2292,6 +2379,9 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                 let mut seen = BTreeSet::new();
                 let mut dupes = Vec::new();
                 let mut all_evidences_ok = true;
+                let expected_cut_digests = bundle
+                    .stream
+                    .durable_cut_digests_all(bundle.base_image_bytes);
                 for ev in cut_evidences {
                     let c = ev.cut_index;
                     if c == 0 || c > total_events || !seen.insert(c) {
@@ -2323,16 +2413,13 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                         });
                         continue;
                     }
-                    match bundle
-                        .stream
-                        .materialize_durable_cut(bundle.base_image_bytes, c)
-                    {
-                        Ok(expected_bytes) => {
-                            let expected_digest = blake3_hex(&expected_bytes);
-                            if ev.image_digest != expected_digest {
+                    match &expected_cut_digests {
+                        Ok(digests) => {
+                            let expected_digest = &digests[c - 1];
+                            if ev.image_digest != *expected_digest {
                                 all_evidences_ok = false;
                                 rejections.push(RejectionReason::ReaderImageDigestMismatch {
-                                    expected: expected_digest,
+                                    expected: expected_digest.clone(),
                                     observed: ev.image_digest.clone(),
                                 });
                             }

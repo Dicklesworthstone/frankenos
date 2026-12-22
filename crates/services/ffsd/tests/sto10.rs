@@ -369,7 +369,7 @@ fn fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control() {
     let one = build_crash_states_from_trace(&base, &one_evs, 42, DEFAULT_SAMPLE_SIZE).unwrap();
     assert_eq!(one.groups.len(), 1);
     assert_eq!(one.total_subset_states, 2);
-    assert_eq!(one.total_torn_states, 1 * INNER_SECTOR_BOUNDARIES * 2);
+    assert_eq!(one.total_torn_states, INNER_SECTOR_BOUNDARIES * 2);
     assert_eq!(one.groups[0].subset_states[0].bytes[0..BLOCK_SIZE], [0x00; BLOCK_SIZE]);
     assert_eq!(one.groups[0].subset_states[1].bytes[0..BLOCK_SIZE], b1);
     for ts in &one.groups[0].torn_states {
@@ -416,6 +416,25 @@ fn fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control() {
         .iter()
         .map(|s| s.image_digest.clone())
         .collect();
+    let zero_blk_digest = blake3_hex(&[0u8; BLOCK_SIZE]);
+    let base_digest = blake3_hex(&base);
+    let mut post3_img = base.clone();
+    post3_img[0..BLOCK_SIZE].copy_from_slice(&wa);
+    post3_img[BLOCK_SIZE..2 * BLOCK_SIZE].copy_from_slice(&wb);
+    post3_img[2 * BLOCK_SIZE..3 * BLOCK_SIZE].copy_from_slice(&wc);
+    let post3_digest = blake3_hex(&post3_img);
+    let three_evs_bound: Vec<BlockTraceEvent> = three_evs
+        .into_iter()
+        .map(|mut ev| {
+            if ev.kind == TraceEventKind::WriteBlock {
+                ev.pre_block_digest = Some(zero_blk_digest.clone());
+                ev.durable_prefix_digest = base_digest.clone();
+            } else {
+                ev.durable_prefix_digest = post3_digest.clone();
+            }
+            ev
+        })
+        .collect();
     let stream3 = ObservedBlockStream {
         source_revision: "unit".into(),
         engine: ffsd::recovery_binding::BackendEngine::ServedExt4Fs,
@@ -428,8 +447,8 @@ fn fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control() {
         owner_pid: 1,
         block_owner_device_id: "unit-dev".into(),
         persistence_profile: PersistenceProfile::HonestSyncAll,
-        base_image_digest: blake3_hex(&base),
-        events: three_evs,
+        base_image_digest: base_digest,
+        events: three_evs_bound,
         stream_digest: String::new(),
     };
     for cut_k in 0..=stream3.events.len() {

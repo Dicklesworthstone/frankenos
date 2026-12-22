@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import itertools
 import json
@@ -20,8 +21,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from typing import Any
+
+SECTOR_SIZE = 512
+SECTORS_PER_BLOCK = 4096 // SECTOR_SIZE
+INNER_SECTOR_BOUNDARIES = SECTORS_PER_BLOCK - 1
+EXHAUSTIVE_WRITE_LIMIT = 12
+DEFAULT_SAMPLE_SIZE = 256
 
 MAX_OFFLINE_ATTEMPTS = 32
 MAX_OFFLINE_TRACE_EVENTS = 64
@@ -107,6 +116,7 @@ def _b3_compress(cv: list[int], block_words: list[int], counter: int, block_len:
 
 _BLAKE3_CONTENT_CACHE: dict[bytes, str] = {}
 _DURABLE_REPLAY_CACHE: dict[tuple[str, str, int], str | None] = {}
+_ALL_CUT_SHAS_CACHE: dict[tuple[str, str], list[str] | None] = {}
 
 
 def blake3_hex(data: bytes) -> str:
@@ -716,6 +726,38 @@ def load_trace_jsonl(trace_path: Path) -> tuple[dict[str, Any], list[dict[str, A
     return header, events
 
 
+def _durable_cut_sha256_all(
+    base_bytes: bytes,
+    events: list[dict[str, Any]],
+) -> list[str]:
+    """Compute exact SHA-256 of durable cut `1..=len(events)` in one linear pass."""
+    durable = bytearray(base_bytes)
+    pending: dict[int, bytes] = {}
+    cur_sha = sha256_bytes(bytes(durable))
+    out: list[str] = []
+    for ev in events:
+        kind = ev.get("kind")
+        if kind == "write_block":
+            lba = ev.get("lba")
+            blk_hex = ev.get("post_block_hex")
+            if not isinstance(lba, int) or not isinstance(blk_hex, str):
+                raise ValueError(f"malformed write_block event: {ev}")
+            blk = bytes.fromhex(blk_hex)
+            if len(blk) != BLOCK_SIZE:
+                raise ValueError(f"invalid block length {len(blk)}")
+            start = lba * BLOCK_SIZE
+            if start + BLOCK_SIZE > len(durable):
+                raise ValueError(f"LBA {lba} out of range")
+            pending[start] = blk
+        elif kind == "flush" and ev.get("flushed_durably") is True and pending:
+            for start, blk in pending.items():
+                durable[start : start + BLOCK_SIZE] = blk
+            pending.clear()
+            cur_sha = sha256_bytes(bytes(durable))
+        out.append(cur_sha)
+    return out
+
+
 def materialize_durable_cut_from_trace(
     base_bytes: bytes,
     events: list[dict[str, Any]],
@@ -872,6 +914,7 @@ def compute_receipt_digest_v2(
     executed_cuts: list[int] | None,
     acknowledged_ops: list[dict[str, Any]],
     reader_obs: dict[str, Any] | None,
+    executed_cut_evidence: list[dict[str, Any]] | None = None,
 ) -> str:
     """V2 receipt binding validated acknowledgements, backend, source, embedding, cuts, and reader."""
     stream_canon = json.dumps({"header": trace_header, "events": events}, sort_keys=True).encode("utf-8")
@@ -886,11 +929,16 @@ def compute_receipt_digest_v2(
         f"{_canonical_joint_tuple(a, str(a.get('op_name') or 'unspecified'))}|{a.get('sync_acknowledged')}|{a.get('outcome', 'applied')}"
         for a in acknowledged_ops
     )
-    cuts_part = (
-        ",".join(str(c) for c in sorted(executed_cuts))
-        if executed_cuts is not None and all(_is_strict_int(c) for c in executed_cuts)
-        else "none"
-    )
+    if executed_cut_evidence is not None:
+        ev_rows = sorted(
+            f"{e.get('cut_index')}:{e.get('image_sha256')}:{e.get('reader_kind')}:{e.get('status')}:{e.get('structural_valid')}"
+            for e in executed_cut_evidence
+        )
+        cuts_part = "evidenced:" + ",".join(ev_rows)
+    elif executed_cuts is not None and all(_is_strict_int(c) for c in executed_cuts):
+        cuts_part = "unproven:" + ",".join(str(c) for c in sorted(executed_cuts))
+    else:
+        cuts_part = "none"
     preimage = "|".join(
         [
             "FOS-STO-PY-RECEIPT-V2",
@@ -1111,6 +1159,7 @@ def evaluate_bound_evidence(
     executed_cuts: list[int] | None,
     acknowledged_ops: list[dict[str, Any]],
     reader_obs: dict[str, Any] | None,
+    executed_cut_evidence: list[dict[str, Any]] | None = None,
     replica: dict[str, Any] | None = None,
     asserted_receipt_digest: str | None = None,
     declared_serving_instance_id: str | None = None,
@@ -1148,6 +1197,7 @@ def evaluate_bound_evidence(
         events=trace_events,
         cut_index=cut_index,
         executed_cuts=executed_cuts,
+        executed_cut_evidence=executed_cut_evidence,
         acknowledged_ops=acknowledged_ops,
         reader_obs=reader_obs,
     )
@@ -1322,9 +1372,14 @@ def evaluate_bound_evidence(
             if total_events > MAX_OFFLINE_TRACE_EVENTS:
                 cap_exceeded_dnr = True
                 rejections.append(f"resource_cap_exceeded:trace_events={total_events}>{MAX_OFFLINE_TRACE_EVENTS}")
-            if executed_cuts is not None and len(executed_cuts) > MAX_OFFLINE_PREFIXES:
+            prefix_count = (
+                len(executed_cut_evidence)
+                if executed_cut_evidence is not None
+                else (len(executed_cuts) if executed_cuts is not None else 0)
+            )
+            if prefix_count > MAX_OFFLINE_PREFIXES:
                 cap_exceeded_dnr = True
-                rejections.append(f"resource_cap_exceeded:prefixes={len(executed_cuts)}>{MAX_OFFLINE_PREFIXES}")
+                rejections.append(f"resource_cap_exceeded:prefixes={prefix_count}>{MAX_OFFLINE_PREFIXES}")
 
         applied_by_partition: dict[tuple[str, str], tuple[str, str]] = {}
         logged_span_keys: set[tuple[int, str, str]] = set()
@@ -1569,23 +1624,73 @@ def evaluate_bound_evidence(
         if observed_file_spans > 0 and len(acknowledged_ops) == 0:
             rejections.append(f"dropped_historical_effect:expected={observed_file_spans}:observed=0")
 
-    # 6. Exhaustive cut coverage check against ACTUAL observed stream length N (never hardcoded 65!).
+    # 6. Exhaustive cut coverage check against ACTUAL observed stream length N (never hardcoded 65!)
+    #    requiring per-cut image digest and independent reader result (`fos-3uj6m.1`).
+    #    Bare `executed_cuts` index ranges without per-cut evidence are refused (`unproven_cut_claim`).
     cuts_complete = False
-    if executed_cuts is not None and total_events > 0:
-        seen: set[int] = set()
-        dupes: list[Any] = []
-        for c in executed_cuts:
-            if not _is_strict_int(c) or c < 1 or c > total_events or c in seen:
-                dupes.append(c)
-            else:
-                seen.add(c)
-        missing = [c for c in range(1, total_events + 1) if c not in seen]
-        if missing or dupes:
-            rejections.append(
-                f"missing_or_duplicate_cut:missing={missing}:duplicate={dupes}"
-            )
+    cut_reader_missing_dnr = False
+    if total_events > 0:
+        if executed_cut_evidence is None:
+            if executed_cuts is not None and len(executed_cuts) > 0:
+                rejections.append(f"unproven_cut_claim:claimed={len(executed_cuts)}:evidenced=0")
         else:
-            cuts_complete = True
+            if executed_cuts is not None and len(executed_cuts) != len(executed_cut_evidence):
+                rejections.append(
+                    f"unproven_cut_claim:claimed={len(executed_cuts)}:evidenced={len(executed_cut_evidence)}"
+                )
+            seen: set[int] = set()
+            dupes: list[Any] = []
+            all_ev_ok = True
+            stream_key_cuts = sha256_bytes(
+                json.dumps({"header": trace_header, "events": trace_events}, sort_keys=True).encode("utf-8")
+            )
+            all_cuts_key = (base_sha256, stream_key_cuts)
+            if all_cuts_key in _ALL_CUT_SHAS_CACHE:
+                exp_cut_shas = _ALL_CUT_SHAS_CACHE[all_cuts_key]
+            else:
+                try:
+                    exp_cut_shas = _durable_cut_sha256_all(base_bytes, trace_events)
+                except Exception:  # noqa: BLE001
+                    exp_cut_shas = None
+                if len(_ALL_CUT_SHAS_CACHE) >= 256:
+                    _ALL_CUT_SHAS_CACHE.clear()
+                _ALL_CUT_SHAS_CACHE[all_cuts_key] = exp_cut_shas
+            for ev in executed_cut_evidence:
+                c = ev.get("cut_index")
+                if not _is_strict_int(c) or c < 1 or c > total_events or c in seen:
+                    dupes.append(c)
+                    all_ev_ok = False
+                    continue
+                seen.add(c)
+                if ev.get("reader_kind") == "producer_decoder":
+                    all_ev_ok = False
+                    rejections.append("producer_decoder_not_independent")
+                    continue
+                if ev.get("status") == "did_not_run":
+                    all_ev_ok = False
+                    cut_reader_missing_dnr = True
+                    rejections.append("missing_independent_reader")
+                    continue
+                if ev.get("status") != "passed" or ev.get("structural_valid") is not True:
+                    all_ev_ok = False
+                    rejections.append("reader_structural_failure")
+                    continue
+                if exp_cut_shas is None:
+                    all_ev_ok = False
+                    rejections.append("durable_prefix_mismatch")
+                    continue
+                if ev.get("image_sha256") != exp_cut_shas[c - 1]:
+                    all_ev_ok = False
+                    rejections.append("reader_image_digest_mismatch")
+            missing = [c for c in range(1, total_events + 1) if c not in seen]
+            if missing or dupes:
+                rejections.append(
+                    f"missing_or_duplicate_cut:missing={missing}:duplicate={dupes}"
+                )
+            elif all_ev_ok and (
+                executed_cuts is None or len(executed_cuts) == len(executed_cut_evidence)
+            ):
+                cuts_complete = True
 
     # 7. Persistence profile, sync debt, and failure-domain replica audit.
     cut_sync_debt = (
@@ -1714,7 +1819,13 @@ def evaluate_bound_evidence(
 
     if has_hard_violation:
         status = "failed"
-    elif total_events == 0 or reader_missing_dnr or boundary_incomplete_dnr or cap_exceeded_dnr:
+    elif (
+        total_events == 0
+        or reader_missing_dnr
+        or cut_reader_missing_dnr
+        or boundary_incomplete_dnr
+        or cap_exceeded_dnr
+    ):
         status = "did_not_run"
     else:
         status = "passed"
@@ -1953,7 +2064,7 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         {"/etc/hello.txt": hello_bytes.hex(), "/etc/second.txt": second_bytes.hex()},
         {"/etc/hello.txt": hello_bytes.hex(), "/etc/moved.txt": second_bytes.hex()},
     ]
-    cut_indices_executed: list[int] = []
+    cut_evidences_executed: list[dict[str, Any]] = []
     mid_cut_idx = max(1, total_events // 2)
     mid_cut_img = root / "served-mid-cut.ext4"
     for cut_k in range(1, total_events + 1):
@@ -1967,7 +2078,16 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
             raise RuntimeError(f"served cut {cut_k}/{total_events} invalid namespace: {parsed_k['files_hex']}")
         if cut_k == mid_cut_idx:
             mid_cut_img.write_bytes(c_bytes)
-        cut_indices_executed.append(cut_k)
+        cut_evidences_executed.append(
+            {
+                "cut_index": cut_k,
+                "image_sha256": sha256_bytes(c_bytes),
+                "reader_kind": "cross_process_spec_observer",
+                "reader_tool": Path(__file__).name,
+                "status": "passed",
+                "structural_valid": True,
+            }
+        )
 
     # Cross-process read-only observation on BOTH intermediate cut and final served image!
     mid_obs = observe_image_cross_process(mid_cut_img, source_revision)
@@ -2065,7 +2185,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         trace_header=trace_header,
         trace_events=trace_events,
         cut_index=total_events,
-        executed_cuts=cut_indices_executed,
+        executed_cuts=None,
+        executed_cut_evidence=cut_evidences_executed,
         acknowledged_ops=served_acks,
         independent_client_log=served_client_log,
         reader_obs=final_obs,
@@ -2281,10 +2402,49 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
     assert v_alt["status"] == "failed" and "durable_prefix_mismatch" in v_alt["rejections"], v_alt
     neg_results["equal_user_bytes_different_durable_prefix"] = v_alt["first_mismatch"]
 
-    # 3f. Omitted cut compensated by a duplicate cut index (len == N)!
-    dup_cuts = list(cut_indices_executed)
-    dup_cuts[1] = dup_cuts[0]
-    v_dup = evaluate_bound_evidence(**{**base_kwargs, "executed_cuts": dup_cuts})
+    # 3f. Omitted cut compensated by a duplicate cut index (same len == N) + unproven bare-range
+    #     claims (`fos-3uj6m.1`)!
+    v_unproven_range = evaluate_bound_evidence(
+        **{
+            **base_kwargs,
+            "executed_cuts": list(range(1, total_events + 1)),
+            "executed_cut_evidence": None,
+        }
+    )
+    assert (
+        v_unproven_range["status"] == "failed"
+        and v_unproven_range["served_campaign_credit"] is False
+        and any(r.startswith("unproven_cut_claim:") for r in v_unproven_range["rejections"])
+    ), v_unproven_range
+    neg_results["unproven_bare_cut_range_refused"] = v_unproven_range["first_mismatch"]
+
+    v_single_ev = evaluate_bound_evidence(
+        **{
+            **base_kwargs,
+            "executed_cuts": list(range(1, total_events + 1)),
+            "executed_cut_evidence": [cut_evidences_executed[-1]],
+        }
+    )
+    assert (
+        v_single_ev["status"] == "failed"
+        and v_single_ev["served_campaign_credit"] is False
+        and any(r.startswith("unproven_cut_claim:") for r in v_single_ev["rejections"])
+    ), v_single_ev
+    neg_results["single_cut_claiming_full_range_refused"] = v_single_ev["first_mismatch"]
+
+    forged_ev = [dict(e) for e in cut_evidences_executed]
+    forged_ev[0]["image_sha256"] = "sha256:" + ("0" * 64)
+    v_forged_ev = evaluate_bound_evidence(**{**base_kwargs, "executed_cut_evidence": forged_ev})
+    assert (
+        v_forged_ev["status"] == "failed"
+        and v_forged_ev["served_campaign_credit"] is False
+        and "reader_image_digest_mismatch" in v_forged_ev["rejections"]
+    ), v_forged_ev
+    neg_results["forged_per_cut_digest_refused"] = v_forged_ev["first_mismatch"]
+
+    dup_cuts = list(cut_evidences_executed)
+    dup_cuts[1] = dict(dup_cuts[0])
+    v_dup = evaluate_bound_evidence(**{**base_kwargs, "executed_cut_evidence": dup_cuts})
     assert (
         v_dup["status"] == "failed"
         and v_dup["served_campaign_credit"] is False
@@ -2318,7 +2478,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
             **base_kwargs,
             "trace_events": [],
             "cut_index": 0,
-            "executed_cuts": [],
+            "executed_cuts": None,
+            "executed_cut_evidence": [],
             "acknowledged_ops": [],
             "independent_client_log": None,
         }
@@ -2415,7 +2576,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         trace_header=d_hdr,
         trace_events=d_evs,
         cut_index=len(d_evs),
-        executed_cuts=list(range(1, len(d_evs) + 1)),
+        executed_cuts=None,
+        executed_cut_evidence=None,
         acknowledged_ops=d_acks,
         reader_obs=d_obs,
     )
@@ -2509,7 +2671,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         trace_header=s_hdr,
         trace_events=s_evs,
         cut_index=len(s_evs),
-        executed_cuts=list(range(1, len(s_evs) + 1)),
+        executed_cuts=None,
+        executed_cut_evidence=None,
         acknowledged_ops=[
             {
                 "op_id": "op-skip",
@@ -2668,7 +2831,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
             trace_header=hdr,
             trace_events=evs,
             cut_index=len(evs),
-            executed_cuts=list(range(1, len(evs) + 1)),
+            executed_cuts=None,
+            executed_cut_evidence=None,
             acknowledged_ops=file_acks,
             independent_client_log=clog,
             reader_obs=obs,
@@ -2842,7 +3006,8 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         trace_header=ow_hdr,
         trace_events=ow_evs,
         cut_index=cut_after_ow1,
-        executed_cuts=list(range(1, len(ow_evs) + 1)),
+        executed_cuts=None,
+        executed_cut_evidence=None,
         acknowledged_ops=[ow_calls[0]],
         independent_client_log=ow_clog,
         reader_obs=ow_early_obs,
@@ -2913,6 +3078,1013 @@ def run_swap_and_binding_regression(binary: Path, root: Path, source_revision: s
         "negative_control_count": len(neg_results),
         "classification_deltas": deltas,
         "transitions": transitions,
+    }
+
+
+def _splitmix64_next(state: int) -> tuple[int, int]:
+    state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return state, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _apply_pending_write(img: bytearray, lba: int, blk: bytes) -> None:
+    start = lba * BLOCK_SIZE
+    end = start + BLOCK_SIZE
+    if start < 0 or end > len(img):
+        raise ValueError(f"LBA {lba} out of range for image length {len(img)}")
+    img[start:end] = blk
+
+
+def _apply_torn_write(img: bytearray, lba: int, blk: bytes, sectors_kept: int) -> None:
+    if sectors_kept < 1 or sectors_kept > INNER_SECTOR_BOUNDARIES:
+        raise ValueError(f"invalid torn sector boundary {sectors_kept}")
+    start = lba * BLOCK_SIZE
+    end = start + BLOCK_SIZE
+    if start < 0 or end > len(img):
+        raise ValueError(f"LBA {lba} out of range for image length {len(img)}")
+    keep = sectors_kept * SECTOR_SIZE
+    img[start : start + keep] = blk[:keep]
+
+
+def build_crash_states_from_trace(
+    base_bytes: bytes,
+    events: list[dict[str, Any]],
+    *,
+    sample_seed: int = 0x57010001,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    flush_group_filter: int | None = None,
+) -> dict[str, Any]:
+    """Build single-write subset states (exhaustive up to 12 pending writes per flush group;
+    deterministic SplitMix64 sample above) and 7-inner-sector torn-write states (`fos-3uj6m.1`).
+    """
+    if len(base_bytes) == 0 or (len(base_bytes) % BLOCK_SIZE) != 0:
+        raise ValueError(f"base_bytes length {len(base_bytes)} must be a positive multiple of {BLOCK_SIZE}")
+
+    raw_groups: list[dict[str, Any]] = []
+    base_durable = bytearray(base_bytes)
+    pending: list[dict[str, Any]] = []
+    start_seq: int | None = None
+
+    for ev in events:
+        kind = ev.get("kind")
+        if kind == "write_block":
+            lba = ev.get("lba")
+            blk_hex = ev.get("post_block_hex")
+            if not isinstance(lba, int) or not isinstance(blk_hex, str):
+                raise ValueError(f"malformed write_block event: {ev}")
+            blk = bytes.fromhex(blk_hex)
+            if len(blk) != BLOCK_SIZE:
+                raise ValueError(f"invalid write_block size {len(blk)}")
+            if start_seq is None:
+                start_seq = int(ev.get("seq", 0))
+            pending.append(
+                {
+                    "seq": int(ev.get("seq", 0)),
+                    "lba": lba,
+                    "block": blk,
+                    "op_id": str(ev.get("op_id", "")),
+                    "op_name": str(ev.get("op_name", "")),
+                }
+            )
+        elif kind == "flush" and ev.get("flushed_durably") is True:
+            g_idx = len(raw_groups)
+            raw_groups.append(
+                {
+                    "group_index": g_idx,
+                    "start_seq": start_seq if start_seq is not None else int(ev.get("seq", 0)),
+                    "end_seq": int(ev.get("seq", 0)),
+                    "flush_seq": int(ev.get("seq", 0)),
+                    "base_durable": bytes(base_durable),
+                    "pending": list(pending),
+                }
+            )
+            for w in pending:
+                _apply_pending_write(base_durable, w["lba"], w["block"])
+            pending.clear()
+            start_seq = None
+
+    if pending or not raw_groups:
+        g_idx = len(raw_groups)
+        raw_groups.append(
+            {
+                "group_index": g_idx,
+                "start_seq": start_seq if start_seq is not None else 0,
+                "end_seq": pending[-1]["seq"] if pending else 0,
+                "flush_seq": None,
+                "base_durable": bytes(base_durable),
+                "pending": list(pending),
+            }
+        )
+
+    groups_out: list[dict[str, Any]] = []
+    for rg in raw_groups:
+        g_idx = rg["group_index"]
+        if flush_group_filter is not None and g_idx != flush_group_filter:
+            continue
+        g_base: bytes = rg["base_durable"]
+        g_pending: list[dict[str, Any]] = rg["pending"]
+        m = len(g_pending)
+        subset_states: list[dict[str, Any]] = []
+        sampled = False
+        g_seed: int | None = None
+        g_sample_size: int | None = None
+
+        if m <= EXHAUSTIVE_WRITE_LIMIT:
+            for mask in range(1 << m):
+                img = bytearray(g_base)
+                indices: list[int] = []
+                for i in range(m):
+                    if (mask >> i) & 1:
+                        _apply_pending_write(img, g_pending[i]["lba"], g_pending[i]["block"])
+                        indices.append(i)
+                raw_img = bytes(img)
+                subset_states.append(
+                    {
+                        "group_index": g_idx,
+                        "kind": "subset",
+                        "mask": mask,
+                        "write_indices": indices,
+                        "bytes": raw_img,
+                        "sha256": sha256_bytes(raw_img),
+                    }
+                )
+        else:
+            sampled = True
+            target_n = max(2, int(sample_size))
+            g_seed = int(sample_seed)
+            chosen: set[tuple[int, ...]] = {(), tuple(range(m))}
+            rng = (int(sample_seed) ^ ((g_idx * 0xD1B54A32D192ED03) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+            attempts = 0
+            max_attempts = max(64, target_n * 16)
+            while len(chosen) < target_n and attempts < max_attempts:
+                attempts += 1
+                picked: list[int] = []
+                word = 0
+                for i in range(m):
+                    if (i & 63) == 0:
+                        rng, word = _splitmix64_next(rng)
+                    if (word >> (i & 63)) & 1:
+                        picked.append(i)
+                chosen.add(tuple(picked))
+            g_sample_size = len(chosen)
+            for indices_t in sorted(chosen):
+                img = bytearray(g_base)
+                mask = 0
+                for i in indices_t:
+                    _apply_pending_write(img, g_pending[i]["lba"], g_pending[i]["block"])
+                    if i < 64:
+                        mask |= 1 << i
+                raw_img = bytes(img)
+                subset_states.append(
+                    {
+                        "group_index": g_idx,
+                        "kind": "subset",
+                        "mask": mask,
+                        "write_indices": list(indices_t),
+                        "bytes": raw_img,
+                        "sha256": sha256_bytes(raw_img),
+                    }
+                )
+
+        torn_states: list[dict[str, Any]] = []
+        for i, w in enumerate(g_pending):
+            for others_present in (False, True):
+                ctx_base = bytearray(g_base)
+                if others_present:
+                    for j, other in enumerate(g_pending):
+                        if j != i:
+                            _apply_pending_write(ctx_base, other["lba"], other["block"])
+                for sectors in range(1, INNER_SECTOR_BOUNDARIES + 1):
+                    img = bytearray(ctx_base)
+                    _apply_torn_write(img, w["lba"], w["block"], sectors)
+                    raw_img = bytes(img)
+                    torn_states.append(
+                        {
+                            "group_index": g_idx,
+                            "kind": "torn_sector",
+                            "write_index": i,
+                            "lba": w["lba"],
+                            "sectors_kept": sectors,
+                            "others_present": others_present,
+                            "bytes": raw_img,
+                            "sha256": sha256_bytes(raw_img),
+                        }
+                    )
+
+        op_names = sorted({w["op_name"] for w in g_pending if w["op_name"]})
+        op_ids = sorted({w["op_id"] for w in g_pending if w["op_id"]})
+        groups_out.append(
+            {
+                "group_index": g_idx,
+                "start_seq": rg["start_seq"],
+                "end_seq": rg["end_seq"],
+                "flush_seq": rg["flush_seq"],
+                "pending_write_count": m,
+                "op_names": op_names,
+                "op_ids": op_ids,
+                "sampled": sampled,
+                "sample_seed": g_seed,
+                "sample_size": g_sample_size,
+                "subset_states": subset_states,
+                "torn_states": torn_states,
+            }
+        )
+
+    return {
+        "total_groups": len(raw_groups),
+        "groups_built": len(groups_out),
+        "flush_group_filter": flush_group_filter,
+        "total_subset_states": sum(len(g["subset_states"]) for g in groups_out),
+        "total_torn_states": sum(len(g["torn_states"]) for g in groups_out),
+        "any_sampled": any(g["sampled"] for g in groups_out),
+        "sample_seed": sample_seed,
+        "sample_size": sample_size,
+        "groups": groups_out,
+    }
+
+
+def _read_inode_lenient(raw: bytes, ino: int, inode_count: int, block_count: int) -> dict[str, Any]:
+    """Read an ext4 inode without requiring bitmap allocation bits (for damage classification)."""
+    if ino < 1 or ino > inode_count:
+        raise ValueError(f"inode {ino} out of bounds")
+    per_blk = BLOCK_SIZE // EXT4_INODE_SIZE
+    idx = ino - 1
+    blk = INODE_TABLE_START_BLOCK + (idx // per_blk)
+    off = blk * BLOCK_SIZE + (idx % per_blk) * EXT4_INODE_SIZE
+    buf = raw[off : off + EXT4_INODE_SIZE]
+    mode = struct.unpack_from("<H", buf, 0x00)[0]
+    size = struct.unpack_from("<I", buf, 0x04)[0]
+    flags = struct.unpack_from("<I", buf, 0x20)[0]
+    if (flags & 0x0008_0000) == 0:
+        raise ValueError(f"inode {ino} missing EXT4_EXTENTS_FL")
+    eb = 0x28
+    eh_magic, eh_entries, eh_max, eh_depth = struct.unpack_from("<HHHH", buf, eb)
+    if eh_magic != EXT4_EXTENT_MAGIC or eh_depth != 0 or eh_entries > 4 or eh_entries > eh_max:
+        raise ValueError(f"inode {ino} invalid extent header")
+    extents: list[tuple[int, int, int]] = []
+    prev_end = 0
+    for i in range(eh_entries):
+        eo = eb + 12 + i * 12
+        logical, length, start_hi, phys = struct.unpack_from("<IHHI", buf, eo)
+        if start_hi != 0 or length == 0 or length > 32768 or logical < prev_end:
+            raise ValueError(f"inode {ino} invalid extent")
+        if phys < FIRST_DATA_BLOCK_NUM or phys + length > block_count:
+            raise ValueError(f"inode {ino} extent out of range")
+        prev_end = logical + length
+        extents.append((logical, length, phys))
+    return {
+        "ino": ino,
+        "is_dir": (mode & 0xF000) == EXT4_S_IFDIR,
+        "is_reg": (mode & 0xF000) == EXT4_S_IFREG,
+        "size": size,
+        "extents": extents,
+    }
+
+
+def parse_ext4_files_lenient(raw: bytes) -> dict[str, Any]:
+    """Read-only directory/file extractor that ignores bitmap, free-counter, and link-count drift
+    so we can separate lost names/contents from repairable counter/bitmap-only failures.
+    """
+    det = inspect_block_boundary_bytes(raw)
+    if det["format"] != "ext4-extent-4k-0xef53":
+        return {"tree_readable": False, "files_hex": {}, "dirs": [], "reason": det.get("reason", "bad_format")}
+    block_count = det["block_count"]
+    inode_count = det["inode_count"]
+    visited_dirs: set[int] = set()
+    claimed_inodes: set[int] = set()
+    files_bytes: dict[str, bytes] = {}
+    dirs: list[str] = []
+    try:
+        stack: list[tuple[int, int, str]] = [(EXT4_ROOT_INO, EXT4_ROOT_INO, "/")]
+        while stack:
+            dir_ino, exp_parent, dir_path = stack.pop()
+            if dir_ino in visited_dirs:
+                raise ValueError(f"directory cycle at inode {dir_ino}")
+            visited_dirs.add(dir_ino)
+            dirs.append(dir_path)
+            dinode = _read_inode_lenient(raw, dir_ino, inode_count, block_count)
+            if not dinode["is_dir"]:
+                raise ValueError(f"inode {dir_ino} not a dir")
+            seen_names: set[str] = set()
+            saw_dot = False
+            saw_dotdot = False
+            for child_ino, ftype, name in _read_dir_entries(raw, dinode):
+                if name in seen_names:
+                    raise ValueError(f"duplicate dir entry {name!r}")
+                seen_names.add(name)
+                if name == ".":
+                    if child_ino != dir_ino:
+                        raise ValueError("invalid '.' entry")
+                    saw_dot = True
+                elif name == "..":
+                    if child_ino != exp_parent:
+                        raise ValueError("invalid '..' entry")
+                    saw_dotdot = True
+                else:
+                    child_path = f"/{name}" if dir_path == "/" else f"{dir_path}/{name}"
+                    if ftype == 2:
+                        if child_ino < EXT4_GOOD_OLD_FIRST_INO or child_ino in claimed_inodes:
+                            raise ValueError(f"invalid dir inode {child_ino}")
+                        claimed_inodes.add(child_ino)
+                        stack.append((child_ino, dir_ino, child_path))
+                    elif ftype == 1:
+                        if child_ino in claimed_inodes:
+                            raise ValueError(f"duplicate file inode {child_ino}")
+                        claimed_inodes.add(child_ino)
+                        finode = _read_inode_lenient(raw, child_ino, inode_count, block_count)
+                        if not finode["is_reg"]:
+                            raise ValueError(f"non-regular file inode {child_ino}")
+                        files_bytes[child_path] = _read_file_bytes(raw, finode, block_count)
+                    else:
+                        raise ValueError(f"unsupported file_type {ftype}")
+            if not (saw_dot and saw_dotdot):
+                raise ValueError(f"missing '.' or '..' in {dir_path}")
+    except Exception as exc:  # noqa: BLE001
+        return {"tree_readable": False, "files_hex": {}, "dirs": sorted(dirs), "reason": str(exc)}
+    return {
+        "tree_readable": True,
+        "files_hex": {k: v.hex() for k, v in sorted(files_bytes.items())},
+        "dirs": sorted(dirs),
+        "reason": None,
+    }
+
+
+def _recover_copy_pair_uncached(
+    binary: Path,
+    state_bytes: bytes,
+    work_dir: Path,
+    e2fsck_bin: str | None,
+    slot_id: int,
+) -> tuple[str, dict[str, Any]]:
+    """Recover on two independent copies (ffsd under test + e2fsck -E journal_only), then judge
+    both read-only with e2fsck -f -n (never repairing!). Thread-safe via distinct `slot_id`.
+    """
+    digest = sha256_bytes(state_bytes)
+
+    # Copy 1: open/check with the ffsd binary under test, then check read-only.
+    copy_ffsd = work_dir / f"copy-ffsd-{slot_id}.ext4"
+    copy_ffsd.write_bytes(state_bytes)
+    ffsd_chk = _run_ffsd(binary, ["ext4-check", "--image", str(copy_ffsd)])
+    ffsd_after_bytes = copy_ffsd.read_bytes()
+
+    # Copy 2: independent journal-only replay via `e2fsck -E journal_only` (NO repair!),
+    # then check read-only with `e2fsck -f -n`.
+    copy_e2 = work_dir / f"copy-e2fsck-{slot_id}.ext4"
+    copy_e2.write_bytes(state_bytes)
+    if e2fsck_bin is not None:
+        j_only = subprocess.run(
+            [e2fsck_bin, "-E", "journal_only", "-p", str(copy_e2)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        e2_on_ffsd = subprocess.run(
+            [e2fsck_bin, "-f", "-n", str(copy_ffsd)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        e2_on_jonly = subprocess.run(
+            [e2fsck_bin, "-f", "-n", str(copy_e2)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        e2_status = "passed" if (e2_on_ffsd.returncode == 0 and e2_on_jonly.returncode == 0) else "failed"
+        e2_detail = {
+            "status": e2_status,
+            "journal_only_rc": j_only.returncode,
+            "e2fsck_fn_ffsd_copy_rc": e2_on_ffsd.returncode,
+            "e2fsck_fn_journal_only_copy_rc": e2_on_jonly.returncode,
+            "stderr_sample": (e2_on_jonly.stdout + " " + e2_on_jonly.stderr).strip()[:240],
+        }
+        judged_bytes = copy_e2.read_bytes()
+    else:
+        e2_detail = {
+            "status": "did_not_run",
+            "reason": "e2fsck_not_installed",
+        }
+        judged_bytes = ffsd_after_bytes
+
+    strict = parse_ext4_readonly(judged_bytes)
+    lenient = (
+        {"tree_readable": True, "files_hex": strict["files_hex"], "dirs": strict["dirs"], "reason": None}
+        if strict["structural_valid"]
+        else parse_ext4_files_lenient(judged_bytes)
+    )
+    return digest, {
+        "sha256": digest,
+        "ffsd_check_rc": ffsd_chk.returncode,
+        "e2fsck": e2_detail,
+        "strict": strict,
+        "lenient": lenient,
+    }
+
+
+def _recover_copy_pair(
+    binary: Path,
+    state_bytes: bytes,
+    work_dir: Path,
+    e2fsck_bin: str | None,
+    cache: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    digest = sha256_bytes(state_bytes)
+    cached = cache.get(digest)
+    if cached is not None:
+        return cached
+    _, res = _recover_copy_pair_uncached(binary, state_bytes, work_dir, e2fsck_bin, 0)
+    cache[digest] = res
+    return res
+
+
+def _judge_six_clauses(
+    obs: dict[str, Any],
+    *,
+    allowed_prefixes: list[dict[str, str]],
+    durable_synced_files: dict[str, str],
+    active_rename_pairs: list[tuple[str, str, str]],
+    known_written_hex_by_path: dict[str, set[str]],
+) -> dict[str, Any]:
+    """Judge all six clauses of plan §18.12 on one recovered crash-state copy."""
+    e2_status = obs["e2fsck"]["status"]
+    strict_ok = obs["strict"]["structural_valid"] is True
+    lenient = obs["lenient"]
+    tree_readable = lenient["tree_readable"] is True
+    files_hex: dict[str, str] = lenient["files_hex"]
+
+    # Clause (a): structural ext4 consistency (decided by e2fsck when installed; did_not_run when absent).
+    clause_a = e2_status  # "passed" | "failed" | "did_not_run"
+
+    # Clause (b): every durably synced write/fsync before this group survives with exact bytes.
+    clause_b_ok = tree_readable and all(
+        files_hex.get(p) == exp_hex for p, exp_hex in durable_synced_files.items()
+    )
+
+    # Clause (c): namespace paths equal one of the workload's allowed prefix path sets.
+    allowed_path_sets = [set(pfx.keys()) for pfx in allowed_prefixes]
+    clause_c_ok = tree_readable and (set(files_hex.keys()) in allowed_path_sets)
+
+    # Clause (d): atomic rename yields old name or new name, never neither and never corrupt bytes.
+    lost_both_rename_names = False
+    clause_d_ok = tree_readable
+    if tree_readable:
+        for old_p, new_p, expected_hex in active_rename_pairs:
+            has_old = old_p in files_hex
+            has_new = new_p in files_hex
+            if not has_old and not has_new:
+                clause_d_ok = False
+                lost_both_rename_names = True
+            elif has_old and files_hex[old_p] != expected_hex:
+                clause_d_ok = False
+            elif has_new and files_hex[new_p] != expected_hex:
+                clause_d_ok = False
+    elif active_rename_pairs:
+        clause_d_ok = False
+
+    # Clause (e): no file exposes bytes never written to it.
+    clause_e_ok = tree_readable and all(
+        val_hex in known_written_hex_by_path.get(p, set()) for p, val_hex in files_hex.items()
+    )
+
+    # Clause (f): unsynced file data is present or absent per file independently (exact known version
+    # or matches one of the allowed prefixes; never partial/corrupt bytes).
+    clause_f_ok = tree_readable and (files_hex in allowed_prefixes)
+
+    data_or_name_damaged = not (
+        tree_readable and clause_b_ok and clause_c_ok and clause_d_ok and clause_e_ok and clause_f_ok
+    )
+    structurally_inconsistent = (not strict_ok) or (clause_a == "failed")
+
+    if data_or_name_damaged:
+        classification = "lost_name_or_content"
+    elif structurally_inconsistent:
+        classification = "repairable_counters_or_bitmaps_only"
+    else:
+        classification = "clean"
+
+    return {
+        "classification": classification,
+        "clause_a": clause_a,
+        "independent_parser_structural_ok": strict_ok,
+        "clause_b_ok": clause_b_ok,
+        "clause_c_ok": clause_c_ok,
+        "clause_d_ok": clause_d_ok,
+        "clause_e_ok": clause_e_ok,
+        "clause_f_ok": clause_f_ok,
+        "lost_both_rename_names": lost_both_rename_names,
+        "reason": obs["strict"].get("reason") or lenient.get("reason"),
+    }
+
+
+def _tiny_encode_home(seq: int, val: bytes) -> bytes:
+    buf = bytearray(BLOCK_SIZE)
+    buf[0:8] = b"TINYHOME"
+    struct.pack_into("<QI", buf, 8, seq, len(val))
+    buf[20 : 20 + len(val)] = val
+    dig = blake3_hex(bytes(buf[: BLOCK_SIZE - 64])).removeprefix("blake3:").encode("ascii")
+    buf[BLOCK_SIZE - 64 : BLOCK_SIZE] = dig[:64]
+    return bytes(buf)
+
+
+def _tiny_decode_home(blk: bytes) -> tuple[int, bytes] | None:
+    if len(blk) != BLOCK_SIZE or blk[0:8] != b"TINYHOME":
+        return None
+    exp = blake3_hex(blk[: BLOCK_SIZE - 64]).removeprefix("blake3:").encode("ascii")
+    if blk[BLOCK_SIZE - 64 : BLOCK_SIZE] != exp[:64]:
+        return None
+    seq, ln = struct.unpack_from("<QI", blk, 8)
+    if 20 + ln > BLOCK_SIZE - 64:
+        return None
+    return seq, blk[20 : 20 + ln]
+
+
+def _tiny_encode_jdat(seq: int, val: bytes) -> bytes:
+    buf = bytearray(BLOCK_SIZE)
+    buf[0:8] = b"TINYJDAT"
+    struct.pack_into("<QI", buf, 8, seq, len(val))
+    buf[20 : 20 + len(val)] = val
+    return bytes(buf)
+
+
+def _tiny_encode_jcmt(seq: int, committed: bool, jdat: bytes) -> bytes:
+    buf = bytearray(BLOCK_SIZE)
+    buf[0:8] = b"TINYJCMT"
+    struct.pack_into("<QB", buf, 8, seq, 1 if committed else 0)
+    data_dig = blake3_hex(jdat).removeprefix("blake3:").encode("ascii")
+    buf[24:88] = data_dig[:64]
+    cmt_dig = blake3_hex(bytes(buf[: BLOCK_SIZE - 64])).removeprefix("blake3:").encode("ascii")
+    buf[BLOCK_SIZE - 64 : BLOCK_SIZE] = cmt_dig[:64]
+    return bytes(buf)
+
+
+def recover_tiny_journaled_copy_py(state_bytes: bytes) -> tuple[int, bytes] | None:
+    if len(state_bytes) != 4 * BLOCK_SIZE:
+        return None
+    copy = bytearray(state_bytes)
+    jdat = bytes(copy[BLOCK_SIZE : 2 * BLOCK_SIZE])
+    jcmt = bytes(copy[2 * BLOCK_SIZE : 3 * BLOCK_SIZE])
+    if jcmt[0:8] == b"TINYJCMT" and jcmt[16] == 1:
+        exp_cmt = blake3_hex(jcmt[: BLOCK_SIZE - 64]).removeprefix("blake3:").encode("ascii")
+        if jcmt[BLOCK_SIZE - 64 : BLOCK_SIZE] == exp_cmt[:64]:
+            obs_data = blake3_hex(jdat).removeprefix("blake3:").encode("ascii")
+            if jcmt[24:88] == obs_data[:64] and jdat[0:8] == b"TINYJDAT":
+                jseq, jlen = struct.unpack_from("<QI", jdat, 8)
+                if 20 + jlen <= BLOCK_SIZE - 64:
+                    copy[0:BLOCK_SIZE] = _tiny_encode_home(jseq, jdat[20 : 20 + jlen])
+    return _tiny_decode_home(bytes(copy[0:BLOCK_SIZE]))
+
+
+def run_tiny_journaled_control_py(*, remove_commit_flush: bool) -> dict[str, Any]:
+    """Small non-ext4 journaled control (`fos-3uj6m.1` AC #4) using the exact same state builder."""
+    old_val = b"OLD-VALUE-V1"
+    new_val = b"NEW-VALUE-V2-UPDATED"
+    base = bytearray(4 * BLOCK_SIZE)
+    base[0:BLOCK_SIZE] = _tiny_encode_home(1, old_val)
+    base[2 * BLOCK_SIZE : 3 * BLOCK_SIZE] = _tiny_encode_jcmt(0, False, bytes(BLOCK_SIZE))
+
+    jdat_v2 = _tiny_encode_jdat(2, new_val)
+    jcmt_v2 = _tiny_encode_jcmt(2, True, jdat_v2)
+    home_v2 = _tiny_encode_home(2, new_val)
+    jcmt_clr = _tiny_encode_jcmt(2, False, jdat_v2)
+
+    events: list[dict[str, Any]] = []
+    seq = 0
+
+    def push_w(lba: int, blk: bytes) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            {
+                "seq": seq,
+                "kind": "write_block",
+                "lba": lba,
+                "post_block_hex": blk.hex(),
+                "op_id": "tx-2",
+                "op_name": "write",
+            }
+        )
+
+    def push_f() -> None:
+        nonlocal seq
+        seq += 1
+        events.append({"seq": seq, "kind": "flush", "flushed_durably": True, "op_id": "tx-2", "op_name": "fsync"})
+
+    push_w(1, jdat_v2)
+    push_f()
+    push_w(2, jcmt_v2)
+    if not remove_commit_flush:
+        push_f()
+    push_w(0, home_v2)
+    push_f()
+    push_w(2, jcmt_clr)
+    push_f()
+
+    matrix = build_crash_states_from_trace(bytes(base), events)
+    failed_subsets = 0
+    failed_torn = 0
+    valid_states = {(1, old_val), (2, new_val)}
+    for g in matrix["groups"]:
+        for s in g["subset_states"]:
+            if recover_tiny_journaled_copy_py(s["bytes"]) not in valid_states:
+                failed_subsets += 1
+        for t in g["torn_states"]:
+            if recover_tiny_journaled_copy_py(t["bytes"]) not in valid_states:
+                failed_torn += 1
+
+    return {
+        "format": "tiny-journaled-non-ext4-control",
+        "flush_removed": remove_commit_flush,
+        "subset_states_checked": matrix["total_subset_states"],
+        "torn_states_checked": matrix["total_torn_states"],
+        "failed_subset_states": failed_subsets,
+        "failed_torn_states": failed_torn,
+        "passed": (failed_subsets == 0 and failed_torn == 0),
+    }
+
+
+def run_crash_state_builder_unit_tests() -> dict[str, Any]:
+    """Verify all required state-builder unit cases (`fos-3uj6m.1` AC #1, #2, #7, #8)."""
+    base = bytes(20 * BLOCK_SIZE)
+
+    def mk_w(seq: int, lba: int, fill: int) -> dict[str, Any]:
+        blk = bytes([fill]) * BLOCK_SIZE
+        return {"seq": seq, "kind": "write_block", "lba": lba, "post_block_hex": blk.hex(), "op_id": f"op-{seq}", "op_name": "write"}
+
+    def mk_f(seq: int) -> dict[str, Any]:
+        return {"seq": seq, "kind": "flush", "flushed_durably": True, "op_id": f"fl-{seq}", "op_name": "fsync"}
+
+    # 1. No write.
+    r0 = build_crash_states_from_trace(base, [])
+    assert r0["total_subset_states"] == 1 and r0["total_torn_states"] == 0 and r0["groups"][0]["subset_states"][0]["bytes"] == base
+
+    # 2. One write.
+    r1 = build_crash_states_from_trace(base, [mk_w(1, 0, 0x11), mk_f(2)])
+    assert r1["total_subset_states"] == 2 and r1["total_torn_states"] == INNER_SECTOR_BOUNDARIES * 2
+
+    # 3. Three pending writes -> exact 8 states matching hand-written list & all durable replay images reached.
+    evs3 = [mk_w(1, 0, 0xAA), mk_w(2, 1, 0xBB), mk_w(3, 2, 0xCC), mk_f(4)]
+    r3 = build_crash_states_from_trace(base, evs3)
+    assert r3["total_subset_states"] == 8 and r3["total_torn_states"] == 3 * INNER_SECTOR_BOUNDARIES * 2
+    hand_8 = [
+        (0x00, 0x00, 0x00),
+        (0xAA, 0x00, 0x00),
+        (0x00, 0xBB, 0x00),
+        (0xAA, 0xBB, 0x00),
+        (0x00, 0x00, 0xCC),
+        (0xAA, 0x00, 0xCC),
+        (0x00, 0xBB, 0xCC),
+        (0xAA, 0xBB, 0xCC),
+    ]
+    for idx, (e0, e1, e2) in enumerate(hand_8):
+        b = r3["groups"][0]["subset_states"][idx]["bytes"]
+        assert (b[0], b[BLOCK_SIZE], b[2 * BLOCK_SIZE]) == (e0, e1, e2), (idx, b[0], b[BLOCK_SIZE], b[2 * BLOCK_SIZE])
+    sub3_shas = {s["sha256"] for s in r3["groups"][0]["subset_states"]}
+    for k in range(len(evs3) + 1):
+        rep_bytes = materialize_durable_cut_from_trace(base, evs3, k, verify_block_digests=False)
+        assert sha256_bytes(rep_bytes) in sub3_shas
+
+    # 4. Two flush groups.
+    evs2g = [mk_w(1, 0, 0xAA), mk_w(2, 1, 0xBB), mk_f(3), mk_w(4, 2, 0xCC), mk_w(5, 3, 0xDD), mk_w(6, 4, 0xEE), mk_f(7)]
+    r2g = build_crash_states_from_trace(base, evs2g)
+    assert r2g["total_groups"] == 2
+    assert len(r2g["groups"][0]["subset_states"]) == 4 and len(r2g["groups"][1]["subset_states"]) == 8
+    g1_empty = r2g["groups"][1]["subset_states"][0]["bytes"]
+    assert (g1_empty[0], g1_empty[BLOCK_SIZE], g1_empty[2 * BLOCK_SIZE]) == (0xAA, 0xBB, 0x00)
+
+    # 5. Same block written twice in one group.
+    rdup = build_crash_states_from_trace(base, [mk_w(1, 5, 0xAA), mk_w(2, 5, 0xBB), mk_f(3)])
+    assert [s["bytes"][5 * BLOCK_SIZE] for s in rdup["groups"][0]["subset_states"]] == [0x00, 0xAA, 0xBB, 0xBB]
+    t_all_3 = next(
+        t for t in rdup["groups"][0]["torn_states"]
+        if t["write_index"] == 1 and t["sectors_kept"] == 3 and t["others_present"] is True
+    )
+    off5 = 5 * BLOCK_SIZE
+    assert t_all_3["bytes"][off5 : off5 + 3 * SECTOR_SIZE] == bytes([0xBB]) * (3 * SECTOR_SIZE)
+    assert t_all_3["bytes"][off5 + 3 * SECTOR_SIZE : off5 + BLOCK_SIZE] == bytes([0xAA]) * (5 * SECTOR_SIZE)
+
+    # 6. Above 12 writes -> sampled deterministically with seed and size!
+    big_evs = [mk_w(i + 1, i, 0x30 + i) for i in range(EXHAUSTIVE_WRITE_LIMIT + 2)] + [mk_f(EXHAUSTIVE_WRITE_LIMIT + 3)]
+    sa = build_crash_states_from_trace(base, big_evs, sample_seed=0xCAFE1234, sample_size=64)
+    sb = build_crash_states_from_trace(base, big_evs, sample_seed=0xCAFE1234, sample_size=64)
+    assert sa["any_sampled"] is True and sa["groups"][0]["sampled"] is True
+    assert sa["groups"][0]["sample_seed"] == 0xCAFE1234 and sa["groups"][0]["sample_size"] == 64
+    assert [s["sha256"] for s in sa["groups"][0]["subset_states"]] == [s["sha256"] for s in sb["groups"][0]["subset_states"]]
+
+    return {
+        "passed": True,
+        "cases_verified": [
+            "no_write",
+            "one_write",
+            "three_writes_hand_checked_and_durable_replay_covered",
+            "two_flush_groups",
+            "same_block_written_twice_in_one_group",
+            "above_limit_sampled_deterministic",
+        ],
+    }
+
+
+def run_real_ext4_mid_sync_campaign(
+    binary: Path,
+    root: Path,
+    source_revision: str,
+    *,
+    sample_seed: int = 0x57010001,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    flush_group_filter: int | None = None,
+) -> dict[str, Any]:
+    """Run the 10-call real served ext4 mid-sync single-write subset & 7-sector tear campaign
+    (`fos-3uj6m.1`), recovering each state copy first and judging all six clauses of plan §18.12.
+    """
+    t0 = time.monotonic()
+    e2fsck_bin = find_e2fsprogs_tool("e2fsck")
+    work_dir = root / "mid-sync-real-ext4"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    img_path = work_dir / "ten-call-128.ext4"
+    sock_path = work_dir / "ten-call.sock"
+    trace_path = work_dir / "ten-call.trace.jsonl"
+
+    fmt = _run_ffsd(binary, ["ext4-format", "--image", str(img_path), "--blocks", "128", "--label", "STO10MID"])
+    if fmt.returncode != 0:
+        raise RuntimeError(f"ext4-format failed: {fmt.stderr.decode('utf-8', errors='replace')}")
+    base_bytes = img_path.read_bytes()
+
+    a_v1 = b"alpha-v1\n"
+    b_v1 = b"beta-v1\n"
+    keep_v1 = b"keep-durable\n"
+    a_v2 = b"alpha-v2-overwrite\n"
+
+    calls_spec: list[tuple[str, str, list[str], bytes | None]] = [
+        ("c01-mkdir-d1", "mkdir", ["mkdir", "-p", "/d1"], None),
+        ("c02-mkdir-d2", "mkdir", ["mkdir", "-p", "/d2"], None),
+        ("c03-write-d1-a", "write", ["write", "/d1/a.txt", "--stdin"], a_v1),
+        ("c04-write-d1-b", "write", ["write", "/d1/b.txt", "--stdin"], b_v1),
+        ("c05-write-d2-keep", "write", ["write", "/d2/keep.txt", "--stdin"], keep_v1),
+        ("c06-overwrite-d1-a", "write", ["write", "/d1/a.txt", "--stdin"], a_v2),
+        ("c07-same-dir-mv", "mv", ["mv", "/d1/b.txt", "/d1/b_same.txt"], None),
+        ("c08-cross-dir-mv", "mv", ["mv", "/d1/b_same.txt", "/d2/b_moved.txt"], None),
+        ("c09-rm-d1-a", "rm", ["rm", "/d1/a.txt"], None),
+        ("c10-fsync", "fsync", ["fsync"], None),
+    ]
+
+    srv, _ready = _start_observed_server(
+        binary,
+        img_path,
+        sock_path,
+        trace_path,
+        mount_gen=1,
+        device_id="hosted-mid-sync-dev0",
+        source_revision=source_revision,
+        persistence_profile="honest",
+    )
+    try:
+        for op_id, _kind, argv, payload in calls_spec:
+            rc, resp = _client_op(binary, sock_path, argv, mount_gen=1, op_id=op_id, stdin_bytes=payload)
+            if rc != 0 or not resp.get("ok"):
+                raise RuntimeError(f"10-call op {op_id} failed: rc={rc} resp={resp}")
+        _client_op(binary, sock_path, ["shutdown"], client="admin", mount_gen=1)
+        if srv.wait(timeout=10) != 0:
+            raise RuntimeError("ffsd serve failed to exit cleanly after 10-call workload")
+    finally:
+        if srv.poll() is None:
+            srv.kill()
+            srv.wait(timeout=5)
+
+    _hdr, events = load_trace_jsonl(trace_path)
+    flush_count = sum(1 for e in events if e.get("kind") == "flush" and e.get("flushed_durably") is True)
+    legacy_cut_shas: set[str] = set()
+    for cut_k in range(len(events) + 1):
+        c_bytes = materialize_durable_cut_from_trace(base_bytes, events, cut_k, verify_block_digests=False)
+        legacy_cut_shas.add(sha256_bytes(c_bytes))
+
+    matrix = build_crash_states_from_trace(
+        base_bytes,
+        events,
+        sample_seed=sample_seed,
+        sample_size=sample_size,
+        flush_group_filter=flush_group_filter,
+    )
+
+    if flush_group_filter is None:
+        all_subset_shas = {s["sha256"] for g in matrix["groups"] for s in g["subset_states"]}
+        missing_legacy = legacy_cut_shas - all_subset_shas
+        if missing_legacy:
+            raise RuntimeError(f"subset builder missed {len(missing_legacy)} legacy durable replay images!")
+
+    # Allowed file-map prefixes after each of the 10 calls (each call syncs at end of call).
+    prefix_by_op: list[tuple[str, dict[str, str], list[tuple[str, str, str]]]] = [
+        ("c01-mkdir-d1", {}, []),
+        ("c02-mkdir-d2", {}, []),
+        ("c03-write-d1-a", {"/d1/a.txt": a_v1.hex()}, []),
+        ("c04-write-d1-b", {"/d1/a.txt": a_v1.hex(), "/d1/b.txt": b_v1.hex()}, []),
+        ("c05-write-d2-keep", {"/d1/a.txt": a_v1.hex(), "/d1/b.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()}, []),
+        ("c06-overwrite-d1-a", {"/d1/a.txt": a_v2.hex(), "/d1/b.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()}, []),
+        (
+            "c07-same-dir-mv",
+            {"/d1/a.txt": a_v2.hex(), "/d1/b_same.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()},
+            [("/d1/b.txt", "/d1/b_same.txt", b_v1.hex())],
+        ),
+        (
+            "c08-cross-dir-mv",
+            {"/d1/a.txt": a_v2.hex(), "/d2/b_moved.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()},
+            [("/d1/b_same.txt", "/d2/b_moved.txt", b_v1.hex())],
+        ),
+        ("c09-rm-d1-a", {"/d2/b_moved.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()}, []),
+        ("c10-fsync", {"/d2/b_moved.txt": b_v1.hex(), "/d2/keep.txt": keep_v1.hex()}, []),
+    ]
+    known_written: dict[str, set[str]] = {
+        "/d1/a.txt": {a_v1.hex(), a_v2.hex()},
+        "/d1/b.txt": {b_v1.hex()},
+        "/d1/b_same.txt": {b_v1.hex()},
+        "/d2/b_moved.txt": {b_v1.hex()},
+        "/d2/keep.txt": {keep_v1.hex()},
+    }
+
+    # Build pre-group durable prefix map for every flush group index 0..len(prefix_by_op).
+    op_to_index = {op_id: idx for idx, (op_id, _, _) in enumerate(prefix_by_op)}
+    all_prefixes = [{}] + [pfx for _, pfx, _ in prefix_by_op]
+
+    recovery_cache: dict[str, dict[str, Any]] = {}
+    unique_states: dict[str, bytes] = {}
+    for g in matrix["groups"]:
+        for st in g["subset_states"]:
+            unique_states.setdefault(st["sha256"], st["bytes"])
+        for st in g["torn_states"]:
+            unique_states.setdefault(st["sha256"], st["bytes"])
+
+    # Recover & observe every unique image copy in parallel across cores (100% pure/isomorphic).
+    unique_items = list(unique_states.items())
+    max_workers = max(1, min(8, os.cpu_count() or 4))
+    if max_workers > 1 and len(unique_items) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [
+                pool.submit(
+                    lambda b=raw_b: _recover_copy_pair_uncached(
+                        binary, b, work_dir, e2fsck_bin, threading.get_ident()
+                    )
+                )
+                for _sha, raw_b in unique_items
+            ]
+            for fut in futs:
+                dig, res = fut.result()
+                recovery_cache[dig] = res
+    else:
+        for _sha, raw_b in unique_items:
+            dig, res = _recover_copy_pair_uncached(binary, raw_b, work_dir, e2fsck_bin, 0)
+            recovery_cache[dig] = res
+    subset_counts = {"total": 0, "clean": 0, "lost_name_or_content": 0, "repairable_counters_or_bitmaps_only": 0}
+    torn_counts = {"total": 0, "clean": 0, "lost_name_or_content": 0, "repairable_counters_or_bitmaps_only": 0}
+    clause_counts: dict[str, dict[str, int]] = {
+        "clause_a_e2fsck": {"passed": 0, "failed": 0, "did_not_run": 0},
+        "clause_a_independent_parser": {"passed": 0, "failed": 0},
+        "clause_b_synced_present": {"passed": 0, "failed": 0},
+        "clause_c_namespace_prefix": {"passed": 0, "failed": 0},
+        "clause_d_rename_atomic": {"passed": 0, "failed": 0, "lost_both_names": 0},
+        "clause_e_no_unwritten_bytes": {"passed": 0, "failed": 0},
+        "clause_f_unsynced_per_file": {"passed": 0, "failed": 0},
+    }
+    group_summaries: list[dict[str, Any]] = []
+    same_dir_rename_stats: dict[str, Any] | None = None
+    cross_dir_rename_stats: dict[str, Any] | None = None
+    first_divergence: dict[str, Any] | None = None
+
+    for g in matrix["groups"]:
+        g_idx = g["group_index"]
+        op_id = g["op_ids"][0] if g["op_ids"] else (prefix_by_op[g_idx][0] if g_idx < len(prefix_by_op) else f"group-{g_idx}")
+        p_idx = op_to_index.get(op_id, min(g_idx, len(prefix_by_op) - 1))
+        pre_files = {} if p_idx == 0 else prefix_by_op[p_idx - 1][1]
+        post_files = prefix_by_op[p_idx][1]
+        active_renames = prefix_by_op[p_idx][2]
+        # Durable files that are unchanged across this call must survive; renamed/removed files may
+        # legally be in either pre-call or post-call state.
+        durable_unchanged = {p: h for p, h in pre_files.items() if post_files.get(p) == h}
+        group_allowed = [pre_files, post_files] if pre_files != post_files else [pre_files]
+
+        g_sub = {"total": 0, "clean": 0, "lost_name_or_content": 0, "repairable_counters_or_bitmaps_only": 0, "lost_both_rename_names": 0}
+        g_torn = {"total": 0, "clean": 0, "lost_name_or_content": 0, "repairable_counters_or_bitmaps_only": 0, "lost_both_rename_names": 0}
+
+        for bucket_name, states_list, tot_c, grp_c in (
+            ("subset", g["subset_states"], subset_counts, g_sub),
+            ("torn_sector", g["torn_states"], torn_counts, g_torn),
+        ):
+            for st in states_list:
+                obs = _recover_copy_pair(binary, st["bytes"], work_dir, e2fsck_bin, recovery_cache)
+                verdict = _judge_six_clauses(
+                    obs,
+                    allowed_prefixes=group_allowed if bucket_name == "subset" else all_prefixes,
+                    durable_synced_files=durable_unchanged,
+                    active_rename_pairs=active_renames,
+                    known_written_hex_by_path=known_written,
+                )
+                cls = verdict["classification"]
+                tot_c["total"] += 1
+                tot_c[cls] += 1
+                grp_c["total"] += 1
+                grp_c[cls] += 1
+                if verdict["lost_both_rename_names"]:
+                    grp_c["lost_both_rename_names"] += 1
+                    clause_counts["clause_d_rename_atomic"]["lost_both_names"] += 1
+
+                clause_counts["clause_a_e2fsck"][verdict["clause_a"]] += 1
+                clause_counts["clause_a_independent_parser"]["passed" if verdict["independent_parser_structural_ok"] else "failed"] += 1
+                clause_counts["clause_b_synced_present"]["passed" if verdict["clause_b_ok"] else "failed"] += 1
+                clause_counts["clause_c_namespace_prefix"]["passed" if verdict["clause_c_ok"] else "failed"] += 1
+                clause_counts["clause_d_rename_atomic"]["passed" if verdict["clause_d_ok"] else "failed"] += 1
+                clause_counts["clause_e_no_unwritten_bytes"]["passed" if verdict["clause_e_ok"] else "failed"] += 1
+                clause_counts["clause_f_unsynced_per_file"]["passed" if verdict["clause_f_ok"] else "failed"] += 1
+
+                if cls != "clean" and first_divergence is None:
+                    first_divergence = {
+                        "group_index": g_idx,
+                        "op_id": op_id,
+                        "state_kind": bucket_name,
+                        "classification": cls,
+                        "clause_a": verdict["clause_a"],
+                        "reason": verdict["reason"],
+                        "state_sha256": st["sha256"],
+                        "detail": (
+                            {"mask": st["mask"], "write_indices": st["write_indices"]}
+                            if bucket_name == "subset"
+                            else {
+                                "write_index": st["write_index"],
+                                "lba": st["lba"],
+                                "sectors_kept": st["sectors_kept"],
+                                "others_present": st["others_present"],
+                            }
+                        ),
+                    }
+
+        g_sum = {
+            "group_index": g_idx,
+            "op_id": op_id,
+            "pending_writes": g["pending_write_count"],
+            "sampled": g["sampled"],
+            "sample_seed": g["sample_seed"],
+            "sample_size": g["sample_size"],
+            "subsets": g_sub,
+            "torn_sectors": g_torn,
+        }
+        group_summaries.append(g_sum)
+        if op_id == "c07-same-dir-mv":
+            same_dir_rename_stats = g_sum
+        elif op_id == "c08-cross-dir-mv":
+            cross_dir_rename_stats = g_sum
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    total_failures = (
+        subset_counts["lost_name_or_content"]
+        + subset_counts["repairable_counters_or_bitmaps_only"]
+        + torn_counts["lost_name_or_content"]
+        + torn_counts["repairable_counters_or_bitmaps_only"]
+    )
+    if total_failures > 0:
+        overall_status = "failed"
+    elif e2fsck_bin is None:
+        overall_status = "did_not_run"
+    else:
+        overall_status = "passed"
+
+    return {
+        "status": overall_status,
+        "repair_owner_beads": ["fos-mhng", "fos-ea7s", "UCR-37"] if overall_status == "failed" else [],
+        "repair_note": (
+            "Served ext4-extent-4k-0xef53 has no journal and writes dirty blocks in ascending LBA order "
+            "before one sync() flush; mid-sync power cuts leave damaged names/contents and inconsistent "
+            "counters/bitmaps until FrankenFS / UCR-37 single-unit publication lands (fos-mhng, fos-ea7s)."
+            if overall_status == "failed"
+            else "All mid-sync subset and torn-sector states recovered cleanly."
+        ),
+        "calls_executed": len(calls_spec),
+        "trace_events": len(events),
+        "durable_flushes": flush_count,
+        "legacy_durable_replay_distinct_images": len(legacy_cut_shas),
+        "legacy_replay_images_all_reached": flush_group_filter is None,
+        "flush_group_filter": flush_group_filter,
+        "any_sampled": matrix["any_sampled"],
+        "sample_seed": sample_seed,
+        "sample_size": sample_size,
+        "e2fsck_bin": e2fsck_bin,
+        "clause_a_status": (
+            "did_not_run"
+            if e2fsck_bin is None
+            else ("failed" if clause_counts["clause_a_e2fsck"]["failed"] > 0 else "passed")
+        ),
+        "unique_images_recovered": len(recovery_cache),
+        "subset_states": subset_counts,
+        "torn_sector_states": torn_counts,
+        "clauses_a_to_f": clause_counts,
+        "same_dir_rename": same_dir_rename_stats,
+        "cross_dir_rename": cross_dir_rename_stats,
+        "flush_groups": group_summaries,
+        "first_divergence": first_divergence,
+        "elapsed_ms": elapsed_ms,
     }
 
 
