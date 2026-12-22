@@ -7,6 +7,7 @@
 pub mod branch;
 pub mod campaign;
 pub mod change_notify;
+pub mod crash_states;
 pub mod device;
 pub mod ext4;
 pub mod ext4_fs;

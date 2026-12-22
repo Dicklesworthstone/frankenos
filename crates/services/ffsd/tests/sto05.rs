@@ -1553,9 +1553,10 @@ fn verify_recovery_credit_binding_and_negative_controls() {
     use ffsd::device::TOTAL_BLOCKS;
     use ffsd::ext4_fs::Ext4Volume;
     use ffsd::recovery_binding::{
-        BackendEngine, CheckStatus, ClientAckRecord, EmbeddingKind, IndependentReaderReport,
-        PersistenceProfile, ReaderKind, RecoveryEvidenceBundle, RejectionReason,
-        compute_evidence_receipt_digest, evaluate_recovery_evidence, inspect_block_boundary,
+        BackendEngine, CheckStatus, ClientAckRecord, EmbeddingKind, ExecutedCutEvidence,
+        IndependentReaderReport, PersistenceProfile, ReaderKind, RecoveryEvidenceBundle,
+        RejectionReason, compute_evidence_receipt_digest, evaluate_recovery_evidence,
+        inspect_block_boundary,
     };
     use ffsd::server::{Ext4SocketServer, ServeOptions, encode_hex};
     use std::collections::BTreeMap;
@@ -1658,7 +1659,28 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         payload.to_vec(),
         true,
     )];
-    let all_cuts: Vec<usize> = (1..=total_events).collect();
+    let all_cut_evidences: Vec<ExecutedCutEvidence> = (1..=total_events)
+        .map(|cut_k| {
+            let cut_k_bytes = stream
+                .materialize_durable_cut(&base_bytes, cut_k)
+                .expect("materialize cut_k");
+            let det_k = inspect_block_boundary(&cut_k_bytes);
+            let valid_k = det_k.format_id() == "ext4-extent-4k-0xef53"
+                && Ext4Volume::open_bytes(&cut_k_bytes).is_ok();
+            ExecutedCutEvidence {
+                cut_index: cut_k,
+                image_digest: blake3_hex(&cut_k_bytes),
+                reader_kind: ReaderKind::CrossProcessSpecObserver,
+                reader_tool: "sto_recovery_judge.py".to_owned(),
+                status: if valid_k {
+                    CheckStatus::Passed
+                } else {
+                    CheckStatus::Failed
+                },
+                structural_valid: valid_k,
+            }
+        })
+        .collect();
     let good_receipt = compute_evidence_receipt_digest(
         &base_bytes,
         &cut_bytes,
@@ -1683,7 +1705,8 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         cut_image_bytes: &cut_bytes,
         stream: &stream,
         cut_index: total_events,
-        executed_cut_indices: Some(all_cuts.clone()),
+        executed_cut_indices: None,
+        executed_cuts: Some(all_cut_evidences.clone()),
         acknowledged_ops: good_acks,
         independent_client_log: None,
         reader_report: Some(good_reader.clone()),
@@ -1766,6 +1789,7 @@ fn verify_recovery_credit_binding_and_negative_controls() {
         stream: &model_stream,
         cut_index: 0,
         executed_cut_indices: None,
+        executed_cuts: None,
         acknowledged_ops: vec![],
         independent_client_log: None,
         reader_report: Some(good_reader.clone()),
@@ -1908,11 +1932,63 @@ fn verify_recovery_credit_binding_and_negative_controls() {
             .contains(&RejectionReason::StreamDigestTampered)
     );
 
-    // Negative control 6: omitted cut compensated by a duplicate cut index (same total length N!).
-    let mut dup_cuts = all_cuts;
-    dup_cuts[1] = dup_cuts[0]; // cut 2 omitted, cut 1 duplicated -> len == total_events!
+    // Negative control 6a: claiming `1..=N` in `executed_cut_indices` without per-cut image
+    // digests & reader results (or with only 1 cut evidenced) MUST be refused (`fos-3uj6m.1`)!
+    let mut unproven_bundle = base_bundle.clone();
+    unproven_bundle.executed_cut_indices = Some((1..=total_events).collect());
+    unproven_bundle.executed_cuts = None;
+    unproven_bundle.asserted_receipt_digest = None;
+    let j_unproven = evaluate_recovery_evidence(&unproven_bundle);
+    assert_eq!(j_unproven.status, CheckStatus::Failed);
+    assert!(!j_unproven.served_campaign_credit);
+    assert!(
+        j_unproven.rejections.iter().any(|r| matches!(
+            r,
+            RejectionReason::UnprovenCutClaim {
+                claimed_cuts,
+                evidenced_cuts: 0
+            } if *claimed_cuts == total_events
+        )),
+        "bare 1..=N range without per-cut evidence must fail closed: {j_unproven:?}"
+    );
+
+    let mut single_cut_claim = base_bundle.clone();
+    single_cut_claim.executed_cut_indices = Some((1..=total_events).collect());
+    single_cut_claim.executed_cuts = Some(vec![all_cut_evidences[total_events - 1].clone()]);
+    single_cut_claim.asserted_receipt_digest = None;
+    let j_single_claim = evaluate_recovery_evidence(&single_cut_claim);
+    assert_eq!(j_single_claim.status, CheckStatus::Failed);
+    assert!(!j_single_claim.served_campaign_credit);
+    assert!(
+        j_single_claim
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::UnprovenCutClaim { evidenced_cuts: 1, .. })),
+        "claiming 1..=N while showing 1 cut must fail closed: {j_single_claim:?}"
+    );
+
+    // Negative control 6b: per-cut evidence with forged digest on cut 1 MUST be refused!
+    let mut forged_cuts = all_cut_evidences.clone();
+    forged_cuts[0].image_digest = "blake3:0000000000000000".to_owned();
+    let mut forged_bundle = base_bundle.clone();
+    forged_bundle.executed_cuts = Some(forged_cuts);
+    forged_bundle.asserted_receipt_digest = None;
+    let j_forged = evaluate_recovery_evidence(&forged_bundle);
+    assert_eq!(j_forged.status, CheckStatus::Failed);
+    assert!(!j_forged.served_campaign_credit);
+    assert!(
+        j_forged
+            .rejections
+            .iter()
+            .any(|r| matches!(r, RejectionReason::ReaderImageDigestMismatch { .. })),
+        "forged per-cut digest must fail closed: {j_forged:?}"
+    );
+
+    // Negative control 6c: omitted cut compensated by a duplicate cut index (same total length N!).
+    let mut dup_cuts = all_cut_evidences;
+    dup_cuts[1] = dup_cuts[0].clone(); // cut 2 omitted, cut 1 duplicated -> len == total_events!
     let mut bad_cuts = base_bundle.clone();
-    bad_cuts.executed_cut_indices = Some(dup_cuts);
+    bad_cuts.executed_cuts = Some(dup_cuts);
     bad_cuts.asserted_receipt_digest = None;
     let j_dup_cuts = evaluate_recovery_evidence(&bad_cuts);
     assert_eq!(j_dup_cuts.status, CheckStatus::Failed);
@@ -1977,7 +2053,8 @@ fn verify_recovery_credit_binding_and_negative_controls() {
     let mut empty_bundle = base_bundle.clone();
     empty_bundle.stream = &empty_stream;
     empty_bundle.cut_index = 0;
-    empty_bundle.executed_cut_indices = Some(vec![]);
+    empty_bundle.executed_cut_indices = None;
+    empty_bundle.executed_cuts = Some(vec![]);
     empty_bundle.acknowledged_ops = vec![];
     empty_bundle.asserted_receipt_digest = None;
     let j_empty = evaluate_recovery_evidence(&empty_bundle);
@@ -2029,8 +2106,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
     use ffsd::ext4_fs::Ext4Volume;
     use ffsd::recovery_binding::{
         BackendEngine, CheckStatus, ClientAckRecord, ClientAttemptOutcome, EmbeddingKind,
-        IndependentClientLog, IndependentReaderReport, MAX_OFFLINE_ATTEMPTS, ReaderKind,
-        RecoveryEvidenceBundle, RejectionReason, compute_evidence_receipt_digest_v2,
+        ExecutedCutEvidence, IndependentClientLog, IndependentReaderReport, MAX_OFFLINE_ATTEMPTS,
+        ReaderKind, RecoveryEvidenceBundle, RejectionReason, compute_evidence_receipt_digest_v2,
         evaluate_concurrent_partial_order, evaluate_recovery_evidence, inspect_block_boundary,
     };
     use ffsd::server::{Ext4SocketServer, ServeOptions, encode_hex};
@@ -2191,6 +2268,27 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         ],
     };
     let true_acks1 = vec![wr_hello.clone(), wr_second.clone(), mv_second.clone()];
+    let cuts1_evidences: Vec<ExecutedCutEvidence> = (1..=stream1.events.len())
+        .map(|k| {
+            let b = stream1
+                .materialize_durable_cut(&base1, k)
+                .expect("materialize stream1 cut");
+            let valid = inspect_block_boundary(&b).format_id() == "ext4-extent-4k-0xef53"
+                && Ext4Volume::open_bytes(&b).is_ok();
+            ExecutedCutEvidence {
+                cut_index: k,
+                image_digest: blake3_hex(&b),
+                reader_kind: ReaderKind::CrossProcessSpecObserver,
+                reader_tool: "sto_recovery_judge.py".to_owned(),
+                status: if valid {
+                    CheckStatus::Passed
+                } else {
+                    CheckStatus::Failed
+                },
+                structural_valid: valid,
+            }
+        })
+        .collect();
     let mut b1 = RecoveryEvidenceBundle {
         declared_source_revision: "rev-vptb5".to_owned(),
         declared_engine: BackendEngine::ServedExt4Fs,
@@ -2207,7 +2305,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         cut_image_bytes: &cut1,
         stream: &stream1,
         cut_index: stream1.events.len(),
-        executed_cut_indices: Some((1..=stream1.events.len()).collect()),
+        executed_cut_indices: None,
+        executed_cuts: Some(cuts1_evidences),
         acknowledged_ops: true_acks1.clone(),
         independent_client_log: Some(log1.clone()),
         reader_report: Some(reader1.clone()),
@@ -2480,7 +2579,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             cut_image_bytes: &cut2,
             stream: &stream2,
             cut_index: stream2.events.len(),
-            executed_cut_indices: Some((1..=stream2.events.len()).collect()),
+            executed_cut_indices: None,
+            executed_cuts: None,
             acknowledged_ops: cand,
             independent_client_log: Some(log2.clone()),
             reader_report: Some(reader2.clone()),
@@ -2586,7 +2686,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             cut_image_bytes: &c4a,
             stream: &s4a,
             cut_index: s4a.events.len(),
-            executed_cut_indices: Some((1..=s4a.events.len()).collect()),
+            executed_cut_indices: None,
+            executed_cuts: None,
             acknowledged_ops: pa.clone(),
             independent_client_log: Some(l4a.clone()),
             reader_report: Some(r4a.clone()),
@@ -2610,7 +2711,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             cut_image_bytes: &c4b,
             stream: &s4b,
             cut_index: s4b.events.len(),
-            executed_cut_indices: Some((1..=s4b.events.len()).collect()),
+            executed_cut_indices: None,
+            executed_cuts: None,
             acknowledged_ops: pa.clone(),
             independent_client_log: Some(l4b.clone()),
             reader_report: Some(r4b.clone()),
@@ -2636,7 +2738,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             cut_image_bytes: &c4b,
             stream: &s4b,
             cut_index: s4b.events.len(),
-            executed_cut_indices: Some((1..=s4b.events.len()).collect()),
+            executed_cut_indices: None,
+            executed_cuts: None,
             acknowledged_ops: pb.clone(),
             independent_client_log: Some(l4b.clone()),
             reader_report: Some(r4b.clone()),
@@ -2660,7 +2763,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
             cut_image_bytes: &c4a,
             stream: &s4a,
             cut_index: s4a.events.len(),
-            executed_cut_indices: Some((1..=s4a.events.len()).collect()),
+            executed_cut_indices: None,
+            executed_cuts: None,
             acknowledged_ops: pb.clone(),
             independent_client_log: Some(l4a.clone()),
             reader_report: Some(r4a.clone()),
@@ -2762,7 +2866,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         cut_image_bytes: &early_bytes,
         stream: &st_ow,
         cut_index: cut_after_op1,
-        executed_cut_indices: Some((1..=st_ow.events.len()).collect()),
+        executed_cut_indices: None,
+        executed_cuts: None,
         acknowledged_ops: vec![c1.clone()],
         independent_client_log: Some(log_ow.clone()),
         reader_report: Some(early_reader.clone()),
@@ -2814,7 +2919,8 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
         cut_image_bytes: &final_ow,
         stream: &st_ow,
         cut_index: st_ow.events.len(),
-        executed_cut_indices: Some((1..=st_ow.events.len()).collect()),
+        executed_cut_indices: None,
+        executed_cuts: None,
         acknowledged_ops: vec![c1.clone(), c2.clone(), c3.clone(), c4.clone()],
         independent_client_log: Some(log_ow),
         reader_report: Some(final_ow_reader),

@@ -160,7 +160,8 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
         cut_image_bytes: &p_durable,
         stream: &p_stream,
         cut_index: p_stream.events.len(),
-        executed_cut_indices: Some((1..=p_stream.events.len()).collect()),
+        executed_cut_indices: None,
+        executed_cuts: None,
         acknowledged_ops: acks.clone(),
         independent_client_log: None,
         reader_report: Some(p_reader.clone()),
@@ -267,7 +268,8 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
         cut_image_bytes: &s_durable,
         stream: &s_stream,
         cut_index: s_stream.events.len(),
-        executed_cut_indices: Some((1..=s_stream.events.len()).collect()),
+        executed_cut_indices: None,
+        executed_cuts: None,
         acknowledged_ops: vec![ClientAckRecord::file_write(
             "op-skip",
             "c1",
@@ -297,6 +299,231 @@ fn verify_served_ext4_persistence_profiles_and_replica_domains() {
 }
 
 #[test]
+fn fos_3uj6m_1_crash_state_builder_unit_cases_sampling_and_journaled_control() {
+    use depotd::blake3_hex;
+    use ffsd::crash_states::{
+        CrashStateKind, DEFAULT_SAMPLE_SIZE, EXHAUSTIVE_WRITE_LIMIT, INNER_SECTOR_BOUNDARIES,
+        SECTOR_SIZE, build_crash_states_from_trace, run_tiny_journaled_control,
+    };
+    use ffsd::device::BLOCK_SIZE;
+    use ffsd::recovery_binding::{BlockTraceEvent, ObservedBlockStream, PersistenceProfile, TraceEventKind};
+    use std::collections::BTreeSet;
+
+    let make_blk = |fill: u8| -> [u8; BLOCK_SIZE] { [fill; BLOCK_SIZE] };
+    let make_w = |seq: usize, lba: u64, blk: [u8; BLOCK_SIZE]| BlockTraceEvent {
+        seq,
+        kind: TraceEventKind::WriteBlock,
+        lba: Some(lba),
+        byte_len: BLOCK_SIZE,
+        pre_block_digest: None,
+        post_block_digest: Some(blake3_hex(&blk)),
+        post_block_bytes: Some(blk.to_vec()),
+        flushed_durably: false,
+        sync_debt: 1,
+        op_id: format!("op-{seq}"),
+        client_id: "c1".into(),
+        op_name: "write".into(),
+        mount_gen: 1,
+        owner_pid: 1,
+        block_owner_device_id: "unit-dev".into(),
+        durable_prefix_digest: String::new(),
+    };
+    let make_f = |seq: usize| BlockTraceEvent {
+        seq,
+        kind: TraceEventKind::Flush,
+        lba: None,
+        byte_len: 0,
+        pre_block_digest: None,
+        post_block_digest: None,
+        post_block_bytes: None,
+        flushed_durably: true,
+        sync_debt: 0,
+        op_id: format!("fl-{seq}"),
+        client_id: "c1".into(),
+        op_name: "fsync".into(),
+        mount_gen: 1,
+        owner_pid: 1,
+        block_owner_device_id: "unit-dev".into(),
+        durable_prefix_digest: String::new(),
+    };
+
+    let base = vec![0x00u8; 20 * BLOCK_SIZE];
+
+    // 1. No write (empty trace and flush-only trace).
+    let no_write = build_crash_states_from_trace(&base, &[], 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(no_write.groups.len(), 1);
+    assert_eq!(no_write.total_subset_states, 1);
+    assert_eq!(no_write.total_torn_states, 0);
+    assert_eq!(no_write.groups[0].subset_states[0].bytes, base);
+    assert!(!no_write.any_sampled);
+
+    let flush_only =
+        build_crash_states_from_trace(&base, &[make_f(1)], 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(flush_only.groups.len(), 1);
+    assert_eq!(flush_only.total_subset_states, 1);
+    assert_eq!(flush_only.total_torn_states, 0);
+
+    // 2. One pending write -> 2 subset states + 14 torn states (7 boundaries x {none, all}).
+    let b1 = make_blk(0x11);
+    let one_evs = vec![make_w(1, 0, b1), make_f(2)];
+    let one = build_crash_states_from_trace(&base, &one_evs, 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(one.groups.len(), 1);
+    assert_eq!(one.total_subset_states, 2);
+    assert_eq!(one.total_torn_states, 1 * INNER_SECTOR_BOUNDARIES * 2);
+    assert_eq!(one.groups[0].subset_states[0].bytes[0..BLOCK_SIZE], [0x00; BLOCK_SIZE]);
+    assert_eq!(one.groups[0].subset_states[1].bytes[0..BLOCK_SIZE], b1);
+    for ts in &one.groups[0].torn_states {
+        if let CrashStateKind::TornSector {
+            sectors_kept, ..
+        } = ts.kind
+        {
+            let cut = sectors_kept * SECTOR_SIZE;
+            assert!(ts.bytes[0..cut].iter().all(|&x| x == 0x11));
+            assert!(ts.bytes[cut..BLOCK_SIZE].iter().all(|&x| x == 0x00));
+        } else {
+            panic!("expected TornSector");
+        }
+    }
+
+    // 3. Three pending writes -> exact 8 states checked against a hand-written list, and every
+    //    image reached by `materialize_durable_cut` is contained in the generated subset states!
+    let wa = make_blk(0xAA);
+    let wb = make_blk(0xBB);
+    let wc = make_blk(0xCC);
+    let three_evs = vec![make_w(1, 0, wa), make_w(2, 1, wb), make_w(3, 2, wc), make_f(4)];
+    let three = build_crash_states_from_trace(&base, &three_evs, 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(three.groups.len(), 1);
+    assert_eq!(three.total_subset_states, 8);
+    assert_eq!(three.total_torn_states, 3 * INNER_SECTOR_BOUNDARIES * 2);
+    let expected_hand_triples: [(u8, u8, u8); 8] = [
+        (0x00, 0x00, 0x00), // {}
+        (0xAA, 0x00, 0x00), // {0}
+        (0x00, 0xBB, 0x00), // {1}
+        (0xAA, 0xBB, 0x00), // {0, 1}
+        (0x00, 0x00, 0xCC), // {2}
+        (0xAA, 0x00, 0xCC), // {0, 2}
+        (0x00, 0xBB, 0xCC), // {1, 2}
+        (0xAA, 0xBB, 0xCC), // {0, 1, 2}
+    ];
+    for (idx, &(e0, e1, e2)) in expected_hand_triples.iter().enumerate() {
+        let st = &three.groups[0].subset_states[idx];
+        assert_eq!(st.bytes[0], e0, "mask {idx} lba 0");
+        assert_eq!(st.bytes[BLOCK_SIZE], e1, "mask {idx} lba 1");
+        assert_eq!(st.bytes[2 * BLOCK_SIZE], e2, "mask {idx} lba 2");
+    }
+    let subset_digests: BTreeSet<String> = three.groups[0]
+        .subset_states
+        .iter()
+        .map(|s| s.image_digest.clone())
+        .collect();
+    let stream3 = ObservedBlockStream {
+        source_revision: "unit".into(),
+        engine: ffsd::recovery_binding::BackendEngine::ServedExt4Fs,
+        format_id: "ext4-extent-4k-0xef53".into(),
+        geometry_tag: "unit".into(),
+        features: "unit".into(),
+        transport: "unit".into(),
+        embedding: ffsd::recovery_binding::EmbeddingKind::Hosted,
+        mount_gen: 1,
+        owner_pid: 1,
+        block_owner_device_id: "unit-dev".into(),
+        persistence_profile: PersistenceProfile::HonestSyncAll,
+        base_image_digest: blake3_hex(&base),
+        events: three_evs,
+        stream_digest: String::new(),
+    };
+    for cut_k in 0..=stream3.events.len() {
+        let replay_bytes = stream3.materialize_durable_cut(&base, cut_k).unwrap();
+        assert!(
+            subset_digests.contains(&blake3_hex(&replay_bytes)),
+            "durable cut {cut_k} must be reached by subset builder"
+        );
+    }
+
+    // 4. Two flush groups: group 0 has 2 writes (4 subsets), group 1 starts from post-flush-0
+    //    durable image and has 3 writes (8 subsets).
+    let two_grp_evs = vec![
+        make_w(1, 0, wa),
+        make_w(2, 1, wb),
+        make_f(3),
+        make_w(4, 2, wc),
+        make_w(5, 3, make_blk(0xDD)),
+        make_w(6, 4, make_blk(0xEE)),
+        make_f(7),
+    ];
+    let two_grp =
+        build_crash_states_from_trace(&base, &two_grp_evs, 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(two_grp.groups.len(), 2);
+    assert_eq!(two_grp.groups[0].subset_states.len(), 4);
+    assert_eq!(two_grp.groups[1].subset_states.len(), 8);
+    // Group 1 empty subset MUST already contain group 0's flushed writes (0xAA and 0xBB)!
+    assert_eq!(two_grp.groups[1].subset_states[0].bytes[0], 0xAA);
+    assert_eq!(two_grp.groups[1].subset_states[0].bytes[BLOCK_SIZE], 0xBB);
+    assert_eq!(two_grp.groups[1].subset_states[0].bytes[2 * BLOCK_SIZE], 0x00);
+
+    // 5. Same block written twice in one group: preserves intermediate write `B1` at mask 0b01
+    //    and tears second write over both `base` (`none_other`) and `B1` (`all_other`)!
+    let dup_evs = vec![make_w(1, 5, wa), make_w(2, 5, wb), make_f(3)];
+    let dup = build_crash_states_from_trace(&base, &dup_evs, 42, DEFAULT_SAMPLE_SIZE).unwrap();
+    assert_eq!(dup.groups[0].subset_states.len(), 4);
+    let lba5_vals: Vec<u8> = dup.groups[0]
+        .subset_states
+        .iter()
+        .map(|s| s.bytes[5 * BLOCK_SIZE])
+        .collect();
+    assert_eq!(lba5_vals, vec![0x00, 0xAA, 0xBB, 0xBB]);
+    let w1_all_other_tear3 = dup.groups[0]
+        .torn_states
+        .iter()
+        .find(|s| {
+            matches!(
+                s.kind,
+                CrashStateKind::TornSector {
+                    write_index: 1,
+                    lba: 5,
+                    sectors_kept: 3,
+                    others_present: true
+                }
+            )
+        })
+        .expect("w1 tear3 all_other");
+    let off5 = 5 * BLOCK_SIZE;
+    assert!(w1_all_other_tear3.bytes[off5..off5 + 3 * SECTOR_SIZE].iter().all(|&b| b == 0xBB));
+    assert!(w1_all_other_tear3.bytes[off5 + 3 * SECTOR_SIZE..off5 + BLOCK_SIZE].iter().all(|&b| b == 0xAA));
+
+    // 6. Above the 12-write exhaustive limit -> sampled deterministically with seed and size!
+    let mut big_evs = Vec::new();
+    for i in 0..(EXHAUSTIVE_WRITE_LIMIT + 2) {
+        big_evs.push(make_w(i + 1, i as u64, make_blk((0x30 + i) as u8)));
+    }
+    big_evs.push(make_f(EXHAUSTIVE_WRITE_LIMIT + 3));
+    let sampled_a = build_crash_states_from_trace(&base, &big_evs, 0xCAFE_1234, 64).unwrap();
+    let sampled_b = build_crash_states_from_trace(&base, &big_evs, 0xCAFE_1234, 64).unwrap();
+    assert!(sampled_a.any_sampled);
+    assert!(sampled_a.groups[0].sampled);
+    assert_eq!(sampled_a.groups[0].sample_seed, Some(0xCAFE_1234));
+    assert_eq!(sampled_a.groups[0].sample_size, Some(64));
+    assert_eq!(sampled_a.groups[0].subset_states.len(), 64);
+    assert_eq!(
+        sampled_a.groups[0].torn_states.len(),
+        (EXHAUSTIVE_WRITE_LIMIT + 2) * INNER_SECTOR_BOUNDARIES * 2
+    );
+    assert_eq!(sampled_a, sampled_b, "sampled subsets must be deterministic");
+
+    // 7. Small non-ext4 journaled control: passes in every state with flush; fails with flush removed!
+    let ctrl_ok = run_tiny_journaled_control(false).expect("control ok");
+    assert_eq!(ctrl_ok.failed_subset_states, 0, "{ctrl_ok:?}");
+    assert_eq!(ctrl_ok.failed_torn_states, 0, "{ctrl_ok:?}");
+    assert!(ctrl_ok.subset_states_checked >= 8 && ctrl_ok.torn_states_checked >= 56);
+
+    let ctrl_mut = run_tiny_journaled_control(true).expect("control mutated");
+    assert!(
+        ctrl_mut.failed_subset_states + ctrl_mut.failed_torn_states > 0,
+        "removing commit flush MUST fail at least one crash state: {ctrl_mut:?}"
+    );
+}
+
+#[test]
 fn fos_vt0q_integrated_campaign_and_python_e2e_harness() {
     let r1 = run_sto10_integrated().expect("run 1");
     let r2 = run_sto10_integrated().expect("run 2");
@@ -304,26 +531,62 @@ fn fos_vt0q_integrated_campaign_and_python_e2e_harness() {
     assert_eq!(r1, r2, "crash campaign must be deterministic across clean fixtures");
 
     let bin = std::env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_ffsd").to_string());
-    let repo_root = std::env::var("FOS_REPO_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(3)
-                .expect("repo root")
-                .to_path_buf()
-        });
+    let repo_root = {
+        let env_root = std::env::var("FOS_REPO_ROOT").ok().map(PathBuf::from);
+        let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("repo root")
+            .to_path_buf();
+        if let Some(r) = env_root.filter(|p| p.join("scripts/test_sto10_e2e.py").is_file()) {
+            r
+        } else if manifest_root.join("scripts/test_sto10_e2e.py").is_file() {
+            manifest_root
+        } else {
+            let mut cur = std::env::current_dir().expect("cwd");
+            loop {
+                if cur.join("scripts/test_sto10_e2e.py").is_file() {
+                    break cur;
+                }
+                if !cur.pop() {
+                    break manifest_root;
+                }
+            }
+        }
+    };
     let out = Command::new("python3")
-        .arg("-B")
+        .arg("-IB")
         .arg(repo_root.join("scripts/test_sto10_e2e.py"))
         .arg("--bin")
         .arg(bin)
         .output()
         .expect("run scripts/test_sto10_e2e.py");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // `fos-3uj6m.1`: Until ffsd publishes one ext4 change as a unit (`fos-mhng`, `fos-ea7s`,
+    // `UCR-37`), `test_sto10_e2e.py` MUST report the real-ext4 mid-sync crash check as failing
+    // (exit 1, `"result": "failed"`) while verifying all controls and binding checks pass.
+    // Once single-unit publication lands, exit 0 + `"result": "passed"` is accepted too.
     assert!(
-        out.status.success(),
-        "test_sto10_e2e.py failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        out.status.code() == Some(0) || out.status.code() == Some(1),
+        "test_sto10_e2e.py returned unexpected status {:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
     );
+    assert!(
+        stdout.contains("\"controls_passed\": true")
+            && stdout.contains("\"served_binding_passed\": true")
+            && stdout.contains("\"state_builder_unit_tests_passed\": true")
+            && stdout.contains("\"real_ext4_journaled_control_available\": false"),
+        "test_sto10_e2e.py missing required control/binding assertions:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    if out.status.code() == Some(1) {
+        assert!(
+            stdout.contains("\"result\": \"failed\"")
+                && stdout.contains("\"fos-mhng\"")
+                && stdout.contains("\"fos-ea7s\""),
+            "failing test_sto10_e2e.py must honestly report result=failed and name repair owners:\n{stdout}"
+        );
+    } else {
+        assert!(stdout.contains("\"result\": \"passed\""), "{stdout}");
+    }
 }

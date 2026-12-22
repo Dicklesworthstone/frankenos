@@ -1027,6 +1027,19 @@ pub struct ReplicaEvidence {
     pub structural_valid: bool,
 }
 
+/// Per-cut recovery evidence required for `served_campaign_credit` (`fos-3uj6m.1`).
+/// Every executed cut `1..=N` MUST carry its own materialized image digest and independent
+/// reader result; a bare list of cut numbers cannot earn campaign credit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedCutEvidence {
+    pub cut_index: usize,
+    pub image_digest: String,
+    pub reader_kind: ReaderKind,
+    pub reader_tool: String,
+    pub status: CheckStatus,
+    pub structural_valid: bool,
+}
+
 /// Complete evidence bundle submitted to [`evaluate_recovery_evidence`].
 #[derive(Clone, Debug)]
 pub struct RecoveryEvidenceBundle<'a> {
@@ -1045,8 +1058,12 @@ pub struct RecoveryEvidenceBundle<'a> {
     pub cut_image_bytes: &'a [u8],
     pub stream: &'a ObservedBlockStream,
     pub cut_index: usize,
-    /// Optional executed cut sequence for campaign coverage verification (`1..=N` bijection).
+    /// Legacy bare cut index list. Claiming cuts here without matching per-cut image digests
+    /// and independent reader results in [`Self::executed_cuts`] is refused (`UnprovenCutClaim`).
     pub executed_cut_indices: Option<Vec<usize>>,
+    /// Per-cut materialized image digest and independent reader evidence required for
+    /// `served_campaign_credit` (`1..=N` bijection, `fos-3uj6m.1`).
+    pub executed_cuts: Option<Vec<ExecutedCutEvidence>>,
     pub acknowledged_ops: Vec<ClientAckRecord>,
     /// Optional separately captured independent client call log for full two-view historical
     /// ledger + ordered namespace projection & workload-boundary proof (`fos-0268x` AC #4-#8).
@@ -1111,6 +1128,10 @@ pub enum RejectionReason {
         expected_cuts: usize,
         missing_cuts: Vec<usize>,
         duplicate_cuts: Vec<usize>,
+    },
+    UnprovenCutClaim {
+        claimed_cuts: usize,
+        evidenced_cuts: usize,
     },
     LostAcknowledgedWrite { op_id: String, path: String },
     SkippedFlushDebtOutstanding { sync_debt: usize },
@@ -1215,17 +1236,37 @@ pub fn compute_evidence_receipt_digest_v2(bundle: &RecoveryEvidenceBundle<'_>) -
         .collect();
     ack_tuples.sort();
     let acks_part = ack_tuples.join(";");
-    let cuts_part = match &bundle.executed_cut_indices {
-        Some(cs) => {
+    let cuts_part = match (&bundle.executed_cuts, &bundle.executed_cut_indices) {
+        (Some(evs), _) => {
+            let mut rows: Vec<String> = evs
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        e.cut_index,
+                        e.image_digest,
+                        e.reader_kind.as_str(),
+                        e.status.as_str(),
+                        e.structural_valid
+                    )
+                })
+                .collect();
+            rows.sort();
+            format!("evidenced:{}", rows.join(","))
+        }
+        (None, Some(cs)) => {
             let mut sorted = cs.clone();
             sorted.sort_unstable();
-            sorted
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
+            format!(
+                "unproven:{}",
+                sorted
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
         }
-        None => "none".to_owned(),
+        (None, None) => "none".to_owned(),
     };
     blake3_hex(
         format!(
@@ -1812,12 +1853,17 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
                     ),
                 });
             }
-            if let Some(ref cuts) = bundle.executed_cut_indices
-                && cuts.len() > MAX_OFFLINE_PREFIXES
+            let declared_prefix_count = bundle
+                .executed_cuts
+                .as_ref()
+                .map(Vec::len)
+                .or_else(|| bundle.executed_cut_indices.as_ref().map(Vec::len));
+            if let Some(cuts_len) = declared_prefix_count
+                && cuts_len > MAX_OFFLINE_PREFIXES
             {
                 cap_exceeded_dnr = true;
                 rejections.push(RejectionReason::ResourceCapExceeded {
-                    detail: format!("prefixes {} > max {}", cuts.len(), MAX_OFFLINE_PREFIXES),
+                    detail: format!("prefixes {} > max {}", cuts_len, MAX_OFFLINE_PREFIXES),
                 });
             }
         }
@@ -2221,32 +2267,103 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
         }
     }
 
-    // 6. Verify exhaustive cut coverage against the ACTUAL observed event denominator (NEVER 65!),
-    //    rejecting any omitted cut even when compensated by a duplicate cut index!
+    // 6. Verify exhaustive cut coverage against the ACTUAL observed event denominator (NEVER 65!)
+    //    using per-cut materialized image digests and independent reader results (`fos-3uj6m.1`).
+    //    Bare cut index ranges without per-cut evidence are refused (`UnprovenCutClaim`).
     let mut campaign_cuts_complete = false;
-    if let Some(ref cuts) = bundle.executed_cut_indices {
-        if total_events == 0 {
-            // Already recorded ZeroObservedEvents.
-        } else {
-            let mut seen = BTreeSet::new();
-            let mut dupes = Vec::new();
-            for &c in cuts {
-                if c == 0 || c > total_events || !seen.insert(c) {
-                    dupes.push(c);
+    let mut cut_reader_missing_dnr = false;
+    if total_events > 0 {
+        match (&bundle.executed_cuts, &bundle.executed_cut_indices) {
+            (None, Some(indices)) if !indices.is_empty() => {
+                rejections.push(RejectionReason::UnprovenCutClaim {
+                    claimed_cuts: indices.len(),
+                    evidenced_cuts: 0,
+                });
+            }
+            (Some(cut_evidences), maybe_indices) => {
+                if let Some(indices) = maybe_indices
+                    && indices.len() != cut_evidences.len()
+                {
+                    rejections.push(RejectionReason::UnprovenCutClaim {
+                        claimed_cuts: indices.len(),
+                        evidenced_cuts: cut_evidences.len(),
+                    });
+                }
+                let mut seen = BTreeSet::new();
+                let mut dupes = Vec::new();
+                let mut all_evidences_ok = true;
+                for ev in cut_evidences {
+                    let c = ev.cut_index;
+                    if c == 0 || c > total_events || !seen.insert(c) {
+                        dupes.push(c);
+                        all_evidences_ok = false;
+                        continue;
+                    }
+                    if !ev.reader_kind.is_independent() {
+                        all_evidences_ok = false;
+                        rejections.push(RejectionReason::ProducerDecoderNotIndependent {
+                            reader_tool: ev.reader_tool.clone(),
+                        });
+                        continue;
+                    }
+                    if ev.status == CheckStatus::DidNotRun {
+                        all_evidences_ok = false;
+                        cut_reader_missing_dnr = true;
+                        rejections.push(RejectionReason::MissingIndependentReader {
+                            detail: format!("cut {c}: {} did not run", ev.reader_tool),
+                        });
+                        continue;
+                    }
+                    if ev.status != CheckStatus::Passed || !ev.structural_valid {
+                        all_evidences_ok = false;
+                        rejections.push(RejectionReason::ReaderStructuralFailure {
+                            detail: format!(
+                                "cut {c}: independent reader reported invalid structure"
+                            ),
+                        });
+                        continue;
+                    }
+                    match bundle
+                        .stream
+                        .materialize_durable_cut(bundle.base_image_bytes, c)
+                    {
+                        Ok(expected_bytes) => {
+                            let expected_digest = blake3_hex(&expected_bytes);
+                            if ev.image_digest != expected_digest {
+                                all_evidences_ok = false;
+                                rejections.push(RejectionReason::ReaderImageDigestMismatch {
+                                    expected: expected_digest,
+                                    observed: ev.image_digest.clone(),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            all_evidences_ok = false;
+                            rejections.push(RejectionReason::DurablePrefixMismatch {
+                                expected: format!("valid_materialization_cut_{c}"),
+                                observed: "stream_replay_error".to_owned(),
+                            });
+                        }
+                    }
+                }
+                let missing: Vec<usize> = (1..=total_events)
+                    .filter(|c| !seen.contains(c))
+                    .collect();
+                if !missing.is_empty() || !dupes.is_empty() {
+                    rejections.push(RejectionReason::MissingOrDuplicateCut {
+                        expected_cuts: total_events,
+                        missing_cuts: missing,
+                        duplicate_cuts: dupes,
+                    });
+                } else if all_evidences_ok
+                    && maybe_indices
+                        .as_ref()
+                        .is_none_or(|idx| idx.len() == cut_evidences.len())
+                {
+                    campaign_cuts_complete = true;
                 }
             }
-            let missing: Vec<usize> = (1..=total_events)
-                .filter(|c| !seen.contains(c))
-                .collect();
-            if !missing.is_empty() || !dupes.is_empty() {
-                rejections.push(RejectionReason::MissingOrDuplicateCut {
-                    expected_cuts: total_events,
-                    missing_cuts: missing,
-                    duplicate_cuts: dupes,
-                });
-            } else {
-                campaign_cuts_complete = true;
-            }
+            _ => {}
         }
     }
 
@@ -2457,6 +2574,7 @@ pub fn evaluate_recovery_evidence(bundle: &RecoveryEvidenceBundle<'_>) -> Recove
         CheckStatus::Failed
     } else if total_events == 0
         || reader_missing_did_not_run
+        || cut_reader_missing_dnr
         || boundary_incomplete_dnr
         || cap_exceeded_dnr
     {
