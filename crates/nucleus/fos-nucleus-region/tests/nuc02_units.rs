@@ -983,3 +983,136 @@ fn fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence() {
     assert_eq!(rt.accounts()[c2].cleanup, CleanupState::Expired);
     assert_eq!(rt.accounts()[c2].cpu_protected, r2_reserve);
 }
+
+#[test]
+fn fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases() {
+    use fos_frame_sync::{PAGE_SIZE, PAGE_SIZE_4K, PAGE_SIZE_16K};
+    use fos_nucleus_object::Rights;
+    use fos_nucleus_region::containment::{ContainmentError, ContainmentRuntime};
+    use fos_nucleus_region::graft_tier0::{PagePerm, ProcessPersona, UserAddressSpace};
+    use fos_nucleus_region::hybrid_rtm::HybridRuntime;
+    use fos_nucleus_region::virtqueue_guard::{
+        GuardError, MsixWindow, VIRTIO_F_VERSION_1, VirtioDeviceClass, VirtqueueGuard,
+    };
+
+    let mut b = AllocBudget::unlimited();
+
+    // 1. Backend PAGE_SIZE tracks the selected compile-time granule feature (`4096` vs `16384`).
+    let expected_default = if cfg!(feature = "page-16k") {
+        PAGE_SIZE_16K
+    } else {
+        PAGE_SIZE_4K
+    };
+    assert_eq!(PAGE_SIZE, expected_default);
+
+    // 2. ContainmentRuntime charges held memory and computes arena overlap using the active
+    //    page size (`4 KiB` AND `16 KiB`) — never a hardcoded 4096 literal!
+    //    Under `lab-seed-4096-charge` at 16 KiB, this assertion AND `verify_invariants()` MUST FAIL!
+    let mut ct_default = ContainmentRuntime::new(128);
+    assert_eq!(ct_default.page_size(), expected_default);
+    let inst_def = ct_default
+        .create_instance(1, 1, 0x1000_0000, 4, 1000, &mut b)
+        .unwrap();
+    ct_default.acquire_hold(inst_def, 1, 6, true, &mut b).unwrap();
+    assert_eq!(
+        ct_default.instance(inst_def).unwrap().heap_bytes_allocated,
+        6 * expected_default,
+        "ContainmentRuntime::new charged wrong bytes for active page_size={expected_default}"
+    );
+    ct_default.verify_invariants().unwrap();
+
+    // Explicit dual-granule check (4 KiB AND 16 KiB side by side):
+    for granule in [PAGE_SIZE_4K, PAGE_SIZE_16K] {
+        let mut ct = ContainmentRuntime::with_page_size(128, granule);
+        let a = ct
+            .create_instance(1, 1, 0x2000_0000, 4, 1000, &mut b)
+            .unwrap();
+        // Arena A spans `[0x2000_0000, 0x2000_0000 + 4 * granule)`:
+        // placing Arena B at `0x2000_0000 + 4 * PAGE_SIZE_4K` is disjoint at 4 KiB,
+        // BUT overlaps Arena A at 16 KiB (`0x2000_4000 < 0x2001_0000`)!
+        let b_res = ct.create_instance(2, 2, 0x2000_0000 + 4 * PAGE_SIZE_4K, 2, 1000, &mut b);
+        if granule == PAGE_SIZE_16K {
+            assert_eq!(b_res, Err(ContainmentError::CrossArenaAccessDenied));
+        } else {
+            assert!(b_res.is_ok());
+        }
+        ct.acquire_hold(a, 10, 5, true, &mut b).unwrap();
+        assert_eq!(
+            ct.instance(a).unwrap().heap_bytes_allocated,
+            5 * granule,
+            "ContainmentRuntime::with_page_size({granule}) charged wrong bytes"
+        );
+        ct.verify_invariants().unwrap();
+    }
+
+    // 3. VirtqueueGuard enforces active page granule for PFN->PA and MSI-X alias checks:
+    //    MSI-X table at `0xFEB0_2000` (len 4 KiB) lies in 16 KiB frame `0xFEB0_0000..0xFEB0_4000`,
+    //    so PFN `0xFEB0_0000 / 16384` MUST be refused at 16 KiB while disjoint at 4 KiB!
+    let msix = MsixWindow {
+        table_pa: 0xFEB0_2000,
+        table_len: PAGE_SIZE_4K,
+        pba_pa: 0xFEB0_3000,
+        pba_len: PAGE_SIZE_4K,
+    };
+    let rw = Rights::READ.union(Rights::WRITE);
+    let mut vg4 = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        msix,
+        1,
+    )
+    .unwrap()
+    .with_page_size(PAGE_SIZE_4K)
+    .unwrap();
+    assert!(
+        vg4.register_buffer(1, 0xFEB0_0000 / PAGE_SIZE_4K, PAGE_SIZE_4K, rw, false, false, &mut b)
+            .is_ok()
+    );
+    let mut vg16 = VirtqueueGuard::negotiate(
+        VirtioDeviceClass::Block,
+        false,
+        VIRTIO_F_VERSION_1,
+        true,
+        false,
+        msix,
+        1,
+    )
+    .unwrap()
+    .with_page_size(PAGE_SIZE_16K)
+    .unwrap();
+    assert_eq!(
+        vg16.register_buffer(
+            1,
+            0xFEB0_0000 / PAGE_SIZE_16K,
+            PAGE_SIZE_4K,
+            rw,
+            false,
+            false,
+            &mut b
+        ),
+        Err(GuardError::MsixAliasOrWriteDenied)
+    );
+
+    // 4. HybridRuntime advances per-thread TLS TP by active page size (4 KiB vs 16 KiB).
+    let mut hyb16 = HybridRuntime::with_page_size(PAGE_SIZE_16K);
+    let w1 = hyb16
+        .spawn_worker(1, 1, ProcessPersona::Hybrid, 0xAA, &mut b)
+        .unwrap();
+    let w2 = hyb16
+        .spawn_worker(2, 1, ProcessPersona::Hybrid, 0xBB, &mut b)
+        .unwrap();
+    assert_eq!(w2.tls_tp - w1.tls_tp, PAGE_SIZE_16K);
+
+    // 5. UserAddressSpace honors 16 KiB alignment and rejects 4 KiB-only unaligned VAs at 16 KiB.
+    let mut uas16 = UserAddressSpace::with_page_size(PAGE_SIZE_16K);
+    let rw_perm = PagePerm {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    assert!(uas16.map_page(0x0040_1000, rw_perm, &mut b).is_err());
+    assert!(uas16.map_page(0x0040_4000, rw_perm, &mut b).is_ok());
+}

@@ -164,6 +164,7 @@ pub const fn check_component_lint(profile: ComponentLintProfile) -> Result<(), C
 
 /// `NUC.16 G1` Component Fault Containment & Arena Isolation Runtime (`FOS-INV-48`).
 pub struct ContainmentRuntime {
+    page_size: u64,
     baseline_free_frames: u64,
     current_free_frames: u64,
     next_hold_id: u64,
@@ -178,7 +179,19 @@ pub struct ContainmentRuntime {
 
 impl ContainmentRuntime {
     pub fn new(total_frames: u64) -> Self {
+        Self::with_page_size(total_frames, fos_frame_sync::PAGE_SIZE)
+    }
+
+    pub fn with_page_size(total_frames: u64, page_size: u64) -> Self {
+        let page_size = if page_size == fos_frame_sync::PAGE_SIZE_4K
+            || page_size == fos_frame_sync::PAGE_SIZE_16K
+        {
+            page_size
+        } else {
+            fos_frame_sync::PAGE_SIZE
+        };
         Self {
+            page_size,
             baseline_free_frames: total_frames,
             current_free_frames: total_frames,
             next_hold_id: 1,
@@ -190,6 +203,10 @@ impl ContainmentRuntime {
             core_state_version: 1,
             core_state_dirty: false,
         }
+    }
+
+    pub const fn page_size(&self) -> u64 {
+        self.page_size
     }
 
     pub const fn current_free_frames(&self) -> u64 {
@@ -253,7 +270,7 @@ impl ContainmentRuntime {
         {
             return Err(ContainmentError::DuplicateProtectionKey);
         }
-        let Some(arena_bytes) = arena_pages.checked_mul(4096) else {
+        let Some(arena_bytes) = arena_pages.checked_mul(self.page_size) else {
             return Err(ContainmentError::CrossArenaAccessDenied);
         };
         let Some(arena_end) = arena_base.checked_add(arena_bytes) else {
@@ -263,7 +280,7 @@ impl ContainmentRuntime {
             if inst.state != InstanceState::Active {
                 return false;
             }
-            let Some(other_bytes) = inst.arena_pages.checked_mul(4096) else {
+            let Some(other_bytes) = inst.arena_pages.checked_mul(self.page_size) else {
                 return true;
             };
             let Some(other_end) = inst.arena_base.checked_add(other_bytes) else {
@@ -353,8 +370,12 @@ impl ContainmentRuntime {
         if self.current_free_frames < pages {
             return Err(ContainmentError::OutOfMemory);
         }
+        #[cfg(feature = "lab-seed-4096-charge")]
+        let charge_unit = fos_frame_sync::PAGE_SIZE_4K;
+        #[cfg(not(feature = "lab-seed-4096-charge"))]
+        let charge_unit = self.page_size;
         let hold_bytes = pages
-            .checked_mul(4096)
+            .checked_mul(charge_unit)
             .ok_or(ContainmentError::OutOfMemory)?;
         let next_heap = inst
             .heap_bytes_allocated
@@ -707,6 +728,22 @@ impl ContainmentRuntime {
         for inst in self.instances.as_slice() {
             if inst.state == InstanceState::Active {
                 live_frames += inst.arena_pages;
+                let mut held_pages = 0u64;
+                for h in self.holds.as_slice() {
+                    if h.instance == inst.id && h.release_count == 0 {
+                        held_pages = held_pages
+                            .checked_add(h.pages)
+                            .ok_or(ContainmentError::InvariantViolation("held page overflow"))?;
+                    }
+                }
+                let expected_bytes = held_pages
+                    .checked_mul(self.page_size)
+                    .ok_or(ContainmentError::InvariantViolation("held byte overflow"))?;
+                if inst.heap_bytes_allocated != expected_bytes {
+                    return Err(ContainmentError::InvariantViolation(
+                        "instance heap byte charge diverged from active page size (Plan §6.9)",
+                    ));
+                }
             } else {
                 if inst.arena_pages != 0 || inst.heap_bytes_allocated != 0 {
                     return Err(ContainmentError::InvariantViolation(

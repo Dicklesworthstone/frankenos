@@ -6,6 +6,11 @@
 
 pub const GRANULE_4K: u64 = 4096;
 pub const GRANULE_16K: u64 = 16384;
+/// Backend-selected architectural page size (Plan §6.9, DEC-28).
+#[cfg(feature = "page-16k")]
+pub const PAGE_SIZE: u64 = GRANULE_16K;
+#[cfg(not(feature = "page-16k"))]
+pub const PAGE_SIZE: u64 = GRANULE_4K;
 
 /// Size classes for 4 KiB pages (§9.11, `docs/spec/memory.md`).
 pub const SLAB_CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];

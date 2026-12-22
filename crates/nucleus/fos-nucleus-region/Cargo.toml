@@ -12,6 +12,13 @@ fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-nucleus-collections = { path = "../fos-nucleus-collections" }
 fos-nucleus-object = { path = "../fos-nucleus-object" }
 
+[features]
+default = []
+page-16k = ["fos-frame-sync/page-16k"]
+# Test-only negative control (fos-gmu0o.13): seeds a hardcoded 4 KiB page multiplier
+# in ContainmentRuntime memory charging so the 16 KiB Nucleus suite proves it fails.
+lab-seed-4096-charge = []
+
 [lints.rust]
 unsafe_code = "forbid"
 

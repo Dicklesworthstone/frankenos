@@ -211,10 +211,13 @@ fn le32(c: &[u8], at: usize) -> Option<u32> {
     ]))
 }
 
+/// Transitional virtio-net PCI device ID (virtio 1.2 §4.1.2.1).
+const PCI_DEVICE_VIRTIO_TRANSITIONAL_NET: u16 = 0x1000;
+
 fn class(device: u16, revision: u8) -> Result<VirtioDeviceClass, PciError> {
     let kind = match device {
         // Transitional IDs name the type indirectly (virtio 1.2 §4.1.2.1).
-        0x1000 => 1,
+        PCI_DEVICE_VIRTIO_TRANSITIONAL_NET => 1,
         0x1001 => 2,
         0x1003 => 3,
         0x1005 => 4,
@@ -444,7 +447,7 @@ pub fn parse(config: &[u8], bars: &[Option<Bar>; 6]) -> Result<Layout, PciError>
 
 /// `[start, end)` of `pa..pa + len` widened to whole pages of `granule`.
 fn span(pa: u64, len: u64, granule: u64) -> Option<(u64, u64)> {
-    if len == 0 || granule < 4096 || !granule.is_power_of_two() {
+    if len == 0 || granule < fos_frame_sync::PAGE_SIZE_4K || !granule.is_power_of_two() {
         return None;
     }
     let start = pa & !(granule - 1);

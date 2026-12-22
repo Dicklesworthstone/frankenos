@@ -7,6 +7,10 @@ edition = "2024"
 license-file = "../../../LICENSE"
 publish = false
 
+[features]
+default = []
+page-16k = []
+
 [lints.rust]
 unsafe_code = "forbid"
 

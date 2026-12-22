@@ -461,6 +461,7 @@ ISOLATED = {
                 "fos_we21_closing_refuses_new_guests_and_keeps_each_way_out",
                 "fos_r8g6_first_settlement_wins_and_an_exit_leak_names_its_custodian",
                 "fos_gmu0o_9_eleven_cancel_kinds_severity_lattice_grace_and_evidence",
+                "fos_gmu0o_13_backend_page_size_4k_and_16k_memory_charging_and_aliases",
             ],
             "nuc14": [
                 "fos_r79h_private_read_in_shared_child_retains_raised_floor_after_child_exit",
@@ -1634,6 +1635,7 @@ CASES = {
         "tests::gov02_tests::gov02_g1_invariants_appendix_c_derivation_seeded_liveness_and_missing_gate_controls",
         "tests::gov02_tests::gov05_g1_script_reachability_and_dispositions_enforces_imports_comments_orphans_and_overdue",
         "tests::gov02_tests::fos_gmu0o_3_1_boot_item_inventory_live_and_seeded_controls",
+        "tests::gov02_tests::fos_gmu0o_13_page_size_literal_lint_live_and_seeded_controls",
     ],
 }
 

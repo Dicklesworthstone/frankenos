@@ -19,7 +19,7 @@ use fos_nucleus_object::Rights;
 
 /// Available-ring flag: the driver polls and wants no interrupt.
 pub const AVAIL_F_NO_INTERRUPT: u16 = 1;
-const PAGE: u64 = 4096;
+const PAGE: u64 = fos_frame_sync::PAGE_SIZE;
 const DESC_BYTES: u64 = 16;
 const USED_ELEM_BYTES: u64 = 8;
 /// Offset of `ring[0]` in both the available and the used ring.
@@ -76,7 +76,8 @@ fn frames(guard: &VirtqueueGuard, queue_id: u16) -> Result<Frames, RingIoError> 
     let q = guard
         .queue(queue_id)
         .ok_or(RingIoError::NoQueue(queue_id))?;
-    let pa = |pfn: u64| pfn.checked_mul(PAGE).ok_or(RingIoError::NoQueue(queue_id));
+    let page = guard.page_size();
+    let pa = |pfn: u64| pfn.checked_mul(page).ok_or(RingIoError::NoQueue(queue_id));
     Ok(Frames {
         desc: pa(q.desc_pfn)?,
         avail: pa(q.avail_pfn)?,
@@ -352,10 +353,11 @@ impl<const N: usize> Session<N> {
         };
         let mut lanes = [unset; N];
         let firsts = (1u64..).step_by(4);
+        let page = guard.page_size();
         for ((lane, &(queue, frames)), first) in lanes.iter_mut().zip(&plan.lanes).zip(firsts) {
             let handles = [first, first + 1, first + 2, first + 3];
             for (handle, pa) in handles.into_iter().zip(frames.all()) {
-                guard.register_buffer(handle, pa / PAGE, PAGE, rw, false, false, &mut budget)?;
+                guard.register_buffer(handle, pa / page, page, rw, false, false, &mut budget)?;
             }
             let [desc, avail, used, buffer] = handles;
             guard.create_guarded_queue(queue, PROBE_QUEUE_SIZE, desc, avail, used, &mut budget)?;
@@ -534,9 +536,11 @@ pub fn harvest_entropy(
 
 /// Bytes in a virtio-blk sector, the unit of `sector` and `capacity`.
 pub const SECTOR: usize = 512;
+/// Fixed single-request virtio-blk bounce-buffer byte cap (fits within every supported page granule).
+const BLK_TRANSFER_CAP_BYTES: usize = 4096;
 /// The most sectors one read request carries: the header and the status byte
 /// share the buffer frame with the data (`fos-zmr0x`).
-const SECTORS_PER_READ: usize = PAGE as usize / SECTOR - 1;
+const SECTORS_PER_READ: usize = BLK_TRANSFER_CAP_BYTES / SECTOR - 1;
 /// Within the buffer frame: the data, then the request header, then the
 /// status byte the device writes.
 const HEADER_AT: u64 = (SECTORS_PER_READ * SECTOR) as u64;
@@ -797,9 +801,9 @@ fn read_sectors_routed(
 
 /// Sectors in one guarded write session: one page.
 const SECTORS_PER_WRITE_SESSION: usize = PAGE as usize / SECTOR;
-/// Sectors in one guarded read session: eight pages. Starting a session costs
-/// more than several requests, so a long read shares one (`fos-zmr0x`).
-pub const SECTORS_PER_READ_SESSION: usize = 8 * PAGE as usize / SECTOR;
+/// Sectors in one guarded read session: eight 4 KiB transfer windows (64 sectors / 32 KiB).
+/// Starting a session costs more than several requests, so a long read shares one (`fos-zmr0x`).
+pub const SECTORS_PER_READ_SESSION: usize = 8 * BLK_TRANSFER_CAP_BYTES / SECTOR;
 
 /// A virtio-blk disk as a `blockd` backend (`fos-g5l9f`: DRV.03 hosted in
 /// STO.01). Each call runs guarded sessions of [`read_sectors`], up to eight

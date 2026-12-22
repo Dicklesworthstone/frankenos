@@ -79,7 +79,7 @@ pub struct RingPageLayout {
 
 impl RingPageLayout {
     pub fn validate(&self) -> Result<(), RingError> {
-        if self.page_size != 4096 && self.page_size != 16384 {
+        if !crate::SUPPORTED_PAGE_SIZES.contains(&self.page_size) {
             return Err(RingError::InvalidPageSize);
         }
         let ro = [self.kernel_header_pfn, self.cqe_ring_pfn];

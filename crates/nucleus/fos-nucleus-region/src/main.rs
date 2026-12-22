@@ -6,8 +6,17 @@ use std::process::ExitCode;
 
 mod nuc02_steps;
 
-use fos_frame_sync::AllocBudget;
+use fos_frame_sync::{AllocBudget, PAGE_SIZE, PAGE_SIZE_4K, PAGE_SIZE_16K};
 use fos_nucleus_object::{HandleValue, ObjectKind, RegionPhase, Rights};
+
+/// Non-page scenario buffer/grant/datagram byte sizes used across CLI lab drills.
+const SCENARIO_CHANNEL_MAX_BYTES: usize = fos_nucleus_region::channel::DEFAULT_MAX_MSG_BYTES;
+const SCENARIO_GRANT_MAX_BYTES: u64 = 4096;
+const SCENARIO_BUF_BYTES: u32 = 4096;
+const SCENARIO_DMA_BYTES: u64 = 4096;
+const SCENARIO_DATAGRAM_BYTES: usize = 4096;
+const SCENARIO_MSIX_REG_LEN: u64 = 0x1000;
+const SCENARIO_ELF_ENTRY_OFF: u64 = PAGE_SIZE_4K;
 use fos_nucleus_region::block_ring::{
     BlockDeviceRuntime, BlockOp, BlockSqe, BlockStatus, IoPriority, SIM_BLOCK_BYTES,
     VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE, VolumeCapability,
@@ -233,7 +242,7 @@ fn cmd_scenario() -> Result<(), String> {
         priority_ceiling: 4,
         deadline: 100,
     };
-    let mut rt = RegionRuntime::with_budget(root_budget, true, 4096, &mut budget)
+    let mut rt = RegionRuntime::with_budget(root_budget, true, PAGE_SIZE as u32, &mut budget)
         .map_err(|e| format!("root init failed: {e:?}"))?;
 
     // Carve child 1 (with user grace = 2 CPU) and sibling 2.
@@ -395,7 +404,7 @@ fn cmd_permit_matrix() -> Result<(), String> {
             priority_ceiling: 8,
             deadline: 100,
         };
-        let mut rt = RegionRuntime::with_budget(root_b, false, 4096, &mut budget)
+        let mut rt = RegionRuntime::with_budget(root_b, false, PAGE_SIZE as u32, &mut budget)
             .map_err(|e| format!("init failed: {e:?}"))?;
         let child_b = Budget {
             cost: 5,
@@ -745,7 +754,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_ep, s_ep) = ipc
-                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             let valid_h = ipc
@@ -887,7 +896,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_ep, s_ep) = ipc
-                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Scenario A: Peer closes before reply commit -> single PEER_CLOSED result, late token fails!
@@ -927,7 +936,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             // Scenario B: Call-only timeout AFTER adoption & reply token transfer leaves 0 guests,
             // stops caller charges, and rejects transferred late reply with StaleToken!
             let (c_ep2, s_ep2) = ipc
-                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             ipc.park_receive(server, ReceiveScope::Endpoint(s_ep2))
                 .map_err(|e| format!("{e:?}"))?;
@@ -1051,7 +1060,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_ep, s_ep) = ipc
-                .create_channel(client, server_diff_tag, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server_diff_tag, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             ipc.park_receive(server_diff_tag, ReceiveScope::Endpoint(s_ep))
                 .map_err(|e| format!("{e:?}"))?;
@@ -1123,7 +1132,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let (c_fast, s_fast) = ipc
-                .create_channel(client, server_same_tag, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server_same_tag, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let port = PortKey(77);
             ipc.bind_endpoint_to_port(s_fast, port)
@@ -1174,7 +1183,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             let bad_req = SharedRingUpgradeRequest {
                 schema_hash: 0x5151,
                 max_messages: 64,
-                max_bytes: 4096,
+                max_bytes: SCENARIO_CHANNEL_MAX_BYTES as u32,
                 pairing_nonce: 9001,
                 mode: SharedRingMode::Ordinary,
                 peer_named_in_manifest: false,
@@ -1231,7 +1240,7 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
             ipc.register_private_release_key(server, 0xCAFE_1234, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let (c_ep, s_ep) = ipc
-                .create_channel(client, server, 8, 4096, 8, &mut alloc)
+                .create_channel(client, server, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             ipc.park_receive(server, ReceiveScope::Endpoint(s_ep))
                 .map_err(|e| format!("{e:?}"))?;
@@ -1351,13 +1360,13 @@ fn cmd_nuc07(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
 
             let (a_ep, b_ep) = ipc
-                .create_channel(client_a, server_b, 8, 4096, 8, &mut alloc)
+                .create_channel(client_a, server_b, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let (b_to_c, c_ep) = ipc
-                .create_channel(server_b, server_c, 8, 4096, 8, &mut alloc)
+                .create_channel(server_b, server_c, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let (d_ep, b_from_d) = ipc
-                .create_channel(sibling_d, server_b, 8, 4096, 8, &mut alloc)
+                .create_channel(sibling_d, server_b, 8, SCENARIO_CHANNEL_MAX_BYTES, 8, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Nested adoption chain: A -> B (deadline=200) -> C (deadline=900)!
@@ -1547,7 +1556,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         "fos-3f4p-corrupt-proposed-head-and-page-separation" => {
             // Overlapping writable & authoritative pages MUST be rejected at construction!
             let bad_layout = RingPageLayout {
-                page_size: 4096,
+                page_size: PAGE_SIZE as u32,
                 kernel_header_pfn: 0x100,
                 cqe_ring_pfn: 0x101,
                 user_index_pfn: 0x101, // aliases CQE page!
@@ -1572,7 +1581,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?;
 
             // Writable registered buffer aliasing kernel header/CQE page MUST be rejected!
-            if ring.register_buffer(0x100, 4096, true, &mut alloc)
+            if ring.register_buffer(0x100, SCENARIO_BUF_BYTES, true, &mut alloc)
                 != Err(RingError::WritableAliasToAuthoritativePage)
                 || ring.transfer_ring() != Err(RingError::RingNonTransferable)
             {
@@ -1641,7 +1650,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         "fos-ks0q-wrapped-link-chain-ring-full-no-prefix" => {
             // SQ cap=4, CQ cap=4, start at seq=3 so a 3-op LINK chain wraps slots 3 -> 0 -> 1!
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 4, 4, 1, 10, 1, 3, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 4, 4, 1, 10, 1, 3, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             // Occupy 2 CQE slots with 2 unread NOPs so only 2 terminal CQE slots remain free!
             let _ = ring
@@ -1728,7 +1737,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         "fos-hfgw-pre-consumption-cancel-and-stale-gen-refusal" => {
             let base = u32::MAX - 1;
             let mut ring = CompletionRing::try_new(
-                default_ring_layout(4096),
+                default_ring_layout(PAGE_SIZE as u32),
                 8,
                 8,
                 7,
@@ -1804,7 +1813,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .map_err(|e| format!("{e:?}"))?;
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             let mut ring2 = CompletionRing::try_new(
-                default_ring_layout(4096),
+                default_ring_layout(PAGE_SIZE as u32),
                 8,
                 8,
                 8,
@@ -1860,10 +1869,10 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-71r7-stale-buf-gen-and-retired-credits-fenced" => {
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, old_gen) = ring
-                .register_buffer(0x400, 4096, true, &mut alloc)
+                .register_buffer(0x400, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // O(1) range check rejects a giant writable buffer overlapping authoritative pages!
             if ring.register_buffer(0x1, u32::MAX, true, &mut alloc)
@@ -1874,10 +1883,10 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Linked chain referencing the same registered buffer twice MUST fail closed via CQE
             // without wedging the ring or double-claiming the buffer (`fos-9qmnm.1`)!
             let mut dup_ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let (dup_slot, dup_gen) = dup_ring
-                .register_buffer(0x400, 4096, true, &mut alloc)
+                .register_buffer(0x400, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let _ = dup_ring
                 .user_publish_sqe(Sqe {
@@ -1915,7 +1924,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Complete OpId(0) Ok -> duplicate successor OpId(1) MUST receive FaultDenied(BufferInUseByReader)
             // without dispatching or re-claiming the buffer!
             dup_ring
-                .complete_op(OpId(0), 0, CqeStatus::Ok, 4096, &mut alloc)
+                .complete_op(OpId(0), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let dup_c0 = dup_ring
                 .peek_unread_cqe(0)
@@ -2064,7 +2073,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                     "stale buffer gen after return was not rejected: {stale_cqe:?}"
                 ));
             }
-            ring.complete_op(OpId(0), 0, CqeStatus::Ok, 4096, &mut alloc)
+            ring.complete_op(OpId(0), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             ring.verify_invariants(true).map_err(|e| format!("{e:?}"))?;
             println!(
@@ -2074,7 +2083,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-r83j-revoked-delegation-and-mismatched-upgrade-nonce" => {
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             // Polling on non-private multi-client heap MUST fail!
             let bad_poll = PollingBinding {
@@ -2165,7 +2174,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
 
             // Prove slot delegation on entry 0 NEVER leaks onto entry 1 in the same batch!
             let mut ring_batch =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 2, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 2, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             ring_batch
                 .enable_kernel_polling(good_poll)
@@ -2214,7 +2223,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             let req_a = SharedRingUpgradeRequest {
                 schema_hash: 0x1234,
                 max_messages: 32,
-                max_bytes: 4096,
+                max_bytes: SCENARIO_CHANNEL_MAX_BYTES as u32,
                 pairing_nonce: 111,
                 mode: SharedRingMode::Ordinary,
                 peer_named_in_manifest: true,
@@ -2244,7 +2253,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // stall owner (never advance cq_head!), saturate all remaining 4 ordinary CQE slots on CPU 3,
             // then cancel the credit-exhausted timer -> MUST emit 1 terminal Cancelled CQE into its reserved slot!
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let _ = ring
                 .user_publish_sqe(Sqe {
@@ -2336,7 +2345,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
 
             // Also test BOTH timer-before-commit AND commit-before-timer race orders (exact-once)!
             let mut race_ring = CompletionRing::try_new(
-                default_ring_layout(4096),
+                default_ring_layout(PAGE_SIZE as u32),
                 4,
                 4,
                 2,
@@ -2394,7 +2403,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // Regression: cancelling a waiting middle op in a LINK chain BEFORE head fails/closes
             // must NOT fail `advance_clock` or `close_and_drain` with `AlreadyCompleted`!
             let mut link_ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 3, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 3, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let _ = link_ring
                 .user_publish_sqe(Sqe {
@@ -2440,10 +2449,10 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-9qmnm-1-bad-entry-mid-batch-completes-neighbors" => {
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 16, 16, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 16, 16, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, buf_gen) = ring
-                .register_buffer(0x500, 4096, true, &mut alloc)
+                .register_buffer(0x500, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let rev_ref = ring
                 .register_delegated_slot(
@@ -2598,10 +2607,10 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-9qmnm-1-bad-entry-in-link-chain-and-incomplete-link" => {
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 16, 16, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 16, 16, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let (buf_slot, _buf_gen) = ring
-                .register_buffer(0x600, 4096, true, &mut alloc)
+                .register_buffer(0x600, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Chain A (3 ops): bad head (missing WRITE) -> tail 2 cancelled (LinkedExit), none dispatched!
@@ -2724,7 +2733,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             const TOTAL_NOPS: u64 = 10_000_000;
             const BATCH: u64 = 32;
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 64, 64, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 64, 64, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let bytes_after_new = ring.allocated_bytes();
             let op_cap_before = ring.op_table_capacity();
@@ -2802,7 +2811,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
         }
         "fos-9qmnm-1-pilot-defects-stale-op-gen-and-buf-gen-advance" => {
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 4, 4, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 4, 4, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
 
             // Defect 1: live multishot op MUST reject stale/wrong op generation (direct + SQE),
@@ -2909,7 +2918,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             // register (g1) -> deliver (g2) -> return (g3) -> cancel in-flight (g4), and every prior
             // generation MUST be rejected!
             let (bslot, g1) = ring
-                .register_buffer(0x700, 4096, true, &mut alloc)
+                .register_buffer(0x700, SCENARIO_BUF_BYTES, true, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let _ = ring
                 .user_publish_sqe(Sqe {
@@ -2939,7 +2948,7 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             if g3 <= g2 {
                 return Err(format!("return did not advance buffer gen: g2={g2} g3={g3}"));
             }
-            ring.complete_op(OpId(5), 0, CqeStatus::Ok, 4096, &mut alloc)
+            ring.complete_op(OpId(5), 0, CqeStatus::Ok, u64::from(SCENARIO_BUF_BYTES), &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             ring.user_index.cq_head.value = ring.header().cq_tail;
             ring.reconcile_user_cq_head()
@@ -3179,7 +3188,7 @@ fn cmd_nuc17(case_id: &str) -> Result<(), String> {
             let mut space = ProcessSpace::new(4, Personality::Native, Some(gw))
                 .map_err(|e| format!("{e:?}"))?;
             let mut ring =
-                CompletionRing::try_new(default_ring_layout(4096), 8, 8, 1, 10, 1, 0, &mut alloc)
+                CompletionRing::try_new(default_ring_layout(PAGE_SIZE as u32), 8, 8, 1, 10, 1, 0, &mut alloc)
                     .map_err(|e| format!("{e:?}"))?;
             let lbl = LabelSet::new(1, 8, 0, 1);
 
@@ -4088,8 +4097,8 @@ fn nuc12_reserve_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
             requires_full_coverage: true,
             max_uses: 5,
             uses_remaining: 5,
-            max_bytes: 4096,
-            bytes_remaining: 4096,
+            max_bytes: SCENARIO_GRANT_MAX_BYTES,
+            bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
             max_cost: 100,
             cost_remaining: 100,
             expires_ns: 20_000,
@@ -6565,9 +6574,9 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
     let mut alloc = AllocBudget::unlimited();
     let msix = MsixWindow {
         table_pa: 0xFEB0_2000, // inside [0xFEB0_0000, 0xFEB0_4000) under 16 KiB granule!
-        table_len: 0x1000,
+        table_len: SCENARIO_MSIX_REG_LEN,
         pba_pa: 0xFEB0_3000,
-        pba_len: 0x1000,
+        pba_len: SCENARIO_MSIX_REG_LEN,
     };
     let mk_guard = |cls: VirtioDeviceClass,
                     alloc: &mut AllocBudget|
@@ -6575,11 +6584,11 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
         let mut g = VirtqueueGuard::negotiate(cls, false, VIRTIO_F_VERSION_1, true, false, msix, 4)
             .map_err(|e| format!("{e:?}"))?;
         let rw = Rights::READ.union(Rights::WRITE);
-        g.register_buffer(1, 0x100, 4096, rw, false, false, alloc)
+        g.register_buffer(1, 0x100, SCENARIO_DMA_BYTES, rw, false, false, alloc)
             .map_err(|e| format!("{e:?}"))?;
-        g.register_buffer(2, 0x101, 4096, rw, false, false, alloc)
+        g.register_buffer(2, 0x101, SCENARIO_DMA_BYTES, rw, false, false, alloc)
             .map_err(|e| format!("{e:?}"))?;
-        g.register_buffer(3, 0x102, 4096, rw, false, false, alloc)
+        g.register_buffer(3, 0x102, SCENARIO_DMA_BYTES, rw, false, false, alloc)
             .map_err(|e| format!("{e:?}"))?;
         g.create_guarded_queue(0, 16, 1, 2, 3, alloc)
             .map_err(|e| format!("{e:?}"))?;
@@ -6655,9 +6664,9 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             // 16 KiB alias check: window at 0xFEB0_0000 (len 0x1000) is disjoint at 4 KiB,
             // BUT overlaps MSI-X table (0xFEB0_2000) under 16 KiB granule -> MUST BE REJECTED!
             let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
-            g.check_register_window(0xFEB0_0000, 0x1000, 4096, &mut alloc)
+            g.check_register_window(0xFEB0_0000, SCENARIO_MSIX_REG_LEN, PAGE_SIZE_4K, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            if g.check_register_window(0xFEB0_0000, 0x1000, 16384, &mut alloc)
+            if g.check_register_window(0xFEB0_0000, SCENARIO_MSIX_REG_LEN, PAGE_SIZE_16K, &mut alloc)
                 != Err(GuardError::MsixAliasOrWriteDenied)
                 || g.driver_write_msix_table(0xFEB0_2000, &mut alloc)
                     != Err(GuardError::MsixAliasOrWriteDenied)
@@ -6699,13 +6708,13 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             for (n, queue) in [0u16, 2, 8].into_iter().enumerate() {
                 let h = 10 + 3 * n as u64;
                 for i in h..h + 3 {
-                    g.register_buffer(i, 0x300 + i, 4096, rw, false, false, &mut alloc)
+                    g.register_buffer(i, 0x300 + i, SCENARIO_DMA_BYTES, rw, false, false, &mut alloc)
                         .map_err(err)?;
                 }
                 g.create_guarded_queue(queue, 16, h, h + 1, h + 2, &mut alloc)
                     .map_err(err)?;
             }
-            g.register_buffer(99, 0x400, 4096, rw, false, false, &mut alloc)
+            g.register_buffer(99, 0x400, SCENARIO_DMA_BYTES, rw, false, false, &mut alloc)
                 .map_err(err)?;
             let mut at = 0u64;
             let mut chain = |parts: &[(u64, DmaDirection)]| -> Vec<GuardDescRequest> {
@@ -6812,7 +6821,7 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
         "fos-tjzk-refuse-oob-extent-before-advancing-queue-index" => {
             let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
             let rw = Rights::READ.union(Rights::WRITE);
-            g.register_buffer(10, 0x200, 4096, rw, false, false, &mut alloc)
+            g.register_buffer(10, 0x200, SCENARIO_DMA_BYTES, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let before_avail = g.queue(0).ok_or("q0")?.avail_idx;
             // Range crossing validated extent (offset 3072 + len 2048 > 4096) -> REFUSED BEFORE avail_idx advances!
@@ -6842,7 +6851,7 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             let rw = Rights::READ.union(Rights::WRITE);
             g.register_buffer(20, 0x300, 8192, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            g.register_buffer(21, 0x310, 4096, Rights::READ, true, false, &mut alloc)
+            g.register_buffer(21, 0x310, SCENARIO_DMA_BYTES, Rights::READ, true, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Publish valid live range [0, 4096) on handle 20!
@@ -6852,7 +6861,7 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
                     &[GuardDescRequest {
                         buf_handle: 20,
                         offset: 0,
-                        len: 4096,
+                        len: SCENARIO_DMA_BYTES,
                         direction: DmaDirection::DeviceWrite,
                     }],
                     &mut alloc,
@@ -6914,7 +6923,7 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
         "fos-sv7a-polled-submission-refuses-direct-queue-addr-write" => {
             let mut g = mk_guard(VirtioDeviceClass::Block, &mut alloc)?;
             let rw = Rights::READ.union(Rights::WRITE);
-            g.register_buffer(30, 0x400, 4096, rw, false, false, &mut alloc)
+            g.register_buffer(30, 0x400, SCENARIO_DMA_BYTES, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             let before_q = g.queue(0).ok_or("q0")?;
 
@@ -6960,7 +6969,7 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             // 32 MiB backing buffer (8,192 discontiguous 4 KiB pages!) + read-only sealed target!
             g.register_buffer(40, 0x500, 32 * 1024 * 1024, rw, false, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            g.register_buffer(41, 0x600, 4096, Rights::READ, true, false, &mut alloc)
+            g.register_buffer(41, 0x600, SCENARIO_DMA_BYTES, Rights::READ, true, false, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
 
             // Attach 8,192-page discontiguous backing to resource 1 on queue 0!
@@ -6983,13 +6992,13 @@ fn cmd_nuc19(case_id: &str) -> Result<(), String> {
             // 1. Cross-queue reuse of handle 40 on queue 1 BEFORE detach MUST fail!
             // 2. Duplicate live resource ID 1 MUST fail!
             // 3. Out-of-buffer GPU command & host readback into sealed read-only handle 41 MUST fail!
-            if g.gpu_attach_backing(2, 1, 40, 0, 4096, 1, false, &mut alloc)
+            if g.gpu_attach_backing(2, 1, 40, 0, SCENARIO_DMA_BYTES, 1, false, &mut alloc)
                 != Err(GuardError::GpuBackingInUseAcrossQueues)
-                || g.gpu_attach_backing(1, 0, 41, 0, 4096, 1, false, &mut alloc)
+                || g.gpu_attach_backing(1, 0, 41, 0, SCENARIO_DMA_BYTES, 1, false, &mut alloc)
                     != Err(GuardError::DuplicateGpuResourceId)
-                || g.gpu_attach_backing(3, 0, 41, 2048, 4096, 1, false, &mut alloc)
+                || g.gpu_attach_backing(3, 0, 41, 2048, SCENARIO_DMA_BYTES, 1, false, &mut alloc)
                     != Err(GuardError::GpuCommandOutOfBounds)
-                || g.gpu_attach_backing(4, 0, 41, 0, 4096, 1, true, &mut alloc)
+                || g.gpu_attach_backing(4, 0, 41, 0, SCENARIO_DMA_BYTES, 1, true, &mut alloc)
                     != Err(GuardError::GpuReadbackTargetNotWritable)
             {
                 return Err("GPU backing security check failed".into());
@@ -7060,7 +7069,7 @@ fn cmd_nuc16(case_id: &str) -> Result<(), String> {
                     .instance(inst_b)
                     .map_err(|e| format!("{e:?}"))?
                     .heap_bytes_allocated
-                    != 8 * 4096
+                    != 8 * rt.page_size()
             {
                 return Err("partial hold reclaim leaked frames or damaged sibling arena".into());
             }
@@ -8327,8 +8336,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 requires_full_coverage: true,
                 max_uses: 10,
                 uses_remaining: 10,
-                max_bytes: 4096,
-                bytes_remaining: 4096,
+                max_bytes: SCENARIO_GRANT_MAX_BYTES,
+                bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
                 max_cost: 100,
                 cost_remaining: 100,
                 expires_ns: 20_000,
@@ -8412,8 +8421,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                     requires_full_coverage: true,
                     max_uses: 5,
                     uses_remaining: 5,
-                    max_bytes: 4096,
-                    bytes_remaining: 4096,
+                    max_bytes: SCENARIO_GRANT_MAX_BYTES,
+                    bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
                     max_cost: 100,
                     cost_remaining: 100,
                     expires_ns: 20_000,
@@ -8470,8 +8479,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                     requires_full_coverage: true,
                     max_uses: 2,
                     uses_remaining: 2,
-                    max_bytes: 4096,
-                    bytes_remaining: 4096,
+                    max_bytes: SCENARIO_GRANT_MAX_BYTES,
+                    bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
                     max_cost: 100,
                     cost_remaining: 100,
                     expires_ns: 5_000,
@@ -8540,8 +8549,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                     requires_full_coverage: true,
                     max_uses: 5,
                     uses_remaining: 5,
-                    max_bytes: 4096,
-                    bytes_remaining: 4096,
+                    max_bytes: SCENARIO_GRANT_MAX_BYTES,
+                    bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
                     max_cost: 100,
                     cost_remaining: 100,
                     expires_ns: 20_000,
@@ -8687,8 +8696,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                         requires_full_coverage: true,
                         max_uses: 5,
                         uses_remaining: 5,
-                        max_bytes: 4096,
-                        bytes_remaining: 4096,
+                        max_bytes: SCENARIO_GRANT_MAX_BYTES,
+                        bytes_remaining: SCENARIO_GRANT_MAX_BYTES,
                         max_cost: 100,
                         cost_remaining: 100,
                         expires_ns: 20_000,
@@ -10086,8 +10095,8 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
             let v6_b = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
 
             // 1. Reassemble a 4096-byte IPv4 datagram (16 x 256B out of order) well above old 512B cap.
-            let mut expected_v4 = Vec::with_capacity(4096);
-            for i in 0..4096usize {
+            let mut expected_v4 = Vec::with_capacity(SCENARIO_DATAGRAM_BYTES);
+            for i in 0..SCENARIO_DATAGRAM_BYTES {
                 expected_v4.push((i.wrapping_mul(31) ^ 0x5A) as u8);
             }
             let mut v4_done = None;
@@ -10114,7 +10123,9 @@ fn cmd_net01(case_id: &str) -> Result<(), String> {
                 }
             }
             let (v4_len, v4_buf) = v4_done.ok_or("v4 4096 datagram did not reassemble")?;
-            if v4_len != 4096 || &v4_buf[..4096] != expected_v4.as_slice() {
+            if v4_len != SCENARIO_DATAGRAM_BYTES
+                || &v4_buf[..SCENARIO_DATAGRAM_BYTES] != expected_v4.as_slice()
+            {
                 return Err("v4 4096 reassembled payload mismatch".into());
             }
 
@@ -10283,7 +10294,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 TargetIsa::X86_64,
                 ET_EXEC,
                 0x40_0000,
-                0x1000,
+                SCENARIO_ELF_ENTRY_OFF,
                 &[0xC3; 16],
                 PF_R | PF_X,
                 false,
@@ -10295,7 +10306,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
             let r_over = load_static_elf64(
                 overrun_img.as_slice(),
                 TargetIsa::X86_64,
-                4096,
+                PAGE_SIZE_4K,
                 DEFAULT_PIE_LOAD_BIAS,
                 false,
                 &mut ledger,
@@ -10306,7 +10317,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 TargetIsa::X86_64,
                 ET_EXEC,
                 0x40_0000,
-                0x1000,
+                SCENARIO_ELF_ENTRY_OFF,
                 &[0xC3; 16],
                 PF_R | PF_W | PF_X,
                 false,
@@ -10318,7 +10329,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
             let r_wx = load_static_elf64(
                 wx_img.as_slice(),
                 TargetIsa::X86_64,
-                4096,
+                PAGE_SIZE_4K,
                 DEFAULT_PIE_LOAD_BIAS,
                 false,
                 &mut ledger,
@@ -10329,7 +10340,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 TargetIsa::Aarch64,
                 ET_EXEC,
                 0x40_0000,
-                0x1000,
+                SCENARIO_ELF_ENTRY_OFF,
                 &[0xD6; 16],
                 PF_R | PF_X,
                 false,
@@ -10341,7 +10352,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
             let r_stk = load_static_elf64(
                 exec_stk_img.as_slice(),
                 TargetIsa::Aarch64,
-                4096,
+                PAGE_SIZE_4K,
                 DEFAULT_PIE_LOAD_BIAS,
                 false,
                 &mut ledger,
@@ -10372,7 +10383,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                         isa,
                         e_type,
                         vaddr,
-                        0x1000,
+                        SCENARIO_ELF_ENTRY_OFF,
                         &[0x90; 16],
                         PF_R | PF_X,
                         true,
@@ -10384,7 +10395,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                     let staged = load_static_elf64(
                         img.as_slice(),
                         isa,
-                        4096,
+                        PAGE_SIZE_4K,
                         DEFAULT_PIE_LOAD_BIAS,
                         false,
                         &mut ledger,
@@ -10415,7 +10426,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                             .auxv
                             .as_slice()
                             .iter()
-                            .any(|a| a.tag == AT_PAGESZ && a.val == 4096);
+                            .any(|a| a.tag == AT_PAGESZ && a.val == staged.page_size);
                         let has_vdso =
                             stk.auxv.as_slice().iter().any(|a| {
                                 a.tag == AT_SYSINFO_EHDR && a.val == 0x0000_7FFF_E000_0000
@@ -10452,7 +10463,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                     isa,
                     ET_EXEC,
                     0x40_0000,
-                    0x1000,
+                    SCENARIO_ELF_ENTRY_OFF,
                     &[0x90; 32],
                     PF_R | PF_X,
                     true,
@@ -10464,7 +10475,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 let staged = load_static_elf64(
                     img.as_slice(),
                     isa,
-                    4096,
+                    PAGE_SIZE_4K,
                     DEFAULT_PIE_LOAD_BIAS,
                     false,
                     &mut ledger,
@@ -10515,7 +10526,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 TargetIsa::Aarch64,
                 ET_EXEC,
                 0x40_0000,
-                0x1000,
+                SCENARIO_ELF_ENTRY_OFF,
                 &[0xD6; 16],
                 PF_R | PF_X,
                 false,
@@ -10528,7 +10539,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
             let r_foreign = load_static_elf64(
                 arm_img.as_slice(),
                 TargetIsa::X86_64,
-                4096,
+                PAGE_SIZE_4K,
                 DEFAULT_PIE_LOAD_BIAS,
                 false,
                 &mut ledger,
@@ -10539,7 +10550,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
                 TargetIsa::X86_64,
                 ET_EXEC,
                 0x40_0000,
-                0x1000,
+                SCENARIO_ELF_ENTRY_OFF,
                 &[0xC3; 16],
                 PF_R | PF_X,
                 false,
@@ -10551,7 +10562,7 @@ fn cmd_gft02(case_id: &str) -> Result<(), String> {
             let r_trunc = load_static_elf64(
                 &x86_img.as_slice()[..80],
                 TargetIsa::X86_64,
-                4096,
+                PAGE_SIZE_4K,
                 DEFAULT_PIE_LOAD_BIAS,
                 false,
                 &mut ledger,
@@ -12246,17 +12257,19 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
-            rt.write_anon_page(pid, 0x1000, [0xAA; ANON_PAGE_BYTES], &mut alloc)
+            let anon_a = PAGE_SIZE;
+            let anon_b = PAGE_SIZE * 2;
+            rt.write_anon_page(pid, anon_a, [0xAA; ANON_PAGE_BYTES], &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            rt.write_anon_page(pid, 0x2000, [0xBB; ANON_PAGE_BYTES], &mut alloc)
+            rt.write_anon_page(pid, anon_b, [0xBB; ANON_PAGE_BYTES], &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            rt.madvise_dontneed(pid, 0x1000)
+            rt.madvise_dontneed(pid, anon_a)
                 .map_err(|e| format!("{e:?}"))?;
             let a = rt
-                .read_anon_page(pid, 0x1000)
+                .read_anon_page(pid, anon_a)
                 .map_err(|e| format!("{e:?}"))?;
             let b = rt
-                .read_anon_page(pid, 0x2000)
+                .read_anon_page(pid, anon_b)
                 .map_err(|e| format!("{e:?}"))?;
             if !(a == [0u8; ANON_PAGE_BYTES] && b == [0xBB; ANON_PAGE_BYTES]) {
                 return Err("fos-onbj MADV_DONTNEED discard or neighbor check failed".into());
@@ -12898,7 +12911,7 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
                 )
                 .map_err(|e| format!("{e:?}"))?;
             let dma = rt
-                .begin_pinned_dma_send(s, 4096, &mut alloc)
+                .begin_pinned_dma_send(s, SCENARIO_DMA_BYTES, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
             // Overflowing DMA byte counter must fail closed without polluting dma_pins or counts.
             if rt.begin_pinned_dma_send(s, u64::MAX, &mut alloc) != Err(SocketError::InvalidDma) {
@@ -12907,13 +12920,14 @@ fn cmd_net03(case_id: &str) -> Result<(), String> {
             let st1 = rt.close_region(1).map_err(|e| format!("{e:?}"))?;
             let r1 = rt.region(1).map_err(|e| format!("{e:?}"))?;
             let draining_while_pinned = st1 == RegionNetLifecycle::DrainingDmaPinned;
-            let pin_retained_after_close = r1.pinned_dma_count == 1 && r1.pinned_dma_bytes == 4096;
+            let pin_retained_after_close =
+                r1.pinned_dma_count == 1 && r1.pinned_dma_bytes == SCENARIO_DMA_BYTES;
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             let st2 = rt.retire_dma_transfer(dma).map_err(|e| format!("{e:?}"))?;
             let r2 = rt.region(1).map_err(|e| format!("{e:?}"))?;
             let closed_after_retire = st2 == RegionNetLifecycle::Closed
                 && r2.pinned_dma_count == 0
-                && r2.settled_tx_bytes == 4096;
+                && r2.settled_tx_bytes == SCENARIO_DMA_BYTES;
             rt.verify_invariants().map_err(|e| format!("{e:?}"))?;
             if !(draining_while_pinned && pin_retained_after_close && closed_after_retire) {
                 return Err("fos-j6mu DMA pin supervision check failed".into());
@@ -13563,10 +13577,10 @@ fn cmd_drv01(case_id: &str) -> Result<(), String> {
                     0xFE00_0000,
                     0x8000,
                     0x0000,
-                    0x1000,
+                    SCENARIO_MSIX_REG_LEN,
                     0x2000,
                     4,
-                    16384,
+                    PAGE_SIZE_16K,
                     &mut alloc,
                 )
                 .map_err(|e| format!("{e:?}"))?;
@@ -15844,7 +15858,7 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     let mut boot_id = String::new();
     let mut nonce1 = String::new();
     let mut nonce2 = String::new();
-    let mut granule: u32 = 4096;
+    let mut granule: u32 = PAGE_SIZE as u32;
     let mut arch = String::from("x86_64");
     let mut fault = String::from("none");
 
@@ -15885,10 +15899,9 @@ fn cmd_first_breath(argv: &[String]) -> Result<(), String> {
     {
         return Err("expected distinct nonces and bounded boot and challenge identifiers".into());
     }
-    if !matches!(
-        (arch.as_str(), granule),
-        ("x86_64" | "aarch64", 4096) | ("aarch64", 16384)
-    ) {
+    if !((matches!(arch.as_str(), "x86_64" | "aarch64") && granule == PAGE_SIZE_4K as u32)
+        || (arch.as_str() == "aarch64" && granule == PAGE_SIZE_16K as u32))
+    {
         return Err(format!("unsupported First Breath profile {arch}/{granule}"));
     }
     if !matches!(

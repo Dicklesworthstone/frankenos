@@ -1309,6 +1309,9 @@ pub struct TcpEndpoint {
     timer_history_ms: FallibleVec<u64>,
 }
 
+/// Initial advertised TCP receive window (RFC 9293 bytes, independent of CPU page granule).
+const TCP_DEFAULT_WINDOW: u16 = 4096;
+
 impl TcpEndpoint {
     pub fn new(
         seed: u64,
@@ -1448,7 +1451,7 @@ impl TcpEndpoint {
                 seq,
                 ack: self.rcv_nxt,
                 flags,
-                window: 4096,
+                window: TCP_DEFAULT_WINDOW,
             },
             len: data.len(),
             payload,
@@ -1844,7 +1847,9 @@ impl TcpEndpoint {
                 self.fin_received = false;
                 return Ok(None);
             }
-            if seq_lt(self.rcv_nxt, h.seq) && seq_lt(h.seq, self.rcv_nxt.wrapping_add(4096)) {
+            if seq_lt(self.rcv_nxt, h.seq)
+                && seq_lt(h.seq, self.rcv_nxt.wrapping_add(u32::from(TCP_DEFAULT_WINDOW)))
+            {
                 return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
             }
             return Ok(None);

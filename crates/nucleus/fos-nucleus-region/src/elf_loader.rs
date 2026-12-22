@@ -496,7 +496,7 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
     random_bytes: [u8; 16],
     budget: &mut AllocBudget,
 ) -> Result<InitialUserStack, ElfError> {
-    if !stack_top.is_multiple_of(16) || !(4096..=USER_STACK_MAX_VA).contains(&stack_top) {
+    if !stack_top.is_multiple_of(16) || !(staged.page_size..=USER_STACK_MAX_VA).contains(&stack_top) {
         return Err(ElfError::StackOverflow);
     }
     let mut sp = stack_top;
@@ -607,7 +607,7 @@ pub fn build_initial_stack<S: AsRef<[u8]>>(
         sp = sp.checked_sub(8).ok_or(ElfError::StackOverflow)?;
     }
     sp = sp.checked_sub(frame_bytes).ok_or(ElfError::StackOverflow)?;
-    if sp < 4096 {
+    if sp < staged.page_size {
         return Err(ElfError::StackOverflow);
     }
     if !sp.is_multiple_of(16) {
@@ -671,6 +671,7 @@ pub struct ThreadTlsBlock {
 
 pub struct TlsThreadRuntime {
     isa: TargetIsa,
+    page_size: u64,
     next_tls_va: u64,
     current_tid: Option<u64>,
     active_tp_reg: u64,
@@ -679,8 +680,13 @@ pub struct TlsThreadRuntime {
 
 impl TlsThreadRuntime {
     pub const fn new(isa: TargetIsa, tls_arena_base: u64) -> Self {
+        Self::with_page_size(isa, tls_arena_base, fos_frame_sync::PAGE_SIZE)
+    }
+
+    pub const fn with_page_size(isa: TargetIsa, tls_arena_base: u64, page_size: u64) -> Self {
         Self {
             isa,
+            page_size,
             next_tls_va: tls_arena_base,
             current_tid: None,
             active_tp_reg: 0,
@@ -705,7 +711,7 @@ impl TlsThreadRuntime {
         if template.align == 0
             || !template.align.is_power_of_two()
             || template.file_size > template.mem_size
-            || self.next_tls_va < 4096
+            || self.next_tls_va < self.page_size
         {
             return Err(ElfError::InvalidTlsTemplate);
         }
@@ -816,8 +822,38 @@ pub fn build_minimal_elf64_image(
     declared_filesz_override: Option<u64>,
     budget: &mut AllocBudget,
 ) -> Result<FallibleVec<u8>, ElfError> {
+    build_minimal_elf64_image_with_align(
+        isa,
+        e_type,
+        vaddr,
+        entry_offset,
+        code_bytes,
+        seg_flags,
+        include_tls,
+        exec_stack,
+        declared_filesz_override,
+        fos_frame_sync::PAGE_SIZE_4K,
+        budget,
+    )
+}
+
+/// Build a valid minimal binary ELF64 image with an explicit segment alignment granule (`4 KiB` or `16 KiB`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_minimal_elf64_image_with_align(
+    isa: TargetIsa,
+    e_type: u16,
+    vaddr: u64,
+    entry_offset: u64,
+    code_bytes: &[u8],
+    seg_flags: u32,
+    include_tls: bool,
+    exec_stack: bool,
+    declared_filesz_override: Option<u64>,
+    segment_align: u64,
+    budget: &mut AllocBudget,
+) -> Result<FallibleVec<u8>, ElfError> {
     let phnum: u16 = 1 + u16::from(include_tls) + u16::from(exec_stack);
-    let code_off = 0x1000u64;
+    let code_off = segment_align;
     let total_len = (code_off as usize) + code_bytes.len().max(64);
     let mut img =
         FallibleVec::try_with_capacity(total_len, budget).map_err(|_| ElfError::OutOfMemory)?;
@@ -846,7 +882,7 @@ pub fn build_minimal_elf64_image(
     put_bytes(&mut img, p0 + 24, &vaddr.to_le_bytes());
     put_bytes(&mut img, p0 + 32, &fsz.to_le_bytes());
     put_bytes(&mut img, p0 + 40, &msz.to_le_bytes());
-    put_bytes(&mut img, p0 + 48, &4096u64.to_le_bytes());
+    put_bytes(&mut img, p0 + 48, &segment_align.to_le_bytes());
 
     let mut cur_ph = p0 + ELF64_PHDR_SIZE;
     if include_tls {
@@ -870,23 +906,25 @@ pub fn build_minimal_elf64_image(
 /// Build and validate a minimal parseable ELF64 vDSO (`ET_DYN`, RX `PT_LOAD` + `PT_DYNAMIC`)
 /// compatible with Go runtime vDSO inspection (`fos-9wgp`, `GFT.02` acceptance criteria)!
 pub fn verify_vdso_elf64_image(isa: TargetIsa, budget: &mut AllocBudget) -> Result<u64, ElfError> {
-    let img = build_minimal_elf64_image(
+    let page_size = fos_frame_sync::PAGE_SIZE;
+    let img = build_minimal_elf64_image_with_align(
         isa,
         ET_DYN,
         0x0,
-        0x1000,
+        page_size,
         b"__vdso_clock_gettime\0",
         PF_R | PF_X,
         false,
         false,
         None,
+        page_size,
         budget,
     )?;
     let mut ledger = LoaderResourceLedger::default();
     let staged = load_static_elf64(
         img.as_slice(),
         isa,
-        4096,
+        page_size,
         0x0000_7FFF_E000_0000,
         false,
         &mut ledger,

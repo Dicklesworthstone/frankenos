@@ -72,6 +72,7 @@ pub struct ChildTlsProbe {
 
 /// `RTM.01 G1` Hybrid Process & Control-Page Supervision Runtime.
 pub struct HybridRuntime {
+    page_size: u64,
     next_control_page_id: u64,
     next_control_gen: u64,
     next_tls_tp: u64,
@@ -83,14 +84,30 @@ pub struct HybridRuntime {
 
 impl HybridRuntime {
     pub const fn new() -> Self {
+        Self::with_page_size(fos_frame_sync::PAGE_SIZE)
+    }
+
+    pub const fn with_page_size(page_size: u64) -> Self {
+        let page_size = if page_size == fos_frame_sync::PAGE_SIZE_4K
+            || page_size == fos_frame_sync::PAGE_SIZE_16K
+        {
+            page_size
+        } else {
+            fos_frame_sync::PAGE_SIZE
+        };
         Self {
+            page_size,
             next_control_page_id: 1,
             next_control_gen: 1,
-            next_tls_tp: 0x0000_7000_0000_1000,
+            next_tls_tp: 0x0000_7000_0000_0000 + page_size,
             workers: FallibleVec::new(),
             control_pages: FallibleVec::new(),
             vfork_waiters: FallibleVec::new(),
         }
+    }
+
+    pub const fn page_size(&self) -> u64 {
+        self.page_size
     }
 
     pub fn worker(&self, pid: u64, tid: u64) -> Result<HybridWorker, HybridError> {
@@ -194,7 +211,7 @@ impl HybridRuntime {
             let _ = self.control_pages.pop();
             return Err(HybridError::OutOfMemory);
         }
-        self.next_tls_tp += 0x1000;
+        self.next_tls_tp += self.page_size;
         Ok(w)
     }
 
@@ -435,7 +452,7 @@ impl HybridRuntime {
             old_cp.retired = true;
         }
         let new_tp = self.next_tls_tp;
-        self.next_tls_tp += 0x1000;
+        self.next_tls_tp += self.page_size;
         if let Some(wm) = self.workers.get_mut(wpos) {
             wm.persona = new_persona;
             wm.vfork_exec_completed = true;

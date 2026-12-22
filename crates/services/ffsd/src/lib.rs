@@ -407,6 +407,9 @@ pub fn run_sto14_integrated() -> Result<String, FfsdError> {
     ))
 }
 
+/// Default branch upper-layer byte quota used in the `STO.08` integrated scenario.
+const STO08_BRANCH_QUOTA_BYTES: u64 = 4096;
+
 /// Run integrated `STO.08` G2 branch layer contract covering all 8 work units + `fos-meb7`.
 pub fn run_sto08_integrated() -> Result<String, FfsdError> {
     let mut base = BaseLayer::new();
@@ -419,7 +422,7 @@ pub fn run_sto08_integrated() -> Result<String, FfsdError> {
     base.add_file("merge/conflict.txt", 14, 0o644, b"BASE-VAL");
 
     // 1. `fos-0ro0`: hide one lower hard link & metadata-only copy-up through another!
-    let mut s_meta = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut s_meta = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
     s_meta
         .unlink("shared/b.txt")
         .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
@@ -479,7 +482,7 @@ pub fn run_sto08_integrated() -> Result<String, FfsdError> {
         && s_quota.mapping_generation(big_v) == gen_before;
 
     // 4. `fos-6lnc`: unlink open file, snapshot, reuse old name -> anonymous handle keeps bytes & offset!
-    let mut s_open = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut s_open = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
     let h = s_open
         .open_handle("open/live.txt")
         .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
@@ -505,7 +508,7 @@ pub fn run_sto08_integrated() -> Result<String, FfsdError> {
         && s_open.read_file("open/live.txt").ok().as_deref() == Some(b"REUSED-NEW-CONTENT");
 
     // 5. `fos-8mri`: crash during lower-file rename with whiteout -> atomic pre- or post-commit recovery!
-    let mut s_ren = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut s_ren = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
     let committed_pre = s_ren
         .rename_with_whiteout_journaled(
             "rename/old.txt",
@@ -529,8 +532,8 @@ pub fn run_sto08_integrated() -> Result<String, FfsdError> {
     let mri8_ok = pre_clean && post_clean;
 
     // 6. `fos-hfox`: disjoint edits on two branches + one conflicting path -> exact merge & conflict set!
-    let mut left = BranchStack::from_frozen_base(base.clone(), 4096);
-    let mut right = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut left = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
+    let mut right = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
     left.create_file("left/only.txt", 0o644, b"L")
         .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;
     left.write_at("merge/conflict.txt", 0, b"LEFT-EDIT")
@@ -556,7 +559,7 @@ pub fn run_sto08_integrated() -> Result<String, FfsdError> {
         && mres.conflicts[0].path == "merge/conflict.txt";
 
     // 7. `fos-awys`: close writer region & lose seal reply -> recover identical root by seal_id with 0 duplicate pub!
-    let mut s_seal = BranchStack::from_frozen_base(base.clone(), 4096);
+    let mut s_seal = BranchStack::from_frozen_base(base.clone(), STO08_BRANCH_QUOTA_BYTES);
     s_seal
         .create_file("work/out.txt", 0o644, b"SEALED")
         .map_err(|e| FfsdError::OracleViolation(e.to_string()))?;

@@ -1342,8 +1342,11 @@ impl Default for GraftTier0Runtime {
 // `#![forbid(unsafe_code)]`, zero external crates.
 // ============================================================================
 
-/// Architectural user page granularity for W^X enforcement in `UserAddressSpace`.
-pub const USER_PAGE_SIZE: u64 = 4096;
+/// Architectural user page granularity for W^X enforcement in `UserAddressSpace` (Plan §6.9).
+pub const USER_PAGE_SIZE: u64 = fos_frame_sync::PAGE_SIZE;
+
+/// Maximum in-memory `memfd` buffer size in the confined Tier 0 zone executor.
+const MEMFD_MAX_BYTES: usize = 4096;
 
 /// Default user stack top (16-byte aligned, strictly below `USER_VA_LIMIT`).
 pub const DEFAULT_ZONE_STACK_TOP: u64 = 0x0000_7FFF_E000_0000;
@@ -1388,14 +1391,31 @@ struct MappedPage {
 
 /// Byte-addressable W^X-enforced user address space accounted under `AllocBudget`.
 pub struct UserAddressSpace {
+    page_size: u64,
     pages: FallibleVec<MappedPage>,
 }
 
 impl UserAddressSpace {
     pub const fn new() -> Self {
+        Self::with_page_size(USER_PAGE_SIZE)
+    }
+
+    pub const fn with_page_size(page_size: u64) -> Self {
+        let page_size = if page_size == fos_frame_sync::PAGE_SIZE_4K
+            || page_size == fos_frame_sync::PAGE_SIZE_16K
+        {
+            page_size
+        } else {
+            USER_PAGE_SIZE
+        };
         Self {
+            page_size,
             pages: FallibleVec::new(),
         }
+    }
+
+    pub const fn page_size(&self) -> u64 {
+        self.page_size
     }
 
     pub fn mapped_page_count(&self) -> usize {
@@ -1406,14 +1426,15 @@ impl UserAddressSpace {
         self.pages.as_slice().iter().any(|p| p.base_va == base_va)
     }
 
-    /// Map a zeroed 4 KiB page at `base_va`, structurally forbidding `W && X` (`FOS-INV-11`).
+    /// Map a zeroed page at `base_va`, structurally forbidding `W && X` (`FOS-INV-11`).
     pub fn map_page(
         &mut self,
         base_va: u64,
         perm: PagePerm,
         budget: &mut AllocBudget,
     ) -> Result<(), GraftExecFault> {
-        if !base_va.is_multiple_of(USER_PAGE_SIZE) {
+        let page_size = self.page_size;
+        if !base_va.is_multiple_of(page_size) {
             return Err(GraftExecFault::Elf(ElfError::SegmentAlignmentMismatch));
         }
         if perm.write && perm.exec {
@@ -1439,9 +1460,9 @@ impl UserAddressSpace {
             }
             return Ok(());
         }
-        let mut data = FallibleVec::try_with_capacity(USER_PAGE_SIZE as usize, budget)
+        let mut data = FallibleVec::try_with_capacity(page_size as usize, budget)
             .map_err(|_| GraftExecFault::OutOfMemory)?;
-        for _ in 0..USER_PAGE_SIZE {
+        for _ in 0..page_size {
             data.try_push(0, budget)
                 .map_err(|_| GraftExecFault::OutOfMemory)?;
         }
@@ -1458,20 +1479,21 @@ impl UserAddressSpace {
     }
 
     fn find_page(&self, va: u64) -> Option<usize> {
-        let base = va & !(USER_PAGE_SIZE - 1);
+        let base = va & !(self.page_size - 1);
         self.pages.as_slice().iter().position(|p| p.base_va == base)
     }
 
     /// Kernel staging write used strictly prior to user entry (copies ELF segments & initial stack).
     pub fn stage_write(&mut self, va: u64, src: &[u8]) -> Result<(), GraftExecFault> {
+        let page_size = self.page_size;
         let mut cur = va;
         let mut off = 0usize;
         while off < src.len() {
             let pos = self
                 .find_page(cur)
                 .ok_or(GraftExecFault::Unmapped { va: cur })?;
-            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
-            let chunk = (USER_PAGE_SIZE as usize - page_off).min(src.len() - off);
+            let page_off = (cur & (page_size - 1)) as usize;
+            let chunk = (page_size as usize - page_off).min(src.len() - off);
             if let Some(pm) = self.pages.get_mut(pos) {
                 for (j, &b) in src[off..off + chunk].iter().enumerate() {
                     if let Some(dst) = pm.data.get_mut(page_off + j) {
@@ -1494,7 +1516,7 @@ impl UserAddressSpace {
         if !page.perm.exec {
             return Err(GraftExecFault::ExecProtected { va });
         }
-        let off = (va & (USER_PAGE_SIZE - 1)) as usize;
+        let off = (va & (self.page_size - 1)) as usize;
         Ok(page.data.as_slice()[off])
     }
 
@@ -1515,6 +1537,7 @@ impl UserAddressSpace {
 
     /// Read user data bytes, enforcing `PF_R` on every touched page.
     pub fn read_bytes(&self, va: u64, out: &mut [u8]) -> Result<(), GraftExecFault> {
+        let page_size = self.page_size;
         let mut cur = va;
         let mut off = 0usize;
         while off < out.len() {
@@ -1525,8 +1548,8 @@ impl UserAddressSpace {
             if !page.perm.read {
                 return Err(GraftExecFault::ReadProtected { va: cur });
             }
-            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
-            let chunk = (USER_PAGE_SIZE as usize - page_off).min(out.len() - off);
+            let page_off = (cur & (page_size - 1)) as usize;
+            let chunk = (page_size as usize - page_off).min(out.len() - off);
             out[off..off + chunk]
                 .copy_from_slice(&page.data.as_slice()[page_off..page_off + chunk]);
             cur = cur
@@ -1539,6 +1562,7 @@ impl UserAddressSpace {
 
     /// Verify every page in `[va, va + len)` is mapped and writable (`PF_W`) without mutating memory.
     pub fn check_writable(&self, va: u64, len: usize) -> Result<(), GraftExecFault> {
+        let page_size = self.page_size;
         let mut cur = va;
         let mut off = 0usize;
         while off < len {
@@ -1548,8 +1572,8 @@ impl UserAddressSpace {
             if !self.pages.as_slice()[pos].perm.write {
                 return Err(GraftExecFault::WriteProtected { va: cur });
             }
-            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
-            let chunk = (USER_PAGE_SIZE as usize - page_off).min(len - off);
+            let page_off = (cur & (page_size - 1)) as usize;
+            let chunk = (page_size as usize - page_off).min(len - off);
             cur = cur
                 .checked_add(chunk as u64)
                 .ok_or(GraftExecFault::Unmapped { va: cur })?;
@@ -1560,6 +1584,7 @@ impl UserAddressSpace {
 
     /// Write user data bytes, enforcing `PF_W` on every touched page (writing `.text` faults!).
     pub fn write_bytes(&mut self, va: u64, src: &[u8]) -> Result<(), GraftExecFault> {
+        let page_size = self.page_size;
         let mut cur = va;
         let mut off = 0usize;
         while off < src.len() {
@@ -1569,8 +1594,8 @@ impl UserAddressSpace {
             if !self.pages.as_slice()[pos].perm.write {
                 return Err(GraftExecFault::WriteProtected { va: cur });
             }
-            let page_off = (cur & (USER_PAGE_SIZE - 1)) as usize;
-            let chunk = (USER_PAGE_SIZE as usize - page_off).min(src.len() - off);
+            let page_off = (cur & (page_size - 1)) as usize;
+            let chunk = (page_size as usize - page_off).min(src.len() - off);
             if let Some(pm) = self.pages.get_mut(pos) {
                 for (j, &b) in src[off..off + chunk].iter().enumerate() {
                     if let Some(dst) = pm.data.get_mut(page_off + j) {
@@ -1903,7 +1928,7 @@ impl<'a> ZoneProcIo<'a> {
                     let Some(end) = start.checked_add(src.len()) else {
                         return -EINVAL;
                     };
-                    if end > 4096 {
+                    if end > MEMFD_MAX_BYTES {
                         return -ENOMEM;
                     }
                     while data.len() < end {
@@ -2521,7 +2546,7 @@ impl<'a> ZoneProcIo<'a> {
                         }
                     }
                     ZoneFdKind::Memfd { .. } => {
-                        if new_size > 4096 {
+                        if new_size > MEMFD_MAX_BYTES {
                             return Ok(-ENOMEM);
                         }
                         if let Some(slot) = self.fds.get_mut(pos)
@@ -4179,10 +4204,15 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             linux_abi::SyscallDisposition::Refused("EPERM")
         );
         assert_eq!(bpf_meta.target_tier, Some(4));
-        let (decoded_bpf, bpf_argc) = linux_abi::decode_args(Tier0Call::Bpf, [5, 0x1000, 64, 0, 0, 0]);
+        const BPF_ATTR_PTR_SENTINEL: u64 = 0x1000;
+        let (decoded_bpf, bpf_argc) =
+            linux_abi::decode_args(Tier0Call::Bpf, [5, BPF_ATTR_PTR_SENTINEL, 64, 0, 0, 0]);
         assert_eq!(bpf_argc, 3);
         assert_eq!(decoded_bpf[0], Some(linux_abi::DecodedArg::Cmd(5)));
-        assert_eq!(decoded_bpf[1], Some(linux_abi::DecodedArg::Ptr(0x1000)));
+        assert_eq!(
+            decoded_bpf[1],
+            Some(linux_abi::DecodedArg::Ptr(BPF_ATTR_PTR_SENTINEL))
+        );
         assert_eq!(decoded_bpf[2], Some(linux_abi::DecodedArg::Size(64)));
         assert_eq!(
             linux_abi::syscall_meta(Tier0Call::InitModule).disposition,

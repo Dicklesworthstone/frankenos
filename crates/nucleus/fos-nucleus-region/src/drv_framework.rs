@@ -479,7 +479,7 @@ impl DriverFramework {
             || protected_len == 0
             || !matches!(doorbell_width, 2 | 4 | 8)
             || !host_granule.is_power_of_two()
-            || host_granule < 4096
+            || host_granule < fos_frame_sync::PAGE_SIZE_4K
             || !doorbell_off.is_multiple_of(doorbell_width)
             || protected_off
                 .checked_add(protected_len)

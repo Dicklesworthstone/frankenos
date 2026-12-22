@@ -24,6 +24,21 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
+/// Architectural 4 KiB translation granule exported by Frame (Plan §6.9, DEC-28).
+pub const PAGE_SIZE_4K: u64 = 4096;
+/// Architectural 16 KiB translation granule exported by Frame (Plan §6.9, FRM.15).
+pub const PAGE_SIZE_16K: u64 = 16384;
+/// Supported architectural page sizes for dual-granule replay and validation (Plan §6.9).
+pub const SUPPORTED_PAGE_SIZES: [u32; 2] = [PAGE_SIZE_4K as u32, PAGE_SIZE_16K as u32];
+/// Backend-selected architectural page size (Plan §6.9, DEC-28).
+///
+/// Code above Frame obtains page sizes from this backend constant (or a runtime
+/// `page_size` parameter in lab/multi-granule code) instead of writing literal `4096`.
+#[cfg(feature = "page-16k")]
+pub const PAGE_SIZE: u64 = PAGE_SIZE_16K;
+#[cfg(not(feature = "page-16k"))]
+pub const PAGE_SIZE: u64 = PAGE_SIZE_4K;
+
 /// Injectable lab yield hook invoked at synchronization transitions so `fos-lab`
 /// can deterministically interleave concurrent schedules.
 pub trait YieldHook {

@@ -13,6 +13,7 @@ use registry_check::boot_inventory::{
     BootItemInventory, BootItemReport, check_fos_boot_items, check_placement_units_boot_items,
 };
 use registry_check::json::MAX_JSON_BYTES;
+use registry_check::page_size_lint::check_page_size_literals;
 use registry_check::placement::{
     PlacementBoundaryManifest, SourceFileUnit, TargetPlacementUnit, check_workspace_placement,
     crate_ident,
@@ -746,6 +747,8 @@ fn run() -> ExitCode {
     let mut check_scripts = false;
     let mut as_of_date: Option<String> = None;
     let mut crates_root: Option<PathBuf> = None;
+    let mut check_page_size_literals_flag = false;
+    let mut page_size_lint_json_path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -906,6 +909,17 @@ fn run() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 crates_root = Some(PathBuf::from(val));
+            }
+            Some("--check-page-size-literals") => {
+                check_page_size_literals_flag = true;
+            }
+            Some("--page-size-lint-json") => {
+                let Some(val) = args.next() else {
+                    eprintln!("registry-check status=unavailable reason=MissingPageSizeLintJsonArg");
+                    return ExitCode::from(2);
+                };
+                check_page_size_literals_flag = true;
+                page_size_lint_json_path = Some(PathBuf::from(val));
             }
             _ => {
                 eprintln!("registry-check status=unavailable reason=InvalidArguments");
@@ -1180,6 +1194,59 @@ fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    // Standalone Plan §6.9 page-size literal lint above Frame (`fos-gmu0o.13`).
+    if check_page_size_literals_flag
+        && boot_item_inventory_path.is_none()
+        && placement_targets_path.is_none()
+        && edges_path.is_none()
+        && sites_path.is_none()
+        && targets_path.is_none()
+    {
+        let scan_crates_root = crates_root.clone().unwrap_or_else(|| root.join("crates"));
+        if !scan_crates_root.is_dir() {
+            eprintln!("registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir");
+            return ExitCode::from(2);
+        }
+        let Ok(rs_files) = load_crates_rust_files(&scan_crates_root) else {
+            eprintln!("registry-check status=unavailable group=PageSizeLint reason=ScanError");
+            return ExitCode::from(2);
+        };
+        let lint_report = check_page_size_literals(&rs_files);
+        if let Some(ref jpath) = page_size_lint_json_path {
+            let payload = lint_report.to_json();
+            if jpath.as_os_str() == "-" {
+                print!("{payload}");
+            } else if fs::write(jpath, payload).is_err() {
+                eprintln!(
+                    "registry-check status=unavailable group=PageSizeLint reason=WriteError"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        if lint_report.files_scanned == 0 {
+            eprintln!(
+                "registry-check status=unavailable group=PageSizeLint reason=ZeroAuditedFiles"
+            );
+            return ExitCode::from(2);
+        }
+        if let Some(first) = lint_report.first_finding() {
+            eprintln!(
+                "registry-check status=failed {first} violations={} files={} crates={}",
+                lint_report.findings.len(),
+                lint_report.files_scanned,
+                lint_report.crates_scanned
+            );
+            return ExitCode::from(1);
+        }
+        println!(
+            "registry-check status=passed group=PageSizeLint files={} crates={} named_non_page_consts={} violations=0",
+            lint_report.files_scanned,
+            lint_report.crates_scanned,
+            lint_report.named_non_page_consts_accepted
+        );
+        return ExitCode::SUCCESS;
     }
 
     // Standalone `fos-boot` item-level inventory check mode (`fos-gmu0o.3.1`).
@@ -1523,6 +1590,48 @@ fn run() -> ExitCode {
 
     match check_registry_texts(&texts, &sites, &edges) {
         Ok(report) => {
+            if check_page_size_literals_flag {
+                let scan_crates_root = crates_root.clone().unwrap_or_else(|| root.join("crates"));
+                if !scan_crates_root.is_dir() {
+                    eprintln!(
+                        "registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir"
+                    );
+                    return ExitCode::from(2);
+                }
+                let Ok(rs_files) = load_crates_rust_files(&scan_crates_root) else {
+                    eprintln!(
+                        "registry-check status=unavailable group=PageSizeLint reason=ScanError"
+                    );
+                    return ExitCode::from(2);
+                };
+                let lint_report = check_page_size_literals(&rs_files);
+                if let Some(ref jpath) = page_size_lint_json_path {
+                    let payload = lint_report.to_json();
+                    if jpath.as_os_str() == "-" {
+                        print!("{payload}");
+                    } else if fs::write(jpath, payload).is_err() {
+                        eprintln!(
+                            "registry-check status=unavailable group=PageSizeLint reason=WriteError"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+                if lint_report.files_scanned == 0 {
+                    eprintln!(
+                        "registry-check status=unavailable group=PageSizeLint reason=ZeroAuditedFiles"
+                    );
+                    return ExitCode::from(2);
+                }
+                if let Some(first) = lint_report.first_finding() {
+                    eprintln!(
+                        "registry-check status=failed {first} violations={} files={} crates={}",
+                        lint_report.findings.len(),
+                        lint_report.files_scanned,
+                        lint_report.crates_scanned
+                    );
+                    return ExitCode::from(1);
+                }
+            }
             if let Some(ref p_path) = placement_targets_path {
                 let (p_report, boot_report) = match evaluate_placement(p_path) {
                     Ok(r) => r,

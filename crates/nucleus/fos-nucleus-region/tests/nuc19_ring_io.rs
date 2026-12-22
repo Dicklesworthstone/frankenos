@@ -3,7 +3,7 @@
 //! consumes the moment `avail.idx` is released, so a chain that is not fully
 //! written by then is caught. Simulated evidence only.
 
-use fos_frame_sync::AllocBudget;
+use fos_frame_sync::{AllocBudget, PAGE_SIZE};
 use fos_nucleus_object::Rights;
 use fos_nucleus_region::block_ring::{
     BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus, IoPriority,
@@ -32,8 +32,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const DESC: u64 = 0x30_0000;
-const AVAIL: u64 = 0x30_1000;
-const USED: u64 = 0x30_2000;
+const AVAIL: u64 = DESC + PAGE_SIZE;
+const USED: u64 = DESC + 2 * PAGE_SIZE;
 const DATA: u64 = 0x40_0000;
 const HEADER: u64 = 0x50_0000;
 const SIZE: u16 = 8;
@@ -128,7 +128,7 @@ impl Machine {
                 hold: false,
                 violations: Vec::new(),
             },
-            dma: vec![(DATA, 4096, true), (HEADER, 4096, false)],
+            dma: vec![(DATA, PAGE_SIZE, true), (HEADER, PAGE_SIZE, false)],
             releases: 0,
             bus: Transport::default(),
         }
@@ -412,7 +412,7 @@ fn guard() -> (VirtqueueGuard, AllocBudget) {
         (4, DATA, rw),
         (5, HEADER, Rights::READ),
     ] {
-        g.register_buffer(h, pa >> 12, 4096, rights, false, false, &mut budget)
+        g.register_buffer(h, pa / PAGE_SIZE, PAGE_SIZE, rights, false, false, &mut budget)
             .unwrap();
     }
     g.create_guarded_queue(0, SIZE, 1, 2, 3, &mut budget)
@@ -641,7 +641,7 @@ fn nuc19_ring_io_refusals_write_nothing() {
     let snapshot = m.mem.clone();
     let refused = [
         (vec![], GuardError::InvalidChainShape),
-        (vec![harvest(4090)], GuardError::ExtentOutOfBounds),
+        (vec![harvest(PAGE_SIZE - 6)], GuardError::ExtentOutOfBounds),
         (
             vec![GuardDescRequest {
                 buf_handle: 5,
@@ -1134,7 +1134,12 @@ fn nuc19_entropy_probe_fails_closed() {
             ProbeError::WrongDevice(VirtioDeviceClass::Block),
         ),
         (0x1044, FRAMES, 0, ProbeError::Request(0)),
-        (0x1044, FRAMES, 4097, ProbeError::Request(4097)),
+        (
+            0x1044,
+            FRAMES,
+            PAGE_SIZE as usize + 1,
+            ProbeError::Request(PAGE_SIZE as usize + 1),
+        ),
         (0x1044, unaligned, 32, ProbeError::Unaligned(DATA + 8)),
     ];
     for (device, frames, len, want) in refusals {
@@ -1166,7 +1171,7 @@ fn block(blk_fault: BlkFault) -> Machine {
     m.dev.disk = Some(disk(8));
     m.dev.blk_fault = blk_fault;
     // The probe's buffer frame holds the readable header too.
-    m.dma.push((DATA, 4096, false));
+    m.dma.push((DATA, PAGE_SIZE, false));
     m
 }
 
@@ -1552,7 +1557,7 @@ fn console(fault: Fault, queues: u32) -> Machine {
     // Offer F_MULTIPORT (bit 1) and F_EMERG_WRITE (bit 2) like QEMU virtio-serial-pci.
     m.bus.extra = (1 << 1) | (1 << 2);
     // The probe's buffer frame is read by the device here.
-    m.dma.push((DATA, 4096, false));
+    m.dma.push((DATA, PAGE_SIZE, false));
     m
 }
 
@@ -1658,7 +1663,11 @@ fn nuc19_console_probe_writes_port0() {
     // RX refusals before start touch no register.
     for (device, len, want) in [
         (0x1043, 0, ProbeError::Request(0)),
-        (0x1043, 4097, ProbeError::Request(4097)),
+        (
+            0x1043,
+            PAGE_SIZE as usize + 1,
+            ProbeError::Request(PAGE_SIZE as usize + 1),
+        ),
         (
             0x1044,
             8,
@@ -1689,7 +1698,11 @@ fn nuc19_console_probe_writes_port0() {
     // Refusals before start touch no register.
     for (device, len, want) in [
         (0x1043, 0, ProbeError::Request(0)),
-        (0x1043, 4097, ProbeError::Request(4097)),
+        (
+            0x1043,
+            PAGE_SIZE as usize + 1,
+            ProbeError::Request(PAGE_SIZE as usize + 1),
+        ),
         (
             0x1044,
             1,
@@ -1707,14 +1720,14 @@ fn nuc19_console_probe_writes_port0() {
 const NET_FRAMES: NetFrames = NetFrames {
     receive: ProbeFrames {
         desc: 0x60_0000,
-        avail: 0x60_1000,
-        used: 0x60_2000,
+        avail: 0x60_0000 + PAGE_SIZE,
+        used: 0x60_0000 + 2 * PAGE_SIZE,
         buffer: 0x62_0000,
     },
     transmit: ProbeFrames {
         desc: 0x61_0000,
-        avail: 0x61_1000,
-        used: 0x61_2000,
+        avail: 0x61_0000 + PAGE_SIZE,
+        used: 0x61_0000 + 2 * PAGE_SIZE,
         buffer: 0x63_0000,
     },
 };
@@ -1848,7 +1861,8 @@ impl NetMachine {
             let addr = u64::from_le_bytes(d[..8].try_into().unwrap());
             let len = u32::from_le_bytes(d[8..12].try_into().unwrap());
             let flags = u16::from_le_bytes([d[12], d[13]]);
-            let inside = addr >= frames.buffer && addr + u64::from(len) <= frames.buffer + 4096;
+            let inside =
+                addr >= frames.buffer && addr + u64::from(len) <= frames.buffer + PAGE_SIZE;
             if head >= SIZE || flags != [2, 0][q] || !inside || len == 0 {
                 self.violations.push(format!(
                     "queue {q} chain {head}: {addr:#x}+{len} flags {flags}"
@@ -3480,7 +3494,7 @@ fn nuc19_block_probe_write_fails_closed() {
         assert_eq!(m.dev.violations, Vec::<String>::new());
     }
     // An empty, ragged or over-a-page buffer touches no register.
-    for len in [0, 511, 513, 4608] {
+    for len in [0, 511, 513, PAGE_SIZE as usize + SECTOR] {
         let (got, m) = write_many(block(BlkFault::None), 0, &vec![0; len]);
         assert_eq!(got, Err(ProbeError::Request(len)));
         assert_eq!(m.bus.resets, 0, "{len}");

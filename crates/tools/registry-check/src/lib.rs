@@ -3,6 +3,7 @@
 
 pub mod boot_inventory;
 pub mod json;
+pub mod page_size_lint;
 pub mod placement;
 pub mod registries;
 pub mod scripts_gate;

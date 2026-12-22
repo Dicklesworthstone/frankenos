@@ -35,10 +35,10 @@ use fos_frame_sync::AllocBudget;
 use fos_nucleus_collections::{CollectionError, FallibleMap, FallibleVec};
 pub use fos_nucleus_object::{RegionId, Rights};
 
-pub const PAGE: u64 = 4096;
-pub const PAGE_16K: u64 = 16384;
-/// The canonical lower half on both ISAs, minus the null page.
-pub const USER_START: u64 = 0x1000;
+pub const PAGE: u64 = fos_frame_sync::PAGE_SIZE_4K;
+pub const PAGE_16K: u64 = fos_frame_sync::PAGE_SIZE_16K;
+/// The canonical lower half on both ISAs, minus the null guard page.
+pub const USER_START: u64 = fos_frame_sync::PAGE_SIZE_4K;
 pub const USER_END: u64 = 1 << 47;
 
 /// Record charges, paid by the address space's home region (areas) and by the
@@ -617,7 +617,7 @@ impl Vm {
         let (start, end) = span_with_page(
             start,
             end.wrapping_sub(start),
-            USER_START,
+            USER_START.max(page_size),
             USER_END,
             page_size,
         )?;

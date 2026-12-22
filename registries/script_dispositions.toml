@@ -419,6 +419,15 @@ last_pass_date = "2026-12-20"
 reason = "Full workspace rustc -Zunpretty=expanded placement build via RCH; scheduled bi-weekly."
 
 [[scripts]]
+path = "scripts/test_gov02_page_size_e2e.py"
+disposition = "scheduled"
+owner = "GOV.02"
+cadence_days = 14
+last_pass_commit = "5bc626643f2f0bb18ae4dba0a571f420ba5b2627"
+last_pass_date = "2026-12-22"
+reason = "Plan §6.9 page-size literal lint above Frame + dual-granule (4 KiB and 16 KiB) Nucleus suite via RCH (fos-gmu0o.13); scheduled bi-weekly."
+
+[[scripts]]
 path = "scripts/test_gov03_e2e.py"
 disposition = "gated"
 owner = "GOV.03"

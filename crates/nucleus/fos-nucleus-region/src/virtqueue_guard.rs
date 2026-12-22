@@ -368,6 +368,7 @@ struct NetControl {
 pub struct VirtqueueGuard {
     device_class: VirtioDeviceClass,
     mode: TransportMode,
+    page_size: u64,
     negotiated_features: u64,
     msix: MsixWindow,
     reset_epoch: u64,
@@ -385,7 +386,7 @@ pub struct VirtqueueGuard {
 }
 
 fn page_aligned_span(addr: u64, len: u64, granule: u64) -> Option<(u64, u64)> {
-    if len == 0 || granule < 4096 || !granule.is_power_of_two() {
+    if len == 0 || granule < fos_frame_sync::PAGE_SIZE_4K || !granule.is_power_of_two() {
         return None;
     }
     let start = addr & !(granule - 1);
@@ -456,6 +457,7 @@ impl VirtqueueGuard {
         Ok(Self {
             device_class,
             mode,
+            page_size: fos_frame_sync::PAGE_SIZE,
             negotiated_features: requested_features,
             msix,
             reset_epoch: 1,
@@ -471,6 +473,24 @@ impl VirtqueueGuard {
             gpu_pins: FallibleVec::new(),
             refusals: FallibleVec::new(),
         })
+    }
+
+    /// Active architectural page size used for PFN translation and MSI-X alias checks (Plan §6.9).
+    pub const fn page_size(&self) -> u64 {
+        self.page_size
+    }
+
+    /// Override the guard's active architectural page size (`4 KiB` or `16 KiB`) before registering
+    /// buffers or creating queues (Plan §6.9 dual-granule lab verification).
+    pub fn with_page_size(mut self, page_size: u64) -> Result<Self, GuardError> {
+        if (page_size != fos_frame_sync::PAGE_SIZE_4K && page_size != fos_frame_sync::PAGE_SIZE_16K)
+            || !self.buffers.is_empty()
+            || !self.queues.is_empty()
+        {
+            return Err(GuardError::InvalidConfig);
+        }
+        self.page_size = page_size;
+        Ok(self)
     }
 
     pub const fn mode(&self) -> TransportMode {
@@ -704,7 +724,7 @@ impl VirtqueueGuard {
             let write = d.direction == DmaDirection::DeviceWrite;
             *entry = RingDesc {
                 slot: cursor,
-                addr: b.base_pfn.checked_mul(4096)?.checked_add(d.offset)?,
+                addr: b.base_pfn.checked_mul(self.page_size)?.checked_add(d.offset)?,
                 len: u32::try_from(d.len).ok()?,
                 flags: if last { 0 } else { DESC_F_NEXT } | if write { DESC_F_WRITE } else { 0 },
                 next,
@@ -805,21 +825,22 @@ impl VirtqueueGuard {
         {
             return Err(GuardError::BufferHandleInvalid);
         }
-        let Some(pa_start) = base_pfn.checked_mul(4096) else {
+        let page_size = self.page_size;
+        let Some(pa_start) = base_pfn.checked_mul(page_size) else {
             return Err(GuardError::ExtentOutOfBounds);
         };
-        let Some((new_s, new_e)) = page_aligned_span(pa_start, len_bytes, 4096) else {
+        let Some((new_s, new_e)) = page_aligned_span(pa_start, len_bytes, page_size) else {
             return Err(GuardError::ExtentOutOfBounds);
         };
         // Reject physical aliasing with MSI-X table/PBA or any existing live buffer handle
         // (including guarded queue ring frames) so a second handle cannot bypass DMA exclusivity!
-        if let Some((ts, te)) = page_aligned_span(self.msix.table_pa, self.msix.table_len, 4096)
+        if let Some((ts, te)) = page_aligned_span(self.msix.table_pa, self.msix.table_len, page_size)
             && spans_overlap(new_s, new_e, ts, te)
         {
             return Err(GuardError::MsixAliasOrWriteDenied);
         }
         if self.msix.pba_len > 0
-            && let Some((ps, pe)) = page_aligned_span(self.msix.pba_pa, self.msix.pba_len, 4096)
+            && let Some((ps, pe)) = page_aligned_span(self.msix.pba_pa, self.msix.pba_len, page_size)
             && spans_overlap(new_s, new_e, ps, pe)
         {
             return Err(GuardError::MsixAliasOrWriteDenied);
@@ -830,13 +851,13 @@ impl VirtqueueGuard {
             }
             // Two live handles sharing `base_pfn` always alias page 0 even for scatter-gather
             // GPU buffers; for non-GPU devices buffers represent contiguous DMA spans, so reject
-            // any overlapping 4 KiB page range up front.
+            // any overlapping active-granule page range up front.
             if existing.base_pfn == base_pfn {
                 return Err(GuardError::DuplicateOrInteriorPublication);
             }
             if self.device_class != VirtioDeviceClass::Gpu2d
-                && let Some(ex_pa) = existing.base_pfn.checked_mul(4096)
-                && let Some((ex_s, ex_e)) = page_aligned_span(ex_pa, existing.len_bytes, 4096)
+                && let Some(ex_pa) = existing.base_pfn.checked_mul(page_size)
+                && let Some((ex_s, ex_e)) = page_aligned_span(ex_pa, existing.len_bytes, page_size)
                 && spans_overlap(new_s, new_e, ex_s, ex_e)
             {
                 return Err(GuardError::DuplicateOrInteriorPublication);
@@ -957,9 +978,10 @@ impl VirtqueueGuard {
                 }
             }
         }
+        let page_size = self.page_size;
         let req_pa_start = b
             .base_pfn
-            .checked_mul(4096)
+            .checked_mul(page_size)
             .and_then(|pa| pa.checked_add(req.offset))
             .ok_or(GuardError::ExtentOutOfBounds)?;
         let req_pa_end = req_pa_start
@@ -970,7 +992,7 @@ impl VirtqueueGuard {
         for ring_buf in self.buffers.as_slice() {
             if ring_buf.pinned_by_queue
                 && !ring_buf.released
-                && let Some(r_pa) = ring_buf.base_pfn.checked_mul(4096)
+                && let Some(r_pa) = ring_buf.base_pfn.checked_mul(page_size)
                 && let Some(r_end) = r_pa.checked_add(ring_buf.len_bytes)
                 && spans_overlap(req_pa_start, req_pa_end, r_pa, r_end)
             {
@@ -996,7 +1018,7 @@ impl VirtqueueGuard {
                 .find(|buf| buf.handle_id == ld.buf_handle)
                 && let Some(ld_pa_start) = lb
                     .base_pfn
-                    .checked_mul(4096)
+                    .checked_mul(page_size)
                     .and_then(|pa| pa.checked_add(ld.offset))
                 && let Some(ld_pa_end) = ld_pa_start.checked_add(ld.len)
                 && spans_overlap(req_pa_start, req_pa_end, ld_pa_start, ld_pa_end)
@@ -1091,12 +1113,33 @@ impl VirtqueueGuard {
             };
             let req_end = req.offset + req.len;
             let req_b = self.buffers.as_slice()[bpos];
-            let req_pa_start = req_b.base_pfn * 4096 + req.offset;
-            let req_pa_end = req_pa_start + req.len;
+            let page_size = self.page_size;
+            let Some(req_pa_start) = req_b
+                .base_pfn
+                .checked_mul(page_size)
+                .and_then(|pa| pa.checked_add(req.offset))
+            else {
+                self.record_refusal(GuardError::ExtentOutOfBounds, req.buf_handle, budget);
+                return Err(GuardError::ExtentOutOfBounds);
+            };
+            let Some(req_pa_end) = req_pa_start.checked_add(req.len) else {
+                self.record_refusal(GuardError::ExtentOutOfBounds, req.buf_handle, budget);
+                return Err(GuardError::ExtentOutOfBounds);
+            };
             for (j, prev) in chain[..i].iter().enumerate() {
                 let prev_b = self.buffers.as_slice()[buf_indices[j]];
-                let prev_pa_start = prev_b.base_pfn * 4096 + prev.offset;
-                let prev_pa_end = prev_pa_start + prev.len;
+                let Some(prev_pa_start) = prev_b
+                    .base_pfn
+                    .checked_mul(page_size)
+                    .and_then(|pa| pa.checked_add(prev.offset))
+                else {
+                    self.record_refusal(GuardError::ExtentOutOfBounds, prev.buf_handle, budget);
+                    return Err(GuardError::ExtentOutOfBounds);
+                };
+                let Some(prev_pa_end) = prev_pa_start.checked_add(prev.len) else {
+                    self.record_refusal(GuardError::ExtentOutOfBounds, prev.buf_handle, budget);
+                    return Err(GuardError::ExtentOutOfBounds);
+                };
                 let same_handle_overlap = prev.buf_handle == req.buf_handle
                     && spans_overlap(req.offset, req_end, prev.offset, prev.offset + prev.len);
                 let phys_overlap = spans_overlap(req_pa_start, req_pa_end, prev_pa_start, prev_pa_end);

@@ -110,8 +110,13 @@ fn close_reserve(s: &mut Steps) -> Result<(), String> {
         priority_ceiling: 4,
         deadline: 100,
     };
-    let mut rt =
-        RegionRuntime::with_budget(root, true, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let mut rt = RegionRuntime::with_budget(
+        root,
+        true,
+        fos_frame_sync::PAGE_SIZE as u32,
+        &mut b,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     s.text("root", balances(&rt, ROOT_REGION));
     let reply = rt.step(RegionOp::CarveBudget(ROOT_REGION, grant(6, 5, 2)), &mut b);
     let p = child(&reply);
@@ -217,7 +222,8 @@ fn ticket(reply: &Result<RegionReply, RegionError>) -> Result<TicketId, String> 
 /// one settlement per ticket, exact exhaustion, and cancel after a partial spend.
 fn carve_spend(s: &mut Steps) -> Result<(), String> {
     let mut b = AllocBudget::unlimited();
-    let mut rt = RegionRuntime::new_cost(12, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let mut rt = RegionRuntime::new_cost(12, fos_frame_sync::PAGE_SIZE as u32, &mut b)
+        .map_err(|e| format!("{e:?}"))?;
     s.text("root", terms(&rt, ROOT_REGION));
     let reply = rt.step(RegionOp::Carve(ROOT_REGION, 5), &mut b);
     let c = child(&reply);
@@ -330,8 +336,13 @@ fn held_guest_close(s: &mut Steps) -> Result<(), String> {
         priority_ceiling: 4,
         deadline: 100,
     };
-    let mut rt =
-        RegionRuntime::with_budget(root, true, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let mut rt = RegionRuntime::with_budget(
+        root,
+        true,
+        fos_frame_sync::PAGE_SIZE as u32,
+        &mut b,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let grant = Budget {
         cost: 8,
         cpu: 8,
@@ -425,7 +436,8 @@ fn handle(reply: &Result<RegionReply, RegionError>) -> Result<HandleValue, Strin
 /// change, and the transfer's source keeps its handle.
 fn resurrection(s: &mut Steps) -> Result<(), String> {
     let mut b = AllocBudget::unlimited();
-    let mut rt = RegionRuntime::new_cost(30, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let mut rt = RegionRuntime::new_cost(30, fos_frame_sync::PAGE_SIZE as u32, &mut b)
+        .map_err(|e| format!("{e:?}"))?;
     let a = child(&rt.step(RegionOp::Carve(ROOT_REGION, 6), &mut b))?;
     let t = ticket(&rt.step(RegionOp::Reserve(a, 2), &mut b))?;
     let h = handle(&rt.step(RegionOp::Create(a, 5), &mut b))?;
@@ -503,7 +515,8 @@ fn funded_root(b: &mut AllocBudget) -> Result<RegionRuntime, String> {
         priority_ceiling: 4,
         deadline: 100,
     };
-    RegionRuntime::with_budget(root, true, 4096, b).map_err(|e| format!("{e:?}"))
+    RegionRuntime::with_budget(root, true, fos_frame_sync::PAGE_SIZE as u32, b)
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn guest(reply: &Result<RegionReply, RegionError>) -> Result<fos_nucleus_region::GuestId, String> {
@@ -629,7 +642,8 @@ fn guest_transitions(s: &mut Steps) -> Result<(), String> {
 /// reported as a leak naming the ticket, its owner and its amount.
 fn settle_once(s: &mut Steps) -> Result<(), String> {
     let mut b = AllocBudget::unlimited();
-    let mut rt = RegionRuntime::new_cost(12, 4096, &mut b).map_err(|e| format!("{e:?}"))?;
+    let mut rt = RegionRuntime::new_cost(12, fos_frame_sync::PAGE_SIZE as u32, &mut b)
+        .map_err(|e| format!("{e:?}"))?;
     let a = child(&rt.step(RegionOp::Carve(ROOT_REGION, 6), &mut b))?;
     let t0 = ticket(&rt.step(RegionOp::Reserve(a, 2), &mut b))?;
     let t1 = ticket(&rt.step(RegionOp::Reserve(a, 3), &mut b))?;

@@ -395,7 +395,10 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
             }
             let bps = u16::from_le_bytes([bytes[11], bytes[12]]);
             let spc = bytes[13];
-            if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 || !spc.is_power_of_two() {
+            if !matches!(bps, 512 | 1024 | 2048 | NTFS_MAX_SECTOR_BYTES)
+                || spc == 0
+                || !spc.is_power_of_two()
+            {
                 return Err(FormatError::MalformedVolume {
                     format,
                     reason: "invalid NTFS sector/cluster geometry".into(),
@@ -410,7 +413,7 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
             Ok(())
         }
         SecondaryFormat::Btrfs => {
-            if bytes.len() < 4096 {
+            if bytes.len() < BTRFS_SUPERBLOCK_MIN_BYTES {
                 return Err(FormatError::MalformedVolume {
                     format,
                     reason: "truncated btrfs superblock".into(),
@@ -426,7 +429,7 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
             let sectorsize =
                 u32::from_le_bytes([bytes[0x90], bytes[0x91], bytes[0x92], bytes[0x93]]);
             let nodesize = u32::from_le_bytes([bytes[0x94], bytes[0x95], bytes[0x96], bytes[0x97]]);
-            if !matches!(sectorsize, 4096 | 16384)
+            if !matches!(sectorsize, BTRFS_SECTOR_4K_BYTES | 16384)
                 || !nodesize.is_power_of_two()
                 || nodesize < sectorsize
             {
@@ -466,8 +469,17 @@ pub fn validate_secondary_header(format: SecondaryFormat, bytes: &[u8]) -> Resul
     }
 }
 
+/// Maximum NTFS logical sector size (bytes per sector, filesystem on-disk geometry).
+const NTFS_MAX_SECTOR_BYTES: u16 = 4096;
+/// Minimum Btrfs primary superblock buffer size in bytes (filesystem on-disk geometry).
+const BTRFS_SUPERBLOCK_MIN_BYTES: usize = 4096;
+/// Standard 4 KiB Btrfs on-disk sector size in bytes.
+const BTRFS_SECTOR_4K_BYTES: u32 = 4096;
+/// Fixed byte size of synthetic secondary-filesystem fixture images.
+const SECONDARY_FIXTURE_IMAGE_BYTES: usize = 4096;
+
 pub fn make_valid_ntfs_image() -> Vec<u8> {
-    let mut b = vec![0u8; 4096];
+    let mut b = vec![0u8; SECONDARY_FIXTURE_IMAGE_BYTES];
     b[3..11].copy_from_slice(b"NTFS    ");
     b[11..13].copy_from_slice(&512u16.to_le_bytes());
     b[13] = 8;
@@ -478,16 +490,16 @@ pub fn make_valid_ntfs_image() -> Vec<u8> {
 }
 
 pub fn make_valid_btrfs_image() -> Vec<u8> {
-    let mut b = vec![0u8; 4096];
+    let mut b = vec![0u8; SECONDARY_FIXTURE_IMAGE_BYTES];
     b[0x40..0x48].copy_from_slice(b"_BHRfS_M");
-    b[0x90..0x94].copy_from_slice(&4096u32.to_le_bytes());
+    b[0x90..0x94].copy_from_slice(&BTRFS_SECTOR_4K_BYTES.to_le_bytes());
     b[0x94..0x98].copy_from_slice(&16384u32.to_le_bytes());
     b[1024..1041].copy_from_slice(b"BTRFS-IMPORT-DATA");
     b
 }
 
 pub fn make_valid_zfs_image() -> Vec<u8> {
-    let mut b = vec![0u8; 4096];
+    let mut b = vec![0u8; SECONDARY_FIXTURE_IMAGE_BYTES];
     b[0..8].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
     b[8..16].copy_from_slice(&5000u64.to_le_bytes());
     b[16..24].copy_from_slice(&42u64.to_le_bytes());

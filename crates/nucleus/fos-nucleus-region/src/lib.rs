@@ -65,8 +65,8 @@ use fos_nucleus_object::{
 /// Root region coordinate (always index 0).
 pub const ROOT_REGION: RegionId = 0;
 
-/// Supported architectural page sizes for two-granule trace replay (`fos-vn5h`, §6).
-pub const SUPPORTED_PAGE_SIZES: [u32; 2] = [4096, 16384];
+/// Supported architectural page sizes for two-granule trace replay (`fos-vn5h`, §6.9).
+pub const SUPPORTED_PAGE_SIZES: [u32; 2] = fos_frame_sync::SUPPORTED_PAGE_SIZES;
 
 /// Opaque obligation ticket identifier (append-only, never reused).
 pub type TicketId = usize;

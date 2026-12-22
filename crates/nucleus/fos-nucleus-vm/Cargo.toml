@@ -12,6 +12,10 @@ fos-frame-sync = { path = "../../frame/fos-frame-sync" }
 fos-nucleus-collections = { path = "../fos-nucleus-collections" }
 fos-nucleus-object = { path = "../fos-nucleus-object" }
 
+[features]
+default = []
+page-16k = ["fos-frame-sync/page-16k"]
+
 [lints.rust]
 unsafe_code = "forbid"
 

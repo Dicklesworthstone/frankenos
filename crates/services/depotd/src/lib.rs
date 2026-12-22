@@ -17,7 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DEPOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub const PAGE_SIZE: usize = 4096;
+/// Fixed content-addressed BLAKE3 sealing chunk size (4 KiB, independent of host CPU page granule).
+pub const DEPOT_SEAL_BLOCK_BYTES: usize = 4096;
+/// Alias for [`DEPOT_SEAL_BLOCK_BYTES`] used by per-block Depot sealing.
+pub const PAGE_SIZE: usize = DEPOT_SEAL_BLOCK_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Embedding {

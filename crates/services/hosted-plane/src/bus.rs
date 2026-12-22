@@ -9721,7 +9721,8 @@ fn serve_nerve_connection(
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
+    const SOCKET_READ_CHUNK_BYTES: usize = 4096;
+    let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];
     let mut complete = false;
     while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
         match stream.read(&mut chunk) {

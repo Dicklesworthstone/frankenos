@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
+/// Maximum configurable `service.ffsd.max_dirty_mb` dirty-cache ceiling (in MiB, not a page size).
+const MAX_FFSD_DIRTY_MB: u64 = 4096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigScope {
     System,
@@ -445,7 +448,7 @@ impl ConfigTransactor {
                 owner_principal: "admin:sys".into(),
                 default: ConfigValue::Uint(64),
                 min_uint: Some(8),
-                max_uint: Some(4096),
+                max_uint: Some(MAX_FFSD_DIRTY_MB),
                 requires_restart: true,
                 guarded: true,
                 early_boot_shared: false,

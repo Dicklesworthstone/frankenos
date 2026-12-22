@@ -7231,8 +7231,11 @@ fn verify_gft07_unit_suite() {
 }
 
 fn build_real_static_elf64(machine: u16, code: &[u8], data: &[u8]) -> Vec<u8> {
+    // Align PT_LOAD segments at 16 KiB (`0x4000`) boundaries so the identical ELF64 binary
+    // is W^X-disjoint and valid on both 4 KiB (x86_64/Linux) and 16 KiB (aarch64/Apple Silicon)
+    // page granules!
     assert!(code.len() <= 0x1000 && data.len() <= 0x1000);
-    let mut img = vec![0u8; 0x3000];
+    let mut img = vec![0u8; 0xC000];
     // ELF64 header at 0x0000
     img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
     img[4] = 2; // ELFCLASS64
@@ -7241,7 +7244,7 @@ fn build_real_static_elf64(machine: u16, code: &[u8], data: &[u8]) -> Vec<u8> {
     img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     img[18..20].copy_from_slice(&machine.to_le_bytes());
     img[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    img[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
+    img[24..32].copy_from_slice(&0x40_4000u64.to_le_bytes()); // e_entry
     img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
     img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
     img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
@@ -7266,34 +7269,34 @@ fn build_real_static_elf64(machine: u16, code: &[u8], data: &[u8]) -> Vec<u8> {
         img[o + 48..o + 56].copy_from_slice(&p_align.to_le_bytes());
     };
     // Phdr 0: PF_R header page (0x40_0000)
-    write_phdr(0, 1, 4, 0x0000, 0x40_0000, 0x1000, 0x1000, 0x1000);
-    // Phdr 1: PF_R|PF_X .text (0x40_1000)
+    write_phdr(0, 1, 4, 0x0000, 0x40_0000, 0x1000, 0x1000, 0x4000);
+    // Phdr 1: PF_R|PF_X .text (0x40_4000)
     write_phdr(
         1,
         1,
         5,
-        0x1000,
-        0x40_1000,
+        0x4000,
+        0x40_4000,
         code.len().max(1) as u64,
         code.len().max(1) as u64,
-        0x1000,
+        0x4000,
     );
-    // Phdr 2: PF_R|PF_W .data/.bss (0x40_2000)
+    // Phdr 2: PF_R|PF_W .data/.bss (0x40_8000)
     write_phdr(
         2,
         1,
         6,
-        0x2000,
-        0x40_2000,
+        0x8000,
+        0x40_8000,
         data.len().max(1) as u64,
         0x1000,
-        0x1000,
+        0x4000,
     );
     // Phdr 3: PT_GNU_STACK non-executable (PF_R|PF_W)
     write_phdr(3, 0x6474_E551, 6, 0, 0, 0, 0, 16);
 
-    img[0x1000..0x1000 + code.len()].copy_from_slice(code);
-    img[0x2000..0x2000 + data.len()].copy_from_slice(data);
+    img[0x4000..0x4000 + code.len()].copy_from_slice(code);
+    img[0x8000..0x8000 + data.len()].copy_from_slice(data);
     img
 }
 
@@ -7317,39 +7320,39 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         0x49, 0x89, 0xC4, // mov r12, rax (fd)
         0x31, 0xC0, // xor eax, eax (SYS_read)
         0x4C, 0x89, 0xE7, // mov rdi, r12
-        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0xBE, 0x00, 0x80, 0x40, 0x00, // mov esi, 0x408000
         0xBA, 0x40, 0x00, 0x00, 0x00, // mov edx, 64
         0x0F, 0x05, // syscall
         0x49, 0x89, 0xC5, // mov r13, rax (nread)
         0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
         0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1 (stdout)
-        0xBE, 0x00, 0x20, 0x40, 0x00, // mov esi, 0x402000
+        0xBE, 0x00, 0x80, 0x40, 0x00, // mov esi, 0x408000
         0x4C, 0x89, 0xEA, // mov rdx, r13
         0x0F, 0x05, // syscall
         0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (SYS_close)
         0x4C, 0x89, 0xE7, // mov rdi, r12
         0x0F, 0x05, // syscall
         0xB8, 0x25, 0x01, 0x00, 0x00, // mov eax, 293 (SYS_pipe2)
-        0xBF, 0x00, 0x21, 0x40, 0x00, // mov edi, 0x402100
+        0xBF, 0x00, 0x81, 0x40, 0x00, // mov edi, 0x408100
         0xBE, 0x00, 0x00, 0x08, 0x00, // mov esi, 0x80000 (O_CLOEXEC)
         0x0F, 0x05, // syscall
-        0xBB, 0x00, 0x21, 0x40, 0x00, // mov ebx, 0x402100
+        0xBB, 0x00, 0x81, 0x40, 0x00, // mov ebx, 0x408100
         0x44, 0x8B, 0x33, // mov r14d, [rbx] (r_fd)
         0x44, 0x8B, 0x7B, 0x04, // mov r15d, [rbx + 4] (w_fd)
         0xB8, 0x14, 0x00, 0x00, 0x00, // mov eax, 20 (SYS_writev)
         0x4C, 0x89, 0xFF, // mov rdi, r15 (w_fd)
-        0xBE, 0x00, 0x22, 0x40, 0x00, // mov esi, 0x402200 (write_iov)
+        0xBE, 0x00, 0x82, 0x40, 0x00, // mov esi, 0x408200 (write_iov)
         0xBA, 0x02, 0x00, 0x00, 0x00, // mov edx, 2
         0x0F, 0x05, // syscall
         0xB8, 0x13, 0x00, 0x00, 0x00, // mov eax, 19 (SYS_readv)
         0x4C, 0x89, 0xF7, // mov rdi, r14 (r_fd)
-        0xBE, 0x40, 0x22, 0x40, 0x00, // mov esi, 0x402240 (read_iov)
+        0xBE, 0x40, 0x82, 0x40, 0x00, // mov esi, 0x408240 (read_iov)
         0xBA, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
         0x0F, 0x05, // syscall
         0x49, 0x89, 0xC5, // mov r13, rax (pipe_n)
         0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1 (SYS_write)
         0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1
-        0xBE, 0x80, 0x23, 0x40, 0x00, // mov esi, 0x402380
+        0xBE, 0x80, 0x83, 0x40, 0x00, // mov esi, 0x408380
         0x4C, 0x89, 0xEA, // mov rdx, r13
         0x0F, 0x05, // syscall
         0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3 (close r_fd)
@@ -7363,13 +7366,13 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         0x0F, 0x05, // syscall
     ];
     let mut x86_data = vec![0u8; 0x400];
-    // write_iov[0] = (0x402300, 5), write_iov[1] = (0x402310, 3)
-    x86_data[0x200..0x208].copy_from_slice(&0x40_2300u64.to_le_bytes());
+    // write_iov[0] = (0x408300, 5), write_iov[1] = (0x408310, 3)
+    x86_data[0x200..0x208].copy_from_slice(&0x40_8300u64.to_le_bytes());
     x86_data[0x208..0x210].copy_from_slice(&5u64.to_le_bytes());
-    x86_data[0x210..0x218].copy_from_slice(&0x40_2310u64.to_le_bytes());
+    x86_data[0x210..0x218].copy_from_slice(&0x40_8310u64.to_le_bytes());
     x86_data[0x218..0x220].copy_from_slice(&3u64.to_le_bytes());
-    // read_iov[0] = (0x402380, 8)
-    x86_data[0x240..0x248].copy_from_slice(&0x40_2380u64.to_le_bytes());
+    // read_iov[0] = (0x408380, 8)
+    x86_data[0x240..0x248].copy_from_slice(&0x40_8380u64.to_le_bytes());
     x86_data[0x248..0x250].copy_from_slice(&8u64.to_le_bytes());
     x86_data[0x300..0x305].copy_from_slice(b"PIPE:");
     x86_data[0x310..0x313].copy_from_slice(b"OK\n");
@@ -7457,8 +7460,8 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let svc0 = 0xD400_0001u32;
 
     let arm_insns: &[u32] = &[
-        // x19 = 0x40_2000 (data base)
-        movz(19, 0x2000, 0),
+        // x19 = 0x40_8000 (data base)
+        movz(19, 0x8000, 0),
         movk(19, 0x0040, 1),
         // uname(0x402000) -> x8 = 160
         mov_reg(0, 19),
@@ -7578,11 +7581,11 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let escape_code: &[u8] = &[
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
-        0xBE, 0x00, 0x20, 0x40, 0x00, // "../../outside_secret"
+        0xBE, 0x00, 0x80, 0x40, 0x00, // "../../outside_secret"
         0x31, 0xD2, // O_RDONLY
         0x0F, 0x05, 0x49, 0x89, 0xC4, // r12 = ret1 (-1)
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
-        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, 0xBE, 0x40, 0x20, 0x40,
+        0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, 0xBE, 0x40, 0x80, 0x40,
         0x00, // "/escape_link"
         0x31, 0xD2, 0x0F, 0x05, 0x49, 0x01, 0xC4, // add r12, rax (ret1 + ret2 == -2)
         0x31, 0xFF, // xor edi, edi
@@ -7615,7 +7618,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let wx_write_elf = build_real_static_elf64(
         EM_X86_64,
         &[
-            0xB9, 0x00, 0x10, 0x40, 0x00, // mov ecx, 0x401000 (.text RX!)
+            0xB9, 0x00, 0x40, 0x40, 0x00, // mov ecx, 0x404000 (.text RX!)
             0x48, 0x89, 0x01, // mov [rcx], rax -> MUST FAULT WriteProtected!
         ],
         &[0],
@@ -7633,7 +7636,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
         .expect("wx fault returns clean retired report");
     assert_eq!(
         wx_rep.fault,
-        Some(GraftExecFault::WriteProtected { va: 0x40_1000 })
+        Some(GraftExecFault::WriteProtected { va: 0x40_4000 })
     );
     assert_eq!(wx_rep.live_images_after, 0);
     assert_eq!(wx_rep.live_staged_pages_after, 0);
@@ -7706,7 +7709,7 @@ fn verify_graft_zone_exec_dual_isa_and_linux_parity() {
     let ro_write_code: &[u8] = &[
         0xB8, 0x01, 0x01, 0x00, 0x00, // openat
         0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF, // AT_FDCWD
-        0xBE, 0x00, 0x20, 0x40, 0x00, // "/pwn.txt"
+        0xBE, 0x00, 0x80, 0x40, 0x00, // "/pwn.txt"
         0xBA, 0x41, 0x00, 0x00, 0x00, // O_WRONLY | O_CREAT (0o101 = 0x41)
         0x0F, 0x05, 0x31, 0xFF, 0x48, 0x29, 0xC7, // sub rdi, rax (0 - (-13) == 13)
         0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05,

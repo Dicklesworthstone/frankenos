@@ -1578,10 +1578,13 @@ pub fn serve_unix_socket_with_options(
     run_res
 }
 
+/// Stream read chunk size for `ffsd` Unix-socket IPC framing (not a CPU page size).
+const SOCKET_READ_CHUNK_BYTES: usize = 4096;
+
 fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
     let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
     let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];
     let mut saw_newline = false;
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {

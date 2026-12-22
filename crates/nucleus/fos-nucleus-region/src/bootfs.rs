@@ -13,7 +13,10 @@ use fos_nucleus_collections::FallibleVec;
 
 pub const BOOTFS_MAGIC: [u8; 8] = *b"FOSBFS01";
 pub const BOOTFS_VERSION: u32 = 1;
-pub const BOOTFS_PAGE_SIZE: usize = 4096;
+/// Fixed on-disk `FOSBFS01` BLAKE3 digest block size (independent of CPU page granule).
+pub const BOOTFS_BLOCK_BYTES: usize = 4096;
+/// Alias for [`BOOTFS_BLOCK_BYTES`] preserved for archive readers.
+pub const BOOTFS_PAGE_SIZE: usize = BOOTFS_BLOCK_BYTES;
 pub const BOOTFS_HEADER_LEN: usize = 64;
 pub const BLAKE3_OUT_LEN: usize = 32;
 

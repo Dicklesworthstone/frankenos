@@ -380,6 +380,9 @@ pub struct RadixDirectory {
     writer_claimed: AtomicBool,
 }
 
+/// Upper bound on tracked epoch slots per `RadixDirectory` (`EpochDomain` capacity limit).
+pub const MAX_EPOCH_SLOTS: usize = 4096;
+
 impl RadixDirectory {
     pub fn try_new(
         key_limit: usize,
@@ -390,7 +393,7 @@ impl RadixDirectory {
         if key_limit == 0
             || key_limit > RADIX_FANOUT * RADIX_FANOUT
             || max_slots == 0
-            || max_slots > 4096
+            || max_slots > MAX_EPOCH_SLOTS
         {
             return Err(CollectionError::Sync(SyncError::InvalidCapacity));
         }

@@ -3356,9 +3356,9 @@ reason = "Scheduled weekly."
         walk_rs(&root, &root.join("crates"), &mut live_rs);
         let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-22")
             .expect("live workspace script dispositions must pass");
-        assert_eq!(rep.total, 160);
+        assert_eq!(rep.total, 161);
         assert_eq!(rep.gated, 122);
-        assert_eq!(rep.scheduled, 30);
+        assert_eq!(rep.scheduled, 31);
         assert_eq!(rep.superseded, 8);
         assert!(rep.overdue_scheduled.is_empty());
     }
@@ -3642,5 +3642,149 @@ mod tests {
         let bad_rep = check_fos_boot_items(&clean_unit, &bad_inv, &live_triples);
         assert!(bad_rep.invalid_entries >= 1);
         assert!(!bad_rep.gate_usable());
+    }
+
+    #[test]
+    fn fos_gmu0o_13_page_size_literal_lint_live_and_seeded_controls() {
+        use crate::page_size_lint::{
+            AuditedLayer, LiteralSpelling, PageSizeLintReason, check_page_size_literals,
+        };
+        use std::collections::BTreeMap;
+
+        // 1. Live workspace crates above Frame MUST pass with 0 violations and accept
+        //    existing non-page named constants (block sizes, buffer limits, bitflags).
+        let root = repo_root();
+        let mut live_files = BTreeMap::new();
+        fn walk_rs(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let p = entry.expect("entry").path();
+                if p.is_dir() {
+                    if p.file_name().and_then(|s| s.to_str()) == Some("target") {
+                        continue;
+                    }
+                    walk_rs(base, &p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let rel = p
+                        .strip_prefix(base)
+                        .expect("strip")
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.insert(rel, fs::read_to_string(&p).expect("read rs"));
+                }
+            }
+        }
+        walk_rs(&root, &root.join("crates"), &mut live_files);
+        let live_rep = check_page_size_literals(&live_files);
+        assert!(live_rep.files_scanned > 0, "must scan live crates above Frame");
+        assert!(live_rep.crates_scanned >= 8, "expected Nucleus, Driver, and Service crates");
+        assert!(
+            live_rep.named_non_page_consts_accepted >= 10,
+            "expected harmless named block/limit/bitflag constants to be accepted"
+        );
+        assert!(
+            live_rep.is_clean(),
+            "live workspace above Frame has page-size literal violations: {:?}",
+            live_rep.findings
+        );
+
+        // 2. Harmless named non-page constants MUST be accepted, along with Frame code,
+        //    comments, string literals, MiB expressions (`4 * 1024 * 1024`), and `#[cfg(test)]`.
+        let mut harmless = BTreeMap::new();
+        harmless.insert(
+            "crates/services/ffsd/src/device.rs".to_owned(),
+            r#"
+pub const BLOCK_SIZE: usize = 4096;
+pub const MAX_WATCH_CAPACITY: usize = 4_096;
+pub const BLK_F_MQ: u64 = 1 << 12;
+pub const BIG_BUF: usize = 4 * 1024 * 1024;
+// 4096 in a comment and "0x1000" in a string literal must never trigger.
+pub fn msg() -> &'static str { "4096 0x1000 1 << 12 4 * 1024" }
+#[cfg(test)]
+mod tests {
+    fn test_only() -> u64 { 4096 + 0x1000 + (1 << 12) + (4 * 1024) }
+}
+"#
+            .to_owned(),
+        );
+        harmless.insert(
+            "crates/frame/fos-frame-x86_64/src/paging.rs".to_owned(),
+            "pub const PAGE_SIZE_4K: u64 = 4096;\nfn frame_ok(n: u64) -> u64 { n * 4096 }\n"
+                .to_owned(),
+        );
+        let harmless_rep = check_page_size_literals(&harmless);
+        assert!(
+            harmless_rep.is_clean(),
+            "harmless named non-page constants or Frame code were rejected: {:?}",
+            harmless_rep.findings
+        );
+        assert_eq!(harmless_rep.files_scanned, 1);
+        assert_eq!(harmless_rep.named_non_page_consts_accepted, 3);
+
+        // 3. Seeded negative controls across ALL 4 layers (Nucleus, Graft, Driver, Service)
+        //    and ALL 4 spellings (`4096`, `0x1000`, `1 << 12`, `4 * 1024`) plus page-size consts
+        //    and block-evasion consts MUST all be refused!
+        let mut seeded = BTreeMap::new();
+        seeded.insert(
+            "crates/nucleus/fos-nucleus-region/src/containment.rs".to_owned(),
+            "pub fn charge(pages: u64) -> Option<u64> { pages.checked_mul(4096) }\n".to_owned(),
+        );
+        seeded.insert(
+            "crates/graft/fos-graft-core/src/mm.rs".to_owned(),
+            "pub fn next_va(va: u64) -> u64 { va + 0x1000 }\n".to_owned(),
+        );
+        seeded.insert(
+            "crates/drivers/fos-drv-virtio/src/ring.rs".to_owned(),
+            "pub fn ring_bytes(n: usize) -> usize { n * (1 << 12) }\n".to_owned(),
+        );
+        seeded.insert(
+            "crates/services/ffsd/src/cache.rs".to_owned(),
+            concat!(
+                "pub const PAGE_SIZE: usize = 4096;\n",
+                "pub fn slab_bytes(n: usize) -> usize { n * (4 * 1024) }\n",
+                "const SNEAKY_LIMIT: usize = { let p = 4096; p };\n",
+                "#[cfg(any(target_arch = \"x86_64\", test))]\n",
+                "fn cfg_bypass(n: u64) -> u64 { n * 4096 }\n"
+            )
+            .to_owned(),
+        );
+        let seeded_rep = check_page_size_literals(&seeded);
+        assert_eq!(seeded_rep.files_scanned, 4);
+        assert_eq!(seeded_rep.crates_scanned, 4);
+        assert_eq!(seeded_rep.findings.len(), 7, "findings={:?}", seeded_rep.findings);
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Nucleus
+                && f.spelling == LiteralSpelling::Decimal4096
+                && f.reason == PageSizeLintReason::BarePageSizeLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Graft
+                && f.spelling == LiteralSpelling::Hex0x1000
+                && f.reason == PageSizeLintReason::BarePageSizeLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Driver
+                && f.spelling == LiteralSpelling::Shift1Lt12
+                && f.reason == PageSizeLintReason::BarePageSizeLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Service
+                && f.spelling == LiteralSpelling::Mul4x1024
+                && f.reason == PageSizeLintReason::BarePageSizeLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Service
+                && f.const_name.as_deref() == Some("PAGE_SIZE")
+                && f.reason == PageSizeLintReason::PageSizeConstLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Service
+                && f.const_name.as_deref() == Some("SNEAKY_LIMIT")
+                && f.reason == PageSizeLintReason::BarePageSizeLiteral
+        }));
+        assert!(seeded_rep.findings.iter().any(|f| {
+            f.layer == AuditedLayer::Service && f.line == 5 && f.spelling == LiteralSpelling::Decimal4096
+        }));
     }
 }
