@@ -57,4 +57,9 @@ pub struct HandoffConfig<'a> {
     pub disable_hw_rng: bool,
     /// Optional UEFI GOP linear framebuffer captured before `ExitBootServices`.
     pub framebuffer: Option<fb::FramebufferInfo>,
+    /// Optional safe secondary-CPU entry override (`NUC.03` `fos-gmu0o.3.2`).
+    #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+    pub ap_entry: Option<extern "sysv64" fn(u32, u32)>,
+    /// Optional safe BSP multicore scheduler coordinator invoked after `FOS_TIMER:cross_cpu`.
+    pub smp_sched_bsp: Option<fn(usize, usize, &str, fn() -> u64, fn(&str))>,
 }

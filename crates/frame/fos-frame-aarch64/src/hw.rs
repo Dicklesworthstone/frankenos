@@ -1019,7 +1019,7 @@ extern "C" fn fos_aarch64_ap_main(slot: u64, generation: u64) {
         .compare_exchange(open, smp::slot::reported(generation, id), Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
-        fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(slot as usize + 1);
+        ap_joined_work(slot as usize + 1);
     }
 }
 
@@ -1114,7 +1114,7 @@ fn start_secondaries(
         .wrapping_add(1);
     for report in &AP_REPORTS {
         report.store(0, Ordering::Relaxed);
-    }
+    } AP_ENTRY_FN.store(cfg.ap_entry.unwrap_or(fos_aarch64_ap_main) as *const () as u64, Ordering::Release);
     let (mair, tcr, ttbr0, sctlr): (u64, u64, u64, u64);
     // SAFETY: Reads the BSP's own live MAIR_EL1, TCR_EL1, TTBR0_EL1 and
     // SCTLR_EL1, which reading does not change.
@@ -1151,7 +1151,7 @@ fn start_secondaries(
 
 #[allow(unsafe_code)]
 mod ap_stubs {
-    use super::{AP_BOOT, fos_aarch64_ap_main};
+    use super::{AP_BOOT, AP_ENTRY_FN};
     use crate::smp::{STACK_SHIFT, layout};
     use core::arch::global_asm;
 
@@ -1205,11 +1205,11 @@ mod ap_stubs {
         "mov sp, x10",
         "mov x0, x20",
         "mov x1, x19",
-        "bl {main}",
+        "adrp x11, {entry}; ldr x11, [x11, :lo12:{entry}]; cbz x11, 9f; blr x11",
         "9: wfi",
         "b 9b",
         boot = sym AP_BOOT,
-        main = sym fos_aarch64_ap_main,
+        entry = sym AP_ENTRY_FN,
         count = const layout::COUNT,
         ttbr0 = const layout::TTBR0,
         mair = const layout::MAIR,
@@ -3354,4 +3354,273 @@ fn emit_smp_and_mm(cfg: &HandoffConfig<'_>, started: &Result<smp::SmpReport, smp
             pl011_write_str(line.as_str());
         }
     }
+    emit_cross_cpu_clock(cfg, expected_aps);
+}
+
+const CROSS_CPU_SAMPLES_PER_CPU: u32 = 64;
+const CROSS_CPU_MAX_ROUNDS: u32 = 2048;
+const CROSS_CPU_HINT_NONE: usize = usize::MAX;
+const CROSS_CPU_HINT_DONE: usize = usize::MAX - 1;
+
+static SMP_CLOCK_LOCK: fos_frame_mm::IrqSpinLock<fos_frame_api::time::CrossCpuClockAudit> =
+    fos_frame_mm::IrqSpinLock::new(
+        fos_frame_api::time::CLOCK_AUDIT_LOCK_ID,
+        fos_frame_api::time::CrossCpuClockAudit::new(1, CROSS_CPU_SAMPLES_PER_CPU, u64::MAX),
+    );
+static SMP_CLOCK_PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static SMP_CLOCK_READY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SMP_CLOCK_DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static SMP_CLOCK_HINT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(CROSS_CPU_HINT_NONE);
+
+/// Safe secondary-CPU work executed after reporting in `fos_aarch64_ap_main`:
+/// first `FRM.04` concurrent frame allocator exercise, then `FRM.06` (`fos-i1e28`)
+/// lock-serialized cross-CPU monotonic clock audit.
+fn ap_joined_work(cpu_id: usize) {
+    fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(cpu_id);
+    run_ap_cross_cpu_clock();
+}
+
+#[inline]
+fn read_arm_clock_for_audit(cpu_id: usize) -> u64 {
+    let mut reader = Secondaries { entry: 0 };
+    let raw = smp::Machine::count(&mut reader);
+    #[cfg(feature = "lab-clock-skew")]
+    if cpu_id == 1 {
+        return raw.wrapping_sub(50_000_000);
+    }
+    let _ = cpu_id;
+    raw
+}
+
+fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
+    if is_ap {
+        // Stagger secondary entry so CPUs join late relative to the BSP.
+        for _ in 0..((cpu_id % 4) * 512) {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "lab-clock-unlocked")]
+    if cpu_id == 0 {
+        // Negative control (`fos-i1e28`): take one read outside the lock.
+        let mut reader = Secondaries { entry: 0 };
+        let _outside = smp::Machine::count(&mut reader);
+        let audit = SMP_CLOCK_LOCK.lock(
+            cpu_id,
+            &fos_frame_mm::AlreadyMaskedIrq,
+            &fos_frame_mm::NoopYield,
+        );
+        audit.record_unlocked_violation();
+    }
+
+    let mut local_samples = 0u32;
+    let mut paused_mid = false;
+    let mut wait_spins = 0u64;
+    while local_samples < CROSS_CPU_MAX_ROUNDS && wait_spins < 50_000_000 {
+        if local_samples == 32 && !paused_mid {
+            paused_mid = true;
+            // Brief mid-run idle pause so post-idle cross-CPU pairs are exercised.
+            for _ in 0..(256 * ((cpu_id & 3) + 1)) {
+                core::hint::spin_loop();
+            }
+        }
+        let hint = SMP_CLOCK_HINT.load(Ordering::Acquire);
+        if hint == CROSS_CPU_HINT_DONE {
+            break;
+        }
+        if local_samples >= CROSS_CPU_SAMPLES_PER_CPU && hint != cpu_id {
+            wait_spins += 1;
+            for _ in 0..64 {
+                core::hint::spin_loop();
+            }
+            continue;
+        }
+
+        let done_now = {
+            let audit = SMP_CLOCK_LOCK.lock(
+                cpu_id,
+                &fos_frame_mm::AlreadyMaskedIrq,
+                &fos_frame_mm::NoopYield,
+            );
+            let raw = read_arm_clock_for_audit(cpu_id);
+            let _ = audit.record_locked(cpu_id, raw);
+            local_samples = local_samples.saturating_add(1);
+            if audit.is_complete() {
+                SMP_CLOCK_HINT.store(CROSS_CPU_HINT_DONE, Ordering::Release);
+                true
+            } else {
+                let next = audit.next_missing_partner().unwrap_or(CROSS_CPU_HINT_NONE);
+                SMP_CLOCK_HINT.store(next, Ordering::Release);
+                false
+            }
+        };
+        if done_now {
+            break;
+        }
+        for _ in 0..16 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn run_ap_cross_cpu_clock() {
+    let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut spins = 0u64;
+    loop {
+        let phase = SMP_CLOCK_PHASE.load(Ordering::Acquire);
+        if phase != 0 {
+            if phase == 1 && my_cpu < fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
+                run_cross_cpu_clock_rounds(my_cpu, true);
+            }
+            break;
+        }
+        spins += 1;
+        if spins > 1_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+}
+
+#[inline(never)]
+fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
+    let mut wait_ready = 0u64;
+    while SMP_CLOCK_READY.load(Ordering::Acquire) < expected_aps && wait_ready < 50_000_000 {
+        wait_ready += 1;
+        core::hint::spin_loop();
+    }
+    let ready_aps = SMP_CLOCK_READY.load(Ordering::Acquire);
+    let online_cpus = (1 + ready_aps).min(fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS);
+    let expected_cpus = (1 + expected_aps).min(fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS);
+
+    SMP_CLOCK_DONE.store(0, Ordering::Relaxed);
+    SMP_CLOCK_HINT.store(CROSS_CPU_HINT_NONE, Ordering::Relaxed);
+    {
+        let audit = SMP_CLOCK_LOCK.lock(
+            0,
+            &fos_frame_mm::AlreadyMaskedIrq,
+            &fos_frame_mm::NoopYield,
+        );
+        audit.reset(online_cpus, CROSS_CPU_SAMPLES_PER_CPU, u64::MAX);
+    }
+    let before_stats = SMP_CLOCK_LOCK.stats();
+
+    SMP_CLOCK_PHASE.store(1, Ordering::Release);
+    run_cross_cpu_clock_rounds(0, false);
+
+    let mut wait_done = 0u64;
+    while SMP_CLOCK_DONE.load(Ordering::Acquire) < ready_aps && wait_done < 200_000_000 {
+        wait_done += 1;
+        core::hint::spin_loop();
+    }
+    SMP_CLOCK_PHASE.store(2, Ordering::Release);
+
+    let after_stats = SMP_CLOCK_LOCK.stats();
+    let summary = {
+        let audit = SMP_CLOCK_LOCK.lock(
+            0,
+            &fos_frame_mm::AlreadyMaskedIrq,
+            &fos_frame_mm::NoopYield,
+        );
+        audit.summary(
+            expected_cpus,
+            after_stats.acquires.saturating_sub(before_stats.acquires),
+            after_stats.contended.saturating_sub(before_stats.contended),
+            after_stats.spins.saturating_sub(before_stats.spins),
+        )
+    };
+    if crate::markers::is_valid_attempt(cfg.attempt) {
+        let mut line = MarkerBuf::new();
+        let locked_flag = if summary.unlocked_reads == 0 { 1 } else { 0 };
+        let ok = write!(
+            line,
+            "FOS_CLOCK:cross_cpu arch=aarch64 attempt={} cpus={} expected_cpus={} samples={} per_cpu_min={} pairs_obs={} pairs_exp={} min_pair={} max_pair={} backward={} unlocked={} wraps={} locked={} acquires={} contended={} spins={}",
+            cfg.attempt,
+            summary.online_cpus,
+            summary.expected_cpus,
+            summary.total_samples,
+            summary.per_cpu_min,
+            summary.pairs_observed,
+            summary.pairs_expected,
+            summary.min_pair_count,
+            summary.max_pair_count,
+            summary.backward_steps,
+            summary.unlocked_reads,
+            summary.wraps,
+            locked_flag,
+            summary.lock_acquires,
+            summary.lock_contended,
+            summary.lock_spins,
+        )
+        .is_ok();
+        let mut suffix_ok = ok;
+        if let Some((a, b)) = summary.first_backward_pair {
+            suffix_ok &= write!(line, " first_backward={}->{}", a, b).is_ok();
+        }
+        if let Some((a, b)) = summary.first_missing_pair {
+            suffix_ok &= write!(line, " first_missing={}->{}", a, b).is_ok();
+        }
+        if suffix_ok
+            && writeln!(line, " {}", if summary.passed() { "ok" } else { "fail" }).is_ok()
+        {
+            pl011_write_str(line.as_str());
+        }
+    }
+    if let Some(run_bsp) = cfg.smp_sched_bsp {
+        run_bsp(
+            ready_aps,
+            expected_aps,
+            cfg.attempt,
+            read_arm_clock_serialized,
+            pl011_write_str,
+        );
+    }
+}
+
+static AP_ENTRY_FN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Safe serialized hardware clock reader for multicore scheduler linearizability stamps (`fos-gmu0o.3.2`).
+pub fn read_arm_clock_serialized() -> u64 {
+    let mut reader = Secondaries { entry: 0 };
+    smp::Machine::count(&mut reader)
+}
+
+/// Safe secondary-CPU entry helper for `fos-boot`: joins `AP_REPORTS`, runs `FRM.04`
+/// allocator + `FRM.06` cross-CPU clock work, and returns the dense logical CPU ID (`1..`)
+/// if this processor joined the current generation.
+pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
+    let word = usize::try_from(slot).ok().and_then(|at| AP_REPORTS.get(at))?;
+    let generation = generation as u16;
+    let open = smp::slot::open(generation);
+    if word.load(Ordering::Acquire) != open {
+        return None;
+    }
+    let id = smp::own_affinity(mpidr_el1());
+    word.compare_exchange(
+        open,
+        smp::slot::reported(generation, id),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    )
+    .ok()?;
+    fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(slot as usize + 1);
+    let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut spins = 0u64;
+    loop {
+        let phase = SMP_CLOCK_PHASE.load(Ordering::Acquire);
+        if phase != 0 {
+            if phase == 1 && my_cpu < fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
+                run_cross_cpu_clock_rounds(my_cpu, true);
+            }
+            break;
+        }
+        spins += 1;
+        if spins > 1_000_000_000 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
+    Some(my_cpu)
 }

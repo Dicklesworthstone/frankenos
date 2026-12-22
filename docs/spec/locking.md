@@ -46,6 +46,21 @@ Use stable object keys for identity, never host pointer order.
   free-frame bitmap and frame-state tables behind one dedicated leaf
   `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
   and publishes the locked cost via `IrqSpinLock::stats()`.
+  The cross-CPU monotonic clock check (`fos-i1e28`, [time-and-irq.md](time-and-irq.md))
+  serializes clock read + watermark comparison behind one dedicated leaf
+  `IrqSpinLock` (`CLOCK_AUDIT_LOCK_ID`, `LockClass::IrqShared`) with IRQs masked
+  and never nests any other lock.
+  The multicore per-CPU scheduler (`fos-nucleus-sched::smp::SmpScheduler`,
+  `fos-gmu0o.3.2`, [sched.md](sched.md)) gives each configured CPU its own
+  distinct `IrqSpinLock<LocalRunQueue>` (`SCHED_QUEUE_LOCK_BASE + cpu_id`,
+  `LockClass::RunQueue`), never sharing a lock across two run queues. Remote
+  wakes post to the target CPU's lock-free atomic `StaticWakeInbox` without
+  acquiring the remote queue lock. Work stealing uses non-blocking `try_lock`
+  on one victim queue while holding no local queue lock and drops the victim
+  guard before touching local state (DEC-19). Per-object linearizability
+  histories (`Channel`, `Port`, `HandleSlot`) use dedicated leaf locks
+  (`OBJECT_LOG_LOCK_BASE + obj_id`, `LockClass::IrqShared`) acquired only when
+  no run-queue lock is held.
   To transfer a ready thread, the destination CPU may try the source
   queue, reserve its own next hold and detach the entry. It releases the
   source before taking the local queue. An unavailable source or a failed

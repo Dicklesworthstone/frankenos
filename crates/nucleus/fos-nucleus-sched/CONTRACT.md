@@ -8,7 +8,7 @@ Safe `#![no_std]` + `alloc` per-CPU Nucleus scheduler implementing lock-free rem
 - **Purpose:** Schedule kernel and user threads across per-CPU run queues with zero global run-queue lock (`DEC-19`), supporting priority inheritance, cancel-first EDF ordering, capped demand-weight fairness, finalizer floor/ceiling tickets, donated-budget caller-debt accounting, try-lock work stealing, and monotonic one-shot and periodic timer ports (`NUC.03`, `NUC.10`, `NUC.22`).
 - **Layer:** nucleus
 - **Principal:** Caller-owned kernel library (`fos-boot`, kernel timer/trap entry, and lab scheduler harnesses own per-CPU scheduler state and invoke ticks/wakes).
-- **Provided Interfaces:** Per-CPU run-queue scheduler, `TimerPort`, `TimerHandle`, `PortPacket`, remote wake `MpscInbox` drain, slot handoff, and work-stealing APIs (`src/lib.rs`, `src/port.rs`, `src/timer.rs`).
+- **Provided Interfaces:** Per-CPU run-queue scheduler, lock-sharded multicore `SmpScheduler` (`src/smp.rs`), `TimerPort`, `TimerHandle`, `PortPacket`, remote wake `MpscInbox` drain, slot handoff, and work-stealing APIs (`src/lib.rs`, `src/smp.rs`, `src/port.rs`, `src/timer.rs`).
 - **Consumed Interfaces:** `fos-frame-sync`, `fos-nucleus-collections`, `fos-nucleus-region` (timer admission, deadline sampling and cancellation).
 - **Grants:** none (caller-supplied — operates strictly on caller-owned run queues, thread descriptors, and `AllocBudget`; zero ambient hardware authority).
 - **Effects:** R0 (ready-queue inspection, deadline computation), R1 (bounded per-CPU run-queue, timer-wheel, and slot-handoff state transitions).

@@ -12,6 +12,9 @@ publish = false
 lab-stall = []
 # Dedicated LAB.05 G1 boot-order fault-injection image. Never enable on a normal guest.
 lab-boot-order = []
+# Dedicated FRM.06 cross-CPU clock negative images (fos-i1e28). Never enable on a normal guest.
+lab-clock-skew = ["fos-frame-x86_64/lab-clock-skew", "fos-frame-aarch64/lab-clock-skew"]
+lab-clock-unlocked = ["fos-frame-x86_64/lab-clock-unlocked", "fos-frame-aarch64/lab-clock-unlocked"]
 
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }

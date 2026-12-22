@@ -42,7 +42,7 @@ CRASHES = 10  # kills of the served plane, two for each log
 GROWTH = 1000  # requests before a kill, and again after it
 APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
 SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
-FEW_IDS = 150  # requests with three operation ids
+FEW_IDS = 400  # requests, with three operation ids for each 20 of them
 LOGS = ("witness.log", "secrets-witness.log", "identity-witness.log", "depot/pin_wal.log", "depot/roots.log")
 
 
@@ -794,6 +794,7 @@ def few_operation_ids(binary, root, seed, steps):
                "graph.add-node anchor.capture exposure.reserve exposure.cancel exposure.reconcile atlas.rebuild "
                "workspace.budget.carve workspace.lease.acquire workspace.lease.release workspace.edit workspace.undo "
                "workspace.fork workspace.fork.edit workspace.promote workspace.discard").split()
+    by_agents = [m for m in methods if m.startswith("workspace.")]
 
     def check(step, passed, detail=None):
         steps.append((step, bool(passed), detail))
@@ -833,13 +834,22 @@ def few_operation_ids(binary, root, seed, steps):
 
         done, refused, broken = set(), {}, []
         for n in range(FEW_IDS):
-            who, op, method = rng.choice(list(owners)), rng.choice("xyz"), rng.choice(methods)
-            small = {key: rng.choice(("a", "b")) for key in ("path", "branch", "idempotency_key", "root_name", "name",
-                                                             "trial_id", "res_id", "anchor_id", "operation_id")}
-            reply = plane.request(who, op, method, **small, content=f"{n}", alias=who, recipient="op", subject="s", body="b",
-                                  effect_identity="e", target_summary="t", compensation_summary="c", presence_nonce=f"{n}",
-                                  amount=1, max_exposure=1, now_tick=1, target_revision=0, health_credited=True,
-                                  expected_head=head(), changes=owners[who])
+            method = rng.choice(methods)
+            # An agent may change the workspace, and an administrator the rest.
+            who = rng.choice(("ann", "bob") if method in by_agents else list(owners))
+            op = rng.choice("xyz") + str(n // 20)
+            small = {key: rng.choice("ab") + str(n // 60)
+                     for key in ("path", "branch", "root_name", "name", "trial_id", "res_id", "anchor_id", "operation_id")}
+            if method == "workspace.edit":
+                fields = {"path": small["path"], "content": f"{n}"}
+            else:
+                fields = {**small, "content": f"{n}", "alias": who, "recipient": "op", "subject": "s", "body": "b",
+                          "effect_identity": "e", "target_summary": "t", "compensation_summary": "c",
+                          "presence_nonce": f"{n}", "amount": 9, "max_exposure": 1, "now_tick": 1, "target_revision": 0,
+                          "health_credited": True, "expected_head": head(), "changes": owners.get(who, {}),
+                          "idempotency_key": f"{n}", "handle_id": "h", "subtree": "/", "kind": "read_subtree",
+                          "id": "node", "scope": "public"}
+            reply = plane.request(who, op, method, **fields)
             if reply.get("ok"):
                 done.add(method)
             else:
@@ -852,7 +862,7 @@ def few_operation_ids(binary, root, seed, steps):
                 return
         check("the server answers after each request", not broken, broken)
         check("ids were used twice", refused.get("OP_ID_CONFLICT", 0) > 5, refused)
-        check("most kinds of change were made", len(done) > len(methods) // 2, sorted(set(methods) - done))
+        check("most kinds of change were made", len(done) >= 22, sorted(set(methods) - done))
         restart("at the end")
         check("one chain", not plane.chain()[1])
         steps.append(("counts", True, {"requests": FEW_IDS, "kinds": len(done), "refused": refused}))
@@ -1298,22 +1308,23 @@ def main():
                 )
                 stream.write(json.dumps(neg_ev) + "\n")
 
-            def run(scenario):
-                steps = []
+            def run(number, scenario):
+                steps, own = [], root / f"s{number}"
                 try:
-                    scenario(binary, root, args.seed, steps)
+                    own.mkdir()
+                    scenario(binary, own, args.seed, steps)
                 except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
                     steps.append((f"{scenario.__name__} stopped", False, repr(e)))
                 return steps
 
-            # Each scenario has a profile and servers of its own, so they run side by side.
+            # Each scenario has a directory and servers of its own, so they run side by side.
             scenarios = (("fos-zckc7.10", shared_profile), ("fos-zckc7.9", one_lease_table),
                          ("fos-zckc7.11", leases_of_killed_agents), ("fos-zckc7.13", growing_log),
                          ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
                          ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
-                found = list(pool.map(run, [scenario for _, scenario in scenarios]))
+                found = list(pool.map(run, range(len(scenarios)), [scenario for _, scenario in scenarios]))
             counts = {}
             for (case, scenario), steps in zip(scenarios, found):
                 counts[scenario.__name__] = steps[-1][2] if steps else None

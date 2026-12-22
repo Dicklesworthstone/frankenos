@@ -3540,3 +3540,166 @@ fn verify_n35_sched_hardening() {
         wt.verify_invariants().unwrap();
     }
 }
+
+#[test]
+fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faults() {
+    use fos_nucleus_sched::smp::{
+        DiscoveredCpu, SMP_OBJECT_COUNT, SmpFault, SmpScheduler,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 1. Topology-to-run-queue mapping with offline CPU tolerated & recorded + unique lock IDs.
+    let sched = Arc::new(SmpScheduler::new_static());
+    let topo_with_offline = [
+        DiscoveredCpu { logical_id: 0, hw_id: 0, cache_domain: 0, numa_node: 0, capacity: 1024, online: true },
+        DiscoveredCpu { logical_id: 1, hw_id: 2, cache_domain: 0, numa_node: 0, capacity: 1024, online: true },
+        DiscoveredCpu { logical_id: 2, hw_id: 4, cache_domain: 1, numa_node: 1, capacity: 1024, online: false },
+        DiscoveredCpu { logical_id: 3, hw_id: 6, cache_domain: 1, numa_node: 1, capacity: 1024, online: true },
+    ];
+    let map = sched.configure_topology(&topo_with_offline).expect("map 4-CPU topology with 1 offline");
+    assert_eq!(map.configured_cpus, 4);
+    assert_eq!(map.online_cpus, 3);
+    assert_eq!(map.offline_cpus, 1);
+    assert_eq!(map.unique_queue_locks, 4);
+    assert_ne!(sched.queue_lock_id(0), sched.queue_lock_id(1));
+    assert_ne!(sched.queue_lock_id(1), sched.queue_lock_id(2));
+    assert_ne!(sched.queue_lock_id(2), sched.queue_lock_id(3));
+
+    let submitted = sched.submit_work_program(2, 4, SmpFault::None).expect("submit 3-online workload");
+    assert_eq!(submitted, 24);
+    let clock = Arc::new(AtomicU64::new(1000));
+    let mut handles = Vec::new();
+    for cpu in [0usize, 1, 3] {
+        let s = Arc::clone(&sched);
+        let clk = Arc::clone(&clock);
+        handles.push(std::thread::spawn(move || {
+            s.run_cpu_loop(
+                cpu,
+                20_000,
+                || clk.fetch_add(1, Ordering::AcqRel),
+                std::thread::yield_now,
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let summary = sched.summary();
+    assert!(summary.passed(), "3-online / 1-offline SMP run must pass: {summary:?}");
+    assert_eq!(summary.offline_cpus, 1);
+    assert_eq!(summary.offline_dispatches, 0);
+    assert_eq!(summary.active_online_cpus, 3);
+    assert_eq!(summary.work_completed, submitted);
+    assert_eq!(summary.shared_counter, submitted);
+    assert_eq!(summary.reg_corruptions, 0);
+    assert_eq!(summary.double_queue_violations, 0);
+    assert_eq!(summary.linearizable_objects, SMP_OBJECT_COUNT);
+    assert!(summary.migrations >= 3, "forced migrations must happen across online CPUs");
+
+    // 2. Clean 1-CPU, 2-CPU, 4-CPU, and 8-CPU runs (real OS threads competing on sharded locks).
+    for ncpus in [1usize, 2, 4, 8] {
+        let cpus: Vec<DiscoveredCpu> = (0..ncpus)
+            .map(|c| DiscoveredCpu {
+                logical_id: c,
+                hw_id: c as u32,
+                cache_domain: (c / 2) as u32,
+                numa_node: (c / 4) as u32,
+                capacity: 1024,
+                online: true,
+            })
+            .collect();
+        sched.configure_topology(&cpus).unwrap();
+        let want = sched.submit_work_program(2, 4, SmpFault::None).unwrap();
+        let clk = Arc::new(AtomicU64::new(1));
+        let mut hs = Vec::new();
+        for c in 0..ncpus {
+            let s = Arc::clone(&sched);
+            let k = Arc::clone(&clk);
+            hs.push(std::thread::spawn(move || {
+                s.run_cpu_loop(
+                    c,
+                    30_000,
+                    || k.fetch_add(1, Ordering::AcqRel),
+                    std::thread::yield_now,
+                );
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let sum = sched.summary();
+        assert!(sum.passed(), "{ncpus}-CPU run must pass: {sum:?}");
+        assert_eq!(sum.active_online_cpus, ncpus);
+        assert_eq!(sum.work_completed, want);
+        assert_eq!(sum.shared_counter, want);
+        if ncpus >= 2 {
+            assert!(sum.migrations > 0);
+        }
+    }
+
+    // 3. Seeded fault controls (fos-gmu0o.3.2): DroppedWake, DoubleQueued, UnlockedSharedCounter.
+    let two = [
+        DiscoveredCpu::uniform(0, 0, true),
+        DiscoveredCpu::uniform(1, 1, true),
+    ];
+
+    // 3a. DroppedWake -> dropped_wakes > 0 and incomplete work!
+    sched.configure_topology(&two).unwrap();
+    let want_dw = sched.submit_work_program(2, 4, SmpFault::DroppedWake).unwrap();
+    let clk_dw = Arc::new(AtomicU64::new(1));
+    let mut hs_dw = Vec::new();
+    for c in 0..2 {
+        let s = Arc::clone(&sched);
+        let k = Arc::clone(&clk_dw);
+        hs_dw.push(std::thread::spawn(move || {
+            s.run_cpu_loop(c, 500, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+        }));
+    }
+    for h in hs_dw {
+        h.join().unwrap();
+    }
+    let sum_dw = sched.summary();
+    assert!(!sum_dw.passed(), "DroppedWake must fail");
+    assert!(sum_dw.dropped_wakes >= 1);
+    assert!(sum_dw.work_completed < want_dw);
+
+    // 3b. DoubleQueued -> double_queue_violations > 0!
+    sched.configure_topology(&two).unwrap();
+    sched.submit_work_program(2, 4, SmpFault::DoubleQueued).unwrap();
+    let clk_dq = Arc::new(AtomicU64::new(1));
+    let mut hs_dq = Vec::new();
+    for c in 0..2 {
+        let s = Arc::clone(&sched);
+        let k = Arc::clone(&clk_dq);
+        hs_dq.push(std::thread::spawn(move || {
+            s.run_cpu_loop(c, 5_000, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+        }));
+    }
+    for h in hs_dq {
+        h.join().unwrap();
+    }
+    let sum_dq = sched.summary();
+    assert!(!sum_dq.passed(), "DoubleQueued must fail");
+    assert!(sum_dq.double_queue_violations >= 1);
+
+    // 3c. UnlockedSharedCounter -> shared_counter != work_submitted!
+    sched.configure_topology(&two).unwrap();
+    let want_uc = sched.submit_work_program(2, 4, SmpFault::UnlockedSharedCounter).unwrap();
+    let clk_uc = Arc::new(AtomicU64::new(1));
+    let mut hs_uc = Vec::new();
+    for c in 0..2 {
+        let s = Arc::clone(&sched);
+        let k = Arc::clone(&clk_uc);
+        hs_uc.push(std::thread::spawn(move || {
+            s.run_cpu_loop(c, 5_000, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+        }));
+    }
+    for h in hs_uc {
+        h.join().unwrap();
+    }
+    let sum_uc = sched.summary();
+    assert!(!sum_uc.passed(), "UnlockedSharedCounter must fail");
+    assert_eq!(sum_uc.work_completed, want_uc);
+    assert!(sum_uc.shared_counter < want_uc);
+}

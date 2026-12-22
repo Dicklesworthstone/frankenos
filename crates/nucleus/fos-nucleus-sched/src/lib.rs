@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod port;
+pub mod smp;
 pub mod timer;
 
 use core::cmp::Reverse;

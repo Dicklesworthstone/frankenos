@@ -199,6 +199,7 @@ ISOLATED = {
             "tests/lab09_e2e.rs": ("test", "lab09_e2e", "lab09_e2e"),
             "tests/frm18_lab.rs": ("test", "frm18_lab", "frm18_lab"),
             "tests/frm04_lab.rs": ("test", "frm04_lab", "frm04_lab"),
+            "tests/nuc03_smp_lab.rs": ("test", "nuc03_smp_lab", "nuc03_smp_lab"),
             "tests/nuc21_lab.rs": ("test", "nuc21_lab", "nuc21_lab"),
         },
         cases={
@@ -225,6 +226,10 @@ ISOLATED = {
                 "fos_gmu0o_8_exhaustive_small_case_4_frames_2_cpus_symmetry_reduced",
                 "fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m",
                 "fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught",
+            ],
+            "nuc03_smp_lab": [
+                "fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology",
+                "fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults",
             ],
             "nuc21_lab": [
                 "fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules",
@@ -536,6 +541,7 @@ ISOLATED = {
                 "fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt",
                 "work_stealing_respects_topology_cancel_first_and_unstealable_flags",
                 "fallible_allocation_failure_and_double_runqueue_lock_order_refusals",
+                "fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faults",
             ],
         },
     ),
@@ -865,6 +871,7 @@ ISOLATED = {
                 "fos_m9w0_a_running_program_gains_no_executable_page",
                 "fos_3k4gv_loaded_record_takes_ticks_of_linux_programs_only",
                 "fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing",
+                "fos_i1e28_cross_cpu_clock_pair_accounting_missing_pair_single_cpu_and_wrap",
             ],
             "frm05_frm17": [
                 "fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k",

@@ -54,7 +54,13 @@ Fixed constants for G1:
 
 Per-CPU run queues hold no global scheduler lock (DEC-19). Every per-CPU queue
 mutation acquires `LockClass::RunQueue(cpu)` through `CpuLockState` and releases
-it before touching any other CPU.
+it before touching any other CPU. In the multicore boot and lab coordinator
+(`fos-nucleus-sched::smp::SmpScheduler`, `fos-gmu0o.3.2`), each CPU discovered
+by `FRM.07` owns an independent `IrqSpinLock<LocalRunQueue>` (`SCHED_QUEUE_LOCK_BASE + cpu`)
+plus a lock-free `StaticWakeInbox`; offline CPUs are tolerated and recorded
+with zero dispatches, forced migration preserves 4-word register patterns across
+CPUs, and per-object call/return stamps (`Channel`, `Port`, `HandleSlot`) are
+verified independently for linearizability over the cross-CPU monotonic clock.
 
 * **Remote wake (`enqueue_remote_wake`):** A waker increments the thread's
   `wake_gen` and posts a packed `(thread_id, wake_gen)` ticket into the target

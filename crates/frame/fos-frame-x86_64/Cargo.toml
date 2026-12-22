@@ -7,6 +7,11 @@ edition = "2024"
 license-file = "../../../LICENSE"
 publish = false
 
+[features]
+# Dedicated FRM.06 cross-CPU clock negative controls (fos-i1e28). Never enable on a normal guest.
+lab-clock-skew = []
+lab-clock-unlocked = []
+
 [dependencies]
 fos-frame-api = { path = "../fos-frame-api" }
 fos-frame-mm = { path = "../fos-frame-mm" }

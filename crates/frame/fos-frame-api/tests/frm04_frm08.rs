@@ -2896,3 +2896,73 @@ fn fos_902ae_percpu_preempt_guard_ipi_and_watchdog_route_probing() {
         Err(SmpError::CpuOffline(3))
     );
 }
+
+#[test]
+fn fos_i1e28_cross_cpu_clock_pair_accounting_missing_pair_single_cpu_and_wrap() {
+    use fos_frame_api::time::{CrossCpuClockAudit, TimeError};
+
+    // 1. Single CPU online: 0 ordered pairs expected, passes once fixed sample floor met.
+    let single = CrossCpuClockAudit::new(1, 4, u64::MAX);
+    for t in 100..104u64 {
+        assert_eq!(single.record_locked(0, t), Ok(true));
+    }
+    assert_eq!(single.record_locked(1, 105), Err(TimeError::InvalidCpu));
+    let s1 = single.summary(1, 4, 0, 0);
+    assert!(s1.passed(), "single-CPU audit must pass: {s1:?}");
+    assert_eq!(s1.pairs_expected, 0);
+    assert_eq!(s1.pairs_observed, 0);
+    assert_eq!(s1.per_cpu_min, 4);
+
+    // 2. Missing pair on 3 CPUs is a coverage gap (NOT a pass), then next_missing_partner closes it.
+    let missing = CrossCpuClockAudit::new(3, 2, u64::MAX);
+    // Sequence covers (0,1),(1,0),(0,2),(2,0),(2,1) — deliberately omits (1,2)!
+    let seq = [(0, 10), (1, 20), (0, 30), (2, 40), (0, 50), (2, 60), (1, 70)];
+    for (cpu, raw) in seq {
+        assert_eq!(missing.record_locked(cpu, raw), Ok(true));
+    }
+    let sm = missing.summary(3, 7, 1, 2);
+    assert!(!sm.passed(), "missing pair (1,2) must fail");
+    assert_eq!(sm.pairs_expected, 6);
+    assert_eq!(sm.pairs_observed, 5);
+    assert_eq!(sm.first_missing_pair, Some((1, 2)));
+    assert_eq!(missing.next_missing_partner(), Some(2));
+    assert_eq!(missing.record_locked(2, 80), Ok(true));
+    let sm_done = missing.summary(3, 8, 1, 2);
+    assert!(sm_done.passed(), "closing (1,2) must pass: {sm_done:?}");
+    assert_eq!(sm_done.pairs_observed, 6);
+    assert_eq!(sm_done.min_pair_count, 1);
+
+    // 3. Counter wrap across both 24-bit and 64-bit counter masks without false backward step.
+    let wrap24 = CrossCpuClockAudit::new(2, 2, (1u64 << 24) - 1);
+    assert_eq!(wrap24.record_locked(0, 0xFF_FFF0), Ok(true));
+    assert_eq!(wrap24.record_locked(1, 0x00_0020), Ok(true));
+    assert_eq!(wrap24.record_locked(0, 0x00_0040), Ok(true));
+    assert_eq!(wrap24.record_locked(1, 0x00_0050), Ok(true));
+    let sw24 = wrap24.summary(2, 4, 0, 0);
+    assert!(sw24.passed(), "24-bit wrap must pass: {sw24:?}");
+    assert_eq!(sw24.wraps, 1);
+    assert_eq!(sw24.backward_steps, 0);
+
+    // Backward step right after wrap MUST be caught and preserve the monotonic watermark.
+    assert_eq!(wrap24.record_locked(0, 0x00_0030), Ok(false));
+    let sw24_bad = wrap24.summary(2, 5, 0, 0);
+    assert!(!sw24_bad.passed());
+    assert_eq!(sw24_bad.backward_steps, 1);
+    assert_eq!(sw24_bad.first_backward_pair, Some((1, 0)));
+
+    // 64-bit wrap: u64::MAX - 10 -> 20 is forward wrap (+31 ticks), then 10 is backward (-10 ticks).
+    let wrap64 = CrossCpuClockAudit::new(2, 2, u64::MAX);
+    assert_eq!(wrap64.record_locked(0, u64::MAX - 10), Ok(true));
+    assert_eq!(wrap64.record_locked(1, 20), Ok(true));
+    assert_eq!(wrap64.record_locked(0, 25), Ok(true));
+    assert_eq!(wrap64.record_locked(1, 25), Ok(true)); // equal reading is non-decreasing
+    let sw64 = wrap64.summary(2, 4, 0, 0);
+    assert!(sw64.passed(), "64-bit wrap must pass: {sw64:?}");
+    assert_eq!(sw64.wraps, 1);
+
+    // 4. Negative control: unlocked read fails closed even when samples and pairs pass.
+    wrap64.record_unlocked_violation();
+    let sw_unlocked = wrap64.summary(2, 4, 0, 0);
+    assert!(!sw_unlocked.passed());
+    assert_eq!(sw_unlocked.unlocked_reads, 1);
+}

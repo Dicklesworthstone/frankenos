@@ -1207,11 +1207,11 @@ mod uefi_entry {
                     ecam,
                     msi,
                     smp,
-                    text_start,
-                    text_end,
+                    text_start, text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
                     framebuffer: gop_fb,
+                    ap_entry: Some(super::x86_boot_ap_main), smp_sched_bsp: Some(super::x86_bsp_smp_sched),
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {
@@ -1237,10 +1237,10 @@ mod uefi_entry {
                     acpi,
                     dtb,
                     smp,
-                    text_start,
-                    text_end,
+                    text_start, text_end,
                     loader_scratch: &scratch,
                     disable_hw_rng: boot_cfg.disable_hw_rng,
+                    ap_entry: Some(super::arm_boot_ap_main), smp_sched_bsp: Some(super::arm_bsp_smp_sched),
                 },
                 super::heap_range(),
                 &mut |p, r, m, u, l, w, images, disk, nic, console, boot_seed| {
@@ -3513,6 +3513,42 @@ mod gop_uefi {
             super::uefi_entry::write_oq60_nvram(rs, line.as_bytes());
         }
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+extern "sysv64" fn x86_boot_ap_main(slot: u32, generation: u32) {
+    if let Some(cpu_id) = fos_frame_x86_64::hw::ap_join_and_frame_work(slot, generation) {
+        nucleus::ap_smp_sched_worker(cpu_id, fos_frame_x86_64::hw::read_x86_clock_serialized);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+fn x86_bsp_smp_sched(
+    online_aps: usize,
+    expected_aps: usize,
+    attempt: &str,
+    read_clock: fn() -> u64,
+    write_line: fn(&str),
+) {
+    nucleus::run_bsp_smp_sched("x86_64", online_aps, expected_aps, attempt, read_clock, write_line);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+extern "C" fn arm_boot_ap_main(slot: u64, generation: u64) {
+    if let Some(cpu_id) = fos_frame_aarch64::hw::ap_join_and_frame_work(slot, generation) {
+        nucleus::ap_smp_sched_worker(cpu_id, fos_frame_aarch64::hw::read_arm_clock_serialized);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+fn arm_bsp_smp_sched(
+    online_aps: usize,
+    expected_aps: usize,
+    attempt: &str,
+    read_clock: fn() -> u64,
+    write_line: fn(&str),
+) {
+    nucleus::run_bsp_smp_sched("aarch64", online_aps, expected_aps, attempt, read_clock, write_line);
 }
 
 #[cfg(target_os = "uefi")]

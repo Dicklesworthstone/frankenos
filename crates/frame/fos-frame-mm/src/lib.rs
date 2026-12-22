@@ -10,9 +10,9 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use fos_frame_sync::{
-    AllocBudget, AlreadyMaskedIrq, CpuLockState, IrqMask, IrqSpinLock, IrqSpinStats, NoopYield,
-    SyncError, UnmaskedFaultIrq, YieldHook,
+    AllocBudget, CpuLockState, IrqMask, SyncError, UnmaskedFaultIrq, YieldHook,
 };
+pub use fos_frame_sync::{AlreadyMaskedIrq, IrqSpinLock, IrqSpinStats, NoopYield};
 
 pub const PAGE: u64 = 4096;
 pub const HEAP_PAGES: usize = 64;

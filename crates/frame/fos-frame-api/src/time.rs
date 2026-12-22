@@ -1211,3 +1211,353 @@ impl TimeOracle {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// `FRM.06` cross-CPU monotonicity & ordered CPU-pair audit (`fos-i1e28`)
+// ---------------------------------------------------------------------------
+
+/// Maximum online CPUs tracked in the static cross-CPU clock pair matrix.
+pub const MAX_CROSS_CPU_CLOCK_CPUS: usize = 16;
+
+/// Stable `LockClass::IrqShared` lock ID for the cross-CPU clock audit (`docs/spec/locking.md`).
+pub const CLOCK_AUDIT_LOCK_ID: u64 = 0x4652_4D30_3643_4C4B;
+
+/// Bounded summary emitted by [`CrossCpuClockAudit`] — carries counts and pair
+/// coverage only, never raw hardware timestamps (`fos-i1e28`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrossCpuClockSummary {
+    pub online_cpus: usize,
+    pub expected_cpus: usize,
+    pub samples_per_cpu_target: u32,
+    pub total_samples: u64,
+    pub per_cpu_min: u32,
+    pub pairs_observed: usize,
+    pub pairs_expected: usize,
+    pub min_pair_count: u32,
+    pub max_pair_count: u32,
+    pub backward_steps: u64,
+    pub unlocked_reads: u64,
+    pub wraps: u64,
+    pub first_backward_pair: Option<(usize, usize)>,
+    pub first_missing_pair: Option<(usize, usize)>,
+    pub lock_acquires: u64,
+    pub lock_contended: u64,
+    pub lock_spins: u64,
+}
+
+impl CrossCpuClockSummary {
+    /// True iff all expected CPUs participated, zero backward steps occurred,
+    /// zero unlocked reads occurred, every CPU met the fixed sample floor, and
+    /// every ordered distinct pair of online CPUs was observed at least once.
+    pub const fn passed(&self) -> bool {
+        self.online_cpus >= 1
+            && self.online_cpus == self.expected_cpus
+            && self.backward_steps == 0
+            && self.unlocked_reads == 0
+            && self.per_cpu_min >= self.samples_per_cpu_target
+            && self.pairs_observed == self.pairs_expected
+            && self.first_missing_pair.is_none()
+            && self.first_backward_pair.is_none()
+    }
+}
+
+/// Lock-serialized cross-CPU monotonicity & ordered-pair coverage tracker
+/// (`fos-i1e28`, `#![no_std]`, `#![forbid(unsafe_code)]`, const-init for BSS).
+///
+/// Uses atomic fields with relaxed/acquire-release accesses so the struct can live
+/// directly inside `fos_frame_sync::IrqSpinLock<CrossCpuClockAudit>` (which grants
+/// `&CrossCpuClockAudit` under exclusive ticket lock with `#![forbid(unsafe_code)]`).
+pub struct CrossCpuClockAudit {
+    online_cpus: core::sync::atomic::AtomicUsize,
+    samples_per_cpu: core::sync::atomic::AtomicU32,
+    counter_mask: core::sync::atomic::AtomicU64,
+    has_last: core::sync::atomic::AtomicBool,
+    last_cpu: core::sync::atomic::AtomicUsize,
+    last_raw: core::sync::atomic::AtomicU64,
+    total_samples: core::sync::atomic::AtomicU64,
+    wraps: core::sync::atomic::AtomicU64,
+    backward_steps: core::sync::atomic::AtomicU64,
+    unlocked_reads: core::sync::atomic::AtomicU64,
+    has_first_backward: core::sync::atomic::AtomicBool,
+    first_backward_from: core::sync::atomic::AtomicUsize,
+    first_backward_to: core::sync::atomic::AtomicUsize,
+    per_cpu_samples: [core::sync::atomic::AtomicU32; MAX_CROSS_CPU_CLOCK_CPUS],
+    pair_counts: [[core::sync::atomic::AtomicU32; MAX_CROSS_CPU_CLOCK_CPUS]; MAX_CROSS_CPU_CLOCK_CPUS],
+}
+
+impl CrossCpuClockAudit {
+    /// Const-construct an idle audit table suitable for static BSS inside an `IrqSpinLock`.
+    pub const fn new(online_cpus: usize, samples_per_cpu: u32, counter_mask: u64) -> Self {
+        use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
+        let cpus = if online_cpus > MAX_CROSS_CPU_CLOCK_CPUS {
+            MAX_CROSS_CPU_CLOCK_CPUS
+        } else {
+            online_cpus
+        };
+        let mask = if counter_mask == 0 {
+            u64::MAX
+        } else {
+            counter_mask
+        };
+        Self {
+            online_cpus: AtomicUsize::new(cpus),
+            samples_per_cpu: AtomicU32::new(samples_per_cpu),
+            counter_mask: AtomicU64::new(mask),
+            has_last: AtomicBool::new(false),
+            last_cpu: AtomicUsize::new(0),
+            last_raw: AtomicU64::new(0),
+            total_samples: AtomicU64::new(0),
+            wraps: AtomicU64::new(0),
+            backward_steps: AtomicU64::new(0),
+            unlocked_reads: AtomicU64::new(0),
+            has_first_backward: AtomicBool::new(false),
+            first_backward_from: AtomicUsize::new(0),
+            first_backward_to: AtomicUsize::new(0),
+            per_cpu_samples: [const { AtomicU32::new(0) }; MAX_CROSS_CPU_CLOCK_CPUS],
+            pair_counts: [const { [const { AtomicU32::new(0) }; MAX_CROSS_CPU_CLOCK_CPUS] };
+                MAX_CROSS_CPU_CLOCK_CPUS],
+        }
+    }
+
+    /// Reinitialize the audit table for a new run with fixed `online_cpus`,
+    /// per-CPU sample floor `samples_per_cpu`, and counter width mask `counter_mask`.
+    /// Must be called under exclusive lock ownership.
+    pub fn reset(&self, online_cpus: usize, samples_per_cpu: u32, counter_mask: u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let cpus = online_cpus.min(MAX_CROSS_CPU_CLOCK_CPUS);
+        let mask = if counter_mask == 0 {
+            u64::MAX
+        } else {
+            counter_mask
+        };
+        self.online_cpus.store(cpus, Relaxed);
+        self.samples_per_cpu.store(samples_per_cpu, Relaxed);
+        self.counter_mask.store(mask, Relaxed);
+        self.has_last.store(false, Relaxed);
+        self.last_cpu.store(0, Relaxed);
+        self.last_raw.store(0, Relaxed);
+        self.total_samples.store(0, Relaxed);
+        self.wraps.store(0, Relaxed);
+        self.backward_steps.store(0, Relaxed);
+        self.unlocked_reads.store(0, Relaxed);
+        self.has_first_backward.store(false, Relaxed);
+        self.first_backward_from.store(0, Relaxed);
+        self.first_backward_to.store(0, Relaxed);
+        for slot in &self.per_cpu_samples {
+            slot.store(0, Relaxed);
+        }
+        for row in &self.pair_counts {
+            for cell in row {
+                cell.store(0, Relaxed);
+            }
+        }
+    }
+
+    pub fn online_cpus(&self) -> usize {
+        self.online_cpus.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn samples_per_cpu(&self) -> u32 {
+        self.samples_per_cpu
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record a hardware clock reading taken **inside** the shared lock by `cpu`.
+    ///
+    /// Returns `Ok(true)` if the reading did not step backward relative to the
+    /// published watermark, `Ok(false)` if a backward step occurred (recording the
+    /// offending `(prev_cpu, cpu)` pair without lowering the watermark), or
+    /// `Err(TimeError::InvalidCpu)` if `cpu` is outside `0..online_cpus`.
+    pub fn record_locked(&self, cpu: usize, raw: u64) -> Result<bool, TimeError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = self.online_cpus.load(Relaxed);
+        if cpu >= n || cpu >= MAX_CROSS_CPU_CLOCK_CPUS {
+            return Err(TimeError::InvalidCpu);
+        }
+        let mask = self.counter_mask.load(Relaxed);
+        let masked = raw & mask;
+        self.total_samples
+            .store(self.total_samples.load(Relaxed).saturating_add(1), Relaxed);
+        self.per_cpu_samples[cpu].store(
+            self.per_cpu_samples[cpu].load(Relaxed).saturating_add(1),
+            Relaxed,
+        );
+
+        if !self.has_last.load(Relaxed) {
+            self.has_last.store(true, Relaxed);
+            self.last_cpu.store(cpu, Relaxed);
+            self.last_raw.store(masked, Relaxed);
+            return Ok(true);
+        }
+
+        let prev_cpu = self.last_cpu.load(Relaxed);
+        let prev_raw = self.last_raw.load(Relaxed);
+        let pair_cell = &self.pair_counts[prev_cpu][cpu];
+        pair_cell.store(pair_cell.load(Relaxed).saturating_add(1), Relaxed);
+
+        let delta = masked.wrapping_sub(prev_raw) & mask;
+        let half = (mask >> 1).saturating_add(1);
+        self.last_cpu.store(cpu, Relaxed);
+
+        if delta >= half {
+            self.backward_steps
+                .store(self.backward_steps.load(Relaxed).saturating_add(1), Relaxed);
+            if !self.has_first_backward.load(Relaxed) {
+                self.has_first_backward.store(true, Relaxed);
+                self.first_backward_from.store(prev_cpu, Relaxed);
+                self.first_backward_to.store(cpu, Relaxed);
+            }
+            // Keep `self.last_raw` at the highest monotonic watermark.
+            return Ok(false);
+        }
+
+        if masked < prev_raw {
+            self.wraps
+                .store(self.wraps.load(Relaxed).saturating_add(1), Relaxed);
+        }
+        self.last_raw.store(masked, Relaxed);
+        Ok(true)
+    }
+
+    /// Record a negative-control violation where a clock read was taken outside the lock.
+    pub fn record_unlocked_violation(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.unlocked_reads
+            .store(self.unlocked_reads.load(Relaxed).saturating_add(1), Relaxed);
+    }
+
+    /// Ordered pair count for `(prev_cpu, cur_cpu)`.
+    pub fn pair_count(&self, prev_cpu: usize, cur_cpu: usize) -> u32 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = self.online_cpus.load(Relaxed);
+        if prev_cpu < n && cur_cpu < n {
+            self.pair_counts[prev_cpu][cur_cpu].load(Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// Number of samples recorded by `cpu`.
+    pub fn cpu_samples(&self, cpu: usize) -> u32 {
+        use core::sync::atomic::Ordering::Relaxed;
+        if cpu < self.online_cpus.load(Relaxed) {
+            self.per_cpu_samples[cpu].load(Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// True once every online CPU has reached `samples_per_cpu` AND every ordered
+    /// distinct pair `(a, b)` (`a != b`) has been observed at least once.
+    pub fn is_complete(&self) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = self.online_cpus.load(Relaxed);
+        let floor = self.samples_per_cpu.load(Relaxed);
+        if n == 0 {
+            return false;
+        }
+        for slot in self.per_cpu_samples.iter().take(n) {
+            if slot.load(Relaxed) < floor {
+                return false;
+            }
+        }
+        self.next_missing_partner().is_none()
+    }
+
+    /// Hint for which CPU should acquire the lock next to close any still-unobserved
+    /// ordered pair `(a, b)` (`a != b`) without starving under round-robin TCG.
+    pub fn next_missing_partner(&self) -> Option<usize> {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = self.online_cpus.load(Relaxed);
+        if !self.has_last.load(Relaxed) || n < 2 {
+            return None;
+        }
+        let from = self.last_cpu.load(Relaxed);
+        for (b, cell) in self.pair_counts[from].iter().enumerate().take(n) {
+            if b != from && cell.load(Relaxed) == 0 {
+                return Some(b);
+            }
+        }
+        for (a, row) in self.pair_counts.iter().enumerate().take(n) {
+            for (b, cell) in row.iter().enumerate().take(n) {
+                if a != b && cell.load(Relaxed) == 0 {
+                    return Some(a);
+                }
+            }
+        }
+        None
+    }
+
+    /// Compute the bounded summary with zero raw timestamps.
+    pub fn summary(
+        &self,
+        expected_cpus: usize,
+        lock_acquires: u64,
+        lock_contended: u64,
+        lock_spins: u64,
+    ) -> CrossCpuClockSummary {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = self.online_cpus.load(Relaxed);
+        let per_cpu_min = if n == 0 {
+            0
+        } else {
+            let mut m = u32::MAX;
+            for slot in self.per_cpu_samples.iter().take(n) {
+                let s = slot.load(Relaxed);
+                if s < m {
+                    m = s;
+                }
+            }
+            m
+        };
+        let pairs_expected = n.saturating_mul(n.saturating_sub(1));
+        let mut pairs_observed = 0usize;
+        let mut min_pair_count = if pairs_expected > 0 { u32::MAX } else { 0 };
+        let mut max_pair_count = 0u32;
+        let mut first_missing_pair = None;
+        for (a, row) in self.pair_counts.iter().enumerate().take(n) {
+            for (b, cell) in row.iter().enumerate().take(n) {
+                if a == b {
+                    continue;
+                }
+                let cnt = cell.load(Relaxed);
+                if cnt > 0 {
+                    pairs_observed += 1;
+                } else {
+                    first_missing_pair.get_or_insert((a, b));
+                }
+                if cnt < min_pair_count {
+                    min_pair_count = cnt;
+                }
+                if cnt > max_pair_count {
+                    max_pair_count = cnt;
+                }
+            }
+        }
+        let first_backward_pair = self.has_first_backward.load(Relaxed).then(|| {
+            (
+                self.first_backward_from.load(Relaxed),
+                self.first_backward_to.load(Relaxed),
+            )
+        });
+        CrossCpuClockSummary {
+            online_cpus: n,
+            expected_cpus,
+            samples_per_cpu_target: self.samples_per_cpu.load(Relaxed),
+            total_samples: self.total_samples.load(Relaxed),
+            per_cpu_min,
+            pairs_observed,
+            pairs_expected,
+            min_pair_count,
+            max_pair_count,
+            backward_steps: self.backward_steps.load(Relaxed),
+            unlocked_reads: self.unlocked_reads.load(Relaxed),
+            wraps: self.wraps.load(Relaxed),
+            first_backward_pair,
+            first_missing_pair,
+            lock_acquires,
+            lock_contended,
+            lock_spins,
+        }
+    }
+}

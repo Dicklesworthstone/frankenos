@@ -24,6 +24,10 @@ use fos_fuzz::handle_ops::{
 use fos_fuzz::minimize::{
     DetRng, TargetKind, classify_failure, frozen_g0_corpus, minimize_failure, route_target,
 };
+use fos_fuzz::nuc03_smp::{
+    DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
+    run_nuc03_smp_lab_campaign,
+};
 use fos_fuzz::nuc10::{
     DEFAULT_SORTED_LIST_SEEDS, DEFAULT_TIMER_PORTS_SEEDS, run_nuc10_negative_controls,
     run_nuc10_oom_and_exhaustion, run_nuc10_sorted_list_differential,
@@ -1339,11 +1343,82 @@ fn cmd_frm04(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_nuc03_smp(args: &[String]) -> ExitCode {
+    let mut seeds = DEFAULT_SMP_LAB_SEEDS;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seeds" => {
+                let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    println!(
+                        "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":\"--seeds expects u64\"}}"
+                    );
+                    return ExitCode::from(2);
+                };
+                seeds = v;
+                i += 2;
+            }
+            other => {
+                println!(
+                    "{{\"status\":\"unavailable\",\"code\":\"INVALID_ARG\",\"message\":{}}}",
+                    json_escape(&format!("unknown argument `{other}`"))
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let camp = run_nuc03_smp_lab_campaign(seeds, &DEFAULT_SMP_CPU_COUNTS);
+    let fc = run_nuc03_smp_fault_controls();
+    let ok = camp.passed() && fc.passed();
+    let count_items: Vec<String> = camp
+        .per_count
+        .iter()
+        .map(|r| {
+            format!(
+                r#"{{"cpus":{},"seeds":{},"unique_locks":{},"dispatches":{},"migrations":{},"steals":{},"wakes":{},"passed":{}}}"#,
+                r.cpus,
+                r.seeds_run,
+                r.unique_queue_locks,
+                r.total_dispatches,
+                r.total_migrations,
+                r.total_steals,
+                r.total_wakes,
+                r.passed
+            )
+        })
+        .collect();
+    let fc_items: Vec<String> = fc
+        .controls
+        .iter()
+        .map(|c| {
+            format!(
+                r#"{{"name":{},"caught":{},"diagnostic":{}}}"#,
+                json_escape(c.name),
+                c.caught,
+                json_escape(&c.diagnostic)
+            )
+        })
+        .collect();
+    println!(
+        r#"{{"status":{},"evidence_class":"Simulated","subject":"fos-nucleus-sched::smp::SmpScheduler","offline_topology_passed":{},"deterministic_replay_passed":{},"cpu_counts":[{}],"fault_controls":[{}]}}"#,
+        json_escape(if ok { "passed" } else { "failed" }),
+        camp.offline_topology_passed,
+        camp.deterministic_replay_passed,
+        count_items.join(","),
+        fc_items.join(","),
+    );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10|g1|frm04> ..."
+            "usage: fos-fuzz <corpus-replay|loader-replay|route-seed|minimize|emit-fixtures|fuzz-campaign|nuc10|g1|frm04|nuc03-smp> ..."
         );
         return ExitCode::from(2);
     };
@@ -1357,6 +1432,7 @@ fn main() -> ExitCode {
         "nuc10" => cmd_nuc10(rest),
         "g1" => cmd_g1(rest),
         "frm04" => cmd_frm04(rest),
+        "nuc03-smp" => cmd_nuc03_smp(rest),
         other => {
             eprintln!("unknown subcommand `{other}`");
             ExitCode::from(2)

@@ -45,4 +45,9 @@ pub struct HandoffConfig<'a> {
     pub text_end: u64,
     pub loader_scratch: &'a fos_frame_mm::LoaderScratch,
     pub disable_hw_rng: bool,
+    /// Optional safe secondary-CPU entry override (`NUC.03` `fos-gmu0o.3.2`).
+    #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
+    pub ap_entry: Option<extern "C" fn(u64, u64)>,
+    /// Optional safe BSP multicore scheduler coordinator invoked after `FOS_TIMER:cross_cpu`.
+    pub smp_sched_bsp: Option<fn(usize, usize, &str, fn() -> u64, fn(&str))>,
 }

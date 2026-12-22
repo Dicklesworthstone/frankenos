@@ -11462,10 +11462,18 @@ mod recorded_tests {
         } else {
             "ok"
         };
-        let name = format!("r{}", pick(10, 6));
+        let kind = pick(0, 13);
+        let open = notes.held.iter().filter(|(_, held)| held.is_some());
+        let open: Vec<&String> = open.map(|(name, _)| name).collect();
+        // Cancelled or settled is mostly one that still can be.
+        let name = if matches!(kind, 10 | 11) && !open.is_empty() && pick(20, 4) != 0 {
+            open[pick(10, open.len())].clone()
+        } else {
+            format!("r{}", pick(10, 24))
+        };
         let res_id = ("res_id", text(&name));
         let held = notes.held.get(&name);
-        let (method, args, expected) = match pick(0, 13) {
+        let (method, args, expected) = match kind {
             0..=2 => {
                 after.pages.push(changed);
                 let args = vec![expected_head, change(key, value)];
@@ -11527,7 +11535,7 @@ mod recorded_tests {
                 ("config.trial.eval", args, expected)
             }
             8 | 9 => {
-                let most = 20 * number(12, 30);
+                let most = 10 * number(12, 30);
                 let expected = if held.is_some() {
                     "DUPLICATE_RESERVATION_ID"
                 } else if most > notes.free() {
@@ -11550,7 +11558,7 @@ mod recorded_tests {
                 ("exposure.cancel", vec![res_id], expected)
             }
             11 => {
-                let used = [None, Some(0), Some(20 * number(12, 30))][pick(14, 3)];
+                let used = [None, Some(0), Some(10 * number(12, 30))][pick(14, 3)];
                 let expected = match held {
                     None => "RESERVATION_NOT_FOUND",
                     Some(None) => "RESERVATION_ALREADY_SETTLED",
@@ -11636,7 +11644,7 @@ mod recorded_tests {
     /// Each reply is true, and afterwards the change is there whole or not at all.
     #[test]
     fn fos_zckc7_15_the_log_gives_what_was_confirmed() {
-        const SEEDS: u64 = 8;
+        const SEEDS: u64 = 16;
         const STEPS: u64 = 70;
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for seed in 0..SEEDS {
@@ -11649,7 +11657,7 @@ mod recorded_tests {
                 // Cancelled again, a reservation stays as it is without a record.
                 let records = next.expected == "ok"
                     && (next.after != notes || next.method == "anchor.capture");
-                let (plan, expected): (&[_], _) = match pick(16, 8) {
+                let (plan, expected): (&[_], _) = match pick(16, 6) {
                     0 if records => (&[Write], "WITNESS_ERROR"),
                     1 if records => (&[Sync, Cut], "OUTCOME_UNKNOWN"),
                     _ => (&[], next.expected),
@@ -11666,9 +11674,11 @@ mod recorded_tests {
                     plane.restart();
                 }
                 check(&mut plane, &notes, &at);
-                let again = if restart { ", restart" } else { "" };
-                let count = counts.entry(format!("{} {expected}{again}", next.method));
-                *count.or_default() += 1;
+                let outcome = format!("{} {expected}", next.method);
+                if restart {
+                    *counts.entry(format!("{outcome}, restart")).or_default() += 1;
+                }
+                *counts.entry(outcome).or_default() += 1;
             }
             plane.remove();
         }
@@ -11744,7 +11754,11 @@ mod recorded_tests {
         // Somebody has the name of the next edit, in a log from before.
         data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
         let next = format!("op-edit-{}", plane.state.witness.head_seq() + 2);
-        let theirs = JsonValue::obj(vec![("method", text("exposure.cancel"))]);
+        let theirs = JsonValue::obj(vec![
+            ("method", text("exposure.reserve")),
+            ("res_id", text("theirs")),
+            ("max_exposure", JsonValue::Int(1)),
+        ]);
         let state = &mut plane.state;
         let taken = state
             .witness
@@ -11788,7 +11802,23 @@ mod recorded_tests {
     /// Two callers use the same few ids for every kind of request.
     #[test]
     fn fos_zckc7_16_no_operation_id_stops_the_server() {
-        const STEPS: u64 = 400;
+        const STEPS: u64 = 1000;
+        // These take the id of the request into the log.
+        const BY_ID: [&str; 13] = [
+            "session.register",
+            "depot.publish",
+            "lease.acquire",
+            "mail.send",
+            "approval.challenge",
+            "config.commit",
+            "config.rollback",
+            "config.trial.start",
+            "config.trial.eval",
+            "anchor.capture",
+            "exposure.reserve",
+            "exposure.cancel",
+            "exposure.reconcile",
+        ];
         let mut plane = Plane::new("ids");
         let tools = plane.state.operator_tools();
         let tools = tools.iter().filter_map(|tool| tool.get("name")?.as_str());
@@ -11797,36 +11827,57 @@ mod recorded_tests {
         let methods: Vec<&str> = tools
             .filter(|name| !left_out.iter().any(|of| name.starts_with(of)))
             .collect();
+        assert!(BY_ID.iter().all(|name| methods.contains(name)));
         let (mut done, mut conflicts) = (BTreeSet::new(), 0);
         for nth in 0..STEPS {
             let pick = dice(16, nth);
-            let (who, change) = match pick(0, 2) {
+            let (admin, change) = match pick(0, 2) {
                 0 => (NET, change(HOST, text("name"))),
                 _ => (SYS, change(DIRTY, JsonValue::Int(9))),
             };
-            let id = ["x", "y", "z"][pick(2, 3)];
-            let method = methods[pick(4, methods.len())];
-            let mut args = vec![change, head(&plane)];
-            for key in ["path", "branch", "idempotency_key", "root_name", "run_id"] {
-                args.push((key, text(["a", "b"][pick(6, 2)])));
+            let method = match pick(12, 2) {
+                0 => BY_ID[pick(4, BY_ID.len())],
+                _ => methods[pick(4, methods.len())],
+            };
+            let who = if method.starts_with("workspace.") {
+                ["ann", "bob"][pick(14, 2)]
+            } else {
+                admin
+            };
+            // The same few names meet many kinds of request, and then there are new ones.
+            let id = format!("{}{}", ["x", "y", "z"][pick(2, 3)], nth / 10);
+            let one_of = |at: usize| text(&format!("{}{}", ["a", "b"][pick(at, 2)], nth / 50));
+            let mut args = match method {
+                "workspace.edit" => vec![("path", one_of(6)), ("content", text("text"))],
+                _ => vec![],
+            };
+            args.push(("idempotency_key", one_of(8)));
+            if !method.starts_with("workspace.edit") {
+                args.extend([change, head(&plane)]);
+                for key in ["path", "branch", "root_name", "run_id", "res_id"] {
+                    args.push((key, one_of(6)));
+                }
+                for key in ["trial_id", "anchor_id", "operation_id"] {
+                    args.push((key, text(&id)));
+                }
+                for key in ["content", "subject", "body", "effect_identity", "alias"] {
+                    args.push((key, text("text")));
+                }
+                for key in ["target_summary", "compensation_summary", "presence_nonce"] {
+                    args.push((key, text("text")));
+                }
+                for key in ["amount", "epoch", "max_exposure", "now_tick"] {
+                    args.push((key, JsonValue::Int(1)));
+                }
+                for key in ["target_revision", "compact_through_seq"] {
+                    args.push((key, JsonValue::Int(0)));
+                }
+                args.push(("ttl_ms", JsonValue::Int(60_000)));
+                args.push(("recipient", text(NET)));
+                args.push(("health_credited", JsonValue::Bool(true)));
             }
-            for key in ["trial_id", "res_id", "anchor_id", "operation_id"] {
-                args.push((key, text(["x", "t"][pick(8, 2)])));
-            }
-            for key in ["content", "subject", "body", "effect_identity", "alias"] {
-                args.push((key, text("text")));
-            }
-            for key in ["target_summary", "compensation_summary", "presence_nonce"] {
-                args.push((key, text("text")));
-            }
-            for key in ["amount", "epoch", "max_exposure", "now_tick", "ttl_ms"] {
-                args.push((key, JsonValue::Int(1)));
-            }
-            args.push(("target_revision", JsonValue::Int(0)));
-            args.push(("recipient", text(NET)));
-            args.push(("health_credited", JsonValue::Bool(true)));
             let at = format!("step {nth}: {who} {id} {method}");
-            let reply = send(&mut plane, who, id, method, args);
+            let reply = send(&mut plane, who, &id, method, args);
             assert!(!code(&reply).starts_with("WITNESS"), "{at}: {reply:?}");
             match code(&reply) {
                 "ok" => drop(done.insert(method)),
@@ -11841,6 +11892,9 @@ mod recorded_tests {
         }
         println!("{STEPS} requests, {conflicts} conflicts, done: {done:?}");
         assert!(conflicts > 20, "{conflicts}");
+        for method in BY_ID {
+            assert!(done.contains(method), "never done: {method}, of {done:?}");
+        }
         assert!(done.len() > 25, "{done:?}");
         plane.remove();
     }
