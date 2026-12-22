@@ -9,9 +9,10 @@ use fos_frame_api::mm::{
     MemoryRangeKind, MmError, MmOracleFault, PhysicalRange, SLAB_CLASSES, TypedFramePool,
 };
 use fos_frame_api::time::{
-    BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineTimer, IrqController,
-    IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock, TimeError, TimeOracle, TimeOracleFault,
-    TimerWheel, WrappingClock,
+    BOOT_DELAYS_NS, BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineRun,
+    DeadlineTimer, IrqController, IrqCx, IrqLine, MAX_RECORDED_FIRES, MonotonicClock, OneShot,
+    TimeError, TimeOracle, TimeOracleFault, TimerWheel, WrappingClock, fire_deadlines,
+    write_deadlines,
 };
 use fos_frame_api::trap::{
     ARM64_SPSR_EL0T, ARM64_SPSR_FORBIDDEN, AddrWidth, Arm64UserContext, CodeRange,
@@ -1256,6 +1257,116 @@ fn sample_msi_handler(cx: &mut IrqCx<'_>) {
     let _ = cx.enqueue_deferred(u64::from(cx.vector()) | 0xA000);
     cx.acknowledge();
     cx.mask_line();
+}
+
+/// A simulated timer that runs fast or stands still, and the clock beside it.
+struct SimOneShot {
+    now_ns: u64,
+    /// How much sooner than asked its interrupts come, in ppm.
+    fast_ppm: u64,
+    /// How long the host stops the processor during the first wait.
+    stall_ns: u64,
+    asked: Vec<u64>,
+    broken: bool,
+}
+
+impl SimOneShot {
+    const LATENCY_NS: u64 = 700;
+
+    fn new(fast_ppm: u64, stall_ns: u64) -> Self {
+        Self {
+            now_ns: 5_000,
+            fast_ppm,
+            stall_ns,
+            asked: Vec::new(),
+            broken: false,
+        }
+    }
+}
+
+impl OneShot for SimOneShot {
+    fn now(&mut self) -> Result<u64, TimeError> {
+        Ok(self.now_ns)
+    }
+
+    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+        assert_ne!(delay_ns, 0);
+        if self.broken {
+            return Err(TimeError::OneShotFault("not_pending"));
+        }
+        self.asked.push(delay_ns);
+        self.now_ns += delay_ns - delay_ns * self.fast_ppm / 1_000_000;
+        self.now_ns += std::mem::take(&mut self.stall_ns);
+        let seen = self.now_ns;
+        self.now_ns += Self::LATENCY_NS;
+        Ok(seen)
+    }
+}
+
+/// `fos-5530c`: the routine both guests run on their real timer. Deadlines armed out of order
+/// wake in order and never early, also when the hardware is early.
+#[test]
+fn fos_5530c_deadlines_wake_in_order_and_never_early() {
+    let run = |hw: &mut SimOneShot| {
+        let simulated = (ClockSource::Simulated, Provenance::Simulated);
+        fire_deadlines(hw, simulated.0, simulated.1, BOOT_DELAYS_NS)
+    };
+    let line = |run: Result<DeadlineRun<3>, TimeError>| {
+        let mut out = String::new();
+        let run = run.map(|run| (ClockSource::Simulated, run));
+        write_deadlines(&mut out, "x86_64", "a", &run).unwrap();
+        out
+    };
+    let ids = |hw: &mut SimOneShot| {
+        let run = run(hw).unwrap();
+        for wake in run.wakes {
+            assert_eq!(wake.due_ns, BOOT_DELAYS_NS[wake.id]);
+            assert!(wake.at_ns >= wake.due_ns, "{wake:?}");
+        }
+        assert!(run.wakes.is_sorted_by_key(|w| w.at_ns));
+        (run.wakes.map(|w| w.id), run.irqs, run.early_ppm)
+    };
+
+    let mut exact = SimOneShot::new(0, 0);
+    let seen = run(&mut exact);
+    // Each wait is shorter by what passed since the last wake.
+    assert_eq!(exact.asked, [2_000_000, 1_999_300, 1_999_300]);
+    assert_eq!(
+        line(seen),
+        "FOS_TIMER:deadlines arch=x86_64 attempt=a source=Simulated \
+         wakes=1:2000000:2000000,2:4000000:4000000,0:6000000:6000000 irqs=3 early_ppm=0 ok\n"
+    );
+
+    // One percent fast: the first interrupts are early, by more than the 5,000 ppm that
+    // OQ-TIME-01 allows, and are armed again. Nobody wakes early.
+    let mut fast = SimOneShot::new(10_000, 0);
+    let (order, irqs, early_ppm) = ids(&mut fast);
+    assert_eq!(order, [1, 2, 0]);
+    assert_eq!(early_ppm, 10_000);
+    assert!(irqs > 3, "{:?}", fast.asked);
+    assert_eq!(fast.asked[1], 20_000 - SimOneShot::LATENCY_NS);
+    let judged = |fast_ppm| line(run(&mut SimOneShot::new(fast_ppm, 0)));
+    assert!(judged(10_000).ends_with(" early_ppm=10000 fail\n"));
+    assert!(judged(5_000).ends_with(" early_ppm=5000 ok\n"));
+
+    // The host stops the guest until all three are due. One interrupt, three wakes, in order.
+    assert_eq!(ids(&mut SimOneShot::new(0, 9_000_000)), ([1, 2, 0], 1, 0));
+
+    // A timer that always fires at once does not keep the processor for ever.
+    let mut stuck = SimOneShot::new(1_000_000, 0);
+    let refused = run(&mut stuck);
+    assert_eq!(refused, Err(TimeError::OneShotFault("early")));
+    assert_eq!(stuck.asked.len(), 24);
+
+    let mut broken = SimOneShot::new(0, 0);
+    broken.broken = true;
+    let refused = run(&mut broken);
+    assert_eq!(refused, Err(TimeError::OneShotFault("not_pending")));
+    assert!(line(refused).ends_with(" attempt=a reason=not_pending fail\n"));
+
+    let mut late = SimOneShot::new(0, 0);
+    late.now_ns = u64::MAX - 1;
+    assert_eq!(run(&mut late), Err(TimeError::TimeOutOfRange));
 }
 
 /// `fos-dan`: Arm an already-due timer while masked -> require 0 wakes while masked and EXACTLY

@@ -49,6 +49,8 @@ pub enum TimeError {
     VectorAlreadyAllocated,
     VectorNotAllocated,
     DeferredQueueFull,
+    /// The hardware of a [`OneShot`] did not do what it was asked.
+    OneShotFault(&'static str),
 }
 
 /// Hardware or simulated timer backing route (§6.5, §6.6, `fos-1kc`).
@@ -783,6 +785,134 @@ impl TimerWheel {
         self.active_count -= 1;
         Some((deadline, entry.payload))
     }
+}
+
+/// A one-shot timer in hardware and the clock it is timed on (`fos-5530c`).
+pub trait OneShot {
+    /// The reference clock.
+    fn now(&mut self) -> Result<u64, TimeError>;
+
+    /// Ask for one interrupt after `delay_ns`, which is not zero, and take it.
+    /// Return the clock as read at once when the interrupt was there. Refuse
+    /// anything but one delivery.
+    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError>;
+}
+
+/// One wake of [`fire_deadlines`]. The times count from its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wake {
+    /// The place of the deadline in the list that was armed.
+    pub id: usize,
+    pub due_ns: u64,
+    pub at_ns: u64,
+}
+
+/// What [`fire_deadlines`] saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadlineRun<const N: usize> {
+    pub wakes: [Wake; N],
+    /// Interrupts taken. There are more than wakes if one came early.
+    pub irqs: usize,
+    /// How early the worst interrupt came, in ppm of the delay to its deadline.
+    pub early_ppm: u64,
+}
+
+impl<const N: usize> core::fmt::Display for DeadlineRun<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut mark = "wakes=";
+        for wake in &self.wakes {
+            write!(f, "{mark}{}:{}:{}", wake.id, wake.due_ns, wake.at_ns)?;
+            mark = ",";
+        }
+        write!(f, " irqs={} early_ppm={}", self.irqs, self.early_ppm)
+    }
+}
+
+/// Arm all deadlines at once, in the given order, on one one-shot timer and
+/// wait for each. The wheel says which is next. An interrupt before its
+/// deadline wakes nobody: the timer is armed again for the rest, at most eight
+/// times per deadline.
+pub fn fire_deadlines<const N: usize>(
+    hw: &mut impl OneShot,
+    source: ClockSource,
+    provenance: Provenance,
+    delays_ns: [u64; N],
+) -> Result<DeadlineRun<N>, TimeError> {
+    let start = hw.now()?;
+    let mut wheel = TimerWheel::new();
+    for (id, delay) in delays_ns.into_iter().enumerate() {
+        let due = start.checked_add(delay).ok_or(TimeError::TimeOutOfRange)?;
+        wheel.insert(due, 0, id as u64)?;
+    }
+    let mut timer = DeadlineTimer::new(source, provenance);
+    let mut run = DeadlineRun {
+        wakes: [Wake::default(); N],
+        irqs: 0,
+        early_ppm: 0,
+    };
+    for wake in &mut run.wakes {
+        let mut now = hw.now()?;
+        let Some(due) = wheel.earliest_deadline() else {
+            break;
+        };
+        let delay = due.saturating_sub(now);
+        let mut fire = timer.arm(due, now);
+        while fire.is_none() {
+            if run.irqs == N * 8 {
+                return Err(TimeError::OneShotFault("early"));
+            }
+            now = hw.fire(due - now)?;
+            run.irqs += 1;
+            if now < due {
+                let early = u128::from(due - now) * 1_000_000;
+                let ppm = early.div_ceil(u128::from(delay)) as u64;
+                run.early_ppm = run.early_ppm.max(ppm);
+                now = hw.now()?;
+            }
+            fire = timer.advance_clock(now);
+        }
+        if let Some((due, id)) = wheel.pop_next_due(now) {
+            *wake = Wake {
+                id: id as usize,
+                due_ns: due - start,
+                at_ns: now - start,
+            };
+        }
+    }
+    Ok(run)
+}
+
+/// What a guest arms at boot, out of order.
+pub const BOOT_DELAYS_NS: [u64; 3] = [6_000_000, 2_000_000, 4_000_000];
+
+/// How early an interrupt may come, in ppm of the delay to its deadline, before
+/// the rate of its timer is wrong (`OQ-TIME-01`).
+pub const MAX_EARLY_PPM: u64 = 5_000;
+
+/// Write the `FOS_TIMER:deadlines` line of a guest.
+pub fn write_deadlines<const N: usize>(
+    out: &mut impl core::fmt::Write,
+    arch: &str,
+    attempt: &str,
+    run: &Result<(ClockSource, DeadlineRun<N>), TimeError>,
+) -> core::fmt::Result {
+    write!(out, "FOS_TIMER:deadlines arch={arch} attempt={attempt} ")?;
+    let ok = match run {
+        Ok((source, run)) => {
+            write!(out, "source={source:?} {run}")?;
+            run.early_ppm <= MAX_EARLY_PPM
+        }
+        Err(e) => {
+            let reason = match e {
+                TimeError::OneShotFault(reason) => reason,
+                TimeError::NoTrustedClockSource => "no_reference",
+                _ => "clock",
+            };
+            write!(out, "reason={reason}")?;
+            false
+        }
+    };
+    writeln!(out, " {}", if ok { "ok" } else { "fail" })
 }
 
 /// Restricted interrupt-handler context (§6.2, `FOS-INV-09`): ONLY acknowledge, mask, and

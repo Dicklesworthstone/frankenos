@@ -952,7 +952,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         resources.timer_ppi,
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
-
+    check_deadlines(cfg.attempt, timer.frequency_hz);
     // FRM.07: start the other processors the description lists
     // (`docs/spec/smp.md`).
     let started = start_secondaries(&cfg, timer.frequency_hz);
@@ -3220,4 +3220,103 @@ fn finish_el0_tick(mut trap: UserTrap) -> UserTrap {
         trap.syndrome = 0;
     }
     trap
+}
+
+use fos_frame_api::Provenance;
+use fos_frame_api::time::{
+    BOOT_DELAYS_NS, MonotonicClock, OneShot, TimeError, fire_deadlines, write_deadlines,
+};
+
+/// The EL1 physical timer, timed on the counter it compares with (`fos-5530c`).
+struct BootOneShot(MonotonicClock);
+
+impl OneShot for BootOneShot {
+    fn now(&mut self) -> Result<u64, TimeError> {
+        let (_, count) = timer_state();
+        self.0.sample(0, count).map(|time| time.ns)
+    }
+
+    /// The interrupt stays pending while IRQs are masked, so the counter is
+    /// read before the handler runs. The boot's own count of interrupts does
+    /// not include it.
+    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+        let ticks = self.0.ns_to_timer_ticks_ceil(delay_ns)?;
+        if ticks > i32::MAX as u64 {
+            return Err(TimeError::TimeOutOfRange);
+        }
+        let before = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+        set_tick(Some(ticks));
+        let seen = (0..20_000_000).find_map(|_| {
+            let (control, count) = timer_state();
+            BootTimer::pending(control).then_some(count)
+        });
+        let Some(seen) = seen else {
+            set_tick(None);
+            return Err(TimeError::OneShotFault("not_pending"));
+        };
+        if TIMER_IRQ_COUNT.load(Ordering::Acquire) != before {
+            return Err(TimeError::OneShotFault("not_masked"));
+        }
+        // The GIC may take a moment to pass it on.
+        for _ in 0..10_000_000 {
+            take_pending_irq();
+            if TIMER_IRQ_COUNT.load(Ordering::Acquire) != before {
+                break;
+            }
+        }
+        BootTimer::check_irq(before, TIMER_IRQ_COUNT.load(Ordering::Acquire))
+            .map_err(|_| TimeError::OneShotFault("irqs"))?;
+        TIMER_IRQ_COUNT.store(before, Ordering::Release);
+        self.0.sample(0, seen).map(|time| time.ns)
+    }
+}
+
+/// CNTP_CTL_EL0, and then the counter.
+#[allow(unsafe_code)]
+fn timer_state() -> (u64, u64) {
+    let (control, count): (u64, u64);
+    // SAFETY: Both registers are readable at EL1 and reading them has no side
+    // effect. The ISB between them keeps the count from being the older one.
+    unsafe {
+        asm!("isb", "mrs {}, cntp_ctl_el0", "isb", "mrs {}, cntpct_el0",
+            out(reg) control, out(reg) count, options(nomem, nostack, preserves_flags));
+    }
+    (control, count)
+}
+
+/// Let a pending interrupt in, with IRQs masked before and after.
+#[allow(unsafe_code)]
+fn take_pending_irq() {
+    // SAFETY: The IRQ vector is live and the timer is the only line the GIC
+    // passes on. The ISB takes a pending interrupt before IRQs are masked again.
+    unsafe {
+        asm!(
+            "msr daifclr, #2",
+            "isb",
+            "msr daifset, #2",
+            options(nostack)
+        );
+    }
+}
+
+/// Arm deadlines out of order on the real timer and print when each one woke
+/// (`fos-5530c`). The boot goes on either way: `scripts/test_frm06_e2e.py`
+/// judges the line.
+#[inline(never)]
+fn check_deadlines(attempt: &str, frequency_hz: u64) {
+    let clock = BootTimer::clock(frequency_hz, Provenance::Native);
+    let run = clock
+        .map_err(|_| TimeError::NoTrustedClockSource)
+        .and_then(|clock| {
+            let source = clock.source();
+            let mut hw = BootOneShot(clock);
+            fire_deadlines(&mut hw, source, Provenance::Native, BOOT_DELAYS_NS)
+                .map(|run| (source, run))
+        });
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(attempt)
+        && write_deadlines(&mut line, "aarch64", attempt, &run).is_ok()
+    {
+        pl011_write_str(line.as_str());
+    }
 }

@@ -1703,7 +1703,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
         u8::from(tsc_monotonic),
     );
     emit_marker("timer", cfg.attempt, timer_details.as_str(), true);
-
+    check_deadlines(&cfg);
     // FRM.07: start the other processors the MADT lists (`docs/spec/smp.md`).
     let started = start_secondaries(&cfg);
     if let Ok(line) = smp::smp_line(cfg.attempt, &started) {
@@ -3341,21 +3341,22 @@ struct PmClock {
 }
 
 impl PmClock {
+    /// No claim about the cycle counter: the timer alone is the reference.
+    const CAPS: CpuTimerCaps = CpuTimerCaps {
+        isa: fos_frame_api::trap::Isa::X86_64,
+        cpuid_tsc_deadline: false,
+        invariant_tsc: false,
+        cpuid_tsc_hz: None,
+        hpet_hz: None,
+        acpi_pm_hz: Some(smp::PM_HZ),
+        paravirt_hz: None,
+        arm_cntfrq_hz: None,
+        provenance: fos_frame_api::Provenance::Native,
+    };
+
     fn start(cfg: &HandoffConfig<'_>) -> Option<Self> {
         let (port, bits) = cfg.smp.ok()?.clock()?;
-        // No claim about the cycle counter: the timer alone is the reference.
-        let caps = CpuTimerCaps {
-            isa: fos_frame_api::trap::Isa::X86_64,
-            cpuid_tsc_deadline: false,
-            invariant_tsc: false,
-            cpuid_tsc_hz: None,
-            hpet_hz: None,
-            acpi_pm_hz: Some(smp::PM_HZ),
-            paravirt_hz: None,
-            arm_cntfrq_hz: None,
-            provenance: fos_frame_api::Provenance::Native,
-        };
-        let clock = WrappingClock::start(caps, bits, || Self::read(port)).ok()?;
+        let clock = WrappingClock::start(Self::CAPS, bits, || Self::read(port)).ok()?;
         Some(Self { port, clock })
     }
 
@@ -3935,5 +3936,112 @@ impl LoadedRun {
         let frames = self.frames()?;
         with_live_tables(|tables, root| tables.show_loaded(root, frames, &image))?;
         Ok(LoadedStop::MemoryOk(0))
+    }
+}
+
+use fos_frame_api::time::{
+    BOOT_DELAYS_NS, CalibrationSample, MonotonicClock, OneShot, TimeError, fire_deadlines,
+    write_deadlines,
+};
+
+/// The x2APIC one-shot timer at the rate the ACPI PM timer gives it, timed on
+/// the PM timer (`fos-5530c`).
+struct BootOneShot {
+    clock: PmClock,
+    timer: MonotonicClock,
+}
+
+impl BootOneShot {
+    const PROBE: u32 = 200_000;
+
+    /// A look that comes late makes a probe longer, never shorter. The
+    /// shortest of a few is the nearest to the rate of the timer.
+    fn start(cfg: &HandoffConfig<'_>) -> Result<Self, TimeError> {
+        let mut clock = PmClock::start(cfg).ok_or(TimeError::NoTrustedClockSource)?;
+        let first = Self::read(&mut clock)?;
+        let mut shortest = u64::MAX;
+        for _ in 0..8 {
+            let start = Self::read(&mut clock)?;
+            let end = Self::take(&mut clock, Self::PROBE)?;
+            shortest = shortest.min(end - start);
+            // Eight probes take 26 ms on QEMU. A slow timer gets fewer.
+            if end - first > 100_000_000 {
+                break;
+            }
+        }
+        let passed = u128::from(shortest) * u128::from(smp::PM_HZ);
+        let sample = CalibrationSample {
+            ref_ticks: passed.div_ceil(1_000_000_000) as u64,
+            ref_hz: smp::PM_HZ,
+            local_ticks: u64::from(Self::PROBE),
+        };
+        let timer = MonotonicClock::calibrate(1, PmClock::CAPS, Some(sample))?;
+        Ok(Self { clock, timer })
+    }
+
+    fn read(clock: &mut PmClock) -> Result<u64, TimeError> {
+        clock.now().map_err(|_| TimeError::OneShotFault("clock"))
+    }
+
+    /// One interrupt after `count` ticks. It stays pending while IF is clear,
+    /// so the clock is read before the handler runs. The boot's own count of
+    /// interrupts does not include it.
+    fn take(clock: &mut PmClock, count: u32) -> Result<u64, TimeError> {
+        let before = TIMER_IRQ_COUNT.load(Ordering::Acquire);
+        wrmsr(MSR_X2APIC_INIT_CNT, u64::from(count));
+        if !wait_x2apic_timer_pending() {
+            return Err(TimeError::OneShotFault("not_pending"));
+        }
+        let seen = Self::read(clock)?;
+        if TIMER_IRQ_COUNT.load(Ordering::Acquire) != before {
+            return Err(TimeError::OneShotFault("not_masked"));
+        }
+        take_pending_irq();
+        if TIMER_IRQ_COUNT.load(Ordering::Acquire) != before + 1 {
+            return Err(TimeError::OneShotFault("irqs"));
+        }
+        TIMER_IRQ_COUNT.store(before, Ordering::Release);
+        Ok(seen)
+    }
+}
+
+impl OneShot for BootOneShot {
+    fn now(&mut self) -> Result<u64, TimeError> {
+        Self::read(&mut self.clock)
+    }
+
+    fn fire(&mut self, delay_ns: u64) -> Result<u64, TimeError> {
+        let count = self.timer.ns_to_timer_ticks_ceil(delay_ns)?;
+        let count = u32::try_from(count).map_err(|_| TimeError::TimeOutOfRange)?;
+        Self::take(&mut self.clock, count)
+    }
+}
+
+/// Let a pending interrupt in, with IF clear before and after.
+#[allow(unsafe_code)]
+fn take_pending_irq() {
+    // SAFETY: The gates of the timer and the spurious vector are live in our
+    // IDT and nothing else is armed. STI holds interrupts back for one more
+    // instruction, so a pending one comes after NOP and before CLI.
+    unsafe {
+        asm!("sti", "nop", "cli", options(nostack));
+    }
+}
+
+/// Arm deadlines out of order on the real timer and print when each one woke
+/// (`fos-5530c`). The boot goes on either way: `scripts/test_frm06_e2e.py`
+/// judges the line.
+#[inline(never)]
+fn check_deadlines(cfg: &HandoffConfig<'_>) {
+    let run = BootOneShot::start(cfg).and_then(|mut hw| {
+        let source = hw.timer.source();
+        let native = PmClock::CAPS.provenance;
+        fire_deadlines(&mut hw, source, native, BOOT_DELAYS_NS).map(|run| (source, run))
+    });
+    let mut line = MarkerBuf::new();
+    if crate::markers::is_valid_attempt(cfg.attempt)
+        && write_deadlines(&mut line, "x86_64", cfg.attempt, &run).is_ok()
+    {
+        com1_write_str(line.as_str());
     }
 }
