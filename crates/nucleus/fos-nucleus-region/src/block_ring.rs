@@ -923,6 +923,75 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
         self.push_cqe(sqe.user_data, BlockStatus::Ok, 0, byte_len as u32, budget)
     }
 
+    /// Write whole blocks from `src` as one request, and complete it once the
+    /// backend has stored all of them (`fos-i2zcc`). Nothing of it stays in
+    /// flight; a write that may is [`Self::submit_write_block`]'s. After the
+    /// backend has refused it, each block can be the old one or the new one.
+    pub fn submit_write(
+        &mut self,
+        shard_id: usize,
+        sqe: BlockSqe,
+        src: &[u8],
+        budget: &mut AllocBudget,
+    ) -> Result<BlockCqe, BlockError> {
+        if shard_id >= self.shard_count || sqe.op != BlockOp::Write {
+            return Err(BlockError::InvalidShard);
+        }
+        self.reserve_reply(budget)?;
+        let vol = match self.lookup_active_volume(sqe.volume_slot, sqe.volume_gen) {
+            Ok(v) => v,
+            Err(st) => return self.push_cqe(sqe.user_data, st, 0, 0, budget),
+        };
+        let preflush = sqe.flags & SQE_FLAG_PREFLUSH != 0;
+        if vol.rights & VOL_RIGHT_WRITE == 0
+            || (preflush && vol.rights & VOL_RIGHT_FLUSH == 0)
+            || sqe.flags & !(SQE_FLAG_FUA | SQE_FLAG_PREFLUSH) != 0
+        {
+            return self.push_cqe(sqe.user_data, BlockStatus::Denied, 0, 0, budget);
+        }
+        let (blocks, rest) = src.as_chunks::<N>();
+        let end = sqe.lba.checked_add(u64::from(sqe.blocks));
+        let bytes = u32::try_from(src.len()).ok().filter(|_| {
+            !blocks.is_empty()
+                && rest.is_empty()
+                && blocks.len() as u64 == u64::from(sqe.blocks)
+                && end.is_some_and(|end| end <= vol.block_count)
+        });
+        if bytes.is_some() {
+            let ours = vol.start_lba + sqe.lba..;
+            if self.transfers.as_slice().iter().any(|t| {
+                let at = ours.contains(&t.abs_lba).then(|| t.abs_lba - ours.start);
+                t.volume_gen == vol.volume_gen
+                    && (preflush || at.is_some_and(|at| at < u64::from(sqe.blocks)))
+            }) {
+                return Err(BlockError::OutstandingTransferNotRetired);
+            }
+            self.dispatch_priority_log
+                .try_reserve(1, budget)
+                .map_err(|_| BlockError::OutOfMemory)?;
+        }
+        if let Err(st) = self.charge_region_budget(sqe.region_id, sqe.priority) {
+            return self.push_cqe(sqe.user_data, st, 0, 0, budget);
+        }
+        let Some(bytes) = bytes else {
+            return self.push_cqe(sqe.user_data, BlockStatus::OutOfRange, sqe.lba, 0, budget);
+        };
+        let first = vol.start_lba + sqe.lba;
+        if let Some(bad) = self.media_error_lba
+            && (first..first + u64::from(sqe.blocks)).contains(&bad)
+        {
+            let at = bad - vol.start_lba;
+            return self.push_cqe(sqe.user_data, BlockStatus::MediaError, at, 0, budget);
+        }
+        if let Err(status) = self.backend.write_blocks(first, blocks) {
+            return self.push_cqe(sqe.user_data, device_status(status), sqe.lba, 0, budget);
+        }
+        self.dispatch_priority_log
+            .try_push((sqe.priority, sqe.user_data), budget)
+            .map_err(|_| BlockError::OutOfMemory)?;
+        self.push_cqe(sqe.user_data, BlockStatus::Ok, 0, bytes, budget)
+    }
+
     /// `fos-gla2` + `fos-r8vi`: Submit a single-block write SQE on `shard_id`.
     /// A delayed non-FUA write may reply before persistence. In-flight
     /// writes and delayed FUA writes withhold the reply until confirmation.

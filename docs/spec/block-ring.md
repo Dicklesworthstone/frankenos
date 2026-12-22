@@ -40,6 +40,11 @@ overtake an outstanding write to the same block, or a preflush write overtake
 any outstanding write to its volume. Return `OutstandingTransferNotRetired`
 before admission so the caller can retry after the earlier write drains.
 
+A run of blocks can be written at once (`submit_write`, `fos-i2zcc`). It is
+held to the same rights, range, budget and order, and is stable when it
+completes, so it never waits as an outstanding transfer. When it fails, any of
+its blocks may have been written.
+
 Even an acknowledged write can still reach storage. Until it is stable, keep
 its slot and writer fenced against replacement. A successful volume read
 must see acknowledged bytes, even while the underlying media still contains
@@ -76,7 +81,7 @@ nor a successor driver can replay the old payload.
 * `fos-bvm7`: Submit a two-block read starting at the last permitted block of a volume; verify `BlockStatus::OutOfRange` with exact original `user_data` and untouched destination buffer; verify region I/O budget exhaustion returns `Throttled` and `Cleanup > Deadline > Normal` dispatch order.
 * `fos-gla2`: Issue a write on shard 0 whose persistence is delayed, submit a volume `Flush` on shard 1, verify the `Flush` completion is HELD until shard 0 confirms media stability, and verify both completions arrive matched to their exact original `user_data`.
 * `fos-g5l9f` (`nuc19_blockd_*`):
-  * A volume write over virtio-blk reaches the device's disk as a write and a flush before it completes. A ten-block read takes two sessions.
+  * A volume write over virtio-blk reaches the device's disk as a write and a flush before it completes, and so does a run of eight blocks (`submit_write`). What is refused reaches no register. A ten-block read takes one session of two requests.
   * Refusals the runtime makes reach no register.
   * Device errors complete as `MediaError`, with no device byte kept even from an earlier session.
   * A silent device is `DeviceGone`.

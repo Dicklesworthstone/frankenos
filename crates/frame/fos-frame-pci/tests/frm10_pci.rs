@@ -2080,7 +2080,13 @@ impl Port for ModelPort<'_> {
     }
 }
 
-const LENT: [u64; DISK_PAGES] = [0x4000_0000, 0x4000_3000, 0x4000_1000, 0x7000_0000];
+const LENT: [u64; DISK_PAGES] = [
+    0x4000_0000,
+    0x4000_3000,
+    0x4000_1000,
+    0x7000_0000,
+    0x7000_6000,
+];
 
 /// The claimed virt disk, BAR4 remapped and BAR1 left unmapped.
 fn lent_claim(blk: Function) -> Claim {
@@ -2131,10 +2137,11 @@ fn frm10_lent_disk_checks_every_access_and_ends_with_bus_mastering_off() {
 
     // Pages must be non-zero, aligned, distinct and end below 2^64.
     for pages in [
-        [0, LENT[1], LENT[2], LENT[3]],
-        [LENT[0] + 8, LENT[1], LENT[2], LENT[3]],
-        [LENT[0], LENT[1], LENT[0], LENT[3]],
-        [LENT[0], LENT[1], LENT[2], !0xFFF],
+        [0, LENT[1], LENT[2], LENT[3], LENT[4]],
+        [LENT[0] + 8, LENT[1], LENT[2], LENT[3], LENT[4]],
+        [LENT[0], LENT[1], LENT[0], LENT[3], LENT[4]],
+        [LENT[0], LENT[1], LENT[2], LENT[3], LENT[3]],
+        [LENT[0], LENT[1], LENT[2], LENT[3], !0xFFF],
     ] {
         assert!(Lent::new(claimed, pages, model()).is_none());
     }
@@ -2325,9 +2332,9 @@ fn frm10_lent_disk_reaches_only_what_it_checked() {
         .iter()
         .flat_map(|&pa| (0..8).map(move |i| (pa + i * SECTOR as u64, "write".to_string())))
         .collect();
-    assert_eq!(port.page_log[..32], zeroing[..]);
+    assert_eq!(port.page_log[..40], zeroing[..]);
     assert_eq!(
-        port.page_log[32..],
+        port.page_log[40..],
         [
             (LENT[2] + 4, "acquire".to_string()),
             (LENT[0] + 0x100, "read".to_string())

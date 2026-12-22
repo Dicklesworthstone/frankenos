@@ -79,7 +79,7 @@ use fos_nucleus_region::seccomp_landlock::{
 use fos_nucleus_region::sessiond::{JournalEventKind, SessionError, SessionRuntime};
 use fos_nucleus_region::virtio_pci;
 use fos_nucleus_region::virtio_ring_io::{
-    self, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
+    self, BlockFrames, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
 };
 use fos_nucleus_region::warden::{
     DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
@@ -245,6 +245,10 @@ pub struct BlockCache {
     blocks: Vec<(u64, Vec<u8>)>,
     /// The size of the disk in sectors, once it has been read.
     capacity: Option<u64>,
+    /// The first sector of a block that has just been written whole. The next
+    /// read is to check that, so it asks the disk, and what it returns is not
+    /// kept: a file's contents would take the place of its tables.
+    unchecked: Option<u64>,
     /// The disk has failed. From then on it may return bytes that it never
     /// stores, so what it returns says nothing about what it holds.
     doubt: bool,
@@ -369,7 +373,8 @@ impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Cached<'_, B> {
 
     fn read_blocks(&mut self, lba: u64, dst: &mut [[u8; SECTOR]]) -> Result<(), BlockStatus> {
         let whole = dst.len() as u64 == EXT4_SECTORS_PER_BLOCK;
-        if whole && self.cache.get(lba, dst) {
+        let checks = self.cache.unchecked.take() == Some(lba);
+        if whole && !checks && self.cache.get(lba, dst) {
             return Ok(());
         }
         let read = self.disk.read_blocks(lba, dst);
@@ -379,7 +384,7 @@ impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Cached<'_, B> {
             .all(|(at, held)| *held == dst[at]);
         if read.is_err() || !agree {
             self.cache.distrust();
-        } else if whole {
+        } else if whole && !checks {
             self.cache.put(lba, dst);
         }
         read
@@ -391,8 +396,11 @@ impl<B: BlockBackend<SECTOR>> BlockBackend<SECTOR> for Cached<'_, B> {
             self.cache.kept = None;
         }
         let wrote = self.disk.write_blocks(lba, src);
+        self.cache.unchecked = None;
         if wrote.is_err() {
             self.cache.distrust();
+        } else if src.len() as u64 == EXT4_SECTORS_PER_BLOCK {
+            self.cache.unchecked = Some(lba);
         }
         for (at, held) in self.cache.held(lba, src.len()) {
             held.copy_from_slice(&src[at]);
@@ -2629,6 +2637,18 @@ trait DiskBackendOp {
     ) -> Result<Self::Output, &'static str>;
 }
 
+/// The pages the disk is lent with, as its driver takes them.
+fn disk_frames(disk: &dyn Disk) -> BlockFrames {
+    let [desc, avail, used, buffer, request] = disk.pages();
+    let queue = ProbeFrames {
+        desc,
+        avail,
+        used,
+        buffer,
+    };
+    BlockFrames { queue, request }
+}
+
 /// Lend the disk to `op`, which sees it through `cache`: what earlier loans to
 /// the same program have learnt about it.
 #[inline(never)]
@@ -2644,13 +2664,7 @@ fn with_disk_backend<O: DiskBackendOp>(
     if !reached {
         return Err("disk_unmapped");
     }
-    let [desc, avail, used, buffer] = disk.pages();
-    let frames = ProbeFrames {
-        desc,
-        avail,
-        used,
-        buffer,
-    };
+    let frames = disk_frames(disk);
     if disk.bus_master(true).is_err() {
         return Err("disk_bus_master");
     }
@@ -3418,18 +3432,19 @@ fn ext4_write_block_fua<B: BlockBackend<SECTOR>>(
             *differs = held != new;
         }
     }
-    ext4_write_sectors_fua(
-        backend,
-        first,
-        sectors,
-        (blk_idx, differ, true),
-        src,
-        budget,
-    )
+    let base = u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK;
+    for (at, differs) in differ.into_iter().enumerate().rev() {
+        if differs {
+            let sector = &src[at * SECTOR..][..SECTOR];
+            ext4_write_run_fua(backend, (first, sectors), base + at as u64, sector, budget)?;
+        }
+    }
+    Ok(())
 }
 
-/// Write a block of a file's contents like [`ext4_write_block_fua`], but
-/// always all of it, and from its start.
+/// Write a block of a file's contents, always all of it and as one request:
+/// one write, one flush and one read. After a power cut each of its sectors
+/// can be the old one or the new one.
 #[inline(never)]
 fn ext4_write_data_fua<B: BlockBackend<SECTOR>>(
     backend: &mut B,
@@ -3439,91 +3454,55 @@ fn ext4_write_data_fua<B: BlockBackend<SECTOR>>(
     src: &[u8],
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
-    let all = (blk_idx, [true; EXT4_SECTORS_PER_BLOCK as usize], false);
-    ext4_write_sectors_fua(backend, ext4_first_lba, ext4_sectors, all, src, budget)
-}
-
-/// Write the `chosen` sectors of block `blk_idx`, which is to become `src`, in
-/// order or the last one first.
-#[inline(never)]
-fn ext4_write_sectors_fua<B: BlockBackend<SECTOR>>(
-    backend: &mut B,
-    ext4_first_lba: u64,
-    ext4_sectors: u64,
-    (blk_idx, chosen, last_first): (u32, [bool; EXT4_SECTORS_PER_BLOCK as usize], bool),
-    src: &[u8],
-    budget: &mut AllocBudget,
-) -> Result<(), &'static str> {
     if src.len() != EXT4_BLOCK_BYTES {
         return Err("ext4_io");
     }
-    let base_lba = u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK;
+    let lba = u64::from(blk_idx) * EXT4_SECTORS_PER_BLOCK;
+    ext4_write_run_fua(backend, (ext4_first_lba, ext4_sectors), lba, src, budget)
+}
+
+/// Write whole sectors from sector `lba` of the volume on, which has `sectors`
+/// from `first` on, as one durable request, and compare what the disk then
+/// holds.
+#[inline(never)]
+fn ext4_write_run_fua<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    (first, sectors): (u64, u64),
+    lba: u64,
+    src: &[u8],
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
     let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
-    for step in 0..EXT4_SECTORS_PER_BLOCK {
-        let sec = if last_first {
-            EXT4_SECTORS_PER_BLOCK - 1 - step
-        } else {
-            step
-        };
-        if !chosen[sec as usize] {
-            continue;
-        }
-        let mut record = [0u8; SECTOR];
-        let off = sec as usize * SECTOR;
-        record.copy_from_slice(&src[off..off + SECTOR]);
-        let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
-            .map_err(|_| "ext4_io")?;
-        let volume = blockd
-            .mint_or_replace_volume(0, ext4_first_lba, ext4_sectors, rights, Some(1), budget)
-            .map_err(|_| "ext4_io")?;
-        let sqe = |op, flags, user_data| BlockSqe {
-            op,
-            flags,
-            priority: IoPriority::Normal,
-            volume_slot: volume.slot_index,
-            volume_gen: volume.volume_gen,
-            lba: base_lba + sec,
-            blocks: 1,
-            region_id: 0,
-            trace_id: 0,
-            user_data,
-        };
-        let (Some(transfer), None) = blockd
-            .submit_write_block(
-                0,
-                sqe(BlockOp::Write, SQE_FLAG_FUA, 1),
-                record,
-                true,
-                false,
-                budget,
-            )
-            .map_err(|_| "ext4_io")?
-        else {
-            return Err("ext4_io");
-        };
-        blockd
-            .submit_flush(0, sqe(BlockOp::Flush, 0, 2), budget)
-            .map_err(|_| "ext4_io")?;
-        blockd
-            .confirm_shard_persistence(transfer, budget)
-            .map_err(|_| "ext4_io")?;
-        let ok_order = blockd
-            .completions()
-            .iter()
-            .map(|c| (c.user_data, c.status, c.bytes_transferred))
-            .eq([(1, BlockStatus::Ok, SECTOR as u32), (2, BlockStatus::Ok, 0)]);
-        if !ok_order {
-            return Err("ext4_io");
-        }
-        let mut back = [0u8; SECTOR];
-        let readback = blockd
-            .submit_read(0, sqe(BlockOp::Read, 0, 3), &mut back, budget)
-            .map_err(|_| "ext4_io")?;
-        if (readback.status, readback.bytes_transferred) != (BlockStatus::Ok, SECTOR as u32)
-            || back != record
-        {
-            return Err("ext4_io");
-        }
+    let len = u32::try_from(src.len()).map_err(|_| "ext4_io")?;
+    let mut back = alloc_zeroed_buf(src.len(), budget).ok_or("ext4_mem")?;
+    let mut blockd = BlockDeviceRuntime::<SECTOR, _>::with_backend(1, 0, ByRef(backend), 1)
+        .map_err(|_| "ext4_io")?;
+    let volume = blockd
+        .mint_or_replace_volume(0, first, sectors, rights, Some(1), budget)
+        .map_err(|_| "ext4_io")?;
+    let sqe = |op, flags, user_data| BlockSqe {
+        op,
+        flags,
+        priority: IoPriority::Normal,
+        volume_slot: volume.slot_index,
+        volume_gen: volume.volume_gen,
+        lba,
+        blocks: len / SECTOR as u32,
+        region_id: 0,
+        trace_id: 0,
+        user_data,
+    };
+    let wrote = blockd
+        .submit_write(0, sqe(BlockOp::Write, SQE_FLAG_FUA, 1), src, budget)
+        .map_err(|_| "ext4_io")?;
+    if (wrote.status, wrote.bytes_transferred) != (BlockStatus::Ok, len) {
+        return Err("ext4_io");
+    }
+    let read = blockd
+        .submit_read(0, sqe(BlockOp::Read, 0, 2), &mut back, budget)
+        .map_err(|_| "ext4_io")?;
+    if (read.status, read.bytes_transferred) != (BlockStatus::Ok, len) || back != src {
+        return Err("ext4_io");
     }
     Ok(())
 }
@@ -5939,13 +5918,7 @@ fn read_disk(disk: &mut dyn Disk, polls: u32, bootfs: Option<DiskHandoff<'_>>) -
     if !reached {
         return both("disk_unmapped");
     }
-    let [desc, avail, used, buffer] = disk.pages();
-    let frames = ProbeFrames {
-        desc,
-        avail,
-        used,
-        buffer,
-    };
+    let frames = disk_frames(disk);
     if disk.bus_master(true).is_err() {
         return both("disk_bus_master");
     }
@@ -23707,19 +23680,21 @@ mod tests {
         let budget = &mut AllocBudget::unlimited();
         let all: std::vec::Vec<u64> = (8..16).collect();
         // What changes, whether that is a file's contents, whether a flush
-        // fails, the sectors written of the eight from 8 on, and whether the
-        // block is read first. The last sector is written first, but a file's
-        // contents from their start.
+        // fails, where the writes to the eight sectors from 8 on start, and
+        // whether the block is read first. A table's sectors go one by one,
+        // the last one first; a file's contents are one request.
         let steps = [
             (&[2usize, 5][..], false, false, &[10u64, 13][..], true),
             (&[], false, false, &[], false),
             (&[7], false, false, &[15], false),
-            (&[0], true, false, &all, false),
-            (&[], true, false, &all, false),
+            (&[0], true, false, &[8], false),
+            (&[], true, false, &[8], false),
             (&[1, 6], false, true, &[14], false),
             // The disk shows the change of sector 6 and has not stored it.
             (&[], false, false, &all, false),
             (&[3], false, false, &all, false),
+            (&[4], true, true, &[8], false),
+            (&[], true, false, &[8], false),
         ];
         for known in [true, false] {
             let mut disk = Forgetful {
@@ -23749,23 +23724,83 @@ mod tests {
                 };
                 assert_eq!(wrote.is_err(), fault, "{step}");
                 assert_eq!(disk.stored[8..].as_flattened() == block, !fault, "{step}");
-                // Each sector is written and read back before the next one.
+                // What is written is read back before the next write.
                 let sectors = match (known, fault) {
                     (true, _) => sectors,
                     (false, true) => &all[7..],
                     (false, false) => &all,
                 };
-                if !(known && contents) {
-                    disk.writes.reverse();
-                }
+                disk.writes.reverse();
                 assert_eq!(disk.writes, sectors, "{step}");
-                let mut reads = std::vec![1; sectors.len() - usize::from(fault)];
+                let size = if known && contents { 8 } else { 1 };
+                let mut reads = std::vec![size; sectors.len() - usize::from(fault)];
                 if known && first {
                     reads.insert(0, 8);
                 }
                 assert_eq!(disk.reads, reads, "{step}");
             }
             assert_eq!(disk.stored[..8], [[0; SECTOR]; 8]);
+        }
+    }
+
+    /// The check of a file's contents asks the disk and not the copy, and does
+    /// not take a table's place in the cache.
+    #[test]
+    fn fos_i2zcc_written_contents_are_checked_on_the_disk() {
+        /// A disk that says it wrote a block and lost one of its sectors.
+        struct Loses(SimDisk<SECTOR>, Option<u64>);
+        impl BlockBackend<SECTOR> for Loses {
+            fn blocks(&self) -> u64 {
+                self.0.blocks()
+            }
+
+            fn read_blocks(
+                &mut self,
+                lba: u64,
+                dst: &mut [[u8; SECTOR]],
+            ) -> Result<(), BlockStatus> {
+                self.0.read_blocks(lba, dst)
+            }
+
+            fn write_blocks(&mut self, lba: u64, src: &[[u8; SECTOR]]) -> Result<(), BlockStatus> {
+                for (at, sector) in (lba..).zip(src) {
+                    if self.1 != Some(at) {
+                        self.0.write_blocks(at, core::slice::from_ref(sector))?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let budget = &mut AllocBudget::unlimited();
+        for cached in [false, true] {
+            for lost in [None, Some(8), Some(11), Some(15)] {
+                let mut disk = Loses(SimDisk::try_new(80, budget).unwrap(), lost);
+                let mut cache = BlockCache::default();
+                let mut through = Cached {
+                    disk: &mut disk,
+                    cache: &mut cache,
+                };
+                let mut table = [[0; SECTOR]; EXT4_SECTORS_PER_BLOCK as usize];
+                if cached {
+                    through.read_blocks(8, &mut table).unwrap();
+                }
+                for block in 2..2 + CACHED_BLOCKS as u64 - 1 {
+                    let lba = block * EXT4_SECTORS_PER_BLOCK;
+                    through.read_blocks(lba, &mut table).unwrap();
+                }
+                let before: std::vec::Vec<u64> =
+                    through.cache.blocks.iter().map(|(lba, _)| *lba).collect();
+                let data = [0x5A; EXT4_BLOCK_BYTES];
+                let wrote = ext4_write_data_fua(&mut through, 0, 80, 1, &data, budget);
+                let after: std::vec::Vec<u64> = cache.blocks.iter().map(|(lba, _)| *lba).collect();
+                if lost.is_some() {
+                    assert_eq!(wrote, Err("ext4_io"), "{cached} {lost:?}");
+                } else {
+                    assert_eq!((wrote, after), (Ok(()), before), "{cached}");
+                }
+                // The copy that is here disagrees with a disk that lost a part.
+                assert_eq!(cache.doubt, cached && lost.is_some(), "{lost:?}");
+            }
         }
     }
 
@@ -24470,8 +24505,9 @@ mod tests {
         io.ext4_disk.cache = BlockCache::default();
     }
 
-    /// Do `op`, and then look at what a power cut after each of its sector
-    /// writes leaves. Say how many there are. The volume is as before then.
+    /// Do `op`, and then look at what a power cut in or after each of its
+    /// writes leaves. Say how many sectors they are. The volume is as before
+    /// then.
     fn cut_everywhere(io: &mut SimLoadedIo, op: NameOp) -> Result<usize, &'static str> {
         let start = volume(io);
         let (before, exact) = tree(io).unwrap();
@@ -24491,11 +24527,26 @@ mod tests {
         let (after, exact) = tree(io).unwrap();
         assert!(exact, "{op:?}: an inode counts names it does not have");
 
-        let mut held = start.clone();
-        for (index, (lba, sector)) in log.iter().enumerate() {
-            held[(lba - io.ext4_first_lba) as usize] = *sector;
+        // A disk can store the sectors of one write in any order: here from
+        // either end.
+        let mut written = start.clone();
+        let mut cuts = Vec::new();
+        for (index, (lba, sectors)) in log.iter().enumerate() {
+            let first = (lba - io.ext4_first_lba) as usize;
+            let count = sectors.len();
+            for part in (1..=count)
+                .map(|n| 0..n)
+                .chain((1..count).map(|n| n..count))
+            {
+                let mut held = written.clone();
+                held[first..][part.clone()].copy_from_slice(&sectors[part.clone()]);
+                cuts.push((index + 1, part, held));
+            }
+            written[first..first + count].copy_from_slice(sectors);
+        }
+        for (write, part, held) in cuts {
             start_with(io, &held);
-            let at = std::format!("{op:?}, a cut after write {} of {}", index + 1, log.len());
+            let at = std::format!("{op:?}, a cut in write {write} of {}, {part:?}", log.len());
             let now = tree(io).expect(&at).0;
             // Each name has what it had before, or what it has in the end.
             for path in before.keys().chain(after.keys()).chain(now.keys()) {
@@ -24512,7 +24563,7 @@ mod tests {
             }
         }
         start_with(io, &start);
-        Ok(log.len())
+        Ok(log.iter().map(|(_, sectors)| sectors.len()).sum())
     }
 
     /// A cut has left one inode with two names. Take away either of them, in
@@ -25601,8 +25652,8 @@ mod tests {
         bad: (core::ops::Range<u64>, u32),
         /// The reads and the writes that reached it.
         requests: [usize; 2],
-        /// Each sector that it has stored, in order, once a test asks for it.
-        log: Option<Vec<(u64, [u8; SECTOR])>>,
+        /// Each write that it has stored, in order, once a test asks for it.
+        log: Option<Vec<(u64, Vec<[u8; SECTOR]>)>>,
     }
 
     impl BlockBackend<SECTOR> for RawDisk {
@@ -25623,7 +25674,7 @@ mod tests {
                 return Err(BlockStatus::MediaError);
             }
             if let Some(log) = &mut self.log {
-                log.extend((lba..).zip(src.iter().copied()));
+                log.push((lba, src.to_vec()));
             }
             self.disk.write_blocks(lba, src)
         }

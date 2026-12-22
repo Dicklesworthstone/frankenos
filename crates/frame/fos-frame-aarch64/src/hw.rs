@@ -2148,7 +2148,7 @@ mod user_stubs {
 }
 
 // The pages the claimed disk may reach while the boot path reads it: three
-// rings and one buffer. Only the lent disk names them.
+// rings, a buffer and a request's ends. Only the lent disk names them.
 static DISK_PAGES: BootCell<[AlignedPage; fos_frame_pci::DISK_PAGES]> =
     BootCell::new([const { AlignedPage([0; 4096]) }; fos_frame_pci::DISK_PAGES]);
 

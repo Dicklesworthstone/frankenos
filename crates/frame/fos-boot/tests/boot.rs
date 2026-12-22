@@ -523,8 +523,8 @@ impl fos_frame_pci::Device for FakeDisk {
 }
 
 impl fos_frame_pci::Disk for FakeDisk {
-    fn pages(&self) -> [u64; 4] {
-        [0x4000_0000, 0x4000_1000, 0x4000_2000, 0x4000_3000]
+    fn pages(&self) -> [u64; 5] {
+        core::array::from_fn(|i| 0x4000_0000 + 0x1000 * i as u64)
     }
 
     fn record(&mut self, read: Result<(u64, &[u8; 512]), &'static str>) {

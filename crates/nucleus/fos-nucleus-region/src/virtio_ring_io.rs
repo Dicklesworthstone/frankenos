@@ -210,6 +210,16 @@ impl ProbeFrames {
     }
 }
 
+/// Frames for a block session: a queue's rings and one frame of data, and a
+/// frame of its own for a request's header and status byte. So one request can
+/// carry a whole page (`fos-i2zcc`). The same rules hold for it as for the
+/// others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFrames {
+    pub queue: ProbeFrames,
+    pub request: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     /// The function is not the device type the probe drives.
@@ -275,6 +285,8 @@ struct Plan<const N: usize> {
     class: VirtioDeviceClass,
     requested: u64,
     lanes: [(u16, ProbeFrames); N],
+    /// The frame of a block session that is not a queue's.
+    request: Option<u64>,
     /// The MSI-X entry every queue names, when the driver waits for
     /// interrupts instead of polling.
     vector: Option<u16>,
@@ -332,6 +344,9 @@ struct Session<const N: usize> {
 }
 
 impl<const N: usize> Session<N> {
+    /// The guard's handle for [`Plan::request`], after the lanes' own.
+    const REQUEST: u64 = 4 * N as u64 + 1;
+
     /// Start, take the guard in guarded split mode (no IOMMU on this path,
     /// so descriptors carry physical addresses), register each lane's frames,
     /// set up and enable its queue, then set `DRIVER_OK`. Every other queue
@@ -346,6 +361,10 @@ impl<const N: usize> Session<N> {
         let mut guard = started.guard(regs, false)?;
         let mut budget = AllocBudget::unlimited();
         let rw = Rights::READ.union(Rights::WRITE);
+        if let Some(pa) = plan.request {
+            let page = pa / PAGE;
+            guard.register_buffer(Self::REQUEST, page, PAGE, rw, false, false, &mut budget)?;
+        }
         let unset = Lane {
             queue: 0,
             notify: 0,
@@ -462,7 +481,8 @@ fn with_session<const N: usize, T, R: Regs, M: RingMemory>(
     if layout.class != plan.class {
         return Err(ProbeError::WrongDevice(layout.class));
     }
-    let frames = || plan.lanes.iter().flat_map(|(_, f)| f.all());
+    let lanes = || plan.lanes.iter().flat_map(|(_, f)| f.all());
+    let frames = || lanes().chain(plan.request);
     for (seen, pa) in frames().enumerate() {
         if !pa.is_multiple_of(PAGE) {
             return Err(ProbeError::Unaligned(pa));
@@ -502,6 +522,7 @@ const fn single(class: VirtioDeviceClass, queue: u16, frames: ProbeFrames) -> Pl
         class,
         requested: u64::MAX,
         lanes: [(queue, frames)],
+        request: None,
         vector: None,
     }
 }
@@ -538,13 +559,12 @@ pub fn harvest_entropy(
 pub const SECTOR: usize = 512;
 /// Fixed single-request virtio-blk bounce-buffer byte cap (fits within every supported page granule).
 const BLK_TRANSFER_CAP_BYTES: usize = 4096;
-/// The most sectors one read request carries: the header and the status byte
-/// share the buffer frame with the data (`fos-zmr0x`).
-const SECTORS_PER_READ: usize = BLK_TRANSFER_CAP_BYTES / SECTOR - 1;
-/// Within the buffer frame: the data, then the request header, then the
-/// status byte the device writes.
-const HEADER_AT: u64 = (SECTORS_PER_READ * SECTOR) as u64;
-const STATUS_AT: u64 = HEADER_AT + 16;
+/// The most sectors one request carries: the data frame up to that cap.
+const SECTORS_PER_REQUEST: usize = BLK_TRANSFER_CAP_BYTES / SECTOR;
+/// Within the request frame: the header, then the status byte the device
+/// writes.
+const HEADER_AT: u64 = 0;
+const STATUS_AT: u64 = 16;
 const BLK_T_IN: u32 = 0;
 const BLK_T_OUT: u32 = 1;
 const BLK_T_FLUSH: u32 = 4;
@@ -582,18 +602,16 @@ fn block_capacity<const N: usize>(
     Ok(capacity)
 }
 
-/// One virtio-blk request on a lane whose buffer frame is at `pa`: the header
-/// for `kind` and `sector` at [`HEADER_AT`], the status preset to `0xFF`,
-/// `chain` exchanged, and the status required to be OK.
-#[allow(clippy::too_many_arguments)]
+/// One virtio-blk request on a lane of a session whose request frame is at
+/// `pa`: the header for `kind` and `sector`, the request's `data` if it has
+/// any, and the status, preset to `0xFF` and required to be OK.
 fn block_request<const N: usize>(
     s: &mut Session<N>,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
     (lane, pa): (Lane, u64),
-    kind: u32,
-    sector: u64,
-    chain: &[GuardDescRequest],
+    (kind, sector): (u32, u64),
+    data: Option<GuardDescRequest>,
     polls: u32,
 ) -> Result<(), ProbeError> {
     let mut header = [0u8; 16];
@@ -607,7 +625,12 @@ fn block_request<const N: usize>(
     }
     mem.write(pa + HEADER_AT, &header);
     mem.write(pa + STATUS_AT, &[STATUS_UNSET]);
-    s.exchange(regs, mem, lane, chain, polls)?;
+    let head = device_read(Session::<N>::REQUEST, HEADER_AT, 16);
+    let tail = device_write(Session::<N>::REQUEST, STATUS_AT, 1);
+    match data {
+        Some(data) => s.exchange(regs, mem, lane, &[head, data, tail], polls)?,
+        None => s.exchange(regs, mem, lane, &[head, tail], polls)?,
+    };
     let mut status = [STATUS_UNSET];
     mem.read(pa + STATUS_AT, &mut status);
     match status {
@@ -620,73 +643,46 @@ fn block_request<const N: usize>(
 /// virtio-blk disk from `first`, in one session through the guard, and make
 /// it durable before returning `Ok`. `CONFIG_WCE` is never negotiated, so the
 /// cache is write-back exactly when `FLUSH` is: then a flush follows the
-/// writes, otherwise each completed write is already durable (virtio 1.2
+/// write, otherwise a completed write is already durable (virtio 1.2
 /// §5.2.5). A disk offering `RO`, or a range reaching past the capacity, is
-/// refused before anything is published. Each sector is one request: header
-/// and data readable, status writable and preset to `0xFF`. On a refusal after
-/// the first write the range is in an unknown state: earlier sectors may be
-/// written, and may not be durable. The device is always reset before
+/// refused before anything is published. All of it is one request: header and
+/// data readable, status writable and preset to `0xFF`. The device may store
+/// its sectors in any order. After a refusal, or a power cut before `Ok`, each
+/// of them can be the old one or the new one. The device is always reset before
 /// returning. Returns the capacity in sectors.
 pub fn write_sectors(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     first: u64,
     data: &[u8],
     polls: u32,
 ) -> Result<u64, ProbeError> {
-    let len = data.len();
-    let (sectors, rest) = data.as_chunks::<SECTOR>();
-    if sectors.is_empty() || !rest.is_empty() || len as u64 > PAGE {
-        return Err(ProbeError::Request(len));
+    let bytes = data.len();
+    let count = bytes / SECTOR;
+    if count == 0 || !bytes.is_multiple_of(SECTOR) || count > SECTORS_PER_REQUEST {
+        return Err(ProbeError::Request(bytes));
     }
-    let count = sectors.len() as u64;
     let plan = Plan {
         class: VirtioDeviceClass::Block,
         requested: BLOCK_WRITE_REQUESTED,
-        lanes: [(0, frames)],
+        lanes: [(0, frames.queue)],
+        request: Some(frames.request),
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
-        let capacity = block_capacity(s, regs, first, count)?;
+        let capacity = block_capacity(s, regs, first, count as u64)?;
         if s.started.features & BLK_F_RO != 0 {
             return Err(ProbeError::ReadOnly);
         }
-        for (bytes, sector) in sectors.iter().zip(first..) {
-            mem.write(frames.buffer, bytes);
-            let chain = [
-                device_read(lane.buffer, HEADER_AT, 16),
-                device_read(lane.buffer, 0, SECTOR as u64),
-                device_write(lane.buffer, STATUS_AT, 1),
-            ];
-            block_request(
-                s,
-                regs,
-                mem,
-                (lane, frames.buffer),
-                BLK_T_OUT,
-                sector,
-                &chain,
-                polls,
-            )?;
-        }
+        mem.write(frames.queue.buffer, data);
+        let sent = Some(device_read(lane.buffer, 0, bytes as u64));
+        let at = (lane, frames.request);
+        block_request(s, regs, mem, at, (BLK_T_OUT, first), sent, polls)?;
         if s.started.features & BLK_F_FLUSH != 0 {
-            let chain = [
-                device_read(lane.buffer, HEADER_AT, 16),
-                device_write(lane.buffer, STATUS_AT, 1),
-            ];
-            block_request(
-                s,
-                regs,
-                mem,
-                (lane, frames.buffer),
-                BLK_T_FLUSH,
-                0,
-                &chain,
-                polls,
-            )?;
+            block_request(s, regs, mem, at, (BLK_T_FLUSH, 0), None, polls)?;
         }
         Ok(capacity)
     })
@@ -697,7 +693,7 @@ pub fn read_sector(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     sector: u64,
     out: &mut [u8; SECTOR],
     polls: u32,
@@ -708,7 +704,7 @@ pub fn read_sector(
 /// Read consecutive sectors of a virtio-blk disk from `first` into `out`, a
 /// whole number of sectors and at most [`SECTORS_PER_READ_SESSION`], in one
 /// session through the guard. Each request carries up to
-/// [`SECTORS_PER_READ`]: header readable, data and status writable, the status
+/// [`SECTORS_PER_REQUEST`]: header readable, data and status writable, the status
 /// preset to `0xFF`, a bounded number of polls. A range reaching past the
 /// capacity is refused before anything is published. A request's sectors are
 /// copied only after its OK status; on any refusal no device byte remains in
@@ -718,7 +714,7 @@ pub fn read_sectors(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     first: u64,
     out: &mut [u8],
     polls: u32,
@@ -737,7 +733,7 @@ pub fn read_sectors_by_interrupt(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     first: u64,
     out: &mut [u8],
     (polls, vector): (u32, u16),
@@ -749,7 +745,7 @@ fn read_sectors_routed(
     layout: &Layout,
     regs: &mut impl Regs,
     mem: &mut impl RingMemory,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     first: u64,
     out: &mut [u8],
     (polls, vector): (u32, Option<u16>),
@@ -762,31 +758,20 @@ fn read_sectors_routed(
     let count = sectors.len() as u64;
     let mut copied = 0;
     let plan = Plan {
+        request: Some(frames.request),
         vector,
-        ..single(VirtioDeviceClass::Block, 0, frames)
+        ..single(VirtioDeviceClass::Block, 0, frames.queue)
     };
     let outcome = with_session(layout, plan, regs, mem, |s, regs, mem| {
         let [lane] = s.lanes;
         let capacity = block_capacity(s, regs, first, count)?;
-        let starts = (first..).step_by(SECTORS_PER_READ);
-        for (part, sector) in sectors.chunks_mut(SECTORS_PER_READ).zip(starts) {
+        let starts = (first..).step_by(SECTORS_PER_REQUEST);
+        for (part, sector) in sectors.chunks_mut(SECTORS_PER_REQUEST).zip(starts) {
             let data = part.as_flattened_mut();
-            let chain = [
-                device_read(lane.buffer, HEADER_AT, 16),
-                device_write(lane.buffer, 0, data.len() as u64),
-                device_write(lane.buffer, STATUS_AT, 1),
-            ];
-            block_request(
-                s,
-                regs,
-                mem,
-                (lane, frames.buffer),
-                BLK_T_IN,
-                sector,
-                &chain,
-                polls,
-            )?;
-            mem.read(frames.buffer, data);
+            let filled = Some(device_write(lane.buffer, 0, data.len() as u64));
+            let at = (lane, frames.request);
+            block_request(s, regs, mem, at, (BLK_T_IN, sector), filled, polls)?;
+            mem.read(frames.queue.buffer, data);
             copied += data.len();
         }
         Ok(capacity)
@@ -799,8 +784,6 @@ fn read_sectors_routed(
     outcome
 }
 
-/// Sectors in one guarded write session: one page.
-const SECTORS_PER_WRITE_SESSION: usize = PAGE as usize / SECTOR;
 /// Sectors in one guarded read session: eight 4 KiB transfer windows (64 sectors / 32 KiB).
 /// Starting a session costs more than several requests, so a long read shares one (`fos-zmr0x`).
 pub const SECTORS_PER_READ_SESSION: usize = 8 * BLK_TRANSFER_CAP_BYTES / SECTOR;
@@ -817,7 +800,7 @@ pub struct VirtioBlkBackend<R, M> {
     layout: Layout,
     regs: R,
     mem: M,
-    frames: ProbeFrames,
+    frames: BlockFrames,
     polls: u32,
     capacity: u64,
     poisoned: bool,
@@ -829,7 +812,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
         layout: Layout,
         mut regs: R,
         mut mem: M,
-        frames: ProbeFrames,
+        frames: BlockFrames,
         polls: u32,
     ) -> Result<Self, ProbeError> {
         let mut first = [0u8; SECTOR];
@@ -846,7 +829,7 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
         layout: Layout,
         regs: R,
         mem: M,
-        frames: ProbeFrames,
+        frames: BlockFrames,
         polls: u32,
         capacity: u64,
     ) -> Self {
@@ -933,7 +916,7 @@ impl<R: Regs, M: RingMemory> BlockBackend<SECTOR> for VirtioBlkBackend<R, M> {
         if self.poisoned {
             return Err(BlockStatus::DeviceGone);
         }
-        let per = SECTORS_PER_WRITE_SESSION;
+        let per = SECTORS_PER_REQUEST;
         let sessions = Self::sessions(self.capacity, abs_lba, src.len(), per)?;
         for (first, part) in sessions.zip(src.chunks(per)) {
             let (regs, mem) = (&mut self.regs, &mut self.mem);
@@ -983,6 +966,7 @@ pub fn write_console(
         class: VirtioDeviceClass::Console,
         requested: CONSOLE_REQUESTED,
         lanes: [(CONSOLE_TRANSMIT, frames)],
+        request: None,
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -1016,6 +1000,7 @@ pub fn read_console(
         class: VirtioDeviceClass::Console,
         requested: CONSOLE_REQUESTED,
         lanes: [(CONSOLE_RECEIVE, frames)],
+        request: None,
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -1113,6 +1098,7 @@ pub fn exchange_frame(
             (NET_RECEIVE, frames.receive),
             (NET_TRANSMIT, frames.transmit),
         ],
+        request: None,
         vector: None,
     };
     with_session(layout, plan, regs, mem, |s, regs, mem| {
@@ -1274,6 +1260,7 @@ where
             (NET_RECEIVE, frames.receive),
             (NET_TRANSMIT, frames.transmit),
         ],
+        request: None,
         vector: None,
     };
     with_session(layout, plan, regs, mem, |session, regs, mem| {

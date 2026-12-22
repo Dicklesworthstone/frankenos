@@ -18,10 +18,10 @@ use fos_nucleus_region::net_proto::{
 };
 use fos_nucleus_region::virtio_pci::{Bar, NO_VECTOR, PciError, Regs, Width, parse};
 use fos_nucleus_region::virtio_ring_io::{
-    AVAIL_F_NO_INTERRUPT, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped, RingIoError,
-    RingMemory, SECTOR, SECTORS_PER_READ_SESSION, VirtioBlkBackend, WAIT_NS, exchange_frame,
-    harvest_entropy, init_rings, init_rings_with, net_mac, publish, read_console, read_sector,
-    read_sectors, read_sectors_by_interrupt, reap, write_console, write_sectors,
+    AVAIL_F_NO_INTERRUPT, BlockFrames, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, Reaped,
+    RingIoError, RingMemory, SECTOR, SECTORS_PER_READ_SESSION, VirtioBlkBackend, WAIT_NS,
+    exchange_frame, harvest_entropy, init_rings, init_rings_with, net_mac, publish, read_console,
+    read_sector, read_sectors, read_sectors_by_interrupt, reap, write_console, write_sectors,
 };
 use fos_nucleus_region::virtqueue_guard::{
     DmaDirection, GuardDescRequest, GuardError, MsixWindow, VIRTIO_F_VERSION_1,
@@ -260,10 +260,11 @@ impl Machine {
                 let count = data.1 as usize / 512;
                 let shape = readable(hdr, 16)
                     && writable(status, 1)
+                    && (1..=8).contains(&count)
                     && if reading {
-                        (1..=7).contains(&count) && writable(data, count as u32 * 512)
+                        writable(data, count as u32 * 512)
                     } else {
-                        readable(data, 512)
+                        readable(data, count as u32 * 512)
                     };
                 if !shape {
                     self.dev
@@ -291,13 +292,20 @@ impl Machine {
                         self.put(data.0 + i as u64 * 512, &bytes);
                     }
                 }
-                if ok && !reading {
-                    let bytes = self.get(data.0, 512);
-                    if writeback {
-                        self.dev.cache.insert(at, bytes);
-                    } else {
-                        self.dev.disk.as_mut().unwrap()[at * 512..(at + 1) * 512]
-                            .copy_from_slice(&bytes);
+                // A write that fails can have stored the sectors before the bad one.
+                let good = match fault {
+                    BlkFault::IoErrFrom(n) => end.min(n),
+                    _ => end,
+                };
+                if fits && !reading && !read_only {
+                    for (i, at) in (at..good).enumerate() {
+                        let bytes = self.get(data.0 + i as u64 * 512, 512);
+                        if writeback {
+                            self.dev.cache.insert(at, bytes);
+                        } else {
+                            self.dev.disk.as_mut().unwrap()[at * 512..(at + 1) * 512]
+                                .copy_from_slice(&bytes);
+                        }
                     }
                 }
                 let silent = matches!(fault, BlkFault::SkipStatusFrom(n) if end > n);
@@ -1170,10 +1178,17 @@ fn block(blk_fault: BlkFault) -> Machine {
     let mut m = Machine::new(false, Fault::None);
     m.dev.disk = Some(disk(8));
     m.dev.blk_fault = blk_fault;
-    // The probe's buffer frame holds the readable header too.
+    // The device reads what is written, and writes the status next to the
+    // header it reads.
     m.dma.push((DATA, PAGE_SIZE, false));
+    m.dma.push((HEADER, PAGE_SIZE, true));
     m
 }
+
+const DISK_FRAMES: BlockFrames = BlockFrames {
+    queue: FRAMES,
+    request: HEADER,
+};
 
 fn read(
     machine: Machine,
@@ -1184,7 +1199,7 @@ fn read(
     let layout = parse(&rng_config(device, true), &rng_bars()).unwrap();
     let hw = Rc::new(RefCell::new(machine));
     let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
-    let got = read_sector(&layout, &mut regs, &mut mem, FRAMES, sector, out, 4);
+    let got = read_sector(&layout, &mut regs, &mut mem, DISK_FRAMES, sector, out, 4);
     drop((regs, mem));
     (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
 }
@@ -1203,9 +1218,9 @@ fn nuc19_block_probe_reads_a_sector() {
         assert_eq!(
             m.dev.chains,
             vec![vec![
-                (DATA + 3584, 16, 1, 1),
+                (HEADER, 16, 1, 1),
                 (DATA, 512, 3, 2),
-                (DATA + 3600, 1, 2, 0)
+                (HEADER + 16, 1, 2, 0)
             ]],
             "{device:#x}: header readable, then data and status writable"
         );
@@ -1278,6 +1293,23 @@ fn nuc19_block_probe_fails_closed() {
     let mut out = [0u8; SECTOR];
     let (_, m) = read(block(BlkFault::None), 0x1042, 9, &mut out);
     assert_eq!((m.dev.chains.len(), m.bus.notifies), (0, 0));
+    // The frame of the header and the status is checked like the others.
+    for (request, want) in [
+        (DATA, ProbeError::SharedFrame(DATA)),
+        (USED, ProbeError::SharedFrame(USED)),
+        (HEADER + 16, ProbeError::Unaligned(HEADER + 16)),
+    ] {
+        let frames = BlockFrames {
+            request,
+            ..DISK_FRAMES
+        };
+        let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
+        let hw = Rc::new(RefCell::new(block(BlkFault::None)));
+        let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
+        let got = read_sector(&layout, &mut regs, &mut mem, frames, 0, &mut out, 4);
+        assert_eq!(got, Err(want));
+        assert_eq!((hw.borrow().bus.resets, hw.borrow().mem.len()), (0, 0));
+    }
     // The wrong device type touches no register.
     let (got, m) = read(block(BlkFault::None), 0x1044, 0, &mut out);
     assert_eq!(
@@ -1291,7 +1323,7 @@ fn read_many(machine: Machine, first: u64, out: &mut [u8]) -> (Result<u64, Probe
     let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
     let hw = Rc::new(RefCell::new(machine));
     let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
-    let got = read_sectors(&layout, &mut regs, &mut mem, FRAMES, first, out, 4);
+    let got = read_sectors(&layout, &mut regs, &mut mem, DISK_FRAMES, first, out, 4);
     drop((regs, mem));
     (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
 }
@@ -1309,7 +1341,7 @@ fn read_routed(
         &layout,
         &mut regs,
         &mut mem,
-        FRAMES,
+        DISK_FRAMES,
         first,
         out,
         (4, vector),
@@ -1322,11 +1354,16 @@ fn read_routed(
 fn nuc19_block_read_completes_by_the_queue_interrupt() {
     // Two requests, each reaped only after one more interrupt: the queue
     // named the entry, read back, and the driver asked for interrupts.
-    let mut out = [0u8; 8 * SECTOR];
-    let (got, m) = read_routed(block(BlkFault::None), 0, &mut out, 1);
-    assert_eq!(got, Ok(8));
-    assert_eq!(out.to_vec(), disk(8));
-    assert_eq!(sectors_asked(&m), [0, 7]);
+    let two_pages = || {
+        let mut m = block(BlkFault::None);
+        m.dev.disk = Some(disk(16));
+        m
+    };
+    let mut out = [0u8; 16 * SECTOR];
+    let (got, m) = read_routed(two_pages(), 0, &mut out, 1);
+    assert_eq!(got, Ok(16));
+    assert_eq!(out.to_vec(), disk(16));
+    assert_eq!(sectors_asked(&m), [0, 8]);
     assert_eq!(m.u16_at(AVAIL), 0);
     let b = &m.bus;
     assert_eq!((b.vectors.clone(), b.interrupts, b.waits), (vec![1], 2, 2));
@@ -1372,14 +1409,14 @@ fn nuc19_block_read_completes_by_the_queue_interrupt() {
     assert_eq!(out, [0xEE; SECTOR]);
     // One interrupt for two requests: the second wait sees no new delivery
     // and the first request's sectors, already copied, are zeroed.
-    let mut once = block(BlkFault::None);
+    let mut once = two_pages();
     once.bus.quiet_after = Some(1);
-    let mut out = [0xEEu8; 8 * SECTOR];
+    let mut out = [0xEEu8; 16 * SECTOR];
     let (got, m) = read_routed(once, 0, &mut out, 0);
     assert_eq!(got, Err(ProbeError::NoInterrupt));
     assert_eq!((m.bus.interrupts, m.bus.waits, m.bus.resets), (1, 2, 2));
-    assert_eq!(out[..7 * SECTOR], [0; 7 * SECTOR]);
-    assert_eq!(out[7 * SECTOR..], [0xEE; SECTOR]);
+    assert_eq!(out[..8 * SECTOR], [0; 8 * SECTOR]);
+    assert_eq!(out[8 * SECTOR..], [0xEE; 8 * SECTOR]);
 }
 
 /// The first sector of each served block request, in order.
@@ -1424,9 +1461,9 @@ fn nuc19_block_probe_rereads_a_bootfs_page() {
         archive.verify_and_fault_page(&init_obj, 1, &page, &mut alloc),
         Ok(&init[BOOTFS_PAGE_SIZE..])
     );
-    // Two requests in one session: seven sectors, then the last.
-    assert_eq!(sectors_asked(&m), [first, first + 7]);
-    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (2, 2, 0));
+    // `fos-i2zcc`: one request carries the whole page.
+    assert_eq!(sectors_asked(&m), [first]);
+    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (1, 2, 0));
     assert_eq!(m.dev.violations, Vec::<String>::new());
     assert_eq!(m.bus.unexpected, Vec::<String>::new());
 
@@ -1456,8 +1493,8 @@ fn nuc19_block_probe_rereads_a_bootfs_page() {
 
 #[test]
 fn nuc19_block_probe_reads_a_whole_session() {
-    // `fos-zmr0x`: the longest read one session takes. Its ten requests, of
-    // seven sectors and at last one, wrap the ring of eight.
+    // `fos-zmr0x`: the longest read one session takes. Its eight requests, of
+    // a page each, use every place in the ring.
     let long = SECTORS_PER_READ_SESSION;
     let mut machine = block(BlkFault::None);
     machine.dev.disk = Some(disk(long + 3));
@@ -1465,11 +1502,11 @@ fn nuc19_block_probe_reads_a_whole_session() {
     let (got, m) = read_many(machine, 2, &mut out);
     assert_eq!(got, Ok(long as u64 + 3));
     assert!(out == disk(long + 3)[2 * SECTOR..(2 + long) * SECTOR]);
-    let asked: Vec<u64> = (0..10).map(|i| 2 + 7 * i).collect();
+    let asked: Vec<u64> = (0..8).map(|i| 2 + 8 * i).collect();
     assert_eq!(sectors_asked(&m), asked);
     let data: Vec<u32> = m.dev.chains.iter().map(|c| c[1].1).collect();
-    assert_eq!(data, [[3584; 9].as_slice(), &[512]].concat());
-    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (10, 2, 0));
+    assert_eq!(data, [4096; 8]);
+    assert_eq!((m.bus.notifies, m.bus.resets, m.bus.status), (8, 2, 0));
     assert_eq!(m.dev.violations, Vec::<String>::new());
     assert_eq!(m.bus.unexpected, Vec::<String>::new());
 }
@@ -1493,20 +1530,22 @@ fn nuc19_block_probe_multi_sector_fails_closed() {
             vec![0],
         ),
         (
-            BlkFault::IoErrFrom(7),
+            BlkFault::IoErrFrom(11),
             ProbeError::BlockStatus(1),
-            7,
-            vec![0, 7],
+            8,
+            vec![0, 8],
         ),
         (
-            BlkFault::SkipStatusFrom(7),
+            BlkFault::SkipStatusFrom(11),
             ProbeError::BlockStatus(0xFF),
-            7,
-            vec![0, 7],
+            8,
+            vec![0, 8],
         ),
     ] {
-        let mut out = [0xEEu8; 4096];
-        let (got, m) = read_many(block(fault), 0, &mut out);
+        let mut out = [0xEEu8; 2 * 4096];
+        let mut machine = block(fault);
+        machine.dev.disk = Some(disk(16));
+        let (got, m) = read_many(machine, 0, &mut out);
         assert_eq!(got, Err(want), "{fault:?}");
         assert!(
             out[..copied * 512].iter().all(|b| *b == 0),
@@ -2654,7 +2693,7 @@ fn write_many(machine: Machine, first: u64, data: &[u8]) -> (Result<u64, ProbeEr
     let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
     let hw = Rc::new(RefCell::new(machine));
     let (mut regs, mut mem) = (Hw(hw.clone()), Hw(hw.clone()));
-    let got = write_sectors(&layout, &mut regs, &mut mem, FRAMES, first, data, 4);
+    let got = write_sectors(&layout, &mut regs, &mut mem, DISK_FRAMES, first, data, 4);
     drop((regs, mem));
     (got, Rc::try_unwrap(hw).ok().unwrap().into_inner())
 }
@@ -2728,14 +2767,14 @@ fn nuc19_block_probe_writes_durably() {
     let (got, m) = write_many(disk_offering(0, BlkFault::None), 5, &data);
     assert_eq!(got, Ok(8));
     assert_eq!(&m.dev.disk.as_ref().unwrap()[5 * 512..7 * 512], &data[..]);
-    assert_eq!(m.dev.ops, vec![(1, 5), (1, 6)]);
+    assert_eq!(m.dev.ops, vec![(1, 5)], "both sectors in one request");
     assert!(m.dev.cache.is_empty());
     let untouched = disk(8);
     assert_eq!(
         &m.dev.disk.as_ref().unwrap()[..5 * 512],
         &untouched[..5 * 512]
     );
-    // With FLUSH the cache is write-back: a flush follows the writes, and the
+    // With FLUSH the cache is write-back: a flush follows the write, and the
     // whole page is on the disk, not only in the cache. CONFIG_WCE is never
     // negotiated, so the cache mode follows from FLUSH alone.
     let page = pattern(0xC3, 4096);
@@ -2747,19 +2786,17 @@ fn nuc19_block_probe_writes_durably() {
     assert_eq!(got, Ok(8));
     assert_eq!(m.bus.driver_features & BLK_F_CONFIG_WCE, 0);
     assert_ne!(m.bus.driver_features & BLK_F_FLUSH, 0);
-    let mut want: Vec<(u32, u64)> = (0..8).map(|s| (1, s)).collect();
-    want.push((4, 0));
-    assert_eq!(m.dev.ops, want);
+    assert_eq!(m.dev.ops, vec![(1, 0), (4, 0)]);
     assert!(m.dev.cache.is_empty(), "flushed");
     assert_eq!(m.dev.disk.as_ref().unwrap(), &page);
     assert_eq!(
         (m.dev.violations.clone(), m.bus.unexpected.clone()),
         (Vec::<String>::new(), Vec::<String>::new())
     );
-    // A flush names sector 0 whatever the writes named.
+    // A flush names sector 0 whatever the write named.
     let (got, later) = write_many(disk_offering(BLK_F_FLUSH, BlkFault::None), 3, &data);
     assert_eq!(got, Ok(8));
-    assert_eq!(later.dev.ops, vec![(1, 3), (1, 4), (4, 0)]);
+    assert_eq!(later.dev.ops, vec![(1, 3), (4, 0)]);
     assert_eq!(later.dev.violations, Vec::<String>::new());
     assert_eq!(
         &later.dev.disk.as_ref().unwrap()[3 * 512..5 * 512],
@@ -2781,7 +2818,7 @@ fn blockd(machine: Machine) -> (Rc<RefCell<Machine>>, Blockd) {
     let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
     let hw = Rc::new(RefCell::new(machine));
     let backend =
-        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), DISK_FRAMES, 4).unwrap();
     (
         hw,
         BlockDeviceRuntime::with_backend(1, 1, backend, 2).unwrap(),
@@ -2853,7 +2890,7 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     );
 
     // Ten blocks from volume block 2 are sectors 10..20, read in one
-    // session: seven sectors, then three.
+    // session: eight sectors, then two.
     hw.borrow_mut().dev.ops.clear();
     let (resets, _) = traffic(&hw);
     let mut back = vec![0u8; 10 * SECTOR];
@@ -2866,7 +2903,7 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
     let mut want = disk(32)[10 * 512..20 * 512].to_vec();
     want[512..1024].copy_from_slice(&data);
     assert_eq!(back, want);
-    assert_eq!(hw.borrow().dev.ops, [(0, 10), (0, 17)]);
+    assert_eq!(hw.borrow().dev.ops, [(0, 10), (0, 18)]);
     let ten = traffic(&hw).0 - resets;
     let mut one = [0u8; SECTOR];
     let single = vol_sqe(BlockOp::Read, g, 3, 1, 44);
@@ -3017,6 +3054,187 @@ fn nuc19_blockd_volume_io_reaches_the_virtio_disk() {
         (None, Some(BlockStatus::DeviceGone))
     );
     assert_eq!(traffic(&hw), gone, "poisoned: never touched again");
+    assert_eq!(hw.borrow().dev.violations, Vec::<String>::new());
+}
+
+/// `fos-i2zcc`: a run of blocks is one write and one flush on the disk, and
+/// what is refused reaches it not at all.
+#[test]
+fn nuc19_blockd_writes_a_run_as_one_request() {
+    let mut alloc = AllocBudget::unlimited();
+    let mut machine = disk_offering(BLK_F_FLUSH, BlkFault::None);
+    machine.dev.disk = Some(disk(40));
+    let (hw, mut blockd) = blockd(machine);
+    let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;
+    let g = blockd
+        .mint_or_replace_volume(0, 8, 24, rights, Some(7), &mut alloc)
+        .unwrap()
+        .volume_gen;
+    hw.borrow_mut().dev.ops.clear();
+    let bytes = |hw: &Rc<RefCell<Machine>>, from: usize, count: usize| {
+        hw.borrow().dev.disk.as_ref().unwrap()[from * 512..(from + count) * 512].to_vec()
+    };
+
+    // A page is one request, and durable when it completes. Its neighbours
+    // stay as they are.
+    let page = pattern(0x5C, 8 * SECTOR);
+    let run = BlockSqe {
+        flags: SQE_FLAG_FUA,
+        ..vol_sqe(BlockOp::Write, g, 3, 8, 70)
+    };
+    let cqe = blockd.submit_write(0, run, &page, &mut alloc).unwrap();
+    assert_eq!(
+        (cqe.status, cqe.bytes_transferred, cqe.user_data),
+        (BlockStatus::Ok, 4096, 70)
+    );
+    assert_eq!(hw.borrow().dev.ops, [(1, 11), (4, 0)]);
+    assert!(hw.borrow().dev.cache.is_empty(), "durable");
+    assert_eq!(bytes(&hw, 11, 8), page);
+    assert_eq!(bytes(&hw, 10, 1), disk(40)[10 * 512..11 * 512]);
+    assert_eq!(bytes(&hw, 19, 1), disk(40)[19 * 512..20 * 512]);
+    // What is longer takes a session for each page.
+    hw.borrow_mut().dev.ops.clear();
+    let long = pattern(0x31, 10 * SECTOR);
+    let ten = vol_sqe(BlockOp::Write, g, 14, 10, 71);
+    let cqe = blockd.submit_write(0, ten, &long, &mut alloc).unwrap();
+    assert_eq!(cqe.status, BlockStatus::Ok);
+    assert_eq!(hw.borrow().dev.ops, [(1, 22), (4, 0), (1, 30), (4, 0)]);
+    assert_eq!(bytes(&hw, 22, 10), long);
+
+    // What blockd refuses reaches no register.
+    let before = traffic(&hw);
+    let two = vol_sqe(BlockOp::Write, g, 3, 2, 72);
+    let sized = |blocks| BlockSqe { blocks, ..two };
+    let ragged = 2 * SECTOR - 1;
+    for (sqe, len, want) in [
+        (sized(0), 0, BlockStatus::OutOfRange),
+        (sized(1), 2 * SECTOR, BlockStatus::OutOfRange),
+        (sized(3), 2 * SECTOR, BlockStatus::OutOfRange),
+        (sized(1), ragged, BlockStatus::OutOfRange),
+        (sized(2), ragged, BlockStatus::OutOfRange),
+        (
+            BlockSqe { lba: 23, ..two },
+            2 * SECTOR,
+            BlockStatus::OutOfRange,
+        ),
+        (
+            BlockSqe {
+                lba: u64::MAX,
+                ..two
+            },
+            2 * SECTOR,
+            BlockStatus::OutOfRange,
+        ),
+        (
+            BlockSqe {
+                volume_gen: g + 1,
+                ..two
+            },
+            2 * SECTOR,
+            BlockStatus::Denied,
+        ),
+        (
+            BlockSqe { flags: 4, ..two },
+            2 * SECTOR,
+            BlockStatus::Denied,
+        ),
+    ] {
+        let data = vec![0xEE; len];
+        let cqe = blockd.submit_write(0, sqe, &data, &mut alloc).unwrap();
+        assert_eq!((cqe.status, cqe.bytes_transferred), (want, 0), "{sqe:?}");
+    }
+    let data = [0xEEu8; 2 * SECTOR];
+    let read = BlockSqe {
+        op: BlockOp::Read,
+        ..two
+    };
+    for (shard, sqe) in [(2, two), (0, read)] {
+        assert_eq!(
+            blockd.submit_write(shard, sqe, &data, &mut alloc),
+            Err(BlockError::InvalidShard)
+        );
+    }
+    // A bad block anywhere in the run is named, and nothing is written.
+    blockd.set_media_error_lba(Some(12));
+    let cqe = blockd.submit_write(0, two, &data, &mut alloc).unwrap();
+    assert_eq!((cqe.status, cqe.error_lba), (BlockStatus::MediaError, 4));
+    blockd.set_media_error_lba(None);
+    // A budget is charged once for a run, and holds the next one back.
+    blockd.register_region_budget(9, 1, &mut alloc).unwrap();
+    let billed = BlockSqe {
+        region_id: 9,
+        lba: 24,
+        ..two
+    };
+    for want in [BlockStatus::OutOfRange, BlockStatus::Throttled] {
+        let cqe = blockd.submit_write(0, billed, &data, &mut alloc).unwrap();
+        assert_eq!(cqe.status, want);
+    }
+    assert_eq!(traffic(&hw), before, "no device traffic");
+
+    // It does not overtake a write of any of its blocks that is still held,
+    // and with a preflush none of the volume's.
+    let held = vol_sqe(BlockOp::Write, g, 4, 1, 73);
+    let (tid, _) = blockd
+        .submit_write_block(0, held, [0x44; SECTOR], true, false, &mut alloc)
+        .unwrap();
+    let preflush = |lba| BlockSqe {
+        lba,
+        flags: SQE_FLAG_PREFLUSH,
+        ..two
+    };
+    for sqe in [two, BlockSqe { lba: 4, ..two }, preflush(0), preflush(5)] {
+        assert_eq!(
+            blockd.submit_write(1, sqe, &data, &mut alloc),
+            Err(BlockError::OutstandingTransferNotRetired),
+            "{sqe:?}"
+        );
+    }
+    assert_eq!(traffic(&hw), before, "no device traffic");
+    for lba in [2, 5] {
+        let beside = BlockSqe {
+            lba,
+            blocks: 1,
+            ..two
+        };
+        let cqe = blockd
+            .submit_write(1, beside, &data[..SECTOR], &mut alloc)
+            .unwrap();
+        assert_eq!(cqe.status, BlockStatus::Ok, "{lba}");
+    }
+    blockd
+        .confirm_shard_persistence(tid.unwrap(), &mut alloc)
+        .unwrap();
+    for sqe in [two, preflush(5)] {
+        let cqe = blockd.submit_write(1, sqe, &data, &mut alloc).unwrap();
+        assert_eq!(cqe.status, BlockStatus::Ok);
+    }
+
+    // The disk's refusal is a media error at the first block. Without the
+    // right to write, or to flush first, nothing is sent.
+    hw.borrow_mut().dev.blk_fault = BlkFault::IoErrFrom(12);
+    let cqe = blockd.submit_write(0, two, &data, &mut alloc).unwrap();
+    assert_eq!((cqe.status, cqe.error_lba), (BlockStatus::MediaError, 3));
+    hw.borrow_mut().dev.blk_fault = BlkFault::None;
+    let before = traffic(&hw);
+    for (rights, flags) in [
+        (VOL_RIGHT_READ, 0),
+        (VOL_RIGHT_READ | VOL_RIGHT_WRITE, SQE_FLAG_PREFLUSH),
+    ] {
+        let volume_gen = blockd
+            .mint_or_replace_volume(0, 8, 24, rights, Some(7), &mut alloc)
+            .unwrap()
+            .volume_gen;
+        let sqe = BlockSqe {
+            volume_gen,
+            flags,
+            ..two
+        };
+        let cqe = blockd.submit_write(0, sqe, &data, &mut alloc).unwrap();
+        assert_eq!(cqe.status, BlockStatus::Denied);
+    }
+    assert_eq!(traffic(&hw), before, "no device traffic");
+    assert_eq!(blockd.verify_invariants(), Ok(()));
     assert_eq!(hw.borrow().dev.violations, Vec::<String>::new());
 }
 
@@ -3499,19 +3717,20 @@ fn nuc19_block_probe_write_fails_closed() {
         assert_eq!(got, Err(ProbeError::Request(len)));
         assert_eq!(m.bus.resets, 0, "{len}");
     }
-    // A failure partway stops at that sector: earlier sectors were written,
-    // later ones were not asked for, and no flush is sent.
+    // A write that fails is not followed by a flush, though the device can
+    // have stored some of its sectors.
     for (fault, want) in [
         (BlkFault::IoErrFrom(1), ProbeError::BlockStatus(1)),
         (BlkFault::SkipStatusFrom(1), ProbeError::BlockStatus(0xFF)),
     ] {
         let (got, m) = write_many(disk_offering(BLK_F_FLUSH, fault), 0, &data);
         assert_eq!(got, Err(want), "{fault:?}");
-        assert_eq!(m.dev.ops, vec![(1, 0), (1, 1)], "{fault:?}");
+        assert_eq!(m.dev.ops, vec![(1, 0)], "{fault:?}");
+        assert!(!m.dev.cache.is_empty(), "{fault:?}: not durable");
         assert_eq!((m.bus.status, m.bus.enable), (0, 0), "{fault:?}");
     }
     // A flush that fails, is unsupported or never answers is refused, and
-    // the writes stay in the volatile cache: not durable.
+    // what was written stays in the volatile cache: not durable.
     for (fault, want) in [
         (BlkFault::FlushStatus(1), ProbeError::BlockStatus(1)),
         (BlkFault::FlushStatus(2), ProbeError::BlockStatus(2)),
@@ -3519,7 +3738,7 @@ fn nuc19_block_probe_write_fails_closed() {
     ] {
         let (got, m) = write_many(disk_offering(BLK_F_FLUSH, fault), 0, &data);
         assert_eq!(got, Err(want), "{fault:?}");
-        assert_eq!(m.dev.ops, vec![(1, 0), (1, 1), (1, 2), (4, 0)], "{fault:?}");
+        assert_eq!(m.dev.ops, vec![(1, 0), (4, 0)], "{fault:?}");
         assert_eq!(m.dev.cache.len(), 3, "{fault:?}: still volatile");
         assert_eq!(m.dev.disk.as_ref().unwrap(), &original, "{fault:?}");
     }
@@ -3606,7 +3825,7 @@ fn read_table(disk: Vec<u8>, blk_fault: BlkFault) -> (Table, Vec<(u32, u64)>) {
     let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
     let hw = Rc::new(RefCell::new(machine));
     let mut backend =
-        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+        VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), DISK_FRAMES, 4).unwrap();
     hw.borrow_mut().dev.ops.clear();
     let got = read_gpt(&mut backend, &mut alloc).map(|parts| {
         parts
@@ -3703,7 +3922,7 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
         let layout = parse(&rng_config(0x1042, true), &rng_bars()).unwrap();
         let hw = Rc::new(RefCell::new(machine));
         let mut backend =
-            VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), FRAMES, 4).unwrap();
+            VirtioBlkBackend::open(layout, Hw(hw.clone()), Hw(hw.clone()), DISK_FRAMES, 4).unwrap();
         hw.borrow_mut().dev.ops.clear();
         let src = [[0x55u8; 512]; 12];
         assert_eq!(backend.write_blocks(0, &src), Err(BlockStatus::OutOfRange));
@@ -3725,14 +3944,15 @@ fn nuc19_blockd_reads_the_gpt_through_the_virtio_disk() {
         machine2.dev.disk = Some(vec![0xCC; (long + 4) * 512]);
         let hw2 = Rc::new(RefCell::new(machine2));
         let mut backend2 =
-            VirtioBlkBackend::open(layout, Hw(hw2.clone()), Hw(hw2.clone()), FRAMES, 4).unwrap();
+            VirtioBlkBackend::open(layout, Hw(hw2.clone()), Hw(hw2.clone()), DISK_FRAMES, 4)
+                .unwrap();
         hw2.borrow_mut().dev.ops.clear();
         let mut dst = vec![[0xEEu8; 512]; long];
         assert_eq!(
             backend2.read_blocks(0, &mut dst),
             Err(BlockStatus::MediaError)
         );
-        let asked = (0..11).map(|i| (0, if i < 10 { 7 * i } else { 64 }));
+        let asked = (0..9).map(|i| (0, 8 * i));
         assert_eq!(hw2.borrow().dev.ops, asked.collect::<Vec<_>>());
         assert!(
             dst.iter().all(|blk| blk.iter().all(|&b| b == 0)),

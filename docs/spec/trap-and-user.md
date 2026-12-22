@@ -181,8 +181,10 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   the read that checks it asks the disk. A block of the volume's tables or of a
   directory is written only in the sectors that change, in their order, each
   one durable before the next. A power cut can therefore leave only what it
-  could leave if all eight were written. A file's contents are always written
-  in full. Once a read or write has failed, or the disk contradicts a copy, the
+  could leave if all eight were written. A block of a file's contents is always
+  written in full, as one request with one flush and one read of what the disk
+  then holds. A power cut can leave any of its eight sectors old and the others
+  new. Once a read or write has failed, or the disk contradicts a copy, the
   copies are dropped and all eight sectors are written from then on: after a
   failed flush a disk may go on returning bytes that it has not stored and
   never will.

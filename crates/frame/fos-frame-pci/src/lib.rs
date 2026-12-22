@@ -1269,8 +1269,9 @@ fn write_claimed(
 
 /// Bytes in one sector of the disk a [`Lent`] lends.
 pub const SECTOR: usize = 512;
-/// Pages a [`Lent`] lends the disk: three rings and one buffer.
-pub const DISK_PAGES: usize = 4;
+/// Pages a [`Lent`] lends the disk: three rings, one buffer, and one for a
+/// request's header and status, so that the buffer can be all data.
+pub const DISK_PAGES: usize = 5;
 /// Pages a [`LentNic`] lends the network function: three rings and one
 /// buffer for each of its two queues.
 pub const NIC_PAGES: usize = 8;
