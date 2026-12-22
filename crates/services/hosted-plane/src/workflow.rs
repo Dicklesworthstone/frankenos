@@ -21,6 +21,7 @@ use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::config::trial_op_id;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
+use crate::durable::{self, Failure};
 use crate::json::JsonValue;
 use crate::reply;
 use crate::secrets::SecretsVault;
@@ -33,9 +34,8 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1190,7 +1190,7 @@ pub(crate) fn is_protected(vault: Option<&SecretsVault>, bytes: &[u8]) -> bool {
 }
 
 /// The names that the server gives to its own operations, without their number.
-const SERVER_OPERATIONS: [&str; 16] = [
+const SERVER_OPERATIONS: [&str; 17] = [
     "op-carve",
     "op-discard",
     "op-edit",
@@ -1202,6 +1202,7 @@ const SERVER_OPERATIONS: [&str; 16] = [
     "op-lease-end",
     "op-lease-rel",
     "op-lease-renew",
+    "op-log-gap",
     "op-promote",
     "op-reg",
     "op-swarm",
@@ -1262,6 +1263,10 @@ impl WorkspaceLock {
 
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "closing the file right after this frees the lock as well"
+        )]
         let _ = self.0.unlock();
     }
 }
@@ -1387,8 +1392,11 @@ pub(crate) fn open_depot(
         Ok(depot) => return Ok((depot, None)),
         Err(e) => e.to_string(),
     };
-    // The opening record may have been cut short just now. Damage in a journal
-    // is refused by the reader as well.
+    // The opening record may have been cut short just now.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the reader below refuses damage in a journal as well"
+    )]
     let _ = settle(&mut Vec::new());
     let depot = Depot::read_hosted(&depot_dir).map_err(|e| PlaneError::Depot(e.to_string()))?;
     Ok((depot, Some(reason)))
@@ -1539,6 +1547,10 @@ fn seal_snapshot_in_depot(
     let root = depot
         .publish_root(root_name, &put.pub_id, &put.digest, put.generation, false)
         .map_err(|e| {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the reply gives the first failure, and an open publication only keeps its objects"
+            )]
             let _ = depot.cancel_publish(&put.pub_id);
             WorkflowError::from_plane(PlaneError::Depot(e.to_string()))
         })?;
@@ -1558,71 +1570,26 @@ fn seal_snapshot_in_depot(
     Ok((root.digest, root.generation))
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8], seq: u64) -> Result<(), WorkflowError> {
-    let parent = path.parent().ok_or_else(|| {
-        WorkflowError::new("IO_ERROR", "target file has no parent directory", JsonValue::Null)
-    })?;
-    fs::create_dir_all(parent).map_err(|e| {
-        WorkflowError::new(
-            "IO_ERROR",
-            format!("create_dir_all {} failed: {e}", parent.display()),
-            JsonValue::Null,
-        )
-    })?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| WorkflowError::new("INVALID_INPUT", "invalid file name", JsonValue::Null))?;
-    let name_tag = blake3_hex(file_name.as_bytes());
-    let name_tag = &name_tag.strip_prefix("blake3:").unwrap_or(&name_tag)[..16];
-    let tmp_name = format!(".fos-tmp-{}-{seq}-{name_tag}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| {
-                WorkflowError::new(
-                    "IO_ERROR",
-                    format!("create temp file {} failed: {e}", tmp_path.display()),
-                    JsonValue::Null,
-                )
-            })?;
-        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(WorkflowError::new(
-                "IO_ERROR",
-                format!("write/sync temp file failed: {e}"),
-                JsonValue::Null,
-            ));
-        }
-    }
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        WorkflowError::new(
-            "IO_ERROR",
-            format!("atomic rename into {} failed: {e}", path.display()),
-            JsonValue::Null,
-        )
-    })?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+/// No path goes into the message, because another agent may have chosen it.
+fn file_error(failure: Failure) -> WorkflowError {
+    let why = format!("changing the files of the workspace: {failure}");
+    WorkflowError::new(failure.code(), why, JsonValue::Null)
 }
 
-fn remove_empty_parents_within(root: &Path, start: Option<&Path>) {
-    let mut cur = start.map(Path::to_path_buf);
-    while let Some(dir) = cur {
-        if dir == root || !dir.starts_with(root) {
-            break;
-        }
-        if fs::remove_dir(&dir).is_err() {
-            break;
-        }
-        cur = dir.parent().map(Path::to_path_buf);
+/// Replace a file of the workspace. It keeps its mode, so a script stays executable.
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> {
+    if let Some(parent) = path.parent() {
+        durable::create_dirs(parent).map_err(file_error)?;
     }
+    let mode = fs::symlink_metadata(path).map(|meta| meta.permissions().mode() & 0o7777);
+    durable::replace(path, bytes, mode.ok()).map_err(file_error)
+}
+
+/// Remove a file of the workspace, and the directories that are empty without it.
+fn remove_workspace_file(root: &Path, path: &Path) -> Result<(), WorkflowError> {
+    durable::remove(path)
+        .and_then(|()| durable::remove_empty_dirs(root, path.parent()))
+        .map_err(file_error)
 }
 
 fn budget_to_json(ledger: &BudgetLedger) -> JsonValue {
@@ -2796,7 +2763,7 @@ fn edit_in_scoped(
         .map_err(WorkflowError::from_plane)?;
 
     // 7. Atomic write + fsync + rename into real workspace file.
-    atomic_write_file(&phys_path, new_bytes, op_seq).map_err(|_| edit_unknown(Some(&op_id)))?;
+    atomic_write_file(&phys_path, new_bytes).map_err(|_| edit_unknown(Some(&op_id)))?;
 
     // 8. Durable `OpCommit` receipt + Atlas rebuild (`FOS-INV-15`, `FOS-INV-16`).
     let mut receipt_fields = vec![
@@ -3056,16 +3023,9 @@ fn undo_in(
             .map_err(WorkflowError::from_plane)?;
 
         if let Some(bytes) = step.restore_bytes {
-            atomic_write_file(&step.phys_path, &bytes, undo_seq)?;
+            atomic_write_file(&step.phys_path, &bytes)?;
         } else if step.phys_path.exists() {
-            fs::remove_file(&step.phys_path).map_err(|e| {
-                WorkflowError::new(
-                    "IO_ERROR",
-                    format!("remove agent-created file {} failed: {e}", step.phys_path.display()),
-                    JsonValue::Null,
-                )
-            })?;
-            remove_empty_parents_within(ws.root(), step.phys_path.parent());
+            remove_workspace_file(ws.root(), &step.phys_path)?;
         }
 
         let commit = witness
@@ -4159,13 +4119,7 @@ pub fn workspace_fork<'a>(
         )
         .map_err(WorkflowError::from_plane)?;
 
-    fs::create_dir_all(&fork_dir).map_err(|e| {
-        WorkflowError::new(
-            "IO_ERROR",
-            format!("create fork dir {} failed: {e}", fork_dir.display()),
-            JsonValue::Null,
-        )
-    })?;
+    durable::create_dirs(&fork_dir).map_err(file_error)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     for rel in primary_map.keys() {
         let (_n1, src) = ws.resolve_rel(rel)?;
@@ -4175,7 +4129,7 @@ pub fn workspace_fork<'a>(
             let why = format!("reading a file of the workspace failed: {e}");
             WorkflowError::new("IO_ERROR", why, JsonValue::obj(path))
         })?;
-        atomic_write_file(&dst, &bytes, op_seq)?;
+        atomic_write_file(&dst, &bytes)?;
     }
 
     let commit = witness
@@ -4337,7 +4291,7 @@ pub fn workspace_fork_edit(
         )
         .map_err(WorkflowError::from_plane)?;
 
-    atomic_write_file(&phys_path, new_bytes, op_seq)?;
+    atomic_write_file(&phys_path, new_bytes)?;
 
     let commit = witness
         .append(
@@ -4936,7 +4890,7 @@ pub fn workspace_promote(
                         ]),
                     )
                     .map_err(WorkflowError::from_plane)?;
-                atomic_write_file(&phys_primary, &new_bytes, step_seq)?;
+                atomic_write_file(&phys_primary, &new_bytes)?;
                 witness
                     .append(
                         &edit_op_id,
@@ -4996,14 +4950,7 @@ pub fn workspace_promote(
                     )
                     .map_err(WorkflowError::from_plane)?;
                 if phys_primary.exists() {
-                    fs::remove_file(&phys_primary).map_err(|e| {
-                        WorkflowError::new(
-                            "IO_ERROR",
-                            format!("removing a file failed: {e}"),
-                            JsonValue::Null,
-                        )
-                    })?;
-                    remove_empty_parents_within(ws.root(), phys_primary.parent());
+                    remove_workspace_file(ws.root(), &phys_primary)?;
                 }
                 witness
                     .append(
@@ -5119,13 +5066,7 @@ pub fn workspace_discard<'a>(
 
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     if fork_dir.exists() {
-        fs::remove_dir_all(&fork_dir).map_err(|e| {
-            WorkflowError::new(
-                "IO_ERROR",
-                format!("remove fork staging dir {} failed: {e}", fork_dir.display()),
-                JsonValue::Null,
-            )
-        })?;
+        durable::remove(&fork_dir).map_err(file_error)?;
     }
 
     let commit = witness

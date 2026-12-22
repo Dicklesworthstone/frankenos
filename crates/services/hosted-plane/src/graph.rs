@@ -4,13 +4,12 @@
 //! and observable caller charges!).
 #![forbid(unsafe_code)]
 
+use crate::durable;
 use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -304,33 +303,7 @@ impl SystemGraph {
                 escape_snap_field(&e.scope)
             ));
         }
-        let tmp_name = format!(
-            "{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("graph.snap"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(out.as_bytes())?;
-                f.sync_all()
-            })
-            .map_err(|e| PlaneError::Io(e.to_string()))?;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp_path, path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        if let Some(dir) = path.parent()
-            && let Ok(d) = fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        Ok(durable::replace(path, out.as_bytes(), Some(0o600))?)
     }
 
     pub fn rebuild_from_snapshot(path: &Path) -> Result<Self, PlaneError> {

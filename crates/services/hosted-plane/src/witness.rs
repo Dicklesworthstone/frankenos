@@ -1,6 +1,7 @@
 //! Isolated profile jail and durable append-only BLAKE3 hash-chained Witness log
 //! for `HST.02` G1 (`fos-b327`, `fos-go0s`, `FOS-INV-15`, `FOS-INV-16`).
 
+use crate::durable::{self, Failure};
 use crate::json::{JsonValue, parse_json};
 use depotd::{blake3, blake3_hex};
 use std::collections::BTreeMap;
@@ -238,7 +239,7 @@ impl ProfileJail {
     fn open_profile(root: &Path, initialize: bool) -> Result<Self, PlaneError> {
         Self::validate_root_path(root)?;
         if initialize {
-            fs::create_dir_all(root).map_err(|e| PlaneError::Io(e.to_string()))?;
+            durable::create_dirs(root)?;
             fs::set_permissions(root, fs::Permissions::from_mode(0o700))
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
         } else {
@@ -655,6 +656,7 @@ pub fn format_blake3_hex(raw: &[u8; 32]) -> String {
     out.push_str("blake3:");
     for b in raw {
         use std::fmt::Write as _;
+        #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
         let _ = write!(&mut out, "{b:02x}");
     }
     out
@@ -1140,14 +1142,6 @@ fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-}
-
 /// The steps at which a disk fails. Unit tests make one of them fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiskStep {
@@ -1155,6 +1149,7 @@ pub(crate) enum DiskStep {
     Sync,
     Cut,
     SyncDir,
+    Rename,
     View,
 }
 
@@ -1214,11 +1209,8 @@ fn settle_end(log_path: &Path, end: u64, last_line: &[u8]) -> io::Result<()> {
     disk(DiskStep::Write)?;
     file.write_all_at(last_line, end - last_line.len() as u64)?;
     sync_file(&file)?;
-    if end == 0
-        && let Some(dir) = log_path.parent()
-    {
-        disk(DiskStep::SyncDir)?;
-        File::open(dir)?.sync_all()?;
+    if end == 0 {
+        durable::sync_dir_of(log_path)?;
     }
     Ok(())
 }
@@ -1293,8 +1285,7 @@ impl CutLine {
                 .open(&side)?;
             write_line(&mut file, entry.as_bytes())?;
             sync_file(&file)?;
-            sync_parent_dir(&side);
-            Ok(())
+            durable::sync_dir_of(&side)
         };
         let side = jail.resolve_rel(&format!("{log}.cut"));
         Self {
@@ -1394,6 +1385,7 @@ pub struct HostedWitness {
     commit_slot_gen: u64,
     recovery_events: Vec<HostedRecoveryEvent>,
     recovered_torn_tail_bytes: u64,
+    lost: BTreeMap<String, u64>,
 }
 
 impl HostedWitness {
@@ -1466,6 +1458,7 @@ impl HostedWitness {
                 commit_slot_gen: 0,
                 recovery_events: Vec::new(),
                 recovered_torn_tail_bytes: 0,
+                lost: BTreeMap::new(),
             };
             log.settle();
             return Ok(log);
@@ -1648,6 +1641,7 @@ impl HostedWitness {
             commit_slot_gen: highest_gen,
             recovery_events,
             recovered_torn_tail_bytes: torn_tail_bytes,
+            lost: BTreeMap::new(),
         })
     }
 
@@ -1670,7 +1664,7 @@ impl HostedWitness {
             file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         if created {
-            sync_parent_dir(recovery_path);
+            durable::sync_dir_of(recovery_path).map_err(Failure::Unsettled)?;
         }
         Ok(())
     }
@@ -1816,6 +1810,55 @@ impl HostedWitness {
             .map(|e| e.to_string());
     }
 
+    /// Record that something was refused. The refusal stands without its record, so
+    /// a failure is counted here, and the next record gives the numbers
+    /// (`fos-zckc7.7`).
+    pub(crate) fn append_refusal(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        payload: JsonValue,
+    ) -> bool {
+        let method = payload.get("method").and_then(JsonValue::as_str);
+        let method = method.unwrap_or("unnamed").to_owned();
+        let taken = self.append(op_id, principal, WitnessKind::OpCommit, payload);
+        if taken.is_err() {
+            *self.lost.entry(method).or_default() += 1;
+        }
+        taken.is_ok()
+    }
+
+    /// How many refusals this log could not take, by method.
+    pub(crate) fn lost(&self) -> &BTreeMap<String, u64> {
+        &self.lost
+    }
+
+    /// Say in the log which refusals are missing from it. Until it takes that,
+    /// it takes nothing else.
+    pub(crate) fn admit_lost(&mut self) -> Result<(), PlaneError> {
+        if self.lost.is_empty() {
+            return Ok(());
+        }
+        let lost = std::mem::take(&mut self.lost);
+        let counts = lost.iter().map(|(method, count)| {
+            let count = i64::try_from(*count).unwrap_or(i64::MAX);
+            (method.clone(), JsonValue::Int(count))
+        });
+        let payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("log.gap")),
+            ("lost_refusals", JsonValue::Object(counts.collect())),
+        ]);
+        let op_id = format!("op-log-gap-{}", self.head_seq.saturating_add(1));
+        let admitted = self.append(&op_id, "hosted-plane", WitnessKind::OpCommit, payload);
+        admitted.map(drop).map_err(|e| {
+            self.lost = lost;
+            PlaneError::ChangesRefused(format!(
+                "refusals are missing from {}, and it cannot say so yet: {e}",
+                self.log_path.display()
+            ))
+        })
+    }
+
     /// Why `append` refuses, if it does.
     pub(crate) fn unsettled(&self) -> Option<&str> {
         self.unsettled.as_deref()
@@ -1949,6 +1992,7 @@ impl HostedWitness {
         }
         self.require_settled()?;
         self.require_own_operation(op_id, principal, kind, &payload)?;
+        self.admit_lost()?;
         let seq = self
             .head_seq
             .checked_add(1)
@@ -2125,7 +2169,6 @@ impl HostedWitness {
         );
 
         // Barrier 1: persist record batch AND authenticated MMR frontier before commitment slot.
-        let log_created = !self.log_path.exists();
         {
             let mut file = OpenOptions::new()
                 .create(true)
@@ -2138,24 +2181,10 @@ impl HostedWitness {
             file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         let frontier_path = sidecar_path(&self.log_path, ".mmr.frontier");
-        let frontier_tmp = sidecar_path(&self.log_path, ".mmr.frontier.tmp");
         let mut frontier_line = next_frontier.to_json().to_canonical_string();
         frontier_line.push('\n');
-        {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&frontier_tmp)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            tmp.write_all(frontier_line.as_bytes())
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            tmp.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-        }
-        fs::rename(&frontier_tmp, &frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        sync_parent_dir(&frontier_path);
-        let _ = log_created;
+        // This also makes the name of a new log durable: both are in one directory.
+        durable::replace(&frontier_path, frontier_line.as_bytes(), Some(0o600))?;
 
         // Barrier 2: ensure both alternating slot files exist from the first commit onward
         // (so removing either whole slot is always detected) and persist the new <= 512-byte slot.
@@ -2164,20 +2193,7 @@ impl HostedWitness {
             let empty_frontier = HostedMmrFrontier::empty(self.stream_id);
             let genesis_slot =
                 HostedCommitSlot::new(self.stream_id, 0, 0, [0u8; 32], &empty_frontier);
-            let mut pfile = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&peer_slot_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            pfile
-                .write_all(&genesis_slot.encode())
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            pfile
-                .sync_all()
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            sync_parent_dir(&peer_slot_path);
+            durable::replace(&peer_slot_path, &genesis_slot.encode(), Some(0o600))?;
         }
         let slot_idx = (next_gen as usize) % 2;
         let slot_path = self.commit_slot_path(slot_idx);
@@ -2199,7 +2215,7 @@ impl HostedWitness {
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
         }
         if slot_created {
-            sync_parent_dir(&slot_path);
+            durable::sync_dir_of(&slot_path).map_err(Failure::Unsettled)?;
         }
 
         self.head_seq = next_seq;

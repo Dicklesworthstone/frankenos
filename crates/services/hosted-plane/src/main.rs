@@ -1,5 +1,6 @@
 //! `hosted-plane` CLI entrypoint (`HST.02`–`HST.04` G1; `STA.10`–`STA.11` & `AGT.08`–`AGT.09` G2).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 use depotd::blake3_hex;
 use hosted_plane::agent_plane::run_agt08_agt09_integrated;
@@ -1258,7 +1259,6 @@ fn main() -> ExitCode {
                 ("kernel_fencing", JsonValue::Bool(false)),
             ]);
             println!("{}", ready.to_canonical_string());
-            let _ = io::stdout().flush();
 
             let deadline = Instant::now() + Duration::from_secs(timeout_secs);
             while Instant::now() < deadline {
@@ -1372,7 +1372,10 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+            if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
+                eprintln!("service-worker protect {}: {e}", sock_path.display());
+                return ExitCode::from(1);
+            }
             // The server holds the other end of this pipe and never writes to it.
             // When the server is gone, however it ended, the read ends, and so
             // does this worker (`fos-zckc7.14`).
@@ -1380,7 +1383,15 @@ fn main() -> ExitCode {
             // took any file there with it before, although the worker refused the path.
             let own_socket = sock_path.clone();
             thread::spawn(move || {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a pipe that fails means the same as one that ends"
+                )]
                 let _ = io::copy(&mut io::stdin(), &mut io::sink());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the next server removes the socket of a worker that is gone"
+                )]
                 let _ = fs::remove_file(&own_socket);
                 std::process::exit(0);
             });
@@ -1397,14 +1408,19 @@ fn main() -> ExitCode {
                 ),
             ]);
             println!("{}", ready.to_canonical_string());
-            let _ = io::stdout().flush();
 
             for incoming in listener.incoming() {
                 let Ok(mut stream) = incoming else {
                     break;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let limit = Some(Duration::from_secs(30));
+                let limits = stream.set_read_timeout(limit);
+                if limits
+                    .and_then(|()| stream.set_write_timeout(limit))
+                    .is_err()
+                {
+                    continue;
+                }
                 let mut line = String::new();
                 let Ok(cloned) = stream.try_clone() else {
                     continue;
@@ -1448,12 +1464,19 @@ fn main() -> ExitCode {
                 };
                 let mut wire = reply.to_canonical_string();
                 wire.push('\n');
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a caller that is gone needs no reply"
+                )]
                 let _ = stream.write_all(wire.as_bytes());
-                let _ = stream.flush();
                 if should_stop {
                     break;
                 }
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the next server removes the socket of a worker that is gone"
+            )]
             let _ = fs::remove_file(&sock_path);
             ExitCode::SUCCESS
         }

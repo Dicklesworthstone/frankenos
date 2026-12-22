@@ -1351,7 +1351,7 @@ def fill(directory, name="fill"):
 
 
 def full_volume(binary, volume, workspace, steps):
-    """The plane on a small volume that is full, and on which space is made again (fos-zckc7.8)."""
+    """The plane on a small volume that is full, and on which space is made again (fos-zckc7.8, .7)."""
     plane = Plane(binary, volume / "p", workspace)
     request, profile = plane.request, plane.profile
     replies = {}
@@ -1370,9 +1370,25 @@ def full_volume(binary, volume, workspace, steps):
     def no_sockets(reply):
         return "sock" in reply.get("error", {}).get("message", "")
 
+    def edit(content):
+        reply = request("dan", f"e-{content}", "workspace.edit", path="w", content=content, idempotency_key=content)
+        return code(reply), reply.get("error", {}).get("wrote"), (workspace / "w").read_text()
+
+    def login(op):
+        """A forbidden login: whether the reply says that no log has it, and that it warns of just that."""
+        reply = request("eve", op, "identity.password-login", username="eve", password="p")
+        lost = (reply.get("error", {}).get("evidence") or {}).get("recorded") is False
+        logins.append((code(reply), lost, bool(reply.get("warnings")) == lost))
+        return lost
+
+    logins = []
     try:
         plane.command("workspace-init", [], "--budget", "1000")
         plane.serve()
+        request("dan", "carve", "workspace.budget.carve", agent="dan", amount=50)
+        request("dan", "lease", "workspace.lease.acquire", path="w")
+        check("edits with space", edit("one") == ("ok", None, "one"))
+        check("a refusal is recorded", not login("l"), logins)
         before = [change("s1"), change("d1", "depot.publish")]
         check("works with space", before == ["ok", "ok"], before)
         plane.kill()
@@ -1397,12 +1413,34 @@ def full_volume(binary, volume, workspace, steps):
         check("still reads", code(request("dan", "q", "atlas.query")) == "ok")
         status = logs()
         check("status shows what is refused", status["not_writable"], status)
+        found = edit("two")
+        check("a refused edit wrote nothing", found[0] != "ok" and found[1:] == ("none", "one"), found)
+        lost = [login(f"l{n}") for n in range(40)]
+        check("refusals without a record say so", all(lost[-10:]), lost)
+        status = logs()
+        check("status counts them", [(s["store"], list(s["by_method"])) for s in status["lost_refusals"]]
+              == [("identity-witness.log", ["identity.login_denied"])], status)
+        reply = request("dan", "p", "workspace.promote", branch="none", approval_op_id="none")
+        check("no approval can be used", code(reply) == "CHANGES_REFUSED", reply)
         os.truncate(volume / "fill", 0)
         codes = [change("s2"), change("d2", "depot.publish")]
         check("changes work again without a restart", codes == ["ok", "ok"], codes)
         status = logs()
-        check("nothing is refused any more", not status["not_writable"], status)
+        check("nothing is refused any more", not status["not_writable"] and not status["lost_refusals"], status)
+        found = edit("two")
+        check("the same edit works now", found == ("ok", None, "two"), found)
+        reply = request("dan", "p2", "workspace.promote", branch="none", approval_op_id="none")
+        check("approvals are looked at again", code(reply) == "APPROVAL_REQUIRED", reply)
+        check("a refusal is recorded again", not login("last"), logins[-1])
         plane.kill()
+        denied, broken = plane.chain("identity-witness.log")
+        denied = [r["payload"] for r in denied]
+        gaps = [p["lost_refusals"]["identity.login_denied"] for p in denied if p["method"] == "log.gap"]
+        kept = sum(p["method"] == "identity.login_denied" for p in denied)
+        wrong = {row for row in logins if row[0] != "REMOTE_PASSWORD_AUTH_FORBIDDEN" or not row[2]}
+        check("every login is refused and says whether it is recorded", not wrong, sorted(wrong))
+        check("the log counts what it lost", not broken and gaps and sum(gaps) == sum(lost)
+              and kept == len(logins) - sum(lost), (broken[:3], gaps, kept, len(logins), sum(lost)))
         records, broken = plane.chain()
         ops = [r["op_id"] for r in records]
         wrong = [op for op, reply in replies.items()
@@ -1429,8 +1467,8 @@ def full_volume(binary, volume, workspace, steps):
         os.truncate(volume / "fill", 0)
         reply = plane.serve()
         check("starts once there is space", reply.get("ok") and change("s3") == "ok", reply)
-        steps.append(("counts", True, {"replies": len(replies), "records": len(records),
-                                       "freed": freed, "names": len(names)}))
+        steps.append(("counts", True, {"replies": len(replies), "records": len(records), "logins": len(logins),
+                                       "lost_refusals": gaps, "freed": freed, "names": len(names)}))
     finally:
         plane.close()
 

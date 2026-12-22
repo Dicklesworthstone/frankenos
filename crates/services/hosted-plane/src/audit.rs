@@ -4,18 +4,14 @@
 //! anti-vacuity always-refuse negative control (`plan §21`, `§33`).
 #![forbid(unsafe_code)]
 
+use crate::durable;
 use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::ct_eq;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_AUDIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditEffectKind {
@@ -49,6 +45,7 @@ pub struct AuditRecord {
     pub kind: AuditEffectKind,
 }
 
+#[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
 fn push_len_prefixed(buf: &mut String, s: &str) {
     use std::fmt::Write as _;
     let _ = write!(buf, "{}:{s};", s.len());
@@ -208,6 +205,7 @@ pub struct AuditCheckpoint {
 impl AuditCheckpoint {
     /// Deterministic length-prefixed commitment over every checkpoint field,
     /// including all per-principal scope counts and every retired handle ID.
+    #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
     pub fn compute_digest(&self) -> String {
         use std::fmt::Write as _;
         let mut preimage = format!(
@@ -313,40 +311,7 @@ impl AuditWitness {
             content.push_str(&rec.to_line());
             content.push('\n');
         }
-        let seq = NEXT_AUDIT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            "{}.tmp.{}.{seq}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("audit.log"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let write_res = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(content.as_bytes())?;
-                f.sync_all()
-            })
-            .map_err(|e| PlaneError::Io(e.to_string()));
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(PlaneError::Io(e.to_string()));
-        }
-        if let Some(dir) = path.parent()
-            && let Ok(d) = fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        Ok(durable::replace(path, content.as_bytes(), Some(0o600))?)
     }
 
     pub fn rebuild_from_file(path: &Path) -> Result<Self, PlaneError> {

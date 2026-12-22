@@ -11,6 +11,7 @@
 
 use crate::atlas::workspace_path;
 use crate::bus::HostedState;
+use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, now_ms};
@@ -985,7 +986,7 @@ impl Planes {
         if !self.open.contains_key(question.project) {
             let root = self.dir.join(self.open.len().to_string());
             let (profile, workspace) = (root.join("profile"), root.join("workspace"));
-            fs::create_dir_all(&workspace).map_err(|e| io(&workspace, &e))?;
+            durable::create_dirs(&workspace)?;
             workspace_init(&profile, &workspace, 1000, 2, 1)
                 .map_err(|e| PlaneError::InvalidInput(e.message))?;
             let jail = ProfileJail::open(&profile)?;
@@ -1050,7 +1051,7 @@ impl Drop for Planes {
     fn drop(&mut self) {
         self.open.clear();
         // It made this directory. The recordings are elsewhere.
-        let _ = fs::remove_dir_all(&self.dir);
+        durable::discard(&self.dir);
     }
 }
 

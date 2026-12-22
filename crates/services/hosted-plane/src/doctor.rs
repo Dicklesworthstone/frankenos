@@ -318,6 +318,10 @@ pub fn diagnose_profile_readonly(
     let mut findings: Vec<CheckFinding> = Vec::new();
 
     if inject_forbidden_write {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the observer counts the attempt, and the verdict reads that number"
+        )]
         let _ = obs.attempt_write_forbidden("witness.log", b"noop");
     }
 

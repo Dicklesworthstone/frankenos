@@ -1,6 +1,7 @@
 //! Derived Atlas view rebuilt strictly from the verified Witness prefix
 //! (`FOS-INV-15`, `FOS-INV-32`, `fos-b327`, `fos-go0s`).
 
+use crate::durable;
 use crate::json::JsonValue;
 use crate::witness::{
     DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
@@ -8,12 +9,7 @@ use crate::witness::{
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_ATLAS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+use std::fs::{self, File};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionProjection {
@@ -673,39 +669,13 @@ impl HostedAtlas {
                 "refusing to overwrite symlink atlas target `{atlas_file}`"
             )));
         }
-        let seq = NEXT_ATLAS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("{atlas_file}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = jail.resolve_rel(&tmp_name)?;
         let mut encoded = self.to_query_json().to_canonical_string();
         encoded.push('\n');
-        let write_res = (|| -> Result<(), PlaneError> {
-            disk(DiskStep::View).map_err(|e| PlaneError::Io(e.to_string()))?;
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            f.write_all(encoded.as_bytes())
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        if let Err(e) = fs::rename(&tmp_path, &final_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(PlaneError::Io(e.to_string()));
-        }
-        if let Some(parent) = final_path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        disk(DiskStep::View).map_err(|e| PlaneError::Io(e.to_string()))?;
+        // The view is derived from the log, so one that a power cut takes back is
+        // only older. For its reader that is the same as one that was not saved.
+        durable::replace(&final_path, encoded.as_bytes(), Some(0o600))
+            .map_err(|e| PlaneError::Io(e.to_string()))
     }
 
     /// Zero out `atlas.view` on disk to simulate starting with an empty Atlas view (`fos-b327`).

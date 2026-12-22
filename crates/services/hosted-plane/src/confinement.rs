@@ -5,7 +5,8 @@
 //! withdrawal, and independent loopback `ObservingPeer` / `EffectObserver` bypass detection.
 
 use crate::agent_plane::EpistemicValue;
-use crate::bus::host_os_name;
+use crate::bus::{end_listener, host_os_name};
+use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::reply;
 use crate::witness::{PlaneError, ProfileJail};
@@ -302,8 +303,12 @@ impl ObservingPeer {
                 let Ok(mut stream) = incoming else {
                     continue;
                 };
-                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                let limits = stream
+                    .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+                    .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)));
+                if limits.is_err() {
+                    continue;
+                }
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(s) => s,
                     Err(_) => continue,
@@ -372,8 +377,11 @@ impl ObservingPeer {
                 ]);
                 let mut wire = ack.to_canonical_string();
                 wire.push('\n');
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a caller that is gone needs no reply"
+                )]
                 let _ = stream.write_all(wire.as_bytes());
-                let _ = stream.flush();
             }
         });
 
@@ -469,8 +477,16 @@ impl ObservingPeer {
 
     pub fn shutdown(mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the connection only wakes the listener, which then sees `stop`"
+        )]
         let _ = TcpStream::connect(self.addr);
         if let Some(h) = self.thread.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a listener that panicked has ended as well"
+            )]
             let _ = h.join();
         }
     }
@@ -479,8 +495,10 @@ impl ObservingPeer {
 fn send_tcp_frame(addr: SocketAddr, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
     let mut stream = TcpStream::connect(addr)
         .map_err(|e| PlaneError::TransportInterrupted(format!("peer connect failed: {e}")))?;
-    let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+    stream
+        .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)))
+        .map_err(|e| PlaneError::TransportInterrupted(format!("time limits: {e}")))?;
     let mut wire = payload.to_canonical_string();
     wire.push('\n');
     stream
@@ -755,7 +773,7 @@ impl EgressBroker {
                     sock_path.display()
                 )));
             }
-            fs::remove_file(&sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+            durable::remove(&sock_path)?;
         }
         let listener = UnixListener::bind(&sock_path)
             .map_err(|e| PlaneError::Io(format!("bind broker socket failed: {e}")))?;
@@ -784,8 +802,12 @@ impl EgressBroker {
                 let Ok(mut stream) = incoming else {
                     continue;
                 };
-                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                let limits = stream
+                    .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+                    .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)));
+                if limits.is_err() {
+                    continue;
+                }
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(s) => s,
                     Err(_) => continue,
@@ -809,8 +831,11 @@ impl EgressBroker {
                 };
                 let mut wire = reply.to_canonical_string();
                 wire.push('\n');
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a caller that is gone needs no reply"
+                )]
                 let _ = stream.write_all(wire.as_bytes());
-                let _ = stream.flush();
             }
         });
 
@@ -965,8 +990,10 @@ impl EgressBroker {
         }
         let mut stream = UnixStream::connect(&self.sock_path)
             .map_err(|e| PlaneError::TransportInterrupted(format!("broker connect: {e}")))?;
-        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        stream
+            .set_read_timeout(Some(SOCKET_IO_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT)))
+            .map_err(|e| PlaneError::TransportInterrupted(format!("time limits: {e}")))?;
         stream
             .write_all(wire.as_bytes())
             .map_err(|e| PlaneError::TransportInterrupted(e.to_string()))?;
@@ -1006,10 +1033,7 @@ impl EgressBroker {
 
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.sock_path);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+        end_listener(&self.sock_path, self.thread.take());
         if let Ok(meta) = self.sock_path.symlink_metadata() {
             if !meta.file_type().is_socket() {
                 return Err(PlaneError::LivePathForbidden(format!(
@@ -1017,7 +1041,7 @@ impl EgressBroker {
                     self.sock_path.display()
                 )));
             }
-            fs::remove_file(&self.sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+            durable::remove(&self.sock_path)?;
         }
         Ok(self.sock_path.symlink_metadata().is_err())
     }

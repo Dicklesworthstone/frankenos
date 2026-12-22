@@ -318,7 +318,7 @@ impl ConfigTransactor {
             }
             self.validate_changes(&rec.principal, &changes, false, true)
                 .map_err(|e| damaged(rec, &e.to_string()))?;
-            let trial = (kind == BatchKind::GuardedTrial).then(|| {
+            let trial = (kind == BatchKind::GuardedTrial).then(|| -> Result<_, PlaneError> {
                 Ok(GuardedTrial {
                     trial_id: text("trial_id")?.to_owned(),
                     trial_revision: revision,

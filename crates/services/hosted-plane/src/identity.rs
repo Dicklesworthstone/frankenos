@@ -865,14 +865,17 @@ impl IdentityAuthority {
         Ok(rec.record_hash)
     }
 
-    fn append_audit(
-        &mut self,
-        actor: &str,
-        method: &str,
-        detail: &str,
-    ) -> Result<String, IdentityError> {
-        let ep = self.auth_epoch;
-        self.append_audit_fields(actor, method, detail, ep, Vec::new())
+    /// The caller refuses in any case. The log counts a record that it cannot take.
+    fn record_refusal(&mut self, actor: &str, method: &str, detail: &str) {
+        let op_id = format!("sec08-{}", self.next_op_seq);
+        let payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val(method)),
+            ("detail", JsonValue::str_val(detail)),
+            ("epoch", JsonValue::Int(self.auth_epoch as i64)),
+        ]);
+        if self.witness.append_refusal(&op_id, actor, payload) {
+            self.next_op_seq = self.next_op_seq.saturating_add(1);
+        }
     }
 
     /// §22.10 *First authority*: single-use enrollment binding host challenge,
@@ -1021,7 +1024,7 @@ impl IdentityAuthority {
             .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?
             .clone();
         if key.revoked || self.key_or_ancestor_revoked(key_id) {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.approval_denied",
                 &format!("revoked_authoritatively:key={key_id}"),
@@ -1029,7 +1032,7 @@ impl IdentityAuthority {
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
         if key.role != KeyRole::HumanApproval {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.approval_denied",
                 &format!("self_approval_forbidden:key={key_id}"),
@@ -1064,7 +1067,7 @@ impl IdentityAuthority {
             ));
         }
         if delegator.role == KeyRole::ConsoleRecovery {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &delegator.principal_id,
                 "identity.delegate_denied",
                 &format!("console_recovery_cannot_delegate:key={delegator_key_id}"),
@@ -1165,7 +1168,7 @@ impl IdentityAuthority {
     /// Password login over network is categorically refused (`§22.10`).
     pub fn authenticate_password_remote(&mut self, username: &str) -> Result<(), IdentityError> {
         self.require_healthy()?;
-        let _ = self.append_audit(
+        self.record_refusal(
             username,
             "identity.login_denied",
             "remote_password_auth_forbidden",
@@ -1189,7 +1192,7 @@ impl IdentityAuthority {
             .ok_or_else(|| IdentityError::UnknownKey(key_id.to_string()))?
             .clone();
         if key.revoked || self.key_or_ancestor_revoked(key_id) {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
                 &format!("revoked_authoritatively:{key_id}"),
@@ -1197,7 +1200,7 @@ impl IdentityAuthority {
             return Err(IdentityError::KeyRevokedAuthoritatively(key_id.to_string()));
         }
         if key.role == KeyRole::DelegatedAgent {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
                 &format!("delegated_agent_key_requires_session_bind:{key_id}"),
@@ -1207,7 +1210,7 @@ impl IdentityAuthority {
             ));
         }
         if key.role == KeyRole::HumanApproval {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.login_denied",
                 &format!("approval_key_cannot_login:{key_id}"),
@@ -1218,7 +1221,7 @@ impl IdentityAuthority {
         }
         if key.role == KeyRole::ConsoleRecovery {
             if transport != LoginTransport::LocalConsole {
-                let _ = self.append_audit(
+                self.record_refusal(
                     &key.principal_id,
                     "identity.login_denied",
                     &format!("console_recovery_remote_forbidden:{key_id}"),
@@ -1227,7 +1230,7 @@ impl IdentityAuthority {
             }
             let obs_epoch = presented_epoch.unwrap_or(0);
             if obs_epoch != self.auth_epoch {
-                let _ = self.append_audit(
+                self.record_refusal(
                     &key.principal_id,
                     "identity.login_denied",
                     &format!(
@@ -1294,7 +1297,7 @@ impl IdentityAuthority {
             .ok_or_else(|| IdentityError::UnknownKey(delegated_key_id.to_string()))?
             .clone();
         if key.revoked || self.key_or_ancestor_revoked(delegated_key_id) {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.delegated_bind_denied",
                 &format!("delegated_key_revoked_before_bind:{delegated_key_id}"),
@@ -1304,7 +1307,7 @@ impl IdentityAuthority {
             ));
         }
         if key.role != KeyRole::DelegatedAgent {
-            let _ = self.append_audit(
+            self.record_refusal(
                 &key.principal_id,
                 "identity.delegated_bind_denied",
                 &format!("non_delegated_key_role:{delegated_key_id}"),

@@ -107,6 +107,7 @@ impl JsonValue {
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(n) => {
+                #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
                 let _ = write!(out, "{n}");
             }
             Self::Str(s) => write_escaped_str(s, out),
@@ -148,6 +149,7 @@ fn write_escaped_str(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
+                #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),

@@ -3,6 +3,7 @@
 //!
 //! Strictly `Hosted` embedding — never reports kernel enforcement (`kernel_fencing=false`).
 #![forbid(unsafe_code)]
+#![deny(clippy::let_underscore_must_use)]
 
 pub mod agent_plane;
 pub mod anchors;
@@ -14,6 +15,7 @@ pub mod config;
 pub mod confinement;
 pub mod crash;
 pub mod doctor;
+mod durable;
 pub mod graph;
 pub mod identity;
 pub mod json;

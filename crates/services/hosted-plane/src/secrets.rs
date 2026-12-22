@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
@@ -19,18 +20,15 @@ use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use fos_kernel_crypto::{blake3 as kdf, chacha20poly1305 as aead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
 const CUSTODY_FILE: &str = "secrets-custody.sealed";
 const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
 /// Witness method that commits the profile's custody salt before the first seal.
 const CUSTODY_BIND: &str = "secret.custody_bind";
-static CUSTODY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Key for the sealed state. Exists only while some unlock in this process
 /// either restored the state or found a profile that never held a credential.
@@ -286,7 +284,6 @@ impl SecretsVault {
         summary: &str,
     ) -> Result<(), SecretError> {
         let op_id = format!("sec05-{}", self.next_audit_seq);
-        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
         let payload = JsonValue::obj(vec![
             ("actor", JsonValue::str_val(actor)),
             ("method", JsonValue::str_val(method)),
@@ -295,6 +292,9 @@ impl SecretsVault {
         self.witness
             .append(&op_id, actor, WitnessKind::OpCommit, payload)
             .map_err(|e| SecretError::Witness(e.to_string()))?;
+        // A number that no record has stays free. Otherwise the numbers get ahead of
+        // the length of the log, and the next start gives one of them out again.
+        self.next_audit_seq = self.next_audit_seq.saturating_add(1);
         Ok(())
     }
 
@@ -641,11 +641,19 @@ impl SecretsVault {
             VaultRole::OperatorUnlock { operator_id } => operator_id.as_str(),
             VaultRole::BrokerClient { client_id } => client_id.as_str(),
         };
-        let _ = self.record_audit(
-            actor,
-            "secret.raw_bytes_denied",
-            &format!("refused_raw_export:{secret_id}"),
-        );
+        let summary = self
+            .scrub_text(&format!("refused_raw_export:{secret_id}"))
+            .0;
+        let op_id = format!("sec05-{}", self.next_audit_seq);
+        let payload = JsonValue::obj(vec![
+            ("actor", JsonValue::str_val(actor)),
+            ("method", JsonValue::str_val("secret.raw_bytes_denied")),
+            ("summary", JsonValue::str_val(summary)),
+        ]);
+        // It is refused in any case. The log counts a record that it cannot take.
+        if self.witness.append_refusal(&op_id, actor, payload) {
+            self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        }
         Err(SecretError::RawBytesForbiddenOutsideCustody)
     }
 
@@ -724,6 +732,7 @@ impl SecretsVault {
         sig_hex.push_str("blake3:");
         for b in tag {
             use std::fmt::Write as _;
+            #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
             let _ = write!(&mut sig_hex, "{b:02x}");
         }
         let dst = req.destination.clone();
@@ -1212,11 +1221,9 @@ impl SecretsVault {
             ("ciphertext", JsonValue::str_val(hex_bytes(&buf))),
             ("tag", JsonValue::str_val(hex_bytes(&tag))),
         ]);
-        write_durably(
-            &self.custody_path(),
-            sealed.to_canonical_string().as_bytes(),
-        )
-        .map_err(fail)
+        let sealed = sealed.to_canonical_string();
+        durable::replace(&self.custody_path(), sealed.as_bytes(), Some(0o600))
+            .map_err(|failure| fail(&failure.to_string()))
     }
 }
 
@@ -1431,48 +1438,6 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .iter()
         .map(|&[hi, lo]| Some((nibble(hi)? << 4) | nibble(lo)?))
         .collect()
-}
-
-/// Replace `path` so that a crash leaves either the old or the new sealed state,
-/// refusing symlink/non-regular targets and never downgrading file mode below 0o600.
-fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.is_file()
-    {
-        return Err("write");
-    }
-    let seq = CUSTODY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!("{CUSTODY_FILE}.tmp.{}.{seq}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|_| "write")?;
-    if file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .is_err()
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
-        return Err("write");
-    }
-    drop(file);
-    if fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err("write");
-    }
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err("rename");
-    }
-    if let Some(dir) = path.parent() {
-        File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| "sync_dir")?;
-    }
-    Ok(())
 }
 
 fn ct_eq_str(a: &str, b: &str) -> bool {

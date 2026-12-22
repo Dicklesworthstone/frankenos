@@ -25,6 +25,7 @@ use crate::crash::{
     SealedCrashBlob,
 };
 use crate::doctor::diagnose_profile_readonly;
+use crate::durable;
 use crate::graph::{EdgeKind, SystemGraph};
 use crate::identity::{
     FirstAuthorityManifest, IdentityAuthority, IdentityError, LoginTransport, ModelIdentity,
@@ -414,19 +415,32 @@ impl HostedState {
         if self.witness.must_reload()? || self.catch_up().is_err() {
             self.reload_log()?;
         } else if self.view_unsaved.is_some() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "`view_unsaved` keeps the failure, and the next request tries again"
+            )]
             let _ = self.save_view();
         }
         // A workspace call can have registered sessions.
         self.advance_counters();
         // Only this server writes to these two, and it told nobody that a line
         // is recorded whose end it could not settle. So that line can go.
-        self.vault.witness_mut().settle();
-        self.identity.witness_mut().settle();
+        for log in [self.vault.witness_mut(), self.identity.witness_mut()] {
+            log.settle();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the counts stay in the log object, and it refuses every change until it can record them"
+            )]
+            let _ = log.admit_lost();
+        }
         let behind = self.depot.behind_journals();
         if behind.map_err(|e| PlaneError::Depot(e.to_string()))? {
             self.reload_depot()?;
         }
-        // A cut that the disk refuses to record now is kept for the next request.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a cut that the disk refuses to record now is kept for the next request"
+        )]
         let _ = self.record_cuts();
         Ok(())
     }
@@ -510,7 +524,21 @@ impl HostedState {
                 ("reason", JsonValue::str_val(reason?)),
             ]))
         });
+        let kept_by_server = [
+            ("secrets-witness.log", self.vault.witness().lost()),
+            ("identity-witness.log", self.identity.witness().lost()),
+        ];
+        let lost = kept_by_server.into_iter().filter(|(_, by)| !by.is_empty());
+        let lost = lost.map(|(store, by_method)| {
+            let counts = by_method.iter();
+            let counts = counts.map(|(method, n)| (method.clone(), JsonValue::Int(*n as i64)));
+            JsonValue::obj(vec![
+                ("store", JsonValue::str_val(store)),
+                ("by_method", JsonValue::Object(counts.collect())),
+            ])
+        });
         JsonValue::obj(vec![
+            ("lost_refusals", JsonValue::Array(lost.collect())),
             ("not_writable", JsonValue::Array(refusals.collect())),
             (
                 "cut_lines",
@@ -601,6 +629,12 @@ impl HostedState {
     ) -> JsonValue {
         let meta = Self::meta_json(request_id, posture, surface);
         reply::refusal(meta, code, message, evidence)
+    }
+
+    /// The refusals of this server that no log has.
+    fn lost_refusals(&self) -> u64 {
+        let logs = [self.vault.witness(), self.identity.witness()];
+        logs.iter().flat_map(|log| log.lost().values()).sum()
     }
 
     /// The first change after this place in the log that has a beginning and no
@@ -817,6 +851,7 @@ impl HostedState {
         match ready {
             Ok(lock) => {
                 let before = self.witness.head_seq();
+                let lost = self.lost_refusals();
                 let mut outcome = self.dispatch_locked(
                     &lock,
                     surface,
@@ -834,6 +869,9 @@ impl HostedState {
                         && reply::class_in(reply) != Some(reply::Class::UnknownOutcome)
                     {
                         reply::began(reply);
+                    }
+                    if self.lost_refusals() > lost {
+                        reply::unrecorded(reply);
                     }
                     let op_id = open.unwrap_or(op_id);
                     self.sign_off(reply, principal, op_id, method);
@@ -1048,6 +1086,10 @@ impl HostedState {
                 ) {
                     Ok(r) => r,
                     Err(e) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the reply gives the first failure, and an open publication only keeps its objects"
+                        )]
                         let _ = self.depot.cancel_publish(&put.pub_id);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
@@ -1450,7 +1492,10 @@ impl HostedState {
                         let matched = digest == self.atlas.cut_digest()
                             && rebuilt.applied_seq == self.atlas.applied_seq;
                         self.atlas = rebuilt;
-                        // A full disk is no damage. The next request saves it.
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a full disk is no damage, and the next request saves the view"
+                        )]
                         let _ = self.save_view();
                         DispatchOutcome::Reply(Self::ok_envelope(
                             request_id,
@@ -2529,6 +2574,10 @@ impl HostedState {
         ) {
             Ok(r) => r,
             Err(e) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the reply gives the first failure, and an open publication only keeps its objects"
+                )]
                 let _ = self.depot.cancel_publish(&offer.pub_id);
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -2819,8 +2868,8 @@ impl HostedState {
             }
         }
 
-        let zone_existed = match fs::symlink_metadata(&zone_dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        match fs::symlink_metadata(&zone_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -2855,9 +2904,8 @@ impl HostedState {
                         JsonValue::Null,
                     ));
                 }
-                true
             }
-        };
+        }
 
         if let Err(e) = self.record_and_apply(
             op_id,
@@ -2885,12 +2933,12 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if let Err(e) = fs::create_dir_all(zones_parent) {
+        if let Err(e) = durable::create_dirs(zones_parent) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
-                "IO_ERROR",
+                e.code(),
                 &format!("create zones parent dir: {e}"),
                 JsonValue::Null,
             ));
@@ -2919,8 +2967,8 @@ impl HostedState {
             let target = stage_dir.join(rel);
             match &entry.content {
                 OciContent::Directory => {
-                    if let Err(e) = fs::create_dir_all(&target) {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                    if let Err(e) = durable::create_dirs(&target) {
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2935,9 +2983,9 @@ impl HostedState {
                 }
                 OciContent::File(bytes) => {
                     if let Some(parent) = target.parent()
-                        && let Err(e) = fs::create_dir_all(parent)
+                        && let Err(e) = durable::create_dirs(parent)
                     {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2959,7 +3007,7 @@ impl HostedState {
                         .open(&target)
                         .and_then(|mut f| f.write_all(bytes));
                     if let Err(e) = write_res {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2970,7 +3018,7 @@ impl HostedState {
                         ));
                     }
                     if let Err(e) = fs::set_permissions(&target, fs::Permissions::from_mode(mode)) {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -2992,9 +3040,9 @@ impl HostedState {
                 }
                 OciContent::Symlink(link_target) => {
                     if let Some(parent) = target.parent()
-                        && let Err(e) = fs::create_dir_all(parent)
+                        && let Err(e) = durable::create_dirs(parent)
                     {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -3005,7 +3053,7 @@ impl HostedState {
                         ));
                     }
                     if let Err(e) = std::os::unix::fs::symlink(link_target, &target) {
-                        let _ = fs::remove_dir_all(&stage_dir);
+                        durable::discard(&stage_dir);
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
@@ -3020,42 +3068,17 @@ impl HostedState {
             }
         }
 
-        if zone_existed {
-            let backup_dir = zones_parent.join(format!(
-                ".old-{zone_name}-{}-{stage_seq}",
-                std::process::id()
-            ));
-            if let Err(e) = fs::rename(&zone_dir, &backup_dir) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "IO_ERROR",
-                    &format!("rotate existing zone dir: {e}"),
-                    JsonValue::Null,
-                ));
-            }
-            if let Err(e) = fs::rename(&stage_dir, &zone_dir) {
-                let _ = fs::rename(&backup_dir, &zone_dir);
-                let _ = fs::remove_dir_all(&stage_dir);
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "IO_ERROR",
-                    &format!("publish materialized zone dir: {e}"),
-                    JsonValue::Null,
-                ));
-            }
-            let _ = fs::remove_dir_all(&backup_dir);
-        } else if let Err(e) = fs::rename(&stage_dir, &zone_dir) {
-            let _ = fs::remove_dir_all(&stage_dir);
+        let old_dir = zones_parent.join(format!(
+            ".old-{zone_name}-{}-{stage_seq}",
+            std::process::id()
+        ));
+        if let Err(e) = durable::replace_dir(&stage_dir, &zone_dir, &old_dir) {
+            durable::discard(&stage_dir);
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
-                "IO_ERROR",
+                e.code(),
                 &format!("publish materialized zone dir: {e}"),
                 JsonValue::Null,
             ));
@@ -3129,11 +3152,10 @@ impl HostedState {
     fn reap_all_services(&mut self) {
         for svc in self.services.values_mut() {
             if let Some(mut child) = svc.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                end_child(&mut child);
             }
             if let Some(sock) = svc.svc_sock.take() {
-                let _ = fs::remove_file(&sock);
+                durable::discard(&sock);
             }
             if let Some(tok) = svc.active_token.take() {
                 self.revoked_service_tokens.insert(tok);
@@ -3203,7 +3225,7 @@ impl HostedState {
         svc.pid = None;
         svc.state = "crashed".into();
         if let Some(sock) = svc.svc_sock.take() {
-            let _ = fs::remove_file(&sock);
+            durable::discard(&sock);
         }
         let svc_node = format!("svc:{name}");
         if let Some(tok) = svc.active_token.take() {
@@ -3270,7 +3292,7 @@ impl HostedState {
         let old_region = svc.region_id;
         let old_pid = svc.pid.take();
         if let Some(sock) = svc.svc_sock.take() {
-            let _ = fs::remove_file(&sock);
+            durable::discard(&sock);
         }
         let retired_tok = svc.active_token.take();
         if let Some(ref tok) = retired_tok {
@@ -3288,8 +3310,10 @@ impl HostedState {
     fn ping_service_sock(sock: &Path, expected_pid: u32) -> Result<String, String> {
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            .map_err(|e| format!("time limits of ping: {e}"))?;
         stream
             .write_all(b"{\"op\":\"ping\"}\n")
             .map_err(|e| format!("write ping: {e}"))?;
@@ -3344,7 +3368,7 @@ impl HostedState {
             .resolve_rel(&format!("s{region_id}.sock"))
             .map_err(|e| e.to_string())?;
         if svc_sock.exists() {
-            let _ = fs::remove_file(&svc_sock);
+            durable::discard(&svc_sock);
         }
         let mut child = Command::new(&exe)
             .args(["service-worker", "--name", name, "--sock"])
@@ -3364,8 +3388,7 @@ impl HostedState {
             .map_err(|e| format!("spawn service-worker `{name}`: {e}"))?;
         let child_pid = child.id();
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            end_child(&mut child);
             return Err("service-worker missing stdout pipe".into());
         };
         let mut child_stderr = child.stderr.take();
@@ -3376,52 +3399,44 @@ impl HostedState {
                 .take((MAX_FRAME_BYTES + 1) as u64)
                 .read_line(&mut buf)
                 .map(|n| (n, buf));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "after the time limit nobody waits for this line"
+            )]
             let _ = tx.send(res);
         });
         let ready_line = match rx.recv_timeout(SERVICE_WORKER_READY_TIMEOUT) {
-            Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => {
-                let _ = reader_handle.join();
-                line
-            }
+            Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => Ok(line),
             Ok(Ok((n, _))) if n > MAX_FRAME_BYTES => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                let _ = fs::remove_file(&svc_sock);
-                return Err("service-worker ready line exceeded MAX_FRAME_BYTES".into());
+                Err("service-worker ready line exceeded MAX_FRAME_BYTES".to_string())
             }
-            Ok(Ok(_)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                let _ = fs::remove_file(&svc_sock);
-                return Err("service-worker exited without complete ready line".into());
-            }
-            Ok(Err(e)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                let _ = fs::remove_file(&svc_sock);
-                return Err(format!("read service-worker ready line: {e}"));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                let _ = fs::remove_file(&svc_sock);
-                return Err("service-worker timed out waiting for ready line".into());
-            }
+            Ok(Ok(_)) => Err("service-worker exited without complete ready line".into()),
+            Ok(Err(e)) => Err(format!("read service-worker ready line: {e}")),
+            Err(_) => Err("service-worker timed out waiting for ready line".into()),
         };
+        if ready_line.is_err() {
+            end_child(&mut child);
+            durable::discard(&svc_sock);
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a reader that panicked sent nothing, which is refused above"
+        )]
+        let _ = reader_handle.join();
+        let ready_line = ready_line?;
         let ready = match parse_json(ready_line.trim()) {
             Ok(v) if v.get("ready").and_then(JsonValue::as_bool) == Some(true) => v,
             other => {
-                let _ = child.kill();
-                let status = child.wait().ok();
+                let status = end_child(&mut child);
                 let mut err_buf = String::new();
                 if let Some(ref mut se) = child_stderr {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the text has what was read until the failure"
+                    )]
                     let _ = se.read_to_string(&mut err_buf);
                 }
-                let _ = fs::remove_file(&svc_sock);
+                durable::discard(&svc_sock);
                 return Err(format!(
                     "invalid service-worker ready payload: {other:?} (status={status:?}, stderr={})",
                     err_buf.trim()
@@ -3433,9 +3448,8 @@ impl HostedState {
             .and_then(JsonValue::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         if reported_pid != Some(child_pid) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&svc_sock);
+            end_child(&mut child);
+            durable::discard(&svc_sock);
             return Err(format!(
                 "service-worker ready pid mismatch ({reported_pid:?} != {child_pid})"
             ));
@@ -3443,9 +3457,8 @@ impl HostedState {
         let token_digest = match Self::ping_service_sock(&svc_sock, child_pid) {
             Ok(d) => d,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(&svc_sock);
+                end_child(&mut child);
+                durable::discard(&svc_sock);
                 return Err(format!("service-worker initial ping failed: {e}"));
             }
         };
@@ -4443,6 +4456,17 @@ impl HostedState {
         &self,
         approval_op_id: &str,
     ) -> Result<&Effect, (&'static str, String)> {
+        // An effect that needs an approval waits until every log is whole again.
+        let logs = [self.vault.witness(), self.identity.witness()];
+        if logs
+            .iter()
+            .any(|log| log.unsettled().is_some() || !log.lost().is_empty())
+        {
+            return Err((
+                "CHANGES_REFUSED",
+                "a log of this profile cannot take records now, so no approval can be used".into(),
+            ));
+        }
         if self.approvals.spend(approval_op_id).is_some() {
             return Err((
                 "APPROVAL_ALREADY_CONSUMED",
@@ -6416,37 +6440,8 @@ impl HostedState {
         name: &str,
         contents: &str,
     ) -> Result<(), WorkflowError> {
-        let tmp_rel = format!("{etc_rel}/.{name}.tmp");
         let dest_rel = format!("{etc_rel}/{name}");
-        let (_, tmp) = ws_jail.resolve_rel(&tmp_rel)?;
         let (_, dest) = ws_jail.resolve_rel(&dest_rel)?;
-        match fs::symlink_metadata(&tmp) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(WorkflowError::new(
-                    "WORKSPACE_ESCAPE_REFUSED",
-                    format!("refusing to write through symlink `{tmp_rel}`"),
-                    JsonValue::Null,
-                ));
-            }
-            Ok(meta) if meta.is_file() => {
-                let _ = fs::remove_file(&tmp);
-            }
-            Ok(_) => {
-                return Err(WorkflowError::new(
-                    "IO_ERROR",
-                    format!("temp path `{tmp_rel}` is not a regular file"),
-                    JsonValue::Null,
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(WorkflowError::new(
-                    "IO_ERROR",
-                    format!("stat {tmp_rel}: {e}"),
-                    JsonValue::Null,
-                ));
-            }
-        }
         if let Ok(meta) = fs::symlink_metadata(&dest)
             && !meta.is_file()
         {
@@ -6456,33 +6451,9 @@ impl HostedState {
                 JsonValue::Null,
             ));
         }
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o444)
-            .open(&tmp)
-            .map_err(|e| {
-                WorkflowError::new("IO_ERROR", format!("create {name}: {e}"), JsonValue::Null)
-            })?;
-        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(WorkflowError::new(
-                "IO_ERROR",
-                format!("write/sync {name}: {e}"),
-                JsonValue::Null,
-            ));
-        }
-        drop(f);
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
-        if let Err(e) = fs::rename(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(WorkflowError::new(
-                "IO_ERROR",
-                format!("rename {name}: {e}"),
-                JsonValue::Null,
-            ));
-        }
-        Ok(())
+        durable::replace(&dest, contents.as_bytes(), Some(0o444)).map_err(|e| {
+            WorkflowError::new(e.code(), format!("write {name}: {e}"), JsonValue::Null)
+        })
     }
 
     fn handle_config_views(
@@ -6616,12 +6587,12 @@ impl HostedState {
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if let Err(e) = fs::create_dir(&etc_dir) {
+                    if let Err(e) = durable::create_dirs(&etc_dir) {
                         return DispatchOutcome::Reply(Self::err_envelope(
                             request_id,
                             posture,
                             surface,
-                            "IO_ERROR",
+                            e.code(),
                             &format!("create zone etc dir: {e}"),
                             JsonValue::Null,
                         ));
@@ -7379,49 +7350,14 @@ impl HostedState {
                 ));
             }
         };
-        let part_tmp = match self.jail.resolve_rel("crash_partition.sealed.tmp") {
-            Ok(p) => p,
-            Err(e) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "IO_ERROR",
-                    &e.to_string(),
-                    JsonValue::Null,
-                ));
-            }
-        };
-        if let Err(e) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&part_tmp)
-            .and_then(|mut f| {
-                f.write_all(blob.ciphertext_hex.as_bytes())?;
-                f.sync_all()
-            })
-        {
-            let _ = fs::remove_file(&part_tmp);
+        let sealed = blob.ciphertext_hex.as_bytes();
+        if let Err(e) = durable::replace(&part_path, sealed, Some(0o600)) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
-                "IO_ERROR",
+                e.code(),
                 &format!("write sealed crash partition: {e}"),
-                JsonValue::Null,
-            ));
-        }
-        let _ = fs::set_permissions(&part_tmp, fs::Permissions::from_mode(0o600));
-        if let Err(e) = fs::rename(&part_tmp, &part_path) {
-            let _ = fs::remove_file(&part_tmp);
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "IO_ERROR",
-                &format!("rename sealed crash partition: {e}"),
                 JsonValue::Null,
             ));
         }
@@ -8795,10 +8731,10 @@ impl HostedState {
             }
         };
         if restore_dir.exists() {
-            let _ = fs::remove_dir_all(&restore_dir);
+            durable::discard(&restore_dir);
         }
         let restore_res = restore_into_fresh_profile(&raw, &restore_dir);
-        let _ = fs::remove_dir_all(&restore_dir);
+        durable::discard(&restore_dir);
         let restored = match restore_res {
             Ok(r) => r,
             Err(e) => {
@@ -9578,7 +9514,7 @@ impl HostedServer {
         let sock_path = jail.resolve_rel(sock_name)?;
         match fs::symlink_metadata(&sock_path) {
             Ok(meta) if meta.file_type().is_socket() => {
-                fs::remove_file(&sock_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+                durable::remove(&sock_path)?;
             }
             Ok(_) => {
                 return Err(PlaneError::Io(format!(
@@ -9610,17 +9546,17 @@ impl HostedServer {
         let stage_sock = stage_dir.join("s");
         // A server that was killed here left it behind. Only one server at a
         // time gets this far, so it is not in use.
-        let _ = fs::remove_file(&stage_sock);
+        durable::discard(&stage_sock);
         let bind_res = (|| -> Result<UnixListener, PlaneError> {
             let listener = UnixListener::bind(&stage_sock)
                 .map_err(|e| PlaneError::Io(format!("bind {} failed: {e}", sock_path.display())))?;
             fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))
                 .map_err(|e| PlaneError::Io(e.to_string()))?;
-            fs::rename(&stage_sock, &sock_path)
+            durable::rename(&stage_sock, &sock_path)
                 .map_err(|e| PlaneError::Io(format!("publish {}: {e}", sock_path.display())))?;
             Ok(listener)
         })();
-        let _ = fs::remove_file(&stage_sock);
+        durable::discard(&stage_sock);
         Ok((bind_res?, sock_path))
     }
 
@@ -9634,7 +9570,7 @@ impl HostedServer {
         // Both sockets come first, because a full disk can refuse them. Opening the
         // stores cuts unfinished lines, and only a running server can report that.
         let unbind = |sock: &Path| {
-            let _ = fs::remove_file(sock);
+            durable::discard(sock);
         };
         let (nerve_listener, nerve_sock) = Self::bind_private_unix_socket(&jail, NERVE_SOCK)?;
         let (mcp_listener, mcp_sock) =
@@ -9697,27 +9633,24 @@ impl HostedServer {
     /// Cleanly stop both Unix listeners, join threads, unlink sockets, and verify teardown.
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.nerve_sock);
-        let _ = UnixStream::connect(&self.mcp_sock);
-        if let Some(h) = self.nerve_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.mcp_thread.take() {
-            let _ = h.join();
-        }
+        end_listener(&self.nerve_sock, self.nerve_thread.take());
+        end_listener(&self.mcp_sock, self.mcp_thread.take());
         if let Ok(mut guard) = self.state.lock() {
             guard.reap_all_services();
-            // A command that writes right now saves the view itself.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a command that writes right now saves the view itself"
+            )]
             let _ = lock_stores(&guard.jail).and_then(|_lock| {
                 guard.refresh()?;
                 guard.save_view()
             });
         }
         if fs::symlink_metadata(&self.nerve_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
-            fs::remove_file(&self.nerve_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
+            durable::remove(&self.nerve_sock)?;
         }
         if fs::symlink_metadata(&self.mcp_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
-            fs::remove_file(&self.mcp_sock).map_err(|e| PlaneError::Io(e.to_string()))?;
+            durable::remove(&self.mcp_sock)?;
         }
         // The sockets are gone, so the next server may bind its own.
         self.state
@@ -9845,8 +9778,11 @@ fn serve_nerve_connection(
             wire = reply::to_wire(&fallback);
             wire.push('\n');
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a client that is gone can ask later what became of its request"
+        )]
         let _ = stream.write_all(wire.as_bytes());
-        let _ = stream.flush();
     }
     // DropConnection simply drops `stream` (the sole FD) for immediate peer EOF!
 }
@@ -9905,11 +9841,36 @@ impl PendingCallTable {
     }
 }
 
+/// Stop a child and wait for its end.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "only a child that has ended already cannot be stopped"
+)]
+fn end_child(child: &mut Child) -> Option<ExitStatus> {
+    let _ = child.kill();
+    child.wait().ok()
+}
+
+/// Wake the listener of this socket, which then sees that it has to stop, and
+/// wait for its end.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the connection only wakes the listener, and one that panicked has ended as well"
+)]
+pub(crate) fn end_listener(socket: &Path, listener: Option<JoinHandle<()>>) {
+    let _ = UnixStream::connect(socket);
+    if let Some(listener) = listener {
+        let _ = listener.join();
+    }
+}
+
 fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, PlaneError> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| PlaneError::TransportInterrupted(format!("connect failed: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+        .map_err(|e| PlaneError::TransportInterrupted(format!("time limits: {e}")))?;
     let mut wire = payload.to_canonical_string();
     wire.push('\n');
     stream
@@ -12459,6 +12420,122 @@ mod recorded_tests {
                 plane.remove();
             }
         }
+    }
+
+    /// An edit and its undo change what is in a file and nothing else about it.
+    #[test]
+    fn fos_zckc7_7_an_edited_script_stays_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut plane = Plane::new("script");
+        let script = plane.ws.join("run.sh");
+        fs::write(&script, "one").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+        let state = || {
+            let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+            (fs::read_to_string(&script).unwrap(), mode)
+        };
+        let amount = vec![("agent", text("ann")), ("amount", JsonValue::Int(90))];
+        data(&plane.call("ann", "workspace.budget.carve", amount));
+        let path = || ("path", text("run.sh"));
+        data(&plane.call("ann", "workspace.lease.acquire", vec![path()]));
+        let key = ("idempotency_key", text("k"));
+        let edit = vec![path(), ("content", text("two")), key];
+        data(&plane.call("ann", "workspace.edit", edit));
+        assert_eq!(state(), ("two".to_owned(), 0o750));
+        data(&plane.call("ann", "workspace.undo", vec![]));
+        assert_eq!(state(), ("one".to_owned(), 0o750));
+        plane.remove();
+    }
+
+    /// Two logs refuse records while people try what is forbidden. Each try stays
+    /// refused and its reply says that no log has it. No approval can be used, reads
+    /// go on, and the first record afterwards gives the numbers.
+    #[test]
+    fn fos_zckc7_7_a_refusal_without_a_record_is_counted() {
+        const TRIES: [(&str, &str, &str, &str); 2] = [
+            (
+                "identity.password-login",
+                "identity.login_denied",
+                "username",
+                "REMOTE_PASSWORD_AUTH_FORBIDDEN",
+            ),
+            (
+                "secret.export-raw",
+                "secret.raw_bytes_denied",
+                "secret_id",
+                "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
+            ),
+        ];
+        let full = || fail(&[Write; 8]);
+        let evidence = |reply: &JsonValue| {
+            let error = reply.get("error").unwrap();
+            assert_eq!(error.get("wrote"), Some(&text("none")), "{reply:?}");
+            let evidence = error.get("evidence");
+            evidence.and_then(|e| e.get("recorded")).cloned()
+        };
+        let warned = |reply: &JsonValue| {
+            let warnings = reply.get("warnings").and_then(JsonValue::as_array);
+            !warnings.unwrap().is_empty()
+        };
+        let promote = || vec![("branch", text("b")), ("approval_op_id", text("none"))];
+        let mut plane = Plane::new("refusals");
+        for (method, recorded_as, argument, expected) in TRIES {
+            let log = |plane: &Plane| {
+                let identity = method.starts_with("identity");
+                let log = [plane.state.vault.witness(), plane.state.identity.witness()];
+                let log = log[usize::from(identity)];
+                (log.records().to_vec(), log.lost().clone())
+            };
+            let attempt = || vec![(argument, text("root"))];
+            let reply = plane.call("eve", method, attempt());
+            assert_eq!(code(&reply), expected);
+            assert_eq!((evidence(&reply), warned(&reply)), (None, false));
+            let (before, _) = log(&plane);
+
+            for nth in 1..=3 {
+                full();
+                let reply = plane.call("eve", method, attempt());
+                assert_eq!(code(&reply), expected, "{nth}");
+                assert_eq!(evidence(&reply), Some(JsonValue::Bool(false)), "{nth}");
+                assert!(warned(&reply), "{nth}");
+                full();
+                assert_eq!(code(&plane.call("ann", "atlas.query", vec![])), "ok");
+                full();
+                let refused = plane.call("ann", "workspace.promote", promote());
+                assert_eq!(code(&refused), "CHANGES_REFUSED", "{nth}: {refused:?}");
+                let lost = BTreeMap::from([(recorded_as.to_owned(), nth)]);
+                assert_eq!(log(&plane), (before.clone(), lost), "{nth}");
+            }
+
+            // A workspace call looks at the logs before and after its own change. The
+            // numbers find no place at first, and they are not lost by that.
+            fail(&[Write]);
+            let path = vec![("path", text(method))];
+            data(&plane.call("ann", "workspace.lease.acquire", path));
+            assert!(log(&plane).1.is_empty());
+            fail(&[]);
+            let refused = plane.call("ann", "workspace.promote", promote());
+            assert_eq!(code(&refused), "APPROVAL_REQUIRED", "{refused:?}");
+            let reply = plane.call("eve", method, attempt());
+            assert_eq!((evidence(&reply), warned(&reply)), (None, false));
+            let (after, lost) = log(&plane);
+            assert!(lost.is_empty(), "{lost:?}");
+            let [gap, last] = &after[before.len()..] else {
+                panic!("{:?}", &after[before.len()..]);
+            };
+            let counts = JsonValue::obj(vec![(recorded_as, JsonValue::Int(3))]);
+            assert_eq!(gap.payload.get("method"), Some(&text("log.gap")));
+            assert_eq!(gap.payload.get("lost_refusals"), Some(&counts));
+            assert_eq!(last.payload.get("method"), Some(&text(recorded_as)));
+            plane.restart();
+            assert_eq!(log(&plane).0, after);
+            // No number of an operation comes back, whoever asks next.
+            for who in ["ann", "bob", "cid", "dan"] {
+                let reply = plane.call(who, method, attempt());
+                assert_eq!((evidence(&reply), warned(&reply)), (None, false), "{who}");
+            }
+        }
+        plane.remove();
     }
 
     /// Names and values that a client chose go into these records.

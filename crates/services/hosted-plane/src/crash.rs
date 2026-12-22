@@ -3,6 +3,7 @@
 //! capture, and fallback-boot once-only harvest with zero external egress (`plan §30`).
 #![forbid(unsafe_code)]
 
+use crate::durable;
 use crate::json::JsonValue;
 use crate::witness::{PlaneError, ProfileJail};
 use depotd::blake3_hex;
@@ -15,9 +16,7 @@ use fos_kernel_crypto::hpke::{N_ENC, N_PK, N_SK, N_T};
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use fos_kernel_crypto::x25519;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -1050,15 +1049,7 @@ pub fn run_rel06_integrated(
     // Persist opaque sealed blob to isolated profile jail with 0o600 mode
     // and confirm canary is NOT in ciphertext!
     let part_path = jail.resolve_rel("crash_partition.sealed")?;
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&part_path)
-        .and_then(|mut f| f.write_all(blob.ciphertext_hex.as_bytes()))
-        .map_err(|e| PlaneError::Io(e.to_string()))?;
-    let _ = fs::set_permissions(&part_path, fs::Permissions::from_mode(0o600));
+    durable::replace(&part_path, blob.ciphertext_hex.as_bytes(), Some(0o600))?;
     let sealed_on_disk =
         fs::read_to_string(&part_path).map_err(|e| PlaneError::Io(e.to_string()))?;
     let sealed_opaque = !sealed_on_disk.contains(&canary);

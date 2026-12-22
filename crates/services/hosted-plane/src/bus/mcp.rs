@@ -138,6 +138,10 @@ pub(super) fn listen(
             for (stream, _) in live {
                 // Close only the read side so any worker finishing an in-flight `send`
                 // flushes its reply cleanly before exiting its `frame` loop.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a connection that is closed already needs no end"
+                )]
                 let _ = stream.shutdown(Shutdown::Read);
             }
         });

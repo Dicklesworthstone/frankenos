@@ -536,6 +536,28 @@ pub fn began(reply: &mut JsonValue) {
     *reply = refusal(meta, "OUTCOME_UNKNOWN", &why, JsonValue::Object(evidence));
 }
 
+/// The refusal stands, but no log has it. Whoever reads the reply is the only one
+/// who knows about it until the log can say how many it lost (`fos-zckc7.7`).
+pub fn unrecorded(reply: &mut JsonValue) {
+    let JsonValue::Object(fields) = reply else {
+        return;
+    };
+    if let Some(JsonValue::Object(error)) = fields.get_mut("error") {
+        let evidence = error.entry("evidence".into()).or_insert(JsonValue::Null);
+        if !matches!(evidence, JsonValue::Object(_)) {
+            *evidence = JsonValue::Object(BTreeMap::new());
+        }
+        if let JsonValue::Object(evidence) = evidence {
+            evidence.insert("recorded".into(), JsonValue::Bool(false));
+        }
+    }
+    if let Some(JsonValue::Array(warnings)) = fields.get_mut("warnings") {
+        warnings.push(JsonValue::str_val(
+            "This refusal is not in the log, because the log takes no records now",
+        ));
+    }
+}
+
 /// An unknown outcome names the question that settles it, never a repeat. The
 /// caller's own name goes into the command only when it needs no quoting.
 pub fn name_status_query(reply: &mut JsonValue, principal: &str, operation: &str) {
@@ -618,10 +640,11 @@ mod tests {
     use crate::json::parse_json;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 7] = [
         ("bus.rs", include_str!("bus.rs")),
         ("bus/mcp.rs", include_str!("bus/mcp.rs")),
         ("confinement.rs", include_str!("confinement.rs")),
+        ("durable.rs", include_str!("durable.rs")),
         ("main.rs", include_str!("main.rs")),
         ("shadow.rs", include_str!("shadow.rs")),
         ("workflow.rs", include_str!("workflow.rs")),
