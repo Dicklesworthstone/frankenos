@@ -7,6 +7,14 @@ at every configured processor count (`1`, `2`, `4`, and largest harness NUMA cou
 builds (`--features lab-clock-skew` and `--features lab-clock-unlocked`), live-captured
 trace negative controls, and missing-EFI exit 2 (`did-not-run`).
 
+`--kvm` runs only the x86_64 image, on real processors through KVM: 2, 4 and 8 CPUs, with the
+invariant-TSC bit shown and hidden, `KVM_BOOTS` boots each. Emulation executes a guest's
+instructions in order, so it cannot show a clock that is read before the lock is held; a real
+processor does (`fos-i1e28`: 25 of 60 boots stepped back before the read was ordered). A host
+without a usable KVM device is did-not-run and never falls back to emulation:
+
+  python3 -IB scripts/test_frm06_cross_cpu_e2e.py --kvm --x86-efi fos-boot.efi
+
 Bounded-marker rule (`fos-i1e28`):
   - Only bounded counts and ordered CPU pair indices are permitted on `FOS_CLOCK:cross_cpu`.
   - Any raw timestamp key, missing ordered pair (`pairs_obs < pairs_exp`), backward step
@@ -22,10 +30,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import concurrent.futures
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import shutil
 import subprocess
@@ -88,6 +98,16 @@ BASE_CASES: tuple[str, ...] = (
     "fos-i1e28-neg-raw-timestamp-key-detected",
     "fos-i1e28-neg-missing-efi-did-not-run",
 )
+
+# Fixed before the run. Four guests at a time keep the lane under a minute.
+KVM_BOOTS = 10
+KVM_AT_ONCE = 4
+KVM_CPUS = (2, 4, 8)
+# QEMU offers the invariant bit only to a guest that cannot migrate.
+KVM_CELLS = {
+    "invtsc1": "host,migratable=no,+invtsc",
+    "invtsc0": "host,-invtsc",
+}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -236,10 +256,12 @@ def run_guest(
     extra_args: list[str],
     work_dir: Path,
     timeout: int,
+    *,
+    kvm_cpu: str | None = None,
 ) -> tuple[str, int | None, int]:
     efi_name = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
-    machine = "q35" if arch == "x86_64" else "virt,gic-version=3"
-    cpu_arg = X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS
+    machine = "q35,accel=kvm" if kvm_cpu else "q35" if arch == "x86_64" else "virt,gic-version=3"
+    cpu_arg = kvm_cpu or (X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS)
     cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"{attempt}-", dir=str(work_dir)) as ephem_td:
@@ -320,8 +342,142 @@ def emit_event(
     events.append(ev)
 
 
+def judge_kvm_boot(serial: str, attempt: str, rc: int | None, cpus: int, cell: str) -> tuple[str, dict[str, str]]:
+    """One KVM boot: the guest saw the processor its cell names, and its clock never stepped back."""
+    shown = f"invtsc={cell[-1]}"
+    handoff = [line for line in serial.splitlines()
+               if line.startswith("FOS_BOOT:handoff ") and f" attempt={attempt} " in line]
+    if len(handoff) != 1 or shown not in handoff[0].split():
+        return f"guest_did_not_see:{shown}", {}
+    ok, reason, kv = judge_cross_cpu_marker(serial, "x86_64", attempt, cpus)
+    if ok and rc != 0:
+        return f"qemu_exit:{rc}", kv
+    return reason, kv
+
+
+def main_kvm(efi: Path, device: Path, timeout: int) -> int:
+    """Run the x86_64 image on real processors. Exit 2 where KVM, the image or QEMU is missing."""
+    run_id = f"frm06-kvm-{uuid.uuid4().hex[:8]}"
+    cells = [(f"fos-i1e28-x86-kvm-{cell}-{n}cpu", cell, n) for cell in KVM_CELLS for n in KVM_CPUS]
+    controls = ("fos-i1e28-kvm-neg-backward-step-detected", "fos-i1e28-kvm-neg-wrong-cell-detected",
+                "fos-i1e28-kvm-neg-no-device-did-not-run")
+    planned = [cid for cid, _cell, _n in cells] + list(controls)
+    qemu = shutil.which("qemu-system-x86_64")
+    fw = lab06.find_edk2_firmware("x86_64")
+    missing = [what for what, there in (
+        (f"x86_64 EFI: {efi}", efi.is_file()),
+        ("qemu-system-x86_64", qemu is not None),
+        ("OVMF firmware", fw is not None),
+        (f"readable and writable KVM device: {device}", os.access(device, os.R_OK | os.W_OK)),
+        ("x86_64 host", platform.machine() == "x86_64"),
+    ) if not there]
+    summary: dict[str, object] = {
+        "schema": "fos.frm06.cross_cpu.e2e.summary.v1",
+        "run_id": run_id,
+        "tree": current_git_tree(),
+        "expected": len(planned),
+        "boots_per_cell": KVM_BOOTS,
+    }
+    if missing:
+        summary |= {"status": "did_not_run", "missing": missing, "passed": 0, "failed": 0,
+                    "unrun": len(planned), "exit_code": 2}
+        print(json.dumps(summary, sort_keys=True))
+        return 2
+    assert qemu is not None and fw is not None
+
+    efi_bytes = efi.read_bytes()
+    wire = frm01.encode_boot_info(frm01.staging_inputs("x86_64")[0])
+    frm01.decode_and_validate_boot_info(wire)
+    model = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                  if line.startswith("model name")), "unknown")
+    version = subprocess.run([qemu, "--version"], capture_output=True, text=True, check=False).stdout
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{run_id}-", dir=safe_scratch_base()))
+    events: list[dict[str, object]] = []
+    captures: dict[str, tuple[str, str, int]] = {}
+
+    def boot(job: tuple[str, str, int, int]) -> tuple[str, str, dict[str, str], str, str, int]:
+        cid, cell, n, turn = job
+        attempt = f"kvm-{cell}-{n}c-{turn}-{run_id}"
+        serial, rc, ms = run_guest("x86_64", efi_bytes, wire, Path(fw), qemu, attempt, ["-smp", str(n)],
+                                   work_dir, timeout, kvm_cpu=KVM_CELLS[cell])
+        reason, kv = judge_kvm_boot(serial, attempt, rc, n, cell)
+        return cid, reason, kv, attempt, serial, ms
+
+    jobs = [(cid, cell, n, turn) for turn in range(KVM_BOOTS) for cid, cell, n in cells]
+    results: dict[str, list[tuple[str, dict[str, str], int]]] = {cid: [] for cid, _cell, _n in cells}
+    with concurrent.futures.ThreadPoolExecutor(KVM_AT_ONCE) as pool:
+        for cid, reason, kv, attempt, serial, ms in pool.map(boot, jobs):
+            results[cid].append((reason, kv, ms))
+            if reason == "ok":
+                captures.setdefault(cid, (attempt, serial, ms))
+    for step, (cid, cell, n) in enumerate(cells, 1):
+        rows = results[cid]
+        bad = [reason for reason, _kv, _ms in rows if reason != "ok"]
+        emit_event(
+            events, run_id=run_id, attempt=f"kvm-{cell}-{n}c-*-{run_id}", case_id=cid, step=step,
+            embedding="Native", isa="x86_64",
+            expected=f"boots={KVM_BOOTS},cpus={n},pairs={n * (n - 1)},backward=0,invtsc={cell[-1]}",
+            observed=f"boots={len(rows)},passed={len(rows) - len(bad)}",
+            status="pass" if len(rows) == KVM_BOOTS and not bad else "fail",
+            reason=bad[0] if bad else "ok", elapsed_ms=sum(ms for _reason, _kv, ms in rows),
+            first_divergence=bad[0] if bad else None,
+            extra={"configured_cpus": n, "refusals": dict(Counter(bad)),
+                   "samples": sum(int(kv.get("samples", 0)) for _reason, kv, _ms in rows)},
+        )
+
+    whole = "fos-i1e28-x86-kvm-invtsc1-4cpu"
+    for cid, change, cell, expect in (
+        (controls[0], ("backward=0", "backward=1"), "invtsc1", "backward_clock_step"),
+        (controls[1], ("", ""), "invtsc0", "guest_did_not_see"),
+    ):
+        reason = "missing_live_capture"
+        if whole in captures:
+            attempt, serial, _ms = captures[whole]
+            reason, _kv = judge_kvm_boot(serial.replace(*change, 1), attempt, 0, 4, cell)
+        caught = expect in reason
+        emit_event(events, run_id=run_id, attempt=f"neg-{run_id}", case_id=cid, step=len(events) + 1,
+                   embedding="Native", isa="x86_64", expected=f"refused:{expect}", observed=reason,
+                   status="pass" if caught else "fail", reason=reason, elapsed_ms=0,
+                   first_divergence=None if caught else f"uncaught:{reason}")
+    none = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()), "--kvm", "--x86-efi", str(efi),
+                           "--kvm-device", str(work_dir / "no-kvm")], capture_output=True, text=True,
+                          timeout=60, check=False)
+    refused = none.returncode == 2 and '"status": "did_not_run"' in none.stdout and '"passed": 0' in none.stdout
+    emit_event(events, run_id=run_id, attempt=f"neg-{run_id}", case_id=controls[2], step=len(events) + 1,
+               embedding="Static", isa="x86_64", expected="did_not_run_rc_2", observed=f"rc={none.returncode}",
+               status="pass" if refused else "fail", reason="no KVM device returned exit 2 did_not_run"
+               if refused else f"unexpected rc={none.returncode}", elapsed_ms=0,
+               first_divergence=None if refused else f"exit={none.returncode}")
+
+    passed = sum(1 for ev in events if ev["status"] == "pass")
+    whole_set = sorted(str(ev["case_id"]) for ev in events) == sorted(planned)
+    rc = 0 if whole_set and passed == len(planned) else 1
+    events_path = work_dir / "events.jsonl"
+    events_path.write_text("".join(json.dumps(ev, sort_keys=True) + "\n" for ev in events), encoding="utf-8")
+    summary |= {
+        "x86_efi_sha256": sha256_bytes(efi_bytes),
+        "firmware_sha256": sha256_bytes(Path(fw).read_bytes()),
+        "host_cpu": model,
+        "host_kernel": platform.release(),
+        "qemu": version.splitlines()[0] if version else "unknown",
+        "passed": passed,
+        "failed": len(events) - passed,
+        "unrun": len(planned) - len(events),
+        "first_divergence": next((ev["first_divergence"] for ev in events if ev["first_divergence"]), None),
+        "cells": {str(ev["case_id"]): ev["observed"] for ev in events},
+        "qualifies_kvm_cross_cpu_clock": rc == 0,
+        "events_path": str(events_path),
+        "replay_cmd": f"python3 -IB scripts/test_frm06_cross_cpu_e2e.py --kvm --x86-efi {efi}",
+        "exit_code": rc,
+    }
+    print(json.dumps(summary, sort_keys=True))
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.06 cross-CPU monotonic clock dual-ISA E2E verifier")
+    parser.add_argument("--kvm", action="store_true", help="run only the x86_64 image, on real processors")
+    parser.add_argument("--kvm-device", type=Path, default=Path("/dev/kvm"))
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--skew-x86-efi", type=Path, default=None)
@@ -331,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=45)
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args(argv)
+    if args.kvm:
+        return main_kvm(args.x86_efi, args.kvm_device, args.timeout)
 
     run_id = f"frm06-xcpu-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()

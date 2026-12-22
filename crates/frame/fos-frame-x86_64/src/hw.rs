@@ -1170,9 +1170,9 @@ fn read_cs() -> u16 {
 fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: `rdtsc` reads the architectural timestamp counter.
+    // SAFETY: reads the counter only. `lfence` and no `nomem` keep it after every earlier load, such as a lock's.
     unsafe {
-        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
     }
     ((hi as u64) << 32) | (lo as u64)
 }

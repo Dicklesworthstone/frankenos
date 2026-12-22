@@ -1067,10 +1067,10 @@ impl smp::Machine for Secondaries {
     #[allow(unsafe_code)]
     fn count(&mut self) -> u64 {
         let ticks: u64;
-        // SAFETY: CNTPCT_EL0 is readable at EL1 and reading it has no side
-        // effect; the ISB keeps the read from running ahead of the loop.
+        // SAFETY: CNTPCT_EL0 is readable at EL1 and reading it has no side effect.
+        // The ISB, and no `nomem`, keep the read behind the loop or lock before it.
         unsafe {
-            asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks, options(nomem, nostack, preserves_flags));
+            asm!("isb", "mrs {}, cntpct_el0", out(reg) ticks, options(nostack, preserves_flags));
         }
         ticks
     }
