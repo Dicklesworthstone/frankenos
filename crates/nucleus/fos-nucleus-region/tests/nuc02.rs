@@ -4995,7 +4995,25 @@ fn verify_net01_fos_gmu0o_10_suite() {
     // 2. Packet script parser rejects missing RFC section; all 9 stored RFC scripts pass
     //    deterministically twice each, and removing NewReno fails the slow-link script!
     assert!(parse_packet_script("script no_rfc\nconnect s 0\n").is_err());
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = {
+        let env_root = std::env::var_os("FOS_REPO_ROOT").map(std::path::PathBuf::from);
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        if let Some(r) = env_root.filter(|p| p.join("tests/fixtures/net01/scripts").is_dir()) {
+            r
+        } else if manifest_root.join("tests/fixtures/net01/scripts").is_dir() {
+            manifest_root
+        } else {
+            let mut cur = std::env::current_dir().expect("cwd");
+            loop {
+                if cur.join("tests/fixtures/net01/scripts").is_dir() {
+                    break cur;
+                }
+                if !cur.pop() {
+                    break manifest_root;
+                }
+            }
+        }
+    };
     let scripts_dir = root.join("tests/fixtures/net01/scripts");
     let mut script_files: Vec<_> = std::fs::read_dir(&scripts_dir)
         .expect("tests/fixtures/net01/scripts")
@@ -5162,8 +5180,10 @@ fn verify_net01_l2_tcp_and_http_exchange() {
                 }
                 while echoed_offset < srv.delivered_bytes().len()
                     && srv.state == TcpState::Established
+                    && srv.cwnd_available() > 0
                 {
-                    let end = (echoed_offset + 128).min(srv.delivered_bytes().len());
+                    let step = srv.cwnd_available().min(128);
+                    let end = (echoed_offset + step).min(srv.delivered_bytes().len());
                     let chunk = srv.delivered_bytes()[echoed_offset..end].to_vec();
                     echoed_offset = end;
                     let dseg = srv.send_data(&chunk, 10, &mut srv_alloc)?;
@@ -8008,11 +8028,14 @@ impl FarEnd {
                     len,
                     payload: buf,
                 };
-                let before = self.ep.snd_una;
-                let answer = self.ep.on_segment(&segment, self.now_ms, budget).unwrap();
-                if self.ep.snd_una != before {
+                if (hdr.flags & TCP_ACK) != 0
+                    && hdr.ack != self.ep.snd_una
+                    && hdr.ack.wrapping_sub(self.ep.snd_una)
+                        <= self.ep.snd_nxt.wrapping_sub(self.ep.snd_una)
+                {
                     self.ep.rto_ms = 200;
                 }
+                let answer = self.ep.on_segment(&segment, self.now_ms, budget).unwrap();
                 if let Some(answer) = answer {
                     self.put(answer.hdr, answer.payload_slice());
                 } else if full {
@@ -8038,7 +8061,9 @@ impl FarEnd {
         if self.ep.state == TcpState::Established && self.ep.delivered_bytes().len() >= self.after {
             let under_way = self.ep.snd_nxt.wrapping_sub(self.ep.snd_una) as usize;
             let left = self.script.len() - self.told;
-            let free = usize::from(self.room).saturating_sub(under_way);
+            let free = usize::from(self.room)
+                .saturating_sub(under_way)
+                .min(self.ep.cwnd_available());
             let n = self.chunk.min(left).min(free);
             if n > 0 {
                 let bytes = self.script[self.told..self.told + n].to_vec();

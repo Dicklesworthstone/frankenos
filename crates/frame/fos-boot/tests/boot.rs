@@ -1018,8 +1018,12 @@ impl LoopbackVirtioNic {
                 if let Some(reply) = srv.on_segment(&seg, 10, &mut alloc).unwrap() {
                     push_tcp(&mut self.rx_queue, ident, reply.hdr, reply.payload_slice());
                 }
-                while *echoed < srv.delivered_bytes().len() && srv.state == TcpState::Established {
-                    let end = (*echoed + 128).min(srv.delivered_bytes().len());
+                while *echoed < srv.delivered_bytes().len()
+                    && srv.state == TcpState::Established
+                    && srv.cwnd_available() > 0
+                {
+                    let step = srv.cwnd_available().min(128);
+                    let end = (*echoed + step).min(srv.delivered_bytes().len());
                     let chunk = srv.delivered_bytes()[*echoed..end].to_vec();
                     *echoed = end;
                     let dseg = srv.send_data(&chunk, 10, &mut alloc).unwrap();

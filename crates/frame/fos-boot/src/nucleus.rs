@@ -23193,12 +23193,14 @@ mod tests {
             }
             let open = matches!(self.ep.state, TcpState::Established | TcpState::CloseWait);
             let answered = self.heard > 0 && link.remote_port == PORT_FINISHES;
-            if open && !self.owes.is_empty() && self.room > 0 {
+            let cwnd_free = self.ep.cwnd_available();
+            if open && !self.owes.is_empty() && self.room > 0 && cwnd_free > 0 {
                 let most = if link.remote_port == PORT_PIECES {
                     7
                 } else {
                     128
-                };
+                }
+                .min(cwnd_free);
                 let piece: Vec<u8> = self.owes.drain(..self.owes.len().min(most)).collect();
                 let segment = self.ep.send_data(&piece, 0, budget).unwrap();
                 self.put(link, segment.hdr, segment.payload_slice());

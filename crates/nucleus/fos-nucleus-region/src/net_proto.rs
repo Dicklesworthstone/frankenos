@@ -1301,6 +1301,8 @@ pub struct TcpEndpoint {
     pub fast_retransmit_count: u32,
     /// Enables RFC 6582 NewReno congestion window enforcement (true by default; disabled only in negative controls).
     pub cc_enabled: bool,
+    /// True once a peer FIN has been consumed (used to re-ACK retransmitted FINs in TIME-WAIT / Closed).
+    fin_received: bool,
     sent_queue: FallibleVec<SentSeg>,
     ooo_queue: FallibleVec<OooSeg>,
     delivered: FallibleVec<u8>,
@@ -1341,6 +1343,7 @@ impl TcpEndpoint {
             recover_seq: isn,
             fast_retransmit_count: 0,
             cc_enabled: true,
+            fin_received: false,
             sent_queue: FallibleVec::new(),
             ooo_queue: FallibleVec::new(),
             delivered: FallibleVec::new(),
@@ -1383,6 +1386,7 @@ impl TcpEndpoint {
             recover_seq: snd_una,
             fast_retransmit_count: 0,
             cc_enabled: true,
+            fin_received: peer_fin,
             sent_queue: FallibleVec::new(),
             ooo_queue: FallibleVec::new(),
             delivered: FallibleVec::new(),
@@ -1392,6 +1396,14 @@ impl TcpEndpoint {
 
     pub fn bytes_in_flight(&self) -> u32 {
         self.snd_nxt.wrapping_sub(self.snd_una)
+    }
+
+    /// Remaining congestion-window headroom in bytes (RFC 5681 / RFC 6582).
+    pub fn cwnd_available(&self) -> usize {
+        if !self.cc_enabled {
+            return usize::MAX;
+        }
+        (self.cwnd as usize).saturating_sub(self.bytes_in_flight() as usize)
     }
 
     pub fn set_initial_cwnd(&mut self, cwnd_bytes: u32) {
@@ -1411,6 +1423,7 @@ impl TcpEndpoint {
         self.rto_deadline_ms = None;
         self.in_recovery = false;
         self.dup_ack_count = 0;
+        self.fin_received = false;
         Ok(seg)
     }
 
@@ -1658,6 +1671,7 @@ impl TcpEndpoint {
                 if seg.len == 0 {
                     if seg.fin && seg.seq == self.rcv_nxt && !fin_consumed {
                         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.fin_received = true;
                         self.state = match self.state {
                             TcpState::FinWait1 => TcpState::Closed,
                             _ => TcpState::CloseWait,
@@ -1699,6 +1713,7 @@ impl TcpEndpoint {
                     }
                     if seg.fin && !fin_consumed {
                         self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                        self.fin_received = true;
                         self.state = match self.state {
                             TcpState::FinWait1 => TcpState::Closed,
                             _ => TcpState::CloseWait,
@@ -1795,6 +1810,13 @@ impl TcpEndpoint {
                 if (h.flags & TCP_ACK) != 0 {
                     let _ = self.process_ack(h.ack, seg.len, h.flags, now_ms);
                 }
+                if self.fin_received
+                    && (h.flags & TCP_RST) == 0
+                    && ((h.flags & TCP_FIN) != 0 || seg.len > 0)
+                    && seq_lt(h.seq, self.rcv_nxt)
+                {
+                    return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
+                }
                 Ok(None)
             }
         }
@@ -1819,6 +1841,7 @@ impl TcpEndpoint {
                 self.rto_deadline_ms = None;
                 self.in_recovery = false;
                 self.dup_ack_count = 0;
+                self.fin_received = false;
                 return Ok(None);
             }
             if seq_lt(self.rcv_nxt, h.seq) && seq_lt(h.seq, self.rcv_nxt.wrapping_add(4096)) {
@@ -1870,6 +1893,7 @@ impl TcpEndpoint {
                     // Consume the in-order FIN BEFORE draining OOO so queued post-FIN bytes
                     // cannot be injected into the stream or displace the FIN sequence!
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                    self.fin_received = true;
                     self.state = match self.state {
                         TcpState::FinWait1 => TcpState::Closed,
                         _ => TcpState::CloseWait,
@@ -1915,6 +1939,7 @@ impl TcpEndpoint {
             if fin_seq == self.rcv_nxt && !matches!(self.state, TcpState::CloseWait | TcpState::Closed)
             {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                self.fin_received = true;
                 self.state = match self.state {
                     TcpState::FinWait1 => TcpState::Closed,
                     _ => TcpState::CloseWait,
@@ -2190,8 +2215,10 @@ where
         if pending_tx.is_none()
             && ep.state == TcpState::Established
             && req_sent_offset < request.len()
+            && ep.cwnd_available() > 0
         {
-            let end = (req_sent_offset + 128).min(request.len());
+            let chunk_len = ep.cwnd_available().min(128);
+            let end = (req_sent_offset + chunk_len).min(request.len());
             let seg = ep.send_data(&request[req_sent_offset..end], now_ms, budget)?;
             req_sent_offset = end;
             pending_tx = Some(seg);
@@ -2523,10 +2550,19 @@ impl TcpStream {
         result
     }
 
+    /// Remaining congestion-window headroom in bytes (RFC 5681 / RFC 6582).
+    fn cwnd_room(&self) -> usize {
+        self.ep.cwnd_available()
+    }
+
     /// Whether `call` has more that can go out now.
     fn may_send(&self, call: StreamCall<'_>, sent: usize) -> bool {
         match call {
-            StreamCall::Send(data) => sent < data.len() && seq_lt(self.ep.snd_nxt, self.send_edge),
+            StreamCall::Send(data) => {
+                sent < data.len()
+                    && seq_lt(self.ep.snd_nxt, self.send_edge)
+                    && self.cwnd_room() > 0
+            }
             StreamCall::Finish => !self.finished,
             StreamCall::Connect | StreamCall::Receive => false,
         }
@@ -2543,8 +2579,12 @@ impl TcpStream {
         match call {
             StreamCall::Send(data) if *sent < data.len() => {
                 let room = if self.may_send(call, *sent) {
-                    self.send_edge.wrapping_sub(self.ep.snd_nxt) as usize
-                } else if !self.unacknowledged() && idle >= STREAM_PROBE_STEPS {
+                    let rwnd_room = self.send_edge.wrapping_sub(self.ep.snd_nxt) as usize;
+                    rwnd_room.min(self.cwnd_room())
+                } else if !self.unacknowledged()
+                    && idle >= STREAM_PROBE_STEPS
+                    && self.cwnd_room() > 0
+                {
                     1
                 } else {
                     return self.ep.on_timer(self.now_ms, budget);
@@ -2554,6 +2594,21 @@ impl TcpStream {
                 let segment = self.ep.send_data(next, self.now_ms, budget)?;
                 *sent += next.len();
                 Ok(Some(segment))
+            }
+            StreamCall::Receive => {
+                if let Some(seg) = self.ep.on_timer(self.now_ms, budget)? {
+                    Ok(Some(seg))
+                } else if idle > 0
+                    && idle.is_multiple_of(STREAM_PROBE_STEPS)
+                    && self.room() > 0
+                    && !self.at_end()
+                {
+                    // Re-announce our open receive window if the opening ACK after a prior
+                    // zero-window drain was lost on a lossy link.
+                    Ok(Some(self.ep.make_seg(self.ep.snd_nxt, TCP_ACK, &[])?))
+                } else {
+                    Ok(None)
+                }
             }
             StreamCall::Finish if !self.finished => {
                 let segment = self.ep.close(self.now_ms, budget)?;
@@ -3270,9 +3325,11 @@ where
         if pending_tx.is_none()
             && sent_offset < response.len()
             && in_flight <= 1024
+            && ep.cwnd_available() > 0
             && matches!(ep.state, TcpState::Established | TcpState::CloseWait)
         {
-            let end = (sent_offset + 128).min(response.len());
+            let chunk_len = ep.cwnd_available().min(128);
+            let end = (sent_offset + chunk_len).min(response.len());
             let seg = ep.send_data(&response[sent_offset..end], now_ms, budget)?;
             sent_offset = end;
             pending_tx = Some(seg);
