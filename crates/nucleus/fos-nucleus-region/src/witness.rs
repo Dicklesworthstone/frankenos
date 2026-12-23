@@ -1939,6 +1939,29 @@ impl WitnessStore {
         Ok(slot.committed_seq)
     }
 
+    /// A genesis-based projector needs the bytes of every covered record.
+    /// A flushed successor is not part of the snapshot until publication.
+    pub(crate) fn projection_prefix(&self) -> Result<&[WitnessRecord], WitnessError> {
+        let cut = self.sync_prefix()?;
+        if self
+            .highest_intact_slot()
+            .is_some_and(|slot| !slot.has_mmr_root)
+        {
+            return Err(WitnessError::PrefixNotStable);
+        }
+        let count = usize::try_from(cut).map_err(|_| WitnessError::IntegrityRepairRequired)?;
+        let prefix = self
+            .records
+            .as_slice()
+            .get(..count)
+            .ok_or(WitnessError::IntegrityRepairRequired)?;
+        if prefix.iter().any(|record| record.reclaimed) {
+            return Err(WitnessError::PrefixNotStable);
+        }
+        Self::verify_records(prefix)?;
+        Ok(prefix)
+    }
+
     /// `fos-coi0` (`FOS-INV-37`): Acknowledge a `Sync` append ONLY if EVERY lower sequence `1..=seq`
     /// is flushed AND the highest intact published commitment slot covers `>= seq`!
     pub fn acknowledge_sync(&mut self, seq: u64) -> Result<(), WitnessError> {
@@ -2027,10 +2050,14 @@ impl WitnessStore {
 
     /// Verify unbroken BLAKE3 hash chain across all non-reclaimed records (`fos-dy9e`, `FOS-INV-14`)!
     pub fn verify_chain(&self) -> Result<u64, WitnessError> {
+        Self::verify_records(self.records.as_slice())
+    }
+
+    fn verify_records(records: &[WitnessRecord]) -> Result<u64, WitnessError> {
         let mut expected_prev = [0u8; 32];
         let mut last_seq = 0u64;
-        for r in self.records.as_slice() {
-            if r.seq != last_seq.saturating_add(1) {
+        for r in records {
+            if last_seq.checked_add(1) != Some(r.seq) {
                 return Err(WitnessError::IntegrityBrokenChain { seq: r.seq });
             }
             if r.reclaimed {
