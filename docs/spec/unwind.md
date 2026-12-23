@@ -18,7 +18,7 @@ This specification fixes the `FRM.16` component stack-pivot, safe context retire
    * *Owner:* Kernel Frame (`fos-frame-api::unwind`).
    * *Precondition:* Fixed-capacity stack pool with generation-stamped slots; a stack slot moves `Free -> Active { instance_id, generation, ref_count >= 1 } -> RetiredWaitingRendezvous { ref_count > 0 } -> Free` (only after `ref_count == 0` and scrubbing).
    * *Linearization point:* `acquire` advances the slot generation and records the instance and its generation. Only one activation may use that stack. A sibling pin is a separate, single-use reference. Retirement denies both new pins and execution. The owner reclaims only a retired, detached stack after the last sibling has released its pin and the backing storage has been scrubbed. Failed scrubbing leaves the slot unavailable.
-   * *Terminal state:* All retired component stacks drained to `Free` with zero leaked holds and monotonically advancing generations.
+   * *Terminal state:* All retired component stacks drained to `Free` with zero leaked holds and monotonically advancing generations. A successful instance-wide drain closes admission for that generation before the first release. Repeating the drain releases nothing. A clean close remains distinct from a fault. A new generation waits for the last scrub. A failed rendezvous leaves a clean instance open.
    * *Recovery path:* Attempting to resume a retired stack returns `ComponentError::RetiredStackCannotReturn`; attempting to reuse a stack with `ref_count > 0` returns `ComponentError::StackStillReferenced`.
 
 2. **Component boundary pivot (`ComponentPivot`, `TransitionPhase`, `CoreHoldLedger`).**
@@ -71,6 +71,13 @@ This specification fixes the `FRM.16` component stack-pivot, safe context retire
 
 2. **`fos-c288` (User unwinding without a privileged unwinder):** Parse a valid binary user unwind table with two user frames above a `ProtectedBoundary` frame; unwind cleanly through both user frames, verify `unwound_frames == 2`, `destructors_run == 2`, and termination AT the protected boundary without touching privileged frames; verify corrupt-table refusal (zero destructors run) across bad magic, truncated table, overlapping PC range, and cyclic frame; verify double-panic abort stops immediately.
 3. **`fos-yo9a` (Integrated dual-ISA E2E verifier `scripts/test_frm16_e2e.py`):** Run each named component and user unwind test and require its exact successful libtest result. Require a separate two-CPU lab execution. Verify `fos-boot` has zero dependency on privileged unwinding crates. Boot both `x86_64` and `aarch64` QEMU guests, requiring the component observations above, unmapped fault/guard stacks (`guards=2`, `stack_mapped=1`) and clean user context retirement (`user=1`, `isolated=1`, `retired=1`) across fresh-attempt repeats. Include live-captured negative controls and a missing-EFI subprocess exit-2 check. Missing executables, timeouts and zero executed cases receive no credit. Preserve the original redacted observations and keep unit, lab and guest verdicts distinct.
+
+For each FRM.02 and FRM.03 landing observation, retain the interleaved
+`FOS_BOOT` and `FOS_COMPONENT` lines in capture order. Check the attempt,
+architecture and integer result again during offline replay. A refusal
+before trap setup must contain no component crossing. A guest that passes
+trap setup must contain all nine crossings in order immediately before
+timer setup. A later timeout cannot hide a completed contradiction.
 
 ## Open questions
 
