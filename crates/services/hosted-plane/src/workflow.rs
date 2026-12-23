@@ -413,10 +413,10 @@ impl WorkspaceJail {
             }
             if meta.is_dir() {
                 self.each_file(&path, &rel, each)?;
-            } else if meta.is_file() {
-                if let Some(bytes) = read_file(&path)? {
-                    each(rel, bytes)?;
-                }
+            } else if meta.is_file()
+                && let Some(bytes) = read_file(&path)?
+            {
+                each(rel, bytes)?;
             }
         }
         Ok(())

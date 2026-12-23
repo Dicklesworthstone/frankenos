@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """HST.04 G1 end-to-end harness (`fos-074o`): Read-only mail/transcript archive import,
 §23.7 compatibility aliases, and the comparison of the plane's leases with the
-reservations of an old mail service (`fos-lfrzt.1`). The old service is a model here:
-no live host is touched.
+reservations of an old mail service (`fos-lfrzt.1`), also as one job for each day
+(`fos-lfrzt.2`). The old service is a model here: no live host is touched.
 
 Embedding: Hosted.
 """
@@ -35,6 +35,7 @@ def host_os():
 
 
 HOUR = 3_600_000_000
+DAY = 24 * HOUR
 START = 1_793_491_200_000_000  # 2026-11-01T00:00:00Z, in microseconds
 PATHS = ("src", "src/a.rs", "src/b.rs", "src/**", "src/sub/*", "src/sub/c.rs", "docs/x.md", "docs/**", "*.toml",
          "Cargo.lock")
@@ -54,9 +55,9 @@ class OldService:
     whose pattern matches it, or the other way round, by fnmatch.
     """
 
-    def __init__(self, seed):
+    def __init__(self, seed, start=START):
         self.dice = random.Random(seed)
-        self.now = START
+        self.now = start
         self.held = {}
         self.records = {}
         self.rows = {agent: [] for agent in AGENTS}
@@ -176,6 +177,12 @@ def tree(root):
     return found
 
 
+def run_plane(argv):
+    run = subprocess.run([*map(str, argv)], capture_output=True, text=True, timeout=110, check=False)
+    found = json.loads(run.stdout) if run.stdout.strip() else {}
+    return run.returncode, found, run.stderr + run.stdout
+
+
 def shadow_leases(binary, root, seed, steps):
     """Record what an old service left behind, compare it with real planes, and find what was changed by hand."""
     sources, service = root / "sources", OldService(seed)
@@ -186,10 +193,7 @@ def shadow_leases(binary, root, seed, steps):
     before = tree(sources)
 
     def plane(command, profile, *args):
-        run = subprocess.run([str(binary), command, "--profile", str(profile), *map(str, args)],
-                             capture_output=True, text=True, timeout=110, check=False)
-        found = json.loads(run.stdout) if run.stdout.strip() else {}
-        return run.returncode, found, run.stderr + run.stdout
+        return run_plane((binary, command, "--profile", profile, *args))
 
     def record(profile, first, last):
         return plane("shadow-record", profile, "--archive", sources / "mail", "--transcripts", sources / "sessions",
@@ -296,6 +300,177 @@ def shadow_leases(binary, root, seed, steps):
          [w for w in words if w in text])
     left = [str(p) for profile in profiles for p in profile.glob("shadow-planes-*")]
     step("the planes of the comparison are gone", not left, left)
+
+
+def shadow_daily(binary, root, seed, steps):
+    """One job for each day, over the last three days that are over for ten minutes."""
+    def days_over():
+        return (time.time_ns() // 1000 - HOUR // 6) // DAY
+
+    while True:
+        over, found = days_over(), []
+        (root / str(over)).mkdir()
+        three_days(binary, root / str(over), (over - 3) * DAY, seed, found)
+        # The job reads the real clock. If one more day ended meanwhile, these were not three days.
+        if days_over() == over:
+            steps += found
+            return
+
+
+def three_days(binary, root, start, seed, steps):
+    """The service works around each midnight. Exactly three days are due."""
+    names = [f"leases-{(start + day * DAY) // 1000:015}.jsonl" for day in range(3)]
+    sources, service = root / "sources", OldService(seed, start)
+    sources.mkdir()
+
+    def one_more(until):
+        """A lease that a plane can have too, and that ends later than that, whatever the dice say."""
+        while True:
+            service.now += 5_000_000
+            service.reserve("/srv/night-secret", "RedLake")
+            lease = service.records[len(service.records)]
+            if lease["exclusive"] and "*" not in lease["path_pattern"] and lease["end"] > until:
+                return
+
+    for midnight in (start + DAY, start + 2 * DAY):
+        service.now = midnight - 2 * HOUR
+        while service.now < midnight - HOUR // 6:
+            service.step()
+        one_more(midnight)
+        while service.now < midnight + HOUR:
+            service.step()
+    service.now = start + 2 * DAY + 12 * HOUR
+    one_more(service.now)
+    service.leave(sources)
+    before = tree(sources)
+
+    def daily(profile, first=start, free=0, limits=("--limits", "off")):
+        return (binary, "shadow-daily", "--profile", profile, "--archive", sources / "mail",
+                "--transcripts", sources / "sessions", "--start", first // 1000,
+                "--max-load", 1_000_000, "--min-free-gib", free, *limits)
+
+    def step(name, passed, seen):
+        steps.append((name, passed, seen))
+
+    def recorded(report):
+        return [row["recording"] for row in report.get("recorded", [])]
+
+    def told(report):
+        """What does not depend on the key of the profile."""
+        return {k: report.get(k) for k in ("days", "compared", "apart", "operations", "disagreed", "days_counted",
+                                           "finds_a_wrong_answer")}
+
+    def there(profile):
+        return [name for name in names if (profile / name).is_file()]
+
+    def killed_once(number):
+        """Killed after its first day was there. Then the next job."""
+        profile = root / f"killed{number}"
+        with (root / f"killed{number}.out").open("w+", encoding="utf-8") as out:
+            job = subprocess.Popen([*map(str, daily(profile))], stdout=out, stderr=out)
+            until = time.monotonic() + 60
+            while job.poll() is None and not there(profile) and time.monotonic() < until:
+                time.sleep(0.002)
+            job.kill()
+            code = job.wait()
+            out.seek(0)
+            return profile, code, out.read(), there(profile)
+
+    def killed():
+        # A fast host can finish before the signal comes.
+        for number in range(20):
+            profile, code, said, days = killed_once(number)
+            if code == -9:
+                break
+        return code, said, days, run_plane(daily(profile))
+
+    never = root / "never"
+    code, _, said = run_plane(daily(never, limits=()))
+    step("without its limits it does not start", code == 2 and "nothing holds this process" in said
+         and not never.exists(), said[:200])
+    code, report, said = run_plane(daily(never, free=10**9))
+    step("a host without room stops it before it begins", (code, report.get("verdict"), report.get("stopped"),
+         report.get("recorded")) == (2, "did_not_run", "free_disk", []) and not never.exists(), said[:300])
+    code, _, said = run_plane(daily(root / "noon", first=start + 12 * HOUR))
+    step("a day starts at midnight", code == 2 and "a midnight UTC" in said, said[:200])
+
+    # Two processors, 4 GiB and the lowest priority. Only Linux says what a process is held to.
+    # `nice` adds to the priority that this process has, and stops at 19.
+    held = ()
+    if host_os() == "linux":
+        cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:2]))
+        held = ("nice", "-n", "39", "ionice", "-c", "3", "taskset", "-c", cpus, "sh", "-c",
+                'ulimit -v 4194304 && exec "$0" "$@"')
+    whole = root / "whole"
+    with ThreadPoolExecutor(3) as pool:
+        jobs = [pool.submit(run_plane, daily(whole)), pool.submit(killed)]
+        if held:
+            jobs.append(pool.submit(run_plane, (*held, *daily(root / "held", limits=()))))
+        (code, report, said), (signal, last_words, days, (_, after, _)), *in_limits = [job.result() for job in jobs]
+    step("it records each day that is over, and the plane agrees", (code, report.get("verdict"), recorded(report),
+         report.get("disagreed"), report.get("days_counted")) == (2, "not_yet", names, 0, 3),
+         {k: report.get(k) for k in ("verdict", "disagreed", "days", "details")} or said[:300])
+    over = {k: v for k, v in report.get("compared", {}).items() if k != "end"}
+    step("no event is left out without a reason", sum(over.values()) + sum(report.get("apart", {}).values())
+         == sum(row["rows"] for row in report["recorded"]) - held_over(whole, names), over)
+    finds = report.get("finds_a_wrong_answer")
+    step("it still finds a wrong answer", finds is True, finds)
+    host = report.get("host", {})
+    step("it says what it saw of the host, and that nothing held it", report.get("stopped", 1) is None
+         and report.get("process", 1) is None and host.get("worst", {}).get("free_bytes", 0) > 0
+         and set(host["worst"]) == set(host["bound"]), host)
+    step("a job was killed at its work", signal == -9 and not last_words and 1 <= len(days) <= 3, (signal, days))
+    step("the next job goes on and finds the same", sorted(days + recorded(after)) == names
+         and told(after) == told(report), told(after))
+    if held:
+        code, report_held, said = in_limits[0]
+        process = report_held.get("process") or {}
+        step("in its limits it starts and finds the same", told(report_held) == told(report) and code == 2
+             and (process.get("memory_bytes"), process.get("nice")) == (4 << 30, 19)
+             and process.get("processors") in (1, 2), process or said[:300])
+
+    wrong = root / "wrong"
+    shutil.copytree(whole, wrong)
+    # On the second day, a refusal because of a lease that is not in the way.
+    head, *rows = [json.loads(line) for line in (wrong / names[1]).read_text(encoding="utf-8").splitlines()]
+    agents = {}
+    for row in rows:
+        agents.setdefault(row["project"], set()).add(row.get("claim", {}).get("agent"))
+    at = max(n for n, row in enumerate(rows) if row["event"] == "grant" and row["exclusive"]
+             and len(agents[row["project"]]) == 1 and not set("*?[{") & set(row["claim"]["pattern"]))
+    lease = rows[at]
+    rows.insert(at + 1, {"at_ms": lease["at_ms"], "project": lease["project"], "event": "refusal", "exclusive": True,
+                         "claim": {"agent": "somebody", "pattern": "nobody/holds/this"}, "ttl_ms": 60_000,
+                         "holders": [lease["claim"]]})
+    lines = ({**head, "rows": len(rows)}, *rows)
+    (wrong / names[1]).write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    with ThreadPoolExecutor(2) as pool:
+        again, bad = pool.map(run_plane, (daily(whole), daily(wrong)))
+    step("no day is recorded twice", (recorded(again[1]), told(again[1])) == ([], told(report)), told(again[1]))
+    details = bad[1].get("details", [])
+    # The head is line 1.
+    step("a disagreement on one of the days is found", bad[0] == 1
+         and [day["disagreed"] for day in bad[1]["days"]] == [0, 1, 0]
+         and [(row["class"], row["line"]) for row in details] == [("not_explained", at + 3)], details or bad[2][:300])
+    _, later, _ = run_plane(daily(whole, first=start + DAY))
+    step("a new start leaves the days before it alone", (recorded(later), later.get("days_counted"),
+         later.get("disagreed")) == ([], 2, 0), later.get("days"))
+    step("no source was changed", tree(sources) == before, len(before))
+    left = [str(path) for path in root.glob("*/shadow-planes-*")]
+    step("the planes of every job are gone", not left, left)
+    text = "".join(path.read_text(encoding="utf-8") for path in root.glob("*/leases-*.jsonl"))
+    text += "".join(run[2] for run in (again, bad)) + said + json.dumps([report, after])
+    words = [word for word in (*AGENTS, "secret-reason", "/srv", "src/", "docs", "Cargo", ".rs") if word in text]
+    step("no name and no path leaves the sources", not words, words)
+
+
+def held_over(profile, names):
+    """Rows that only prepare the planes: what was held already when a recording starts."""
+    count = 0
+    for name in names:
+        head, *rows = [json.loads(line) for line in (profile / name).read_text(encoding="utf-8").splitlines()]
+        count += sum(row["at_ms"] < head["from_ms"] for row in rows)
+    return count
 
 
 def main():
@@ -408,20 +583,23 @@ def main():
                     first_divergence = first_divergence or f"a{attempt}:missing_digest"
 
             steps = []
-            (root / "shadow").mkdir()
-            try:
-                shadow_leases(binary, root / "shadow", args.seed, steps)
-            except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
-                steps.append(("shadow_leases stopped", False, repr(e)))
-            for name, passed, seen in steps:
+            for bead, part in (("fos-lfrzt.1", shadow_leases), ("fos-lfrzt.2", shadow_daily)):
+                found = []
+                (root / "shadow" / bead).mkdir(parents=True)
+                try:
+                    part(binary, root / "shadow" / bead, args.seed, found)
+                except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as e:
+                    found.append((f"{part.__name__} stopped", False, repr(e)))
+                steps += [(bead, *step) for step in found]
+            for bead, name, passed, seen in steps:
                 expected_total += 1
                 passed_total += passed
                 if not passed:
                     all_ok = False
                     failed_total += 1
-                    first_divergence = first_divergence or f"fos-lfrzt.1:{name}: {seen}"[:900]
+                    first_divergence = first_divergence or f"{bead}:{name}: {seen}"[:900]
                     failed_steps.append(name)
-                stream.write(json.dumps({"case": "fos-lfrzt.1", "step_name": name, "passed": passed,
+                stream.write(json.dumps({"case": bead, "step_name": name, "passed": passed,
                                          "observed": seen, "replay_cmd": replay_cmd}) + "\n")
 
             if len(digests) != 2 or digests[0] != digests[1]:
@@ -444,7 +622,8 @@ def main():
                 "posture": "COOPERATIVE_GATE",
                 "kernel_fencing": False,
                 "exclusions": ["live_swarm_cutover_requires_operator_approval",
-                               *(["root_ignores_the_mode_of_a_source"] if os.geteuid() == 0 else [])],
+                               *(["root_ignores_the_mode_of_a_source"] if os.geteuid() == 0 else []),
+                               *(["only_linux_says_what_a_process_is_held_to"] if os_name != "linux" else [])],
                 "fixture_digest": digests[0] if digests else None,
                 "expected": expected_total,
                 "passed": passed_total,

@@ -4,7 +4,8 @@
 //! `record` reads the service's archive and the session transcripts, and writes
 //! a recording into a private profile. It opens the sources for reading only.
 //! `compare` replays recordings into planes of its own and compares each answer.
-//! `judge` says whether that is enough.
+//! `judge` says whether that is enough. `daily` does all of it beside the live
+//! service, one day after the other (`fos-lfrzt.2`).
 //!
 //! The archive holds every grant and its end, but no refusal. Refusals and
 //! renewals are only in the transcripts of the programs that asked.
@@ -17,12 +18,15 @@ use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, now_ms};
 use crate::workflow::workspace_init;
 use depotd::blake3_hex;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::process::Command;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const FORMAT: &str = "fos-shadow-leases-1";
 const DAY_MS: u64 = 86_400_000;
@@ -502,6 +506,9 @@ struct Heard {
     forced: BTreeSet<Key>,
 }
 
+/// Asked again and again during the work. An error ends it.
+type GoOn<'a> = &'a dyn Fn() -> Result<(), PlaneError>;
+
 struct Sources {
     redact: Redactor,
     coverage: BTreeMap<String, u64>,
@@ -550,12 +557,14 @@ impl Sources {
         &mut self,
         archive: &Path,
         since_ms: u64,
+        go_on: GoOn<'_>,
     ) -> Result<BTreeMap<Key, Reservation>, PlaneError> {
         let mut files = Vec::new();
         let wanted = |name: &str| name.starts_with("id-");
         files_below(&archive.join("projects"), since_ms, &wanted, &mut files)?;
         let mut held = BTreeMap::new();
         for path in files {
+            go_on()?;
             let mut text = String::new();
             let file = File::open(&path).and_then(|mut file| file.read_to_string(&mut text));
             let row = file.ok().and_then(|_| parse_foreign(&text));
@@ -590,7 +599,7 @@ impl Sources {
     }
 
     /// A session of Claude Code or Codex, one JSON row in each line.
-    fn read_transcript(&mut self, path: &Path) -> Result<(), PlaneError> {
+    fn read_transcript(&mut self, path: &Path, go_on: GoOn<'_>) -> Result<(), PlaneError> {
         let Ok(file) = File::open(path) else {
             self.count("transcripts_unread", 1);
             return Ok(());
@@ -599,6 +608,7 @@ impl Sources {
         let mut raw = Vec::new();
         let mut asked: BTreeMap<String, Asked> = BTreeMap::new();
         loop {
+            go_on()?;
             raw.clear();
             if lines
                 .read_until(b'\n', &mut raw)
@@ -898,6 +908,7 @@ fn read_sources(
     transcripts: &[PathBuf],
     from_ms: u64,
     until_ms: u64,
+    go_on: GoOn<'_>,
 ) -> Result<Recording, PlaneError> {
     let mut sources = Sources {
         redact: Redactor(key),
@@ -905,14 +916,14 @@ fn read_sources(
         heard: Heard::default(),
     };
     // No reservation is longer than a day, and a renewal writes the file again.
-    let held = sources.read_archive(archive, from_ms.saturating_sub(2 * DAY_MS))?;
+    let held = sources.read_archive(archive, from_ms.saturating_sub(2 * DAY_MS), go_on)?;
     let mut files = Vec::new();
     for dir in transcripts {
         let wanted = |name: &str| name.ends_with(".jsonl");
         files_below(dir, from_ms, &wanted, &mut files)?;
     }
     for path in &files {
-        sources.read_transcript(path)?;
+        sources.read_transcript(path, go_on)?;
     }
     sources.count("transcripts", files.len() as u64);
     let rows = sources.events(&held, from_ms * 1000, until_ms * 1000);
@@ -1617,13 +1628,72 @@ pub fn compare<'p>(
     Ok(tally)
 }
 
-// The two commands.
+// The commands.
 
-fn create(path: &Path, bytes: &[u8]) -> Result<(), PlaneError> {
+const PLANES: &str = "shadow-planes-";
+
+fn name_of(from_ms: u64) -> String {
+    format!("leases-{from_ms:015}.jsonl")
+}
+
+/// The start of the recording that has this name.
+fn start_in(name: &str) -> Option<u64> {
+    let start = name.strip_prefix("leases-")?.strip_suffix(".jsonl")?;
+    start.parse().ok()
+}
+
+fn names_in(jail: &ProfileJail) -> Result<Vec<String>, PlaneError> {
+    let entries = fs::read_dir(jail.root()).map_err(|e| io(jail.root(), &e))?;
+    let names = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    let mut names: Vec<String> = names.collect();
+    names.sort_unstable();
+    Ok(names)
+}
+
+/// One command at a time works in a profile. It removes the planes that a killed
+/// one left behind.
+fn only_one(jail: &ProfileJail) -> Result<File, PlaneError> {
+    let path = jail.resolve_rel("shadow.lock")?;
     let mut options = OpenOptions::new();
-    let file = options.write(true).create_new(true).mode(0o600).open(path);
-    let written = file.and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
-    written.map_err(|e| PlaneError::Io(format!("write {}: {e}", path.display())))
+    let options = options.create(true).truncate(false).write(true).mode(0o600);
+    let lock = options.open(&path).map_err(|e| io(&path, &e))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let why = "another comparison works in this profile";
+            return Err(PlaneError::ProfileBusy(why.into()));
+        }
+        Err(TryLockError::Error(e)) => return Err(io(&path, &e)),
+    }
+    let names = names_in(jail)?.into_iter();
+    for left in names.filter(|name| name.starts_with(PLANES)) {
+        durable::discard(&jail.resolve_rel(&left)?);
+    }
+    Ok(lock)
+}
+
+/// The profile of a comparison. The sources belong to somebody else, so it must not
+/// lie inside one of them. Nothing is created before that is known.
+fn own_profile(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+) -> Result<ProfileJail, PlaneError> {
+    let mut real = Vec::new();
+    for source in std::iter::once(archive).chain(transcripts.iter().map(PathBuf::as_path)) {
+        real.push(fs::canonicalize(source).map_err(|e| io(source, &e))?);
+    }
+    let profile = &std::path::absolute(profile).map_err(|e| io(profile, &e))?;
+    let parent = profile
+        .ancestors()
+        .find_map(|dir| fs::canonicalize(dir).ok());
+    let inside = |dir: &Path| real.iter().any(|source| dir.starts_with(source));
+    if parent.is_none_or(|dir| inside(&dir)) {
+        return Err(PlaneError::LivePathForbidden(
+            "the profile must not lie inside a source".into(),
+        ));
+    }
+    ProfileJail::open(profile)
 }
 
 /// `shadow-record`: one recording in the profile, and what it covers.
@@ -1639,34 +1709,37 @@ pub fn shadow_record(
             "the window must be over for ten minutes, and end after it starts".into(),
         ));
     }
-    // Before anything is created: the sources belong to somebody else.
-    let mut real = Vec::new();
-    for source in std::iter::once(archive).chain(transcripts.iter().map(PathBuf::as_path)) {
-        real.push(fs::canonicalize(source).map_err(|e| io(source, &e))?);
-    }
-    let profile = &std::path::absolute(profile).map_err(|e| io(profile, &e))?;
-    let parent = profile
-        .ancestors()
-        .find_map(|dir| fs::canonicalize(dir).ok());
-    let inside = |dir: &Path| real.iter().any(|source| dir.starts_with(source));
-    if parent.is_none_or(|dir| inside(&dir)) {
-        return Err(PlaneError::LivePathForbidden(
-            "the profile must not lie inside a source".into(),
-        ));
-    }
-    let jail = ProfileJail::open(profile)?;
+    let jail = own_profile(profile, archive, transcripts)?;
+    let _only = only_one(&jail)?;
+    record(&jail, archive, transcripts, from_ms, until_ms, &|| Ok(()))
+}
+
+fn record(
+    jail: &ProfileJail,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    from_ms: u64,
+    until_ms: u64,
+    go_on: GoOn<'_>,
+) -> Result<JsonValue, PlaneError> {
     let key_file = jail.resolve_rel("shadow.key")?;
     if !key_file.exists() {
         let mut key = [0u8; 32];
         let read = File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut key));
         read.map_err(|e| PlaneError::Io(e.to_string()))?;
-        create(&key_file, blake3_hex(&key).as_bytes())?;
+        durable::replace(&key_file, blake3_hex(&key).as_bytes(), Some(0o600))?;
     }
     let key = fs::read_to_string(&key_file).map_err(|e| io(&key_file, &e))?;
-    let recording = read_sources(key, archive, transcripts, from_ms, until_ms)?;
+    let name = name_of(from_ms);
+    let path = jail.resolve_rel(&name)?;
+    if path.exists() {
+        return Err(PlaneError::InvalidInput(format!(
+            "{name} is there already, and a recording is never written over"
+        )));
+    }
+    let recording = read_sources(key, archive, transcripts, from_ms, until_ms, go_on)?;
     let text = recording.to_text();
-    let name = format!("leases-{from_ms:015}.jsonl");
-    create(&jail.resolve_rel(&name)?, text.as_bytes())?;
+    durable::replace(&path, text.as_bytes(), Some(0o600))?;
     Ok(JsonValue::obj(vec![
         ("recording", JsonValue::str_val(name)),
         ("digest", JsonValue::str_val(blake3_hex(text.as_bytes()))),
@@ -1678,12 +1751,21 @@ pub fn shadow_record(
 /// `shadow-compare`: replay every recording in the profile, and report.
 pub fn shadow_compare(profile: &Path) -> Result<(Verdict, JsonValue), PlaneError> {
     let jail = ProfileJail::open_existing(profile)?;
-    let entries = fs::read_dir(jail.root()).map_err(|e| io(jail.root(), &e))?;
-    let entries = entries.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
-    let mut names: Vec<String> = entries
-        .filter(|name| name.starts_with("leases-") && name.ends_with(".jsonl"))
-        .collect();
-    names.sort_unstable();
+    let _only = only_one(&jail)?;
+    let (recordings, inputs) = recordings_since(&jail, 0)?;
+    let tally = compare_here(&jail, &recordings, &|_, _| {}, &|| Ok(()))?;
+    let judgement = judge(&tally.days);
+    let report = report(&tally, &judgement, judgement.verdict, inputs);
+    Ok((judgement.verdict, report))
+}
+
+/// The recordings that start then or later, and what the report says about each.
+fn recordings_since(
+    jail: &ProfileJail,
+    start_ms: u64,
+) -> Result<(Vec<Recording>, Vec<JsonValue>), PlaneError> {
+    let mut names = names_in(jail)?;
+    names.retain(|name| start_in(name).is_some_and(|from_ms| from_ms >= start_ms));
     let (mut recordings, mut inputs) = (Vec::new(), Vec::new());
     for name in &names {
         let path = jail.resolve_rel(name)?;
@@ -1698,19 +1780,398 @@ pub fn shadow_compare(profile: &Path) -> Result<(Verdict, JsonValue), PlaneError
         ]));
         recordings.push(recording);
     }
-    let mut nth = 0;
-    let tally = compare(&recordings, || {
-        nth += 1;
-        let dir = format!("shadow-planes-{}-{nth}", std::process::id());
-        let mut planes = Planes::new(jail.resolve_rel(&dir)?)?;
-        Ok(Box::new(move |question: &Question<'_>| planes.ask(question)) as Box<Plane<'_>>)
-    })?;
-    let judgement = judge(&tally.days);
-    let report = report(&tally, &judgement, inputs);
-    Ok((judgement.verdict, report))
+    Ok((recordings, inputs))
 }
 
-fn report(tally: &Tally, judgement: &Judgement, inputs: Vec<JsonValue>) -> JsonValue {
+/// Compare with real planes in the profile. `change` sees each answer first.
+fn compare_here(
+    jail: &ProfileJail,
+    recordings: &[Recording],
+    change: &dyn Fn(&Question<'_>, &mut Answer),
+    go_on: GoOn<'_>,
+) -> Result<Tally, PlaneError> {
+    let mut nth = 0;
+    compare(recordings, || {
+        nth += 1;
+        let dir = format!("{PLANES}{}-{nth}", std::process::id());
+        let mut planes = Planes::new(jail.resolve_rel(&dir)?)?;
+        let plane = move |question: &Question<'_>| {
+            go_on()?;
+            let mut answer = planes.ask(question)?;
+            change(question, &mut answer);
+            Ok(answer)
+        };
+        Ok(Box::new(plane) as Box<Plane<'_>>)
+    })
+}
+
+// Every day on the host of the service, which has other work to do.
+
+/// What the system must hold the job to. Fixed before the first live run.
+const MOST_MEMORY: u64 = 4 << 30;
+const MOST_PROCESSORS: u64 = 2;
+/// How much of the disk its profile may take.
+pub const MOST_DISK: u64 = 2 << 30;
+const LOOK_EVERY: Duration = Duration::from_secs(10);
+/// An older start is a mistake, and would record a day for each day since then.
+const OLDEST_START_DAYS: u64 = 60;
+
+/// What a host has, or the bounds that it must stay within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Host {
+    /// The load over five minutes, in hundredths.
+    pub load: u64,
+    /// Free bytes on the disk of the profile.
+    pub free: u64,
+    /// Bytes in the profile.
+    pub own: u64,
+}
+
+impl Host {
+    fn to_json(self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("load_hundredths", int(self.load)),
+            ("free_bytes", int(self.free)),
+            ("own_bytes", int(self.own)),
+        ])
+    }
+}
+
+/// The stop rule: the bound that the host has crossed.
+fn crossed(now: Host, bound: Host) -> Option<&'static str> {
+    if now.free < bound.free {
+        Some("free_disk")
+    } else if now.load > bound.load {
+        Some("load")
+    } else if now.own > bound.own {
+        Some("own_disk")
+    } else {
+        None
+    }
+}
+
+/// Looks at the host while the job works, and ends the work at a bound.
+struct Watch<'a> {
+    look: &'a dyn Fn() -> Result<Host, PlaneError>,
+    bound: Host,
+    every: Duration,
+    last: Option<Instant>,
+    /// The worst that it has seen.
+    worst: Option<Host>,
+    stopped: Option<&'static str>,
+}
+
+impl<'a> Watch<'a> {
+    fn new(look: &'a dyn Fn() -> Result<Host, PlaneError>, bound: Host, every: Duration) -> Self {
+        Self {
+            look,
+            bound,
+            every,
+            last: None,
+            worst: None,
+            stopped: None,
+        }
+    }
+
+    fn check(&mut self) -> Result<(), PlaneError> {
+        if self.last.is_some_and(|last| last.elapsed() < self.every) {
+            return Ok(());
+        }
+        let now = (self.look)()?;
+        self.last = Some(Instant::now());
+        let worst = self.worst.get_or_insert(now);
+        *worst = Host {
+            load: worst.load.max(now.load),
+            free: worst.free.min(now.free),
+            own: worst.own.max(now.own),
+        };
+        self.stopped = crossed(now, self.bound);
+        match self.stopped {
+            None => Ok(()),
+            Some(why) => Err(PlaneError::ChangesRefused(format!(
+                "the comparison stops itself: {why}"
+            ))),
+        }
+    }
+}
+
+/// The clock: the days since `start_ms` that are over and have no recording.
+fn days_due(start_ms: u64, now_ms: u64, have: &BTreeSet<u64>) -> Result<Vec<u64>, PlaneError> {
+    let since = now_ms.saturating_sub(start_ms).saturating_sub(SETTLE_MS);
+    let over = since / DAY_MS;
+    if !start_ms.is_multiple_of(DAY_MS) || over > OLDEST_START_DAYS {
+        return Err(PlaneError::InvalidInput(format!(
+            "the start must be a midnight UTC, at most {OLDEST_START_DAYS} days ago"
+        )));
+    }
+    let days = (0..over).map(|nth| start_ms + nth * DAY_MS);
+    Ok(days.filter(|day| !have.contains(day)).collect())
+}
+
+/// Whether the comparison still finds a wrong answer: the first new lease ends a
+/// millisecond early. Nothing, if the recording has no new lease.
+fn finds_a_wrong_answer(
+    jail: &ProfileJail,
+    recording: &Recording,
+    go_on: GoOn<'_>,
+) -> Result<Option<bool>, PlaneError> {
+    // For a path that the service refused, a wrong answer can have an explanation.
+    let granted = |question: &Question<'_>| {
+        recording.rows.iter().any(|row| match &row.event {
+            Event::Grant {
+                claim, exclusive, ..
+            } => {
+                let path = plane_path(&claim.pattern, *exclusive);
+                row.at_ms == question.at_ms
+                    && row.project == question.project
+                    && claim.agent == question.agent
+                    && path.is_ok_and(|path| path == question.path)
+            }
+            _ => false,
+        })
+    };
+    let wrong = Cell::new(None);
+    let change = |question: &Question<'_>, answer: &mut Answer| {
+        // Another agent's lease in the way is no new lease. Nobody compares its end.
+        if let Answer::Held {
+            holder,
+            end_ms,
+            again: false,
+            ..
+        } = answer
+            && holder == question.agent
+            && wrong.get().is_none()
+            && question.at_ms >= recording.from_ms
+            && matches!(question.call, Call::Acquire { .. })
+            && granted(question)
+        {
+            *end_ms -= 1;
+            wrong.set(Some(question.at_ms));
+        }
+    };
+    let recordings = std::slice::from_ref(recording);
+    let tally = compare_here(jail, recordings, &change, go_on)?;
+    let found = |at_ms: u64| {
+        tally.details.iter().any(|detail| {
+            let class = detail.get("class").and_then(JsonValue::as_str);
+            let at = detail.get("at_ms").and_then(JsonValue::as_u64);
+            (class, at) == (Some("not_explained"), Some(at_ms))
+        })
+    };
+    Ok(wrong.get().map(found))
+}
+
+/// A comparison that finds nothing did not run. One that nobody could try today
+/// does not agree today.
+fn if_awake(finds: Option<bool>, verdict: Verdict) -> Verdict {
+    match (finds, verdict) {
+        (Some(false), _) => Verdict::DidNotRun,
+        (None, Verdict::Agreement) => Verdict::NotYet,
+        (_, verdict) => verdict,
+    }
+}
+
+/// Record each day that is due, and compare everything since the start.
+fn each_day(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    start_ms: u64,
+    now_ms: u64,
+    recorded: &mut Vec<JsonValue>,
+    go_on: GoOn<'_>,
+) -> Result<(Verdict, JsonValue), PlaneError> {
+    go_on()?;
+    let jail = own_profile(profile, archive, transcripts)?;
+    let _only = only_one(&jail)?;
+    let have = names_in(&jail)?;
+    let have = have.iter().filter_map(|name| start_in(name)).collect();
+    for from_ms in days_due(start_ms, now_ms, &have)? {
+        let until_ms = from_ms + DAY_MS;
+        let day = record(&jail, archive, transcripts, from_ms, until_ms, go_on)?;
+        recorded.push(day);
+    }
+    let (recordings, inputs) = recordings_since(&jail, start_ms)?;
+    let tally = compare_here(&jail, &recordings, &|_, _| {}, go_on)?;
+    let judgement = judge(&tally.days);
+    let finds = match recordings.last() {
+        Some(last) => finds_a_wrong_answer(&jail, last, go_on)?,
+        None => None,
+    };
+    let verdict = if_awake(finds, judgement.verdict);
+    let mut report = report(&tally, &judgement, verdict, inputs);
+    if let JsonValue::Object(fields) = &mut report {
+        let finds = finds.map_or(JsonValue::Null, JsonValue::Bool);
+        fields.insert("finds_a_wrong_answer".into(), finds);
+    }
+    Ok((verdict, report))
+}
+
+fn daily(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    start_ms: u64,
+    now_ms: u64,
+    watch: Watch<'_>,
+) -> Result<(Verdict, JsonValue), PlaneError> {
+    let (watch, mut recorded) = (RefCell::new(watch), Vec::new());
+    let done = {
+        let go_on = || watch.borrow_mut().check();
+        let days = &mut recorded;
+        each_day(
+            profile,
+            archive,
+            transcripts,
+            start_ms,
+            now_ms,
+            days,
+            &go_on,
+        )
+    };
+    let watch = watch.into_inner();
+    let (verdict, mut report) = match (done, watch.stopped) {
+        (Ok(done), _) => done,
+        (Err(e), None) => return Err(e),
+        (Err(_), Some(_)) => {
+            let verdict = Verdict::DidNotRun;
+            let said = JsonValue::str_val(verdict.as_str());
+            (verdict, JsonValue::obj(vec![("verdict", said)]))
+        }
+    };
+    let host = JsonValue::obj(vec![
+        ("bound", watch.bound.to_json()),
+        ("worst", watch.worst.map_or(JsonValue::Null, Host::to_json)),
+    ]);
+    if let JsonValue::Object(fields) = &mut report {
+        let stopped = watch.stopped.map_or(JsonValue::Null, JsonValue::str_val);
+        fields.insert("start_ms".into(), int(start_ms));
+        fields.insert("recorded".into(), JsonValue::Array(recorded));
+        fields.insert("host".into(), host);
+        fields.insert("stopped".into(), stopped);
+    }
+    Ok((verdict, report))
+}
+
+/// What the system holds a process to, from its files in `/proc`. Nothing, if that
+/// is more than the job may take.
+fn held_to(limits: &str, status: &str, stat: &str) -> Option<JsonValue> {
+    let after = |text: &str, name: &str| {
+        let mut lines = text.lines();
+        lines.find_map(|line| Some(line.strip_prefix(name)?.trim().to_owned()))
+    };
+    let memory = after(limits, "Max address space")?;
+    let memory: u64 = memory.split_whitespace().next()?.parse().ok()?;
+    let count = |part: &str| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
+        Some(last.checked_sub(first)? + 1)
+    };
+    let processors = after(status, "Cpus_allowed_list:")?;
+    let processors: u64 = processors.split(',').map(count).sum::<Option<u64>>()?;
+    // The name of the program comes first, in parentheses, and can have any text.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let nice: i64 = fields.split_whitespace().nth(16)?.parse().ok()?;
+    let held = memory <= MOST_MEMORY && processors <= MOST_PROCESSORS && nice == 19;
+    held.then(|| {
+        JsonValue::obj(vec![
+            ("memory_bytes", int(memory)),
+            ("processors", int(processors)),
+            ("nice", JsonValue::Int(nice)),
+        ])
+    })
+}
+
+/// The second of the three loads, in hundredths.
+fn load_in(text: &str) -> Option<u64> {
+    let numbers = text.split_whitespace();
+    let mut loads = numbers.filter_map(|word| word.parse::<f64>().ok());
+    Some((loads.nth(1)? * 100.0).round() as u64)
+}
+
+/// The free bytes in what `df -Pk` says. The names around the numbers can have
+/// spaces, so it is the number before the one with the percent sign.
+fn free_in(text: &str) -> Option<u64> {
+    let words: Vec<&str> = text.lines().last()?.split_whitespace().collect();
+    let used = words.iter().position(|word| word.ends_with('%'))?;
+    let free: u64 = words.get(used.checked_sub(1)?)?.parse().ok()?;
+    free.checked_mul(1024)
+}
+
+fn bytes_below(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let bytes = entries.map(|entry| match fs::symlink_metadata(entry.path()) {
+        Ok(meta) if meta.is_dir() => bytes_below(&entry.path()),
+        Ok(meta) => meta.len(),
+        Err(_) => 0, // It has gone meanwhile.
+    });
+    bytes.sum()
+}
+
+fn host_of(profile: &Path) -> Result<Host, PlaneError> {
+    let said = |program: &str, args: &[&OsStr]| {
+        let mut command = Command::new(program);
+        let run = command.args(args).env("LC_ALL", "C").output().ok()?;
+        let text = String::from_utf8_lossy(&run.stdout).into_owned();
+        run.status.success().then_some(text)
+    };
+    let profile = std::path::absolute(profile).map_err(|e| io(profile, &e))?;
+    let there = profile.ancestors().find(|dir| dir.exists());
+    let there = there.unwrap_or(Path::new("/")).as_os_str();
+    let load = fs::read_to_string("/proc/loadavg").ok();
+    let sysctl = || said("/usr/sbin/sysctl", &["-n".as_ref(), "vm.loadavg".as_ref()]);
+    let load = load.or_else(sysctl).as_deref().and_then(load_in);
+    let free = said("/bin/df", &["-Pk".as_ref(), there]);
+    let free = free.as_deref().and_then(free_in);
+    match (load, free) {
+        (Some(load), Some(free)) => Ok(Host {
+            load,
+            free,
+            own: bytes_below(&profile),
+        }),
+        _ => Err(PlaneError::Io(
+            "this host does not say its load or its free disk".into(),
+        )),
+    }
+}
+
+/// `shadow-daily`: one job for each day beside the live service. On a private copy
+/// nothing has to hold it to its limits, and the report says so.
+pub fn shadow_daily(
+    profile: &Path,
+    archive: &Path,
+    transcripts: &[PathBuf],
+    start_ms: u64,
+    bound: Host,
+    private_copy: bool,
+) -> Result<(Verdict, JsonValue), PlaneError> {
+    let own = |name: &str| fs::read_to_string(format!("/proc/self/{name}")).unwrap_or_default();
+    let held = held_to(&own("limits"), &own("status"), &own("stat"));
+    if held.is_none() && !private_copy {
+        return Err(PlaneError::InvalidInput(
+            "nothing holds this process to 2 processors, 4 GiB of address space and the lowest \
+             priority. Start it with `nice -n 39 ionice -c 3 taskset -c 0,1 sh -c 'ulimit -v \
+             4194304 && exec hosted-plane shadow-daily ...'`. For a private copy of the archive, \
+             use `--limits off`"
+                .into(),
+        ));
+    }
+    let look = || host_of(profile);
+    let watch = Watch::new(&look, bound, LOOK_EVERY);
+    let (verdict, mut report) = daily(profile, archive, transcripts, start_ms, now_ms(), watch)?;
+    if let JsonValue::Object(fields) = &mut report {
+        let held = held.filter(|_| !private_copy);
+        fields.insert("process".into(), held.unwrap_or(JsonValue::Null));
+    }
+    Ok((verdict, report))
+}
+
+fn report(
+    tally: &Tally,
+    judgement: &Judgement,
+    verdict: Verdict,
+    inputs: Vec<JsonValue>,
+) -> JsonValue {
     let days = tally.days.iter().enumerate().map(|(at, day)| {
         JsonValue::obj(vec![
             ("day", int(at as u64 + 1)),
@@ -1738,7 +2199,7 @@ fn report(tally: &Tally, judgement: &Judgement, inputs: Vec<JsonValue>) -> JsonV
         ("format", JsonValue::str_val("fos-shadow-report-1")),
         ("function", JsonValue::str_val("leases")),
         ("embedding", JsonValue::str_val("Hosted")),
-        ("verdict", JsonValue::str_val(judgement.verdict.as_str())),
+        ("verdict", JsonValue::str_val(verdict.as_str())),
         ("operations", int(judgement.operations)),
         ("disagreed", int(judgement.disagreed)),
         ("days_counted", int(judgement.days_counted as u64)),
@@ -2182,5 +2643,278 @@ mod tests {
 
         let free = || Ok(Box::new(|_: &Question<'_>| Ok(Answer::Free)) as Box<Plane<'_>>);
         assert!(compare(&[whole, end], free).is_err(), "they overlap");
+    }
+
+    /// 2024-10-04, midnight UTC.
+    const START: u64 = 20_000 * DAY_MS;
+    const ROOM: Host = Host {
+        load: 100,
+        free: 2 << 30,
+        own: 0,
+    };
+    const BOUND: Host = Host {
+        load: 5100,
+        free: 1 << 30,
+        own: 1 << 30,
+    };
+
+    /// An archive with one reservation on each of the three days from `START`.
+    fn archive(root: &Path) -> PathBuf {
+        let dir = root.join("mail/projects/p/file_reservations");
+        fs::create_dir_all(&dir).unwrap();
+        for id in 1..=3 {
+            let day = format!("2024-10-0{}T0", id + 3);
+            let row = JsonValue::obj(vec![
+                ("id", JsonValue::Int(id)),
+                ("project", JsonValue::str_val("p")),
+                ("agent", JsonValue::str_val(format!("a{id}"))),
+                ("path_pattern", JsonValue::str_val(format!("src/{id}"))),
+                ("exclusive", JsonValue::Bool(true)),
+                ("created_ts", JsonValue::str_val(format!("{day}1:00:00Z"))),
+                ("expires_ts", JsonValue::str_val(format!("{day}2:00:00Z"))),
+            ]);
+            let path = dir.join(format!("id-{id}.json"));
+            fs::write(path, row.to_canonical_string()).unwrap();
+        }
+        root.join("mail")
+    }
+
+    /// The parts of a report that do not depend on the key of the profile.
+    fn found(report: &JsonValue) -> Vec<Option<&JsonValue>> {
+        let keys = ["operations", "disagreed", "days", "compared", "apart"];
+        keys.map(|key| report.get(key)).to_vec()
+    }
+
+    fn days_in(report: &JsonValue) -> usize {
+        let recorded = report.get("recorded").and_then(JsonValue::as_array);
+        recorded.unwrap().len()
+    }
+
+    /// Ten minutes after its end a day is recorded, by the next job that runs, and
+    /// never again.
+    #[test]
+    fn fos_lfrzt_2_each_day_that_is_over_is_recorded_once() {
+        let (root, _) = profile("shadow-daily");
+        let (mail, own) = (archive(&root), root.join("profile"));
+        let look = || -> Result<Host, PlaneError> { Ok(ROOM) };
+        let run = |now_ms| {
+            let watch = Watch::new(&look, BOUND, Duration::ZERO);
+            daily(&own, &mail, &[], START, now_ms, watch).unwrap()
+        };
+        let end = |day: u64| START + day * DAY_MS + SETTLE_MS;
+        let number = |report: &JsonValue, key| report.get(key).and_then(JsonValue::as_u64);
+        for (now_ms, new, days, verdict) in [
+            (end(1) - 1, 0, 0, Verdict::DidNotRun),
+            (end(1), 1, 1, Verdict::NotYet),
+            (end(1), 0, 1, Verdict::NotYet),
+            // No job ran on the second day.
+            (end(3), 2, 3, Verdict::NotYet),
+            (end(4) - 1, 0, 3, Verdict::NotYet),
+        ] {
+            let (said, report) = run(now_ms);
+            assert_eq!((said, days_in(&report)), (verdict, new), "{report:?}");
+            assert_eq!(number(&report, "days_counted"), Some(days));
+            assert_eq!(number(&report, "operations"), Some(days));
+            assert_eq!(number(&report, "disagreed"), Some(0));
+            let finds = report.get("finds_a_wrong_answer").unwrap().as_bool();
+            assert_eq!(finds, (days > 0).then_some(true));
+        }
+
+        let none = BTreeSet::new();
+        assert!(days_due(START + 1, end(3), &none).is_err());
+        assert_eq!(days_due(START, end(60), &none).unwrap().len(), 60);
+        assert!(days_due(START, end(61), &none).is_err());
+        assert!(days_due(START, START - 1, &none).unwrap().is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Wherever it stops, the next job goes on, and the comparison is the same.
+    #[test]
+    fn fos_lfrzt_2_it_stops_itself_and_loses_no_day() {
+        for (now, why) in [
+            (BOUND, None),
+            (
+                Host {
+                    load: 5101,
+                    ..BOUND
+                },
+                Some("load"),
+            ),
+            (
+                Host {
+                    free: BOUND.free - 1,
+                    ..BOUND
+                },
+                Some("free_disk"),
+            ),
+            (
+                Host {
+                    own: BOUND.own + 1,
+                    ..BOUND
+                },
+                Some("own_disk"),
+            ),
+        ] {
+            assert_eq!(crossed(now, BOUND), why);
+        }
+
+        let (root, _) = profile("shadow-stops");
+        let (mail, looks) = (archive(&root), Cell::new(0));
+        let run = |own: &str, stop_at: u32| {
+            looks.set(0);
+            let look = || -> Result<Host, PlaneError> {
+                looks.set(looks.get() + 1);
+                let load = if looks.get() == stop_at { 5101 } else { 100 };
+                Ok(Host { load, ..ROOM })
+            };
+            let watch = Watch::new(&look, BOUND, Duration::ZERO);
+            let now_ms = START + 3 * DAY_MS + SETTLE_MS;
+            daily(&root.join(own), &mail, &[], START, now_ms, watch).unwrap()
+        };
+        let (_, whole) = run("whole", 0);
+        let all = looks.get();
+        assert!(all > 15 && whole.get("stopped") == Some(&JsonValue::Null));
+        for stop_at in [1, 2, all / 4, all / 2, all - 1, all] {
+            let own = format!("stopped-{stop_at}");
+            let (verdict, report) = run(&own, stop_at);
+            let why = report.get("stopped").and_then(JsonValue::as_str);
+            assert_eq!((verdict, why), (Verdict::DidNotRun, Some("load")));
+            let worst = report.get("host").and_then(|host| host.get("worst"));
+            assert_eq!(worst, Some(&Host { load: 5101, ..ROOM }.to_json()));
+            assert_eq!(looks.get(), stop_at, "it went on after the bound");
+
+            let (_, after) = run(&own, 0);
+            assert_eq!(found(&after), found(&whole), "stopped at look {stop_at}");
+            assert_eq!(days_in(&report) + days_in(&after), 3);
+        }
+
+        // What the host does not say stops it too, and creates nothing.
+        let look = || -> Result<Host, PlaneError> { Err(PlaneError::Io("silent".into())) };
+        let watch = Watch::new(&look, BOUND, Duration::ZERO);
+        let silent = root.join("silent");
+        assert!(daily(&silent, &mail, &[], START, START + 2 * DAY_MS, watch).is_err());
+        assert!(!silent.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fos_lfrzt_2_a_comparison_that_sees_nothing_is_no_agreement() {
+        use Verdict::{Agreement, DidNotRun, NotYet};
+        for (finds, verdict, said) in [
+            (Some(true), Agreement, Agreement),
+            (Some(true), NotYet, NotYet),
+            (Some(false), Agreement, DidNotRun),
+            (Some(false), NotYet, DidNotRun),
+            (None, Agreement, NotYet),
+            (None, DidNotRun, DidNotRun),
+        ] {
+            assert_eq!(if_awake(finds, verdict), said);
+        }
+
+        let (root, jail) = profile("shadow-awake");
+        let recording = service(5, 60);
+        let mut quiet = recording.clone();
+        quiet.rows.clear();
+        let finds =
+            |recording: &Recording| finds_a_wrong_answer(&jail, recording, &|| Ok(())).unwrap();
+        assert_eq!((finds(&recording), finds(&quiet)), (Some(true), None));
+
+        // The plane cannot have the lease in the way of the refused path, so that
+        // path is free there. Only the last row can show a wrong answer.
+        let claim = |agent: &str, pattern: &str| Claim {
+            agent: agent.into(),
+            pattern: pattern.into(),
+        };
+        let grant = |id, claim| Event::Grant {
+            id,
+            claim,
+            exclusive: true,
+            end_ms: START + DAY_MS / 24,
+        };
+        let refusal = Event::Refusal {
+            claim: claim("bob", "src/a.rs"),
+            exclusive: true,
+            ttl_ms: 60_000,
+            holders: vec![claim("ann", "src/?.rs")],
+        };
+        let events = [
+            grant(1, claim("ann", "src/?.rs")),
+            refusal,
+            grant(2, claim("bob", "docs")),
+        ];
+        let row = |(at, event)| Row {
+            at_ms: START + at,
+            project: "project".into(),
+            event,
+        };
+        let mut refused = Recording {
+            from_ms: START,
+            until_ms: START + DAY_MS,
+            rows: (1..).zip(events).map(row).collect(),
+            coverage: BTreeMap::new(),
+        };
+        assert_eq!(finds(&refused), Some(true));
+        refused.rows.pop();
+        assert_eq!(finds(&refused), None);
+
+        // The day begins with a file below a directory that another agent holds already. The
+        // service grants it, the plane does not and names that agent.
+        let mut below = refused.clone();
+        let events = [
+            grant(1, claim("ann", "src")),
+            grant(2, claim("bob", "src/a.rs")),
+            grant(3, claim("bob", "docs")),
+        ];
+        below.rows = (1..).zip(events).map(row).collect();
+        below.from_ms = START + 2;
+        assert_eq!(finds(&below), Some(true));
+
+        // Two at once would remove each other's planes.
+        let first = only_one(&jail).unwrap();
+        assert!(matches!(only_one(&jail), Err(PlaneError::ProfileBusy(_))));
+        drop(first);
+        let left = jail.resolve_rel(&format!("{PLANES}1-1")).unwrap();
+        fs::create_dir(&left).unwrap();
+        drop(only_one(&jail).unwrap());
+        assert!(!left.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fos_lfrzt_2_the_host_is_read_as_it_says() {
+        assert_eq!(load_in("0.52 12.345 0.59 1/389 12345\n"), Some(1235));
+        assert_eq!(load_in("{ 100.99 98.70 60.12 }\n"), Some(9870));
+        assert_eq!(load_in("0.52"), None);
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                  map auto home 1000 400 600 40% /a b\n";
+        assert_eq!(free_in(df), Some(600 * 1024));
+        assert_eq!(free_in("df: no such file"), None);
+        let here = host_of(Path::new("/not/there/yet")).unwrap();
+        assert!(here.free > 0 && here.own == 0);
+
+        let limits = |memory: &str| {
+            format!(
+                "Limit   Soft   Hard   Units\nMax address space   {memory}   {memory}   bytes\n"
+            )
+        };
+        let status =
+            |cpus: &str| format!("Name:\tx\nCpus_allowed:\t3\nCpus_allowed_list:\t{cpus}\n");
+        let stat = |nice: i64| {
+            format!("7 (a) b) S 1 7 7 0 -1 4194304 1 0 0 0 5 6 0 0 39 {nice} 1 0 99 1000 10")
+        };
+        let held = |memory, cpus, nice| held_to(&limits(memory), &status(cpus), &stat(nice));
+        let most = held("4294967296", "3,62", 19).unwrap();
+        assert_eq!(most.get("processors").and_then(JsonValue::as_u64), Some(2));
+        assert!(held("4294967296", "62-63", 19).is_some());
+        for (memory, cpus, nice) in [
+            ("4294967297", "0", 19),
+            ("unlimited", "0", 19),
+            ("4294967296", "0-2", 19),
+            ("4294967296", "0,2-3", 19),
+            ("4294967296", "0", 18),
+        ] {
+            assert!(held(memory, cpus, nice).is_none(), "{memory} {cpus} {nice}");
+        }
+        assert!(held_to("", "", "").is_none());
     }
 }

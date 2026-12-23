@@ -2,7 +2,7 @@
 
 ## Scope
 
-* **Work item:** `HST.04` (`fos-lfrzt`: `fos-u8ad`, `fos-koil`, `fos-074o`, `fos-lfrzt.1`)
+* **Work item:** `HST.04` (`fos-lfrzt`: `fos-u8ad`, `fos-koil`, `fos-074o`, `fos-lfrzt.1`, `fos-lfrzt.2`)
 * **Decision:** `DEC-27` (hosted plane runs beside existing swarm tools without stopping, restarting, or modifying live services or data stores; cut-over of each function is an explicit owner decision)
 * **First gate:** `G1`
 * **Plan references:** [§31.6 The hosted embedding](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#316-the-hosted-embedding), [§23.7 Mail and leases](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md#237-mail-and-leases)
@@ -56,6 +56,24 @@ Agreement also needs 14 days. A day with a gap or without an operation does not 
 
 `shadow-compare` ends with 0 for agreement, 1 if something disagreed, and 2 if it is not enough yet or did not run.
 
+## A comparison every day
+
+`shadow-daily` is one job for each day on the host of the service (`fos-lfrzt.2`). It starts, works and ends. Nothing keeps running between two jobs, and nothing of the service is asked, only its files are read.
+
+**The clock.** The run has a start, a midnight UTC that does not change. A day is due ten minutes after its end if it has no recording yet. The job records every day that is due, oldest first, so after an outage of the job the next one catches up from the archive. Then it compares all recordings from the start on. A day in which the service did nothing does not count. After a repair in the plane the run gets a new start, and recordings from before it are left alone. A start more than 60 days ago is refused, because it is a mistake.
+
+**The stop rule.** The job looks at the host before it begins, and then every ten seconds while it reads and compares. It stops itself if the load over five minutes is above `--max-load`, if the disk of its profile has less than `--min-free-gib` free, or if the profile has more than 2 GiB. What it cannot read about the host also stops it. A recording appears whole or not at all, so the next job goes on with the day that was not finished. The report has the bounds, the worst that the job saw, and in `stopped` the bound that it crossed.
+
+**What the system holds it to.** The job does not measure what it takes. It refuses to start unless the system keeps it at two processors, 4 GiB of address space and the lowest priority, which it reads from `/proc/self`:
+
+`nice -n 39 ionice -c 3 taskset -c 0,1 sh -c 'ulimit -v 4194304 && exec hosted-plane shadow-daily …'`
+
+`nice` adds to the priority that it was started with, from -20 on, and stops at 19. The job cannot see the priority for the disk, so it does not claim it. `--limits off` is for a private copy of the archive. The report then has no limits in `process`, and such a run is no evidence about a live host.
+
+**Still awake.** After the comparison the job replays its last day once more into planes of its own, and lets one of them give one wrong answer: the first new lease ends a millisecond early. `finds_a_wrong_answer` says whether that was found. If it was not, the verdict is `did_not_run`, whatever the comparison said. Without a new lease on that day it is null, and there is no agreement on that day.
+
+One command at a time works in a profile. The planes that a killed one left behind are removed by the next.
+
 ## Invariants
 
 * **FOS-INV-15:** Imported records enter Witness deterministically and rebuild identically into Atlas without modifying external sources (`fos-u8ad`).
@@ -70,11 +88,11 @@ Agreement also needs 14 days. A day with a gap or without an operation does not 
 * **Gap in the two weeks (`fos-koil`):** The day is in `days_left_out` with the length of its gap, and one more day is needed. Without any operation the verdict is `did_not_run`.
 * **Disagreement:** More operations are needed to rule the limit out. The rule never forgets one.
 * **Damaged or overlapping recording:** The comparison refuses it.
-* **Profile inside a source:** `shadow-record` refuses it before it creates anything. It opens sources for reading only. The end-to-end script gives it sources that nobody may write, and compares bytes, times and modes afterwards.
+* **Profile inside a source:** `shadow-record` and `shadow-daily` refuse it before they create anything. They open sources for reading only. The end-to-end script gives it sources that nobody may write, and compares bytes, times and modes afterwards.
 
 ## Nerve interface
 
-* **Callers:** `hosted-plane hst04`, `hosted-plane shadow-record`, `hosted-plane shadow-compare`, `scripts/test_hst04_e2e.py`, and swarm migration operators.
+* **Callers:** `hosted-plane hst04`, `hosted-plane shadow-record`, `hosted-plane shadow-compare`, `hosted-plane shadow-daily`, `scripts/test_hst04_e2e.py`, and swarm migration operators.
 * **Compatibility aliases (§23.7):** `macro_start_session`/`register_agent`/`ensure_project` -> `session.start`; `send_message`/`reply_message` -> `mail.send`/`mail.reply`; `fetch_inbox`/`fetch_inbox_events` -> `mail.inbox`/`mail.events`; `acknowledge_message`/`mark_message_read` -> `mail.ack`/`mail.mark_read`; `file_reservation_paths`/`renew_file_reservations`/`release_file_reservations`/`force_release_file_reservation`/`check_file_reservation_conflicts` -> `lease.acquire`/`lease.renew`/`lease.release`/`lease.revoke`/`lease.check`; `acquire_build_slot`/`renew_build_slot`/`release_build_slot` -> `slot.acquire`/`slot.renew`/`slot.release`; `search_messages`/`whois` -> `mail.search`/`agent.show`.
 
 ## Lab scenarios
@@ -84,7 +102,8 @@ Agreement also needs 14 days. A day with a gap or without an operation does not 
   1. `fos-u8ad`: replay one read-only mail archive + session transcript fixture twice; verify source bytes/BLAKE3 digests are preserved, stable identities are identical, and second pass imports `0` duplicates while leaving Atlas `cut_digest` unchanged.
   2. `fos-koil`: 14 full days agree. A gap on day 7, too few operations, or a disagreement withhold it.
   3. `fos-lfrzt.1`: a model of the old service, which shares no code with the comparator, leaves an archive and transcripts in the forms of both programs. The plane agrees with them. A missed conflict, an early end and a lost release that are put into a plane are found, and so is a changed recording. A simulation at exactly the limit, looked at daily, ends in agreement in at most 5% of runs; the usual 95% bound does not pass the same test.
-  4. `fos-074o`: two clean-fixture E2E attempts verify determinism, redacted diagnostics, clean teardown, and rejection of seeded negative controls.
+  4. `fos-lfrzt.2`: three days of the model, with a midnight in the middle of its work. The job records each day once, stops at every bound, is killed in the middle and goes on, and ends with the same comparison each time. On Linux it starts with the limits and not without them.
+  5. `fos-074o`: two clean-fixture E2E attempts verify determinism, redacted diagnostics, clean teardown, and rejection of seeded negative controls.
 
 ## Open questions
 

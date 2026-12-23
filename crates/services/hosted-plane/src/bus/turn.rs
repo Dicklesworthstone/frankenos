@@ -945,6 +945,24 @@ mod tests {
             assert_eq!(replies.each_ref().map(code), expected, "{replies:?}");
             assert_eq!(plane.seen(), (0, before + 1), "{branch}");
         }
+        // Two branches with two names. The copy for the second one waits for the first.
+        let still = plane.store.lock().unwrap();
+        thread::scope(|scope| {
+            let forks = ["left", "right"].map(|branch| {
+                let plane = &plane;
+                scope.spawn(move || plane.fork("ann", branch, JsonValue::Null))
+            });
+            until("a copy", || copies(&plane.root) == 1);
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(10));
+                assert_eq!(copies(&plane.root), 1, "copies at the same time");
+            }
+            drop(still);
+            for fork in forks {
+                let reply = fork.join().unwrap();
+                assert_eq!(code(&reply), "ok", "{reply:?}");
+            }
+        });
         plane.remove();
     }
 

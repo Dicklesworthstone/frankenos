@@ -18,12 +18,13 @@ use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
 use hosted_plane::reply::{self, Class};
 use hosted_plane::secrets::run_sec05_integrated;
-use hosted_plane::shadow::{Verdict, shadow_compare, shadow_record};
+use hosted_plane::shadow::{Host, MOST_DISK, Verdict, shadow_compare, shadow_daily, shadow_record};
 use hosted_plane::witness::{
     DEFAULT_HOSTED_STREAM_ID, PlaneError, ProfileJail, bench_hosted_witness_sync,
 };
 use hosted_plane::workflow::{WorkflowError, workspace_init};
 use hosted_plane::{run_hst02_integrated, run_hst02_negative_control, schema_name};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -38,12 +39,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|mcp-stdio|shadow-record|shadow-compare> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|mcp-stdio|shadow-record|shadow-compare|shadow-daily> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
     match cmd.as_str() {
-        "shadow-record" | "shadow-compare" => shadow(cmd, rest),
+        "shadow-record" | "shadow-compare" | "shadow-daily" => shadow(cmd, rest),
         "mcp-stdio" => {
             if rest.len() != 2 || rest[0] != "--profile" {
                 eprintln!("usage: hosted-plane mcp-stdio --profile <running workspace profile>");
@@ -596,38 +597,71 @@ fn main() -> ExitCode {
 /// not enough yet or did not run.
 fn shadow(cmd: &str, rest: &[String]) -> ExitCode {
     let (mut profile, mut archive, mut transcripts) = (None, None, Vec::new());
-    let (mut from, mut until) = (None, None);
+    let (mut numbers, mut private_copy) = (BTreeMap::new(), false);
     let (pairs, odd) = rest.as_chunks();
     let mut known = odd.is_empty();
     for [flag, value] in pairs {
         let path = PathBuf::from(value);
-        match flag.as_str() {
-            "--profile" => profile = Some(path),
-            "--archive" => archive = Some(path),
-            "--transcripts" => transcripts.push(path),
-            "--from" => from = value.parse().ok(),
-            "--until" => until = value.parse().ok(),
+        match (flag.as_str(), value.parse::<u64>()) {
+            ("--profile", _) => profile = Some(path),
+            ("--archive", _) => archive = Some(path),
+            ("--transcripts", _) => transcripts.push(path),
+            ("--limits", _) if value == "off" => private_copy = true,
+            (
+                flag @ ("--from" | "--until" | "--start" | "--max-load" | "--min-free-gib"),
+                Ok(number),
+            ) => {
+                numbers.insert(flag, number);
+            }
             _ => known = false,
         }
     }
-    let result = match (cmd, profile, archive, from, until) {
-        ("shadow-record", Some(profile), Some(archive), Some(from), Some(until)) if known => {
+    let judged = |(verdict, report): (Verdict, JsonValue)| {
+        let disagreed = report.get("disagreed").and_then(JsonValue::as_u64);
+        let code = match verdict {
+            Verdict::Agreement => 0,
+            Verdict::NotYet if disagreed > Some(0) => 1,
+            Verdict::NotYet | Verdict::DidNotRun => 2,
+        };
+        (code, report)
+    };
+    // In the order of the names of the flags.
+    let numbers: Vec<(&str, u64)> = numbers.into_iter().collect();
+    let result = match (cmd, profile, archive, numbers.as_slice()) {
+        (
+            "shadow-record",
+            Some(profile),
+            Some(archive),
+            &[("--from", from), ("--until", until)],
+        ) if known && !private_copy => {
             shadow_record(&profile, &archive, &transcripts, from, until).map(|done| (0, done))
         }
-        ("shadow-compare", Some(profile), None, None, None) if known && transcripts.is_empty() => {
-            shadow_compare(&profile).map(|(verdict, report)| {
-                let disagreed = report.get("disagreed").and_then(JsonValue::as_u64);
-                let code = match verdict {
-                    Verdict::Agreement => 0,
-                    Verdict::NotYet if disagreed > Some(0) => 1,
-                    Verdict::NotYet | Verdict::DidNotRun => 2,
-                };
-                (code, report)
-            })
+        ("shadow-compare", Some(profile), None, [])
+            if known && !private_copy && transcripts.is_empty() =>
+        {
+            shadow_compare(&profile).map(judged)
+        }
+        (
+            "shadow-daily",
+            Some(profile),
+            Some(archive),
+            &[
+                ("--max-load", load),
+                ("--min-free-gib", free),
+                ("--start", start),
+            ],
+        ) if known => {
+            let bound = Host {
+                load: load.saturating_mul(100),
+                free: free.saturating_mul(1 << 30),
+                own: MOST_DISK,
+            };
+            let done = shadow_daily(&profile, &archive, &transcripts, start, bound, private_copy);
+            done.map(judged)
         }
         _ => {
             eprintln!(
-                "usage: hosted-plane shadow-record --profile <dir> --archive <mail archive> [--transcripts <dir>]... --from <ms> --until <ms>\n       hosted-plane shadow-compare --profile <dir>"
+                "usage: hosted-plane shadow-record --profile <dir> --archive <mail archive> [--transcripts <dir>]... --from <ms> --until <ms>\n       hosted-plane shadow-compare --profile <dir>\n       hosted-plane shadow-daily --profile <dir> --archive <mail archive> [--transcripts <dir>]... --start <ms of a midnight UTC> --max-load <n> --min-free-gib <n> [--limits off]"
             );
             return ExitCode::from(2);
         }
