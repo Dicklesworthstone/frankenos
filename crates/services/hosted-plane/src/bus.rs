@@ -243,6 +243,7 @@ pub struct HostedState {
     witness: HostedWitness,
     depot: Depot,
     atlas: HostedAtlas,
+    workspace: Option<WorkspaceProjection>,
     next_session_seq: u64,
     next_mail_seq: u64,
     /// Private bodies stored outside Witness/Atlas diagnostics so unprivileged replay
@@ -326,6 +327,7 @@ impl HostedState {
             cut.recorded = record_cut(&mut witness, cut).is_ok();
         }
         let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
+        let workspace = WorkspaceProjection::replay(witness.records()).ok();
         let approvals = ApprovalBroker::from_records(witness.records())?;
         let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
             .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
@@ -361,6 +363,7 @@ impl HostedState {
             witness,
             depot,
             atlas,
+            workspace,
             next_session_seq: 1,
             next_mail_seq: 1,
             protected_bodies: BTreeMap::new(),
@@ -469,6 +472,11 @@ impl HostedState {
         for rec in new(self.recorded.applied_seq) {
             self.recorded.apply(rec)?;
         }
+        if let Some(ws) = &mut self.workspace
+            && ws.catch_up(self.witness.records()).is_err()
+        {
+            self.workspace = None;
+        }
         Ok(())
     }
 
@@ -481,6 +489,7 @@ impl HostedState {
         let config = config_from(witness.records())?;
         let recorded = Recorded::from_records(witness.records())?;
         self.atlas = HostedAtlas::rebuild_from_records(witness.records())?;
+        self.workspace = WorkspaceProjection::replay(witness.records()).ok();
         (self.approvals, self.config, self.recorded) = (approvals, config, recorded);
         self.audit = AuditWitness::from_records(witness.records());
         self.witness = witness;
@@ -1721,9 +1730,15 @@ impl HostedState {
                                 });
                             let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
                             let lease_ok = target_path.is_some_and(|path| {
-                                WorkspaceProjection::replay(self.witness.records()).is_ok_and(
-                                    |proj| proj.active_leases.is_holder(principal, path, now),
-                                )
+                                if let Some(proj) = self.workspace.as_ref()
+                                    && proj.matches_prefix(self.witness.records())
+                                {
+                                    proj.active_leases.is_holder(principal, path, now)
+                                } else {
+                                    WorkspaceProjection::replay(self.witness.records()).is_ok_and(
+                                        |proj| proj.active_leases.is_holder(principal, path, now),
+                                    )
+                                }
                             });
                             if !lease_ok {
                                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -1965,8 +1980,13 @@ impl HostedState {
                 let prof_root = self.jail.root().to_path_buf();
                 let ready = self.prepare_depot_change();
                 let refused = ready.and_then(|()| self.record_cuts()).err();
-                let (log, depot, view) = (&mut self.witness, &mut self.depot, &mut self.atlas);
-                let live = LiveStores::lend(log, depot, view, refused.clone());
+                let (log, depot, view, ws_proj) = (
+                    &mut self.witness,
+                    &mut self.depot,
+                    &mut self.atlas,
+                    &mut self.workspace,
+                );
+                let live = LiveStores::lend(log, depot, view, ws_proj, refused.clone());
                 let profile = WorkspaceProfile {
                     root: &prof_root,
                     vault: Some(&self.vault),
@@ -2257,9 +2277,13 @@ impl HostedState {
                             Ok(spent) => spent,
                             Err(refusal) => return refusal,
                         };
-                        let (log, depot, view) =
-                            (&mut self.witness, &mut self.depot, &mut self.atlas);
-                        let live = LiveStores::lend(log, depot, view, refused);
+                        let (log, depot, view, ws_proj) = (
+                            &mut self.witness,
+                            &mut self.depot,
+                            &mut self.atlas,
+                            &mut self.workspace,
+                        );
+                        let live = LiveStores::lend(log, depot, view, ws_proj, refused);
                         let profile = WorkspaceProfile {
                             root: &prof_root,
                             vault: Some(&self.vault),
@@ -10301,7 +10325,7 @@ mod settle_tests {
     use crate::atlas::WHOLE_VIEWS;
     use crate::doctor::{CheckStatus, diagnose_profile_readonly};
     use crate::witness::DiskStep::{Cut, Sync, View, Write};
-    use crate::witness::settle_tests::{add, fail, profile};
+    use crate::witness::settle_tests::{WHOLE_READS, add, fail, profile, work_counts};
     use crate::workflow::{workspace_init, workspace_lease_list};
 
     const PINS: &str = "depot/pin_wal.log";
@@ -10540,6 +10564,170 @@ mod settle_tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Exact work-byte counters (`fos-zckc7.13` criteria #1–#3):
+    /// 1. Bytes encoded, hashed, and written for one `lease.acquire` stay
+    ///    constant between 100 and 5,000 operations in the log.
+    /// 2. Opening a log grows linearly O(N) with length, not O(N^2).
+    /// 3. `cut_digest` after the probe agrees with a fresh rebuild from disk.
+    #[test]
+    fn fos_zckc7_13_lease_acquire_work_bytes_constant_and_open_linear() {
+        let write_lease_log = |jail: &ProfileJail, ops: u64| {
+            let mut prev_hash = crate::witness::GENESIS_HASH.to_string();
+            let mut seq = 0_u64;
+            let mut buf = String::with_capacity(ops as usize * 768);
+            let mut push_rec = |op_id: &str, kind: WitnessKind, payload: JsonValue| {
+                seq += 1;
+                let record_hash =
+                    WitnessRecord::compute_hash(seq, &prev_hash, op_id, "seed", kind, &payload);
+                let rec = WitnessRecord {
+                    seq,
+                    prev_hash: prev_hash.clone(),
+                    op_id: op_id.to_string(),
+                    principal: "seed".to_string(),
+                    kind,
+                    payload,
+                    record_hash: record_hash.clone(),
+                };
+                buf.push_str(&rec.to_json().to_canonical_string());
+                buf.push('\n');
+                prev_hash = record_hash;
+            };
+            for i in 0..ops {
+                let op_id = format!("op-{i:04}");
+                let path = format!("p-{i:04}");
+                let lease_num = i + 1;
+                let lease_id = format!("lease-{lease_num}");
+                push_rec(
+                    &op_id,
+                    WitnessKind::OpIntent,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("lease.acquire")),
+                        ("path", JsonValue::str_val(&path)),
+                    ]),
+                );
+                push_rec(
+                    &op_id,
+                    WitnessKind::LeaseAcquire,
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val(&path)),
+                        ("lease_id", JsonValue::str_val(&lease_id)),
+                        ("fence_token", JsonValue::Int(lease_num as i64)),
+                        ("expires_at_ms", JsonValue::Int(2_800_000)),
+                    ]),
+                );
+                push_rec(
+                    &op_id,
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("lease.acquire")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![
+                                ("path", JsonValue::str_val(&path)),
+                                ("lease_id", JsonValue::str_val(&lease_id)),
+                                ("fence_token", JsonValue::Int(lease_num as i64)),
+                                ("expires_at_ms", JsonValue::Int(2_800_000)),
+                            ]),
+                        ),
+                    ]),
+                );
+            }
+            fs::write(jail.resolve_rel(WITNESS_FILE).unwrap(), buf.as_bytes()).unwrap();
+        };
+
+        let measure = |name: &str, ops: u64| {
+            let (root, jail) = profile(name);
+            write_lease_log(&jail, ops);
+
+            let views_before = WHOLE_VIEWS.get();
+            let reads_before = WHOLE_READS.get();
+            let work_before = work_counts();
+            let mut state = HostedState::open(jail.clone()).unwrap();
+            let open_work = work_counts().delta(work_before);
+            assert_eq!(WHOLE_VIEWS.get() - views_before, 1, "open {ops}");
+            assert_eq!(WHOLE_READS.get() - reads_before, 1, "open {ops}");
+            assert_eq!(open_work.workspace_replays, ops * 3, "open {ops}");
+
+            state.faults.lease_clock_ms = Some(1_000_000);
+            let args = JsonValue::obj(vec![("path", JsonValue::str_val("probe/target"))]);
+
+            let views_before = WHOLE_VIEWS.get();
+            let reads_before = WHOLE_READS.get();
+            let work_before = work_counts();
+            let DispatchOutcome::Reply(reply) = state.dispatch_method(
+                "fos",
+                "r-probe",
+                "probe",
+                true,
+                "op-probe-9999",
+                "lease.acquire",
+                &args,
+            ) else {
+                panic!("missing reply at {ops}");
+            };
+            let req_work = work_counts().delta(work_before);
+            assert_eq!(code(&reply), "ok", "{reply:?}");
+            assert_eq!(WHOLE_VIEWS.get() - views_before, 0, "req {ops}");
+            assert_eq!(WHOLE_READS.get() - reads_before, 0, "req {ops}");
+            assert_eq!(req_work.workspace_replays, 3, "req {ops}");
+
+            let read = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+            let rebuilt = HostedAtlas::rebuild_from_records(&read).unwrap();
+            assert_eq!(state.atlas.cut_digest(), rebuilt.cut_digest(), "cut {ops}");
+
+            drop(state);
+            fs::remove_dir_all(&root).unwrap();
+            (open_work, req_work)
+        };
+
+        let (open_100, req_100) = measure("work100", 100);
+        let (open_5000, req_5000) = measure("work5000", 5_000);
+
+        // Criterion #2: opening a 50x longer log grows linearly O(N), never O(N^2) (~2,500x).
+        assert!(
+            open_5000.encoded_bytes <= open_100.encoded_bytes * 70,
+            "open encoded_bytes grew super-linearly: 100={} vs 5000={}",
+            open_100.encoded_bytes,
+            open_5000.encoded_bytes
+        );
+        assert!(
+            open_5000.hashed_bytes <= open_100.hashed_bytes * 70,
+            "open hashed_bytes grew super-linearly: 100={} vs 5000={}",
+            open_100.hashed_bytes,
+            open_5000.hashed_bytes
+        );
+        assert!(
+            open_5000.written_bytes <= open_100.written_bytes * 70,
+            "open written_bytes grew super-linearly: 100={} vs 5000={}",
+            open_100.written_bytes,
+            open_5000.written_bytes
+        );
+
+        // Criterion #1: one `lease.acquire` encodes, hashes, and writes constant bytes
+        // at N=100 vs N=5,000 (differing only by the 1-2 extra decimal digits in seq/ids).
+        assert!(req_100.written_bytes > 0 && req_5000.written_bytes > 0);
+        assert!(req_100.hashed_bytes > 0 && req_5000.hashed_bytes > 0);
+        assert!(req_100.encoded_bytes > 0 && req_5000.encoded_bytes > 0);
+        assert!(
+            req_5000.written_bytes.abs_diff(req_100.written_bytes) <= 64,
+            "written_bytes grew with log length: 100={} vs 5000={}",
+            req_100.written_bytes,
+            req_5000.written_bytes
+        );
+        assert!(
+            req_5000.hashed_bytes.abs_diff(req_100.hashed_bytes) <= 64,
+            "hashed_bytes grew with log length: 100={} vs 5000={}",
+            req_100.hashed_bytes,
+            req_5000.hashed_bytes
+        );
+        assert!(
+            req_5000.encoded_bytes.abs_diff(req_100.encoded_bytes) <= 128,
+            "encoded_bytes grew with log length: 100={} vs 5000={}",
+            req_100.encoded_bytes,
+            req_5000.encoded_bytes
+        );
+    }
+
     /// The server goes on without a restart after each kind of failure, and
     /// each reply says whether the change is in the log.
     #[test]
@@ -10661,7 +10849,7 @@ mod settle_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
-    use crate::witness::settle_tests::{CLOCK, WHOLE_READS, profile};
+    use crate::witness::settle_tests::{CLOCK, WHOLE_READS, profile, work_counts};
     use crate::workflow::workspace_init;
 
     /// `lease.acquire`, and the three workspace commands.
@@ -10815,6 +11003,236 @@ mod lease_tests {
         }
         let whole = plane.state.atlas.to_query_json().to_canonical_string();
         assert_eq!(fs::read_to_string(&view).unwrap(), whole + "\n");
+        plane.remove();
+    }
+
+    /// With a non-empty `secrets-witness.log` and live vault custody, workspace
+    /// calls neither re-read `secrets-witness.log` nor replay earlier records of
+    /// `WorkspaceProjection` from seq 1, while external tampering with
+    /// `secrets-witness.log` still fails closed (`fos-zckc7.13`).
+    #[test]
+    fn fos_zckc7_13_workspace_projection_incremental_and_vault_custody_cached() {
+        let text = |s: &str| JsonValue::str_val(s);
+        let path = |s: &str| ("path", JsonValue::str_val(s));
+        let branch = |s: &str| ("branch", JsonValue::str_val(s));
+        let key = |s: &str| ("idempotency_key", JsonValue::str_val(s));
+        let run = || ("run_id", JsonValue::str_val("s"));
+
+        let mut plane = Plane::new("inc");
+        let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
+            .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
+        let unlock = plane.call(
+            "operator",
+            "secret.unlock",
+            vec![("passphrase", text(&passphrase))],
+        );
+        assert_eq!(code(&unlock), "ok", "{unlock:?}");
+        let secret_val = "SUPER-SECRET-TOKEN-999";
+        let added = plane.call(
+            "operator",
+            "secret.add",
+            vec![("secret_id", text("api_key")), ("value", text(secret_val))],
+        );
+        assert_eq!(code(&added), "ok", "{added:?}");
+        let secrets_log = plane.root.join("secrets-witness.log");
+        assert!(fs::metadata(&secrets_log).unwrap().len() > 0);
+
+        let calls = [
+            ("budget.carve", vec![("amount", JsonValue::Int(200))]),
+            ("lease.acquire", vec![path("a")]),
+            ("lease.renew", vec![path("a")]),
+            ("lease.list", vec![]),
+            ("edit", vec![path("a"), ("content", text("one")), key("k1")]),
+            ("edit", vec![path("a"), ("content", text("one")), key("k1")]),
+            ("edit.status", vec![key("k1")]),
+            ("situation", vec![]),
+            ("fork", vec![branch("f")]),
+            (
+                "fork.edit",
+                vec![branch("f"), path("b"), ("content", text("two"))],
+            ),
+            ("compare", vec![]),
+            ("promote", vec![branch("f")]),
+            ("fork", vec![branch("g")]),
+            ("discard", vec![branch("g")]),
+            ("undo", vec![]),
+            ("lease.release", vec![path("a")]),
+            ("epoch.advance", vec![("epoch", JsonValue::Int(1))]),
+            (
+                "idem.compact",
+                vec![("compact_through_seq", JsonValue::Int(1))],
+            ),
+            ("swarm.run", vec![run(), ("undo", JsonValue::Bool(true))]),
+            ("swarm.status", vec![run()]),
+        ];
+
+        for (call, args) in calls {
+            let reads_before = WHOLE_READS.get();
+            let work_before = work_counts();
+            let recs_before = plane.state.witness.records().len() as u64;
+
+            let reply = plane.call("a", &format!("workspace.{call}"), args);
+            let work_delta = work_counts().delta(work_before);
+            let recs_after = plane.state.witness.records().len() as u64;
+
+            assert_eq!(
+                code(&reply),
+                "ok",
+                "{call}: {}",
+                reply.to_canonical_string()
+            );
+            assert_eq!(
+                WHOLE_READS.get(),
+                reads_before,
+                "{call} re-read a whole log (including secrets-witness.log)"
+            );
+            assert_eq!(
+                work_delta.workspace_replays,
+                recs_after - recs_before,
+                "{call} replayed earlier WorkspaceProjection records"
+            );
+
+            // Prove cached incremental projection matches a fresh full replay from disk.
+            let cached = plane
+                .state
+                .workspace
+                .as_ref()
+                .expect("cached workspace projection");
+            let fresh = WorkspaceProjection::replay(plane.state.witness.records()).unwrap();
+            assert_eq!(cached.initialized, fresh.initialized, "{call}");
+            assert_eq!(cached.workspace_root, fresh.workspace_root, "{call}");
+            assert_eq!(cached.registered_agents, fresh.registered_agents, "{call}");
+            assert_eq!(cached.active_leases, fresh.active_leases, "{call}");
+            assert_eq!(cached.edits.len(), fresh.edits.len(), "{call}");
+            assert_eq!(cached.branches, fresh.branches, "{call}");
+            assert_eq!(cached.idempotency_epoch, fresh.idempotency_epoch, "{call}");
+            assert_eq!(
+                cached.compacted_through_seq, fresh.compacted_through_seq,
+                "{call}"
+            );
+            assert_eq!(
+                cached.compacted_edit_keys, fresh.compacted_edit_keys,
+                "{call}"
+            );
+            assert_eq!(
+                cached.refused_exfil_count, fresh.refused_exfil_count,
+                "{call}"
+            );
+            assert_eq!(
+                cached
+                    .root_budget
+                    .as_ref()
+                    .map(|b| (b.available(), b.spent(), b.carved_total())),
+                fresh
+                    .root_budget
+                    .as_ref()
+                    .map(|b| (b.available(), b.spent(), b.carved_total())),
+                "{call}"
+            );
+        }
+
+        // Re-acquire lease on `a` and verify live secret screening works with zero whole-log reads.
+        let reacquire = plane.call("a", "workspace.lease.acquire", vec![path("a")]);
+        assert_eq!(code(&reacquire), "ok", "{reacquire:?}");
+        let reads_before = WHOLE_READS.get();
+        let exfil = plane.call(
+            "a",
+            "workspace.edit",
+            vec![
+                path("a"),
+                ("content", text(&format!("leak={secret_val}"))),
+                ("epoch", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(code(&exfil), "EXFIL_REFUSED", "{exfil:?}");
+        assert_eq!(WHOLE_READS.get(), reads_before);
+
+        // Negative controls on `secrets-witness.log`: external append, deletion, and tail tamper
+        // must all fail closed with `CUSTODY_UNAVAILABLE`.
+        let saved_secrets_log = fs::read(&secrets_log).unwrap();
+
+        // 1. External append bypassing the live vault.
+        {
+            let mut ext = HostedWitness::open(&plane.state.jail, "secrets-witness.log").unwrap();
+            ext.append(
+                "ext-sec-1",
+                "rogue",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("actor", text("rogue")),
+                    ("method", text("secret.add")),
+                    ("summary", text("added:rogue_key:v1")),
+                ]),
+            )
+            .unwrap();
+        }
+        let after_append = plane.call(
+            "a",
+            "workspace.edit",
+            vec![
+                path("a"),
+                ("content", text("clean-1")),
+                ("epoch", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(
+            code(&after_append),
+            "CUSTODY_UNAVAILABLE",
+            "{after_append:?}"
+        );
+
+        // 2. Deleted `secrets-witness.log` while `secrets-custody.sealed` remains.
+        fs::remove_file(&secrets_log).unwrap();
+        let after_delete = plane.call(
+            "a",
+            "workspace.edit",
+            vec![
+                path("a"),
+                ("content", text("clean-2")),
+                ("epoch", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(
+            code(&after_delete),
+            "CUSTODY_UNAVAILABLE",
+            "{after_delete:?}"
+        );
+
+        // 3. Altered last-record byte in `secrets-witness.log`.
+        let mut tampered = saved_secrets_log.clone();
+        let flip = tampered.len() - 2;
+        tampered[flip] = if tampered[flip] == b'a' { b'b' } else { b'a' };
+        fs::write(&secrets_log, &tampered).unwrap();
+        let after_tamper = plane.call(
+            "a",
+            "workspace.edit",
+            vec![
+                path("a"),
+                ("content", text("clean-3")),
+                ("epoch", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(
+            code(&after_tamper),
+            "CUSTODY_UNAVAILABLE",
+            "{after_tamper:?}"
+        );
+
+        // 4. Restoring the untampered log restores O(1) zero-full-read workspace edits.
+        fs::write(&secrets_log, &saved_secrets_log).unwrap();
+        let reads_before = WHOLE_READS.get();
+        let clean = plane.call(
+            "a",
+            "workspace.edit",
+            vec![
+                path("a"),
+                ("content", text("clean-4")),
+                ("epoch", JsonValue::Int(1)),
+            ],
+        );
+        assert_eq!(code(&clean), "ok", "{clean:?}");
+        assert_eq!(WHOLE_READS.get(), reads_before);
+
         plane.remove();
     }
 

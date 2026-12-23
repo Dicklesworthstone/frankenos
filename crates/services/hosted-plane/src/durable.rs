@@ -110,6 +110,8 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()
         let mut file = options.open(&tmp)?;
         let written = (|| {
             disk(DiskStep::Write)?;
+            #[cfg(test)]
+            crate::witness::settle_tests::record_written_bytes(bytes.len() as u64);
             file.write_all(bytes)?;
             if let Some(mode) = mode {
                 file.set_permissions(fs::Permissions::from_mode(mode))?;

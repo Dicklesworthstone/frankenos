@@ -711,7 +711,10 @@ impl HostedAtlas {
 }
 
 fn state_digest(state: &JsonValue) -> String {
-    blake3_hex(state.to_canonical_string().as_bytes())
+    let canonical = state.to_canonical_string();
+    #[cfg(test)]
+    crate::witness::settle_tests::record_hashed_bytes(canonical.len() as u64);
+    blake3_hex(canonical.as_bytes())
 }
 
 fn req_str(v: &JsonValue, key: &str) -> Result<String, PlaneError> {

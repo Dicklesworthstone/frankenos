@@ -340,7 +340,11 @@ impl WorkspaceJail {
                 format!("{prefix}/{name}")
             };
             let meta = fs::symlink_metadata(&path).map_err(|e| {
-                WorkflowError::new("IO_ERROR", format!("stat {} failed: {e}", path.display()), JsonValue::Null)
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("stat {} failed: {e}", path.display()),
+                    JsonValue::Null,
+                )
             })?;
             if meta.file_type().is_symlink() {
                 continue;
@@ -462,14 +466,19 @@ pub fn edit_args_digest(workspace_id: &str, path: &str, post_digest: &str, cost:
 #[derive(Clone, Debug)]
 enum EditDecision {
     Committed(usize),
-    Unresolved {
-        op_id: String,
-        path: String,
-        post_digest: String,
-        cost: u64,
-    },
     // Older versions admitted the same (principal, key) on different paths.
     // Preserve all charges and undo records, but never pick a winner.
+    Ambiguous,
+}
+
+enum ResolvedEditDecision<'a> {
+    Committed(usize),
+    Unresolved {
+        op_id: &'a str,
+        path: &'a str,
+        post_digest: &'a str,
+        cost: u64,
+    },
     Ambiguous,
 }
 
@@ -528,6 +537,8 @@ pub struct ForkBranchRecord {
 /// Complete operational workspace state derived strictly by replaying verified `HostedWitness` records.
 #[derive(Clone, Debug)]
 pub struct WorkspaceProjection {
+    applied_count: usize,
+    applied_head_hash: String,
     pub initialized: bool,
     pub workspace_root: Option<String>,
     pub initial_tree_digest: Option<String>,
@@ -538,7 +549,9 @@ pub struct WorkspaceProjection {
     pub lease_conflicts: u64,
     pub edits: Vec<CommittedEdit>,
     edit_decisions: BTreeMap<String, EditDecision>,
-    unidentified_edits: BTreeSet<String>,
+    pending_intents: BTreeMap<String, WitnessRecord>,
+    pending_by_key: BTreeMap<String, Vec<String>>,
+    pending_unidentified_agents: BTreeMap<String, usize>,
     pub edits_by_op: BTreeMap<String, usize>,
     pub refused_exfil_count: u64,
     pub branches: BTreeMap<String, ForkBranchRecord>,
@@ -548,8 +561,10 @@ pub struct WorkspaceProjection {
 }
 
 impl WorkspaceProjection {
-    pub fn replay(records: &[WitnessRecord]) -> Result<Self, WorkflowError> {
-        let mut proj = Self {
+    pub fn empty() -> Self {
+        Self {
+            applied_count: 0,
+            applied_head_hash: String::new(),
             initialized: false,
             workspace_root: None,
             initial_tree_digest: None,
@@ -560,76 +575,157 @@ impl WorkspaceProjection {
             lease_conflicts: 0,
             edits: Vec::new(),
             edit_decisions: BTreeMap::new(),
-            unidentified_edits: BTreeSet::new(),
+            pending_intents: BTreeMap::new(),
+            pending_by_key: BTreeMap::new(),
+            pending_unidentified_agents: BTreeMap::new(),
             edits_by_op: BTreeMap::new(),
             refused_exfil_count: 0,
             branches: BTreeMap::new(),
             idempotency_epoch: 0,
             compacted_through_seq: 0,
             compacted_edit_keys: BTreeSet::new(),
-        };
+        }
+    }
 
-        let mut intents = BTreeMap::new();
-        for rec in records {
-            let leases = proj.active_leases.apply(rec);
-            leases.map_err(WorkflowError::from_plane)?;
-            match rec.kind {
-                WitnessKind::OpIntent
-                    if rec.payload.get("method").and_then(JsonValue::as_str)
-                        == Some("workspace.edit")
-                        && rec.payload.get("promoted_from_branch").is_none() =>
+    pub(crate) fn matches_prefix(&self, records: &[WitnessRecord]) -> bool {
+        if self.applied_count > records.len() {
+            return false;
+        }
+        self.applied_count == 0
+            || records[self.applied_count - 1].record_hash == self.applied_head_hash
+    }
+
+    pub(crate) fn catch_up(&mut self, records: &[WitnessRecord]) -> Result<(), WorkflowError> {
+        if !self.matches_prefix(records) {
+            return Err(invalid_edit_history());
+        }
+        for rec in &records[self.applied_count..] {
+            self.apply(rec)?;
+        }
+        Ok(())
+    }
+
+    pub fn replay(records: &[WitnessRecord]) -> Result<Self, WorkflowError> {
+        let mut proj = Self::empty();
+        proj.catch_up(records)?;
+        Ok(proj)
+    }
+
+    pub(crate) fn apply(&mut self, rec: &WitnessRecord) -> Result<(), WorkflowError> {
+        #[cfg(test)]
+        crate::witness::settle_tests::record_workspace_replay();
+        let leases = self.active_leases.apply(rec);
+        leases.map_err(WorkflowError::from_plane)?;
+        match rec.kind {
+            WitnessKind::OpIntent
+                if rec.payload.get("method").and_then(JsonValue::as_str)
+                    == Some("workspace.edit")
+                    && rec.payload.get("promoted_from_branch").is_none() =>
+            {
+                if self.pending_intents.contains_key(&rec.op_id)
+                    || self.edits_by_op.contains_key(&rec.op_id)
                 {
-                    if intents.insert(rec.op_id.as_str(), rec).is_some()
-                        || proj.edits_by_op.contains_key(&rec.op_id)
-                    {
+                    return Err(invalid_edit_history());
+                }
+                let cost = req_field_u64(&rec.payload, "cost")?;
+                let path = req_field_str(&rec.payload, "path")?;
+                let post_digest = req_field_str(&rec.payload, "post_digest")?;
+                if let Some(JsonValue::Str(recorded_args_digest)) =
+                    rec.payload.get("edit_args_digest")
+                {
+                    let ws_id = self.workspace_root.as_deref().unwrap_or("");
+                    if recorded_args_digest != &edit_args_digest(ws_id, &path, &post_digest, cost) {
                         return Err(invalid_edit_history());
                     }
-                    let cost = req_field_u64(&rec.payload, "cost")?;
-                    proj.edit_budget(&rec.principal)?
-                        .reserve_max_exposure(&rec.op_id, cost)
-                        .map_err(budget_err)?;
+                } else if rec.payload.get("edit_args_digest").is_some()
+                    && !matches!(rec.payload.get("edit_args_digest"), Some(JsonValue::Null))
+                {
+                    return Err(invalid_edit_history());
                 }
-                WitnessKind::SessionRegister => {
-                    proj.registered_agents.insert(rec.principal.clone());
-                }
-                WitnessKind::LeaseConflict => {
-                    proj.lease_conflicts = proj.lease_conflicts.saturating_add(1);
-                }
-                WitnessKind::SessionEvent => {
-                    let event = rec
-                        .payload
-                        .get("event")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("");
-                    match event {
-                        "edit.refused"
-                            if rec.payload.get("reason").and_then(JsonValue::as_str)
-                                == Some("EXFIL_REFUSED") =>
-                        {
-                            proj.refused_exfil_count =
-                                proj.refused_exfil_count.saturating_add(1);
+                let key_opt = match rec.payload.get("edit_key_v1") {
+                    Some(JsonValue::Str(k)) => Some(Some(k.clone())),
+                    Some(JsonValue::Null) => Some(None),
+                    None => None,
+                    _ => return Err(invalid_edit_history()),
+                };
+                self.edit_budget(&rec.principal)?
+                    .reserve_max_exposure(&rec.op_id, cost)
+                    .map_err(budget_err)?;
+                self.pending_intents.insert(rec.op_id.clone(), rec.clone());
+                match key_opt {
+                    Some(Some(k)) => {
+                        if self.compacted_edit_keys.remove(&k) {
+                            self.edit_decisions
+                                .insert(k.clone(), EditDecision::Ambiguous);
                         }
-                        "workspace.epoch.advance" => {
-                            let new_epoch = req_field_u64(&rec.payload, "epoch")?;
-                            if new_epoch <= proj.idempotency_epoch {
-                                return Err(invalid_edit_history());
-                            }
-                            proj.idempotency_epoch = new_epoch;
-                        }
-                        "workspace.idem.compact" => {
-                            let through_seq = req_field_u64(&rec.payload, "compact_through_seq")?;
-                            if through_seq < proj.compacted_through_seq || through_seq > rec.seq {
-                                return Err(invalid_edit_history());
-                            }
-                            proj.compacted_through_seq = through_seq;
-                        }
-                        _ => {}
+                        self.pending_by_key
+                            .entry(k)
+                            .or_default()
+                            .push(rec.op_id.clone());
+                    }
+                    Some(None) => {}
+                    None => {
+                        *self
+                            .pending_unidentified_agents
+                            .entry(rec.principal.clone())
+                            .or_insert(0) += 1;
                     }
                 }
-                WitnessKind::OpCommit => {
-                    let Some(receipt) = rec.payload.get("receipt") else {
-                        continue;
-                    };
+            }
+            WitnessKind::SessionRegister => {
+                self.registered_agents.insert(rec.principal.clone());
+            }
+            WitnessKind::LeaseConflict => {
+                self.lease_conflicts = self.lease_conflicts.saturating_add(1);
+            }
+            WitnessKind::SessionEvent => {
+                let event = rec
+                    .payload
+                    .get("event")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                match event {
+                    "edit.refused"
+                        if rec.payload.get("reason").and_then(JsonValue::as_str)
+                            == Some("EXFIL_REFUSED") =>
+                    {
+                        self.refused_exfil_count = self.refused_exfil_count.saturating_add(1);
+                    }
+                    "workspace.epoch.advance" => {
+                        let new_epoch = req_field_u64(&rec.payload, "epoch")?;
+                        if new_epoch <= self.idempotency_epoch {
+                            return Err(invalid_edit_history());
+                        }
+                        self.idempotency_epoch = new_epoch;
+                    }
+                    "workspace.idem.compact" => {
+                        let through_seq = req_field_u64(&rec.payload, "compact_through_seq")?;
+                        if through_seq < self.compacted_through_seq || through_seq > rec.seq {
+                            return Err(invalid_edit_history());
+                        }
+                        self.compacted_through_seq = through_seq;
+                        // Evict only committed replay keys at or below `through_seq` that have
+                        // no colliding pending intent; unresolved and ambiguous histories stay
+                        // pinned forever across compaction.
+                        let mut to_evict = Vec::new();
+                        for (k, decision) in &self.edit_decisions {
+                            if let EditDecision::Committed(idx) = decision
+                                && self.edits[*idx].commit_seq <= through_seq
+                                && !self.pending_by_key.contains_key(k)
+                            {
+                                to_evict.push(k.clone());
+                            }
+                        }
+                        for k in to_evict {
+                            self.edit_decisions.remove(&k);
+                            self.compacted_edit_keys.insert(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WitnessKind::OpCommit => {
+                if let Some(receipt) = rec.payload.get("receipt") {
                     let action = receipt
                         .get("action")
                         .and_then(JsonValue::as_str)
@@ -643,10 +739,10 @@ impl WorkspaceProjection {
                             let initial_tree = req_field_str(receipt, "initial_tree_digest")?;
                             let ledger = BudgetLedger::new(total, cleanup, final_turn)
                                 .map_err(budget_err)?;
-                            proj.initialized = true;
-                            proj.workspace_root = Some(ws);
-                            proj.initial_tree_digest = Some(initial_tree);
-                            proj.root_budget = Some(ledger);
+                            self.initialized = true;
+                            self.workspace_root = Some(ws);
+                            self.initial_tree_digest = Some(initial_tree);
+                            self.root_budget = Some(ledger);
                         }
                         "budget.carve" => {
                             let child = req_field_str(receipt, "child")?;
@@ -659,7 +755,7 @@ impl WorkspaceProjection {
                                 .get("final_turn_reserve")
                                 .and_then(JsonValue::as_u64)
                                 .unwrap_or(0);
-                            let root = proj.root_budget.as_mut().ok_or_else(|| {
+                            let root = self.root_budget.as_mut().ok_or_else(|| {
                                 WorkflowError::new(
                                     "WITNESS_CHAIN_TAMPERED",
                                     "budget.carve before workspace.init",
@@ -667,9 +763,10 @@ impl WorkspaceProjection {
                                 )
                             })?;
                             root.carve_child(&child, amount).map_err(budget_err)?;
-                            let child_ledger = BudgetLedger::new(amount, child_cleanup, child_final)
-                                .map_err(budget_err)?;
-                            proj.child_budgets.insert(child, child_ledger);
+                            let child_ledger =
+                                BudgetLedger::new(amount, child_cleanup, child_final)
+                                    .map_err(budget_err)?;
+                            self.child_budgets.insert(child, child_ledger);
                         }
                         "workspace.edit" => {
                             let path = req_field_str(receipt, "path")?;
@@ -686,7 +783,31 @@ impl WorkspaceProjection {
                             let bytes_written = req_field_u64(receipt, "bytes_written")? as usize;
                             let lease_id = req_field_str(receipt, "lease_id")?;
                             let fence_token = req_field_u64(receipt, "fence_token")?;
-                            let intent = intents.remove(rec.op_id.as_str());
+                            let intent = self.pending_intents.remove(&rec.op_id);
+                            if let Some(ref i) = intent {
+                                match i.payload.get("edit_key_v1") {
+                                    Some(JsonValue::Str(k)) => {
+                                        if let Some(ops) = self.pending_by_key.get_mut(k) {
+                                            ops.retain(|id| id != &rec.op_id);
+                                            if ops.is_empty() {
+                                                self.pending_by_key.remove(k);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        if let Some(count) =
+                                            self.pending_unidentified_agents.get_mut(&i.principal)
+                                        {
+                                            *count = count.saturating_sub(1);
+                                            if *count == 0 {
+                                                self.pending_unidentified_agents
+                                                    .remove(&i.principal);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             let idempotency_key = match receipt.get("idempotency_key") {
                                 Some(JsonValue::Str(key)) => Some(key.clone()),
                                 None | Some(JsonValue::Null) => None,
@@ -705,7 +826,7 @@ impl WorkspaceProjection {
                                 _ => return Err(invalid_edit_history()),
                             };
                             if let Some(JsonValue::Str(recorded_args_digest)) = args_digest_field {
-                                let ws_id = proj.workspace_root.as_deref().unwrap_or("");
+                                let ws_id = self.workspace_root.as_deref().unwrap_or("");
                                 if recorded_args_digest
                                     != &edit_args_digest(ws_id, &path, &post_digest, cost)
                                 {
@@ -716,9 +837,10 @@ impl WorkspaceProjection {
                             {
                                 return Err(invalid_edit_history());
                             }
-                            if proj.edits_by_op.contains_key(&rec.op_id)
-                                || intent.and_then(|i| i.payload.get("edit_key_v1")) != commitment
-                                || intent.is_some_and(|i| {
+                            if self.edits_by_op.contains_key(&rec.op_id)
+                                || intent.as_ref().and_then(|i| i.payload.get("edit_key_v1"))
+                                    != commitment
+                                || intent.as_ref().is_some_and(|i| {
                                     i.principal != rec.principal
                                         || [
                                             "path",
@@ -732,8 +854,8 @@ impl WorkspaceProjection {
                                             "session",
                                             "idempotency_epoch",
                                         ]
-                                            .iter()
-                                            .any(|f| i.payload.get(f) != receipt.get(f))
+                                        .iter()
+                                        .any(|f| i.payload.get(f) != receipt.get(f))
                                 })
                             {
                                 return Err(invalid_edit_history());
@@ -745,21 +867,27 @@ impl WorkspaceProjection {
                                 _ => return Err(invalid_edit_history()),
                             };
 
-                            let ledger = proj.edit_budget(&rec.principal)?;
+                            let ledger = self.edit_budget(&rec.principal)?;
                             if intent.is_some() {
-                                ledger.reconcile_exposure(&rec.op_id, Some(cost)).map_err(budget_err)?;
+                                ledger
+                                    .reconcile_exposure(&rec.op_id, Some(cost))
+                                    .map_err(budget_err)?;
                             } else {
                                 // Promotion receipts and older commit-only histories.
                                 ledger.spend_direct(cost).map_err(budget_err)?;
                             }
                             let budget_available_after = ledger.available();
 
-                            let idx = proj.edits.len();
+                            let idx = self.edits.len();
                             if let Some(key) = key {
-                                proj.index_edit(key, EditDecision::Committed(idx));
+                                if self.compacted_edit_keys.remove(&key) {
+                                    self.edit_decisions.insert(key, EditDecision::Ambiguous);
+                                } else {
+                                    self.index_edit(key, EditDecision::Committed(idx));
+                                }
                             }
-                            proj.edits_by_op.insert(rec.op_id.clone(), idx);
-                            proj.edits.push(CommittedEdit {
+                            self.edits_by_op.insert(rec.op_id.clone(), idx);
+                            self.edits.push(CommittedEdit {
                                 op_id: rec.op_id.clone(),
                                 commit_seq: rec.seq,
                                 agent: rec.principal.clone(),
@@ -779,14 +907,14 @@ impl WorkspaceProjection {
                         }
                         "workspace.undo" => {
                             let undone_op = req_field_str(receipt, "undone_edit_op_id")?;
-                            if let Some(&idx) = proj.edits_by_op.get(&undone_op) {
-                                proj.edits[idx].undone_by_seq = Some(rec.seq);
+                            if let Some(&idx) = self.edits_by_op.get(&undone_op) {
+                                self.edits[idx].undone_by_seq = Some(rec.seq);
                             }
                         }
                         "workspace.fork" => {
                             let branch = req_field_str(receipt, "branch")?;
                             let base_tree_digest = req_field_str(receipt, "base_tree_digest")?;
-                            proj.branches.insert(
+                            self.branches.insert(
                                 branch.clone(),
                                 ForkBranchRecord {
                                     branch,
@@ -804,26 +932,26 @@ impl WorkspaceProjection {
                         "workspace.fork.edit" => {
                             let branch = req_field_str(receipt, "branch")?;
                             let cost = req_field_u64(receipt, "cost")?;
-                            if let Some(child_ledger) = proj.child_budgets.get_mut(&rec.principal) {
+                            if let Some(child_ledger) = self.child_budgets.get_mut(&rec.principal) {
                                 child_ledger.spend_direct(cost).map_err(budget_err)?;
-                            } else if let Some(root) = proj.root_budget.as_mut() {
+                            } else if let Some(root) = self.root_budget.as_mut() {
                                 root.spend_direct(cost).map_err(budget_err)?;
                             }
-                            if let Some(br) = proj.branches.get_mut(&branch) {
+                            if let Some(br) = self.branches.get_mut(&branch) {
                                 br.budget_spent = br.budget_spent.saturating_add(cost);
                                 br.edit_count = br.edit_count.saturating_add(1);
                             }
                         }
                         "workspace.promote" => {
                             let branch = req_field_str(receipt, "branch")?;
-                            if let Some(br) = proj.branches.get_mut(&branch) {
+                            if let Some(br) = self.branches.get_mut(&branch) {
                                 br.status = BranchStatus::Promoted;
                                 br.promoted_seq = Some(rec.seq);
                             }
                         }
                         "workspace.discard" => {
                             let branch = req_field_str(receipt, "branch")?;
-                            if let Some(br) = proj.branches.get_mut(&branch) {
+                            if let Some(br) = self.branches.get_mut(&branch) {
                                 br.status = BranchStatus::Discarded;
                                 br.discarded_seq = Some(rec.seq);
                             }
@@ -831,59 +959,69 @@ impl WorkspaceProjection {
                         _ => {}
                     }
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+        self.applied_count += 1;
+        self.applied_head_hash = rec.record_hash.clone();
+        Ok(())
+    }
+
+    fn effective_decision(&self, key: &str) -> Option<ResolvedEditDecision<'_>> {
+        let committed = self.edit_decisions.get(key);
+        let pending = self.pending_by_key.get(key);
+        match (committed, pending) {
+            (None, None) => None,
+            (Some(EditDecision::Committed(idx)), None) => {
+                Some(ResolvedEditDecision::Committed(*idx))
+            }
+            (None, Some(ops)) if ops.len() == 1 => {
+                let intent = self.pending_intents.get(&ops[0])?;
+                let path = intent.payload.get("path")?.as_str()?;
+                let post_digest = intent.payload.get("post_digest")?.as_str()?;
+                let cost = intent.payload.get("cost")?.as_u64()?;
+                Some(ResolvedEditDecision::Unresolved {
+                    op_id: intent.op_id.as_str(),
+                    path,
+                    post_digest,
+                    cost,
+                })
+            }
+            _ => Some(ResolvedEditDecision::Ambiguous),
+        }
+    }
+
+    fn unresolved_edit(&self, key: &str) -> Option<(&str, &str)> {
+        match self.effective_decision(key) {
+            Some(ResolvedEditDecision::Unresolved { op_id, path, .. }) => Some((op_id, path)),
+            _ => None,
+        }
+    }
+
+    fn count_compactable(&self, through_seq: u64) -> (u64, u64) {
+        let mut newly_compacted = 0u64;
+        let mut retained_unresolved = 0u64;
+        for (k, decision) in &self.edit_decisions {
+            if self.pending_by_key.contains_key(k) {
+                retained_unresolved = retained_unresolved.saturating_add(1);
+                continue;
+            }
+            match decision {
+                EditDecision::Committed(idx) if self.edits[*idx].commit_seq <= through_seq => {
+                    newly_compacted = newly_compacted.saturating_add(1);
+                }
+                EditDecision::Ambiguous => {
+                    retained_unresolved = retained_unresolved.saturating_add(1);
+                }
+                EditDecision::Committed(_) => {}
             }
         }
-        // A verified intent alone cannot tell us which side of rename the
-        // process reached. Protect its exposure even if the file looks right.
-        for (op_id, intent) in intents {
-            let cost = req_field_u64(&intent.payload, "cost")?;
-            let path = req_field_str(&intent.payload, "path")?;
-            let post_digest = req_field_str(&intent.payload, "post_digest")?;
-            if let Some(JsonValue::Str(recorded_args_digest)) = intent.payload.get("edit_args_digest")
-            {
-                let ws_id = proj.workspace_root.as_deref().unwrap_or("");
-                if recorded_args_digest != &edit_args_digest(ws_id, &path, &post_digest, cost) {
-                    return Err(invalid_edit_history());
-                }
-            }
-            match intent.payload.get("edit_key_v1") {
-                Some(JsonValue::Str(key)) => proj.index_edit(
-                    key.clone(),
-                    EditDecision::Unresolved {
-                        op_id: op_id.to_owned(),
-                        path,
-                        post_digest,
-                        cost,
-                    },
-                ),
-                // Old intents did not identify the key until commit. A new
-                // request cannot safely be distinguished from a lost retry.
-                None => {
-                    proj.unidentified_edits.insert(intent.principal.clone());
-                }
-                Some(JsonValue::Null) => {}
-                _ => return Err(invalid_edit_history()),
+        for k in self.pending_by_key.keys() {
+            if !self.edit_decisions.contains_key(k) {
+                retained_unresolved = retained_unresolved.saturating_add(1);
             }
         }
-        // Compaction evicts only committed replay keys at or below `compacted_through_seq`.
-        // Unresolved intents and ambiguous histories stay pinned forever across compaction.
-        if proj.compacted_through_seq > 0 {
-            let cutoff = proj.compacted_through_seq;
-            let mut to_evict = Vec::new();
-            for (k, decision) in &proj.edit_decisions {
-                if let EditDecision::Committed(idx) = decision
-                    && proj.edits[*idx].commit_seq <= cutoff
-                {
-                    to_evict.push(k.clone());
-                }
-            }
-            for k in to_evict {
-                proj.edit_decisions.remove(&k);
-                proj.compacted_edit_keys.insert(k);
-            }
-        }
-        Ok(proj)
+        (newly_compacted, retained_unresolved)
     }
 
     fn edit_budget(&mut self, principal: &str) -> Result<&mut BudgetLedger, WorkflowError> {
@@ -907,21 +1045,28 @@ impl WorkspaceProjection {
         args: Option<(&str, &str, u64)>,
         now: u64,
     ) -> Result<Option<&CommittedEdit>, WorkflowError> {
-        if self.unidentified_edits.contains(agent) || self.compacted_edit_keys.contains(key) {
+        if self.pending_unidentified_agents.contains_key(agent)
+            || self.compacted_edit_keys.contains(key)
+        {
             return Err(edit_unknown(None));
         }
-        let (path, digest, cost, outcome) = match self.edit_decisions.get(key) {
+        let (path, digest, cost, outcome) = match self.effective_decision(key) {
             None => return Ok(None),
-            Some(EditDecision::Ambiguous) => return Err(edit_unknown(None)),
-            Some(EditDecision::Unresolved {
+            Some(ResolvedEditDecision::Ambiguous) => return Err(edit_unknown(None)),
+            Some(ResolvedEditDecision::Unresolved {
                 op_id,
                 path,
                 post_digest,
                 cost,
-            }) => (path, post_digest, *cost, Err(edit_unknown(Some(op_id)))),
-            Some(EditDecision::Committed(index)) => {
-                let edit = &self.edits[*index];
-                (&edit.path, &edit.post_digest, edit.cost, Ok(Some(edit)))
+            }) => (path, post_digest, cost, Err(edit_unknown(Some(op_id)))),
+            Some(ResolvedEditDecision::Committed(index)) => {
+                let edit = &self.edits[index];
+                (
+                    edit.path.as_str(),
+                    edit.post_digest.as_str(),
+                    edit.cost,
+                    Ok(Some(edit)),
+                )
             }
         };
         if !self.active_leases.is_holder(agent, path, now) {
@@ -932,7 +1077,7 @@ impl WorkspaceProjection {
             ));
         }
         if let Some(requested) = args
-            && requested != (path.as_str(), digest.as_str(), cost)
+            && requested != (path, digest, cost)
         {
             return Err(WorkflowError::new(
                 "IDEMPOTENCY_CONFLICT",
@@ -992,7 +1137,9 @@ fn budget_err(err: BudgetError) -> WorkflowError {
             available,
         } => WorkflowError::new(
             "BUDGET_EXCEEDED",
-            format!("requested {requested} exceeds spendable/carvable available {available} (cleanup/final-turn reserves protected)"),
+            format!(
+                "requested {requested} exceeds spendable/carvable available {available} (cleanup/final-turn reserves protected)"
+            ),
             JsonValue::obj(vec![
                 ("requested", JsonValue::Int(requested as i64)),
                 ("available", JsonValue::Int(available as i64)),
@@ -1069,6 +1216,7 @@ pub(crate) struct LiveStores<'a> {
     witness: RefCell<&'a mut HostedWitness>,
     depot: RefCell<&'a mut Depot>,
     atlas: RefCell<&'a mut HostedAtlas>,
+    workspace: RefCell<&'a mut Option<WorkspaceProjection>>,
     /// Why they take no change now. They can still be read.
     refused: Option<PlaneError>,
 }
@@ -1078,12 +1226,14 @@ impl<'a> LiveStores<'a> {
         witness: &'a mut HostedWitness,
         depot: &'a mut Depot,
         atlas: &'a mut HostedAtlas,
+        workspace: &'a mut Option<WorkspaceProjection>,
         refused: Option<PlaneError>,
     ) -> Self {
         Self {
             witness: RefCell::new(witness),
             depot: RefCell::new(depot),
             atlas: RefCell::new(atlas),
+            workspace: RefCell::new(workspace),
             refused,
         }
     }
@@ -1443,6 +1593,56 @@ fn read_records<'a>(
         .map_err(WorkflowError::from_plane)
 }
 
+/// The workspace projection of these records, replayed for a one-shot command or
+/// incrementally caught up on the server's cached projection (`fos-zckc7.13`).
+enum Proj<'a> {
+    Own(Box<WorkspaceProjection>),
+    Lent(RefMut<'a, WorkspaceProjection>),
+}
+
+impl Deref for Proj<'_> {
+    type Target = WorkspaceProjection;
+
+    fn deref(&self) -> &WorkspaceProjection {
+        match self {
+            Self::Own(p) => p,
+            Self::Lent(p) => p,
+        }
+    }
+}
+
+fn projection_of<'a>(
+    profile: WorkspaceProfile<'a>,
+    records: &[WitnessRecord],
+) -> Result<Proj<'a>, WorkflowError> {
+    let Some(live) = profile.live else {
+        return WorkspaceProjection::replay(records)
+            .map(Box::new)
+            .map(Proj::Own);
+    };
+    let mut slot = live.workspace.borrow_mut();
+    match slot.as_mut() {
+        Some(proj) if proj.matches_prefix(records) => {
+            if let Err(err) = proj.catch_up(records) {
+                **slot = None;
+                return Err(err);
+            }
+        }
+        _ => {
+            let proj = WorkspaceProjection::replay(records)?;
+            **slot = Some(proj);
+        }
+    }
+    let proj = RefMut::filter_map(slot, |opt| opt.as_mut()).map_err(|_| {
+        WorkflowError::new(
+            "INVARIANT_VIOLATION",
+            "missing workspace projection",
+            JsonValue::Null,
+        )
+    })?;
+    Ok(Proj::Lent(proj))
+}
+
 /// The view of these records, which are all that the log has.
 fn view_of<'a>(
     profile: WorkspaceProfile<'a>,
@@ -1595,7 +1795,10 @@ fn remove_workspace_file(root: &Path, path: &Path) -> Result<(), WorkflowError> 
 fn budget_to_json(ledger: &BudgetLedger) -> JsonValue {
     JsonValue::obj(vec![
         ("total_grant", JsonValue::Int(ledger.total_grant() as i64)),
-        ("cleanup_reserve", JsonValue::Int(ledger.cleanup_reserve() as i64)),
+        (
+            "cleanup_reserve",
+            JsonValue::Int(ledger.cleanup_reserve() as i64),
+        ),
         (
             "final_turn_reserve",
             JsonValue::Int(ledger.final_turn_reserve() as i64),
@@ -1603,7 +1806,10 @@ fn budget_to_json(ledger: &BudgetLedger) -> JsonValue {
         ("spent", JsonValue::Int(ledger.spent() as i64)),
         ("carved", JsonValue::Int(ledger.carved_total() as i64)),
         ("available", JsonValue::Int(ledger.available() as i64)),
-        ("conserved", JsonValue::Bool(ledger.verify_conservation().is_ok())),
+        (
+            "conserved",
+            JsonValue::Bool(ledger.verify_conservation().is_ok()),
+        ),
     ])
 }
 
@@ -1630,12 +1836,12 @@ pub fn workspace_init(
     check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
     check_witness_u64(final_turn_reserve, "final_turn_reserve")?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let ledger = BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve)
-        .map_err(budget_err)?;
+    let ledger =
+        BudgetLedger::new(total_budget, cleanup_reserve, final_turn_reserve).map_err(budget_err)?;
     let profile = WorkspaceProfile::offline(profile_root);
     let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     if proj.initialized {
         return Err(WorkflowError::new(
             "WORKSPACE_ALREADY_INITIALIZED",
@@ -1666,7 +1872,10 @@ pub fn workspace_init(
         ("workspace_root", JsonValue::str_val(&ws_str)),
         ("total_budget", JsonValue::Int(total_budget as i64)),
         ("cleanup_reserve", JsonValue::Int(cleanup_reserve as i64)),
-        ("final_turn_reserve", JsonValue::Int(final_turn_reserve as i64)),
+        (
+            "final_turn_reserve",
+            JsonValue::Int(final_turn_reserve as i64),
+        ),
         ("initial_tree_digest", JsonValue::str_val(&tree_digest)),
         ("initial_file_count", JsonValue::Int(file_count as i64)),
     ]);
@@ -1690,7 +1899,10 @@ pub fn workspace_init(
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            ("profile_root", JsonValue::str_val(jail.root().to_string_lossy().as_ref())),
+            (
+                "profile_root",
+                JsonValue::str_val(jail.root().to_string_lossy().as_ref()),
+            ),
             ("workspace_root", JsonValue::str_val(&ws_str)),
             ("initial_tree_digest", JsonValue::str_val(&tree_digest)),
             ("initial_file_count", JsonValue::Int(file_count as i64)),
@@ -1731,20 +1943,27 @@ fn carve_in(
     check_witness_u64(amount, "amount")?;
     check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
     check_witness_u64(final_turn_reserve, "final_turn_reserve")?;
+    let profile = writer.profile;
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (_, witness, ..) = writer.stores()?;
-    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     // Validate child reserves and parent carve before writing Witness.
     let child_ledger =
         BudgetLedger::new(amount, cleanup_reserve, final_turn_reserve).map_err(budget_err)?;
-    let root = proj.root_budget.as_mut().ok_or_else(|| {
-        WorkflowError::new("WORKSPACE_NOT_INITIALIZED", "missing root budget", JsonValue::Null)
+    let mut root_probe = proj.root_budget.clone().ok_or_else(|| {
+        WorkflowError::new(
+            "WORKSPACE_NOT_INITIALIZED",
+            "missing root budget",
+            JsonValue::Null,
+        )
     })?;
-    let remaining_root = root.carve_child(agent, amount).map_err(budget_err)?;
+    let remaining_root = root_probe.carve_child(agent, amount).map_err(budget_err)?;
+    let registered = proj.registered_agents.contains(agent);
+    drop(proj);
 
-    if !proj.registered_agents.contains(agent) {
+    if !registered {
         let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -1802,7 +2021,10 @@ fn carve_in(
         JsonValue::obj(vec![
             ("agent", JsonValue::str_val(agent)),
             ("child_budget", budget_to_json(&child_ledger)),
-            ("root_available_after", JsonValue::Int(remaining_root as i64)),
+            (
+                "root_available_after",
+                JsonValue::Int(remaining_root as i64),
+            ),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(writer.cut_digest()?)),
         ]),
@@ -1934,12 +2156,25 @@ fn acquire_in(
     let expires_at_ms = JsonValue::Int(end_of_lease(now, ttl_ms)? as i64);
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let profile = writer.profile;
     let (jail, witness, ..) = writer.stores()?;
     ensure_disjoint_roots(jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
-    if !proj.registered_agents.contains(agent) {
+    let registered = proj.registered_agents.contains(agent);
+    let own_existing = own_lease(&proj.active_leases, agent, &norm_path, now)
+        .ok()
+        .cloned();
+    let conflict_existing = proj
+        .active_leases
+        .in_the_way(agent, &norm_path, now)
+        .cloned();
+    let expirations = proj.active_leases.expirations(&norm_path, now);
+    let next_numbers = proj.active_leases.next_numbers();
+    drop(proj);
+
+    if !registered {
         let reg_op = format!("op-reg-{agent}-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -1956,7 +2191,7 @@ fn acquire_in(
             .map_err(WorkflowError::from_plane)?;
     }
 
-    if let Ok(existing) = own_lease(&proj.active_leases, agent, &norm_path, now) {
+    if let Some(existing) = own_existing {
         let digest = writer.cut_digest()?;
         return Ok(ok_envelope(
             "COOPERATIVE_GATE",
@@ -1972,7 +2207,7 @@ fn acquire_in(
             ]),
         ));
     }
-    if let Some(existing) = proj.active_leases.in_the_way(agent, &norm_path, now) {
+    if let Some(existing) = conflict_existing {
         let conflict_op = format!("op-lease-conflict-{}", witness.head_seq() + 1);
         witness
             .append(
@@ -1989,17 +2224,16 @@ fn acquire_in(
             )
             .map_err(WorkflowError::from_plane)?;
         writer.cut_digest()?;
-        return Err(lease_conflict(&norm_path, agent, existing));
+        return Err(lease_conflict(&norm_path, agent, &existing));
     }
 
-    for ended in proj.active_leases.expirations(&norm_path, now) {
+    for ended in expirations {
         let op_id = format!("op-lease-end-{}", witness.head_seq() + 1);
         witness
             .append(&op_id, "hosted-plane", WitnessKind::SessionEvent, ended)
             .map_err(WorkflowError::from_plane)?;
     }
-    let numbers = proj.active_leases.next_numbers();
-    let (lease_id, fence_token) = numbers.map_err(WorkflowError::from_plane)?;
+    let (lease_id, fence_token) = next_numbers.map_err(WorkflowError::from_plane)?;
     let op_id = format!("op-lease-acq-{}", witness.head_seq() + 1);
     witness
         .append(
@@ -2086,12 +2320,14 @@ fn release_in(
     let now = writer.profile.now();
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let profile = writer.profile;
     let (jail, witness, ..) = writer.stores()?;
     ensure_disjoint_roots(jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
-    let existing = own_lease(&proj.active_leases, agent, &norm_path, now)?;
+    let existing = own_lease(&proj.active_leases, agent, &norm_path, now)?.clone();
+    drop(proj);
 
     let op_id = format!("op-lease-rel-{}", witness.head_seq() + 1);
     let rec = witness
@@ -2134,18 +2370,20 @@ pub fn workspace_lease_renew<'a>(
     let until = end_of_lease(now, ttl_ms)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
+    let profile = writer.profile;
     let (jail, witness, ..) = writer.stores()?;
     ensure_disjoint_roots(jail, &ws)?;
-    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
     let renewal = own_lease(&proj.active_leases, agent, &norm_path, now)?.renewal(until);
+    drop(proj);
     let op_id = format!("op-lease-renew-{}", witness.head_seq() + 1);
     let rec = witness
         .append(&op_id, agent, WitnessKind::SessionEvent, renewal)
         .map_err(WorkflowError::from_plane)?;
-    let leases = &mut proj.active_leases;
-    leases.apply(&rec).map_err(WorkflowError::from_plane)?;
-    let lease = own_lease(leases, agent, &norm_path, now)?;
+    let proj = projection_of(profile, witness.records())?;
+    let lease = own_lease(&proj.active_leases, agent, &norm_path, now)?.clone();
+    drop(proj);
     let digest = writer.cut_digest()?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
@@ -2168,7 +2406,7 @@ pub fn workspace_lease_list<'a>(
 ) -> Result<JsonValue, WorkflowError> {
     let profile = profile.into();
     let (_jail, records, _guard) = read_profile(profile)?;
-    let proj = WorkspaceProjection::replay(&records)?;
+    let proj = projection_of(profile, &records)?;
     let leases: Vec<JsonValue> = proj
         .active_leases
         .live(profile.now())
@@ -2282,7 +2520,7 @@ pub fn workspace_edit_status_scoped<'a>(
     };
     let _guard = profile.guard(&jail)?;
     let records = read_records(profile, &jail)?;
-    let proj = WorkspaceProjection::replay(&records)?;
+    let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
     let ws_id = proj.workspace_root.as_deref().unwrap_or("");
     let commitment = edit_key_commitment_scoped(
@@ -2320,11 +2558,14 @@ pub fn workspace_epoch_advance<'a>(
     }
     let ws = WorkspaceJail::open(workspace_root)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
+    let profile = writer.profile;
     let (_, witness, _, _) = writer.stores()?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
-    if new_epoch <= proj.idempotency_epoch {
-        return Err(stale_epoch_err(new_epoch, proj.idempotency_epoch));
+    let previous_epoch = proj.idempotency_epoch;
+    drop(proj);
+    if new_epoch <= previous_epoch {
+        return Err(stale_epoch_err(new_epoch, previous_epoch));
     }
     let op_id = format!("op-epoch-{}", witness.head_seq() + 1);
     let rec = witness
@@ -2334,7 +2575,7 @@ pub fn workspace_epoch_advance<'a>(
             WitnessKind::SessionEvent,
             JsonValue::obj(vec![
                 ("event", JsonValue::str_val("workspace.epoch.advance")),
-                ("previous_epoch", JsonValue::Int(proj.idempotency_epoch as i64)),
+                ("previous_epoch", JsonValue::Int(previous_epoch as i64)),
                 ("epoch", JsonValue::Int(new_epoch as i64)),
             ]),
         )
@@ -2343,7 +2584,7 @@ pub fn workspace_epoch_advance<'a>(
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            ("previous_epoch", JsonValue::Int(proj.idempotency_epoch as i64)),
+            ("previous_epoch", JsonValue::Int(previous_epoch as i64)),
             ("idempotency_epoch", JsonValue::Int(new_epoch as i64)),
             ("witness_seq", JsonValue::Int(rec.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(digest)),
@@ -2369,8 +2610,9 @@ pub fn workspace_idem_compact<'a>(
     }
     let ws = WorkspaceJail::open(workspace_root)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
+    let profile = writer.profile;
     let (_, witness, _, _) = writer.stores()?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
     if through_seq < proj.compacted_through_seq || through_seq > witness.head_seq() {
         return Err(WorkflowError::new(
@@ -2383,19 +2625,8 @@ pub fn workspace_idem_compact<'a>(
             JsonValue::Null,
         ));
     }
-    let mut newly_compacted = 0u64;
-    let mut retained_unresolved = 0u64;
-    for decision in proj.edit_decisions.values() {
-        match decision {
-            EditDecision::Committed(idx) if proj.edits[*idx].commit_seq <= through_seq => {
-                newly_compacted = newly_compacted.saturating_add(1);
-            }
-            EditDecision::Unresolved { .. } | EditDecision::Ambiguous => {
-                retained_unresolved = retained_unresolved.saturating_add(1);
-            }
-            EditDecision::Committed(_) => {}
-        }
-    }
+    let (newly_compacted, retained_unresolved) = proj.count_compactable(through_seq);
+    drop(proj);
     let op_id = format!("op-idem-compact-{}", witness.head_seq() + 1);
     let rec = witness
         .append(
@@ -2429,10 +2660,7 @@ pub fn workspace_idem_compact<'a>(
     ))
 }
 
-fn validate_editable_target_path(
-    phys_path: &Path,
-    norm_path: &str,
-) -> Result<bool, WorkflowError> {
+fn validate_editable_target_path(phys_path: &Path, norm_path: &str) -> Result<bool, WorkflowError> {
     match fs::symlink_metadata(phys_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2550,7 +2778,10 @@ fn edit_in_scoped(
     if new_bytes.len() > MAX_EDIT_BYTES {
         return Err(WorkflowError::new(
             "EDIT_TOO_LARGE",
-            format!("edit payload {} exceeds limit {MAX_EDIT_BYTES}", new_bytes.len()),
+            format!(
+                "edit payload {} exceeds limit {MAX_EDIT_BYTES}",
+                new_bytes.len()
+            ),
             JsonValue::Null,
         ));
     }
@@ -2558,7 +2789,7 @@ fn edit_in_scoped(
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, phys_path) = ws.resolve_rel(rel_path)?;
     let (jail, witness, depot, _) = writer.stores()?;
-    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     let ws_id = proj.workspace_root.clone().unwrap_or_default();
@@ -2583,7 +2814,7 @@ fn edit_in_scoped(
         // while refusing any new or closed-epoch mutation dispatch with STALE_EPOCH.
         if !scope.dry_run
             && let Some(k) = &key
-            && let Some(EditDecision::Unresolved { op_id, path, .. }) = proj.edit_decisions.get(k)
+            && let Some((op_id, path)) = proj.unresolved_edit(k)
         {
             if !proj.active_leases.is_holder(agent, path, profile.now()) {
                 return Err(WorkflowError::new(
@@ -2598,8 +2829,12 @@ fn edit_in_scoped(
     }
     if !scope.dry_run
         && let Some(key) = &key
-        && let Some(edit) =
-            proj.lookup_edit(agent, key, Some((&norm_path, &post_digest, cost)), profile.now())?
+        && let Some(edit) = proj.lookup_edit(
+            agent,
+            key,
+            Some((&norm_path, &post_digest, cost)),
+            profile.now(),
+        )?
     {
         let atlas = view_of(profile, witness.records()).map_err(WorkflowError::from_plane)?;
         return Ok(edit_receipt(edit, &atlas));
@@ -2617,6 +2852,14 @@ fn edit_in_scoped(
             ));
         }
     };
+
+    // 4a. Snapshot budget ledger before dropping the projection borrow; check happens after custody.
+    let budget_probe = proj
+        .child_budgets
+        .get(agent)
+        .or(proj.root_budget.as_ref())
+        .cloned();
+    drop(proj);
 
     // 3. Refuse before spending, snapshotting or publishing the supplied bytes.
     profile.require_custody(jail)?;
@@ -2649,12 +2892,9 @@ fn edit_in_scoped(
     }
 
     // 4. Conserved budget pre-check (child budget if carved, else root budget; protects reserves).
-    let remaining_after = if let Some(child) = proj.child_budgets.get_mut(agent) {
-        child.spend_direct(cost).map_err(budget_err)?;
-        child.available()
-    } else if let Some(root) = proj.root_budget.as_mut() {
-        root.spend_direct(cost).map_err(budget_err)?;
-        root.available()
+    let remaining_after = if let Some(mut ledger) = budget_probe {
+        ledger.spend_direct(cost).map_err(budget_err)?;
+        ledger.available()
     } else {
         return Err(WorkflowError::new(
             "WORKSPACE_NOT_INITIALIZED",
@@ -2680,7 +2920,10 @@ fn edit_in_scoped(
                 ("cost", JsonValue::Int(cost as i64)),
                 ("charged", JsonValue::Int(0)),
                 ("would_spend", JsonValue::Int(cost as i64)),
-                ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+                (
+                    "budget_available_after",
+                    JsonValue::Int(remaining_after as i64),
+                ),
                 ("post_digest", JsonValue::str_val(&post_digest)),
                 ("edit_args_digest", JsonValue::str_val(&args_digest)),
                 ("idempotency_epoch", JsonValue::Int(scope.epoch as i64)),
@@ -2801,7 +3044,9 @@ fn edit_in_scoped(
             ]),
         )
         .map_err(|_| edit_unknown(Some(&op_id)))?;
-    let digest = writer.cut_digest().map_err(|_| edit_unknown(Some(&op_id)))?;
+    let digest = writer
+        .cut_digest()
+        .map_err(|_| edit_unknown(Some(&op_id)))?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -2811,7 +3056,10 @@ fn edit_in_scoped(
             ("replayed", JsonValue::Bool(false)),
             ("cost", JsonValue::Int(cost as i64)),
             ("charged", JsonValue::Int(cost as i64)),
-            ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+            (
+                "budget_available_after",
+                JsonValue::Int(remaining_after as i64),
+            ),
             ("pre_existed", JsonValue::Bool(pre_existed)),
             (
                 "pre_digest",
@@ -2862,10 +3110,11 @@ fn undo_in(
     if let Some(a) = filter_agent {
         validate_agent_name(a)?;
     }
-    let now = writer.profile.now();
+    let profile = writer.profile;
+    let now = profile.now();
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (_, witness, depot, _) = writer.stores()?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     // Collect non-undone edits matching filter, in reverse commit order.
@@ -3070,7 +3319,10 @@ fn undo_in(
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            ("undone_count", JsonValue::Int(restored_records.len() as i64)),
+            (
+                "undone_count",
+                JsonValue::Int(restored_records.len() as i64),
+            ),
             ("restored", JsonValue::Array(restored_records)),
             ("overridden_leases", reply::mark_texts(overridden, actor)),
             ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
@@ -3393,7 +3645,7 @@ pub(crate) fn live_swarm(
     let jail = ProfileJail::open_existing(profile.root).map_err(WorkflowError::from_plane)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let records = read_records(profile, &jail)?;
-    let mut proj = WorkspaceProjection::replay(&records)?;
+    let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
     if let Some(receipt) = swarm_receipt(&records, actor, run_id, (!status).then_some(&request))? {
@@ -3413,11 +3665,13 @@ pub(crate) fn live_swarm(
     }
     profile.require_custody(&jail)?;
     ws.tree_digest()?;
-    let root = proj.root_budget.as_mut().ok_or_else(invalid)?;
+    let mut root_probe = proj.root_budget.clone().ok_or_else(invalid)?;
     let mut names = Vec::new();
     for idx in 1..=agents {
         let name = format!("{run_id}-agent-{idx}");
-        root.carve_child(&name, budget as u64).map_err(budget_err)?;
+        root_probe
+            .carve_child(&name, budget as u64)
+            .map_err(budget_err)?;
         names.push(name);
     }
     // A non-directory parent makes Path::exists on a child look like an
@@ -3457,6 +3711,8 @@ pub(crate) fn live_swarm(
             ));
         }
     }
+    let epoch = proj.idempotency_epoch;
+    drop(proj);
     drop(records);
     let mut writer = WorkspaceWriter::new(profile, workspace_root);
     let (_, witness, ..) = writer.stores()?;
@@ -3474,14 +3730,12 @@ pub(crate) fn live_swarm(
             ]),
         )
         .map_err(|_| swarm_unknown(None, 0))?;
-    let epoch = proj.idempotency_epoch;
     let steps = swarm_steps(&mut writer, run_id, &names, &files, budget as u64, epoch);
     let result = steps.and_then(|()| {
         if undo {
             undo_in(&mut writer, actor, None, Some(before), false)?;
         }
-        WorkspaceProjection::replay(writer.stores()?.1.records())?
-            .verify_all_budgets_conserved()?;
+        projection_of(profile, writer.stores()?.1.records())?.verify_all_budgets_conserved()?;
         ws.tree_digest()?;
         Ok(())
     });
@@ -3526,7 +3780,13 @@ fn swarm_steps(
                 WorkflowError::new("INVARIANT_VIOLATION", "missing fence", JsonValue::Null)
             })
     };
-    let first = token(acquire_in(writer, &agents[0], shared, "swarm-handoff-1", None)?)?;
+    let first = token(acquire_in(
+        writer,
+        &agents[0],
+        shared,
+        "swarm-handoff-1",
+        None,
+    )?)?;
     if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend", None), Err(e) if e.code == "LEASE_CONFLICT")
     {
         return Err(WorkflowError::new(
@@ -3549,7 +3809,13 @@ fn swarm_steps(
         shared,
         format!("swarm={run_id} step=1 holder={}\n", agents[0]),
     )?;
-    let second = token(acquire_in(writer, &agents[1], shared, "swarm-handoff-2", None)?)?;
+    let second = token(acquire_in(
+        writer,
+        &agents[1],
+        shared,
+        "swarm-handoff-2",
+        None,
+    )?)?;
     if second <= first {
         return Err(WorkflowError::new(
             "INVARIANT_VIOLATION",
@@ -3584,7 +3850,7 @@ pub fn workspace_situation<'a>(
     let ws = WorkspaceJail::open(workspace_root)?;
     let profile = profile.into();
     let (jail, records, _guard) = read_profile(profile)?;
-    let proj = WorkspaceProjection::replay(&records)?;
+    let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
     let atlas = read_atlas(profile, &jail, &records)?;
@@ -3649,24 +3915,42 @@ pub fn workspace_situation<'a>(
     Ok(ok_envelope(
         confinement.achieved_level.as_str(),
         JsonValue::obj(vec![
-            ("workspace_root", JsonValue::str_val(ws.root().to_string_lossy().as_ref())),
+            (
+                "workspace_root",
+                JsonValue::str_val(ws.root().to_string_lossy().as_ref()),
+            ),
             ("witness_head_seq", JsonValue::Int(atlas.applied_seq as i64)),
             (
                 "witness_head_hash",
                 JsonValue::str_val(&atlas.witness_head_hash),
             ),
-            ("atlas_applied_seq", JsonValue::Int(atlas.applied_seq as i64)),
+            (
+                "atlas_applied_seq",
+                JsonValue::Int(atlas.applied_seq as i64),
+            ),
             ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
-            ("registered_agents", JsonValue::Int(proj.registered_agents.len() as i64)),
+            (
+                "registered_agents",
+                JsonValue::Int(proj.registered_agents.len() as i64),
+            ),
             ("root_budget", root_budget),
             ("child_budgets", JsonValue::Array(child_budgets)),
             ("active_leases", JsonValue::Array(active_leases)),
-            ("lease_conflicts", JsonValue::Int(proj.lease_conflicts as i64)),
+            (
+                "lease_conflicts",
+                JsonValue::Int(proj.lease_conflicts as i64),
+            ),
             ("branches", JsonValue::Array(branches)),
-            ("committed_edits_total", JsonValue::Int(proj.edits.len() as i64)),
+            (
+                "committed_edits_total",
+                JsonValue::Int(proj.edits.len() as i64),
+            ),
             ("active_edits", JsonValue::Int(active_edits as i64)),
             ("undone_edits", JsonValue::Int(undone_edits as i64)),
-            ("refused_exfil_count", JsonValue::Int(proj.refused_exfil_count as i64)),
+            (
+                "refused_exfil_count",
+                JsonValue::Int(proj.refused_exfil_count as i64),
+            ),
             ("workspace_tree_digest", JsonValue::str_val(&tree_digest)),
             ("workspace_file_count", JsonValue::Int(file_count as i64)),
             ("matches_initial_tree", JsonValue::Bool(matches_initial)),
@@ -3789,7 +4073,10 @@ pub fn workspace_swarm_run(
     if per_agent < 25 {
         return Err(WorkflowError::new(
             "INVALID_BUDGET_RESERVES",
-            format!("per-agent budget {per_agent} too small; provide --budget >= {}", agent_count * 40 + 40),
+            format!(
+                "per-agent budget {per_agent} too small; provide --budget >= {}",
+                agent_count * 40 + 40
+            ),
             JsonValue::Null,
         ));
     }
@@ -3934,7 +4221,14 @@ pub fn workspace_swarm_run(
     // Every agent performs a real leased edit on its own workspace file.
     for (idx, agent) in agents.iter().enumerate() {
         let rel = format!("agents/{agent}.txt");
-        workspace_lease_acquire(profile_root, workspace_root, agent, &rel, "agent slice", None)?;
+        workspace_lease_acquire(
+            profile_root,
+            workspace_root,
+            agent,
+            &rel,
+            "agent slice",
+            None,
+        )?;
         let body = format!("principal={agent}\nslot={}\nstatus=completed\n", idx + 1);
         workspace_edit(
             profile,
@@ -4000,20 +4294,38 @@ pub fn workspace_swarm_run(
         && (!undo_at_end || undo_restored_exact_tree);
 
     let report = JsonValue::obj(vec![
-                ("agents", JsonValue::Int(agent_count as i64)),
-                ("initial_tree_digest", JsonValue::str_val(&initial_tree_digest)),
-                ("over_carve_refused", JsonValue::Bool(over_carve_refused)),
-                ("lease_conflict_detected", JsonValue::Bool(lease_conflict_detected)),
-                ("fence_handoff_monotonic", JsonValue::Bool(fence_2 > fence_1)),
-                ("escape_refused", JsonValue::Bool(escape_refused)),
-                ("unleased_refused", JsonValue::Bool(unleased_refused)),
-                ("exfil_refused", JsonValue::Bool(exfil_refused)),
-                ("zero_secret_leak", JsonValue::Bool(zero_secret_leak)),
-                ("idempotency_replayed", JsonValue::Bool(idem_replayed)),
-                ("atlas_rebuild_parity", JsonValue::Bool(atlas_rebuild_parity)),
-                ("undo_executed", JsonValue::Bool(undo_at_end)),
-                ("undo_restored_exact_tree", JsonValue::Bool(undo_restored_exact_tree)),
-                ("situation", final_sit.get("data").cloned().unwrap_or(JsonValue::Null)),
+        ("agents", JsonValue::Int(agent_count as i64)),
+        (
+            "initial_tree_digest",
+            JsonValue::str_val(&initial_tree_digest),
+        ),
+        ("over_carve_refused", JsonValue::Bool(over_carve_refused)),
+        (
+            "lease_conflict_detected",
+            JsonValue::Bool(lease_conflict_detected),
+        ),
+        (
+            "fence_handoff_monotonic",
+            JsonValue::Bool(fence_2 > fence_1),
+        ),
+        ("escape_refused", JsonValue::Bool(escape_refused)),
+        ("unleased_refused", JsonValue::Bool(unleased_refused)),
+        ("exfil_refused", JsonValue::Bool(exfil_refused)),
+        ("zero_secret_leak", JsonValue::Bool(zero_secret_leak)),
+        ("idempotency_replayed", JsonValue::Bool(idem_replayed)),
+        (
+            "atlas_rebuild_parity",
+            JsonValue::Bool(atlas_rebuild_parity),
+        ),
+        ("undo_executed", JsonValue::Bool(undo_at_end)),
+        (
+            "undo_restored_exact_tree",
+            JsonValue::Bool(undo_restored_exact_tree),
+        ),
+        (
+            "situation",
+            final_sit.get("data").cloned().unwrap_or(JsonValue::Null),
+        ),
     ]);
     if !all_passed {
         let message = "a check of the swarm run failed. The evidence says which";
@@ -4081,7 +4393,7 @@ pub fn workspace_fork<'a>(
     let profile = profile.into();
     let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     if proj.branches.contains_key(branch) {
@@ -4091,12 +4403,16 @@ pub fn workspace_fork<'a>(
             JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
         ));
     }
+    drop(proj);
 
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     if fork_dir.exists() {
         return Err(WorkflowError::new(
             "BRANCH_ALREADY_EXISTS",
-            format!("fork staging directory already exists: {}", fork_dir.display()),
+            format!(
+                "fork staging directory already exists: {}",
+                fork_dir.display()
+            ),
             JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
         ));
     }
@@ -4188,14 +4504,17 @@ pub fn workspace_fork_edit(
     if new_bytes.len() > MAX_EDIT_BYTES {
         return Err(WorkflowError::new(
             "EDIT_TOO_LARGE",
-            format!("edit payload {} exceeds limit {MAX_EDIT_BYTES}", new_bytes.len()),
+            format!(
+                "edit payload {} exceeds limit {MAX_EDIT_BYTES}",
+                new_bytes.len()
+            ),
             JsonValue::Null,
         ));
     }
     let ws = WorkspaceJail::open(workspace_root)?;
     let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let mut proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     let Some(br) = proj.branches.get(branch) else {
@@ -4208,13 +4527,22 @@ pub fn workspace_fork_edit(
     if br.status != BranchStatus::Active {
         return Err(WorkflowError::new(
             "BRANCH_NOT_ACTIVE",
-            format!("fork branch `{branch}` is `{}` and cannot be edited", br.status.as_str()),
+            format!(
+                "fork branch `{branch}` is `{}` and cannot be edited",
+                br.status.as_str()
+            ),
             JsonValue::obj(vec![
                 ("branch", JsonValue::str_val(branch)),
                 ("status", JsonValue::str_val(br.status.as_str())),
             ]),
         ));
     }
+    let budget_probe = proj
+        .child_budgets
+        .get(agent)
+        .or(proj.root_budget.as_ref())
+        .cloned();
+    drop(proj);
 
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
@@ -4251,12 +4579,9 @@ pub fn workspace_fork_edit(
     }
 
     // Charge conserved budget (child ledger if carved, else root ledger; reserves protected).
-    let remaining_after = if let Some(child) = proj.child_budgets.get_mut(agent) {
-        child.spend_direct(cost).map_err(budget_err)?;
-        child.available()
-    } else if let Some(root) = proj.root_budget.as_mut() {
-        root.spend_direct(cost).map_err(budget_err)?;
-        root.available()
+    let remaining_after = if let Some(mut ledger) = budget_probe {
+        ledger.spend_direct(cost).map_err(budget_err)?;
+        ledger.available()
     } else {
         return Err(WorkflowError::new(
             "WORKSPACE_NOT_INITIALIZED",
@@ -4323,9 +4648,15 @@ pub fn workspace_fork_edit(
             ("agent", JsonValue::str_val(agent)),
             ("path", JsonValue::str_val(&norm_path)),
             ("charged", JsonValue::Int(cost as i64)),
-            ("budget_available_after", JsonValue::Int(remaining_after as i64)),
+            (
+                "budget_available_after",
+                JsonValue::Int(remaining_after as i64),
+            ),
             ("post_digest", JsonValue::str_val(&sealed_post_digest)),
-            ("branch_tree_digest", JsonValue::str_val(&branch_tree_digest)),
+            (
+                "branch_tree_digest",
+                JsonValue::str_val(&branch_tree_digest),
+            ),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
@@ -4340,9 +4671,10 @@ pub fn workspace_compare<'a>(
     branches: Option<&[String]>,
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
-    let (jail, records, _guard) = read_profile(profile.into())?;
+    let profile = profile.into();
+    let (jail, records, _guard) = read_profile(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let proj = WorkspaceProjection::replay(&records)?;
+    let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
 
     let (primary_tree_digest, primary_files) = ws.tree_digest()?;
@@ -4382,7 +4714,10 @@ pub fn workspace_compare<'a>(
                 ("branch", JsonValue::str_val(branch)),
                 ("agent", JsonValue::str_val(&rec.agent)),
                 ("status", JsonValue::str_val(rec.status.as_str())),
-                ("base_tree_digest", JsonValue::str_val(&rec.base_tree_digest)),
+                (
+                    "base_tree_digest",
+                    JsonValue::str_val(&rec.base_tree_digest),
+                ),
                 ("stale_against_primary", JsonValue::Bool(stale)),
                 ("budget_spent", JsonValue::Int(rec.budget_spent as i64)),
                 ("edit_count", JsonValue::Int(rec.edit_count as i64)),
@@ -4406,7 +4741,10 @@ pub fn workspace_compare<'a>(
                     let b_bytes = fs::read(&b_phys).unwrap_or_default();
                     let lines = String::from_utf8_lossy(&b_bytes).lines().count();
                     total_lines_added += lines;
-                    path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                    path_touchers
+                        .entry(rel.clone())
+                        .or_default()
+                        .push(branch.clone());
                     added.push(JsonValue::obj(vec![
                         ("path", JsonValue::str_val(rel)),
                         ("digest", JsonValue::str_val(b_digest)),
@@ -4422,7 +4760,10 @@ pub fn workspace_compare<'a>(
                     let (la, lr) = diff_line_counts(&p_bytes, &b_bytes);
                     total_lines_added += la;
                     total_lines_removed += lr;
-                    path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                    path_touchers
+                        .entry(rel.clone())
+                        .or_default()
+                        .push(branch.clone());
                     modified.push(JsonValue::obj(vec![
                         ("path", JsonValue::str_val(rel)),
                         ("primary_digest", JsonValue::str_val(p_digest)),
@@ -4440,7 +4781,10 @@ pub fn workspace_compare<'a>(
                 let p_bytes = fs::read(&p_phys).unwrap_or_default();
                 let lines = String::from_utf8_lossy(&p_bytes).lines().count();
                 total_lines_removed += lines;
-                path_touchers.entry(rel.clone()).or_default().push(branch.clone());
+                path_touchers
+                    .entry(rel.clone())
+                    .or_default()
+                    .push(branch.clone());
                 removed.push(JsonValue::obj(vec![
                     ("path", JsonValue::str_val(rel)),
                     ("primary_digest", JsonValue::str_val(p_digest)),
@@ -4453,14 +4797,29 @@ pub fn workspace_compare<'a>(
             ("branch", JsonValue::str_val(branch)),
             ("agent", JsonValue::str_val(&rec.agent)),
             ("status", JsonValue::str_val(rec.status.as_str())),
-            ("base_tree_digest", JsonValue::str_val(&rec.base_tree_digest)),
-            ("branch_tree_digest", JsonValue::str_val(&branch_tree_digest)),
-            ("branch_file_count", JsonValue::Int(branch_file_count as i64)),
+            (
+                "base_tree_digest",
+                JsonValue::str_val(&rec.base_tree_digest),
+            ),
+            (
+                "branch_tree_digest",
+                JsonValue::str_val(&branch_tree_digest),
+            ),
+            (
+                "branch_file_count",
+                JsonValue::Int(branch_file_count as i64),
+            ),
             ("stale_against_primary", JsonValue::Bool(stale)),
             ("budget_spent", JsonValue::Int(rec.budget_spent as i64)),
             ("edit_count", JsonValue::Int(rec.edit_count as i64)),
-            ("total_lines_added", JsonValue::Int(total_lines_added as i64)),
-            ("total_lines_removed", JsonValue::Int(total_lines_removed as i64)),
+            (
+                "total_lines_added",
+                JsonValue::Int(total_lines_added as i64),
+            ),
+            (
+                "total_lines_removed",
+                JsonValue::Int(total_lines_removed as i64),
+            ),
             ("added", JsonValue::Array(added)),
             ("modified", JsonValue::Array(modified)),
             ("removed", JsonValue::Array(removed)),
@@ -4484,7 +4843,10 @@ pub fn workspace_compare<'a>(
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            ("primary_tree_digest", JsonValue::str_val(&primary_tree_digest)),
+            (
+                "primary_tree_digest",
+                JsonValue::str_val(&primary_tree_digest),
+            ),
             ("primary_file_count", JsonValue::Int(primary_files as i64)),
             ("compared_count", JsonValue::Int(comparisons.len() as i64)),
             (
@@ -4584,7 +4946,7 @@ fn plan_promotion(
     force: bool,
 ) -> Result<Promotion, WorkflowError> {
     ensure_disjoint_roots(jail, ws)?;
-    let proj = WorkspaceProjection::replay(records)?;
+    let proj = projection_of(profile, records)?;
     proj.require_initialized(ws)?;
 
     let Some(br) = proj.branches.get(branch).cloned() else {
@@ -4618,8 +4980,14 @@ fn plan_promotion(
             ),
             JsonValue::obj(vec![
                 ("branch", JsonValue::str_val(branch)),
-                ("expected_base_digest", JsonValue::str_val(&br.base_tree_digest)),
-                ("observed_primary_digest", JsonValue::str_val(&primary_tree_digest)),
+                (
+                    "expected_base_digest",
+                    JsonValue::str_val(&br.base_tree_digest),
+                ),
+                (
+                    "observed_primary_digest",
+                    JsonValue::str_val(&primary_tree_digest),
+                ),
             ]),
         ));
     }
@@ -4996,7 +5364,10 @@ pub fn workspace_promote(
                     JsonValue::obj(vec![
                         ("action", JsonValue::str_val("workspace.promote")),
                         ("branch", JsonValue::str_val(branch)),
-                        ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),
+                        (
+                            "promoted_tree_digest",
+                            JsonValue::str_val(&promoted_tree_digest),
+                        ),
                         ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
                     ]),
                 ),
@@ -5008,11 +5379,17 @@ pub fn workspace_promote(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
             ("branch", JsonValue::str_val(branch)),
-            ("status", JsonValue::str_val(BranchStatus::Promoted.as_str())),
+            (
+                "status",
+                JsonValue::str_val(BranchStatus::Promoted.as_str()),
+            ),
             ("overridden_leases", reply::mark_texts(overridden, actor)),
             ("files_changed", JsonValue::Int(applied_paths.len() as i64)),
             ("applied_paths", JsonValue::Array(applied_paths)),
-            ("promoted_tree_digest", JsonValue::str_val(&promoted_tree_digest)),
+            (
+                "promoted_tree_digest",
+                JsonValue::str_val(&promoted_tree_digest),
+            ),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),
@@ -5032,7 +5409,7 @@ pub fn workspace_discard<'a>(
     let profile = profile.into();
     let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
-    let proj = WorkspaceProjection::replay(witness.records())?;
+    let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
     let Some(br) = proj.branches.get(branch) else {
@@ -5049,6 +5426,7 @@ pub fn workspace_discard<'a>(
             JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
         ));
     }
+    drop(proj);
 
     let op_seq = witness.head_seq() + 1;
     let op_id = format!("op-discard-{branch}-{op_seq}");
@@ -5091,7 +5469,10 @@ pub fn workspace_discard<'a>(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
             ("branch", JsonValue::str_val(branch)),
-            ("status", JsonValue::str_val(BranchStatus::Discarded.as_str())),
+            (
+                "status",
+                JsonValue::str_val(BranchStatus::Discarded.as_str()),
+            ),
             ("witness_seq", JsonValue::Int(commit.seq as i64)),
             ("atlas_cut_digest", JsonValue::str_val(atlas.cut_digest())),
         ]),

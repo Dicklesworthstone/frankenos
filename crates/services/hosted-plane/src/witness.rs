@@ -456,7 +456,7 @@ pub struct WitnessRecord {
 }
 
 impl WitnessRecord {
-    fn compute_hash(
+    pub(crate) fn compute_hash(
         seq: u64,
         prev_hash: &str,
         op_id: &str,
@@ -469,6 +469,8 @@ impl WitnessRecord {
             "FOS-WITNESS-V1\0{seq}\0{prev_hash}\0{op_id}\0{principal}\0{}\0{canonical_payload}",
             kind.as_str()
         );
+        #[cfg(test)]
+        settle_tests::record_hashed_bytes(preimage.len() as u64);
         blake3_hex(preimage.as_bytes())
     }
 
@@ -1174,6 +1176,8 @@ pub(crate) use settle_tests::disk;
 fn write_line(file: &mut File, line: &[u8]) -> io::Result<()> {
     // A full disk takes the first part of a line.
     disk(DiskStep::Write).or_else(|e| file.write_all(&line[..line.len() / 2]).and(Err(e)))?;
+    #[cfg(test)]
+    settle_tests::record_written_bytes(line.len() as u64);
     file.write_all(line)
 }
 
@@ -2398,6 +2402,27 @@ pub(crate) mod settle_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct WorkCounts {
+        pub(crate) encoded_bytes: u64,
+        pub(crate) hashed_bytes: u64,
+        pub(crate) written_bytes: u64,
+        pub(crate) workspace_replays: u64,
+    }
+
+    impl WorkCounts {
+        pub(crate) fn delta(self, earlier: Self) -> Self {
+            Self {
+                encoded_bytes: self.encoded_bytes.saturating_sub(earlier.encoded_bytes),
+                hashed_bytes: self.hashed_bytes.saturating_sub(earlier.hashed_bytes),
+                written_bytes: self.written_bytes.saturating_sub(earlier.written_bytes),
+                workspace_replays: self
+                    .workspace_replays
+                    .saturating_sub(earlier.workspace_replays),
+            }
+        }
+    }
+
     thread_local! {
         static PLAN: RefCell<Vec<DiskStep>> = const { RefCell::new(Vec::new()) };
         static PASSES: Cell<usize> = const { Cell::new(0) };
@@ -2405,6 +2430,37 @@ pub(crate) mod settle_tests {
         pub(crate) static WHOLE_READS: Cell<u64> = const { Cell::new(0) };
         /// What `now_ms` answers in this thread, in place of the real time.
         pub(crate) static CLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Work counters for `fos-zckc7.13` (exact encoded, hashed, written bytes
+        /// and replayed workspace records on this thread).
+        static ENCODED_BYTES: Cell<u64> = const { Cell::new(0) };
+        static HASHED_BYTES: Cell<u64> = const { Cell::new(0) };
+        static WRITTEN_BYTES: Cell<u64> = const { Cell::new(0) };
+        static WORKSPACE_REPLAYS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_encoded_bytes(n: u64) {
+        ENCODED_BYTES.with(|c| c.set(c.get().saturating_add(n)));
+    }
+
+    pub(crate) fn record_hashed_bytes(n: u64) {
+        HASHED_BYTES.with(|c| c.set(c.get().saturating_add(n)));
+    }
+
+    pub(crate) fn record_written_bytes(n: u64) {
+        WRITTEN_BYTES.with(|c| c.set(c.get().saturating_add(n)));
+    }
+
+    pub(crate) fn record_workspace_replay() {
+        WORKSPACE_REPLAYS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(crate) fn work_counts() -> WorkCounts {
+        WorkCounts {
+            encoded_bytes: ENCODED_BYTES.get(),
+            hashed_bytes: HASHED_BYTES.get(),
+            written_bytes: WRITTEN_BYTES.get(),
+            workspace_replays: WORKSPACE_REPLAYS.get(),
+        }
     }
 
     /// Each planned step fails once, in this order.

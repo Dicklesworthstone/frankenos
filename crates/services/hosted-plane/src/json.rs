@@ -98,6 +98,8 @@ impl JsonValue {
     pub fn to_canonical_string(&self) -> String {
         let mut out = String::new();
         self.write_canonical(&mut out);
+        #[cfg(test)]
+        crate::witness::settle_tests::record_encoded_bytes(out.len() as u64);
         out
     }
 
