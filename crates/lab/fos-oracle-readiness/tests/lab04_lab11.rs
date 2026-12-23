@@ -169,8 +169,18 @@ fn fos_ofj_quiescence_and_obligation_linearity_controls() {
     for &case_id in fos_oracle_readiness::g1::FROZEN_G1_CASE_IDS {
         let rep1 = fos_oracle_readiness::g1::run_g1_case(case_id).expect("G1 case runs");
         let rep2 = fos_oracle_readiness::g1::run_g1_case(case_id).expect("G1 replay runs");
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            println!(
+                "row=g1-observation {run} {case_id} {} {} {}-{}",
+                rep1.step_count,
+                rep1.failing_step.unwrap_or(0),
+                rep1.observed_fault.as_deref().unwrap_or("clean"),
+                rep1.page_size,
+            );
+        }
         assert!(rep1.passed, "G1 case `{case_id}` failed: {rep1:?}");
         assert_eq!(rep1.trace_sha256, rep2.trace_sha256, "replay determinism");
+        assert_eq!(rep1, rep2, "G1 replay changed a transition");
         if rep1.expects_fault {
             assert!(
                 rep1.failing_step.is_some() && rep1.observed_fault.is_some(),

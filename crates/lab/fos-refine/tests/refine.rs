@@ -264,6 +264,7 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
         Stop { deferred: bool, resumed: bool },
         Continuation(u64, u64),
         Waiting { references: u32, holds: usize },
+        SiblingStopped { continuation: u64, root: u64 },
         Released(Vec<u64>),
         Reuse { scrubbed: bool, generation: u64 },
     }
@@ -293,11 +294,13 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
             let peer_state = runtime.instance(peer).unwrap();
             let continuation = 0xabcd_0010_u64;
             let root = 0x1_0000_8000_u64;
+            let sibling_continuation = 0xabcd_0020;
+            let sibling_root = root + page_size;
             runtime
                 .register_thread(10, victim, continuation, &mut budget)
                 .unwrap();
             runtime
-                .register_thread(11, victim, 0xabcd_0020, &mut budget)
+                .register_thread(11, victim, sibling_continuation, &mut budget)
                 .unwrap();
             let completed = runtime
                 .acquire_hold(victim, 71, 1, true, &mut budget)
@@ -315,13 +318,35 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
             };
             let mut pool = ComponentStackPool::new();
             let stack = pool.acquire(owner).unwrap();
+            let sibling = pool.acquire(owner).unwrap();
             pool.record_hold(owner, completed).unwrap();
             pool.record_hold(owner, partial).unwrap();
             let shared = Mutex::new(pool);
             let history = Mutex::new(Vec::new());
+            let rendezvous = Mutex::new(None);
             let turns = run(2, &[1, 0, 1, 0], |cpu| {
                 if cpu.id() == 1 {
-                    let pin = shared.lock().unwrap().add_ref(stack).unwrap();
+                    let mut other = ComponentPivot::new();
+                    let pin = {
+                        let mut pool = shared.lock().unwrap();
+                        let pin = pool.add_ref(stack).unwrap();
+                        other
+                            .begin_enter_component(
+                                &mut pool,
+                                owner,
+                                sibling,
+                                sibling_continuation,
+                                sibling_root,
+                                0,
+                                false,
+                                8192,
+                            )
+                            .unwrap();
+                        other.finish_enter_component(&pool).unwrap();
+                        other.begin_pivot_to_core(&pool, 8192).unwrap();
+                        other.enter_core_body(&pool).unwrap();
+                        pin
+                    };
                     cpu.yield_now()?;
                     let mut pool = shared.lock().unwrap();
                     assert_eq!(
@@ -329,6 +354,32 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                         Err(ComponentError::RetiredStackCannotReturn)
                     );
                     pool.release_ref(pin).unwrap();
+                    // Acknowledging the pointer is not a stop. CPU 1 is still
+                    // inside a protected core call with its own continuation.
+                    assert_eq!(other.core_depth(), 1);
+                    assert_eq!(
+                        pool.verify_resumable(sibling),
+                        Err(ComponentError::RetiredStackCannotReturn)
+                    );
+                    assert_eq!(
+                        pool.drain_retired_holds(owner, |_| panic!("sibling still attached")),
+                        Err(ComponentError::InstanceStillActive)
+                    );
+                    assert_eq!(
+                        pool.reclaim(stack, |_| panic!("scrub before sibling stop")),
+                        Err(ComponentError::InstanceStillActive)
+                    );
+                    let stop = other.finish_core_call(&mut pool).unwrap().unwrap();
+                    assert_eq!(stop.retired_stack, sibling);
+                    assert_eq!(stop.quarantined_holds, 2);
+                    assert_eq!(other.phase(), TransitionPhase::CoreIdle);
+                    assert_eq!(other.depth(), 0);
+                    assert_eq!(other.core_depth(), 0);
+                    assert!(other.resume_component(&pool).is_err());
+                    *rendezvous.lock().unwrap() = Some(Event::SiblingStopped {
+                        continuation: stop.core_continuation,
+                        root: stop.saved_root,
+                    });
                     return Ok(());
                 }
 
@@ -411,6 +462,11 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                 }
                 cpu.yield_now()?;
                 let mut pool = shared.lock().unwrap();
+                events.push(rendezvous.lock().unwrap().take().unwrap());
+                assert_eq!(
+                    pool.reclaim(sibling, |_| panic!("scrub before release")),
+                    Err(ComponentError::HoldsOutstanding)
+                );
                 let mut released = Vec::new();
                 pool.drain_retired_holds(owner, |id| released.push(id))
                     .unwrap();
@@ -425,9 +481,18 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                     Ok(())
                 })
                 .unwrap();
+                assert_eq!(pool.acquire(next), Err(ComponentError::InstanceStillActive));
+                let mut sibling_bytes = vec![0x5a; page_size as usize];
+                pool.reclaim(sibling, |handle| {
+                    assert_eq!(handle, sibling);
+                    sibling_bytes.fill(0);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(pool.active_count(), 0);
                 let reused = pool.try_reuse_slot(stack.slot(), next).unwrap();
                 events.push(Event::Reuse {
-                    scrubbed: bytes.iter().all(|&b| b == 0),
+                    scrubbed: bytes.iter().chain(&sibling_bytes).all(|&b| b == 0),
                     generation: reused.generation(),
                 });
                 assert!(pool.verify_resumable(stack).is_err());
@@ -462,6 +527,10 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                     references: 2,
                     holds: 2,
                 },
+                Event::SiblingStopped {
+                    continuation: runtime.thread(11).unwrap().protected_continuation_pc,
+                    root: sibling_root,
+                },
                 Event::Released(vec![completed, partial]),
                 Event::Reuse {
                     scrubbed: true,
@@ -469,8 +538,20 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                 },
             ];
             let observed = history.into_inner().unwrap();
+            let report = |name: &str, history: &[Event]| {
+                let first = difference(&expected, history);
+                if let Ok(run) = std::env::var("FOS_G1_RUN") {
+                    let step = first.map_or(0, |i| i + 1);
+                    let result = if first.is_none() { "clean" } else { "mismatch" };
+                    println!(
+                        "row=g1-observation {run} retire-{page_size}-{phase:?}-{name} {} {step} {result}",
+                        history.len(),
+                    );
+                }
+                first
+            };
             assert_eq!(
-                difference(&expected, &observed),
+                report("intact", &observed),
                 None,
                 "page={page_size} phase={phase:?} expected={expected:?} observed={observed:?}"
             );
@@ -490,9 +571,10 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
                         generation: 2,
                     },
                 ),
-                (3, Event::Released(vec![completed, completed])),
+                (3, Event::SiblingStopped { continuation, root }),
+                (4, Event::Released(vec![completed, completed])),
                 (
-                    4,
+                    5,
                     Event::Reuse {
                         scrubbed: false,
                         generation: 2,
@@ -501,7 +583,7 @@ fn fos_3ujm_component_retirement_across_two_lab_cpus() {
             ] {
                 let mut mutant = observed.clone();
                 mutant[step] = wrong;
-                assert_eq!(difference(&expected, &mutant), Some(step));
+                assert_eq!(report(&format!("corrupt-{step}"), &mutant), Some(step));
             }
         }
     }
