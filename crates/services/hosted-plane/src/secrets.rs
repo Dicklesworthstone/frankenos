@@ -243,6 +243,7 @@ pub struct SecretsVault {
     witness: HostedWitness,
     next_audit_seq: u64,
     custody: Option<CustodyKey>,
+    custody_cache: Result<CachedWitnessCustody, &'static str>,
 }
 
 impl SecretsVault {
@@ -253,6 +254,10 @@ impl SecretsVault {
         initial_boot: ObservedBootProfile,
     ) -> Self {
         let next_audit_seq = witness.head_seq().saturating_add(1);
+        let mut custody_cache = CachedWitnessCustody::default();
+        let custody_cache = custody_cache
+            .apply_all(witness.records())
+            .map(|()| custody_cache);
         Self {
             operator_passphrase_digest: blake3_hex(operator_passphrase.as_bytes()),
             seal_policy,
@@ -266,6 +271,7 @@ impl SecretsVault {
             witness,
             next_audit_seq,
             custody: None,
+            custody_cache,
         }
     }
 
@@ -292,6 +298,12 @@ impl SecretsVault {
         self.witness
             .append(&op_id, actor, WitnessKind::OpCommit, payload)
             .map_err(|e| SecretError::Witness(e.to_string()))?;
+        if let Ok(cache) = &mut self.custody_cache
+            && let Some(tail) = self.witness.records().get(cache.applied_seq as usize..)
+            && let Err(e) = cache.apply_all(tail)
+        {
+            self.custody_cache = Err(e);
+        }
         // A number that no record has stays free. Otherwise the numbers get ahead of
         // the length of the log, and the next start gives one of them out again.
         self.next_audit_seq = self.next_audit_seq.saturating_add(1);
@@ -874,16 +886,44 @@ impl SecretsVault {
         })
     }
 
+    fn matches_custody(
+        &self,
+        expected: &CustodyView,
+        salt_digest: Option<&str>,
+        expected_zones: &BTreeSet<String>,
+        custody_exists: bool,
+    ) -> bool {
+        if custody_exists && salt_digest.is_none() {
+            return false;
+        }
+        let has_history =
+            !expected.is_empty() || salt_digest.is_some() || !expected_zones.is_empty();
+        if !has_history {
+            return self.secrets.is_empty() && self.tightened_egress_zones.is_empty();
+        }
+        custody_exists
+            && salt_digest.is_some()
+            && self.sealed_available
+            && self.custody.as_ref().is_some_and(|c| c.bound)
+            && self.secrets.len() == expected.len()
+            && self.secrets.values().all(|entry| {
+                expected.get(&entry.secret_id)
+                    == Some(&(
+                        entry.version,
+                        entry.all_historical_materials.len(),
+                        entry.revoked,
+                    ))
+            })
+            && self.tightened_egress_zones == *expected_zones
+    }
+
     /// A reopened audit journal does not restore credential custody. A writer
     /// must see the same history as the broker, including all earlier versions.
     pub(crate) fn covers_workspace_history(
         live: Option<&Self>,
         jail: &ProfileJail,
     ) -> Result<bool, PlaneError> {
-        let audit = HostedWitness::verify_and_read_all(jail, "secrets-witness.log")?;
-        let Ok((expected, salt_digest, expected_zones)) = witness_custody(&audit) else {
-            return Ok(false);
-        };
+        let log_path = jail.resolve_rel("secrets-witness.log")?;
         let custody_path = jail.resolve_rel(CUSTODY_FILE)?;
         let custody_exists = match fs::symlink_metadata(&custody_path) {
             Ok(meta) => {
@@ -895,6 +935,55 @@ impl SecretsVault {
             Err(e) if e.kind() == ErrorKind::NotFound => false,
             Err(_) => return Ok(false),
         };
+        if let Some(vault) = live {
+            if vault.witness.log_path() != log_path {
+                return Ok(false);
+            }
+            match vault.witness.must_reload() {
+                Ok(false) => {
+                    let Ok(cache) = &vault.custody_cache else {
+                        return Ok(false);
+                    };
+                    let records = vault.witness.records();
+                    let applied = usize::try_from(cache.applied_seq).unwrap_or(usize::MAX);
+                    if applied > records.len() {
+                        return Ok(false);
+                    }
+                    let tail = &records[applied..];
+                    let owned_cache;
+                    let current = if tail.is_empty() || !tail.iter().any(is_custody_record) {
+                        cache
+                    } else {
+                        let mut next = cache.clone();
+                        if next.apply_all(tail).is_err() {
+                            return Ok(false);
+                        }
+                        owned_cache = next;
+                        &owned_cache
+                    };
+                    return Ok(vault.matches_custody(
+                        &current.view,
+                        current.salt_digest.as_deref(),
+                        &current.tightened_zones,
+                        custody_exists,
+                    ));
+                }
+                Ok(true) => {
+                    // External append or unsettled tail: verify the full log on disk so
+                    // any disagreement with `vault.witness.records()` fails closed below.
+                }
+                Err(PlaneError::ChainTampered(_)) => {
+                    // Deleted, truncated, or last-record-tampered `secrets-witness.log`
+                    // fails closed as `CUSTODY_UNAVAILABLE` (`fos-k378y`, `fos-zckc7.13`).
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let audit = HostedWitness::verify_and_read_all(jail, "secrets-witness.log")?;
+        let Ok((expected, salt_digest, expected_zones)) = witness_custody(&audit) else {
+            return Ok(false);
+        };
         if custody_exists && salt_digest.is_none() {
             return Ok(false);
         }
@@ -903,28 +992,15 @@ impl SecretsVault {
         let Some(vault) = live else {
             return Ok(!has_history && !custody_exists);
         };
-        if vault.witness.log_path() != jail.resolve_rel("secrets-witness.log")?
-            || vault.witness.records() != audit
-        {
+        if vault.witness.log_path() != log_path || vault.witness.records() != audit {
             return Ok(false);
         }
-        if !has_history {
-            return Ok(vault.secrets.is_empty() && vault.tightened_egress_zones.is_empty());
-        }
-        Ok(custody_exists
-            && salt_digest.is_some()
-            && vault.sealed_available
-            && vault.custody.as_ref().is_some_and(|c| c.bound)
-            && vault.secrets.len() == expected.len()
-            && vault.secrets.values().all(|entry| {
-                expected.get(&entry.secret_id)
-                    == Some(&(
-                        entry.version,
-                        entry.all_historical_materials.len(),
-                        entry.revoked,
-                    ))
-            })
-            && vault.tightened_egress_zones == expected_zones)
+        Ok(vault.matches_custody(
+            &expected,
+            salt_digest.as_deref(),
+            &expected_zones,
+            custody_exists,
+        ))
     }
 
     /// Only a decision leaves custody. Check arbitrary bytes, including binary
@@ -1199,7 +1275,10 @@ impl SecretsVault {
         tightened_egress_zones: &BTreeSet<String>,
     ) -> Result<(), SecretError> {
         let fail = |why: &str| SecretError::Witness(format!("custody_seal_failed:{why}"));
-        let custody = self.custody.as_ref().ok_or_else(|| fail("no_custody_key"))?;
+        let custody = self
+            .custody
+            .as_ref()
+            .ok_or_else(|| fail("no_custody_key"))?;
         let nonce: [u8; aead::NONCE_LEN] = os_random().map_err(fail)?;
         let seq = self.witness.head_seq();
         let head = self.witness.head_hash().to_string();
@@ -1242,97 +1321,132 @@ impl CustodyKey {
 /// and whether it is revoked.
 type CustodyView = BTreeMap<String, (u64, usize, bool)>;
 
+/// Incrementally tracked credential custody state derived from `secrets-witness.log`
+/// (`fos-zckc7.13`), sharing the exact record parser used by full-log replay.
+#[derive(Clone, Debug, Default)]
+struct CachedWitnessCustody {
+    view: CustodyView,
+    salt_digest: Option<String>,
+    tightened_zones: BTreeSet<String>,
+    applied_seq: u64,
+}
+
+impl CachedWitnessCustody {
+    fn apply_all(&mut self, records: &[WitnessRecord]) -> Result<(), &'static str> {
+        for record in records {
+            self.apply_record(record)?;
+        }
+        Ok(())
+    }
+
+    fn apply_record(&mut self, record: &WitnessRecord) -> Result<(), &'static str> {
+        let field = |name: &str| record.payload.get(name).and_then(JsonValue::as_str);
+        if let Some(method) = field("method")
+            && matches!(
+                method,
+                "secret.add"
+                    | "secret.rotate"
+                    | "secret.revoke"
+                    | "secret.r3_declassify"
+                    | CUSTODY_BIND
+            )
+        {
+            if record.kind != WitnessKind::OpCommit {
+                return Err("witness_unreadable");
+            }
+            let summary = field("summary").ok_or("witness_unreadable")?;
+            let change = match method {
+                "secret.add" => summary.strip_prefix("added:"),
+                "secret.rotate" => summary.strip_prefix("rotated:"),
+                "secret.revoke" => {
+                    let id = summary
+                        .strip_prefix("revoked:")
+                        .ok_or("witness_unreadable")?;
+                    SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
+                    self.view.get_mut(id).ok_or("witness_unreadable")?.2 = true;
+                    self.applied_seq = self.applied_seq.saturating_add(1);
+                    return Ok(());
+                }
+                "secret.r3_declassify" => {
+                    let rest = summary
+                        .strip_prefix("unbrokered_disclosure:secret=")
+                        .and_then(|s| s.strip_suffix(":egress_tightened=true"))
+                        .ok_or("witness_unreadable")?;
+                    let (id, zone) = rest.split_once(":zone=").ok_or("witness_unreadable")?;
+                    SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
+                    SecretsVault::validate_zone_id(zone).map_err(|_| "witness_unreadable")?;
+                    let slot = self.view.get(id).ok_or("witness_unreadable")?;
+                    if slot.2 {
+                        return Err("witness_unreadable");
+                    }
+                    self.tightened_zones.insert(zone.to_string());
+                    self.applied_seq = self.applied_seq.saturating_add(1);
+                    return Ok(());
+                }
+                CUSTODY_BIND if self.salt_digest.is_none() => {
+                    let digest = summary
+                        .strip_prefix("salt:")
+                        .filter(|s| {
+                            s.strip_prefix("blake3:").is_some_and(|hex| {
+                                hex.len() == 64
+                                    && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                            })
+                        })
+                        .ok_or("witness_unreadable")?;
+                    self.salt_digest = Some(digest.to_string());
+                    self.applied_seq = self.applied_seq.saturating_add(1);
+                    return Ok(());
+                }
+                CUSTODY_BIND => return Err("rebound"),
+                _ => return Err("witness_unreadable"),
+            };
+            let (id, version) = change
+                .and_then(|rest| rest.rsplit_once(":v"))
+                .ok_or("witness_unreadable")?;
+            SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
+            if version.is_empty()
+                || !version.bytes().all(|b| b.is_ascii_digit())
+                || (version.len() > 1 && version.starts_with('0'))
+            {
+                return Err("witness_unreadable");
+            }
+            let version: u64 = version.parse().map_err(|_| "witness_unreadable")?;
+            let slot = self.view.entry(id.to_string()).or_insert((0, 0, false));
+            if slot.2 || (method == "secret.rotate" && slot.0 == 0) {
+                return Err("witness_unreadable");
+            }
+            if Some(version) != slot.0.checked_add(1) {
+                return Err("witness_unreadable");
+            }
+            slot.0 = version;
+            slot.1 += 1;
+        }
+        self.applied_seq = self.applied_seq.saturating_add(1);
+        Ok(())
+    }
+}
+
 /// The credential state the Witness records, the custody salt's digest,
 /// and all zones that received explicit R3 declassification.
 fn witness_custody(
     records: &[WitnessRecord],
 ) -> Result<(CustodyView, Option<String>, BTreeSet<String>), &'static str> {
-    let mut view = CustodyView::new();
-    let mut salt = None;
-    let mut tightened_zones = BTreeSet::new();
-    for record in records {
-        let field = |name: &str| record.payload.get(name).and_then(JsonValue::as_str);
-        let Some(method) = field("method") else {
-            continue;
-        };
-        if !matches!(
-            method,
+    let mut cache = CachedWitnessCustody::default();
+    cache.apply_all(records)?;
+    Ok((cache.view, cache.salt_digest, cache.tightened_zones))
+}
+
+fn is_custody_record(record: &WitnessRecord) -> bool {
+    matches!(
+        record.payload.get("method").and_then(JsonValue::as_str),
+        Some(
             "secret.add"
                 | "secret.rotate"
                 | "secret.revoke"
                 | "secret.r3_declassify"
                 | CUSTODY_BIND
-        ) {
-            continue;
-        }
-        if record.kind != WitnessKind::OpCommit {
-            return Err("witness_unreadable");
-        }
-        let summary = field("summary").ok_or("witness_unreadable")?;
-        let change = match method {
-            "secret.add" => summary.strip_prefix("added:"),
-            "secret.rotate" => summary.strip_prefix("rotated:"),
-            "secret.revoke" => {
-                let id = summary
-                    .strip_prefix("revoked:")
-                    .ok_or("witness_unreadable")?;
-                SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
-                view.get_mut(id).ok_or("witness_unreadable")?.2 = true;
-                continue;
-            }
-            "secret.r3_declassify" => {
-                let rest = summary
-                    .strip_prefix("unbrokered_disclosure:secret=")
-                    .and_then(|s| s.strip_suffix(":egress_tightened=true"))
-                    .ok_or("witness_unreadable")?;
-                let (id, zone) = rest.split_once(":zone=").ok_or("witness_unreadable")?;
-                SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
-                SecretsVault::validate_zone_id(zone).map_err(|_| "witness_unreadable")?;
-                let slot = view.get(id).ok_or("witness_unreadable")?;
-                if slot.2 {
-                    return Err("witness_unreadable");
-                }
-                tightened_zones.insert(zone.to_string());
-                continue;
-            }
-            CUSTODY_BIND if salt.is_none() => {
-                let digest = summary
-                    .strip_prefix("salt:")
-                    .filter(|s| {
-                        s.strip_prefix("blake3:").is_some_and(|hex| {
-                            hex.len() == 64
-                                && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                        })
-                    })
-                    .ok_or("witness_unreadable")?;
-                salt = Some(digest.to_string());
-                continue;
-            }
-            CUSTODY_BIND => return Err("rebound"),
-            _ => continue,
-        };
-        let (id, version) = change
-            .and_then(|rest| rest.rsplit_once(":v"))
-            .ok_or("witness_unreadable")?;
-        SecretsVault::validate_secret_id(id).map_err(|_| "witness_unreadable")?;
-        if version.is_empty()
-            || !version.bytes().all(|b| b.is_ascii_digit())
-            || (version.len() > 1 && version.starts_with('0'))
-        {
-            return Err("witness_unreadable");
-        }
-        let version: u64 = version.parse().map_err(|_| "witness_unreadable")?;
-        let slot = view.entry(id.to_string()).or_insert((0, 0, false));
-        if slot.2 || (method == "secret.rotate" && slot.0 == 0) {
-            return Err("witness_unreadable");
-        }
-        if Some(version) != slot.0.checked_add(1) {
-            return Err("witness_unreadable");
-        }
-        slot.0 = version;
-        slot.1 += 1;
-    }
-    Ok((view, salt, tightened_zones))
+        )
+    )
 }
 
 fn custody_change(record: &WitnessRecord) -> bool {
