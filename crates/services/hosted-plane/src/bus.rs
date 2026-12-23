@@ -11121,10 +11121,40 @@ mod lease_tests {
         ) -> JsonValue {
             self.ops += 1;
             let op_id = format!("{}-{}", who.principal, self.ops);
+            let known = self.state.witness.records().len();
             let (state, args) = (&mut self.state, as_sent(method, args.clone()));
             match state.dispatch_method("fos", "r", who, true, &op_id, method, &args) {
-                DispatchOutcome::Reply(reply) => reply,
+                DispatchOutcome::Reply(reply) => {
+                    self.judge(method, &reply, known);
+                    reply
+                }
                 _ => panic!("no reply to {op_id}"),
+            }
+        }
+
+        /// Whatever a test asks for: the audit has a rule for each new record
+        /// (`fos-hvqp0.1`), and a reply that names the state of the view gives the
+        /// digest that the log gives (`fos-zckc7.13`). The receipt of the request holds
+        /// the reply, so the digest is the one before it. A stored receipt has the one
+        /// of its time, and `atlas.rebuild` can stop at an earlier record.
+        fn judge(&self, method: &str, reply: &JsonValue, known: usize) {
+            let records = self.state.witness.records();
+            for rec in records.get(known..).unwrap_or_default() {
+                assert!(crate::audit::has_rule(rec), "{method}: {rec:?}");
+            }
+            let of = |key| reply.get("data").and_then(|data| data.get(key));
+            if method == "atlas.rebuild" || of("replayed") == Some(&JsonValue::Bool(true)) {
+                return;
+            }
+            let new = records.last().filter(|_| records.len() > known);
+            let receipt =
+                new.is_some_and(|rec| crate::witness::is_request_done(rec.kind, &rec.payload));
+            let before = &records[..records.len() - usize::from(receipt)];
+            for name in ["atlas_cut_digest", "cut_digest"] {
+                if let Some(shown) = of(name).and_then(JsonValue::as_str) {
+                    let rebuilt = HostedAtlas::rebuild_from_records(before).unwrap();
+                    assert_eq!(shown, rebuilt.cut_digest(), "{method}");
+                }
             }
         }
 
@@ -12769,7 +12799,7 @@ mod approval_tests {
         plane.remove();
     }
 
-    fn words(given: &[(&'static str, &str)]) -> Args {
+    pub(super) fn words(given: &[(&'static str, &str)]) -> Args {
         let given = given.iter();
         given.map(|(k, v)| (*k, JsonValue::str_val(*v))).collect()
     }
@@ -13139,7 +13169,7 @@ mod approval_tests {
 /// (`fos-zckc7.15`). And no operation id stops the server (`fos-zckc7.16`).
 #[cfg(test)]
 mod recorded_tests {
-    use super::approval_tests::introduce;
+    use super::approval_tests::{introduce, words};
     use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::{Cut, Sync, Write};
@@ -13715,6 +13745,158 @@ mod recorded_tests {
         plane.remove();
     }
 
+    /// Each place where the vault or the identities refuse on the record, first while
+    /// their log takes none. The refusal is the same as with a record, and the log says
+    /// afterwards what it has missed.
+    #[test]
+    fn fos_zckc7_7_each_refusal_stands_without_its_record() {
+        /// What the log calls it, how the reason there begins, and what the caller gets.
+        type Refusal = [&'static str; 3];
+        fn check(plane: &mut Plane, refusal: Refusal, ask: impl Fn(&mut Plane) -> JsonValue) {
+            let [name, why, expected] = refusal;
+            let log = |plane: &Plane| {
+                let logs = [plane.state.vault.witness(), plane.state.identity.witness()];
+                let log = logs[usize::from(name.starts_with("identity"))];
+                (log.records().to_vec(), log.lost().clone())
+            };
+            let (before, _) = log(plane);
+            fail(&[Write; 8]);
+            let reply = ask(plane);
+            fail(&[]);
+            assert_eq!(code(&reply), expected, "{why}: {reply:?}");
+            let lost = BTreeMap::from([(name.to_owned(), 1)]);
+            assert_eq!(log(plane), (before.clone(), lost), "{why}");
+            if let Some(warnings) = reply.get("warnings").and_then(JsonValue::as_array) {
+                let codes = warnings.iter().filter_map(|w| w.get("code"));
+                assert!(
+                    codes.eq([&text("REFUSAL_NOT_RECORDED")]),
+                    "{why}: {reply:?}"
+                );
+            }
+
+            data(&plane.call("ann", "atlas.query", vec![]));
+            assert_eq!(code(&ask(plane)), expected, "{why}");
+            let (after, lost) = log(plane);
+            assert!(lost.is_empty(), "{why}: {lost:?}");
+            let [gap, last] = &after[before.len()..] else {
+                panic!("{why}: {:?}", &after[before.len()..]);
+            };
+            let missed = JsonValue::obj(vec![(name, JsonValue::Int(1))]);
+            assert_eq!(gap.payload.get("lost_refusals"), Some(&missed), "{why}");
+            assert_eq!(last.payload.get("method"), Some(&text(name)), "{why}");
+            let told = ["detail", "summary"].map(|key| last.payload.get(key));
+            let told = told.into_iter().flatten().find_map(JsonValue::as_str);
+            assert!(told.unwrap().starts_with(why), "{why}: {told:?}");
+        }
+
+        const LOGIN: &str = "identity.login_denied";
+        const APPROVAL: &str = "identity.approval_denied";
+        const BIND: &str = "identity.delegated_bind_denied";
+        const TO: &str = "https://api.example";
+        let mut plane = Plane::new("stores");
+        with_secret_and_key(&mut plane);
+        let delegate = |from| {
+            let to = [("new_key_id", "gone"), ("agent_principal", "bob")];
+            let key = [("delegator_key_id", from), ("pubkey_fp", "f5")];
+            words(&[key, to].concat())
+        };
+        data(&plane.call("op", "identity.delegate", delegate("l")));
+        let key = |id| words(&[("key_id", id)]);
+        data(&plane.call("op", "identity.revoke", key("gone")));
+        let bound = |id| {
+            let mut args = bind("m");
+            args[0].1 = text(id);
+            args
+        };
+        let at_console = words(&[("key_id", "r"), ("transport", "local-console")]);
+        let [revoked, no_key] = ["revoked_authoritatively", "KEY_REVOKED_AUTHORITATIVELY"];
+        let early = "DELEGATED_KEY_REVOKED_BEFORE_BIND";
+        #[rustfmt::skip]
+        let served = [
+            ("identity.password-login", words(&[("username", "root")]), [LOGIN, "remote_password_auth_forbidden", "REMOTE_PASSWORD_AUTH_FORBIDDEN"]),
+            ("identity.auth", key("gone"), [LOGIN, revoked, no_key]),
+            ("identity.auth", key("k"), [LOGIN, "delegated_agent_key_requires_session_bind", "INCOMPLETE_ATTRIBUTION"]),
+            ("identity.auth", key("a"), [LOGIN, "approval_key_cannot_login", "KEY_ROLE_FORBIDDEN"]),
+            ("identity.auth", key("r"), [LOGIN, "console_recovery_remote_forbidden", "CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY"]),
+            ("identity.auth", at_console, [LOGIN, "recovery_epoch_mismatch", "RECOVERY_EPOCH_MISMATCH"]),
+            ("identity.may-approve", key("gone"), [APPROVAL, revoked, no_key]),
+            ("identity.may-approve", key("l"), [APPROVAL, "self_approval_forbidden", "SELF_APPROVAL_FORBIDDEN"]),
+            ("identity.delegate", delegate("r"), ["identity.delegate_denied", "console_recovery_cannot_delegate", "KEY_ROLE_FORBIDDEN"]),
+            ("identity.bind-agent", bound("gone"), [BIND, "delegated_key_revoked_before_bind", early]),
+            ("identity.bind-agent", bound("l"), [BIND, "non_delegated_key_role", "INCOMPLETE_ATTRIBUTION"]),
+            ("secret.export-raw", words(&[("secret_id", "s")]), ["secret.raw_bytes_denied", "refused_raw_export", "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY"]),
+        ];
+        let mut tried = served.len();
+        for (method, args, refusal) in served {
+            check(&mut plane, refusal, |plane| {
+                plane.call("op", method, args.clone())
+            });
+        }
+
+        // The session that got the reference is over.
+        let first = introduce(&mut plane, "ann", "d1");
+        let reference = [("ref_id", "r"), ("client_id", "ann"), ("secret_id", "s")];
+        let to = [("allowed_destination", TO)];
+        let issue = words(&[&reference[..], &to].concat());
+        data(&plane.call("op", "secret.issue-ref", issue));
+        data(&plane.call_as(&first, "session.end", &JsonValue::obj(vec![])));
+        let second = introduce(&mut plane, "ann", "d2");
+        let sign = [
+            ("ref_id", "r"),
+            ("destination", TO),
+            ("payload_digest", "d"),
+        ];
+        let sign = JsonValue::obj(words(&sign));
+        let moved = ["session_binding_mismatch", "SESSION_BINDING_MISMATCH"];
+        let refusal = ["secret.broker_sign_denied", moved[0], moved[1]];
+        check(&mut plane, refusal, |plane| {
+            plane.call_as(&second, "secret.sign", &sign)
+        });
+        // No method does this, so the vault itself is asked.
+        let echo = [
+            "redirect_or_echo_forbidden",
+            "UPSTREAM_REDIRECT_OR_ECHO_FORBIDDEN",
+        ];
+        for (echoed, [why, expected]) in [(true, echo), (false, moved)] {
+            let refusal = ["secret.broker_inject_denied", why, expected];
+            check(&mut plane, refusal, |plane| {
+                let role = HostedState::vault_role("ann", false);
+                let vault = &mut plane.state.vault;
+                let refused = vault.broker_inject_upstream(&role, "r", "other", TO, echoed);
+                let (code, _) = HostedState::map_secret_err(refused.unwrap_err());
+                JsonValue::obj(vec![("error", JsonValue::obj(vec![("code", text(code))]))])
+            });
+        }
+
+        // The vault stays shut, for what is in its file and for what has started.
+        let unlock = |plane: &mut Plane| {
+            let passphrase = words(&[("passphrase", "words")]);
+            plane.call("op", "secret.unlock", passphrase)
+        };
+        with_shut_vault(&mut plane);
+        fs::write(plane.root.join("secrets-custody.sealed"), "x").unwrap();
+        let denied = "secret.unlock_denied";
+        let refusal = [denied, "custody_unavailable:partial", "WITNESS_ERROR"];
+        check(&mut plane, refusal, unlock);
+        let other = ObservedBootProfile {
+            release_profile: "other".into(),
+            rollback_counter: 1,
+            host_config_digest: String::new(),
+            release_signed: true,
+        };
+        plane.state.vault.set_observed_boot_profile(other);
+        let refusal = [denied, "seal_mismatch", "RELEASE_PROFILE_MISMATCH"];
+        check(&mut plane, refusal, unlock);
+        plane.remove();
+
+        tried += 5;
+        let stores = concat!(include_str!("identity.rs"), include_str!("secrets.rs"));
+        for place in ["self.record_refusal(", "_denied\","] {
+            let places = stores.matches(place).count();
+            assert_eq!(places, tried, "a refusal without a try: {place}");
+        }
+    }
+
     /// Names and values that a client chose go into these records.
     #[test]
     fn fos_zckc7_15_protected_text_reaches_no_record() {
@@ -14224,11 +14406,16 @@ mod recorded_tests {
         ("recovery_fp", "f3"),
     ];
 
-    /// A setting, a secret in the open vault, and the key of an agent.
-    fn with_secret_and_key(plane: &mut Plane) {
+    /// The server starts, and nobody has opened its vault.
+    fn with_shut_vault(plane: &mut Plane) {
         let jail = ProfileJail::open(plane.state.jail.root()).unwrap();
         let ws = Some(plane.ws.clone());
         plane.state = HostedState::open_internal(jail, ws, Some("words")).unwrap();
+    }
+
+    /// A setting, a secret in the open vault, and the key of an agent.
+    fn with_secret_and_key(plane: &mut Plane) {
+        with_shut_vault(plane);
         let setting = vec![head(plane), change(HOST, text("zero"))];
         data(&plane.call(NET, "config.commit", setting));
         let secret = [("secret_id", "s"), ("value", "a-value-that-is-long-enough")];
@@ -14294,10 +14481,6 @@ mod recorded_tests {
     /// A plane where this call does something, who makes it, and its arguments.
     fn about_to(method: Method) -> (Plane, &'static str, Args) {
         let number = |key, n| (key, JsonValue::Int(n));
-        let words = |given: &[(&'static str, &str)]| -> Args {
-            let given = given.iter();
-            given.map(|(key, value)| (*key, text(value))).collect()
-        };
         let mut plane = Plane::new(&format!("first-{method:?}"));
         if method == Method::IdentityEnroll {
             return (plane, "op", words(&PEOPLE));
@@ -14391,9 +14574,7 @@ mod recorded_tests {
                 ("op", args)
             }
             Method::SecretUnlock => {
-                let jail = ProfileJail::open(plane.state.jail.root()).unwrap();
-                let ws = Some(plane.ws.clone());
-                plane.state = HostedState::open_internal(jail, ws, Some("words")).unwrap();
+                with_shut_vault(&mut plane);
                 ("op", words(&[("passphrase", "words")]))
             }
             Method::ServiceFault | Method::ServiceRestart | Method::ServiceStop => {
@@ -14411,6 +14592,46 @@ mod recorded_tests {
         (plane, who, args)
     }
 
+    /// Each method with an effect of class R2 or R3, and the record that the log has
+    /// before the effect: its kind, and what it is about.
+    const FIRST: [(&str, &str); 23] = [
+        ("approval.vote", "OpCommit approval.vote"),
+        ("config.commit", "OpCommit config.commit"),
+        ("config.rollback", "OpCommit config.rollback"),
+        ("config.trial.eval", "OpCommit config.commit"),
+        ("config.trial.start", "OpCommit config.commit"),
+        ("crash.unlock-vault", "SessionEvent crash.vault_opened"),
+        (
+            "identity.delegate",
+            "OpCommit identity.register_delegated_key",
+        ),
+        (
+            "identity.enroll",
+            "OpCommit identity.enroll_first_authority",
+        ),
+        ("identity.revoke", "OpCommit identity.revoke_key"),
+        ("mail.send", "OpIntent mail.send"),
+        ("secret.add", "OpCommit secret.add"),
+        ("secret.issue-ref", "OpCommit secret.issue_ref"),
+        ("secret.revoke", "OpCommit secret.revoke"),
+        ("secret.rotate", "OpCommit secret.rotate"),
+        ("secret.unlock", "OpCommit secret.unlock"),
+        ("service.fault", "OpIntent service.fault"),
+        ("service.restart", "OpIntent service.restart"),
+        ("service.stop", "OpIntent service.stop"),
+        ("workspace.discard", "OpIntent workspace.discard"),
+        (
+            "workspace.epoch.advance",
+            "SessionEvent workspace.epoch.advance",
+        ),
+        (
+            "workspace.idem.compact",
+            "SessionEvent workspace.idem.compact",
+        ),
+        ("workspace.promote", "OpIntent workspace.promote"),
+        ("workspace.undo", "OpIntent workspace.undo"),
+    ];
+
     /// The logs refuse every record. Then no method with an effect of class R2 or R3
     /// changes a file, ends a process or opens a vault, because its record comes first
     /// (DEC-66). Without the fault the same call works, so nothing else had refused it.
@@ -14419,11 +14640,27 @@ mod recorded_tests {
         use crate::methods::Effect::{R2, R3};
         let far = CONTRACTS.iter().filter(|c| matches!(c.effect, R2 | R3));
         let far: Vec<_> = far.filter(|c| c.authority != Authority::Never).collect();
-        assert!(far.len() > 20, "only {}", far.len());
         let vaults = |plane: &Plane| {
             let crashes = plane.state.crashes.vault_is_unlocked();
             (plane.state.vault.is_open(), crashes)
         };
+        // The vault and the identities have logs of their own, for their own changes.
+        let ends = |plane: &Plane| {
+            let own = [plane.state.vault.witness(), plane.state.identity.witness()];
+            let [vault, identity] = own.map(|log| log.records().len());
+            [vault, identity, plane.state.witness.records().len()]
+        };
+        let first_after = |plane: &Plane, ends: [usize; 3]| {
+            let own = [plane.state.vault.witness(), plane.state.identity.witness()];
+            let logs = own.into_iter().chain([&plane.state.witness]);
+            let mut new = logs.zip(ends).map(|(log, end)| log.records().get(end));
+            let rec = new.find_map(|rec| rec).expect("a record");
+            let about = ["method", "event"].map(|key| rec.payload.get(key));
+            let about = about.into_iter().flatten().find_map(JsonValue::as_str);
+            let about = about.map(|about| format!(" {about}")).unwrap_or_default();
+            format!("{:?}{about}", rec.kind)
+        };
+        let mut first = Vec::new();
         for contract in far {
             let name = contract.name;
             let (mut plane, who, args) = about_to(contract.method);
@@ -14439,7 +14676,23 @@ mod recorded_tests {
             let now = vaults(&plane);
             assert!((open.0 || !now.0) && (open.1 || !now.1), "{at}: {now:?}");
 
+            // One of the logs has missed a refusal, so no approval counts (`fos-zckc7.7`).
+            if matches!(contract.authority, Authority::Always | Authority::Others) {
+                fail(&[Write; 64]);
+                let nobody = words(&[("username", "root")]);
+                let missed = plane.call("eve", "identity.password-login", nobody);
+                assert_eq!(code(&missed), "REMOTE_PASSWORD_AUTH_FORBIDDEN");
+                let mut approved = args.clone();
+                approved.push(("approval_op_id", text("none")));
+                let refused = plane.call(who, name, approved);
+                fail(&[]);
+                assert_eq!(code(&refused), "CHANGES_REFUSED", "{name}: {refused:?}");
+                data(&plane.call("ann", "atlas.query", vec![]));
+            }
+
+            let end = ends(&plane);
             let done = plane.call(who, name, args);
+            first.push((name, first_after(&plane, end)));
             // No worker starts here, so a restart gets no further than the end of `svc`.
             let expected = match contract.method {
                 Method::ServiceRestart => "OUTCOME_UNKNOWN",
@@ -14448,6 +14701,8 @@ mod recorded_tests {
             assert_eq!(code(&done), expected, "{name}: {done:?}");
             plane.remove();
         }
+        first.sort_unstable();
+        assert_eq!(first, FIRST.map(|(name, rec)| (name, rec.to_owned())));
     }
 
     /// Each sync of the restore drill fails in turn. The drill says so, or has restored

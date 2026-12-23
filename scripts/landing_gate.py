@@ -1106,6 +1106,7 @@ ISOLATED = {
                 "bus::recorded_tests::fos_zckc7_18_an_operation_id_names_one_request",
                 "bus::recorded_tests::fos_zckc7_7_a_refusal_without_a_record_is_counted",
                 "bus::recorded_tests::fos_zckc7_7_an_edited_script_stays_executable",
+                "bus::recorded_tests::fos_zckc7_7_each_refusal_stands_without_its_record",
                 "bus::settle_tests::fos_zckc7_13_lease_acquire_work_bytes_constant_and_open_linear",
                 "bus::settle_tests::fos_zckc7_13_no_request_and_no_record_costs_a_whole_view",
                 "bus::settle_tests::fos_zckc7_8_each_reply_says_whether_the_change_is_recorded",

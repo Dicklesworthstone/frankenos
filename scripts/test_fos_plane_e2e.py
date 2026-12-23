@@ -1152,6 +1152,12 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
                 wrong.append((name, clean, lost, new, broken))
             if not full_disk:
                 server.serve()
+            if name == "fos-sh":
+                # The command that a refusal names for it finds what began and has no end (fos-zckc7.20).
+                begun = next(record["payload"]["of_request"] for record in reversed(records) if record["kind"] == "OpIntent")
+                found = run_fos(fos, place / "v" / "p" / "nerve.sock", f"fos op status {begun['principal']} {begun['op_id']}")
+                if found.returncode or "status=UnresolvedAfterDurableIntent" not in found.stdout:
+                    wrong.append((name, "fos op status", found.returncode, found.stdout, found.stderr))
         if wrong:
             raise ValueError(f"a lost receipt: {wrong}")
         return {"status": "passed", "clients": list(clients)}

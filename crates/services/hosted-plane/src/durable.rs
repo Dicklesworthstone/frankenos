@@ -373,17 +373,19 @@ mod tests {
             assert!(!unsettled(failure), "{name}");
         }
         assert!(!unsettled(remove(&dir.join("missing")).unwrap_err()));
+        // A directory that cannot be opened is not synced, and that is an error.
+        assert!(sync_dir_of(&dir.join("missing/f")).is_err());
         assert_eq!(text(&dir.join("real")), "mine");
         assert_eq!(names(&dir), ["d", "link", "real"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Other files of this crate may not change a name on their own. The ones
+    /// Other files of this crate may not make or change a name on their own. The ones
     /// with a number do it so often, for a reason that has nothing to do with
     /// data that must last.
     #[test]
     fn fos_zckc7_7_names_change_only_here() {
-        const DIRECT: [&str; 7] = [
+        const DIRECT: [&str; 10] = [
             "fs::rename(",
             "fs::remove_file(",
             "fs::remove_dir(",
@@ -391,6 +393,9 @@ mod tests {
             "fs::create_dir(",
             "fs::create_dir_all(",
             "fs::write(",
+            "File::create",
+            "OpenOptions::new()",
+            "DirBuilder::new()",
         ];
         let sources = [
             ("agent_plane", include_str!("agent_plane.rs"), 0),
@@ -399,7 +404,9 @@ mod tests {
             ("approvals", include_str!("approvals.rs"), 1),
             ("atlas", include_str!("atlas.rs"), 0),
             ("audit", include_str!("audit.rs"), 0),
-            ("bus", include_str!("bus.rs"), 0),
+            // A new zone and its files, synced before the zone gets its name, and the
+            // directory of a socket.
+            ("bus", include_str!("bus.rs"), 3),
             ("bus/mcp", include_str!("bus/mcp.rs"), 0),
             ("bus/turn", include_str!("bus/turn.rs"), 0),
             ("config", include_str!("config.rs"), 0),
@@ -410,7 +417,8 @@ mod tests {
             ("graph", include_str!("graph.rs"), 0),
             ("identity", include_str!("identity.rs"), 0),
             ("json", include_str!("json.rs"), 0),
-            ("lib", include_str!("lib.rs"), 0),
+            // A scenario damages a log.
+            ("lib", include_str!("lib.rs"), 1),
             // The socket of a worker, which ends with the worker.
             ("main", include_str!("main.rs"), 3),
             ("methods", include_str!("methods.rs"), 0),
@@ -420,10 +428,12 @@ mod tests {
             ("reply", include_str!("reply.rs"), 0),
             ("secrets", include_str!("secrets.rs"), 0),
             ("session", include_str!("session.rs"), 0),
-            // The working directory of one comparison. It must not exist before.
-            ("shadow", include_str!("shadow.rs"), 1),
-            ("witness", include_str!("witness.rs"), 0),
-            ("workflow", include_str!("workflow.rs"), 0),
+            // The working directory of one comparison, which must not exist before, and a lock.
+            ("shadow", include_str!("shadow.rs"), 2),
+            // The logs and their slots. Each place that can make one syncs its name.
+            ("witness", include_str!("witness.rs"), 9),
+            // The lock of a server.
+            ("workflow", include_str!("workflow.rs"), 1),
         ];
         for module in include_str!("lib.rs").lines() {
             let module = module.trim_start_matches("pub ").strip_prefix("mod ");

@@ -333,6 +333,19 @@ impl SecretsVault {
         self.record_audit_raw(actor, method, &safe_summary)
     }
 
+    /// The caller refuses in any case. The log counts a record that it cannot take.
+    fn record_refusal(&mut self, actor: &str, method: &str, summary: &str) {
+        let op_id = format!("sec05-{}", self.next_audit_seq);
+        let payload = JsonValue::obj(vec![
+            ("actor", JsonValue::str_val(actor)),
+            ("method", JsonValue::str_val(method)),
+            ("summary", JsonValue::str_val(self.scrub_text(summary).0)),
+        ]);
+        if self.witness.append_refusal(&op_id, actor, payload) {
+            self.next_audit_seq = self.next_audit_seq.saturating_add(1);
+        }
+    }
+
     fn validate_actor(actor: &str) -> Result<(), SecretError> {
         if actor.is_empty() || actor.contains('\0') {
             return Err(SecretError::Witness("invalid_actor".into()));
@@ -424,11 +437,11 @@ impl SecretsVault {
                     Err(reason) => {
                         self.unlocked_by = None;
                         self.sealed_available = false;
-                        self.record_audit(
+                        self.record_refusal(
                             operator_id,
                             "secret.unlock_denied",
                             &format!("custody_unavailable:{reason}"),
-                        )?;
+                        );
                         return Err(SecretError::Witness(format!(
                             "custody_unavailable:{reason}"
                         )));
@@ -450,11 +463,11 @@ impl SecretsVault {
                 Ok(())
             }
             Err(err) => {
-                self.record_audit(
+                self.record_refusal(
                     operator_id,
                     "secret.unlock_denied",
                     &format!("seal_mismatch:{err:?}"),
-                )?;
+                );
                 self.unlocked_by = Some(operator_id.clone());
                 self.sealed_available = false;
                 self.seal_denial_reason = Some(err.clone());
@@ -678,19 +691,11 @@ impl SecretsVault {
             VaultRole::OperatorUnlock { operator_id } => operator_id.as_str(),
             VaultRole::BrokerClient { client_id } => client_id.as_str(),
         };
-        let summary = self
-            .scrub_text(&format!("refused_raw_export:{secret_id}"))
-            .0;
-        let op_id = format!("sec05-{}", self.next_audit_seq);
-        let payload = JsonValue::obj(vec![
-            ("actor", JsonValue::str_val(actor)),
-            ("method", JsonValue::str_val("secret.raw_bytes_denied")),
-            ("summary", JsonValue::str_val(summary)),
-        ]);
-        // It is refused in any case. The log counts a record that it cannot take.
-        if self.witness.append_refusal(&op_id, actor, payload) {
-            self.next_audit_seq = self.next_audit_seq.saturating_add(1);
-        }
+        self.record_refusal(
+            actor,
+            "secret.raw_bytes_denied",
+            &format!("refused_raw_export:{secret_id}"),
+        );
         Err(SecretError::RawBytesForbiddenOutsideCustody)
     }
 
@@ -731,11 +736,11 @@ impl SecretsVault {
                 expected: "<redacted>".into(),
                 observed: "<redacted>".into(),
             };
-            self.record_audit(
+            self.record_refusal(
                 client_id,
                 "secret.broker_sign_denied",
                 &format!("session_binding_mismatch:ref={}", req.ref_id),
-            )?;
+            );
             return Err(err);
         }
         if cred.remaining_uses == 0 {
@@ -806,11 +811,11 @@ impl SecretsVault {
         Self::validate_actor(client_id)?;
         self.require_unlocked_and_unsealed()?;
         if upstream_redirected_or_echoed {
-            self.record_audit(
+            self.record_refusal(
                 client_id,
                 "secret.broker_inject_denied",
                 "redirect_or_echo_forbidden",
-            )?;
+            );
             return Err(SecretError::UpstreamRedirectOrEchoForbidden);
         }
         let cred = self
@@ -836,11 +841,11 @@ impl SecretsVault {
                 expected: "<redacted>".into(),
                 observed: "<redacted>".into(),
             };
-            self.record_audit(
+            self.record_refusal(
                 client_id,
                 "secret.broker_inject_denied",
                 &format!("session_binding_mismatch:ref={ref_id}"),
-            )?;
+            );
             return Err(err);
         }
         if cred.remaining_uses == 0 {

@@ -285,6 +285,7 @@ class Plane:
         self.binary, self.profile, self.workspace, self.servers = str(binary), profile, workspace, []
         self.bound = ["--profile", str(profile), "--workspace", str(workspace)]
         self.secrets, self.introductions, self.approver, self.approvals = {}, 0, None, 0
+        self.errors = profile.with_name(f"{profile.name}.stderr")
 
     def command(self, *words):
         out = subprocess.run([self.binary, *words[:1], *words[1], *self.bound, *words[2:]],
@@ -293,8 +294,10 @@ class Plane:
 
     def serve(self, *more, largest_file=None):
         under = [sys.executable, "-IBc", LIMITED, str(largest_file)] if largest_file else []
-        proc = subprocess.Popen([*under, self.binary, "workspace-serve", *self.bound, "--timeout-secs", "900", *more],
-                                stdout=subprocess.PIPE, text=True, env={**os.environ, "FOS_VAULT_PASSPHRASE": PASSPHRASE})
+        with self.errors.open("ab") as errors:
+            proc = subprocess.Popen([*under, self.binary, "workspace-serve", *self.bound, "--timeout-secs", "900", *more],
+                                    stdout=subprocess.PIPE, stderr=errors, text=True,
+                                    env={**os.environ, "FOS_VAULT_PASSPHRASE": PASSPHRASE})
         self.servers.append(proc)
         return json.loads(proc.stdout.readline())
 
@@ -383,6 +386,8 @@ class Plane:
             self.approver.close()
         for proc in self.servers:
             proc.stdout.close()
+        if self.errors.exists():
+            sys.stderr.write(self.errors.read_text(errors="replace"))
 
     def chain(self, log="witness.log"):
         """The records of a log, and the places where its chain is broken."""
@@ -2398,6 +2403,10 @@ def callers_and_sessions(binary, root, seed, steps):
                 ("bob names her session", "INVALID_ARGUMENT", signs("bob", "sign-as", session_binding=number)),
                 ("ann signs", "ok", signs("ann", "sign-ann"))):
             check(step, code(reply) == wanted, reply)
+        there = json.loads(plane.person("op-bob", "sign-person", "secret.sign", ref_id="r", destination="https://api.example",
+                                        payload_digest="blake3:" + "0" * 64))
+        replies.append(there)
+        check("the socket for people signs nothing", code(there) == "WRONG_CHANNEL", there)
         ask("ann", "e2", "session.end")
         reply = signs("ann", "sign-ended")
         check("her session is over", code(reply) == "SESSION_ENDED", reply)
@@ -2417,7 +2426,7 @@ def callers_and_sessions(binary, root, seed, steps):
         postures = {(r["meta"]["posture"], r["meta"]["kernel_fencing"]) for r in replies}
         check("the posture is the same", postures == {("COOPERATIVE_GATE", False)}, sorted(postures))
         secrets = {*used, told["secret"], *told["others"], *plane.secrets.values()}
-        files = [path for path in plane.profile.rglob("*") if path.is_file()]
+        files = [plane.errors, *(path for path in plane.profile.rglob("*") if path.is_file())]
         shown = [str(path) for path in files if any(s.encode() in path.read_bytes() for s in secrets)]
         shown += [code(r) for r in replies if any(s in json.dumps(r) for s in secrets)]
         check("no secret in a file or a reply", len(files) > 3 and len(secrets) > 9 and not shown,

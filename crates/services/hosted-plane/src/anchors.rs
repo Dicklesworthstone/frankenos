@@ -11,6 +11,7 @@ use crate::witness::{
 };
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 
@@ -668,7 +669,10 @@ pub fn restore_into_fresh_profile(
 ) -> Result<RestoredProfile, PlaneError> {
     let verified = verify_export_closure(raw_bytes)?;
     let jail = ProfileJail::open(fresh_profile_root)?;
-    if HostedWitness::open(&jail, "witness.jsonl")?.head_seq() != 0 {
+    // The log of a server has another name than the one that is written here, so
+    // looking for one of them is not enough.
+    let mut there = fs::read_dir(jail.root()).map_err(|e| PlaneError::Io(e.to_string()))?;
+    if there.next().is_some() {
         return Err(PlaneError::InvalidInput(
             "restore target profile must be completely empty".into(),
         ));

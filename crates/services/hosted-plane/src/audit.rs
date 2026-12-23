@@ -350,6 +350,11 @@ fn text<'a>(rec: &'a WitnessRecord, key: &str) -> Option<&'a str> {
     value.filter(|value| !value.is_empty())
 }
 
+#[cfg(test)]
+pub(crate) fn has_rule(rec: &WitnessRecord) -> bool {
+    said(rec).is_some()
+}
+
 /// The rule for each kind of record. A record without one, or without the names
 /// that its rule needs, gives `None`. After that nothing can be excluded.
 fn said(rec: &WitnessRecord) -> Option<Said> {

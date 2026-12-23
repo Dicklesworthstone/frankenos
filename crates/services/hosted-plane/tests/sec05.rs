@@ -754,11 +754,13 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
         })
     };
     let ok = |reply: &JsonValue| {
-        assert!(
-            !leaks(reply.to_canonical_string().as_bytes()),
-            "raw material in a reply"
-        );
-        reply.get("ok").and_then(JsonValue::as_bool) == Some(true)
+        let shown = reply.to_canonical_string();
+        assert!(!leaks(shown.as_bytes()), "raw material in a reply");
+        let ok = reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
+        if !ok {
+            eprintln!("{shown}");
+        }
+        ok
     };
 
     // First server: register, rotate, revoke, issue a reference.

@@ -10,6 +10,7 @@ use hosted_plane::anchors::{
 use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -283,6 +284,27 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     );
     assert_eq!(restored.atlas_digest, genesis_digest);
     assert_eq!(restored.allowance.remaining(), 0);
+
+    // `fos-zckc7.23`: a profile that has something is refused and stays as it is,
+    // whether a restore or a server wrote its log.
+    let served = temp_profile("sta11-served");
+    fs::write(served.join("witness.log"), "a record\n").unwrap();
+    for used in [&restore_root, &served] {
+        let files = || {
+            let names = fs::read_dir(used)
+                .unwrap()
+                .map(|entry| entry.unwrap().path());
+            let read = names.map(|path| (fs::read(&path).unwrap(), path));
+            read.collect::<BTreeSet<_>>()
+        };
+        let before = files();
+        assert!(!before.is_empty());
+        assert!(matches!(
+            restore_into_fresh_profile(&e1.canonical_bytes, used),
+            Err(PlaneError::InvalidInput(ref m)) if m.contains("completely empty")
+        ));
+        assert_eq!(files(), before);
+    }
     // Attempting another spend after restore MUST be refused (`AllowanceExhausted`)!
     assert!(matches!(
         restored.allowance.spend(&mut restored.witness, "spend-dup", "agent:a", 1, false),
