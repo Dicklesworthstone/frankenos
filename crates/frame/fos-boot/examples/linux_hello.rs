@@ -67,7 +67,7 @@ fn many_files() -> std::io::Result<String> {
         Err(error) => error.kind().to_string(),
     };
     for i in 0..70 {
-        std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700 | i % 64))?;
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700 | (i % 64)))?;
     }
     Ok(format!(
         "all={all} right={right} long={long:?} still={still} rmdir={rmdir:?}"
