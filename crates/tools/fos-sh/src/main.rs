@@ -1056,10 +1056,11 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         }
 
         // 15. `fos zone create dev --image debian:stable` materializes verified depotd OCI layers,
-        //     enforces whiteouts & confinement, and executes the REAL static Linux ELF `/bin/probe`!
+        //     and enforces whiteouts. A command of the zone is a file of the image, and no program
+        //     starts without confinement (`fos-jump3`).
         let (code, out, err) = eval_cmd(&mut sh, "fos zone create dev --image debian:stable")?;
         if code != 0
-            || !out.contains("created=dev image=debian:stable")
+            || !out.contains("created=dev image=debian:stable image_digest=blake3:")
             || !out.contains("oci_root=")
         {
             return Err(format!(
@@ -1067,42 +1068,45 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
         let (code, out, err) = eval_cmd(&mut sh, "fos zone exec dev -- cat /etc/os-release")?;
+        if code != 3 || !out.is_empty() || !err.contains("COMMAND_NOT_FOUND") {
+            return Err(format!(
+                "T15 the image has no `cat`: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec dev --builtin -- cat /etc/os-release",
+        )?;
         if code != 0 || !out.contains("Debian GNU/Linux") {
             return Err(format!(
                 "T15 zone os-release read failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, _out, _err) = eval_cmd(&mut sh, "fos zone exec dev -- cat /etc/stale.conf")?;
+        let (code, _out, _err) = eval_cmd(
+            &mut sh,
+            "fos zone exec dev --builtin -- cat /etc/stale.conf",
+        )?;
         if code == 0 {
             return Err("T15 OCI whiteout failed: /etc/stale.conf still readable".into());
         }
-        let (code, _out, err) = eval_cmd(&mut sh, "fos zone exec dev -- cat /../../etc/passwd")?;
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec dev --builtin -- cat /../../etc/passwd",
+        )?;
         if code != 1 || !err.contains("PERMISSION_DENIED") {
             return Err(format!(
                 "T15 zone path escape negative failed: code={code} err={err}"
             ));
         }
         let (code, out, err) = eval_cmd(&mut sh, "fos zone exec dev -- /bin/probe")?;
-        let elf_executed = if cfg!(target_os = "linux") {
-            if code != 0 || out != "FRANKENOS-OCI-ELF-OK\n" {
-                return Err(format!(
-                    "T15 real OCI ELF execution failed: code={code} out={out:?} err={err:?}"
-                ));
-            }
-            true
+        let refusal = if cfg!(target_os = "linux") {
+            "CONFINEMENT_UNAVAILABLE: /bin/probe "
         } else {
-            if code != 126 || !err.contains("UNSUPPORTED_HOST_ELF_EXEC") {
-                return Err(format!(
-                    "T15 non-Linux ELF refusal failed: code={code} out={out:?} err={err:?}"
-                ));
-            }
-            false
+            "UNSUPPORTED_HOST_ELF_EXEC: /bin/probe "
         };
-        let (code, _out, err) =
-            eval_cmd(&mut sh, "fos zone exec dev -- /bin/probe /../../etc/passwd")?;
-        if cfg!(target_os = "linux") && (code != 1 || !err.contains("PERMISSION_DENIED")) {
+        if code != 15 || !out.is_empty() || !err.starts_with(refusal) {
             return Err(format!(
-                "T15 ELF arg path escape negative failed: code={code} err={err}"
+                "T15 a program of a zone was not refused: code={code} out={out:?} err={err:?}"
             ));
         }
 
@@ -1726,13 +1730,17 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T31 config views sync failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/resolv.conf")?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec cfgzone --builtin -- cat /etc/resolv.conf",
+        )?;
         if code != 0 || !out.contains("nameserver 1.1.1.1") {
             return Err(format!(
                 "T31 zone /etc/resolv.conf missing committed DNS: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/hosts")?;
+        let (code, out, err) =
+            eval_cmd(&mut sh, "fos zone exec cfgzone --builtin -- cat /etc/hosts")?;
         if code != 0 || !out.contains("franken-dev") {
             return Err(format!(
                 "T31 zone /etc/hosts missing committed hostname: code={code} out={out} err={err}"
@@ -1789,7 +1797,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T33 config views re-sync failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, "fos zone exec cfgzone -- cat /etc/resolv.conf")?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            "fos zone exec cfgzone --builtin -- cat /etc/resolv.conf",
+        )?;
         if code != 0 || !out.contains("nameserver 10.0.0.53") {
             return Err(format!(
                 "T33 rolled-back zone /etc/resolv.conf must restore 10.0.0.53: code={code} out={out} err={err}"
@@ -1819,7 +1830,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         // (`sort`, `uniq`, `cut`, `sha256sum`, `find`)!
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos zone exec cfgzone -- sh -c 'cat /etc/hosts | sort | uniq | cut -d \" \" -f 1'",
+            "fos zone exec cfgzone --builtin -- sh -c 'cat /etc/hosts | sort | uniq | cut -d \" \" -f 1'",
         )?;
         if code != 0 || !out.contains("127.0.0.1") {
             return Err(format!(
@@ -1828,7 +1839,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         }
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos zone exec cfgzone -- sha256sum /etc/resolv.conf",
+            "fos zone exec cfgzone --builtin -- sha256sum /etc/resolv.conf",
         )?;
         let sha_tok = out.split_whitespace().next().unwrap_or("");
         if code != 0 || sha_tok.len() != 64 || !sha_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1838,7 +1849,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         }
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos zone exec cfgzone -- sh -c 'find /etc -type f | sort'",
+            "fos zone exec cfgzone --builtin -- sh -c 'find /etc -type f | sort'",
         )?;
         if code != 0
             || !out.contains("/etc/os-release")
@@ -2839,7 +2850,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         }
 
         Ok(format!(
-            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":53,\"mcp_serve_verified\":true,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"oci_elf_executed\":{elf_executed},\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"config_revisions\":4,\"confinement_level\":\"{conf_lvl}\",\"coreutils_verified\":true,\"audit_certs_verified\":true,\"crashes_captured\":{cr_count},\"crash_egress_bytes\":0,\"graph_non_interference\":true,\"graph_public_fuel\":{g1_fuel},\"identity_witness_enforced\":true,\"anchors_and_restore_verified\":true,\"exposure_conserved\":true,\"capsule_epistemic_verified\":true,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc2_writes}}}"
+            "{{\"all_passed\":true,\"embedding\":\"Hosted\",\"cases\":53,\"mcp_serve_verified\":true,\"swarm_agents\":12,\"fence_1\":{f1},\"fence_2\":{f2},\"atlas_matches\":{matches},\"undo_restored_exact\":true,\"oci_whiteout_verified\":true,\"zone_programs_started\":0,\"service_pids\":[{pid_1},{pid_2},{pid_3},{pid_4},{pid_5}],\"approval_gated\":true,\"secrets_rotated_and_revoked\":true,\"canary_leaks\":0,\"config_revisions\":4,\"confinement_level\":\"{conf_lvl}\",\"coreutils_verified\":true,\"audit_certs_verified\":true,\"crashes_captured\":{cr_count},\"crash_egress_bytes\":0,\"graph_non_interference\":true,\"graph_public_fuel\":{g1_fuel},\"identity_witness_enforced\":true,\"anchors_and_restore_verified\":true,\"exposure_conserved\":true,\"capsule_epistemic_verified\":true,\"doctor_reads\":{doc_reads},\"doctor_writes\":{doc2_writes}}}"
         ))
     })();
 
@@ -2908,7 +2919,7 @@ fn build_ustar_layer(entries: &[UstarEntry<'_>]) -> Vec<u8> {
 }
 
 /// Minimal static Linux ELF64 executable (`write(1, "FRANKENOS-OCI-ELF-OK\n", 21); exit_group(0);`)
-/// matching the build target's Linux ABI (`x86_64` or `aarch64`) for real OCI-to-zone execution.
+/// matching the build target's Linux ABI (`x86_64` or `aarch64`): a program that this host could run.
 fn build_static_linux_probe_elf() -> Vec<u8> {
     const VADDR: u64 = 0x40_0000;
     const MSG: &[u8] = b"FRANKENOS-OCI-ELF-OK\n";
@@ -3178,9 +3189,15 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         svc_token_after = tok_after.trim().to_string();
 
         // Confined zone creation + execution + `..` escape refusal through live `ffsd`.
+        let (rc, out, err) = eval_cmd(&mut sh, "fos zone create dev --image debian:stable")?;
+        if rc != 7 || !out.is_empty() || !err.contains("PLANE_UNAVAILABLE") {
+            return Err(format!(
+                "T06 a zone without the files of its image: rc={rc} out={out:?} err={err}"
+            ));
+        }
         let (rc, out, err) = eval_cmd(
             &mut sh,
-            "fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release",
+            "fos zone create dev && fos zone exec dev -- cat /etc/os-release",
         )?;
         if rc != 0 || !out.contains("ZONE=\"dev\"") {
             return Err(format!(
@@ -3399,7 +3416,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         // retire the zone's ffsd activation!
         let (rc_zseq, out_zseq, err_zseq) = eval_cmd(
             &mut sh,
-            "fos zone create ephem --image alpine:3.20 && fos zone exec ephem -- sh -c 'mkdir -p /home/agent/zlock && echo z1 > /home/agent/zlock/a.txt' && fos zone exec ephem -- sh -c 'echo z2 > /home/agent/zlock/b.txt' && fos zone exec ephem -- fos fs-lease acquire /home/agent/zlock --reason zone-lock --json",
+            "fos zone create ephem && fos zone exec ephem -- sh -c 'mkdir -p /home/agent/zlock && echo z1 > /home/agent/zlock/a.txt' && fos zone exec ephem -- sh -c 'echo z2 > /home/agent/zlock/b.txt' && fos zone exec ephem -- fos fs-lease acquire /home/agent/zlock --reason zone-lock --json",
         )?;
         if rc_zseq != 0
             || !out_zseq.contains("\"path\":\"/home/agent/zlock\"")

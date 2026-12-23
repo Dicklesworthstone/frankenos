@@ -1400,6 +1400,10 @@ ISOLATED = {
                 "plane_client::tests::fos_zckc7_6_a_refusal_says_how_to_get_an_approval",
                 "plane_client::tests::fos_zckc7_6_every_command_can_name_an_approval",
                 "plane_client::tests::plane_client_enforces_request_id_correlation_and_error_envelopes",
+                "exec::zone_confinement_tests::fos_jump3_a_command_of_a_zone_is_a_file_of_its_image",
+                "exec::zone_confinement_tests::fos_jump3_a_zone_record_keeps_the_digest_of_its_image",
+                "exec::zone_confinement_tests::fos_jump3_an_image_needs_the_plane",
+                "exec::zone_confinement_tests::fos_jump3_no_program_of_a_zone_is_started",
                 "exec::zone_confinement_tests::host_zone_blocks_dangling_and_parent_symlink_escapes_and_confines_cp_and_zones_state",
             ],
             "run01": [

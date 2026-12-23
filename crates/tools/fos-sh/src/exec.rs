@@ -15,13 +15,32 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
 const MAX_CALL_DEPTH: usize = 64;
-static NEXT_ZONE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The image that has no programs. The commands of a zone made from it are those of `fos`.
+const FIXTURE: &str = "frankenos:minimal";
+/// Where an image has a command that is named without a path.
+const PROGRAM_DIRS: [&str; 6] = [
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+/// The machine of the ELF programs that this host runs. Only Linux runs any.
+const HOST_MACHINE: Option<u16> = if !cfg!(target_os = "linux") {
+    None
+} else if cfg!(target_arch = "x86_64") {
+    Some(62)
+} else if cfg!(target_arch = "aarch64") {
+    Some(183)
+} else {
+    None
+};
 
 fn prefix_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..s.floor_char_boundary(s.len().min(max_bytes))]
@@ -152,6 +171,33 @@ fn validate_zone_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_digest(text: &str) -> bool {
+    let hex = text.strip_prefix("blake3:").unwrap_or("");
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Why a file of a zone is not started. `host` is the machine whose ELF programs this
+/// host runs. Nothing here confines a Linux program yet (`fos-jin4`), so there is
+/// always a reason.
+fn why_not_started(file: &[u8], host: Option<u16>) -> (&'static str, String) {
+    if !file.starts_with(b"#!") {
+        let whole = file.len() >= 64 && file.starts_with(b"\x7fELF\x02\x01");
+        let kind = whole.then(|| u16::from_le_bytes([file[16], file[17]]));
+        if !matches!(kind, Some(2 | 3)) {
+            let what = "it is neither a script nor a 64-bit ELF program";
+            return ("NOT_A_PROGRAM", what.into());
+        }
+        let machine = u16::from_le_bytes([file[18], file[19]]);
+        if host != Some(machine) {
+            let runs = host.map_or("no ELF programs".into(), |host| format!("machine {host}"));
+            let what = format!("it is for ELF machine {machine}, and this host runs {runs}");
+            return ("UNSUPPORTED_HOST_ELF_EXEC", what);
+        }
+    }
+    let what = "it needs a confined file system, system calls and network, and this shell can confine nothing";
+    ("CONFINEMENT_UNAVAILABLE", what.into())
+}
+
 fn is_ext4_not_found(err: &str) -> bool {
     let mut body = err.strip_prefix("FS_ERROR: ").unwrap_or(err);
     if let Some(inner) = body
@@ -222,6 +268,8 @@ pub struct ZoneRecord {
     pub last_exec_mode: String,
     pub active_token: Option<String>,
     pub host_root: Option<String>,
+    /// What the hosted plane made the files from. The fixture has none.
+    pub image_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +293,7 @@ impl ZoneRegistryState {
         for rec in self.zones.values() {
             let tok = rec.active_token.as_deref().unwrap_or("-");
             let hr = rec.host_root.as_deref().unwrap_or("-");
+            let digest = rec.image_digest.as_deref().unwrap_or("-");
             for (field, val) in [
                 ("name", rec.name.as_str()),
                 ("image", rec.image.as_str()),
@@ -254,13 +303,14 @@ impl ZoneRegistryState {
                 ("last_exec_mode", rec.last_exec_mode.as_str()),
                 ("active_token", tok),
                 ("host_root", hr),
+                ("image_digest", digest),
             ] {
                 if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
                     return Err(format!("zones.state `{field}` contains control character"));
                 }
             }
             out.push_str(&format!(
-                "ZONE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{tok}\t{hr}\n",
+                "ZONE\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{tok}\t{hr}\t{digest}\n",
                 rec.name,
                 rec.image,
                 rec.root_path,
@@ -293,7 +343,7 @@ impl ZoneRegistryState {
                         .parse::<u64>()
                         .map_err(|_| "bad ZSTATE next_region_id".to_string())?;
                 }
-                Some("ZONE") if parts.len() == 11 || parts.len() == 12 => {
+                Some("ZONE") if (11..=13).contains(&parts.len()) => {
                     let name = parts[1];
                     validate_zone_name(name)?;
                     let image = parts[2];
@@ -341,6 +391,10 @@ impl ZoneRegistryState {
                     if let Some(ref hr) = host_root {
                         validate_zone_host_root(hr)?;
                     }
+                    let image_digest = parts.get(12).copied().filter(|s| *s != "-");
+                    if let Some(digest) = image_digest.filter(|digest| !is_digest(digest)) {
+                        return Err(format!("invalid ZONE image_digest `{digest}`"));
+                    }
                     zones.insert(
                         name.to_string(),
                         ZoneRecord {
@@ -355,6 +409,7 @@ impl ZoneRegistryState {
                             last_exec_mode: parts[9].to_string(),
                             active_token,
                             host_root,
+                            image_digest: image_digest.map(str::to_string),
                         },
                     );
                 }
@@ -8460,7 +8515,9 @@ impl ShellState {
         match action.as_str() {
             "create" => {
                 let Some(name) = zargs.first() else {
-                    stderr.push_str("usage: fos zone create <name> [--image <ref>] [--ro]\n");
+                    stderr.push_str(
+                        "usage: fos zone create <name> [--image <ref>] [--ro] [--overwrite]\n",
+                    );
                     return 2;
                 };
                 if name.is_empty()
@@ -8472,8 +8529,7 @@ impl ShellState {
                     stderr.push_str(&format!("fos zone create: invalid zone name `{name}`\n"));
                     return 2;
                 }
-                let mut image = String::from("frankenos:minimal");
-                let mut explicit_image = false;
+                let mut image = String::from(FIXTURE);
                 let mut overwrite = false;
                 let mut rights = String::from("rw");
                 let mut i = 1;
@@ -8492,7 +8548,6 @@ impl ShellState {
                                 return 2;
                             }
                             image = v.clone();
-                            explicit_image = true;
                         }
                         "--ro" => rights = String::from("ro"),
                         "--overwrite" => overwrite = true,
@@ -8513,6 +8568,14 @@ impl ShellState {
                     stderr.push_str(&format!("ZONE_EXISTS: zone `{name}` is already open\n"));
                     return CONFLICT;
                 }
+                // Only the plane has images. A zone without its files would not be what
+                // its name says (`fos-jump3`).
+                if image != FIXTURE && self.plane_client.is_none() {
+                    stderr.push_str(&format!(
+                        "PLANE_UNAVAILABLE: image `{image}` comes from a hosted plane, and none is connected. No zone was created. Connect one with --nerve-sock, or leave out --image for `{FIXTURE}`\n"
+                    ));
+                    return UNAVAILABLE;
+                }
                 let prev_gen = self.zones.zones.get(name).map_or(0, |z| z.generation);
                 let generation = prev_gen.saturating_add(1);
                 let rid = self.zones.next_region_id;
@@ -8520,11 +8583,21 @@ impl ShellState {
                 let token = format!("zone:{name}:r{rid}:g{generation}:live");
                 let mut host_root: Option<String> = None;
                 let mut oci_root_reported: Option<String> = None;
+                let mut image_digest = None;
+                if self.has_ext4_root()
+                    && let Err(e) = self.zone_place_is_free(&root_path, overwrite)
+                {
+                    stderr.push_str(&format!("{e}\n"));
+                    return if e.starts_with("ZONE_DIR_EXISTS") {
+                        CONFLICT
+                    } else {
+                        INTERNAL
+                    };
+                }
 
-                // When connected to hosted-plane and given an explicit non-minimal `--image`,
-                // materialize the verified SHA-256/BLAKE3 OCI layer stack directly from `depotd`
-                // and fail closed if the image is absent or invalid (Doctrine C8).
-                if self.plane_client.is_some() && explicit_image && image != "frankenos:minimal" {
+                // The plane makes the files of a published image, and refuses one that is
+                // absent or invalid (Doctrine C8).
+                if image != FIXTURE {
                     let rep = match self.call_hosted_plane(
                         "operator",
                         "oci.materialize",
@@ -8550,14 +8623,21 @@ impl ShellState {
                         ));
                         return INTERNAL;
                     }
+                    let digest = rep.data.get("tree_digest").and_then(JsonVal::as_str);
+                    let Some(digest) = digest.filter(|digest| is_digest(digest)) else {
+                        stderr.push_str("fos zone create: oci.materialize named no tree_digest\n");
+                        return INTERNAL;
+                    };
+                    image_digest = Some(digest.to_string());
                     oci_root_reported = Some(zroot.to_string());
                     if self.has_ext4_root() {
-                        let copy_res = self.open_ext4().and_then(|mut vol| {
-                            import_host_dir_into_ext4(Path::new(zroot), &mut vol, &root_path)
+                        let from = Path::new(zroot);
+                        let copied = self.fill_ext4_zone(&root_path, |vol, stage| {
+                            import_host_dir_into_ext4(from, vol, stage)
                         });
-                        if let Err(e) = copy_res {
+                        if let Err(e) = copied {
                             stderr.push_str(&format!(
-                                "fos zone create: ext4 OCI import failed: {e}\n"
+                                "fos zone create: no zone was created, because the volume did not take the files of `{image}`: {e}\nThe plane still has its copy in {zroot}. The next try needs --overwrite\n"
                             ));
                             return INTERNAL;
                         }
@@ -8568,14 +8648,14 @@ impl ShellState {
                         host_root = Some(zroot.to_string());
                     }
                 } else if self.has_ext4_root() {
-                    let seed_res = self.open_ext4().and_then(|mut vol| {
+                    let seed_res = self.fill_ext4_zone(&root_path, |vol, stage| {
                         for sub in ["etc", "home/agent", "bin", "tmp"] {
-                            vol.mkdir_p(&format!("{root_path}/{sub}"))?;
+                            vol.mkdir_p(&format!("{stage}/{sub}"))?;
                         }
                         let os_rel = format!(
                             "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
                         );
-                        vol.write_file(&format!("{root_path}/etc/os-release"), os_rel.as_bytes())?;
+                        vol.write_file(&format!("{stage}/etc/os-release"), os_rel.as_bytes())?;
                         Ok(())
                     });
                     if let Err(e) = seed_res {
@@ -8583,6 +8663,7 @@ impl ShellState {
                         return INTERNAL;
                     }
                 }
+                let before = self.zones.clone();
                 self.zones.next_region_id += 1;
                 self.zones.zones.insert(
                     name.clone(),
@@ -8598,15 +8679,17 @@ impl ShellState {
                         last_exec_mode: "none".into(),
                         active_token: Some(token.clone()),
                         host_root: host_root.clone(),
+                        image_digest: image_digest.clone(),
                     },
                 );
                 if let Err(e) = self.persist_zones_if_mounted() {
+                    self.zones = before;
                     stderr.push_str(&format!("fos zone create: persist failed: {e}\n"));
                     return INTERNAL;
                 }
-                if let Some(ref hr) = oci_root_reported {
+                if let (Some(hr), Some(digest)) = (&oci_root_reported, &image_digest) {
                     stdout.push_str(&format!(
-                        "created={name} image={image} root={root_path} oci_root={hr} rights={rights} region={rid} gen={generation} token={token}\n"
+                        "created={name} image={image} image_digest={digest} root={root_path} oci_root={hr} rights={rights} region={rid} gen={generation} token={token}\n"
                     ));
                 } else {
                     stdout.push_str(&format!(
@@ -8619,10 +8702,11 @@ impl ShellState {
                 for rec in self.zones.zones.values() {
                     let tok = rec.active_token.as_deref().unwrap_or("-");
                     stdout.push_str(&format!(
-                        "{} state={} image={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
+                        "{} state={} image={} image_digest={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
                         rec.name,
                         rec.state,
                         rec.image,
+                        rec.image_digest.as_deref().unwrap_or("-"),
                         rec.root_path,
                         rec.rights,
                         rec.region_id,
@@ -8644,10 +8728,11 @@ impl ShellState {
                 };
                 let tok = rec.active_token.as_deref().unwrap_or("-");
                 stdout.push_str(&format!(
-                    "zone={} state={} image={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
+                    "zone={} state={} image={} image_digest={} root={} rights={} region={} gen={} execs={} last_exec_mode={} token={tok}\n",
                     rec.name,
                     rec.state,
                     rec.image,
+                    rec.image_digest.as_deref().unwrap_or("-"),
                     rec.root_path,
                     rec.rights,
                     rec.region_id,
@@ -8786,10 +8871,15 @@ impl ShellState {
             }
             "exec" => {
                 let Some(name) = zargs.first() else {
-                    stderr.push_str("usage: fos zone exec <name> [--] <cmd> [args...]\n");
+                    stderr
+                        .push_str("usage: fos zone exec <name> [--builtin] [--] <cmd> [args...]\n");
                     return 2;
                 };
                 let mut cmd_slice = &zargs[1..];
+                let builtin = cmd_slice.first().map(String::as_str) == Some("--builtin");
+                if builtin {
+                    cmd_slice = &cmd_slice[1..];
+                }
                 if cmd_slice.first().map(String::as_str) == Some("--") {
                     cmd_slice = &cmd_slice[1..];
                 }
@@ -8808,83 +8898,43 @@ impl ShellState {
                 let cmd = &cmd_slice[0];
                 let cmd_args = &cmd_slice[1..];
                 let mut child = self.make_confined_zone_shell(&rec);
-
-                // 1. Check if `cmd` points to a real ELF binary stored inside the zone's ext4 root
-                //    OR materialized directly from `depotd` OCI layers in `rec.host_root`!
-                let maybe_ext4_elf =
-                    if self.has_ext4_root() && (cmd.starts_with('/') || cmd.starts_with("./")) {
-                        child
-                            .resolve_ext4_path_checked(cmd)
-                            .ok()
-                            .and_then(|phys| {
-                                self.open_ext4().ok().and_then(|v| v.read_file(&phys).ok())
-                            })
-                            .filter(|bytes| bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF")
-                    } else {
-                        None
-                    };
-                let maybe_host_elf = if !self.has_ext4_root()
-                    && maybe_ext4_elf.is_none()
-                    && rec.host_root.is_some()
-                    && (cmd.starts_with('/') || cmd.starts_with("./"))
-                {
-                    child.resolve_host_zone_path(cmd).ok().and_then(|p| {
-                        fs::read(&p)
-                            .ok()
-                            .filter(|bytes| bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF")
-                            .map(|bytes| (p, bytes))
-                    })
-                } else {
-                    None
-                };
-
-                let (status, mode_used) = if let Some(elf_bytes) = maybe_ext4_elf {
-                    let st =
-                        self.exec_real_elf_in_zone(&rec, cmd, &elf_bytes, cmd_args, stdout, stderr);
-                    (st, "elf_binary")
-                } else if let Some((bin_path, elf_bytes)) = maybe_host_elf {
-                    let host_dir = PathBuf::from(rec.host_root.as_deref().unwrap_or(""));
-                    let st = self.exec_real_elf_in_host_zone(
-                        &rec, &host_dir, &bin_path, &elf_bytes, cmd_args, stdout, stderr,
-                    );
-                    (st, "elf_binary")
-                } else {
-                    // Confined zone shell / BusyBox applet execution strictly inside `/zones/<name>`!
-                    let (eff_cmd, eff_args): (&str, &[String]) =
-                        if matches!(cmd.as_str(), "/bin/busybox" | "busybox") {
-                            let Some((applet, rest_a)) = cmd_args.split_first() else {
-                                stderr.push_str("busybox: missing applet\n");
-                                return 2;
-                            };
-                            (applet.as_str(), rest_a)
-                        } else {
-                            (cmd.as_str(), cmd_args)
+                if !builtin && let Err(code) = self.zone_command(&child, &rec, cmd, stderr) {
+                    return code;
+                }
+                // A command of `fos`, which works on the files of the zone.
+                let (eff_cmd, eff_args): (&str, &[String]) =
+                    if matches!(cmd.as_str(), "/bin/busybox" | "busybox") {
+                        let Some((applet, rest_a)) = cmd_args.split_first() else {
+                            stderr.push_str("busybox: missing applet\n");
+                            return 2;
                         };
-                    let st = if eff_cmd == "sh"
-                        && eff_args.first().map(String::as_str) == Some("-c")
-                        && eff_args.len() >= 2
-                    {
-                        match child.eval_script(&eff_args[1]) {
-                            Ok(res) => {
-                                stdout.push_str(&res.stdout);
-                                stderr.push_str(&res.stderr);
-                                self.job_regions_closed += res.job_regions_closed;
-                                res.exit_code
-                            }
-                            Err(e) => {
-                                stderr.push_str(&format!("zone sh: parse error: {e}\n"));
-                                2
-                            }
-                        }
+                        (applet.as_str(), rest_a)
                     } else {
-                        child.dispatch_command(eff_cmd, eff_args, "", stdout, stderr)
+                        (cmd.as_str(), cmd_args)
                     };
-                    (st, "confined_builtin")
+                let status = if eff_cmd == "sh"
+                    && eff_args.first().map(String::as_str) == Some("-c")
+                    && eff_args.len() >= 2
+                {
+                    match child.eval_script(&eff_args[1]) {
+                        Ok(res) => {
+                            stdout.push_str(&res.stdout);
+                            stderr.push_str(&res.stderr);
+                            self.job_regions_closed += res.job_regions_closed;
+                            res.exit_code
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format!("zone sh: parse error: {e}\n"));
+                            2
+                        }
+                    }
+                } else {
+                    child.dispatch_command(eff_cmd, eff_args, "", stdout, stderr)
                 };
 
                 if let Some(zm) = self.zones.zones.get_mut(name) {
                     zm.exec_count = zm.exec_count.saturating_add(1);
-                    zm.last_exec_mode = mode_used.to_string();
+                    zm.last_exec_mode = "confined_builtin".into();
                 }
                 let _ = self.persist_zones_if_mounted();
                 status
@@ -8967,279 +9017,161 @@ impl ShellState {
         child
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn exec_real_elf_in_host_zone(
+    /// Whether `fos` itself may do `cmd` in a zone. In a zone from an image, a command
+    /// is a program of that image and nothing else has its name. The fixture has no
+    /// programs, only what somebody installed. A program is not started
+    /// ([`why_not_started`]), so the caller hears why.
+    fn zone_command(
         &self,
+        zone: &Self,
         rec: &ZoneRecord,
-        host_dir: &Path,
-        bin_path: &Path,
-        elf_bytes: &[u8],
-        cmd_args: &[String],
-        stdout: &mut String,
+        cmd: &str,
         stderr: &mut String,
-    ) -> i32 {
-        if elf_bytes.len() < 20 {
-            stderr.push_str("fos zone exec: truncated ELF header\n");
-            return 126;
-        }
-        let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
-        let host_matches = cfg!(target_os = "linux")
-            && ((cfg!(target_arch = "x86_64") && e_machine == 62)
-                || (cfg!(target_arch = "aarch64") && e_machine == 183));
-        if !host_matches {
+    ) -> Result<(), i32> {
+        let (name, image) = (&rec.name, &rec.image);
+        let fixture = image == FIXTURE;
+        let own = "`fos zone exec <name> --builtin -- <cmd>` runs a command of fos on the files of the zone";
+        if !fixture && rec.image_digest.is_none() {
             stderr.push_str(&format!(
-                "UNSUPPORTED_HOST_ELF_EXEC: ELF e_machine={e_machine} requires matching Linux host or native FrankenOS guest\n"
+                "IMAGE_NOT_VERIFIED: nothing says that the files of zone `{name}` came from `{image}`. Destroy it and create it again. {own}\n"
             ));
-            return 126;
+            return Err(INTEGRITY);
         }
-        #[cfg(unix)]
-        if rec.rights != "ro" {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(bin_path, fs::Permissions::from_mode(0o755));
-        }
-        let child = self.make_confined_zone_shell(rec);
-        let mut mapped_args = Vec::with_capacity(cmd_args.len());
-        for a in cmd_args {
-            if let Some((prefix, val)) = a.split_once('=') {
-                let val_needs_zone_check = val.starts_with('/')
-                    || val.split('/').any(|seg| seg == "..")
-                    || (!val.is_empty()
-                        && (val.contains('/') || fs::symlink_metadata(host_dir.join(val)).is_ok()));
-                if val_needs_zone_check {
-                    match child.resolve_host_zone_path(val) {
-                        Ok(p) => mapped_args.push(format!("{prefix}={}", p.display())),
-                        Err(e) => {
-                            stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
-                            return 1;
-                        }
-                    }
-                    continue;
+        let paths = if cmd.contains('/') {
+            vec![cmd.to_string()]
+        } else if fixture {
+            Vec::new()
+        } else {
+            PROGRAM_DIRS.map(|dir| format!("{dir}/{cmd}")).to_vec()
+        };
+        for path in &paths {
+            let file = match self.zone_file(zone, path) {
+                Ok(Some(file)) => file,
+                Ok(None) => continue,
+                Err(e) => {
+                    stderr.push_str(&format!("fos zone exec: `{path}`: {e}\n"));
+                    let refused = e.contains("PERMISSION_DENIED");
+                    return Err(if refused { DENIED } else { INTERNAL });
                 }
-            }
-            let needs_zone_check = a.starts_with('/')
-                || a.split('/').any(|seg| seg == "..")
-                || (!a.starts_with('-')
-                    && !a.is_empty()
-                    && (a.contains('/') || fs::symlink_metadata(host_dir.join(a)).is_ok()));
-            if needs_zone_check {
-                match child.resolve_host_zone_path(a) {
-                    Ok(p) => mapped_args.push(p.display().to_string()),
-                    Err(e) => {
-                        stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
-                        return 1;
-                    }
-                }
-            } else {
-                mapped_args.push(a.clone());
-            }
+            };
+            let (code, why) = why_not_started(&file, HOST_MACHINE);
+            let digest = rec.image_digest.as_deref().unwrap_or("no digest");
+            stderr.push_str(&format!(
+                "{code}: {path} (sha256 {}) in zone `{name}` of `{image}` ({digest}) was not started: {why}. {own}\n",
+                sha256_hex(&file)
+            ));
+            return Err(UNSUPPORTED);
         }
-        match std::process::Command::new(bin_path)
-            .args(&mapped_args)
-            .current_dir(host_dir)
-            .env_clear()
-            .env("PATH", "/bin")
-            .env("HOME", "/home/agent")
-            .env("FOS_ZONE", &rec.name)
-            .output()
-        {
-            Ok(out) => {
-                stdout.push_str(&String::from_utf8_lossy(&out.stdout));
-                stderr.push_str(&String::from_utf8_lossy(&out.stderr));
-                out.status.code().unwrap_or(1)
+        if fixture {
+            return Ok(());
+        }
+        stderr.push_str(&format!(
+            "COMMAND_NOT_FOUND: `{image}` has no {}. {own}\n",
+            paths.join(", no ")
+        ));
+        Err(NOT_FOUND)
+    }
+
+    /// The bytes of a file in a zone. Nothing if there is no file with that name.
+    fn zone_file(&self, zone: &Self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.has_ext4_root() {
+            let physical = zone.resolve_ext4_path_checked(path)?;
+            let vol = self.open_ext4()?;
+            return match vol.stat(&physical) {
+                Ok(of) if of.kind == EntryKind::File => vol.read_file(&physical).map(Some),
+                Ok(_) => Ok(None),
+                Err(e) if is_ext4_not_found(&e) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
+        if zone.zone_host_root.is_none() {
+            return Ok(None);
+        }
+        let path = zone.resolve_host_zone_path(path)?;
+        match fs::metadata(&path) {
+            Ok(of) if of.is_file() => fs::read(&path).map(Some).map_err(|e| e.to_string()),
+            Ok(_) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
             }
-            Err(e) => {
-                stderr.push_str(&format!("fos zone exec: spawn ELF failed: {e}\n"));
-                126
-            }
+            Err(e) => Err(e.to_string()),
         }
     }
 
-    fn exec_real_elf_in_zone(
-        &self,
-        rec: &ZoneRecord,
-        zone_cmd: &str,
-        elf_bytes: &[u8],
-        cmd_args: &[String],
-        stdout: &mut String,
-        stderr: &mut String,
-    ) -> i32 {
-        if elf_bytes.len() < 20 {
-            stderr.push_str("fos zone exec: truncated ELF header\n");
-            return 126;
-        }
-        let e_machine = u16::from_le_bytes([elf_bytes[18], elf_bytes[19]]);
-        let host_matches = cfg!(target_os = "linux")
-            && ((cfg!(target_arch = "x86_64") && e_machine == 62)
-                || (cfg!(target_arch = "aarch64") && e_machine == 183));
-        if !host_matches {
-            stderr.push_str(&format!(
-                "UNSUPPORTED_HOST_ELF_EXEC: ELF e_machine={e_machine} requires matching Linux host or native FrankenOS guest\n"
-            ));
-            return 126;
-        }
-
-        let Some(vol) = self.open_ext4().ok() else {
-            stderr.push_str("fos zone exec: ext4 root unavailable\n");
-            return 1;
-        };
-        let stage_seq = NEXT_ZONE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let stage_dir = std::env::temp_dir().join(format!(
-            "fos-zone-exec-{}-{}-{}-{stage_seq}-{stage_nanos}",
-            std::process::id(),
-            rec.name,
-            rec.exec_count
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&stage_dir) {
-                stderr.push_str(&format!("fos zone exec: create stage dir failed: {e}\n"));
-                return 1;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if let Err(e) = fs::DirBuilder::new().create(&stage_dir) {
-                stderr.push_str(&format!("fos zone exec: create stage dir failed: {e}\n"));
-                return 1;
-            }
-        }
-        let mut visited = BTreeSet::new();
-        if let Err(e) = extract_ext4_subtree(&vol, &rec.root_path, &stage_dir, &mut visited, 0) {
-            stderr.push_str(&format!("fos zone exec: materialize zone failed: {e}\n"));
-            let _ = fs::remove_dir_all(&stage_dir);
-            return 1;
-        }
-        let child = self.make_confined_zone_shell(rec);
-        let bin_rel = match child.resolve_logical_and_physical(zone_cmd) {
-            Ok((logical, _)) => logical.trim_start_matches('/').to_string(),
-            Err(e) => {
-                stderr.push_str(&format!(
-                    "fos zone exec: binary `{zone_cmd}` refused: {e}\n"
-                ));
-                let _ = fs::remove_dir_all(&stage_dir);
-                return 1;
-            }
-        };
-        let bin_path = stage_dir.join(bin_rel);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
-        }
-
-        // Remap zone-absolute and relative `..` file arguments (including `flag=path` forms)
-        // to the materialized zone tree, rejecting any `..` escape attempts!
-        let mut mapped_args = Vec::with_capacity(cmd_args.len());
-        for a in cmd_args {
-            if let Some((prefix, val)) = a.split_once('=')
-                && (val.starts_with('/') || val.split('/').any(|seg| seg == ".."))
+    /// A zone gets a tree of its own. What an earlier zone of that name left goes only
+    /// with `--overwrite`.
+    fn zone_place_is_free(&self, root: &str, overwrite: bool) -> Result<(), String> {
+        match self.open_ext4()?.list_dir(root) {
+            Ok(entries)
+                if !overwrite && entries.iter().any(|e| e.name != "." && e.name != "..") =>
             {
-                match child.resolve_logical_and_physical(val) {
-                    Ok((logical, _)) => {
-                        let rel = logical.trim_start_matches('/');
-                        mapped_args.push(format!("{prefix}={}", stage_dir.join(rel).display()));
-                    }
-                    Err(e) => {
-                        stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
-                        let _ = fs::remove_dir_all(&stage_dir);
-                        return 1;
-                    }
-                }
-            } else if a.starts_with('/') || a.split('/').any(|seg| seg == "..") {
-                match child.resolve_logical_and_physical(a) {
-                    Ok((logical, _)) => {
-                        let rel = logical.trim_start_matches('/');
-                        mapped_args.push(stage_dir.join(rel).display().to_string());
-                    }
-                    Err(e) => {
-                        stderr.push_str(&format!("fos zone exec: arg `{a}` refused: {e}\n"));
-                        let _ = fs::remove_dir_all(&stage_dir);
-                        return 1;
-                    }
-                }
-            } else {
-                mapped_args.push(a.clone());
+                Err(format!(
+                    "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                ))
             }
+            Err(e) if !is_ext4_not_found(&e) => Err(e),
+            _ => Ok(()),
         }
+    }
 
-        let res = std::process::Command::new(&bin_path)
-            .args(&mapped_args)
-            .current_dir(&stage_dir)
-            .env_clear()
-            .env("PATH", "/bin")
-            .env("HOME", "/home/agent")
-            .env("FOS_ZONE", &rec.name)
-            .output();
-        let _ = fs::remove_dir_all(&stage_dir);
-        match res {
-            Ok(out) => {
-                stdout.push_str(&String::from_utf8_lossy(&out.stdout));
-                stderr.push_str(&String::from_utf8_lossy(&out.stderr));
-                out.status.code().unwrap_or(1)
+    /// Give a zone its first files: all of them or none. They get their place when all
+    /// are written, and only then does what was there go.
+    fn fill_ext4_zone(
+        &self,
+        root: &str,
+        fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (zones, name) = root.rsplit_once('/').ok_or("a zone has a place")?;
+        let (stage, old) = (
+            format!("{zones}/.new.{name}"),
+            format!("{zones}/.old.{name}"),
+        );
+        let mut vol = self.open_ext4()?;
+        remove_ext4_tree(&mut vol, &stage, 0)?;
+        remove_ext4_tree(&mut vol, &old, 0)?;
+        vol.mkdir_p(&stage)?;
+        let placed = fill(&mut vol, &stage).and_then(|()| {
+            match vol.rename(root, &old) {
+                Err(e) if !is_ext4_not_found(&e) && !e.contains("not found") => return Err(e),
+                _ => {}
             }
-            Err(e) => {
-                stderr.push_str(&format!("fos zone exec: spawn ELF failed: {e}\n"));
-                126
-            }
+            vol.rename(&stage, root)
+        });
+        if placed.is_err() {
+            // The first reason counts. The next zone of that name removes the rest.
+            let _ = vol.rename(&old, root);
+            let _ = remove_ext4_tree(&mut vol, &stage, 0);
+        } else {
+            remove_ext4_tree(&mut vol, &old, 0)?;
         }
+        placed
     }
 }
 
-fn extract_ext4_subtree(
-    vol: &Ext4Backend,
-    ext4_dir: &str,
-    host_dir: &Path,
-    visited_dirs: &mut BTreeSet<u32>,
-    depth: usize,
-) -> Result<(), String> {
+/// Remove a directory of the volume and everything in it. It may be absent.
+fn remove_ext4_tree(vol: &mut Ext4Backend, dir: &str, depth: usize) -> Result<(), String> {
     if depth > MAX_CALL_DEPTH {
         return Err("ext4 directory nesting depth exceeded".into());
     }
-    let dir_stat = vol.stat(ext4_dir)?;
-    if dir_stat.kind != EntryKind::Directory {
-        return Err(format!("ext4 path `{ext4_dir}` is not a directory"));
-    }
-    if !visited_dirs.insert(dir_stat.ino) {
-        return Err(format!(
-            "ext4 directory cycle detected at inode {} (`{ext4_dir}`)",
-            dir_stat.ino
-        ));
-    }
-    fs::create_dir_all(host_dir).map_err(|e| e.to_string())?;
-    let entries = vol.list_dir(ext4_dir)?;
+    let entries = match vol.list_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if is_ext4_not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     for entry in entries {
-        if entry.name.is_empty()
-            || entry.name == "."
-            || entry.name == ".."
-            || entry.name.contains('/')
-            || entry.name.contains('\0')
-        {
-            return Err(format!(
-                "refusing invalid ext4 directory entry name `{}`",
-                entry.name
-            ));
-        }
-        let child_ext4 = if ext4_dir == "/" {
-            format!("/{}", entry.name)
-        } else {
-            format!("{ext4_dir}/{}", entry.name)
-        };
-        let child_host = host_dir.join(&entry.name);
+        let path = format!("{dir}/{}", entry.name);
         match entry.kind {
-            EntryKind::Directory => {
-                extract_ext4_subtree(vol, &child_ext4, &child_host, visited_dirs, depth + 1)?
-            }
-            EntryKind::File => {
-                let bytes = vol.read_file(&child_ext4)?;
-                fs::write(&child_host, &bytes).map_err(|e| e.to_string())?;
-            }
+            _ if entry.name == "." || entry.name == ".." => {}
+            EntryKind::Directory => remove_ext4_tree(vol, &path, depth + 1)?,
+            EntryKind::File => vol.unlink(&path)?,
         }
     }
-    Ok(())
+    vol.rmdir(dir)
 }
 
 fn restore_vars(vars: &mut BTreeMap<String, String>, saved: Vec<(String, Option<String>)>) {
@@ -9263,6 +9195,7 @@ const CONFLICT: i32 = 4;
 const DENIED: i32 = 5;
 const UNAVAILABLE: i32 = 7;
 const INTEGRITY: i32 = 14;
+const UNSUPPORTED: i32 = 15;
 const INTERNAL: i32 = 16;
 
 /// The exit code for a refusal of the file service or of a path, which starts
@@ -10282,15 +10215,13 @@ fn import_host_dir_into_ext4(
     dst_root: &str,
 ) -> Result<(), String> {
     vol.mkdir_p(dst_root)?;
-    let mut entries: Vec<PathBuf> = fs::read_dir(src_dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
+    let entries = fs::read_dir(src_dir).map_err(|e| e.to_string())?;
+    let entries: Result<Vec<PathBuf>, _> = entries.map(|e| e.map(|e| e.path())).collect();
+    let mut entries = entries.map_err(|e| e.to_string())?;
     entries.sort();
     for path in entries {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+            return Err(format!("the name {} is not text", path.display()));
         };
         let dst = if dst_root == "/" {
             format!("/{name}")
@@ -10303,6 +10234,9 @@ fn import_host_dir_into_ext4(
         } else if meta.is_file() {
             let bytes = fs::read(&path).map_err(|e| e.to_string())?;
             vol.write_file(&dst, &bytes)?;
+        } else {
+            let what = "is a link or a device, and the volume holds only files and directories";
+            return Err(format!("{} {what}", path.display()));
         }
     }
     Ok(())
@@ -10389,6 +10323,271 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod zone_confinement_tests {
     use super::*;
+
+    fn zone_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fos-sh-jump3-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(dir.join("etc/os-release"), b"NAME=image\n").unwrap();
+        dir
+    }
+
+    /// The first 64 bytes of a program for this machine. Nobody starts it.
+    fn elf(machine: u16) -> Vec<u8> {
+        let mut file = vec![0u8; 64];
+        file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        file[16] = 2;
+        file[18..20].copy_from_slice(&machine.to_le_bytes());
+        file
+    }
+
+    fn record(image: &str, digest: Option<&str>, files: &Path) -> ZoneRecord {
+        ZoneRecord {
+            name: "dev".into(),
+            image: image.into(),
+            root_path: "/zones/dev".into(),
+            rights: "rw".into(),
+            state: "open".into(),
+            region_id: 1,
+            generation: 1,
+            exec_count: 0,
+            last_exec_mode: "none".into(),
+            active_token: None,
+            host_root: Some(files.display().to_string()),
+            image_digest: digest.map(str::to_string),
+        }
+    }
+
+    fn told(sh: &mut ShellState, script: &str) -> (i32, String, String) {
+        let done = sh.eval_script(script).unwrap();
+        (done.exit_code, done.stdout, done.stderr)
+    }
+
+    #[test]
+    fn fos_jump3_no_program_of_a_zone_is_started() {
+        let reason = |file: &[u8], host| why_not_started(file, host).0;
+        for host in [62, 183] {
+            assert_eq!(reason(&elf(host), Some(host)), "CONFINEMENT_UNAVAILABLE");
+            let other = elf(if host == 62 { 183 } else { 62 });
+            for runs in [Some(host), None] {
+                assert_eq!(reason(&other, runs), "UNSUPPORTED_HOST_ELF_EXEC");
+            }
+        }
+        assert_eq!(reason(b"#!/bin/sh\n", None), "CONFINEMENT_UNAVAILABLE");
+        for file in [&elf(62)[..63], b"", b"echo hello\n"] {
+            assert_eq!(reason(file, Some(62)), "NOT_A_PROGRAM");
+        }
+        // 32 bits, the other order of bytes, and a file for the linker.
+        for (at, byte) in [(4, 1), (5, 2), (16, 1)] {
+            let mut file = elf(62);
+            file[at] = byte;
+            assert_eq!(reason(&file, Some(62)), "NOT_A_PROGRAM", "byte {at}");
+        }
+    }
+
+    #[test]
+    fn fos_jump3_a_command_of_a_zone_is_a_file_of_its_image() {
+        let dir = zone_dir("command");
+        let digest = format!("blake3:{}", "5a".repeat(32));
+        let mut sh = ShellState::new();
+        let image = record("debian:stable", Some(&digest), &dir);
+        sh.zones.zones.insert("dev".into(), image);
+        fs::write(dir.join("bin/ls"), b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("bin/tool"), elf(1)).unwrap();
+        let files = || {
+            let entries = fs::read_dir(dir.join("bin")).unwrap();
+            let read = |path: PathBuf| (path.clone(), fs::read(path).unwrap());
+            let files = entries.map(|entry| read(entry.unwrap().path()));
+            files.collect::<BTreeMap<_, _>>()
+        };
+        let before = files();
+        for (cmd, code, says) in [
+            // `fos` has commands with these names. The image has other ones, or none.
+            ("ls /etc", UNSUPPORTED, "CONFINEMENT_UNAVAILABLE: /bin/ls "),
+            (
+                "/bin/ls /etc",
+                UNSUPPORTED,
+                "CONFINEMENT_UNAVAILABLE: /bin/ls ",
+            ),
+            ("cat /etc/os-release", NOT_FOUND, "COMMAND_NOT_FOUND: "),
+            ("/bin/cat /etc/os-release", NOT_FOUND, "COMMAND_NOT_FOUND: "),
+            (
+                "/bin/busybox cat /etc/os-release",
+                NOT_FOUND,
+                "COMMAND_NOT_FOUND: ",
+            ),
+            ("sh -c 'mkdir /made'", NOT_FOUND, "COMMAND_NOT_FOUND: "),
+            ("tool", UNSUPPORTED, "UNSUPPORTED_HOST_ELF_EXEC: /bin/tool "),
+            (
+                "/etc/os-release",
+                UNSUPPORTED,
+                "NOT_A_PROGRAM: /etc/os-release ",
+            ),
+            ("/etc", NOT_FOUND, "COMMAND_NOT_FOUND: "),
+        ] {
+            let (status, out, err) = told(&mut sh, &format!("fos zone exec dev -- {cmd}"));
+            assert_eq!((status, out.as_str()), (code, ""), "{cmd}: {err}");
+            assert!(
+                err.starts_with(says) && err.contains("--builtin"),
+                "{cmd}: {err}"
+            );
+        }
+        assert!(files() == before && !dir.join("made").exists());
+        assert_eq!(sh.zones.zones["dev"].exec_count, 0);
+
+        // The refusal names the file as it is now, and what the image was.
+        for file in [elf(2), elf(3)] {
+            fs::write(dir.join("bin/tool"), &file).unwrap();
+            let (_, _, err) = told(&mut sh, "fos zone exec dev -- /bin/tool");
+            assert!(
+                err.contains(&sha256_hex(&file)) && err.contains(&digest),
+                "{err}"
+            );
+        }
+
+        // A command of `fos` runs if somebody asks for one.
+        let cat = "fos zone exec dev --builtin -- cat /etc/os-release";
+        assert_eq!(told(&mut sh, cat), (0, "NAME=image\n".into(), "".into()));
+        assert_eq!(
+            told(
+                &mut sh,
+                "fos zone exec dev --builtin -- sh -c 'mkdir /made'"
+            )
+            .0,
+            0
+        );
+        assert!(dir.join("made").exists());
+        assert_eq!(sh.zones.zones["dev"].exec_count, 2);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/bin/sh", dir.join("bin/out")).unwrap();
+            let (status, _, err) = told(&mut sh, "fos zone exec dev -- /bin/out");
+            assert_eq!(status, DENIED, "{err}");
+        }
+
+        // A zone of an older state file: nobody knows where its files came from.
+        let old = record("debian:stable", None, &dir);
+        sh.zones.zones.insert("dev".into(), old);
+        let (status, _, err) = told(&mut sh, "fos zone exec dev -- ls /etc");
+        assert_eq!(status, INTEGRITY, "{err}");
+        assert!(err.starts_with("IMAGE_NOT_VERIFIED: "), "{err}");
+        assert_eq!(told(&mut sh, cat).0, 0);
+
+        // The fixture has the commands of `fos`, and what somebody has installed.
+        sh.zones
+            .zones
+            .insert("dev".into(), record(FIXTURE, None, &dir));
+        for cmd in ["cat /etc/os-release", "/bin/busybox cat /etc/os-release"] {
+            let (status, out, err) = told(&mut sh, &format!("fos zone exec dev -- {cmd}"));
+            assert_eq!((status, out.as_str()), (0, "NAME=image\n"), "{cmd}: {err}");
+        }
+        assert_eq!(told(&mut sh, "fos zone exec dev -- /bin/ls").0, UNSUPPORTED);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fos_jump3_an_image_needs_the_plane() {
+        let dir = zone_dir("create");
+        let volume = dir.join("root.ext4");
+        let mut mounted = ShellState::init_or_open_ext4_root(volume.clone()).unwrap();
+        let before = fs::read(&volume).unwrap();
+        for sh in [&mut ShellState::new(), &mut mounted] {
+            let (status, out, err) = told(sh, "fos zone create dev --image debian:stable");
+            assert_eq!((status, out.as_str()), (UNAVAILABLE, ""), "{err}");
+            assert!(
+                err.starts_with("PLANE_UNAVAILABLE: ") && err.contains(FIXTURE),
+                "{err}"
+            );
+            assert!(sh.zones == ZoneRegistryState::empty());
+        }
+        assert!(fs::read(&volume).unwrap() == before);
+
+        // The fixture needs none. A new zone has nothing of the one before it.
+        let sh = &mut mounted;
+        let (status, out, err) = told(
+            sh,
+            "fos zone create dev --image frankenos:minimal && fos zone exec dev -- mkdir /home/agent/old && fos zone destroy dev",
+        );
+        assert_eq!(status, 0, "{out}{err}");
+        let (status, _, err) = told(sh, "fos zone create dev");
+        assert_eq!(status, CONFLICT, "{err}");
+        assert!(err.starts_with("ZONE_DIR_EXISTS: "), "{err}");
+        assert_eq!(told(sh, "ls /zones/dev/home/agent/old").0, 0);
+        let (status, _, err) = told(sh, "fos zone create dev --overwrite");
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(told(sh, "ls /zones/dev/home/agent/old").0, 0);
+        assert_eq!(told(sh, "fos zone exec dev -- cat /etc/os-release").0, 0);
+        let names = |sh: &ShellState| -> Vec<String> {
+            let entries = sh.open_ext4().unwrap().list_dir("/zones").unwrap();
+            let names = entries.into_iter().map(|entry| entry.name);
+            names.filter(|name| name != "." && name != "..").collect()
+        };
+        assert_eq!(names(sh), ["dev"]);
+
+        // All files of an image or none. The volume knows no links.
+        let files = dir.join("files");
+        fs::create_dir_all(files.join("bin")).unwrap();
+        fs::write(files.join("bin/a"), b"new").unwrap();
+        #[cfg(unix)]
+        {
+            let link = files.join("bin/link");
+            std::os::unix::fs::symlink("a", &link).unwrap();
+            for (root, left) in [("/zones/dev", true), ("/zones/two", false)] {
+                let filled = sh.fill_ext4_zone(root, |vol, stage| {
+                    import_host_dir_into_ext4(&files, vol, stage)
+                });
+                assert!(filled.unwrap_err().contains("is a link"));
+                let found = told(sh, &format!("cat {root}/etc/os-release")).0 == 0;
+                assert_eq!(found, left, "{root}");
+                assert_eq!(names(sh), ["dev"]);
+            }
+            fs::remove_file(link).unwrap();
+        }
+        let from =
+            |vol: &mut Ext4Backend, stage: &str| import_host_dir_into_ext4(&files, vol, stage);
+        sh.fill_ext4_zone("/zones/dev", from).unwrap();
+        assert_eq!(told(sh, "cat /zones/dev/bin/a").1, "new");
+        assert_ne!(told(sh, "cat /zones/dev/etc/os-release").0, 0);
+        assert_eq!(names(sh), ["dev"]);
+        sh.open_ext4().unwrap().fsck_validate().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fos_jump3_a_zone_record_keeps_the_digest_of_its_image() {
+        let digest = format!("blake3:{}", "0f".repeat(32));
+        let files = Path::new("/srv/zones/dev");
+        for of in [Some(digest.as_str()), None] {
+            let mut state = ZoneRegistryState::empty();
+            state
+                .zones
+                .insert("dev".into(), record("debian:stable", of, files));
+            let text = state.encode().unwrap();
+            assert!(ZoneRegistryState::decode(&text).unwrap() == state);
+            // What a shell wrote before it kept a digest.
+            state.zones.get_mut("dev").unwrap().image_digest = None;
+            let old = text.trim_end().rsplit_once('\t').unwrap().0;
+            assert!(ZoneRegistryState::decode(old).unwrap() == state);
+        }
+        let mut state = ZoneRegistryState::empty();
+        for bad in [
+            "blake3:0f",
+            "0f",
+            "",
+            &digest.to_uppercase(),
+            &format!("{digest}0"),
+        ] {
+            state
+                .zones
+                .insert("dev".into(), record("debian:stable", Some(bad), files));
+            assert!(
+                ZoneRegistryState::decode(&state.encode().unwrap()).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn host_zone_blocks_dangling_and_parent_symlink_escapes_and_confines_cp_and_zones_state() {
@@ -10689,6 +10888,7 @@ mod zone_confinement_tests {
                 last_exec_mode: "none".to_string(),
                 active_token: None,
                 host_root: None,
+                image_digest: None,
             },
         );
         assert!(bad_state.encode().is_err());
@@ -10840,6 +11040,7 @@ mod zone_confinement_tests {
             last_exec_mode: "none".into(),
             active_token: None,
             host_root: Some(zone_dir.display().to_string()),
+            image_digest: None,
         };
         let ext4_child = ext4_host_sh.make_confined_zone_shell(&rec_with_hr);
         assert!(

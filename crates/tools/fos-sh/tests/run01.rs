@@ -655,8 +655,9 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
                   echo OLD_TOKEN=$OLD\n\
                   fos service restart example\n\
                   echo $OLD | fos service check-auth example || echo DEAD_AUTH_CONFIRMED\n\
-                  fos zone create dev --image debian:stable\n\
-                  fos zone create rozone --image alpine:3.20 --ro\n\
+                  fos zone create dev --image debian:stable || echo IMAGE_WITHOUT_PLANE_REFUSED\n\
+                  fos zone create dev\n\
+                  fos zone create rozone --ro\n\
                   fos zone exec dev -- sh -c 'echo zone_hello > /home/agent/in_zone.txt'\n\
                   fos zone exec dev -- /bin/busybox ls /home/agent\n\
                   fos zone exec dev -- /bin/busybox cat /etc/os-release\n\
@@ -704,7 +705,8 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         "old service authority must be dead immediately: {stdout1}"
     );
     assert!(
-        stdout1.contains("created=dev image=debian:stable root=/zones/dev rights=rw region=100 gen=1 token=zone:dev:r100:g1:live"),
+        stdout1.contains("IMAGE_WITHOUT_PLANE_REFUSED")
+            && stdout1.contains("created=dev image=frankenos:minimal root=/zones/dev rights=rw region=100 gen=1 token=zone:dev:r100:g1:live"),
         "fos zone create dev mismatch: {stdout1}"
     );
     assert!(
@@ -732,9 +734,8 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         "fos situation missing zones_open=2/2: {stdout1}"
     );
 
-    // On Linux x86_64 hosts, also install and execute a REAL unmodified static x86_64 ELF64 binary
-    // directly from `/zones/dev/bin/elf_cat` inside the persistent ext4 root image!
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    // A real static program, installed in the zone. It would print the file, with all rights of
+    // the user, so the shell does not start it (`fos-jump3`).
     {
         let elf_path = PathBuf::from(format!("/tmp/fos-sh-elf-cat-{}.elf", std::process::id()));
         let _elf_cleanup = Cleanup(elf_path.clone());
@@ -742,7 +743,7 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         std::fs::write(&elf_path, &elf_bytes).expect("write real static x86_64 ELF");
         let elf_cmd = format!(
             "fos zone install-elf dev /bin/elf_cat {}\n\
-             fos zone exec dev -- /bin/elf_cat /etc/os-release\n\
+             fos zone exec dev -- /bin/elf_cat /etc/os-release || echo PROGRAM_REFUSED=$?\n\
              fos zone status dev\n",
             elf_path.display()
         );
@@ -764,19 +765,21 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         let elf_stderr = String::from_utf8_lossy(&elf_out.stderr);
         assert!(
             elf_out.status.success(),
-            "real ELF64 exec inside zone failed:\nstdout:\n{elf_stdout}\nstderr:\n{elf_stderr}"
+            "installing a program in the zone failed:\nstdout:\n{elf_stdout}\nstderr:\n{elf_stderr}"
+        );
+        let host_runs_it = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let reason = if host_runs_it {
+            "CONFINEMENT_UNAVAILABLE: /bin/elf_cat "
+        } else {
+            "UNSUPPORTED_HOST_ELF_EXEC: /bin/elf_cat "
+        };
+        assert!(
+            elf_stdout.contains("PROGRAM_REFUSED=15") && elf_stderr.contains(reason),
+            "the program was not refused:\nstdout:\n{elf_stdout}\nstderr:\n{elf_stderr}"
         );
         assert!(
-            elf_stdout.contains("NAME=\"FrankenOS Zone\""),
-            "ELF cat output missing: {elf_stdout}"
-        );
-        assert!(
-            elf_stdout.contains("ZONE=\"dev\""),
-            "ELF cat did not read zone os-release: {elf_stdout}"
-        );
-        assert!(
-            elf_stdout.contains("last_exec_mode=elf_binary"),
-            "expected elf_binary exec mode: {elf_stdout}"
+            !elf_stdout.contains("FrankenOS Zone") && !elf_stdout.contains("elf_binary"),
+            "the program ran: {elf_stdout}"
         );
     }
 
@@ -1306,7 +1309,7 @@ fn verify_ffsd_unix_socket_backend() {
     let mut sh1 = ShellState::with_ffsd_root(sock1.clone(), "agent-a".into(), Some(1))
         .expect("connect gen 1");
     let r = sh1
-        .eval_script("cat /etc/os-release && echo hello > /home/agent/test.txt && echo world >> /home/agent/test.txt && mkdir -p /home/agent/d && cp /home/agent/test.txt /home/agent/d/c && mv /home/agent/d/c /home/agent/d/m && ls -l /home/agent/d && find /home/agent -type f | sort && rm /home/agent/d/m && rmdir /home/agent/d && fos situation && fos fsck && fos sync && fos service restart example && fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release")
+        .eval_script("cat /etc/os-release && echo hello > /home/agent/test.txt && echo world >> /home/agent/test.txt && mkdir -p /home/agent/d && cp /home/agent/test.txt /home/agent/d/c && mv /home/agent/d/c /home/agent/d/m && ls -l /home/agent/d && find /home/agent -type f | sort && rm /home/agent/d/m && rmdir /home/agent/d && fos situation && fos fsck && fos sync && fos service restart example && fos zone create dev && fos zone exec dev -- cat /etc/os-release")
         .expect("eval gen 1");
     assert_eq!(r.exit_code, 0, "gen-1 script stderr: {}", r.stderr);
     assert!(r.stdout.contains("NAME=\"FrankenOS\""));
@@ -1462,7 +1465,6 @@ fn verify_ffsd_unix_socket_backend() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_minimal_x86_64_cat_elf() -> Vec<u8> {
     // Minimal real static Linux x86_64 ELF64 binary: openat(AT_FDCWD, argv[1], O_RDONLY),
     // read(fd, 0x402000, 128), write(1, 0x402000, n), close(fd), exit_group(0).

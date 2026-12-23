@@ -2282,8 +2282,9 @@ def _build_ustar_layer(items: list[tuple[str, str, int, bytes]]) -> bytes:
             ti.mtime = 0
             ti.uname = ""
             ti.gname = ""
-            if kind == "dir":
-                ti.type = tarfile.DIRTYPE
+            if kind in ("dir", "link"):
+                ti.type = tarfile.DIRTYPE if kind == "dir" else tarfile.SYMTYPE
+                ti.linkname = os.fsdecode(data)
                 ti.size = 0
                 tf.addfile(ti)
             else:
@@ -2293,39 +2294,139 @@ def _build_ustar_layer(items: list[tuple[str, str, int, bytes]]) -> bytes:
     return buf.getvalue()
 
 
-def _build_static_linux_probe_elf(arch: str) -> bytes:
-    vaddr = 0x400000
-    msg = b"FRANKENOS-OCI-ELF-OK\n"
-    if arch in ("aarch64", "arm64"):
-        e_machine = 183
-        code = b"".join(
-            struct.pack("<I", insn)
-            for insn in (
-                0xD2800020, 0x100000E1, 0xD28002A2, 0xD2800808,
-                0xD4000001, 0xD2800000, 0xD2800BC8, 0xD4000001,
-            )
-        )
+def elf_that_makes(path: Path, machine: int) -> bytes:
+    """The smallest Linux program for x86-64 (62) or aarch64 (183) that makes this empty file: openat, exit_group."""
+    if machine == 183:
+        code = struct.pack("<9I", 0x92800C60, 0x10000101, 0xD2800822, 0xD2803003, 0xD2800708, 0xD4000001,
+                           0xD2800000, 0xD2800BC8, 0xD4000001)
     else:
-        e_machine = 62
-        code = bytes([
-            0xB8, 0x01, 0x00, 0x00, 0x00,
-            0xBF, 0x01, 0x00, 0x00, 0x00,
-            0x48, 0x8D, 0x35, 0x10, 0x00, 0x00, 0x00,
-            0xBA, 0x15, 0x00, 0x00, 0x00,
-            0x0F, 0x05,
-            0xB8, 0xE7, 0x00, 0x00, 0x00,
-            0x31, 0xFF,
-            0x0F, 0x05,
-        ])
-    entry_off = 64 + 56
-    total = entry_off + len(code) + len(msg)
-    ehdr = bytearray(64)
-    ehdr[0:4] = b"\x7fELF"
-    ehdr[4:7] = bytes([2, 1, 1])
-    struct.pack_into("<HHIQQQ", ehdr, 16, 2, e_machine, 1, vaddr + entry_off, 64, 0)
-    struct.pack_into("<HHH", ehdr, 52, 64, 56, 1)
-    phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, vaddr, vaddr, total, total, 0x1000)
-    return bytes(ehdr) + phdr + code + msg
+        code = bytes.fromhex("b801010000 bf9cffffff 488d3516000000 ba41000000 41ba80010000 0f05 b8e7000000 31ff 0f05")
+    base, entry = 0x400000, 64 + 56
+    data = code + os.fsencode(path) + b"\0"
+    head = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, machine, 1, base + entry, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    size = entry + len(data)
+    return head + struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 0x1000) + data
+
+
+def check_zone_programs(plane: Path, fos: Path, root: Path) -> dict[str, object]:
+    """A zone has the files of its image, and no program of it starts without confinement (fos-jump3). Each program of
+    this image makes a file outside the zone, so a start is seen here, whatever the shell says."""
+    place = root / "zone-programs"
+    work, made, layers = place / "w", place / "made", place / "w/layers"
+    for each in (work, made, layers):
+        each.mkdir(parents=True)
+    linux = platform.system() == "Linux"
+    own = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183}[platform.machine().lower()]
+    programs = {
+        "bin/probe": elf_that_makes(made / "probe", own),
+        "bin/other": elf_that_makes(made / "other", 245 - own),
+        "bin/broken": elf_that_makes(made / "broken", own)[:63],
+        "bin/ls": f"#!/bin/sh\n: > '{made}/ls'\n".encode(),
+        "etc/os-release": b"NAME=programs\n",
+    }
+    swapped = elf_that_makes(made / "swapped", own)
+    env = {name: value for name, value in os.environ.items() if name != "FOS_NERVE_SOCK"}
+    server = hst02.Plane(plane, place / "p", work)
+
+    def need(good: object, what: str, detail: object = "") -> None:
+        if not good:
+            raise ValueError(f"zone programs: {what}: {detail!r}")
+
+    def shell(script: str, *options: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([str(fos), *map(str, options), "-c", script], stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=300, env=env)
+
+    def files(top: Path) -> dict[str, bytes]:
+        return {str(path.relative_to(top)): path.read_bytes() for path in top.rglob("*") if path.is_file()}
+
+    def image(name: str, *items: tuple[str, str, int, bytes]) -> str:
+        data = _build_ustar_layer([("bin", "dir", 0o755, b""), ("etc", "dir", 0o755, b""), *items])
+        (layers / f"{name}.tar").write_bytes(data)
+        return f"fos image import {name}:1 layers/{name}.tar@{hashlib.sha256(data).hexdigest()}"
+
+    # Each of them works here, and its file shows it. A Mac runs only the script.
+    seen = []
+    for name in ["bin/ls", *(["bin/probe"] if linux else [])]:
+        program = place / Path(name).name
+        program.write_bytes(programs[name])
+        program.chmod(0o755)
+        subprocess.run([str(program)], check=True, timeout=60)
+        need((made / program.name).exists(), "a started program is seen", name)
+        (made / program.name).unlink()
+        seen.append(program.name)
+    (place / "swapped").write_bytes(swapped)
+
+    here = "CONFINEMENT_UNAVAILABLE" if linux else "UNSUPPORTED_HOST_ELF_EXEC"
+    asks = [
+        ("/bin/probe", 15, here, "bin/probe"),
+        ("probe a b", 15, here, "bin/probe"),
+        ("/bin/other", 15, "UNSUPPORTED_HOST_ELF_EXEC", "bin/other"),
+        ("/bin/broken", 15, "NOT_A_PROGRAM", "bin/broken"),
+        # The shell has commands with these names. This image has another `ls`, and none of the others.
+        ("ls /etc", 15, "CONFINEMENT_UNAVAILABLE", "bin/ls"),
+        ("cat /etc/os-release", 3, "COMMAND_NOT_FOUND", None),
+        ("/bin/busybox cat /etc/os-release", 3, "COMMAND_NOT_FOUND", None),
+    ]
+    try:
+        need(server.command("workspace-init", [], "--budget", "1000")["ok"] and server.serve()["ok"], "a server")
+        sock = server.profile / "nerve.sock"
+        items = [(name, "file", 0o755, data) for name, data in programs.items()]
+        for script in (image("programs", *items), image("linked", *items, ("bin/sh", "link", 0o777, b"ls"))):
+            done = shell(script, "--nerve-sock", sock)
+            need(done.returncode == 0, "import", (done.stdout, done.stderr))
+
+        digests, volume = set(), place / "root.ext4"
+        for zone, options in (("host", []), ("volume", ["--root-image", volume, "--init-root"])):
+            others = {name: data for name, data in files(work).items() if not name.startswith(f"zones/{zone}/")}
+            script = [f"fos zone create {zone} --image programs:1 || exit 99"]
+            script += [f"fos zone exec {zone} -- {cmd}; echo code=$?" for cmd, *_ in asks]
+            script += [f"fos zone install-elf {zone} /bin/probe {place}/swapped",
+                       f"fos zone exec {zone} -- /bin/probe; echo code=$?", f"fos zone status {zone}",
+                       f"fos zone exec {zone} --builtin -- cat /etc/os-release; echo code=$?", f"fos zone status {zone}"]
+            done = shell("\n".join(script), "--nerve-sock", sock, *options)
+            need(not list(made.iterdir()), f"{zone}: a program of a zone was started",
+                 (sorted(path.name for path in made.iterdir()), done.stdout, done.stderr))
+            codes, told = [int(code) for code in re.findall(r"(?m)^code=(\d+)$", done.stdout)], done.stderr.splitlines()
+            need(done.returncode == 0 and codes == [*(code for _, code, *_ in asks), 15, 0], f"{zone}: exit codes",
+                 (codes, done.stdout, done.stderr))
+            said = [(why, programs[name] if name else None) for _, _, why, name in asks] + [(here, swapped)]
+            need(len(told) == len(said), f"{zone}: one line for each refusal", told)
+            for line, (why, data) in zip(told, said):
+                need(line.startswith(f"{why}: ") and (data is None or hashlib.sha256(data).hexdigest() in line),
+                     f"{zone}: the refusal says why and names the file", line)
+            before, after = re.findall(r"(?m)^zone=.*$", done.stdout)
+            need(" execs=0 last_exec_mode=none " in before and " execs=1 last_exec_mode=confined_builtin " in after,
+                 f"{zone}: only the command of fos counts", (before, after))
+            need("\nNAME=programs\n" in done.stdout, f"{zone}: a command of fos reads the file", done.stdout)
+            digests |= set(re.findall(r" image_digest=(blake3:[0-9a-f]{64}) ", before))
+            # On the volume the zone has its own copy, so there the swapped file is not in the plane's.
+            kept = {**programs, "bin/probe": swapped} if zone == "host" else programs
+            need(files(work) == {**others, **{f"zones/{zone}/{name}": data for name, data in kept.items()}},
+                 f"{zone}: no other file changed", sorted(files(work)))
+        need(len(digests) == 1, "one image has one digest", digests)
+
+        # An image that the volume cannot hold makes no zone there. The one from before stays.
+        done = shell("fos zone create links --image linked:1; echo code=$?; ls /zones; fos zone list", "--nerve-sock", sock,
+                     "--root-image", volume)
+        need("is a link" in done.stderr and re.fullmatch(r"code=16\nvolume\nvolume state=open .*\n", done.stdout),
+             "an image with a link", (done.stdout, done.stderr))
+
+        # Without a plane there is no image, and nothing is written.
+        bare = place / "bare.ext4"
+        need(shell("true", "--root-image", bare, "--init-root").returncode == 0, "a volume")
+        before = bare.read_bytes()
+        for options in ([], ["--root-image", bare]):
+            done = shell("fos zone create named --image programs:1; echo code=$?; fos zone list", *options)
+            need(done.stdout == "code=7\n" and done.stderr.startswith("PLANE_UNAVAILABLE: "), "an image without a plane",
+                 (done.stdout, done.stderr))
+        need(bare.read_bytes() == before, "a refused zone leaves the volume as it was")
+        done = shell("fos zone create small && fos zone exec small -- cat /etc/os-release", "--root-image", bare)
+        need(done.returncode == 0 and 'IMAGE="frankenos:minimal"' in done.stdout, "the fixture needs no plane",
+             (done.stdout, done.stderr))
+        need(not list(made.iterdir()), "a program was started in the end")
+        return {"status": "passed", "started_by_the_harness": seen, "started_in_a_zone": 0, "refused": 2 * (len(asks) + 1)}
+    finally:
+        server.close()
 
 
 def run_mismatch_socket_control(fos_bin: Path, scratch: Path) -> tuple[bool, str]:
@@ -2898,7 +2999,7 @@ def main() -> int:
             if not mm_ok:
                 errors.append(f"mismatched request_id control failed: {mm_detail}")
 
-            # 13-16. Real 2-layer OCI USTAR import -> depotd -> whiteout -> zone create -> real ELF exec!
+            # 13-16. Real 2-layer OCI USTAR import -> depotd -> whiteout -> zone create -> its files, and no program!
             layers_dir = workspace / "layers"
             layers_dir.mkdir(exist_ok=True)
             base_tar = _build_ustar_layer([
@@ -2907,10 +3008,9 @@ def main() -> int:
                 ("etc/stale.conf", "file", 0o644, b"obsolete=1\n"),
                 ("bin", "dir", 0o755, b""),
             ])
-            probe_elf = _build_static_linux_probe_elf(platform.machine().lower())
             overlay_tar = _build_ustar_layer([
                 ("etc/.wh.stale.conf", "file", 0o644, b""),
-                ("bin/probe", "file", 0o755, probe_elf),
+                ("bin/tool", "file", 0o755, b"no program\n"),
             ])
             (layers_dir / "base.tar").write_bytes(base_tar)
             (layers_dir / "overlay.tar").write_bytes(overlay_tar)
@@ -2930,21 +3030,13 @@ def main() -> int:
             if r_miss.returncode != 3 or "OCI_IMAGE_NOT_FOUND" not in r_miss.stderr:
                 errors.append(f"missing OCI zone negative failed: rc={r_miss.returncode} err={r_miss.stderr!r}")
 
-            r_zc = run_fos(fos_bin, nerve_sock, "fos zone create dev --image debian:stable && fos zone exec dev -- cat /etc/os-release")
+            r_zc = run_fos(fos_bin, nerve_sock, "fos zone create dev --image debian:stable && fos zone exec dev --builtin -- cat /etc/os-release")
             if r_zc.returncode != 0 or "Debian GNU/Linux" not in r_zc.stdout:
                 errors.append(f"OCI zone create/read failed: rc={r_zc.returncode} out={r_zc.stdout!r} err={r_zc.stderr!r}")
             if (workspace / "zones/dev/etc/stale.conf").exists():
                 errors.append("OCI whiteout failed: zones/dev/etc/stale.conf still exists")
 
-            r_elf = run_fos(fos_bin, nerve_sock, "fos zone create dev2 --image debian:stable && fos zone exec dev2 -- /bin/probe")
-            if platform.system() == "Linux":
-                if r_elf.returncode != 0 or "FRANKENOS-OCI-ELF-OK\n" not in r_elf.stdout:
-                    errors.append(f"OCI real ELF exec failed: rc={r_elf.returncode} out={r_elf.stdout!r} err={r_elf.stderr!r}")
-                results["oci_elf_executed"] = True
-            else:
-                if r_elf.returncode != 126 or "UNSUPPORTED_HOST_ELF_EXEC" not in r_elf.stderr:
-                    errors.append(f"OCI non-Linux ELF refusal failed: rc={r_elf.returncode} err={r_elf.stderr!r}")
-                results["oci_elf_executed"] = False
+            results["zone_programs"] = check_zone_programs(plane_bin, fos_bin, tmp_path)
 
             # 17-20. Live supervised OS child service processes (start -> ping -> restart -> fault)!
             s2 = {}
@@ -3118,7 +3210,7 @@ def main() -> int:
                     r_cas = run_approved(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 8.8.8.8 --expected-head {head0} --actor admin:net")
                     if r_cas.returncode != 4 or "AUTHORITY_HEAD_MISMATCH" not in r_cas.stderr:
                         errors.append(f"config stale CAS negative failed: {r_cas.stderr!r}")
-                    r_zcfg = run_fos(fos_bin, nerve_sock, "fos zone create cfgzone --image debian:stable && fos config views --zone cfgzone && fos zone exec cfgzone -- cat /etc/resolv.conf")
+                    r_zcfg = run_fos(fos_bin, nerve_sock, "fos zone create cfgzone --image debian:stable && fos config views --zone cfgzone && fos zone exec cfgzone --builtin -- cat /etc/resolv.conf")
                     if r_zcfg.returncode != 0 or "nameserver 1.1.1.1" not in r_zcfg.stdout:
                         errors.append(f"config zone view sync failed: {r_zcfg.stdout!r} {r_zcfg.stderr!r}")
                     r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")

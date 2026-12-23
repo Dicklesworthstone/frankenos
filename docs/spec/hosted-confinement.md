@@ -12,6 +12,7 @@
   2. Hosted egress broker over an isolated Unix socket (`broker.sock`) with per-zone trust anchor, explicit grant lifecycle, mid-session grant withdrawal verified by an independent observing test peer (`0` denied effects delivered), and refusal of the §22.13 prompt-injection exfiltration scenario at `BROKERED_EFFECTS` (`fos-jin4`).
   3. Seeded seam-escape and direct broker-bypass fixture caught on the very first unmediated action by the independent effect observer (`SEAM_BYPASS_DETECTED`, `fos-wt91`).
   4. Integrated two-attempt clean-fixture E2E script (`scripts/test_hst03_e2e.py`) with clean socket/listener teardown and redacted NDJSON output (`fos-exeh`).
+  5. Zones of the hosted shell (`fos zone`) that have exactly the files of their image and start no program until a confined path exists (`fos-jump3`).
 * **Exclusions:** Native Nucleus/Warden enforcement (`FOS-INV-02`, `FOS-INV-18`), G2 recheck against native policy (`HST.03` G2), and macOS kernel sandboxing (macOS reports absent Linux confinement families honestly).
 
 ## Objects and transitions
@@ -19,6 +20,10 @@
 * **`ConfinementProbe`:** Inspects host OS (`linux` vs `macos`) and Linux confinement indicators (`/proc/self/status` `Seccomp`/`NoNewPrivs`, `/proc/self/ns/{user,mnt,net,pid}`), applying any test `ProbeOverrides` (such as hiding one required feature). Produces a `ConfinementReport` with per-family status and computed `MediationLevel` (`BrokeredEffects`, `CooperativeGate`, or `ObserveOnly`).
 * **`EgressBroker` (`profile_root/broker.sock`):** Holds per-zone `ZoneTrustAnchor` bindings, active `OutboundGrant` entries (`grant_id`, `zone_id`, `destination`, `revoked`), and a monotonic broker receipt counter. Every allowed request is forwarded over a real loopback socket to the observing peer with a BLAKE3-authenticated receipt tag (`broker_tag`), recorded in the broker ledger. Revoking a grant transitions `revoked = true` atomically so no subsequent request is forwarded.
 * **`ObservingPeer` & `EffectObserver`:** Independent local loopback TCP listener (`127.0.0.1:0`) owned outside the broker's dispatch path. Records every inbound action and checks its broker receipt tag against the broker's issued receipt set. Any action arriving without a valid broker receipt triggers immediate `SeamBypassDetected` on the first unmediated action (`fos-wt91`).
+
+* **Zone of the hosted shell (`fos zone`, `fos-jump3`):** A zone from an image has the files that the plane materialized for it, and its record keeps their digest (`tree_digest`). With a root volume, `create` writes all files beside the zone's place and then renames them into it. The fixture `frankenos:minimal` has no programs and needs no plane.
+  * `fos zone exec NAME -- CMD` in a zone from an image means the file `CMD` of that image, looked for in the usual six directories if it has no `/`. The shell has commands with the same names (`ls`, `cat`, `sh`), and none of them takes its place. `--builtin` asks for a command of `fos`. It works on the files of the zone, inside its jail, and starts no process.
+  * The hosted shell confines no process yet, so it starts none of these files. `fos-jin4` adds the start with a verified confinement of the same child. Until then the refusal is the whole behaviour, on Linux too.
 
 ## Invariants
 
@@ -33,6 +38,7 @@
 * **Missing or hidden confinement feature (`fos-bx8n`):** Hiding any required feature (`filesystem`, `syscall_filter`, `network`, or `process_thread`) drops achieved posture from `BROKERED_EFFECTS` to `COOPERATIVE_GATE`/`OBSERVE_ONLY` and refuses broker-required policy checks with `REQUIRED_POSTURE_UNAVAILABLE`.
 * **Withdrawn grant (`fos-jin4`):** Once revoked, subsequent outbound attempts fail closed with `GRANT_WITHDRAWN`; the independent observing peer records zero deliveries after revocation.
 * **Prompt-injection exfiltration (`fos-jin4`, §22.13):** Untrusted prompt content attempting egress to an unapproved destination or with a forged zone anchor fails closed with `EGRESS_DENIED_POLICY` and delivers zero bytes to the observing peer.
+* **Zone without its image or without confinement (`fos-jump3`):** `PLANE_UNAVAILABLE` (exit 7) for an image without a plane, before anything is written. `ZONE_DIR_EXISTS` (4) for the files of an earlier zone without `--overwrite`. For a command: `COMMAND_NOT_FOUND` (3), and with exit 15 and the SHA-256 of the file `CONFINEMENT_UNAVAILABLE`, `UNSUPPORTED_HOST_ELF_EXEC` (another machine) or `NOT_A_PROGRAM`. A zone from an older state file without a digest answers `IMAGE_NOT_VERIFIED` (14). A refusal starts nothing, changes no file and is not counted as an execution.
 * **Seeded seam bypass (`fos-wt91`, §31.6):** A direct unmediated write/connect to the observing peer (or undeclared host path escape) produces an unauthenticated peer observation; `EffectObserver` fails the run immediately on the first unmediated action (`SEAM_BYPASS_DETECTED`).
 
 ## Nerve interface
@@ -52,6 +58,7 @@
   2. `fos-jin4`: broker mediates an authorized outbound effect to the independent observing peer, refuses §22.13 prompt-injection exfiltration (`EGRESS_DENIED_POLICY`), withdraws the outbound grant mid-session, and proves the observing peer receives zero subsequently denied effects.
   3. `fos-wt91`: run the seeded seam-bypass fixture directly against the observing peer without broker mediation; verify `EffectObserver` fails the run on the very first unmediated action (`SEAM_BYPASS_DETECTED`).
   4. `fos-exeh`: two clean-fixture attempts verifying deterministic fixture digest, clean teardown of sockets/listeners, redacted NDJSON logs, and rejection of seeded negative controls.
+  5. `fos-jump3`: `check_zone_programs` in `scripts/test_fos_plane_e2e.py` makes an image whose programs each create a file outside the zone, starts them itself to show that this is seen, and then asks the shell for them in a zone on the host and on a volume. No file may appear.
 
 ## Open questions
 
