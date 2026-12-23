@@ -149,6 +149,10 @@ fn fos_3ujm_partial_holds_cannot_be_recorded_twice() {
         pool.drain_retired_holds(a, |_| panic!("released a live resource")),
         Err(ComponentError::InstanceStillActive)
     );
+    let sibling = pool
+        .acquire(a)
+        .expect("a refused drain cannot close an instance");
+    pool.mark_retired(sibling).unwrap();
     pool.mark_retired(first).unwrap();
     assert_eq!(
         pool.reclaim(first, |_| panic!("scrub before draining holds")),
@@ -156,8 +160,30 @@ fn fos_3ujm_partial_holds_cannot_be_recorded_twice() {
     );
     let mut released = Vec::new();
     assert_eq!(pool.drain_retired_holds(a, |id| released.push(id)), Ok(1));
+    assert!(!pool.is_faulted(a));
+    assert_eq!(
+        pool.acquire(a),
+        Err(ComponentError::StaleInstance),
+        "a clean drain let its own hold identity be reacquired"
+    );
+    pool.reclaim(first, |_| Ok(())).unwrap();
+    assert_eq!(
+        pool.try_reuse_slot(first.slot(), key(1, 2)),
+        Err(ComponentError::InstanceStillActive)
+    );
+    pool.reclaim(sibling, |_| Ok(())).unwrap();
+    assert_eq!(pool.acquire(a), Err(ComponentError::StaleInstance));
     assert_eq!(pool.drain_retired_holds(a, |id| released.push(id)), Ok(0));
     assert_eq!(released, [17]);
+    let fresh = key(1, 2);
+    let next = pool.try_reuse_slot(first.slot(), fresh).unwrap();
+    pool.record_hold(fresh, 17).unwrap();
+    assert_eq!(
+        pool.drain_retired_holds(a, |_| panic!("stale drain touched the replacement")),
+        Err(ComponentError::StaleInstance)
+    );
+    assert_eq!(pool.live_holds(fresh), 1);
+    pool.verify_resumable(next).unwrap();
     assert_eq!(pool.live_holds(b), 1);
     pool.verify_resumable(second).unwrap();
 }
@@ -313,10 +339,7 @@ fn fos_3ujm_interrupt_stack_pivot_at_every_ownership_change() {
             println!("row=g1-observation {run} stale-{target_phase:?} {generation} 1 {stale:?}");
         }
         assert_eq!(live, Ok(()));
-        assert_eq!(
-            stale,
-            Err(ComponentError::RetiredStackCannotReturn)
-        );
+        assert_eq!(stale, Err(ComponentError::RetiredStackCannotReturn));
     }
 }
 

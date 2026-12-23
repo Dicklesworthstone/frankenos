@@ -134,7 +134,14 @@ impl StackSlot {
 #[derive(Clone, Copy)]
 struct InstanceSlot {
     key: InstanceKey,
-    faulted: bool,
+    admission: Admission,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Open,
+    Drained,
+    Faulted,
 }
 
 /// Bounded component stack pool enforcing `FOS-INV-48`:
@@ -170,7 +177,7 @@ impl ComponentStackPool {
         self.instances
             .iter()
             .flatten()
-            .any(|row| row.key == owner && row.faulted)
+            .any(|row| row.key == owner && row.admission == Admission::Faulted)
     }
 
     fn fence(&mut self, owner: InstanceKey) -> Result<(), ComponentError> {
@@ -180,7 +187,7 @@ impl ComponentStackPool {
             .flatten()
             .find(|row| row.key == owner)
             .ok_or(ComponentError::StaleInstance)?;
-        row.faulted = true;
+        row.admission = Admission::Faulted;
         // This never inspects a hold list. It is safe even before the current
         // callback has finished publishing a partial acquisition.
         for slot in &mut self.slots {
@@ -230,10 +237,13 @@ impl ComponentStackPool {
             if owner.generation < previous.key.generation {
                 return Err(ComponentError::StaleInstance);
             }
-            if owner == previous.key && previous.faulted {
-                return Err(ComponentError::InstanceAlreadyFaulted);
-            }
-            if owner != previous.key && self.slots.iter().any(|s| s.owner == Some(previous.key)) {
+            if owner == previous.key {
+                match previous.admission {
+                    Admission::Open => {}
+                    Admission::Drained => return Err(ComponentError::StaleInstance),
+                    Admission::Faulted => return Err(ComponentError::InstanceAlreadyFaulted),
+                }
+            } else if self.slots.iter().any(|s| s.owner == Some(previous.key)) {
                 return Err(ComponentError::InstanceStillActive);
             }
         }
@@ -248,7 +258,7 @@ impl ComponentStackPool {
         }
         self.instances[row] = Some(InstanceSlot {
             key: owner,
-            faulted: false,
+            admission: Admission::Open,
         });
         self.slots[slot_idx] = StackSlot {
             generation: next_gen,
@@ -338,10 +348,16 @@ impl ComponentStackPool {
         self.holds.live_holds(owner)
     }
 
-    fn check_rendezvous(&self, owner: InstanceKey) -> Result<(), ComponentError> {
-        if !self.instances.iter().flatten().any(|row| row.key == owner) {
-            return Err(ComponentError::StaleInstance);
-        }
+    fn check_rendezvous(
+        &mut self,
+        owner: InstanceKey,
+    ) -> Result<&mut InstanceSlot, ComponentError> {
+        let instance = self
+            .instances
+            .iter_mut()
+            .flatten()
+            .find(|row| row.key == owner)
+            .ok_or(ComponentError::StaleInstance)?;
         for slot in self.slots.iter().filter(|s| s.owner == Some(owner)) {
             if !slot.retired || slot.attached {
                 return Err(ComponentError::InstanceStillActive);
@@ -352,17 +368,21 @@ impl ComponentStackPool {
                 });
             }
         }
-        Ok(())
+        Ok(instance)
     }
 
     /// No callback can see the ledger until the final sibling has stopped.
-    /// The callback acknowledges exactly one completed release per identity.
+    /// Seal even a clean generation before discarding its first record. Once
+    /// discarded it can no longer disprove a duplicate acquisition.
     pub fn drain_retired_holds(
         &mut self,
         owner: InstanceKey,
         release: impl FnMut(u64),
     ) -> Result<usize, ComponentError> {
-        self.check_rendezvous(owner)?;
+        let instance = self.check_rendezvous(owner)?;
+        if instance.admission == Admission::Open {
+            instance.admission = Admission::Drained;
+        }
         Ok(self.holds.retire_instance_holds(owner, release))
     }
 
