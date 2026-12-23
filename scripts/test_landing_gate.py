@@ -21,6 +21,7 @@ from unittest import mock
 import uuid
 
 import cargo_inventory as cargo
+import g1_invariants_evidence as g1
 import landing_gate as gate
 import lab_cases
 import test_lab03_e2e as simdev
@@ -178,6 +179,83 @@ def interrupted_suite_stderr(command):
 
 
 class Landing(unittest.TestCase):
+    def test_cumulative_inventory_needs_exact_owners_from_the_judged_export(self):
+        plan = (gate.ROOT / g1.PLAN).read_text()
+        reg = tomllib.loads((gate.ROOT / g1.REGISTRY).read_text())
+        by_key = {r["id"]: r for r in reg["invariants"]}
+        for n, issue in ((17, "fos-3uj6m"), (21, "fos-im684"), (38, "fos-im684")):
+            by_key[g1.number(n)].update(checker="missing", bead=issue)
+        blockers = ["fos-3uj6m", "fos-im684", "fos-unrelated"]
+        tasks = [{"id": "fos-gmu0o", "dependencies": [
+            {"type": "blocks", "depends_on_id": b} for b in blockers]}]
+        tasks += [dict(id=b, status="open", labels=["G1"]) for b in blockers]
+        tasks += [dict(id=b, status="closed", labels=["G1"]) for b in ("fos-3uj6m.1", "fos-zckc7.5")]
+
+        def judge(issues=tasks, rows=reg):
+            return g1.inventory(plan, rows, "\n".join(map(json.dumps, issues)))
+
+        rows, errors = judge()
+        self.assertEqual((len(rows), len(g1.G0), len(g1.G1), errors), (57, 8, 24, {}))
+        self.assertEqual(judge(tasks[:1])[1], dict.fromkeys((17, 21, 38), "missing owner"))
+        old = copy.deepcopy(reg)
+        for r in old["invariants"]:
+            if r["id"] == "FOS-INV-17":
+                r["bead"] = "fos-3uj6m.1"
+            elif r["id"] in ("FOS-INV-21", "FOS-INV-38"):
+                r["bead"] = "fos-zckc7.5"
+        self.assertEqual(judge(rows=old)[1], dict.fromkeys((17, 21, 38), "inactive owner"))
+        for change in ("related", "later", "unrelated"):
+            altered, issues = copy.deepcopy(reg), copy.deepcopy(tasks)
+            if change == "related":
+                issues[0]["dependencies"][0]["type"] = "related"
+            elif change == "later":
+                issues[1]["labels"] = ["G3"]
+            else:
+                next(r for r in altered["invariants"] if r["id"] == "FOS-INV-17")["bead"] = "fos-unrelated"
+            self.assertEqual(judge(issues, altered)[1], {17: "unrelated owner"})
+        with self.assertRaisesRegex(ValueError, "duplicate tracker"):
+            judge(tasks + [tasks[2]])
+        with self.assertRaisesRegex(ValueError, "duplicate, foreign"):
+            judge(rows={"invariants": reg["invariants"] + [reg["invariants"][0]]})
+        by_key["FOS-INV-17"]["required_from"] = "G3"
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            judge()
+
+    def test_g1_observations_are_scoped_to_run_test_and_subject(self):
+        probe = g1.PROBES[11][0]
+        clean = "row=g1-observation r wx-sealed 3 0 clean"
+        fault = "row=g1-observation r wx-alias 3 1 WritableExecutable"
+        banner = "---- nuc05_wx_rules_and_per_page_census stdout ----\n"
+
+        def observed(text, target="fos-nucleus-vm-test"):
+            return g1.observed({target: {"log": text}}, "r")
+
+        def verdict(text, terminal=("ok",), suite=gate.PASS, binding="h"):
+            return g1.check_probe(probe, observed(banner + text), list(terminal), suite, binding)["verdict"]
+
+        both = clean + "\n" + fault
+        self.assertEqual(verdict(both), gate.PASS)
+        self.assertEqual(verdict(""), gate.MISSING)
+        self.assertEqual(verdict(clean), gate.MISSING)
+        self.assertEqual(verdict(both, ()), gate.MISSING)
+        self.assertEqual(verdict(both, suite=gate.MISSING), gate.MISSING)
+        self.assertEqual(verdict(both, binding=None), gate.MISSING)
+        self.assertEqual(verdict(both.replace("alias 3", "alias 0")), gate.MISSING)
+        self.assertEqual(verdict(both, ("ignored",)), gate.FAIL)
+        self.assertEqual(verdict(both, ("ok", "ok")), gate.FAIL)
+        self.assertEqual(verdict(both.replace("WritableExecutable", "clean")), gate.FAIL)
+        self.assertEqual(verdict(both.replace("alias 3 1", "alias 3 2")), gate.FAIL)
+        # A wrong terminal remains red when the other half of the experiment disappeared.
+        self.assertEqual(verdict(fault.replace("WritableExecutable", "clean"), (), gate.MISSING), gate.FAIL)
+        self.assertEqual(verdict(both.replace("alias", "other").replace("sealed", "alias")
+                                 .replace("other", "sealed")), gate.FAIL)
+        for changed in (both, banner + both + "\n" + fault, banner + both.replace(" r ", " s "),
+                        banner.replace("census", "x") + both, banner + "test result: ok\n" + both):
+            with self.assertRaisesRegex(ValueError, "foreign, stale or repeated"):
+                observed(changed)
+        with self.assertRaisesRegex(ValueError, "foreign, stale or repeated"):
+            observed(banner + both, "fos-refine-test")
+
     def test_lab_terminals_require_exact_case_inventory(self):
         self.assertEqual(len(set(fuzz.CASES[:18])), 18)
         self.assertEqual(fuzz.CASES[18:], (

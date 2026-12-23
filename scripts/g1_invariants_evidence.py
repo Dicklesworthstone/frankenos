@@ -1,0 +1,471 @@
+"""Replay the cumulative Appendix C checks from one landing export (fos-im684).
+
+A Rust harness emits observations with --show-output. Only its named test can
+supply them. The checked-in expectations here are independent of the code under
+test. The caller judges the worker source receipt and the complete harness first.
+"""
+from collections import Counter
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+
+PASS, FAIL, MISSING = "passed", "failed", "did not run"
+G0 = frozenset((1, 2, 3, 4, 5, 6, 7, 9))
+G1 = frozenset((8, 10, 11, 13, 14, 15, 16, 17, 19, 21, 24, 25, 27, 28, 29, 31,
+                32, 33, 34, 37, 38, 48, 50, 57))
+PLAN = "COMPREHENSIVE_PLAN_FOR_FRANKENOS.md"
+REGISTRY = "registries/invariants.toml"
+TRACKER = ".beads/issues.jsonl"
+# The storage campaign and the qualification of all served interfaces. Do
+# not follow the old, closed cut-harness or hosted-sample issues by analogy.
+QUALIFICATION = {17: "fos-3uj6m", 21: "fos-im684", 38: "fos-im684"}
+PREFIX = "row=g1-observation "
+HEADER = re.compile(r"---- ([\w:]+) stdout ----")
+
+
+def number(n):
+    return f"FOS-INV-{n:02}"
+
+
+def unique(pairs):
+    if len(pairs) != len(dict(pairs)):
+        raise ValueError("duplicate tracker field")
+    return dict(pairs)
+
+
+def inventory(plan, registry, tracker):
+    """Read all three from the same export. Never open the disposable br database."""
+    expected = {}
+    for line in plan.splitlines():
+        if not re.match(r"^\| FOS-INV-\d+ \|", line):
+            continue
+        _, name, kind, _, _, _, tasks, due, _ = (s.strip() for s in line.split("|"))
+        if name in expected or not re.match(r"G[0-5]\b", due):
+            raise ValueError(f"invalid Appendix C entry {name}")
+        owner, *extended = tasks.split(", ")
+        expected[name] = dict(owner=owner, extended_by=extended, required_from=due[:2],
+                              **{"class": kind})
+    if set(expected) != {number(n) for n in range(1, 58)}:
+        raise ValueError("incomplete Appendix C inventory")
+    for gate, ids in (("G0", G0), ("G1", G1)):
+        if {key for key, row in expected.items() if row["required_from"] == gate} != set(map(number, ids)):
+            raise ValueError(f"wrong Appendix C {gate} denominator")
+    entries = registry["invariants"]
+    rows = {row["id"]: row for row in entries}
+    if len(entries) != len(rows) or rows.keys() != expected.keys():
+        raise ValueError("duplicate, foreign or absent invariant")
+    for key, meta in expected.items():
+        if any(rows[key].get(k) != v for k, v in meta.items()):
+            raise ValueError(f"registry disagrees with Appendix C for {key}")
+
+    issues = {}
+    for line in tracker.splitlines():
+        task = json.loads(line, object_pairs_hook=unique)
+        if task["id"] in issues:
+            raise ValueError("duplicate tracker issue")
+        issues[task["id"]] = task
+    pending, blocks = ["fos-gmu0o"], set()
+    while pending:
+        key = pending.pop()
+        if key in blocks:
+            continue
+        blocks.add(key)
+        pending.extend(edge["depends_on_id"] for edge in issues.get(key, {}).get("dependencies", [])
+                       if edge["type"] == "blocks")
+
+    errors = {}
+    for n in sorted(G1):
+        row = rows[number(n)]
+        if row["checker"] != "missing":
+            if (row.get("seeded_violation_pass") is not False or not row.get("checker_source")
+                    or "#" not in row.get("seeded_violation", "")):
+                errors[n] = "unbound declaration"
+            continue
+        owner = row.get("bead")
+        task = issues.get(owner, {})
+        if not owner or not task:
+            errors[n] = "missing owner"
+        elif task["status"] not in ("open", "in_progress"):
+            errors[n] = "inactive owner"
+        elif owner != QUALIFICATION.get(n) or "G1" not in task.get("labels", []) or owner not in blocks:
+            errors[n] = "unrelated owner"
+    return rows, errors
+
+
+@dataclass(frozen=True)
+class Probe:
+    target: str
+    fixture: str
+    case: str
+    # Each value gives the subject count, first divergence (zero on clean
+    # traces), and the observed response. No pass/fail bit comes from Rust.
+    observations: dict
+    # Some seeds are selected by the CLI harness, inside a Rust integration test.
+    seed: str | None = None
+
+
+def lab(samples):
+    return Probe("fos-oracle-readiness-test", "lab04_lab11",
+                 "fos_ofj_quiescence_and_obligation_linearity_controls", samples)
+
+
+def witness(case, samples):
+    return Probe("fos-nucleus-region-test", "sta01_mmr", case, samples)
+
+
+def scenario(group, seed, samples):
+    return Probe("fos-nucleus-region-test", "nuc02_e2e", "nuc02_e2e_harness_passes_controls",
+                 samples, f"scripts/test_{group}_e2e.py#{seed}")
+
+
+# The integration test runs these commands against its own Cargo binary.
+# Each field is an observation in order. An optional fault field names the
+# first response to compare with the undisturbed result, independently of
+# the expected response below. No scenario's top-level status grants credit.
+REGION = {
+    "denial": ("sec03", "fos-vtzj-denied-proposal-replay-bit-identical-no-sampling-leak",
+               "decision sampling_unchanged bit_identical_replay permits", ("decision", "Allow")),
+    "withheld": ("sec03", "fos-vnws-withheld-witness-sync-zero-external-releases-to-deadline",
+                 "before_sync after_expiry receiver_dispatches receipts", ("before_sync", "Confirmed")),
+    "spend": ("sec03", "fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected",
+              "receipt identical_retry_spent_once conflicting second_spend receiver_dispatches receipts",
+              ("second_spend", "Confirmed")),
+    "alias": ("nuc09", "fos-unu8-remount-reused-object-reject-stale-pager-reply",
+              "mount_gen old_fill new_fill fresh_byte", ("old_fill", "Accepted")),
+    "cx": ("nuc13", "fos-7lj5-delegation-adoption-guest-and-caller-budget",
+           "active_guests exited_guests attributed_cost attributed_cpu caller_remaining_cost caller_remaining_cpu", None),
+    "ring": ("nuc08", "fos-hfgw-pre-consumption-cancel-and-stale-gen-refusal",
+             "admitted pre_cancelled dispatched_target future_error stale_error self_status trailing_status",
+             ("dispatched_target", True)),
+    "join": ("sta03", "fos-ho0r-scope-precedes-join-and-aggregate-excludes-hidden-duplicate",
+             "visible scoped_join_count mutant_leaked_count", ("mutant_leaked_count", 1)),
+    "scope": ("sta03", "fos-nwc7-hidden-rows-do-not-alter-budget-cost-or-trigger-errors",
+              "plain_cost hidden_cost plain_sum hidden_sum non_select_refused", None),
+    "recycle": ("sto04", "fos-9zk6-recycled-staging-slot-rejects-predecessor-prepared",
+                "predecessor active_unsettled lsn reply", ("predecessor", "Accepted")),
+    "cancel": ("sto04", "fos-az9f-rename-paused-around-commit-cas-forced-close",
+               "before_cas_aborted_zero_lsn late_mutation_refused lsn applied duplicate_refused",
+               ("late_mutation_refused", False)),
+}
+TEARDOWN = "fos-5danj-region-teardown-completes-with-consumer-stopped"
+
+
+def project_region(name, payload):
+    _, case, fields, control = REGION[name]
+    if (type(payload) is not dict or payload.get("status") != "passed"
+            or payload.get("case") != case or payload.get("unit") != "-".join(case.split("-")[:2])):
+        raise ValueError("foreign region case")
+    step, out = 0, []
+    for position, field in enumerate(fields.split(), 1):
+        if field not in payload:
+            return 0, 0, "missing"
+        value = payload[field]
+        if type(value) is bool:
+            text = str(value).lower()
+        elif type(value) is int and 0 <= value < 1 << 64:
+            text = str(value)
+        elif type(value) is str and value in {
+            "Allow", "Deny", "Confirmed", "Unknown", "Accepted", "IntentNotDurable",
+            "PermitExpiredOrRevoked", "ConflictingRetry", "PermitAlreadySpent",
+            "StalePagerGeneration", "FutureSequenceRejected", "StaleRingGeneration",
+            "InvalidOperand", "Ok", "StaleSlotGeneration",
+        }:
+            text = value
+        else:
+            raise ValueError("invalid region field")
+        if control and field == control[0] and value != control[1]:
+            step = position
+        out.append(text)
+    return len(out), step, ",".join(out)
+
+
+def teardown_samples(payload):
+    from test_nuc12_e2e import FOS_5DANJ_STEPS
+
+    if type(payload) is not dict or payload.get("check") != "fos-5danj":
+        raise ValueError("foreign teardown")
+    steps = payload.get("steps", [])
+    if not steps:
+        return {}
+
+    def judge(trace):
+        for pos, (name, result) in enumerate(FOS_5DANJ_STEPS):
+            if pos >= len(trace) or trace[pos] != [name, result]:
+                return len(trace), pos + 1, "mismatch"
+        if len(trace) != len(FOS_5DANJ_STEPS):
+            return len(trace), len(FOS_5DANJ_STEPS) + 1, "extra"
+        return len(trace), 0, "clean"
+
+    samples = {"reserve": judge(steps)}
+    # Start from the observed trace. Drop the gap before recording it, or
+    # withhold the final protected unit from one of the closed regions.
+    for key, index, old, new in (("permit", 17, "Err(AuditDegraded)", "Ok(())"),
+                                 ("protected", 9, "protected=0", "protected=1")):
+        if len(steps) > index:
+            label, result = steps[index]
+            damaged = steps[:index] + [[label, result.replace(old, new)]] + steps[index + 1:]
+            samples[key] = judge(damaged)
+    return samples
+
+
+def run_region(binary, run):
+    """Measure only the Cargo test binary selected by nuc02_e2e."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", run):
+        raise ValueError("invalid run")
+    before = hashlib.sha256(binary.read_bytes()).digest()
+    cases = [(name, group, case) for name, (group, case, _, _) in REGION.items()]
+    cases.append(("teardown", "nuc12", TEARDOWN))
+    for name, group, case in cases:
+        outputs = []
+        for _ in range(2):
+            try:
+                p = subprocess.run([str(binary), group, case], capture_output=True, timeout=30, check=False)
+            except subprocess.TimeoutExpired:
+                break
+            if p.returncode or p.stderr:
+                raise ValueError(f"failed {group} {case}")
+            outputs.append(p.stdout)
+        if len(outputs) != 2:
+            continue
+        if outputs[0] != outputs[1]:
+            raise ValueError(f"unstable {group} {case}")
+        row = json.loads(outputs[0], object_pairs_hook=unique)
+        samples = teardown_samples(row) if name == "teardown" else {name: project_region(name, row)}
+        for key, fields in samples.items():
+            print(PREFIX + run, "region-" + key, *fields, flush=True)
+    if before != hashlib.sha256(binary.read_bytes()).digest():
+        raise ValueError("region binary changed during observation")
+
+
+PHASES = ("EnteringComponent", "InComponent", "PivotingToCore", "InCoreCall", "ReturningToComponent")
+PAGES = (4096, 16384)
+RETIRE = {
+    **{f"retire-{page}-{phase}-intact": (6, 0, "clean") for page in PAGES for phase in PHASES},
+    **{f"retire-{page}-{phase}-corrupt-{step}": (6, step + 1, "mismatch")
+       for page in PAGES for phase in PHASES for step in range(6)},
+}
+PROBES = {
+    8: [lab({
+        "fos-1t1z-valid-cancel-bound": (8, 0, "clean-4096"),
+        "fos-1t1z-fault-cancel-budget-overrun": (3, 3, "CancelBound-4096"),
+        "fos-1t1z-fault-cancel-lane-starved": (4, 4, "CancelBound-4096"),
+    })],
+    11: [Probe("fos-nucleus-vm-test", "nuc05", "nuc05_wx_rules_and_per_page_census", {
+        "wx-sealed": (3, 0, "clean"), "wx-alias": (3, 1, "WritableExecutable"),
+    })],
+    13: [scenario("sec03", REGION["denial"][1], {
+        "region-denial": (4, 1, "Deny,true,true,0"),
+        "region-withheld": (4, 1, "IntentNotDurable,PermitExpiredOrRevoked,0,0"),
+    })],
+    14: [witness("fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root", {
+        "mmr-inclusion": (11, 0, "Ok(())"), "mmr-swap": (11, 3, "Err(MmrRootMismatch)"),
+    })],
+    16: [lab({
+        "fos-1t1z-valid-epoch-order": (4, 0, "clean-4096"),
+        "fos-1t1z-fault-epoch-order-violation": (3, 3, "EpochOrder-4096"),
+    }), scenario("nuc09", REGION["alias"][1], {
+        "region-alias": (4, 2, "2,StalePagerGeneration,StalePagerGeneration,66"),
+    })],
+    19: [Probe("fos-refine-test", "refine_e2e", "refine_e2e_harness_passes_controls", {
+        "cx-uncharged": (5, 3, "attribution-0-5-0-50"),
+    }, "scripts/test_nuc13_e2e.py#nuc13-negative-controls"),
+         scenario("nuc13", "nuc13-negative-controls", {"region-cx": (6, 0, "1,0,15,250,85,750")})],
+    24: [lab({
+        "fos-xrf8-valid-immediate-poll": (4, 0, "clean-4096"),
+        "fos-xrf8-valid-coalesced-irq": (10, 0, "clean-4096"),
+        "fos-xrf8-fault-missed-irq-wake": (4, 4, "MissedProgress-4096"),
+        "fos-xrf8-fault-stale-dma-recycle": (3, 2, "DmaOwnershipViolation-4096"),
+    })],
+    27: [Probe("fos-frame-api-test", "frm05_frm17",
+               "fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k", {
+        **{f"retire-acked-{page}": (1, 0, "reclaimed-true") for page in PAGES},
+        **{f"retire-early-{page}": (1, 2, "pending") for page in PAGES},
+    })],
+    28: [scenario("nuc08", REGION["ring"][1], {
+        "region-ring": (7, 3, "2,1,false,FutureSequenceRejected,StaleRingGeneration,InvalidOperand,Ok"),
+    })],
+    29: [scenario("sec03", REGION["spend"][1], {
+        "region-spend": (6, 4, "Unknown,true,ConflictingRetry,PermitAlreadySpent,1,1"),
+    })],
+    31: [lab({
+        "fos-1t1z-valid-dirty-census-4k": (7, 0, "clean-4096"),
+        "fos-1t1z-valid-dirty-census-16k": (7, 0, "clean-16384"),
+        "fos-1t1z-fault-stale-ticket-clears-new-gen-4k": (4, 4, "DirtyPageCensus-4096"),
+        "fos-1t1z-fault-stale-ticket-clears-new-gen-16k": (4, 4, "DirtyPageCensus-16384"),
+        "fos-1t1z-fault-sync-crosses-coverage-gap": (5, 5, "DirtyPageCensus-4096"),
+        "fos-1t1z-fault-retained-charge-lost": (2, 2, "DirtyPageCensus-4096"),
+    })],
+    32: [scenario("sta03", REGION["join"][1], {
+        "region-join": (3, 3, "1,1,2"), "region-scope": (5, 0, "3,3,18,18,true"),
+    })],
+    33: [scenario("nuc12", TEARDOWN, {
+        "region-reserve": (22, 0, "clean"), "region-protected": (22, 10, "mismatch"),
+        "region-permit": (22, 18, "mismatch"),
+    })],
+    37: [witness("fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root", {
+        "witness-stable": (5, 0, "root-true"),
+        "witness-unflushed": (5, 4, "Err(FrontierNotFlushed)"),
+        "witness-corrupt": (5, 5, "Some(IntegrityRepairRequired)"),
+    })],
+    48: [
+        Probe("fos-frame-api-test", "frm16_unwind",
+              "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change", {
+            **{f"active-{phase}": (2, 0, "Ok(())") for phase in PHASES},
+            **{f"stale-{phase}": (2, 1, "Err(RetiredStackCannotReturn)") for phase in PHASES},
+        }),
+        Probe("fos-refine-test", "refine", "fos_3ujm_component_retirement_across_two_lab_cpus", RETIRE),
+    ],
+    50: [scenario("sto04", REGION["recycle"][1], {
+        "region-recycle": (4, 1, "StaleSlotGeneration,true,1,0"),
+        "region-cancel": (5, 2, "true,true,1,1,true"),
+    })],
+}
+# Additional requirements for a first subject. Do not grant the invariant
+# on a narrower experiment (in particular, a simulator does not run TLC).
+REMAINING = {
+    8: "M1 and NUC.20 hung activation",
+    11: "M17 alias model",
+    13: "M5 permit ordering and observed durable release",
+    14: "STA.01 stream chain and recovered cut",
+    16: "NUC.09 coherent read and M4",
+    17: "STO.10 filesystem and STA.01 Witness protected crash profiles",
+    21: "all served Nerve methods and preview mutation control",
+    24: "NUC.19 guard and M19 descriptor control",
+    27: "M17 CPU retirement",
+    28: "M3, NUC.07 and region close census",
+    31: "NUC.09 sticky writeback faults on every holder, M4",
+    38: "caller-visible hostile text, labels and disclosure",
+    50: "M20 and STO.05 publication",
+}
+
+
+def attach(manifest):
+    """Add trace collection only for a G1 run. Bind it into the usual command receipts."""
+    targets = {p.target for group in PROBES.values() for p in group}
+    for target in sorted(targets):
+        command = manifest["commands"][target]
+        command.extend(["--config", f'env.FOS_G1_RUN="{manifest["run"]}"', "--", "--show-output"])
+    manifest["g1_invariants"] = dict(schema=1, targets=sorted(targets))
+
+
+def observed(index, run):
+    """Keep each observation under its own producer and libtest stdout header."""
+    expected = {name: (p.target, p.case) for group in PROBES.values() for p in group
+                for name in p.observations}
+    seen = {}
+    for target, receipt in index.items():
+        case = None
+        for line in receipt["log"].splitlines():
+            if header := HEADER.fullmatch(line):
+                case = header[1]
+            elif line.startswith(("running ", "test result:", "Running ", "Doc-tests ")):
+                case = None
+            elif line.startswith(PREFIX):
+                fields = line[len(PREFIX):].split()
+                if len(fields) != 5:
+                    raise ValueError("malformed G1 observation")
+                attempt, name, count, step, value = fields
+                if attempt != run or expected.get(name) != (target, case) or name in seen:
+                    raise ValueError("foreign, stale or repeated G1 observation")
+                if not re.fullmatch(r"(?:0|[1-9]\d*)", count) or not re.fullmatch(r"(?:0|[1-9]\d*)", step):
+                    raise ValueError("invalid G1 counts")
+                seen[name] = int(count), int(step), value
+    return seen
+
+
+def verdict(states):
+    return FAIL if FAIL in states else MISSING if not states or MISSING in states else PASS
+
+
+def check_probe(probe, seen, terminal, suite, binding):
+    differences = []
+    ran = 0
+    for name, expected in probe.observations.items():
+        got = seen.get(name)
+        if not got or not got[0]:
+            continue
+        ran += 1
+        if expected != got:
+            differences.append(name)
+    if differences or suite == FAIL or any(t != "ok" for t in terminal) or len(terminal) > 1:
+        state = FAIL
+    elif suite != PASS or terminal != ["ok"] or not binding or not ran or ran != len(probe.observations):
+        state = MISSING
+    else:
+        state = PASS
+    return dict(target=probe.target, fixture=probe.fixture, case=probe.case, binding=binding,
+                expected=len(probe.observations), observed=ran, verdict=state,
+                first_difference=next(iter(differences), None))
+
+
+def audit(root: Path, manifest, index, results, g0, terminal):
+    """Called after the ordinary landing replay has verified inputs and all receipts."""
+    files = manifest["files"]
+    digests, inputs = {}, {}
+    for path in (PLAN, REGISTRY, TRACKER):
+        content = (root / path).read_bytes()
+        digests[path] = hashlib.sha256(content).hexdigest()
+        if digests[path] != files[path][0]:
+            raise ValueError(f"foreign invariant input: {path}")
+        inputs[path] = content.decode("utf-8")
+    rows, errors = inventory(inputs[PLAN], tomllib.loads(inputs[REGISTRY]), inputs[TRACKER])
+    seen = observed(index, manifest["run"])
+    decisions = {entry["invariant"]: entry["new_disposition"] for entry in g0["rows"]}
+    if set(decisions) != set(map(number, G0)) or len(g0["rows"]) != len(G0):
+        raise ValueError("incomplete G0 execution audit")
+    joined = {}
+    for n in sorted(G1):
+        key, checks = number(n), []
+        row = rows[key]
+        for probe in PROBES.get(n, ()):
+            rec = index.get(probe.target, {})
+            crate = manifest["isolated"][probe.target.removesuffix("-test")]
+            suite = crate["fixtures"][probe.fixture]
+            if probe.case not in suite["cases"]:
+                raise ValueError(f"unlisted test for {key}")
+            raw = terminal(rec.get("log", ""), crate["harnesses"], probe.fixture)
+            state = verdict([results.get(k, MISSING) for k in (probe.fixture, probe.target)])
+            checks.append(check_probe(probe, seen, raw.get(probe.case, []), state, rec.get("binding")))
+        states = [check["verdict"] for check in checks]
+        if n in errors:
+            states.append(FAIL)
+        if n in REMAINING or row["checker"] == "missing":
+            states.append(MISSING)
+        if checks and row["checker"] != "missing":
+            if row["embedding"] != "Simulated":
+                raise ValueError(f"wrong embedding for {key}")
+            seeds = {p.seed for p in PROBES[n] if p.seed}
+            if seeds and seeds != {row["seeded_violation"]}:
+                raise ValueError(f"other CLI seed for {key}")
+            if not seeds and n not in REMAINING and not row["seeded_violation"].endswith("#" + checks[0]["case"]):
+                raise ValueError(f"other seed for {key}")
+        decisions[key] = verdict(states)
+        joined[key] = dict(owner=row["owner"], issue=row.get("bead"), checker=row["checker"],
+                           embedding=row["embedding"], subject=row["first_subject"], checks=checks,
+                           owner_error=errors.get(n), remaining=REMAINING.get(n) or
+                           ("no observed checker" if not checks else None))
+    counts = Counter(decisions.values())
+    overall = verdict([*decisions.values(), g0["overall_verdict"]])
+    deferred = {key: row["required_from"] for key, row in rows.items() if key not in decisions}
+    return dict(tree=manifest["tree"], run=manifest["run"], mode=manifest["mode"],
+                inputs=digests, decisions=decisions, joined=joined, later=deferred,
+                expected=len(decisions), passed=counts[PASS], failed=counts[FAIL],
+                did_not_run=counts[MISSING], verdict=overall,
+                promotion_credit=overall == PASS and manifest["mode"] == "committed",
+                replay=f'bash scripts/check.sh {"--staged " if manifest["mode"] == "staged" else ""}'
+                       f'--g1-invariants --verify {manifest["run"]}.json')
+
+
+if __name__ == "__main__":
+    import os
+
+    if len(sys.argv) != 3 or sys.argv[1] != "--region":
+        raise SystemExit("usage: g1_invariants_evidence.py --region CARGO_BIN_EXE")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    run_region(Path(sys.argv[2]).resolve(strict=True), os.environ["FOS_G1_RUN"])

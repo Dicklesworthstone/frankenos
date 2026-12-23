@@ -25,6 +25,7 @@ import agt01_evidence as agt01
 import frame_evidence as frame
 import g0_invariants_evidence as g0_inv
 import g0_spec_evidence as g0_spec
+import g1_invariants_evidence as g1_inv
 import gov01_scaffold as gov01
 import gov02_evidence as gov02
 import lab04_evidence as lab04
@@ -4512,6 +4513,8 @@ def record(manifest, target, rc, log):
             if (UNIT_RESULT.fullmatch(line) or line in ("OK", "runner timeout")
                     or re.fullmatch(r"Ran \d+ tests? in [\d.]+s", line)):
                 lines.append(line)
+        elif "g1_invariants" in manifest and g1_inv.HEADER.fullmatch(line):
+            lines.append(line)
         elif keep.match(line) and line != UNFETCHED:
             lines.append(line)
     if rc and fetch_failed(target, log):
@@ -5049,6 +5052,8 @@ def main():
     parser.add_argument("base")
     parser.add_argument("tree")
     parser.add_argument("mode", choices=["committed", "staged"])
+    parser.add_argument("--g1-invariants", action="store_true",
+                        help="also judge the cumulative Appendix C checks from this run")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--verify", type=Path)
     selection.add_argument("--static-only", action="store_true",
@@ -5068,6 +5073,8 @@ def main():
         arch = platform.machine().replace("arm64", "aarch64")
         lab02_target = arch + ("-apple-darwin" if sys.platform == "darwin" else "-unknown-linux-gnu")
     manifest = build_manifest(args.base, args.tree, args.mode, run, lab02_target, remote)
+    if args.g1_invariants:
+        g1_inv.attach(manifest)
     print(f"tree={args.tree} mode={args.mode} run={run}", flush=True)
     if not args.verify:
         report = execute(manifest, paths, static_only=args.static_only,
@@ -5104,6 +5111,13 @@ def main():
         for inv_row in inv_audit["rows"]:
             print("row=g0-invariant-join " + json.dumps(inv_row, sort_keys=True))
         print("row=g0-invariant-join-summary " + json.dumps(inv_audit["summary"], sort_keys=True))
+        if args.g1_invariants:
+            receipts, problem = _extract_receipt_index(manifest, report)
+            require(problem is None, f"invalid G1 receipts: {problem}")
+            cumulative = g1_inv.audit(ROOT, manifest, receipts, results, inv_audit,
+                                      _parse_harness_test_outcomes)
+            results["Appendix C cumulative G1 executions"] = cumulative["verdict"]
+            print("row=g1-invariant-join " + json.dumps(cumulative, sort_keys=True))
     if results.get(nuc_diff.OBLIGATION) == PASS:
         print(f"nuc-diff cases={len(nuc_diff.CASES)} passed={len(nuc_diff.CASES)}")
     if results.get(lab04.OBLIGATION) == PASS:

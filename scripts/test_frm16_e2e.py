@@ -2,7 +2,7 @@
 r"""FRM.16 G1 component context retirement & user unwinding dual-ISA E2E verifier (`fos-yo9a`).
 
 Joins every linked FRM.16 unit row (`fos-3ujm`, `fos-c288`) under `fos-odegf`:
-1. Simulated / Static checks:
+1. Unit tests, simulated CPU schedules and static checks:
    - `fos-3ujm`: component stack-pivot interruption at every ownership-change phase,
      allocation-free exactly-once hold retirement, retired-stack return refusal, and
      referenced-stack reuse refusal (`crates/frame/fos-frame-api/src/unwind.rs`).
@@ -12,6 +12,8 @@ Joins every linked FRM.16 unit row (`fos-3ujm`, `fos-c288`) under `fos-odegf`:
    - Zero kernel unwind dependency audit: verifies `fos-boot` Cargo manifest/lockfile
      contains zero dependency on privileged unwinding crates (`gimli`, `unwinding`, `unwind`).
 2. Live Native dual-ISA QEMU boots (`x86_64` q35 + `aarch64` virt):
+   - Requires nine ordered component crossings after trap initialization and before
+     the timer, including a nested caller and faults on guarded and private memory.
    - Verifies independent unmapped guard stacks (`guard=unmapped`, `guards=2`,
      `stack_mapped=1`) and clean isolated userspace context retirement (`user=1`,
      `isolated=1`, `table=1`, `retired=1`, `idle=1`) across fresh-attempt repeats with
@@ -49,6 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_frm01 as frm01  # noqa: E402
 import check_lab06 as lab06  # noqa: E402
+import frame_evidence  # noqa: E402
 import test_frm02_e2e as frm02  # noqa: E402
 
 DEFAULT_X86_EFI = ROOT / "target" / "x86_64-unknown-uefi" / "release" / "fos-boot.efi"
@@ -80,6 +83,8 @@ ALL_CASES: tuple[str, ...] = (
     "fos-c288-sim-user-unwind-protected-boundary-and-corrupt-table",
     "fos-3ujm-lab-two-cpu-retirement-and-restricted-crossings",
     "fos-yo9a-static-zero-kernel-unwind-dependency",
+    "fos-3ujm-x86_64-loader-stack-bound",
+    "fos-3ujm-aarch64-loader-stack-bound",
     "fos-yo9a-x86-live-guard-stacks-and-user-retirement",
     "fos-yo9a-aarch64-live-guard-stacks-and-user-retirement",
     "fos-yo9a-x86-repeat-fresh-attempt",
@@ -95,6 +100,18 @@ ALL_CASES: tuple[str, ...] = (
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def loader_stack(arch: str, image: bytes) -> tuple[bool, str]:
+    """Judge the very bytes sent to the guest. Keep addresses out of event logs."""
+    measure = {"aarch64": frame_evidence.stack_depth, "x86_64": frame_evidence.stack_depth_x86}[arch]
+    try:
+        depth, _ = measure(image)
+    except ValueError as exc:
+        if "stack adjustment" in str(exc):
+            return False, "unbounded_stack_adjustment"
+        return False, "unmeasurable_loader_stack"
+    return 0 < depth <= frame_evidence.STACK_BUDGET, f"stack_depth={depth}"
 
 
 def safe_scratch_base() -> Path:
@@ -243,31 +260,37 @@ def judge_native_context_markers(serial: str, arch: str, attempt: str) -> tuple[
         return False, f"missing/failed FOS_BOOT:mmu for {arch}"
     if ready is None:
         return False, f"missing/failed FOS_BOOT:ready for {arch}"
-    checks = [
-        (mmu.get("guard") == "unmapped", f"guard!=unmapped: {mmu.get('guard')}"),
-        (mmu.get("stack_mapped") == "1", f"stack_mapped!=1: {mmu.get('stack_mapped')}"),
-        (ready.get("guards") == "2", f"guards!=2: {ready.get('guards')}"),
-        (ready.get("user") == "1", f"user!=1: {ready.get('user')}"),
-        (ready.get("isolated") == "1", f"isolated!=1: {ready.get('isolated')}"),
-        (ready.get("table") == "1", f"table!=1: {ready.get('table')}"),
-        (ready.get("exited") == "1", f"exited!=1: {ready.get('exited')}"),
-        (ready.get("retired") == "1", f"retired!=1: {ready.get('retired')}"),
-        (ready.get("idle") == "1", f"idle!=1: {ready.get('idle')}"),
-    ]
-    for ok, msg in checks:
-        if not ok:
-            return False, msg
-    samples = [line for line in serial.splitlines() if line.startswith(COMPONENT_PREFIX)]
+    # A guest-supplied value must not enter the event log on the error path.
+    for observed, required in (
+        (mmu, {"guard": "unmapped", "stack_mapped": "1"}),
+        (ready, {"guards": "2", "user": "1", "isolated": "1", "table": "1",
+                 "exited": "1", "retired": "1", "idle": "1"}),
+    ):
+        for field, value in required.items():
+            if observed.get(field) != value:
+                return False, f"{field}!={value}"
+    lines = serial.splitlines()
+    samples = [line for line in lines if line.startswith(COMPONENT_PREFIX)]
     expected = component_lines(arch, attempt)
     if len(samples) != len(expected):
         return False, "component_count"
     for index, line in enumerate(samples):
         if line != expected[index]:
             return False, f"component_{COMPONENT_CASES[index]}"
+    if any(parse_stage_kv(serial, stage, arch, attempt) is None for stage in ("trap", "timer")):
+        return False, "component_boundary"
+    stages = [line.split(" ", 1)[0] for line in lines]
+    first = lines.index(samples[0])
+    if not (
+        stages.index("FOS_BOOT:mmu") < stages.index("FOS_BOOT:trap") == first - 1
+        and lines[first:first + len(samples)] == samples
+        and first + len(samples) == stages.index("FOS_BOOT:timer") < stages.index("FOS_BOOT:ready")
+    ):
+        return False, "component_boundary"
     return True, "ok"
 
 
-def check_component_controls(serial: str, arch: str, attempt: str) -> tuple[bool, str]:
+def check_component_controls(serial: str, arch: str, attempt: str, canary: str) -> tuple[bool, str]:
     """Mutate one field or boundary at a time in a passing live capture."""
     if not judge_native_context_markers(serial, arch, attempt)[0]:
         return False, "invalid_baseline"
@@ -277,6 +300,9 @@ def check_component_controls(serial: str, arch: str, attempt: str) -> tuple[bool
         ("duplicate", serial + "\n" + rows[0], "component_count"),
         ("wrong_order", serial.replace(rows[0], rows[-1]), "component_clean"),
         ("conflicting_fields", serial.replace(rows[0], rows[0] + " resumes=0"), "component_clean"),
+        ("before_traps", rows[0] + "\n" + serial.replace(rows[0], ""), "component_boundary"),
+        ("after_ready", serial.replace(rows[-1], "") + "\n" + rows[-1], "component_boundary"),
+        ("private_field", serial.replace("retired=1", f"retired={canary}"), "retired!=1"),
     ]
     for index, row in enumerate(rows):
         reason = f"component_{COMPONENT_CASES[index]}"
@@ -336,13 +362,25 @@ def run_live_boot(
         )
     except (OSError, subprocess.TimeoutExpired):
         return "did_not_run", "qemu_or_fixture_unavailable", ""
+    trace = res.get("component_trace")
+    if trace is None:
+        return "did_not_run", "missing_component_collector", ""
+    serial = "\n".join(trace)
+    for line in trace:
+        if not line.startswith("FOS_COMPONENT:failure "):
+            continue
+        for step, case in enumerate(COMPONENT_CASES):
+            prefix = f"FOS_COMPONENT:failure arch={arch} attempt={attempt} step={step} case={case} issue="
+            for issue in ("state", "mapping", "context", "exception", "callback", "return", "stop", "release"):
+                if line == f"{prefix}{issue} fail":
+                    return "fail", f"component_{case}_{issue}", serial
+        return "fail", "invalid_component_failure", serial
     if res["timed_out"]:
         return "did_not_run", "qemu_timeout", ""
     if res["returncode"] != 0:
         return "fail", f"qemu_exit_{res['returncode']}", ""
     if res["judged"]["verdict"] != "passed":
         return "fail", "boot_contract:" + str(res["judged"]["error_code"]), ""
-    serial = "\n".join([*res["marker_lines"], *res.get("component_lines", [])])
     ok, reason = judge_native_context_markers(serial, arch, attempt)
     return ("pass" if ok else "fail"), reason, serial
 
@@ -489,6 +527,22 @@ def main(argv: list[str] | None = None) -> int:
         first_divergence=None if dep_ok else "kernel_unwind_dep",
     )
 
+    # Judge the boot caller and the isolated trial separately. Preserve live
+    # diagnostics even when the compiled stack proof failed.
+    for arch, blob in (("x86_64", x86_efi_bytes), ("aarch64", arm_efi_bytes)):
+        step += 1
+        start = time.monotonic()
+        bounded, measured = loader_stack(arch, blob)
+        emit_event(
+            events, run_id=run_id, attempt=f"{run_id}-stack-{arch}",
+            case_id=f"fos-3ujm-{arch}-loader-stack-bound", step=step, embedding="Static",
+            isa=arch, expected=f"0<stack_depth<={frame_evidence.STACK_BUDGET}", observed=measured,
+            status="pass" if bounded else "fail", reason=measured,
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            first_divergence=None if bounded else "loader_stack",
+        )
+        events[-1]["efi_sha256"] = sha256_bytes(blob)
+
     # 2. Live dual-ISA QEMU boots & fresh-attempt repeats
     captured: dict[str, tuple[str, str]] = {}
     boot_specs = [
@@ -583,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
         start = time.monotonic()
         if arch in captured:
             att, serial = captured[arch]
-            caught, reason = check_component_controls(serial, arch, att)
+            caught, reason = check_component_controls(serial, arch, att, canary)
             status = "pass" if caught else "fail"
         else:
             att, reason, status = run_id, "missing_capture", "did_not_run"
@@ -661,7 +715,8 @@ def main(argv: list[str] | None = None) -> int:
         for ev in events:
             ev["tree"] = tree
             line = json.dumps(ev, sort_keys=True)
-            assert canary not in line, "canary leaked into event log"
+            if canary in line:
+                raise ValueError("private value in event log")
             fh.write(line + "\n")
 
     replay_cmd = (
@@ -669,8 +724,8 @@ def main(argv: list[str] | None = None) -> int:
         "--arm-efi \"$ARM_EFI\" --test-bin \"$FRAME_TEST_BIN\" --refine-bin \"$REFINE_TEST_BIN\" "
         f"--timeout {args.timeout}"
     )
-    assert canary not in replay_cmd
-
+    if canary in replay_cmd:
+        raise ValueError("private value in replay command")
     overall_rc = 1 if failed else 2 if unrun or passed != len(ALL_CASES) else 0
     summary = {
         "schema": "fos.frm16.e2e.summary.v1",
@@ -686,7 +741,10 @@ def main(argv: list[str] | None = None) -> int:
         "missing_cases": missing_cases,
         "foreign_cases": foreign_cases,
         "duplicate_cases": dup_cases,
-        "qualifies_frm16_sim_and_qemu_context_retirement": overall_rc == 0 and tree != "unbound",
+        # The tree identifies the runner. Only a parent that verifies build
+        # receipts for all four executables can attest the source of the inputs.
+        "observed_all_frm16_cases": overall_rc == 0,
+        "qualifies_frm16_sim_and_qemu_context_retirement": False,
         "qualifies_cet_pac_hardware_and_standalone_unwind_crate": False,
         "events_path": str(events_path),
         "replay_cmd": replay_cmd,
@@ -701,9 +759,32 @@ def main(argv: list[str] | None = None) -> int:
 class Frm16Controls(unittest.TestCase):
     """Judge regressions. Synthetic input here never supplies a live row."""
 
+    def test_arm_trial_must_preserve_a_bounded_boot_frame(self):
+        import struct
+
+        # PE32+ with one code section. A direct BL reaches a second fixed frame.
+        def image(switch):
+            code = struct.pack("<6I", 0xA9BF7BF3, switch, 0x94000002, 0xD65F03C0,
+                               0xA9BF7BFD, 0xD65F03C0)
+            pe = bytearray(512)
+            struct.pack_into("<I", pe, 0x3C, 64)
+            struct.pack_into("<4sHH", pe, 64, b"PE\0\0", 0xAA64, 1)
+            struct.pack_into("<HxxH", pe, 84, 240, 0x20B)
+            struct.pack_into("<I", pe, 104, 4096)
+            struct.pack_into("<8sIIII", pe, 328, b".text", len(code), 4096, len(code), 512)
+            struct.pack_into("<I", pe, 364, 0x60000020)
+            return bytes(pe) + code
+
+        self.assertEqual(loader_stack("aarch64", image(0xD5184101)), (True, "stack_depth=32"))
+        # Original boot failure: MOV SP,X1 from a caller-supplied register.
+        self.assertEqual(loader_stack("aarch64", image(0x9100003F)), (False, "unbounded_stack_adjustment"))
+        self.assertEqual(loader_stack("x86_64", image(0xD5184101)), (False, "unmeasurable_loader_stack"))
+
     def test_component_cuts_and_two_legacy_markers_are_each_required(self):
         for arch in ("x86_64", "aarch64"):
             mmu = f"FOS_BOOT:mmu arch={arch} attempt=a guard=unmapped stack_mapped=1 ok"
+            trap = f"FOS_BOOT:trap arch={arch} attempt=a protected=4 ok"
+            timer = f"FOS_BOOT:timer arch={arch} attempt=a irqs=1 ok"
             ready = (
                 f"FOS_BOOT:ready arch={arch} attempt=a guards=2 user=1 isolated=1 "
                 "table=1 exited=1 retired=1 idle=1 ok"
@@ -727,11 +808,20 @@ class Frm16Controls(unittest.TestCase):
                 f"scrubs={scrubbed} result={answer:016x} ok"
                 for n, (case, calls, resumes, deferred, released, scrubbed, answer) in enumerate(facts, 1)
             ]
-            serial = "\n".join([mmu, *components, ready])
+            serial = "\n".join([mmu, trap, *components, timer, ready])
             self.assertEqual(judge_native_context_markers(serial, arch, "a"), (True, "ok"))
-            self.assertEqual(check_component_controls(serial, arch, "a"), (True, "caught=94"))
+            canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
+            self.assertEqual(check_component_controls(serial, arch, "a", canary), (True, "caught=97"))
+            for key in ("retired", "stack_mapped", "releases"):
+                private = serial.replace(f"{key}=", f"{key}={canary}")
+                passed, why = judge_native_context_markers(private, arch, "a")
+                self.assertFalse(passed)
+                self.assertNotIn(canary, why)
             for invalid in (
                 mmu + "\n" + ready,
+                serial.replace(trap, timer),
+                serial.replace(timer, trap),
+                serial.replace(trap, trap + "\n" + trap),
                 serial + "\n" + ready,
                 serial + "\n" + mmu,
                 serial.replace("retired=1", "retired=0 retired=1"),
