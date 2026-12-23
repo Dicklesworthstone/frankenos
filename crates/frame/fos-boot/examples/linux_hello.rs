@@ -352,6 +352,50 @@ fn limited() -> std::io::Result<String> {
     ))
 }
 
+/// Connect to the one service in reach, send it a word, say so, and wait for
+/// an answer. The service gives none before it has much more.
+fn hold() -> std::io::Result<()> {
+    let mut stream = TcpStream::connect(SocketAddr::from(([10, 0, 2, 2], 7)))?;
+    stream.write_all(b"held")?;
+    let mut out = std::io::stdout();
+    out.write_all(b"sent")?;
+    out.flush()?;
+    stream.read_exact(&mut [0])
+}
+
+/// Kill a child that waits for an answer on the one connection that the policy
+/// allows (`fos-sqciw`). Its use is spent and does not come back when it is
+/// dead, so there is no second connection.
+fn killed() -> std::io::Result<String> {
+    let left = || {
+        let policy = std::fs::read_to_string("/proc/self/warden")?;
+        policy
+            .lines()
+            .find_map(|line| line.strip_prefix("net_uses_remaining="))
+            .and_then(|uses| uses.parse::<u64>().ok())
+            .ok_or(std::io::Error::from(std::io::ErrorKind::InvalidData))
+    };
+    let mut uses = vec![left()?];
+    let mut command = Command::new("/data/bin/hello");
+    let mut child = command.arg("hold").stdout(Stdio::piped()).spawn()?;
+    let mut said = [0; 4];
+    let from = child.stdout.as_mut();
+    from.ok_or(std::io::ErrorKind::BrokenPipe)?
+        .read_exact(&mut said)?;
+    uses.push(left()?);
+    child.kill()?;
+    let signal = child.wait()?.signal();
+    uses.push(left()?);
+    let next = TcpStream::connect(SocketAddr::from(([10, 0, 2, 2], 7)));
+    let next = next.map_err(|error| error.raw_os_error());
+    uses.push(left()?);
+    Ok(format!(
+        "sent={} signal={signal:?} uses={uses:?} next={:?}",
+        said == *b"sent",
+        next.err()
+    ))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -408,6 +452,10 @@ fn main() -> ExitCode {
         }
         Some("limited") => {
             return ExitCode::from(u8::from(!part("limited", limited())));
+        }
+        Some("hold") => return ExitCode::from(if hold().is_ok() { 7 } else { 8 }),
+        Some("killed") => {
+            return ExitCode::from(u8::from(!part("killed", killed())));
         }
         _ => {}
     }

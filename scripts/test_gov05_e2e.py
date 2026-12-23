@@ -420,7 +420,9 @@ def build_rel_log(manifest, arch, efi_digest, builder, program):
             image_sha256=hashlib.sha256(f"rel01:{arch}:{case}".encode()).hexdigest(),
             builder_sha256=builder, firmware_sha256="5" * 64, vars_template_sha256=store,
             init_sha256=None if linux else "7" * 64, program_sha256=program if linux else None,
-            stack_depth=91232, marker_lines=markers, slot_lines=slot,
+            service_sha256="8" * 64 if case in gate.frame.REL_SERVED else None,
+            stack_depth=91232, marker_lines=markers, slot_lines=slot, sent=gate.frame.rel_sent(case),
+            policy_sha256="4" * 64,
             proc_lines=[f"FOS_PROC:exit arch={arch} attempt={attempt} "
                         + gate.frame.REL_PROC[case].replace("[1-9][0-9]{1,3}", "510")]
             if case in gate.frame.REL_PROC else [],

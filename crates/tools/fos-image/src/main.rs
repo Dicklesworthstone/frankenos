@@ -4,7 +4,7 @@
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path> [--service <path>]]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --program <path on the data volume>=<static ELF file> [--program-arg <text>]...
-//!   Any build also takes what the slot lets its programs do: [--net-sink <ip:port|:port>]... [--fs-uses <u64>]
+//!   Any build also takes what the slot lets its programs do: [--net-sink <ip:port|:port>]... [--net-uses <u64>] [--fs-uses <u64>]
 //!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-service <hex>] [--expected-esp <hex>]
 //!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
@@ -213,6 +213,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--net-sink" => return Err("--net-sink needs ip:port or :port".into()),
+            "--net-uses" if i + 1 < args.len() && limits.net_uses.is_none() => {
+                let uses = args[i + 1].parse::<u64>();
+                limits.net_uses = Some(uses.map_err(|e| format!("--net-uses: {e}"))?);
+                i += 2;
+            }
+            "--net-uses" => return Err("provide --net-uses once with a number".into()),
             "--fs-uses" if i + 1 < args.len() && limits.fs_uses.is_none() => {
                 let uses = args[i + 1].parse::<u64>();
                 limits.fs_uses = Some(uses.map_err(|e| format!("--fs-uses: {e}"))?);

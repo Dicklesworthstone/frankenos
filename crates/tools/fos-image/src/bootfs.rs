@@ -491,6 +491,9 @@ pub struct SlotLimits {
     /// Where programs may send: `10.0.2.2:443`, or `:8080` for whoever connects to that port of
     /// the program. A place that is not here gets nothing, and by default no place is.
     pub net_sinks: Vec<String>,
+    /// How many connections and datagrams to all of these places together. Without a number the
+    /// guest has its own.
+    pub net_uses: Option<u64>,
     /// How many changes to files a program may make. Counted changes are R2, so each needs an
     /// intent that survives a crash. Without a number they are R1 and not counted.
     pub fs_uses: Option<u64>,
@@ -518,6 +521,9 @@ impl SlotLimits {
         let mut lines = String::new();
         if !self.net_sinks.is_empty() {
             lines += &format!("FOS_WARDEN_NET_SINKS={}\n", self.net_sinks.join(","));
+        }
+        if let Some(uses) = self.net_uses {
+            lines += &format!("FOS_WARDEN_NET_USES={uses}\n");
         }
         if let Some(uses) = self.fs_uses {
             lines += &format!("FOS_WARDEN_FS_USES={uses}\n");

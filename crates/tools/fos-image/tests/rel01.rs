@@ -3225,16 +3225,18 @@ fn fos_sqciw_signed_slot_says_where_its_programs_may_send_and_how_often_they_cha
     };
     let places = |names: &[&str]| SlotLimits {
         net_sinks: names.iter().map(ToString::to_string).collect(),
-        fs_uses: None,
+        ..SlotLimits::default()
     };
     let plain = os_release(SlotLimits::default()).unwrap();
     assert!(!plain.contains("WARDEN"), "{plain}");
-    let both = SlotLimits {
+    let all = SlotLimits {
+        net_uses: Some(1),
         fs_uses: Some(64),
         ..places(&["10.0.2.2:7", ":8080"])
     };
-    let lines = "FOS_WARDEN_NET_SINKS=10.0.2.2:7,:8080\nFOS_WARDEN_FS_USES=64\n";
-    assert_eq!(os_release(both).unwrap(), format!("{plain}{lines}"));
+    let lines = "FOS_WARDEN_NET_SINKS=10.0.2.2:7,:8080\nFOS_WARDEN_NET_USES=1\n\
+                 FOS_WARDEN_FS_USES=64\n";
+    assert_eq!(os_release(all).unwrap(), format!("{plain}{lines}"));
     let no_change = SlotLimits {
         fs_uses: Some(0),
         ..SlotLimits::default()
@@ -3267,7 +3269,7 @@ fn fos_sqciw_signed_slot_says_where_its_programs_may_send_and_how_often_they_cha
     for count in [MAX_NET_SINKS, MAX_NET_SINKS + 1] {
         let limits = SlotLimits {
             net_sinks: many[..count].to_vec(),
-            fs_uses: None,
+            ..SlotLimits::default()
         };
         assert_eq!(os_release(limits).is_ok(), count == MAX_NET_SINKS);
     }

@@ -156,13 +156,16 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # fos-wzf29: `dev-linux-tree` runs its `tree` part, which makes directories in each other and removes them all.
 # fos-sqciw: `dev-linux-limited` runs its `limited` part in a slot whose signed limits count the changes to files
 # and name no place to send to. Nothing in the guest keeps an intent through a crash, so each effect is refused.
+# The machine then starts again from the disk it has written. `dev-linux-killed` runs its `killed` part, which kills
+# a child that waits for an answer on the one connection that its slot allows.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
 PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
-                 "dev-linux-limited", *PROGRAM_REFUSALS, "linux-withheld")
+                 "dev-linux-limited", "dev-linux-killed", *PROGRAM_REFUSALS, "linux-withheld")
+RESTARTED = ("dev-linux-limited",)
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
 # These are its names and which file each belongs to: 200 names for 100 files, and in the second block
@@ -228,25 +231,34 @@ def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> l
 # fos-sqciw: the signed limits of a slot, and where all that its machine sends goes. QEMU writes down every frame
 # on the guest's wire. The ARP is the kernel's own, at boot, and shows that QEMU does.
 SLOT_LIMITS = {"dev-linux": ("--net-sink", "10.0.2.2:7", "--net-sink", "10.0.2.2:8"),
-               "dev-linux-limited": ("--fs-uses", "64")}
-SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"]}
+               "dev-linux-limited": ("--fs-uses", "64"),
+               "dev-linux-killed": ("--net-sink", "10.0.2.2:7", "--net-uses", "1")}
+SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"], "dev-linux-killed": ["arp", "tcp 10.0.2.2:7"]}
+HELD = b"held"
 
 
-def frames_sent(dump: bytes, mac: bytes) -> list[str]:
-    """Where the frames in this capture that come from `mac` go: `tcp 10.0.2.2:7`, or `arp`, each once. The
-    firmware makes itself known to IPv6 neighbours before the kernel runs, whose first frame is an ARP request."""
+def guest_frames(dump: bytes, mac: bytes) -> list[bytes]:
+    """The frames in this capture that come from `mac`, in order. The firmware makes itself known to IPv6
+    neighbours before the kernel runs, whose first frame is an ARP request. Those are left out."""
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(dump[:4])
     if order is None or len(dump) < 24 or struct.unpack_from(f"{order}I", dump, 20) != (1,):
         raise ValueError("QEMU's capture of the guest's network is not one of Ethernet frames")
-    at, sent = 24, set()
+    at, sent = 24, []
     while at < len(dump):
         kept, length = struct.unpack_from(f"{order}2I", dump, at + 8) if at + 16 <= len(dump) else (0, 0)
         frame, at = dump[at + 16:at + 16 + kept], at + 16 + kept
         if len(frame) != length or length < 14:
             raise ValueError("QEMU's capture of the guest's network is cut short")
+        if frame[6:12] == mac and (sent or frame[12:14] != b"\x86\xdd"):
+            sent.append(frame)
+    return sent
+
+
+def frames_sent(dump: bytes, mac: bytes) -> list[str]:
+    """Where the guest's frames in this capture go: `tcp 10.0.2.2:7`, or `arp`, each once."""
+    sent = set()
+    for frame in guest_frames(dump, mac):
         kind, packet = frame[12:14], frame[14:]
-        if frame[6:12] != mac or (kind == b"\x86\xdd" and not sent):
-            continue
         if kind == b"\x08\x06":
             sent.add("arp")
         elif kind == b"\x08\x00" and len(packet) >= 24 and packet[9] in (6, 17):
@@ -255,6 +267,43 @@ def frames_sent(dump: bytes, mac: bytes) -> list[str]:
         else:
             sent.add(frame[12:].hex())
     return sorted(sent)
+
+
+def killed_divergence(dump: bytes, mac: bytes) -> str | None:
+    """What is wrong with the one connection of a program that was killed on it: the guest has to send `HELD`,
+    all of it and never a byte more, and an end."""
+    start, came, ended = None, {}, False
+    for frame in guest_frames(dump, mac):
+        packet = frame[14:]
+        if frame[12:14] != b"\x08\x00" or packet[9] != 6:
+            continue
+        segment = packet[(packet[0] & 15) * 4:int.from_bytes(packet[2:4])]
+        number, flags = int.from_bytes(segment[4:8]), segment[13]
+        if flags & 2:
+            if start not in (None, number):
+                return "a second connection"
+            start = number
+            continue
+        if start is None:
+            return "a segment before the connection"
+        for place, byte in enumerate(segment[(segment[12] >> 4) * 4:], (number - start - 1) % 2**32):
+            if came.setdefault(place, byte) != byte:
+                return "different bytes for one place in the stream"
+        ended = ended or bool(flags & 5)
+    if came != dict(enumerate(HELD)):
+        return f"the killed program's connection carried {came}"
+    return None if ended else "the killed program's connection has no end"
+
+
+def policy_digest(image: bytes) -> str:
+    """SHA-256 of the one `/etc/os-release` that the disk's signed slot seals. It is the policy's revision."""
+    at = partition_start(image, "SLOT-A")
+    slot = image[at:partition_start(image, "SLOT-B")]
+    head = b"NAME=FrankenOS\nID=frankenos\n"
+    if slot.count(head) != 1:
+        raise ValueError("the slot does not seal one /etc/os-release")
+    text = slot[slot.index(head):]
+    return hashlib.sha256(text[:text.index(0)]).hexdigest()
 
 
 # The audit records of those connections: kind, decision, outcome, target. A permit is on the disk
@@ -313,6 +362,9 @@ LIMITED_OUTPUT = (b"limited: refused=[13, 13, 13, 13, 13, 13, 13] kept=001 "
 LIMITED_AUDIT = ((7, 2, 13, b"many/kept"), (7, 2, 13, b"many/kept"), (17, 2, 13, b"many/kept"), (17, 2, 13, b"0+3"),
                  (7, 2, 13, b"many/dir"), (7, 2, 13, b"many/moved"), (7, 2, 13, b"many/old"), (7, 2, 13, b"many"),
                  (7, 2, 13, b"10.0.2.2:7"), (7, 2, 13, b"accept:8080"))
+# fos-sqciw: the child had its permit before it was killed. What it used stays used, and the next one is refused.
+KILLED_OUTPUT = b"killed: sent=true signal=Some(9) uses=[1, 0, 0, 0] next=Some(Some(13))\n"
+KILLED_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (7, 2, 13, b"10.0.2.2:7"))
 
 
 class ProgramRun(NamedTuple):
@@ -328,7 +380,8 @@ PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT)
                 "dev-linux-lost": ProgramRun(("lost",), LOST_OUTPUT, LOST_AUDIT),
                 "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT),
                 "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT),
-                "dev-linux-limited": ProgramRun(("limited",), LIMITED_OUTPUT, LIMITED_AUDIT)}
+                "dev-linux-limited": ProgramRun(("limited",), LIMITED_OUTPUT, LIMITED_AUDIT),
+                "dev-linux-killed": ProgramRun(("killed",), KILLED_OUTPUT, KILLED_AUDIT)}
 
 
 def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
@@ -345,6 +398,45 @@ def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TC
         log += body + link
     at = partition_start(before, "WITNESS") + 512
     return before[:at] + log + before[at + len(log):]
+
+
+def audit_log(image: bytes) -> list[str]:
+    """What the audit log of this disk says, one record after the other, up to the first that is none."""
+    at, said = partition_start(image, "WITNESS") + 512, []
+    while len(said) < 512:
+        number = len(said)
+        record = image[at + number // 7 * 512 + (number % 7 + 1) * 64:][:32]
+        magic, told, kind, decision, outcome, target = struct.unpack("<8sIHBB16s", record)
+        if (magic, told) != (b"FOSWIT01", number + 1):
+            break
+        said.append(f"{told} kind={kind} decision={decision} outcome={outcome} "
+                    + target.rstrip(b"\0").decode("ascii", "backslashreplace"))
+    return said
+
+
+def first_difference(expected: bytes, after: bytes) -> str:
+    """The first sector in which two disks differ, by its partition, and for the audit log by its records."""
+    if expected == after or len(expected) != len(after):
+        return f"{len(after)} bytes instead of {len(expected)}"
+    at = next(at for at in range(0, len(after), 512) if expected[at:at + 512] != after[at:at + 512])
+    for entry in range(1024, 1024 + 128 * 128, 128):
+        first, last = struct.unpack_from("<QQ", expected, entry + 32)
+        if any(expected[entry:entry + 16]) and first * 512 <= at <= last * 512:
+            name = expected[entry + 56:entry + 128].decode("utf-16-le").rstrip("\0")
+            place = f"sector {at // 512 - first} of {name}"
+            if name == "WITNESS":
+                place += f": the log has {audit_log(after)} instead of {audit_log(expected)}"
+            return place
+    return f"sector {at // 512}, which is in no partition"
+
+
+def disk_divergence(expected: bytes, after: bytes, event: dict[str, Any]) -> str | None:
+    """Judge the whole disk, and keep in `event` what it had to be."""
+    import test_frm02_e2e as frame
+    wanted = expected if event["mode"] == "refuse" else frame.written_image(expected)
+    event["expected_sha256"] = hashlib.sha256(wanted).hexdigest()
+    problem = frame.image_divergence(expected, after, event["mode"])
+    return problem and f"{problem}: {first_difference(wanted, after)}"
 
 
 def clock_kept(began: int, ended: int, asked: int, told: int, reading: int) -> bool:
@@ -1006,7 +1098,7 @@ class PreparedGuest(NamedTuple):
     selector: bytes | None
     before: bytes
     linux: bytes
-    verify_after: Callable[[], None]
+    verify_after: Callable[..., None]
 
 
 def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
@@ -1118,7 +1210,7 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
             or builds[0]["image_sha256"] != digest or len(before) != 16 * 1024 * 1024):
         raise ValueError("generated image digest, size or repeat build differs")
     layout = builds[0]["layout_identity"]
-    event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin)
+    event.update(image_sha256=digest, layout_identity=layout, esp_sha256=pin, policy_sha256=policy_digest(before))
     verify = ["verify", *trust, *sealed, "--expected-layout", layout, "--image"]
     original = command([*verify, str(guest)])
     if original["payload_sha256"] != builds[0]["payload_sha256"] or original["program"] != pinned:
@@ -1213,12 +1305,49 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
     if guest.read_bytes() != before:
         raise ValueError("generated disk changed before boot")
 
-    def verify_after() -> None:
-        if command([*verify, str(guest)], reject=damaged) != expected_verify:
+    def verify_after(disk: Path = guest) -> None:
+        if command([*verify, str(disk)], reject=damaged) != expected_verify:
             raise ValueError("signed verification changed after boot")
         event["host_checks"].append("verify-after-shutdown")
 
     return PreparedGuest(qemu, firmware, machine, cpu, inventory, guest, selector, before, linux, verify_after)
+
+
+def boot_again(event: dict[str, Any], made: PreparedGuest, required: tuple[str, ...], expected_slot: list[str],
+               timeout_s: float) -> bool:
+    """Start the machine from the disk it has written. The program meets the same policy with all of its counts,
+    and its records follow those of the first start in one chain. False if the host kept it from running."""
+    import test_frm02_e2e as frame
+    arch, attempt, case = event["arch"], event["attempt"], event["case"]
+    run, written = PROGRAM_RUNS[case], made.image.read_bytes()
+    again, wire = made.image.with_name("again.img"), made.image.with_name("again.pcap")
+    with again.open("xb") as out:
+        out.write(written)
+    disk = frame.disk_facts(again)
+    result = frame.run_qemu_case(arch, made.machine, made.qemu, made.firmware, again, made.cpu,
+                                 ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"], attempt, timeout_s,
+                                 rel01_selector=made.selector)
+    after, stop = again.read_bytes(), stop_kind(result)
+    event["again"] = dict(stop=stop, markers=result["marker_lines"], after_sha256=hashlib.sha256(after).hexdigest(),
+                          audit=audit_log(after), mode=event["mode"], replay_argv=result["argv"])
+    if stop == "host" or (stop == "deadline" and deadline_unrun(result, written, after)):
+        event["detail"] = "the host kept the machine from its second start"
+        return False
+    sent = frames_sent(wire.read_bytes(), bytes.fromhex(frame.nic_mac(attempt).replace(":", "")))
+    event["again"]["sent"] = sent
+    printed = result.get("console") or b""
+    if stop == "deadline" or sent != SENT.get(case, ["arp"]) or not printed.endswith(run.output):
+        raise ValueError(f"second start: stop={stop} sent={sent} console={printed[-400:]!r}")
+    result.update(console=printed.removesuffix(run.output), program_facts=program_facts(made.linux))
+    problem = frame.case_divergence(result, arch, attempt, event["mode"], required,
+                                    frame.case_inventory(made.inventory, []), disk)
+    if not problem and result["slot_lines"] != expected_slot:
+        problem = "wrong or missing raw slot verification marker"
+    problem = problem or disk_divergence(audited(made.before, run.audit * 2), after, event["again"])
+    if problem:
+        raise ValueError(f"second start: {problem}")
+    made.verify_after(again)
+    return True
 
 
 def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str,
@@ -1226,13 +1355,13 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     import test_frm02_e2e as frame
     arch, attempt, case = event["arch"], event["attempt"], event["case"]
     refuse = case == "journal-mac" or case in AUTHORITY_REFUSALS
-    qemu, firmware, machine, cpu, inventory, guest, selector, before, linux, verify_after = (
-        prepare_guest(bin_path, efi, event, canary, program))
+    made = prepare_guest(bin_path, efi, event, canary, program)
+    qemu, firmware, machine, cpu, inventory, guest, selector, before, linux, verify_after = made
     disk = frame.disk_facts(guest)
     observer = linux_observer(event, guest)
     wire = guest.parent / "wire.pcap"
     network = ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"] if case in PROGRAM_RUNS else []
-    if case == "dev-linux":
+    if case in ("dev-linux", "dev-linux-killed"):
         network += tcp_args(frame.LAB_GATEWAY, observer)
     failing = None
     if case == "dev-linux-lost":
@@ -1280,9 +1409,12 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     if case in PROGRAM_RUNS:
         # Asked before what the program says: it may say that it was refused, with the packet long gone.
         mac = frame.nic_mac(attempt)
-        event["sent"] = frames_sent(wire.read_bytes(), bytes.fromhex(mac.replace(":", "")))
+        dump, mac = wire.read_bytes(), bytes.fromhex(mac.replace(":", ""))
+        event["sent"] = frames_sent(dump, mac)
         if event["sent"] != SENT.get(case, ["arp"]):
             raise ValueError(f"the guest sent {event['sent']}, expected {SENT.get(case, ['arp'])}")
+        if case == "dev-linux-killed" and (problem := killed_divergence(dump, mac)):
+            raise ValueError(problem)
         printed, output = result.get("console") or b"", PROGRAM_RUNS[case].output
         if not printed.endswith(output):
             raise ValueError(f"program transcript differs: console_bytes={len(printed)}, stages={len(lines)}")
@@ -1327,10 +1459,14 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         if not problem and failing.kept != after:
             problem = "a power cut at the end loses writes"
     else:
-        problem = problem or frame.image_divergence(expected, after, event["mode"])
+        problem = problem or disk_divergence(expected, after, event)
+    if case in PROGRAM_RUNS:
+        event["audit"] = audit_log(after)
     if problem:
         raise ValueError(problem)
     verify_after()
+    if case in RESTARTED and not boot_again(event, made, required, expected_slot, timeout_s):
+        return
     event["status"] = "passed"
 
 
@@ -1388,8 +1524,8 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
 # The landing gate judges these fields of each guest case (frame_evidence.rel_observation).
 ROW_KEYS = ("run", "tree", "arch", "case", "step", "attempt", "status", "machine", "cpu",
             "efi_sha256", "loader_sha256", "stack_depth", "firmware_sha256", "vars_template_sha256",
-            "image_sha256", "init_sha256", "service_sha256", "program_sha256", "first_stage", "stop", "returncode",
-            "slot_lines", "proc_lines")
+            "image_sha256", "init_sha256", "service_sha256", "program_sha256", "policy_sha256", "first_stage", "stop",
+            "returncode", "slot_lines", "proc_lines", "sent")
 
 
 def gate_rows(native: dict[str, Any], tree: str) -> list[str]:
