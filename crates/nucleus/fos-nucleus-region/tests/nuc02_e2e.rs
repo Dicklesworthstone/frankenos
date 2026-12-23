@@ -122,6 +122,21 @@ fn nuc02_e2e_harness_passes_controls() {
     // Invoke `NUC.13 G1` (`fos-2sxk`) integrated E2E harness against compiled `fos-nucleus-region`.
     let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let bin = env!("CARGO_BIN_EXE_fos-nucleus-region");
+    // Keep observations from this Cargo binary in the bound libtest receipt.
+    // Run before the full suites so an earlier disagreement cannot hide them.
+    if std::env::var_os("FOS_G1_RUN").is_some() {
+        let trace = std::process::Command::new("python3")
+            .args(["-IB", "scripts/g1_invariants_evidence.py", "--region", bin])
+            .current_dir(&root_dir)
+            .output()
+            .expect("execute the region invariant cases");
+        print!("{}", std::str::from_utf8(&trace.stdout).unwrap());
+        assert!(
+            trace.status.success(),
+            "region invariant observation failed: {}",
+            String::from_utf8_lossy(&trace.stderr)
+        );
+    }
     let out = std::process::Command::new("python3")
         .args(["-IB", "scripts/test_nuc13_e2e.py", "--bin"])
         .arg(bin)

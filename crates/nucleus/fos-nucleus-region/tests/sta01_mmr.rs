@@ -104,14 +104,24 @@ fn fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_st
     assert_ne!(front_a.mmr_root, front_b.mmr_root);
 
     let proof = eng_a.inclusion_proof_at(2, 11).expect("proof leaf 2");
-    verify_mmr_inclusion_proof(stream_a, &leaves[2], 11, &front_a.mmr_root, &proof)
-        .expect("clean proof verifies");
+    let clean = verify_mmr_inclusion_proof(stream_a, &leaves[2], 11, &front_a.mmr_root, &proof);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} mmr-inclusion {} 0 {clean:?}",
+            leaves.len()
+        );
+    }
+    clean.expect("clean proof verifies");
 
     // 1. Swapped leaf refused!
-    assert_eq!(
-        verify_mmr_inclusion_proof(stream_a, &leaves[3], 11, &front_a.mmr_root, &proof),
-        Err(WitnessError::MmrRootMismatch)
-    );
+    let swapped = verify_mmr_inclusion_proof(stream_a, &leaves[3], 11, &front_a.mmr_root, &proof);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} mmr-swap {} 3 {swapped:?}",
+            leaves.len()
+        );
+    }
+    assert_eq!(swapped, Err(WitnessError::MmrRootMismatch));
 
     // 2. Wrong sibling height refused!
     let mut bad_height = proof;
@@ -294,10 +304,11 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
             .expect("append");
     }
     ws.inject_unflushed_frontier(4);
-    assert_eq!(
-        ws.publish_commit_slot(true),
-        Err(WitnessError::FrontierNotFlushed)
-    );
+    let premature = ws.publish_commit_slot(true);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!("row=g1-observation {run} witness-unflushed 5 4 {premature:?}");
+    }
+    assert_eq!(premature, Err(WitnessError::FrontierNotFlushed));
     let _ = ws.flush_frontier_prefix().expect("flush frontier");
     assert_eq!(ws.publish_commit_slot(true), Ok(5));
     let root5 = ws.committed_mmr_root().expect("committed mmr root");
@@ -309,10 +320,12 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     // 2. Recovery recomputes count/frontier/root and rejects tampered or truncated frontier!
     ws.inject_corrupt_persisted_frontier()
         .expect("corrupt frontier");
-    assert_eq!(
-        ws.recover_after_power_loss(),
-        Err(WitnessError::IntegrityRepairRequired)
-    );
+    let damaged = ws.recover_after_power_loss();
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        let refusal = damaged.as_ref().err();
+        println!("row=g1-observation {run} witness-corrupt 5 5 {refusal:?}");
+    }
+    assert_eq!(damaged, Err(WitnessError::IntegrityRepairRequired));
     let _ = ws.flush_frontier_prefix().expect("restore frontier");
     ws.inject_truncated_persisted_frontier()
         .expect("truncate frontier");
@@ -322,6 +335,13 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     );
     let _ = ws.flush_frontier_prefix().expect("restore frontier again");
     let rep = ws.recover_after_power_loss().expect("clean recovery");
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} witness-stable {} 0 root-{}",
+            rep.recovered_seq,
+            rep.has_mmr_root && rep.mmr_root == root5,
+        );
+    }
     assert_eq!(rep.recovered_seq, 5);
     assert!(rep.has_mmr_root);
     assert_eq!(rep.mmr_root, root5);

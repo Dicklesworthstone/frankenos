@@ -321,7 +321,23 @@ fn nuc05_wx_rules_and_per_page_census() {
     );
     assert_eq!(w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::R), Ok(1));
     assert_eq!(w.vm.vm_protect(w.root, BASE, 4 * PAGE, Perm::RX), Ok(1));
-    assert_eq!(w.vm.census(), Ok(()));
+    let check = |case: &str, result| {
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            let (step, observed) = match &result {
+                Ok(()) => (0, "clean"),
+                Err(CensusFault::WritableExecutable { page, .. }) => {
+                    (page + 1, "WritableExecutable")
+                }
+                Err(_) => (0, "other"),
+            };
+            println!(
+                "row=g1-observation {run} wx-{case} {} {step} {observed}",
+                spaces.len()
+            );
+        }
+        result
+    };
+    assert_eq!(check("sealed", w.vm.census()), Ok(()));
 
     // Seeded: protect yields RX on anonymous pages also mapped RW elsewhere.
     w.vm.seed(Seed::ProtectAllowsRx);
@@ -330,7 +346,7 @@ fn nuc05_wx_rules_and_per_page_census() {
         Ok(1)
     );
     assert_eq!(
-        w.vm.census(),
+        check("alias", w.vm.census()),
         Err(CensusFault::WritableExecutable {
             object: w.anon.object,
             page: 0

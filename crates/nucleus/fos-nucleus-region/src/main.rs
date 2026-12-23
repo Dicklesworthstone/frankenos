@@ -622,7 +622,8 @@ fn cmd_nuc13(case_id: &str) -> Result<(), String> {
                 return Err("delegation accounting mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"{case_id}\",\"caller_remaining_cost\":{rem_cost},\"caller_remaining_cpu\":{rem_cpu},\"active_guests\":{active_guests},\"exited_guests\":{exited_guests}}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-7lj5\",\"case\":\"{case_id}\",\"caller_remaining_cost\":{rem_cost},\"caller_remaining_cpu\":{rem_cpu},\"active_guests\":{active_guests},\"exited_guests\":{exited_guests},\"attributed_cost\":{},\"attributed_cpu\":{}}}",
+                summary.attributed_cost, summary.attributed_cpu
             );
             Ok(())
         }
@@ -1824,9 +1825,8 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
             }
             // Reject FUTURE unpublished sequence!
             let future_seq = seq1.wrapping_add(1);
-            if ring.cancel_position(7, future_seq, 0, &mut alloc)
-                != Err(RingError::FutureSequenceRejected)
-            {
+            let future = ring.cancel_position(7, future_seq, 0, &mut alloc);
+            if future != Err(RingError::FutureSequenceRejected) {
                 return Err("future sequence cancellation was not rejected".into());
             }
             // Pause immediately after publication: cancel unconsumed `seq1` BEFORE consumption!
@@ -1871,8 +1871,8 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 &mut alloc,
             )
             .map_err(|e| format!("{e:?}"))?;
-            if ring2.cancel_position(7, seq0, 0, &mut alloc) != Err(RingError::StaleRingGeneration)
-            {
+            let stale = ring2.cancel_position(7, seq0, 0, &mut alloc);
+            if stale != Err(RingError::StaleRingGeneration) {
                 return Err("stale ring generation cancel was not rejected".into());
             }
             // Regression: a self-targeting CancelBySeq SQE must complete once as InvalidOperand
@@ -1911,7 +1911,15 @@ fn cmd_nuc08(case_id: &str) -> Result<(), String> {
                 .verify_invariants(true)
                 .map_err(|e| format!("{e:?}"))?;
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-hfgw\",\"case\":\"{case_id}\",\"pre_cancelled\":1,\"dispatched_target\":false,\"future_rejected\":true,\"stale_gen_rejected\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-hfgw\",\"case\":\"{case_id}\",\"pre_cancelled\":{},\"dispatched_target\":{op1_dispatched},\"future_rejected\":{},\"stale_gen_rejected\":{},\"admitted\":{},\"future_error\":\"{:?}\",\"stale_error\":\"{:?}\",\"self_status\":\"{:?}\",\"trailing_status\":\"{:?}\"}}",
+                out.pre_cancelled,
+                future.is_err(),
+                stale.is_err(),
+                out.admitted,
+                future.unwrap_err(),
+                stale.unwrap_err(),
+                c0.status,
+                c1.status
             );
             Ok(())
         }
@@ -7959,10 +7967,10 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             };
             // Deliver stale pager reply for old mount/object generation to BOTH req_old AND req_new!
             let stale_bytes = [0xDE; CACHE_PAGE_BYTES];
-            if pc.deliver_pager_fill(req_old, 99, obj_gen1, mgen1, stale_bytes)
-                != Err(CacheError::StalePagerGeneration)
-                || pc.deliver_pager_fill(req_new, 99, obj_gen1, mgen1, stale_bytes)
-                    != Err(CacheError::StalePagerGeneration)
+            let old_fill = pc.deliver_pager_fill(req_old, 99, obj_gen1, mgen1, stale_bytes);
+            let new_fill = pc.deliver_pager_fill(req_new, 99, obj_gen1, mgen1, stale_bytes);
+            if old_fill != Err(CacheError::StalePagerGeneration)
+                || new_fill != Err(CacheError::StalePagerGeneration)
             {
                 return Err("stale pager reply was not rejected before mapping".into());
             }
@@ -7986,7 +7994,12 @@ fn cmd_nuc09(case_id: &str) -> Result<(), String> {
             }
             pc.verify_invariants().map_err(|e| format!("{e:?}"))?;
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-unu8\",\"case\":\"{case_id}\",\"stale_rejected\":true,\"mount_gen\":{mgen2},\"fresh_ok\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-unu8\",\"case\":\"{case_id}\",\"stale_rejected\":{},\"mount_gen\":{mgen2},\"fresh_ok\":{},\"old_fill\":\"{:?}\",\"new_fill\":\"{:?}\",\"fresh_byte\":{}}}",
+                old_fill.is_err() && new_fill.is_err(),
+                got == good_bytes,
+                old_fill.unwrap_err(),
+                new_fill.unwrap_err(),
+                got[0]
             );
             Ok(())
         }
@@ -8936,6 +8949,7 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             if r_mid != Err(WardenError::IntentNotDurable)
                 || r_exp != Err(WardenError::PermitExpiredOrRevoked)
                 || !recv.dispatches().is_empty()
+                || !eng.receipts().is_empty()
             {
                 return Err(format!(
                     "withheld Witness Sync leaked dispatch: mid={r_mid:?} exp={r_exp:?}"
@@ -8943,7 +8957,13 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             }
             eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-vnws\",\"case\":\"{case_id}\",\"intent_withheld_refused\":true,\"expired_unspent\":true,\"receiver_dispatches\":0}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-vnws\",\"case\":\"{case_id}\",\"intent_withheld_refused\":{},\"expired_unspent\":{},\"receiver_dispatches\":{},\"receipts\":{},\"before_sync\":\"{:?}\",\"after_expiry\":\"{:?}\"}}",
+                r_mid.is_err(),
+                r_exp.is_err(),
+                recv.dispatches().len(),
+                eng.receipts().len(),
+                r_mid.unwrap_err(),
+                r_exp.unwrap_err()
             );
             Ok(())
         }
@@ -9040,16 +9060,30 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 expected_old_oid: 10,
                 target_new_oid: 99,
             };
-            if eng.reserve_permit_and_intent(&conflicting, 1_300, &mut alloc)
-                != Err(WardenError::ConflictingRetry)
+            let conflict = eng.reserve_permit_and_intent(&conflicting, 1_300, &mut alloc);
+            // A retry through reservation and a second direct spend are different
+            // paths. Even the original broker cannot deliver the same permit twice.
+            let second =
+                eng.broker_dispatch(permit_id, 9, 1_400, false, 5_000, &mut recv, &mut alloc);
+            if conflict != Err(WardenError::ConflictingRetry)
+                || second != Err(WardenError::PermitAlreadySpent)
                 || eng.permits().len() != 1
                 || recv.dispatches().len() != 1
+                || eng.receipts() != [rec]
             {
                 return Err("conflicting retry was not rejected or leaked second dispatch".into());
             }
             eng.verify_invariants(&recv).map_err(|e| format!("{e:?}"))?;
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-bzti\",\"case\":\"{case_id}\",\"unknown_preserved\":true,\"conflicting_retry_rejected\":true,\"identical_retry_spent_once\":true,\"receiver_dispatches\":1}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-bzti\",\"case\":\"{case_id}\",\"unknown_preserved\":{},\"conflicting_retry_rejected\":{},\"identical_retry_spent_once\":{},\"receiver_dispatches\":{},\"receipts\":{},\"receipt\":\"{:?}\",\"conflicting\":\"{:?}\",\"second_spend\":\"{:?}\"}}",
+                rec.outcome == ReceiptOutcome::Unknown,
+                conflict.is_err(),
+                eng.permits().len() == 1,
+                recv.dispatches().len(),
+                eng.receipts().len(),
+                rec.outcome,
+                conflict.unwrap_err(),
+                second.unwrap_err()
             );
             Ok(())
         }
@@ -9096,7 +9130,12 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 return Err("decision replay diverged or simulate mutated sampling state".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-vtzj\",\"case\":\"{case_id}\",\"bit_identical_replay\":true,\"sampling_unchanged\":true,\"no_dispatch_id_needed\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-vtzj\",\"case\":\"{case_id}\",\"bit_identical_replay\":{},\"sampling_unchanged\":{},\"no_dispatch_id_needed\":{},\"decision\":\"{:?}\",\"permits\":{}}}",
+                live_rec.pure == replayed,
+                sampling_after_sim == sampling_before,
+                eng.permits().is_empty(),
+                replayed.outcome,
+                eng.permits().len()
             );
             Ok(())
         }
@@ -13550,8 +13589,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 return Err("slot_gen did not advance on recycle".into());
             }
             // Deliver predecessor's Prepared(old_ref) -> MUST reject without settling req 200!
-            let stale_rejected =
-                m.submit_prepared(old_ref) == Err(FsProtoError::StaleSlotGeneration);
+            let predecessor = m.submit_prepared(old_ref);
+            let stale_rejected = predecessor == Err(FsProtoError::StaleSlotGeneration);
             let active_unsettled = matches!(
                 m.slot(0).map(|s| s.state),
                 Some(SlotState::Pending {
@@ -13585,7 +13624,9 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 return Err("fos-9zk6 invariant mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-9zk6\",\"case\":\"{case_id}\",\"stale_prepared_rejected\":true,\"active_unsettled\":true,\"current_committed\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-9zk6\",\"case\":\"{case_id}\",\"stale_prepared_rejected\":{stale_rejected},\"active_unsettled\":{active_unsettled},\"current_committed\":{},\"predecessor\":\"{:?}\",\"lsn\":{lsn},\"reply\":{reply}}}",
+                lsn == 1 && reply == 0,
+                predecessor.unwrap_err()
             );
             Ok(())
         }
@@ -13705,7 +13746,8 @@ fn cmd_sto04(case_id: &str) -> Result<(), String> {
                 return Err("fos-az9f invariant mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-az9f\",\"case\":\"{case_id}\",\"before_cas_aborted_zero_lsn\":true,\"after_cas_committed_once\":true,\"late_mutation_refused\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-az9f\",\"case\":\"{case_id}\",\"before_cas_aborted_zero_lsn\":{zero_lsn_on_abort},\"after_cas_committed_once\":{},\"late_mutation_refused\":{late_commit_refused},\"lsn\":{lsn_b},\"applied\":{applied},\"duplicate_refused\":{dup_apply_refused}}}",
+                lsn_b == 1 && applied == 1 && abort_after_commit_refused && dup_commit_refused
             );
             Ok(())
         }
@@ -14488,7 +14530,8 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 return Err("fos-ho0r join scoping mismatch".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-ho0r\",\"case\":\"{case_id}\",\"scoped_join_count\":1,\"mutant_leaked_count\":2}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-ho0r\",\"case\":\"{case_id}\",\"scoped_join_count\":{},\"mutant_leaked_count\":{mutant},\"visible\":{}}}",
+                q.join_match_count, q.visible_count
             );
             Ok(())
         }
@@ -14563,7 +14606,16 @@ fn cmd_sta03(case_id: &str) -> Result<(), String> {
                 return Err("fos-nwc7 cost or poison-row leakage detected".into());
             }
             println!(
-                "{{\"status\":\"passed\",\"unit\":\"fos-nwc7\",\"case\":\"{case_id}\",\"costs_identical\":true,\"results_identical\":true,\"poison_hidden_ignored\":true,\"non_select_refused\":true}}"
+                "{{\"status\":\"passed\",\"unit\":\"fos-nwc7\",\"case\":\"{case_id}\",\"costs_identical\":{},\"results_identical\":{},\"poison_hidden_ignored\":{},\"non_select_refused\":{non_select_refused},\"plain_cost\":{},\"hidden_cost\":{},\"plain_sum\":{},\"hidden_sum\":{}}}",
+                qa.scanned_cost == qb.scanned_cost,
+                qa.visible_count == qb.visible_count
+                    && qa.value_sum == qb.value_sum
+                    && qa.join_match_count == qb.join_match_count,
+                qb.scanned_cost == 3,
+                qa.scanned_cost,
+                qb.scanned_cost,
+                qa.value_sum,
+                qb.value_sum
             );
             Ok(())
         }
