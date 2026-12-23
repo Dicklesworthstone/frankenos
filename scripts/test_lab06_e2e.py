@@ -631,7 +631,7 @@ class Lab06UnitTests(unittest.TestCase):
         for timed_out, serial, console in ((True, chatter + handoff, None), (True, "FOS_BOOT:loader x\r\n", None),
                                            (True, chatter, b"FOS_CONSOLE:x\n"), (False, chatter, None)):
             self.assertFalse(x86.unreached(timed_out, serial, console))
-        with tempfile.TemporaryDirectory() as scratch:
+        with mock.patch.object(lab06, "host_crowding", return_value=1.0), tempfile.TemporaryDirectory() as scratch:
             # Through the harness: a QEMU that stalls in firmware, then one that stalls after the handoff.
             # The deadline leaves a loaded host ample time to start the fake and print.
             for name, printed, pause, stalled in (("firmware", chatter, 30, True), ("handed", chatter + handoff, 30, False),
@@ -2076,7 +2076,7 @@ class Lab06UnitTests(unittest.TestCase):
         binding = console.AttemptBinding("a" * 40, "b" * 64, "c" * 64, "x86_64", "run", "watch")
         content = binding.expected_handoff + rel.PROGRAM_OUTPUT
 
-        def observe(growth, exit_tick, code, reveal):
+        def observe(growth, exit_tick, code, reveal, crowding=lambda tick: 1.0):
             # Each tick is one 100 ms wait. Only fstat of the serial descriptor
             # feeds the primary clock. Pread sees a separate console file.
             tick = 0
@@ -2089,7 +2089,7 @@ class Lab06UnitTests(unittest.TestCase):
                 if timeout is None:
                     self.assertTrue(killed)
                     return -9
-                self.assertTrue(0 < timeout <= 0.1 and tick < 1200)
+                self.assertTrue(0 < timeout <= 0.1 and tick < 3600)
                 tick += 1
                 if tick == exit_tick:
                     return code
@@ -2148,7 +2148,8 @@ class Lab06UnitTests(unittest.TestCase):
                 patch.object(console, "os", file_api),
                 patch.multiple(lab06, os=SimpleNamespace(fstat=serial_stat),
                                time=SimpleNamespace(monotonic=lambda: tick / 10),
-                               tempfile=SimpleNamespace(TemporaryFile=Serial), subprocess=proc),
+                               tempfile=SimpleNamespace(TemporaryFile=Serial), subprocess=proc,
+                               host_crowding=lambda: crowding(tick)),
             ):
                 rc, raw, stop = lab06.watch_qemu_serial(["virtual"], 120, 20, observer=observer)
                 reader.finalize({"stop": stop, "returncode": rc})
@@ -2198,6 +2199,24 @@ class Lab06UnitTests(unittest.TestCase):
                 self.assertEqual(baseline[:4], expected)
                 for reveal in (0, 1, expected[0] - 1):
                     self.assertEqual(observe(growth, at, code, reveal), baseline)
+
+        # fos-ay93u: with three threads for each processor a guest gets three times as long, also when
+        # the crowd comes later or has left again. A silent guest is still given up, and stays a hang.
+        always, later, before = (lambda tick: 3.0), (lambda tick: 3.0 if tick >= 150 else 1.0), \
+            (lambda tick: 3.0 if tick < 150 else 1.0)
+        for crowding in (always, later, before):
+            for growth, at, code, expected in (
+                ((), 599, 0, (599, 0, None, "exit")),
+                ((), None, 0, (600, None, "quiet", "deadline")),
+                ((599,), None, 0, (1199, None, "quiet", "deadline")),
+                (tuple(range(500, 3600, 500)), 3599, 0, (3599, 0, None, "exit")),
+                (tuple(range(500, 3600, 500)), None, 0, (3600, None, "cap", "deadline")),
+            ):
+                with self.subTest(growth=growth, at=at):
+                    self.assertEqual(observe(growth, at, code, None, crowding)[:4], expected)
+        with patch.object(lab06, "os", SimpleNamespace(getloadavg=lambda: (load, 0, 0), cpu_count=lambda: 4)):
+            for load, crowded in ((0.0, 1.0), (4.0, 1.0), (12.0, 3.0)):
+                self.assertEqual(lab06.host_crowding(), crowded)
 
     def test_rel01_reader_on_real_files_is_bounded_and_disposable(self) -> None:
         """fos-55nt7. Exercise the live pipe and host reader without credit for a guest."""
@@ -2378,7 +2397,7 @@ class Lab06UnitTests(unittest.TestCase):
         self.assertEqual(lab06.capture_qemu_serial([*child, burst], 10),
                          (7, bytes(range(256)) * 8192))
         partial = b"FOS_BOOT:loader arch=x86_64 attempt=observe ok\r\n"
-        stall = f"import os, time\nos.write(1, {partial!r})\ntime.sleep(60)\n"
+        stall = f"import os, time\nos.write(1, {partial!r})\ntime.sleep(600)\n"
         self.assertEqual(lab06.capture_qemu_serial([*child, stall], 2), (None, partial))
         good = {}
         for arch in ("x86_64", "aarch64"):

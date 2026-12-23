@@ -417,6 +417,11 @@ def judge_serial(arch: str, attempt: str, raw: bytes, *, timed_out: bool,
                 stall_observed=stall_observed)
 
 
+def host_crowding() -> float:
+    """How many threads wait for each processor of this host, at least 1. A guest is slower by about as much."""
+    return max(1.0, os.getloadavg()[0] / (os.cpu_count() or 1))
+
+
 def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None, bytes]:
     """Return the child status (None on deadline) and the exact serial stream."""
     rc, raw, _ = watch_qemu_serial(argv, timeout_sec, None)
@@ -426,9 +431,11 @@ def capture_qemu_serial(argv: list[str], timeout_sec: float) -> tuple[int | None
 def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                       still=None, *, observer=None) -> tuple[int | None, bytes, str | None]:
     """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
-    quiet_sec. Under TCG a loaded host slows a guest without silencing it, while a hung guest falls
-    silent, so only silence or the absolute cap ends a run early. Return the child status (None on
-    either limit), the exact serial stream and the limit that ended it: "quiet", "cap" or None.
+    quiet_sec. Return the child status (None on either limit), the exact serial stream and the limit
+    that ended it: "quiet", "cap" or None.
+    Both limits are for a host with a processor for every thread. On a crowded one the firmware alone
+    can stay silent for longer (fos-ay93u), so they grow with the most crowding seen during the run.
+    That only delays giving up: a guest that prints too little still fails.
     `still` (fos-w6o81, fos-se9p4) receives the serial file descriptor before launch so it can
     inspect the serial stream synchronously when a guest disk request arrives.
     A REL.01 observer can copy the existing clock state to a nonblocking pipe.
@@ -444,15 +451,16 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
         rc = stop = None
         try:
             start = last = time.monotonic()
-            seen = 0
+            seen, crowding = 0, 1.0
             while True:
                 now = time.monotonic()
                 size = os.fstat(serial.fileno()).st_size
                 if size != seen:
                     seen, last = size, now
-                stop, limit = "cap", start + cap_sec
-                if quiet_sec is not None and last + quiet_sec < limit:
-                    stop, limit = "quiet", last + quiet_sec
+                crowding = max(crowding, host_crowding())
+                stop, limit = "cap", start + cap_sec * crowding
+                if quiet_sec is not None and last + quiet_sec * crowding < limit:
+                    stop, limit = "quiet", last + quiet_sec * crowding
                 if observer is not None:
                     observer.publish(start, now, last, limit, stop, size)
                 if now >= limit:

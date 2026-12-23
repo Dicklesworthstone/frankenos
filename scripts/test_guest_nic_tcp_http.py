@@ -350,7 +350,7 @@ def run_slirp_boot(
         "-drive", f"if=virtio,format=raw,file={img_path}",
     ]
     t0 = time.monotonic()
-    rc, raw_out = lab06.capture_qemu_serial(argv, timeout_s)
+    rc, raw_out, _ = lab06.watch_qemu_serial(argv, max(120.0, timeout_s), timeout_s)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     judged = lab06.parse_and_judge_markers(clean_out, arch, attempt, frame_profile=False)
@@ -379,7 +379,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Live QEMU SLIRP virtio-net TCP/HTTP E2E test.")
     parser.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--efi", type=Path, default=None)
-    parser.add_argument("--timeout", type=float, default=45.0)
+    parser.add_argument("--timeout", type=float, default=45.0,
+                        help="Longest a guest's serial output may stay silent, in seconds; 120 s caps each boot")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
