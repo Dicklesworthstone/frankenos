@@ -15,7 +15,7 @@ Joins every linked FRM.16 unit row (`fos-3ujm`, `fos-c288`) under `fos-odegf`:
    - Verifies independent unmapped guard stacks (`guard=unmapped`, `guards=2`,
      `stack_mapped=1`) and clean isolated userspace context retirement (`user=1`,
      `isolated=1`, `table=1`, `retired=1`, `idle=1`) across fresh-attempt repeats with
-     ephemeral ESP teardown.
+     independently constructed ESP images retained beside the evidence.
 3. Live-captured negative controls & subprocess exit-2 check:
    - Unretired user context (`retired=0`), missing guard stack (`guards=1`), non-idle
      terminal scheduler (`idle=0`), and missing-EFI subprocess exit 2 (`did_not_run`).
@@ -34,12 +34,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -54,9 +57,28 @@ DEFAULT_ARM_EFI = ROOT / "target" / "aarch64-unknown-uefi" / "release" / "fos-bo
 X86_CPU_ARGS = "qemu64,+smep,+smap,+x2apic,+rdrand"
 ARM_CPU_ARGS = "max"
 
+PIVOT_TESTS = (
+    "fos_3ujm_interrupt_stack_pivot_at_every_ownership_change",
+    "fos_3ujm_retirement_fences_new_pins_and_preserves_failed_return",
+    "fos_3ujm_only_the_owner_can_activate_a_stack",
+    "fos_3ujm_partial_holds_cannot_be_recorded_twice",
+    "fos_3ujm_nested_faults_preserve_other_owners_and_deferred_stops",
+)
+UNWIND_TESTS = (
+    "fos_c288_user_unwind_stops_at_protected_boundary_and_rejects_corrupt_tables",
+)
+LAB_TESTS = (
+    "fos_3ujm_component_retirement_across_two_lab_cpus",
+    "fos_3ujm_restricted_crossings_refuse_wrong_returns",
+    "fos_3ujm_translation_and_fault_receipts_are_bound_to_actual_state",
+)
+COMPONENT_CASES = ("clean", "entry", "body", "pivot", "core", "return", "guard", "private", "foreign")
+COMPONENT_PREFIX = "FOS_COMPONENT:"
+
 ALL_CASES: tuple[str, ...] = (
     "fos-3ujm-sim-pivot-interruption-and-retired-stack-guard",
     "fos-c288-sim-user-unwind-protected-boundary-and-corrupt-table",
+    "fos-3ujm-lab-two-cpu-retirement-and-restricted-crossings",
     "fos-yo9a-static-zero-kernel-unwind-dependency",
     "fos-yo9a-x86-live-guard-stacks-and-user-retirement",
     "fos-yo9a-aarch64-live-guard-stacks-and-user-retirement",
@@ -65,6 +87,8 @@ ALL_CASES: tuple[str, ...] = (
     "fos-yo9a-neg-unretired-user-context-detected",
     "fos-yo9a-neg-missing-guard-stack-detected",
     "fos-yo9a-neg-non-idle-scheduler-detected",
+    "fos-3ujm-neg-x86-component-controls",
+    "fos-3ujm-neg-aarch64-component-controls",
     "fos-yo9a-neg-missing-efi-did-not-run",
 )
 
@@ -94,37 +118,130 @@ def safe_scratch_base() -> Path:
 
 
 def current_git_tree() -> str:
-    tree = frm02.current_git_tree()
+    tree = frm02.current_git_tree(
+        "scripts/test_frm16_e2e.py", "crates/lab/fos-refine", "crates/lab/fos-lab", "crates/nucleus"
+    )
     return tree if tree else "unbound"
+
+
+def judge_tests(output: str, expected: tuple[str, ...], rc: int) -> tuple[str, str]:
+    """Require one complete libtest run matching the frozen set of test names."""
+    if rc != 0:
+        return "fail", f"test_process_exit_{rc}"
+    if not expected or len(set(expected)) != len(expected):
+        return "fail", "invalid_expected_tests"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines or "running 0 tests" in lines:
+        return "did_not_run", "zero_tests"
+    count = len(expected)
+    if lines[0] != f"running {count} test" + ("s" if count != 1 else ""):
+        return "fail", "wrong_test_count"
+    observed = Counter(lines[1:-1])
+    for name in expected:
+        if observed[f"test {name} ... ok"] != 1:
+            return "fail", f"missing_or_duplicate_success:{name}"
+    if len(lines) != count + 2:
+        return "fail", "foreign_test_output"
+    summary = (
+        rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
+        r"\d+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s"
+    )
+    if not re.fullmatch(summary, lines[-1]):
+        return "fail", "invalid_test_summary"
+    return "pass", f"passed={count}"
+
+
+def execute_tests(binary: Path | None, names: tuple[str, ...], timeout: int) -> tuple[str, str, str | None]:
+    if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
+        return "did_not_run", "missing_test_binary", None
+    try:
+        digest = sha256_bytes(binary.read_bytes())
+        proc = subprocess.run(
+            [str(binary.resolve()), *names, "--exact", "--test-threads=1", "--color=never"],
+            cwd=ROOT,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if digest != sha256_bytes(binary.read_bytes()):
+            return "fail", "test_binary_changed", digest
+    except subprocess.TimeoutExpired:
+        return "did_not_run", "test_timeout", None
+    except OSError:
+        return "did_not_run", "test_binary_unavailable", None
+    status, why = judge_tests(proc.stdout.decode("utf-8", errors="replace"), names, proc.returncode)
+    return status, why, digest
+
+
+def judge_dependencies(manifest: str, lockfile: str) -> bool:
+    """Catch renamed packages and target-specific dependencies as well as transitive edges."""
+    forbidden = {"gimli", "unwinding", "unwind", "backtrace", "fos-frame-unwind"}
+    try:
+        cargo = tomllib.loads(manifest)
+        packages = tomllib.loads(lockfile)["package"]
+        if cargo["package"]["name"] != "fos-boot" or not packages:
+            return False
+        names = {pkg["name"] for pkg in packages}
+        if "fos-boot" not in names or names & forbidden:
+            return False
+        for table in (cargo, *cargo.get("target", {}).values()):
+            for key in ("dependencies", "build-dependencies", "dev-dependencies"):
+                for alias, dep in table.get(key, {}).items():
+                    package = dep.get("package", alias) if isinstance(dep, dict) else alias
+                    if alias in forbidden or package in forbidden:
+                        return False
+    except (KeyError, TypeError, AttributeError, tomllib.TOMLDecodeError):
+        return False
+    return True
+
+
+def component_lines(arch: str, attempt: str) -> list[str]:
+    """Independent answer for a word saved on stack, a callback and a private arena read."""
+    mask = (1 << 64) - 1
+    nonce = 1
+    for byte in attempt.encode("ascii"):
+        nonce = (((nonce << 5) & mask) | (nonce >> 59)) ^ byte
+    lines = []
+    for generation, case in enumerate(COMPONENT_CASES, 1):
+        word = nonce ^ generation
+        rotated = ((word << 7) & mask) | (word >> 57)
+        resume = case in ("clean", "foreign")
+        result = ((word - 1 - rotated) & mask) ^ rotated if resume else 0
+        callback = resume or case in ("core", "return")
+        banks = 2 if case == "foreign" else 1
+        lines.append(
+            f"FOS_COMPONENT:pivot arch={arch} attempt={attempt} generation={generation} case={case} "
+            f"callbacks={int(callback)} resumes={int(resume)} deferred={int(case == 'core')} "
+            f"releases={banks * 2} scrubs={banks} result={result:016x} ok"
+        )
+    return lines
 
 
 def parse_stage_kv(serial: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
     prefix = f"FOS_BOOT:{stage} "
-    for raw in serial.splitlines():
-        line = raw.strip()
-        if not line.startswith(prefix):
-            continue
-        tokens = line[len(prefix) :].split()
-        kv: dict[str, str] = {}
-        ok_tail = False
-        for tok in tokens:
-            if tok == "ok":
-                ok_tail = True
-            elif "=" in tok:
-                k, v = tok.split("=", 1)
-                kv[k] = v
-        if kv.get("arch") == arch and kv.get("attempt") == attempt:
-            kv["_ok"] = "1" if ok_tail else "0"
-            return kv
-    return None
+    lines = [line for line in serial.splitlines() if line.startswith(prefix)]
+    if len(lines) != 1:
+        return None
+    tokens = lines[0][len(prefix):].split(" ")
+    if tokens[-1] != "ok":
+        return None
+    kv: dict[str, str] = {}
+    for token in tokens[:-1]:
+        k, sep, v = token.partition("=")
+        if not k or not sep or not v or k in kv:
+            return None
+        kv[k] = v
+    if kv.get("arch") != arch or kv.get("attempt") != attempt:
+        return None
+    return kv
 
 
 def judge_native_context_markers(serial: str, arch: str, attempt: str) -> tuple[bool, str]:
     mmu = parse_stage_kv(serial, "mmu", arch, attempt)
     ready = parse_stage_kv(serial, "ready", arch, attempt)
-    if mmu is None or mmu.get("_ok") != "1":
+    if mmu is None:
         return False, f"missing/failed FOS_BOOT:mmu for {arch}"
-    if ready is None or ready.get("_ok") != "1":
+    if ready is None:
         return False, f"missing/failed FOS_BOOT:ready for {arch}"
     checks = [
         (mmu.get("guard") == "unmapped", f"guard!=unmapped: {mmu.get('guard')}"),
@@ -140,7 +257,44 @@ def judge_native_context_markers(serial: str, arch: str, attempt: str) -> tuple[
     for ok, msg in checks:
         if not ok:
             return False, msg
+    samples = [line for line in serial.splitlines() if line.startswith(COMPONENT_PREFIX)]
+    expected = component_lines(arch, attempt)
+    if len(samples) != len(expected):
+        return False, "component_count"
+    for index, line in enumerate(samples):
+        if line != expected[index]:
+            return False, f"component_{COMPONENT_CASES[index]}"
     return True, "ok"
+
+
+def check_component_controls(serial: str, arch: str, attempt: str) -> tuple[bool, str]:
+    """Mutate one field or boundary at a time in a passing live capture."""
+    if not judge_native_context_markers(serial, arch, attempt)[0]:
+        return False, "invalid_baseline"
+    rows = [line for line in serial.splitlines() if line.startswith(COMPONENT_PREFIX)]
+    controls = [
+        ("missing", serial.replace(rows[0], ""), "component_count"),
+        ("duplicate", serial + "\n" + rows[0], "component_count"),
+        ("wrong_order", serial.replace(rows[0], rows[-1]), "component_clean"),
+        ("conflicting_fields", serial.replace(rows[0], rows[0] + " resumes=0"), "component_clean"),
+    ]
+    for index, row in enumerate(rows):
+        reason = f"component_{COMPONENT_CASES[index]}"
+        for field, token in enumerate(row.split()[1:-1], 1):
+            key, _, value = token.partition("=")
+            if key in ("attempt", "arch", "case"):
+                new = value + "X"
+            elif key == "result":
+                new = f"{int(value, 16) ^ 1:016x}"
+            else:
+                new = str(int(value) ^ 1)
+            changed = row.split()
+            changed[field] = f"{key}={new}"
+            controls.append((f"{index}_{key}", serial.replace(row, " ".join(changed)), reason))
+    for name, mutated, expected in controls:
+        if mutated == serial or judge_native_context_markers(mutated, arch, attempt) != (False, expected):
+            return False, f"undetected_or_wrong_divergence:{name}"
+    return True, f"caught={len(controls)}"
 
 
 def run_live_boot(
@@ -153,14 +307,15 @@ def run_live_boot(
     attempt: str,
     work_dir: Path,
     timeout: int,
-) -> tuple[bool, str, str]:
+) -> tuple[str, str, str]:
     efi_name = b"BOOTX64 EFI" if arch == "x86_64" else b"BOOTAA64EFI"
     machine = "q35" if arch == "x86_64" else "virt"
     cpu_arg = X86_CPU_ARGS if arch == "x86_64" else ARM_CPU_ARGS
     cfg_bytes = f"attempt={attempt}\nprobe_boot_info=1\n".encode("utf-8")
-    with tempfile.TemporaryDirectory(prefix=f"{case_id}-", dir=str(work_dir)) as ephem_td:
+    case_dir = Path(tempfile.mkdtemp(prefix=f"{case_id}-", dir=str(work_dir)))
+    try:
         img = frm02.build_fat16_esp_image(
-            Path(ephem_td) / f"{case_id}.img",
+            case_dir / f"{case_id}.img",
             efi_bytes,
             efi_name,
             cfg_bytes,
@@ -177,12 +332,19 @@ def run_live_boot(
             [],
             attempt,
             timeout_s=float(timeout),
+            cap_s=max(120.0, float(timeout)),
         )
-    serial = "\n".join(res["marker_lines"])
+    except (OSError, subprocess.TimeoutExpired):
+        return "did_not_run", "qemu_or_fixture_unavailable", ""
+    if res["timed_out"]:
+        return "did_not_run", "qemu_timeout", ""
+    if res["returncode"] != 0:
+        return "fail", f"qemu_exit_{res['returncode']}", ""
+    if res["judged"]["verdict"] != "passed":
+        return "fail", "boot_contract:" + str(res["judged"]["error_code"]), ""
+    serial = "\n".join([*res["marker_lines"], *res.get("component_lines", [])])
     ok, reason = judge_native_context_markers(serial, arch, attempt)
-    if not ok:
-        return False, f"rc={res['returncode']}: {reason}", serial
-    return True, "ok", serial
+    return ("pass" if ok else "fail"), reason, serial
 
 
 def emit_event(
@@ -224,9 +386,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FRM.16 component retirement & user unwind E2E verifier")
     parser.add_argument("--x86-efi", type=Path, default=DEFAULT_X86_EFI)
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
+    parser.add_argument("--test-bin", type=Path, help="Compiled fos-frame-api frm16_unwind tests")
+    parser.add_argument("--refine-bin", type=Path, help="Compiled fos-refine refine tests")
     parser.add_argument("--timeout", type=int, default=30)
-    parser.add_argument("--keep-scratch", action="store_true")
+    parser.add_argument("--keep-scratch", action="store_true", help="Retain the scratch path in the summary")
     args = parser.parse_args(argv)
+    if args.timeout < 1:
+        parser.error("timeout must be positive")
 
     run_id = f"frm16-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
@@ -271,8 +437,6 @@ def main(argv: list[str] | None = None) -> int:
             "exit_code": 2,
         }
         print(json.dumps(summary, sort_keys=True))
-        if not args.keep_scratch:
-            shutil.rmtree(work_dir, ignore_errors=True)
         return 2
 
     x86_efi_bytes = args.x86_efi.read_bytes()
@@ -286,73 +450,27 @@ def main(argv: list[str] | None = None) -> int:
     arm_wire = frm01.encode_boot_info(arm_info)
     frm01.decode_and_validate_boot_info(arm_wire)
 
-    # 1. Static/Simulated contracts
-    unwind_rs = (ROOT / "crates/frame/fos-frame-api/src/unwind.rs").read_text(encoding="utf-8")
-    tests_rs = (ROOT / "crates/frame/fos-frame-api/tests/frm16_unwind.rs").read_text(encoding="utf-8")
-
-    step += 1
-    p_ok = all(
-        s in unwind_rs
-        for s in (
-            "pub struct ComponentStackPool",
-            "pub struct ComponentPivot",
-            "pub struct CoreHoldLedger",
-            "RetiredStackCannotReturn",
-            "StackStillReferenced",
+    # 1. An executable result is required for each unit and lab test.
+    for case, binary, names, embedding, target in (
+        (ALL_CASES[0], args.test_bin, PIVOT_TESTS, "Unit", "frm16_unwind"),
+        (ALL_CASES[1], args.test_bin, UNWIND_TESTS, "Unit", "frm16_unwind"),
+        (ALL_CASES[2], args.refine_bin, LAB_TESTS, "Simulated", "refine"),
+    ):
+        step += 1
+        start = time.monotonic()
+        status, reason, digest = execute_tests(binary, names, args.timeout)
+        emit_event(
+            events, run_id=run_id, attempt=f"{run_id}-test-{step}", case_id=case, step=step,
+            embedding=embedding, isa="host", expected=f"passed={len(names)}", observed=reason,
+            status=status, reason=reason, elapsed_ms=int((time.monotonic() - start) * 1000),
+            first_divergence=None if status == "pass" else reason,
         )
-    ) and "fn fos_3ujm_interrupt_stack_pivot_at_every_ownership_change" in tests_rs
-    emit_event(
-        events,
-        run_id=run_id,
-        attempt=f"{run_id}-sim",
-        case_id="fos-3ujm-sim-pivot-interruption-and-retired-stack-guard",
-        step=step,
-        embedding="Simulated",
-        isa="host-sim",
-        expected="pass",
-        observed="pass" if p_ok else "fail",
-        status="pass" if p_ok else "fail",
-        reason="ComponentPivot + ComponentStackPool + CoreHoldLedger verified"
-        if p_ok
-        else "missing fos-3ujm symbols",
-        elapsed_ms=0,
-        first_divergence=None if p_ok else "missing_3ujm",
-    )
-
-    step += 1
-    u_ok = all(
-        s in unwind_rs
-        for s in (
-            "pub struct UserUnwindTable",
-            "pub struct UserUnwinder",
-            "StoppedAtProtectedBoundary",
-            "AbortedDoublePanic",
-            "PrivilegedUnwindForbidden",
-        )
-    ) and "fn fos_c288_user_unwind_stops_at_protected_boundary_and_rejects_corrupt_tables" in tests_rs
-    emit_event(
-        events,
-        run_id=run_id,
-        attempt=f"{run_id}-sim",
-        case_id="fos-c288-sim-user-unwind-protected-boundary-and-corrupt-table",
-        step=step,
-        embedding="Simulated",
-        isa="host-sim",
-        expected="pass",
-        observed="pass" if u_ok else "fail",
-        status="pass" if u_ok else "fail",
-        reason="UserUnwindTable + UserUnwinder protected boundary & corrupt refusal verified"
-        if u_ok
-        else "missing fos-c288 symbols",
-        elapsed_ms=0,
-        first_divergence=None if u_ok else "missing_c288",
-    )
+        events[-1].update(target=target, names=names, binary_sha256=digest)
 
     step += 1
     boot_toml = (ROOT / "crates/frame/fos-boot/Cargo.toml").read_text(encoding="utf-8")
     boot_lock = (ROOT / "crates/frame/fos-boot/Cargo.lock").read_text(encoding="utf-8")
-    forbidden_unwind_crates = ('name = "gimli"', 'name = "unwinding"', 'name = "unwind"', 'name = "backtrace"')
-    dep_ok = all(tok not in boot_toml and tok not in boot_lock for tok in forbidden_unwind_crates)
+    dep_ok = judge_dependencies(boot_toml, boot_lock)
     emit_event(
         events,
         run_id=run_id,
@@ -383,10 +501,10 @@ def main(argv: list[str] | None = None) -> int:
         step += 1
         attempt = f"frm16-{arch[:3]}-s{step}-{run_id}"
         t0 = time.monotonic()
-        ok, reason, serial = run_live_boot(
+        status, reason, serial = run_live_boot(
             arch, efi_b, wire, fw, qbin, case_id, attempt, work_dir, args.timeout
         )
-        if ok and arch not in captured:
+        if status == "pass" and arch not in captured:
             captured[arch] = (attempt, serial)
         emit_event(
             events,
@@ -396,12 +514,20 @@ def main(argv: list[str] | None = None) -> int:
             step=step,
             embedding="Native",
             isa=arch,
-            expected="guards_2_stack_mapped_1_user_1_retired_1_idle_1",
-            observed="pass" if ok else reason,
-            status="pass" if ok else "fail",
+            expected="9_component_observations_guards_2_stack_mapped_1_user_1_retired_1_idle_1",
+            observed="pass" if status == "pass" else reason,
+            status=status,
             reason=reason,
             elapsed_ms=int((time.monotonic() - t0) * 1000),
-            first_divergence=None if ok else reason,
+            first_divergence=None if status == "pass" else reason,
+        )
+        # Persist only exactly validated, non-address-bearing component observations.
+        events[-1].update(
+            efi_sha256=sha256_bytes(efi_b),
+            boot_info_sha256=sha256_bytes(wire),
+            fixture_sha256=sha256_bytes(serial.encode()) if serial else None,
+            component_rows=[line for line in serial.splitlines() if line.startswith(COMPONENT_PREFIX)]
+            if status == "pass" else [],
         )
 
     # 3. Live-captured negative controls
@@ -415,27 +541,30 @@ def main(argv: list[str] | None = None) -> int:
                 attempt=f"neg-s{step}",
                 case_id=case_id,
                 step=step,
-                embedding="Native",
+                embedding="Static",
                 isa=arch,
                 expected=f"refused:{expect_substr}",
                 observed="missing_capture",
-                status="fail",
+                status="did_not_run",
                 reason="missing live capture",
                 elapsed_ms=0,
                 first_divergence="missing_capture",
             )
             return
         att, serial = captured[arch]
-        mutated = serial.replace(old, new, 1)
+        mutated = "\n".join(
+            line.replace(old, new, 1) if line.startswith("FOS_BOOT:ready ") else line
+            for line in serial.splitlines()
+        )
         ok, reason = judge_native_context_markers(mutated, arch, att)
-        caught = (not ok) and (expect_substr in reason)
+        caught = mutated != serial and (not ok) and (expect_substr in reason)
         emit_event(
             events,
             run_id=run_id,
-            attempt=f"{att}-neg",
+            attempt=f"{att}-neg-{step}",
             case_id=case_id,
             step=step,
-            embedding="Native",
+            embedding="Static",
             isa=arch,
             expected=f"refused:{expect_substr}",
             observed=f"refused:{reason}" if not ok else "unexpected_accept",
@@ -448,6 +577,23 @@ def main(argv: list[str] | None = None) -> int:
     run_neg("fos-yo9a-neg-unretired-user-context-detected", "x86_64", "retired=1", "retired=0", "retired!=1")
     run_neg("fos-yo9a-neg-missing-guard-stack-detected", "aarch64", "guards=2", "guards=1", "guards!=2")
     run_neg("fos-yo9a-neg-non-idle-scheduler-detected", "x86_64", "idle=1", "idle=0", "idle!=1")
+
+    for arch, name in (("x86_64", "x86"), ("aarch64", "aarch64")):
+        step += 1
+        start = time.monotonic()
+        if arch in captured:
+            att, serial = captured[arch]
+            caught, reason = check_component_controls(serial, arch, att)
+            status = "pass" if caught else "fail"
+        else:
+            att, reason, status = run_id, "missing_capture", "did_not_run"
+        emit_event(
+            events, run_id=run_id, attempt=f"{att}-neg-{step}",
+            case_id=f"fos-3ujm-neg-{name}-component-controls", step=step, embedding="Static",
+            isa=arch, expected="every live mutation caught at its own step", observed=reason,
+            status=status, reason=reason, elapsed_ms=int((time.monotonic() - start) * 1000),
+            first_divergence=None if status == "pass" else reason,
+        )
 
     step += 1
     t_noefi = time.monotonic()
@@ -478,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
         and noefi_json.get("passed") == 0
         and noefi_json.get("unrun") == len(ALL_CASES)
         and noefi_json.get("exit_code") == 2
+        and any("missing x86_64 EFI" in item for item in noefi_json.get("missing", ()))
+        and any("missing aarch64 EFI" in item for item in noefi_json.get("missing", ()))
     )
     emit_event(
         events,
@@ -504,44 +652,131 @@ def main(argv: list[str] | None = None) -> int:
     dup_cases = sorted(cid for cid, cnt in seen.items() if cnt != 1)
 
     passed = sum(1 for e in events if e["status"] == "pass")
-    failed = sum(1 for e in events if e["status"] != "pass")
+    failed = sum(1 for e in events if e["status"] not in {"pass", "did_not_run"})
+    unrun = sum(1 for e in events if e["status"] == "did_not_run") + len(missing_cases)
     if missing_cases or foreign_cases or dup_cases:
         failed += 1
 
-    with events_path.open("w", encoding="utf-8") as fh:
+    with events_path.open("x", encoding="utf-8") as fh:
         for ev in events:
+            ev["tree"] = tree
             line = json.dumps(ev, sort_keys=True)
             assert canary not in line, "canary leaked into event log"
             fh.write(line + "\n")
 
     replay_cmd = (
-        f"python3 -IB scripts/test_frm16_e2e.py --x86-efi {args.x86_efi} "
-        f"--arm-efi {args.arm_efi} --timeout {args.timeout}"
+        "python3 -IB scripts/test_frm16_e2e.py --x86-efi \"$X86_EFI\" "
+        "--arm-efi \"$ARM_EFI\" --test-bin \"$FRAME_TEST_BIN\" --refine-bin \"$REFINE_TEST_BIN\" "
+        f"--timeout {args.timeout}"
     )
     assert canary not in replay_cmd
 
-    overall_rc = 0 if failed == 0 and passed == len(ALL_CASES) else 1
+    overall_rc = 1 if failed else 2 if unrun or passed != len(ALL_CASES) else 0
     summary = {
         "schema": "fos.frm16.e2e.summary.v1",
         "run_id": run_id,
         "tree": tree,
+        "status": ("passed", "failed", "did_not_run")[overall_rc],
         "x86_efi_sha256": x86_sha,
         "arm_efi_sha256": arm_sha,
         "expected": len(ALL_CASES),
         "passed": passed,
         "failed": failed,
-        "unrun": len(missing_cases),
+        "unrun": unrun,
         "missing_cases": missing_cases,
         "foreign_cases": foreign_cases,
         "duplicate_cases": dup_cases,
-        "qualifies_frm16_sim_and_qemu_context_retirement": overall_rc == 0,
+        "qualifies_frm16_sim_and_qemu_context_retirement": overall_rc == 0 and tree != "unbound",
         "qualifies_cet_pac_hardware_and_standalone_unwind_crate": False,
         "events_path": str(events_path),
         "replay_cmd": replay_cmd,
         "exit_code": overall_rc,
     }
+    if args.keep_scratch:
+        summary["scratch_path"] = str(work_dir)
     print(json.dumps(summary, sort_keys=True))
     return overall_rc
+
+
+class Frm16Controls(unittest.TestCase):
+    """Judge regressions. Synthetic input here never supplies a live row."""
+
+    def test_component_cuts_and_two_legacy_markers_are_each_required(self):
+        for arch in ("x86_64", "aarch64"):
+            mmu = f"FOS_BOOT:mmu arch={arch} attempt=a guard=unmapped stack_mapped=1 ok"
+            ready = (
+                f"FOS_BOOT:ready arch={arch} attempt=a guards=2 user=1 isolated=1 "
+                "table=1 exited=1 retired=1 idle=1 ok"
+            )
+            # A one-byte attempt gives nonce 65. The clean and suspended
+            # callers save 64 and 72 respectively, and rotate to 8192 and 9216.
+            facts = (
+                ("clean", 1, 1, 0, 2, 1, 0xffffffffffffc03f),
+                ("entry", 0, 0, 0, 2, 1, 0),
+                ("body", 0, 0, 0, 2, 1, 0),
+                ("pivot", 0, 0, 0, 2, 1, 0),
+                ("core", 1, 0, 1, 2, 1, 0),
+                ("return", 1, 0, 0, 2, 1, 0),
+                ("guard", 0, 0, 0, 2, 1, 0),
+                ("private", 0, 0, 0, 2, 1, 0),
+                ("foreign", 1, 1, 0, 4, 2, 0xfffffffffffff847),
+            )
+            components = [
+                f"FOS_COMPONENT:pivot arch={arch} attempt=a generation={n} case={case} "
+                f"callbacks={calls} resumes={resumes} deferred={deferred} releases={released} "
+                f"scrubs={scrubbed} result={answer:016x} ok"
+                for n, (case, calls, resumes, deferred, released, scrubbed, answer) in enumerate(facts, 1)
+            ]
+            serial = "\n".join([mmu, *components, ready])
+            self.assertEqual(judge_native_context_markers(serial, arch, "a"), (True, "ok"))
+            self.assertEqual(check_component_controls(serial, arch, "a"), (True, "caught=94"))
+            for invalid in (
+                mmu + "\n" + ready,
+                serial + "\n" + ready,
+                serial + "\n" + mmu,
+                serial.replace("retired=1", "retired=0 retired=1"),
+                serial.replace("retired=1", "retired=0"),
+                serial.replace("guards=2", "guards=1"),
+                serial.replace("idle=1", "idle=0"),
+                serial.replace("guard=unmapped", "guard=mapped"),
+                serial.replace("retired=1 idle=1 ok", "retired=1 idle=1 ok fail"),
+            ):
+                self.assertFalse(judge_native_context_markers(invalid, arch, "a")[0])
+
+    def test_duplicate_missing_foreign_ignored_and_zero_libtest_receipts(self):
+        names = ("first", "second")
+        output = (
+            "running 2 tests\ntest first ... ok\ntest second ... ok\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.01s\n"
+        )
+        self.assertEqual(judge_tests(output, names, 0), ("pass", "passed=2"))
+        for invalid in (
+            output.replace("first", "second"),
+            output.replace("second", "foreign"),
+            output.replace("test second ... ok\n", ""),
+            output.replace("0 ignored", "1 ignored"),
+            output.replace("first ... ok", "first ... FAILED"),
+            output.replace("2 passed", "1 passed"),
+            output + output,
+            output.split("test result:")[0],
+        ):
+            self.assertEqual(judge_tests(invalid, names, 0)[0], "fail")
+        self.assertEqual(judge_tests(output, names, 1)[0], "fail")
+        self.assertEqual(judge_tests("running 0 tests\n", names, 0)[0], "did_not_run")
+        self.assertEqual(execute_tests(None, names, 1)[0], "did_not_run")
+
+    def test_manifest_rename_target_and_transitive_unwinder_are_rejected(self):
+        manifest = '[package]\nname = "fos-boot"\n'
+        lock = '[[package]]\nname = "fos-boot"\n'
+        self.assertTrue(judge_dependencies(manifest, lock))
+        for wrong in (
+            '[dependencies]\ngimli = "1"',
+            '[target.aarch64.dependencies]\ng = {package="fos-frame-unwind"}',
+            '[build-dependencies]\nbacktrace = "1"',
+        ):
+            self.assertFalse(judge_dependencies(manifest + wrong, lock))
+        self.assertFalse(judge_dependencies(manifest, lock + '[[package]]\nname="unwinding"'))
+        self.assertFalse(judge_dependencies(manifest, ""))
 
 
 if __name__ == "__main__":
