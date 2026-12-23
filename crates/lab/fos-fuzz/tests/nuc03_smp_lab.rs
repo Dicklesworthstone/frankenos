@@ -2,7 +2,7 @@
 //! the guest (`fos-gmu0o.3.2`) and the full per-CPU scheduler (`fos-8jmrg`).
 #![forbid(unsafe_code)]
 
-use fos_fuzz::nuc03::{Oracle, Outcome, Plant, Tally, churn, flood, hold};
+use fos_fuzz::nuc03::{Kind, Oracle, Outcome, Plant, Slip, Tally, churn, flood, hold, race};
 use fos_fuzz::nuc03_smp::{
     DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
     run_nuc03_smp_lab_campaign,
@@ -53,6 +53,9 @@ fn fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults() {
     }
 }
 
+/// The scheduler with one owner and the one that every CPU shares. Both follow the same rules.
+const KINDS: [Kind; 2] = [Kind::Whole, Kind::Shared];
+
 /// Run a campaign with every rule on. The first broken one stops it and names the seed.
 fn sound(name: &str, seeds: u64, campaign: impl Fn(u64) -> Result<Outcome, String>) -> Tally {
     let mut total = Tally::default();
@@ -67,65 +70,156 @@ fn sound(name: &str, seeds: u64, campaign: impl Fn(u64) -> Result<Outcome, Strin
 
 #[test]
 fn fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets() {
-    let mut total = sound("churn", 96, |seed| churn(seed, Plant::None, None));
-    total.add(&sound("flood", 8, |seed| flood(seed, false, None)));
-    for class in [
-        "switch",
-        "continue",
-        "idle",
-        "yield",
-        "steal",
-        "sweep",
-        "streak break",
-        "wake to the pinned CPU",
-        "wake to an idle last CPU",
-        "wake over lower work on the last CPU",
-        "wake to an idle cache sibling",
-        "wake to an idle CPU of the home node",
-        "wake to a busy last CPU",
-        "wake refused by a full inbox",
-        "wake without a budget",
-        "wake of a thread that is not asleep",
-        "repeated wake before the first arrived",
-        "budget spent: throttle",
-        "budget spent: cancel",
-        "budget spent: fail",
-        "refill of a throttled thread",
-    ] {
-        let seen = total.counts.get(class).copied().unwrap_or(0);
-        assert_ne!(seen, 0, "no seed reached {class:?}");
+    for kind in KINDS {
+        let name = |campaign| format!("{campaign} of {kind:?}");
+        let mut total = sound(&name("churn"), 96, |seed| {
+            churn(kind, seed, Plant::None, None)
+        });
+        total.add(&sound(&name("flood"), 8, |seed| {
+            flood(kind, seed, false, None)
+        }));
+        let own: &[&str] = match kind {
+            Kind::Whole => &["repeated wake before the first arrived"],
+            Kind::Shared => &[
+                "spawn refused by a full inbox",
+                "request refused by a full inbox",
+                "request for a thread that a CPU has",
+                "request that a thief takes along",
+                "new turn for the same thread",
+            ],
+        };
+        let common = [
+            "switch",
+            "continue",
+            "idle",
+            "yield",
+            "steal",
+            "sweep",
+            "theft beside a sweep",
+            "streak break",
+            "wake to the pinned CPU",
+            "wake to an idle last CPU",
+            "wake over lower work on the last CPU",
+            "wake to an idle cache sibling",
+            "wake to an idle CPU of the home node",
+            "wake to a busy last CPU",
+            "wake refused by a full inbox",
+            "wake without a budget",
+            "wake of a thread that is not asleep",
+            "budget spent: throttle",
+            "budget spent: cancel",
+            "budget spent: fail",
+            "refill of a throttled thread",
+        ];
+        for class in common.iter().chain(own) {
+            let seen = total.counts.get(class).copied().unwrap_or(0);
+            assert_ne!(seen, 0, "{kind:?}: no seed reached {class:?}");
+        }
+        let [first, again] = [(); 2].map(|()| churn(kind, 5, Plant::None, None));
+        assert_eq!(first, again, "one seed gave two histories");
     }
-    let [first, again] = [(); 2].map(|()| churn(5, Plant::None, None));
-    assert_eq!(first, again, "one seed gave two histories");
 }
 
 /// DEC-33 with groups on different CPUs, cores of different speed and changing demand.
 #[test]
 fn fos_8jmrg_lab_groups_keep_their_weighted_share() {
-    let total = sound("hold", 24, |seed| hold(seed, Plant::None, None));
-    assert!(total.longest_window_ns > 1_500_000_000, "{total:?}");
+    for kind in KINDS {
+        let name = format!("hold of {kind:?}");
+        let total = sound(&name, 24, |seed| hold(kind, seed, Plant::None, None));
+        assert!(total.longest_window_ns > 1_500_000_000, "{total:?}");
+        let overdue = total.counts.get("turn of an overdue group");
+        assert!(overdue.is_some(), "{kind:?}: no group was overdue");
+    }
 }
 
 /// Each rule has to find, alone, the defect that was planted for it.
 #[test]
 fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
-    type Campaign = fn(u64, Plant, Option<Oracle>) -> Result<Outcome, String>;
-    let starve: Campaign = |seed, _, only| flood(seed, true, only);
+    type Campaign = fn(Kind, u64, Plant, Option<Oracle>) -> Result<Outcome, String>;
+    let starve: Campaign = |kind, seed, _, only| flood(kind, seed, true, only);
     let planted = [
         (Oracle::Order, Plant::Lane, churn as Campaign),
         (Oracle::Deadline, Plant::Deadline, churn),
         (Oracle::Starvation, Plant::Lane, starve),
+        (Oracle::Starvation, Plant::Level, hold),
         (Oracle::Share, Plant::Weight, hold),
         (Oracle::Conservation, Plant::Grant, churn),
         (Oracle::Conservation, Plant::Charge, churn),
         (Oracle::Placement, Plant::Node, churn),
         (Oracle::State, Plant::Stop, churn),
     ];
-    for (oracle, plant, campaign) in planted {
+    for (kind, (oracle, plant, campaign)) in KINDS
+        .into_iter()
+        .flat_map(|kind| planted.map(|control| (kind, control)))
+    {
+        // Only `Scheduler` lets its caller charge a thread.
+        if (kind, plant) == (Kind::Shared, Plant::Charge) {
+            continue;
+        }
+        let run = |seed| campaign(kind, seed, plant, Some(oracle)).unwrap().first;
         let (seed, fault) = (0..8)
-            .find_map(|seed| Some((seed, campaign(seed, plant, Some(oracle)).unwrap().first?)))
-            .unwrap_or_else(|| panic!("{oracle:?} missed {plant:?}"));
+            .find_map(|seed| Some((seed, run(seed)?)))
+            .unwrap_or_else(|| panic!("{kind:?}: {oracle:?} missed {plant:?}"));
         assert_eq!(fault.oracle, oracle);
-        println!("Simulated control {plant:?}: seed {seed}, {fault:?}");
+        println!("Simulated control {plant:?} in {kind:?}: seed {seed}, {fault:?}");
+    }
+}
+
+/// Several virtual CPUs use one `SchedCore` at the same time.
+#[test]
+fn fos_8jmrg_lab_cpus_that_race_lose_nothing() {
+    for (crowd, seeds) in [(false, 192), (true, 24)] {
+        let mut total = Tally::default();
+        for seed in 0..seeds {
+            let run = race(seed, crowd, Slip::None).unwrap();
+            assert_eq!(run.fault, None, "crowd {crowd}, seed {seed}");
+            total.add(&run.tally);
+        }
+        println!("Simulated race, crowd {crowd}: {seeds} seeds, {total:?}");
+        let changes: &[&str] = if crowd {
+            &[]
+        } else {
+            &[
+                "wake before the block",
+                "slot left in two steps",
+                "refused by a full inbox",
+                "budget spent",
+                "no memory",
+            ]
+        };
+        for class in ["switch", "thread that changes its CPU"]
+            .iter()
+            .chain(changes)
+        {
+            let seen = total.counts.get(class).copied().unwrap_or(0);
+            assert_ne!(seen, 0, "crowd {crowd}: no seed reached {class:?}");
+        }
+        let [first, again] = [(); 2].map(|()| race(5, crowd, Slip::None));
+        assert_eq!(first, again, "one seed gave two histories");
+    }
+}
+
+/// Each rule of the observer has to find, by its own words, the mistake of the caller that was
+/// planted for it. In other seeds another rule can come first.
+#[test]
+fn fos_8jmrg_lab_race_catches_each_planted_mistake() {
+    let planted = [
+        (false, Slip::Kick, "sleeps"),
+        (false, Slip::Switched, "has its registers"),
+        (false, Slip::Seen, "letters"),
+        (false, Slip::Slot, "run, cap"),
+        (false, Slip::Grant, ""),
+        (false, Slip::Mask, "locks at once"),
+        (true, Slip::Clock, "waited"),
+    ];
+    for (crowd, slip, words) in planted {
+        let run = |seed| race(seed, crowd, slip).unwrap().fault;
+        let found = (0..32)
+            .find_map(|seed| Some((seed, run(seed).filter(|fault| fault.contains(words))?)))
+            .unwrap_or_else(|| panic!("nobody found {slip:?}"));
+        println!(
+            "Simulated control {slip:?}: seed {}, {:.200}",
+            found.0, found.1
+        );
     }
 }

@@ -34,13 +34,13 @@ pub const DEFAULT_SEEDS: u64 = 64;
 pub const DEFAULT_OPS_PER_SEED: usize = 128;
 
 /// Cooperative `YieldHook` wired to a `fos-lab` virtual CPU.
-struct LabYield<'a> {
+pub(crate) struct LabYield<'a> {
     cpu: RefCell<&'a mut Cpu>,
     stop: Cell<Option<Stop>>,
 }
 
 impl<'a> LabYield<'a> {
-    fn new(cpu: &'a mut Cpu) -> Self {
+    pub(crate) fn new(cpu: &'a mut Cpu) -> Self {
         Self {
             cpu: RefCell::new(cpu),
             stop: Cell::new(None),
@@ -51,7 +51,7 @@ impl<'a> LabYield<'a> {
         self.cpu.borrow().id()
     }
 
-    fn finish(&self) -> Result<(), Stop> {
+    pub(crate) fn finish(&self) -> Result<(), Stop> {
         self.stop.get().map_or(Ok(()), Err)
     }
 
@@ -285,7 +285,9 @@ fn apply_small_op(
             if pool.retire_quarantined_id(id, usize::from(cpu), mask, &NoopYield)
                 != Err(FrameError::NotQuarantined)
             {
-                return Err(format!("double retire_quarantined_id not refused on {id:?}"));
+                return Err(format!(
+                    "double retire_quarantined_id not refused on {id:?}"
+                ));
             }
             next.roles[slot] = FrameRole::Free;
             next.ids[slot] = None;
@@ -433,38 +435,37 @@ pub fn run_exhaustive_small_case(max_depth: usize) -> ExhaustiveReport {
             match replay_node(&pool, &node.path, &masks) {
                 Ok(mut cur) => {
                     for slot in 0..SMALL_FRAMES {
-                        let res = match cur.roles[slot] {
-                            FrameRole::Free => Ok(()),
-                            FrameRole::OwnedUnmapped(cpu) => {
-                                apply_small_op(&pool, &cur, SmallOp::Free(cpu, slot), &masks).map(
-                                    |n| {
-                                        cur = n;
-                                    },
-                                )
-                            }
-                            FrameRole::OwnedMapped(cpu) => {
-                                apply_small_op(&pool, &cur, SmallOp::Free(cpu, slot), &masks)
-                                    .and_then(|n| {
-                                        cur = n;
-                                        apply_small_op(
-                                            &pool,
-                                            &cur,
-                                            SmallOp::Retire(cpu, slot),
-                                            &masks,
-                                        )
-                                    })
-                                    .map(|n| {
-                                        cur = n;
-                                    })
-                            }
-                            FrameRole::Quarantined => {
-                                apply_small_op(&pool, &cur, SmallOp::Retire(0, slot), &masks).map(
-                                    |n| {
-                                        cur = n;
-                                    },
-                                )
-                            }
-                        };
+                        let res =
+                            match cur.roles[slot] {
+                                FrameRole::Free => Ok(()),
+                                FrameRole::OwnedUnmapped(cpu) => {
+                                    apply_small_op(&pool, &cur, SmallOp::Free(cpu, slot), &masks)
+                                        .map(|n| {
+                                            cur = n;
+                                        })
+                                }
+                                FrameRole::OwnedMapped(cpu) => {
+                                    apply_small_op(&pool, &cur, SmallOp::Free(cpu, slot), &masks)
+                                        .and_then(|n| {
+                                            cur = n;
+                                            apply_small_op(
+                                                &pool,
+                                                &cur,
+                                                SmallOp::Retire(cpu, slot),
+                                                &masks,
+                                            )
+                                        })
+                                        .map(|n| {
+                                            cur = n;
+                                        })
+                                }
+                                FrameRole::Quarantined => {
+                                    apply_small_op(&pool, &cur, SmallOp::Retire(0, slot), &masks)
+                                        .map(|n| {
+                                            cur = n;
+                                        })
+                                }
+                            };
                         if let Err(err) = res {
                             leaks += 1;
                             first_divergence = Some(format!("drain failed: {err}"));
@@ -771,8 +772,10 @@ pub fn run_lab_multicpu_campaign(
                                 Ok(()) => {
                                     let mut sh = shadow.lock().expect("shadow");
                                     sh.total_ops += 1;
-                                    sh.frames
-                                        .insert(id.address, (id, ShadowState::OwnedUnmapped(cpu_id)));
+                                    sh.frames.insert(
+                                        id.address,
+                                        (id, ShadowState::OwnedUnmapped(cpu_id)),
+                                    );
                                 }
                                 Err(err) => {
                                     shadow.lock().expect("shadow").first_divergence.get_or_insert_with(
@@ -941,9 +944,9 @@ pub fn run_lab_multicpu_campaign(
         let remaining: Vec<(FrameId, ShadowState)> = sh.frames.values().copied().collect();
         for (id, st) in remaining {
             let res = match st {
-                ShadowState::OwnedUnmapped(cpu_id) => {
-                    pool.free_id(id, cpu_id, &masks[cpu_id], &NoopYield).map(|_| ())
-                }
+                ShadowState::OwnedUnmapped(cpu_id) => pool
+                    .free_id(id, cpu_id, &masks[cpu_id], &NoopYield)
+                    .map(|_| ()),
                 ShadowState::OwnedMapped(cpu_id) => pool
                     .free_id(id, cpu_id, &masks[cpu_id], &NoopYield)
                     .and_then(|_| {
@@ -1096,7 +1099,10 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
         name: "missing_lock",
         caught: caught_missing_lock,
         diagnostic: if caught_missing_lock {
-            format!("MissingLockSharedFrame:cpu0={:?}:cpu1={:?}", pair[0], pair[1])
+            format!(
+                "MissingLockSharedFrame:cpu0={:?}:cpu1={:?}",
+                pair[0], pair[1]
+            )
         } else {
             format!("MISSED:cpu0={:?}:cpu1={:?}", pair[0], pair[1])
         },

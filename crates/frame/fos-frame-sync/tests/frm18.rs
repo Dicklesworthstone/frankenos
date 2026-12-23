@@ -655,7 +655,7 @@ fn fos_lmq_capacity_backpressure_and_reclaim_budget_failure() {
         MpscInbox::try_new(3).err(),
         Some(SyncError::InvalidCapacity)
     );
-    let mut inbox = MpscInbox::try_new(2).expect("cap 2");
+    let inbox = MpscInbox::try_new(2).expect("cap 2");
     assert_eq!(inbox.push(11, &NoopYield), Ok(()));
     assert_eq!(inbox.push(22, &NoopYield), Ok(()));
     assert_eq!(inbox.front(), Some((0, 11)));

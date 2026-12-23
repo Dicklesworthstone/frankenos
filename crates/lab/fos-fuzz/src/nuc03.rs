@@ -7,26 +7,37 @@
 //!
 //! Three seeded campaigns drive the same scheduler on `fos-lab` CPUs: [`churn`] mixes every
 //! operation, [`hold`] keeps threads busy on chosen CPUs in long phases, and [`flood`] sends
-//! cancellations against one ordinary thread. A [`Plant`] gives the scheduler something else
-//! than the judge was told. Finalizers, donated budgets and stale slot handoffs have their own
-//! tests in `fos-nucleus-sched`. All evidence from here is Simulated.
+//! cancellations against one ordinary thread. Each drives [`Scheduler`] or, one call after the
+//! other, [`SchedCore`]: both have to follow the same rules. A [`Plant`] gives the scheduler
+//! something else than the judge was told.
+//!
+//! [`race`] lets several virtual CPUs into one [`SchedCore`] at the same time. An observer checks
+//! that no thread, wake, register, slot or ns gets lost. With a [`Slip`] the caller of the
+//! scheduler makes a mistake that the observer has to find.
+//!
+//! Finalizers, donated budgets and stale slot handoffs have their own tests in
+//! `fos-nucleus-sched`. All evidence from here is Simulated.
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 
-use fos_frame_sync::{AllocBudget, NoopYield};
+use fos_frame_sync::{AllocBudget, AtomicIrqMask, IrqMask, NoopYield};
 use fos_lab::cpu::{self, ScheduleMode};
+use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
-    BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology,
-    DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, LaneKind, NOMINAL_CAPACITY, SchedError,
-    Scheduler, SchedulerOracle, ThreadSpec, ThreadState, TickOutcome,
+    BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CLOCK_TURN_LIMIT, CpuId,
+    CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, GROUP_WAIT_NS, LaneKind,
+    NOMINAL_CAPACITY, SchedError, Scheduler, SchedulerOracle, ThreadRecord, ThreadSpec,
+    ThreadState, TickOutcome,
 };
 
+use crate::frm04::LabYield;
 use crate::minimize::DetRng;
 
-const INBOX: usize = 4;
 const MS: u64 = 1_000_000;
 
 /// The rule that a history broke.
@@ -63,6 +74,8 @@ pub struct Tally {
     pub counts: BTreeMap<&'static str, u64>,
     /// The longest time with unchanged demand over which the share was judged.
     pub longest_window_ns: u64,
+    /// The most dispatches of all CPUs that a ready thread waited in a race.
+    pub longest_wait: u64,
     /// Folds every dispatch, so that a replay can be compared.
     pub trace: u64,
 }
@@ -77,6 +90,7 @@ impl Tally {
             *self.counts.entry(class).or_insert(0) += n;
         }
         self.longest_window_ns = self.longest_window_ns.max(other.longest_window_ns);
+        self.longest_wait = self.longest_wait.max(other.longest_wait);
     }
 }
 
@@ -89,6 +103,34 @@ enum Place {
     Parked,
     Throttled,
     Gone,
+}
+
+impl Place {
+    /// The CPU whose queue or port has the thread.
+    fn on(self) -> Option<usize> {
+        match self {
+            Self::Queued(cpu) | Self::Running(cpu) => Some(cpu),
+            _ => None,
+        }
+    }
+}
+
+/// What someone else asks of a thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Change {
+    Cancel(u8),
+    Boost(Option<u8>),
+    Grant(u64),
+}
+
+/// The scheduler that a campaign drives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// [`Scheduler`], which has one owner for all CPUs.
+    Whole,
+    /// [`SchedCore`], which has a port for each CPU. A new thread comes through the inbox. What
+    /// others ask of a thread that a CPU has waits for the next dispatch there.
+    Shared,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +152,8 @@ struct Seen {
     last: usize,
     want: Want,
     arrival: u64,
+    /// When it entered the queue that it waits in.
+    ready_ns: u64,
     place: Place,
     policy: ExhaustionPolicy,
     granted: u64,
@@ -124,6 +168,9 @@ struct Seen {
     waited: u32,
     /// The most cancel-lane threads of its group and level in its queue meanwhile.
     crowd: u32,
+    /// Requests that the CPU which has the thread does not know yet, and since when.
+    asked: Vec<Change>,
+    asked_at: u64,
 }
 
 impl Seen {
@@ -178,9 +225,22 @@ struct Window {
     tracks: BTreeMap<u64, Track>,
 }
 
-type Wake = Result<(usize, bool, u64), SchedError>;
+/// How long a group waits for a turn of a CPU.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wait {
+    last_turn_ns: u64,
+    /// Turns that went to others since the group is overdue.
+    passed: u32,
+    /// The most groups that waited there meanwhile.
+    crowd: u32,
+}
+
+/// The CPU that a thread was sent to, if it was, and whether that CPU is interrupted.
+type Wake = Result<Option<(usize, bool)>, SchedError>;
 
 pub struct Judge {
+    kind: Kind,
+    inbox: usize,
     /// Report only this rule. A control then shows that one oracle alone finds its defect.
     only: Option<Oracle>,
     cpus: Vec<CpuTopology>,
@@ -189,7 +249,11 @@ pub struct Judge {
     posts: Vec<usize>,
     groups: BTreeMap<u64, GroupSeen>,
     threads: BTreeMap<u64, Seen>,
-    streak: BTreeMap<(u64, usize), u32>,
+    /// Cancellations in a row for each group, level and queue: the turns of its CPU, and thefts.
+    /// No campaign gives a group a single slot, where a theft counts as a turn.
+    streak: BTreeMap<(u64, u8, usize, bool), u32>,
+    /// For each group, level and CPU, how long the group waits for a turn.
+    waits: BTreeMap<(u64, u8, usize), Wait>,
     arrivals: u64,
     step: u64,
     window: Option<Window>,
@@ -198,8 +262,10 @@ pub struct Judge {
 }
 
 impl Judge {
-    pub fn new(cpus: &[CpuTopology], only: Option<Oracle>) -> Self {
+    pub fn new(kind: Kind, cpus: &[CpuTopology], inbox: usize, only: Option<Oracle>) -> Self {
         Self {
+            kind,
+            inbox,
             only,
             cpus: cpus.to_vec(),
             clock: vec![0; cpus.len()],
@@ -208,6 +274,7 @@ impl Judge {
             groups: BTreeMap::new(),
             threads: BTreeMap::new(),
             streak: BTreeMap::new(),
+            waits: BTreeMap::new(),
             arrivals: 0,
             step: 0,
             window: None,
@@ -322,6 +389,13 @@ impl Judge {
             BudgetMode::Donated { .. } => (0, ExhaustionPolicy::Fail),
         };
         let arrival = self.arrive();
+        let place = match self.kind {
+            Kind::Whole => Place::Queued(spec.initial_cpu),
+            Kind::Shared => {
+                self.posts[spec.initial_cpu] += 1;
+                Place::Posted(spec.initial_cpu)
+            }
+        };
         self.threads.insert(
             spec.id,
             Seen {
@@ -338,7 +412,8 @@ impl Judge {
                     LaneKind::Ready => Want::Ready,
                 },
                 arrival,
-                place: Place::Queued(spec.initial_cpu),
+                ready_ns: self.clock[spec.initial_cpu],
+                place,
                 policy: exhaustion,
                 granted: remaining_ns,
                 charged: 0,
@@ -348,28 +423,78 @@ impl Judge {
                 broke: false,
                 waited: 0,
                 crowd: 0,
+                asked: Vec::new(),
+                asked_at: 0,
             },
         );
     }
 
-    /// A first request moves the thread to the cancel lane. A repeat only raises the severity.
-    pub fn cancelled(&mut self, id: u64, severity: u8) {
-        let arrival = self.arrive();
-        let t = self.seen(id);
-        if let Want::Cancel(current) = &mut t.want {
-            *current = (*current).max(severity);
-            return;
+    /// Someone asked for a change of a thread.
+    fn asked(&mut self, id: u64, change: Change, got: Result<(), SchedError>) {
+        let on = self.threads[&id].place.on();
+        let Some(on) = on.filter(|_| self.kind == Kind::Shared) else {
+            if got != Ok(()) {
+                self.fault(Oracle::State, 0, format!("{change:?} for {id}: {got:?}"));
+            }
+            let arrival = match self.threads[&id].place {
+                // Its place in the inbox stays the same.
+                Place::Posted(_) if self.kind == Kind::Shared => self.threads[&id].arrival,
+                _ => self.arrive(),
+            };
+            return self.apply(id, change, arrival);
+        };
+        // One ticket announces all that is asked of this thread.
+        let first = self.threads[&id].asked.is_empty();
+        let expected = if first && self.posts[on] == self.inbox {
+            Err(SchedError::InboxFull)
+        } else {
+            Ok(())
+        };
+        if got != expected {
+            let detail = format!("{change:?} for {id}: {got:?}, expected {expected:?}");
+            self.fault(Oracle::State, on, detail);
         }
-        t.want = Want::Cancel(severity);
-        t.arrival = arrival;
-        t.in_sweep = false;
-        t.forget_wait();
+        if got.is_err() {
+            return self.tally.hit("request refused by a full inbox");
+        }
+        self.tally.hit("request for a thread that a CPU has");
+        if first {
+            self.posts[on] += 1;
+            self.seen(id).asked_at = self.arrivals + 1;
+            self.arrive();
+        }
+        self.seen(id).asked.push(change);
     }
 
-    pub fn boosted(&mut self, id: u64, boost: Option<u8>) {
+    /// The CPU that has the thread learns what was asked of it.
+    fn told(&mut self, id: u64) {
         let t = self.seen(id);
-        t.boost = boost;
-        t.forget_wait();
+        let (asked, arrival) = (std::mem::take(&mut t.asked), t.asked_at);
+        for change in asked {
+            self.apply(id, change, arrival);
+        }
+    }
+
+    /// A first cancellation moves the thread to the cancel lane. A repeat only raises the
+    /// severity.
+    fn apply(&mut self, id: u64, change: Change, arrival: u64) {
+        let t = self.seen(id);
+        match (change, &mut t.want) {
+            (Change::Cancel(severity), Want::Cancel(current)) => {
+                *current = (*current).max(severity);
+            }
+            (Change::Cancel(severity), _) => {
+                t.want = Want::Cancel(severity);
+                t.arrival = arrival;
+                t.in_sweep = false;
+                t.forget_wait();
+            }
+            (Change::Boost(boost), _) => {
+                t.boost = boost;
+                t.forget_wait();
+            }
+            (Change::Grant(grant), _) => t.granted += grant,
+        }
     }
 
     /// The running thread blocked or exited.
@@ -419,23 +544,33 @@ impl Judge {
         let signal = self
             .running(target)
             .is_none_or(|r| self.level(r) < t.level());
-        let expected = if matches!(t.place, Place::Gone | Place::Throttled) {
+        let shared = self.kind == Kind::Shared;
+        let expected = if t.place == Place::Gone {
+            Err(if shared {
+                SchedError::InvalidThread
+            } else {
+                SchedError::WrongState
+            })
+        } else if shared && t.place != Place::Parked {
+            // It only counts, and the thread does not sleep the next time.
+            Ok(None)
+        } else if t.place == Place::Throttled {
             Err(SchedError::WrongState)
         } else if t.left() == 0 {
             Err(SchedError::BudgetExhausted)
-        } else if self.posts[target] == INBOX {
+        } else if self.posts[target] == self.inbox {
             Err(SchedError::InboxFull)
         } else {
-            Ok((target, signal))
+            Ok(Some((target, signal)))
         };
         let place = t.place;
-        let got = got.map(|(cpu, ipi, _)| (cpu, ipi));
         if got != expected {
             let detail = format!("wake of {id}: {got:?}, expected {expected:?} ({case})");
             self.fault(Oracle::Placement, target, detail);
         }
         let (cpu, _) = match got {
-            Ok(to) => to,
+            Ok(Some(to)) => to,
+            Ok(None) => return self.tally.hit("wake of a thread that is not asleep"),
             Err(SchedError::InboxFull) => return self.tally.hit("wake refused by a full inbox"),
             Err(SchedError::BudgetExhausted) => return self.tally.hit("wake without a budget"),
             Err(_) => return,
@@ -457,23 +592,17 @@ impl Judge {
         }
     }
 
-    pub fn refilled(
-        &mut self,
-        id: u64,
-        grant: u64,
-        got: Result<Option<(usize, bool, u64)>, SchedError>,
-    ) {
-        let t = self.seen(id);
-        if t.place != Place::Throttled {
-            t.granted += grant;
-            if got != Ok(None) {
+    pub fn refilled(&mut self, id: u64, grant: u64, got: Wake) {
+        if self.threads[&id].place != Place::Throttled {
+            if matches!(got, Ok(Some(_))) {
                 self.fault(Oracle::State, 0, format!("refill of {id}: {got:?}"));
             }
-            return;
+            return self.asked(id, Change::Grant(grant), got.map(|_| ()));
         }
+        let t = self.seen(id);
         t.granted += grant;
         t.place = Place::Parked;
-        self.woken(id, got.and_then(|w| w.ok_or(SchedError::WrongState)));
+        self.woken(id, got);
         let t = self.seen(id);
         if t.place == Place::Parked {
             t.granted -= grant;
@@ -516,7 +645,8 @@ impl Judge {
                     ExhaustionPolicy::Fail => "budget spent: fail",
                 });
                 if policy == ExhaustionPolicy::Cancel {
-                    self.cancelled(id, 1);
+                    let arrival = self.arrive();
+                    self.apply(id, Change::Cancel(1), arrival);
                 }
             }
             if let Some(g) = self.groups.get_mut(&group) {
@@ -542,8 +672,12 @@ impl Judge {
         for t in self.threads.values_mut() {
             if t.place == Place::Posted(cpu) {
                 t.place = Place::Queued(cpu);
+                t.ready_ns = self.clock[cpu];
                 t.last = cpu;
             }
+        }
+        for id in self.ids(|t| t.place.on() == Some(cpu) && !t.asked.is_empty()) {
+            self.told(id);
         }
         let cur = self.running(cpu);
         let fit = cur.filter(|id| self.threads[id].left() != 0);
@@ -556,14 +690,38 @@ impl Judge {
         let mut here = self.queued(cpu, cur, false);
         here.extend(returning);
         let top = here.iter().chain(&fit).map(|&id| self.level(id)).max();
-        let folded = match *action {
+        let action = match *action {
+            // The winner of a new turn has its registers on the CPU already. `SchedCore` then moves
+            // nothing and says so. The choice has to stand up like any other.
+            DispatchAction::Continue {
+                thread,
+                lane,
+                next_deadline_ns,
+            } if self.kind == Kind::Shared && spent && fit == Some(thread) => {
+                self.tally.hit("new turn for the same thread");
+                DispatchAction::Switch {
+                    from: cur,
+                    to: thread,
+                    lane,
+                    next_deadline_ns,
+                }
+            }
+            DispatchAction::Switch { from, to, .. }
+                if self.kind == Kind::Shared && from == Some(to) =>
+            {
+                let detail = format!("saves and loads {to}, whose registers can stay");
+                return self.fault(Oracle::State, cpu, detail);
+            }
+            other => other,
+        };
+        let folded = match action {
             DispatchAction::Switch { to, .. } => to,
             DispatchAction::Continue { .. } => u64::MAX,
             _ => 0,
         };
         self.tally.trace =
             (self.tally.trace ^ folded ^ ((cpu as u64) << 40)).wrapping_mul(0x0100_0000_01b3);
-        match *action {
+        match action {
             DispatchAction::Idle { from, .. } => {
                 self.tally.hit("idle");
                 let loot = self.loot(cpu, cur);
@@ -627,6 +785,10 @@ impl Judge {
                     here = prey;
                 }
                 self.judge_lanes(cpu, queue, to, &here, returning);
+                if queue == cpu {
+                    here.retain(|&id| Some(id) != returning);
+                    self.judge_wait(cpu, to, &here, spent || fit.is_none());
+                }
                 self.leave(cpu, cur);
                 self.take(cpu, queue, to);
             }
@@ -660,6 +822,7 @@ impl Judge {
         returning: Option<u64>,
     ) {
         let (group, level) = (self.threads[&to].group, self.level(to));
+        let sweeping = self.sweeping(queue, to);
         let first = |cancel: bool| {
             here.iter()
                 .copied()
@@ -675,6 +838,8 @@ impl Judge {
                         t.arrival
                     };
                     match t.want {
+                        // A thief that may take no member of a sweep takes who came first.
+                        Want::Cancel(_) if sweeping && !t.in_sweep => (1, 0, arrival),
                         Want::Cancel(severity) => (
                             u64::from(!t.in_sweep),
                             u64::from(u8::MAX - severity),
@@ -685,7 +850,8 @@ impl Judge {
                     }
                 })
         };
-        let streak = self.streak.get(&(group, queue)).copied().unwrap_or(0);
+        let count = (group, level, queue, queue != cpu);
+        let streak = self.streak.get(&count).copied().unwrap_or(0);
         let (cancel, ordinary) = (first(true), first(false));
         let due = if streak >= CANCEL_STREAK_LIMIT {
             ordinary.or(cancel)
@@ -708,16 +874,60 @@ impl Judge {
         self.fault(oracle, cpu, detail);
     }
 
+    /// No group waits for ever (§8.3): `to` has a turn while the threads `here` are ready. A
+    /// group that is overdue gets the next turn but 17 for each group that waits.
+    fn judge_wait(&mut self, cpu: usize, to: u64, here: &[u64], turn_over: bool) {
+        let (group, level, now) = (self.threads[&to].group, self.level(to), self.clock[cpu]);
+        let mut ready: BTreeMap<u64, u64> = BTreeMap::new();
+        for t in here.iter().map(|id| &self.threads[id]) {
+            if t.level() == level {
+                let since = ready.entry(t.group).or_insert(t.ready_ns);
+                *since = t.ready_ns.min(*since);
+            }
+        }
+        let crowd = ready.len() as u32;
+        let mut late = None;
+        for (id, since) in ready {
+            let wait = self.waits.entry((id, level, cpu)).or_default();
+            let waited = now.saturating_sub(since.max(wait.last_turn_ns));
+            if waited < GROUP_WAIT_NS {
+                (wait.passed, wait.crowd) = (0, 0);
+            } else if id == group {
+                self.tally.hit("turn of an overdue group");
+            } else {
+                wait.passed += u32::from(turn_over);
+                wait.crowd = wait.crowd.max(crowd);
+                if wait.passed > (CLOCK_TURN_LIMIT + 1) * wait.crowd {
+                    late = Some(format!(
+                        "group {id} waited {waited} ns and {} turns",
+                        wait.passed
+                    ));
+                }
+            }
+        }
+        self.waits.insert(
+            (group, level, cpu),
+            Wait {
+                last_turn_ns: now,
+                ..Wait::default()
+            },
+        );
+        if let Some(detail) = late {
+            self.fault(Oracle::Starvation, cpu, detail);
+        }
+    }
+
     /// The current thread goes back to the queue, or stops when its budget is spent.
     fn leave(&mut self, cpu: usize, cur: Option<u64>) {
         let Some(id) = cur else { return };
-        let arrival = self.arrive();
+        let (arrival, now) = (self.arrive(), self.clock[cpu]);
         let t = self.seen(id);
         t.slice_left = DEFAULT_TIMESLICE_NS;
         t.broke = false;
         t.forget_wait();
         if t.left() != 0 {
             t.arrival = arrival;
+            t.ready_ns = now;
             t.place = Place::Queued(cpu);
         } else if t.policy == ExhaustionPolicy::Throttle {
             t.place = Place::Throttled;
@@ -726,11 +936,23 @@ impl Judge {
         }
     }
 
-    /// `to` leaves `queue` and runs on `cpu`. Everyone who waits there to cancel counts a turn.
+    /// Whether members of the last sweep wait in `queue`, in the group and level of `to`.
+    fn sweeping(&self, queue: usize, to: u64) -> bool {
+        let to = &self.threads[&to];
+        self.threads.values().any(|t| {
+            let waits = t.in_sweep && t.place == Place::Queued(queue);
+            waits && t.group == to.group && t.level() == to.level()
+        })
+    }
+
+    /// `to` leaves `queue` and runs on `cpu`. Everyone who waits there to cancel, and whom `cpu`
+    /// could have taken, counts a turn.
     fn take(&mut self, cpu: usize, queue: usize, to: u64) {
+        let theft = queue != cpu;
         let t = &self.threads[&to];
         let (group, level, cancels) = (t.group, t.level(), t.cancels());
-        let new_sweep = cancels && !t.in_sweep;
+        let beside = cancels && !t.in_sweep && self.sweeping(queue, to);
+        let new_sweep = cancels && !t.in_sweep && !beside;
         let peers = self.ids(|t| {
             t.place == Place::Queued(queue) && t.group == group && t.level() == level && t.cancels()
         });
@@ -739,7 +961,7 @@ impl Judge {
         for id in peers.into_iter().filter(|&id| id != to) {
             let t = self.seen(id);
             t.in_sweep |= new_sweep;
-            t.waited += 1;
+            t.waited += u32::from(!(theft && t.pinned));
             t.crowd = t.crowd.max(crowd);
             let bound = 2 * t.crowd + (2 * t.crowd).div_ceil(CANCEL_STREAK_LIMIT);
             if t.waited >= bound {
@@ -749,11 +971,14 @@ impl Judge {
         if let Some(detail) = late {
             self.fault(Oracle::Starvation, cpu, detail);
         }
-        let streak = self.streak.entry((group, queue)).or_insert(0);
+        let streak = self.streak.entry((group, level, queue, theft)).or_insert(0);
         let broke = !cancels && *streak >= CANCEL_STREAK_LIMIT;
         *streak = if cancels { *streak + 1 } else { 0 };
         if new_sweep {
             self.tally.hit("sweep");
+        }
+        if beside {
+            self.tally.hit("theft beside a sweep");
         }
         if broke {
             self.tally.hit("streak break");
@@ -764,6 +989,10 @@ impl Judge {
         t.in_sweep = false;
         t.broke = broke;
         t.forget_wait();
+        if queue != cpu && !self.threads[&to].asked.is_empty() {
+            self.tally.hit("request that a thief takes along");
+            self.told(to);
+        }
     }
 
     /// Compare each group's service with its reference while the demand stays the same.
@@ -817,57 +1046,57 @@ impl Judge {
     }
 
     /// Compare what the scheduler records with what the history implies.
-    pub fn audit(&mut self, cpu: usize, sched: &Scheduler) {
-        if let Err(fault) = SchedulerOracle::verify(sched) {
-            self.fault(Oracle::State, cpu, format!("{fault:?}"));
-        }
+    fn audit(&mut self, cpu: usize, engine: &mut Engine) {
         let mut faults = Vec::new();
         for (&id, t) in &self.threads {
-            let Ok(rec) = sched.thread(id) else {
-                faults.push((Oracle::State, format!("thread {id} is unknown")));
-                continue;
+            let records = match engine {
+                Engine::Whole(sched) => whole_records(sched, id),
+                Engine::Shared(ports) => ports.records(id),
             };
-            let same = match (t.place, rec.state) {
-                (Place::Posted(_), ThreadState::Ready) => rec.on_queue_cpu.is_none(),
-                (Place::Queued(q), ThreadState::Ready) => rec.on_queue_cpu == Some(q),
-                (Place::Running(c), ThreadState::Running { cpu, .. }) => c == cpu,
-                (Place::Parked, ThreadState::Blocked)
-                | (Place::Throttled, ThreadState::Throttled)
-                | (Place::Gone, ThreadState::Exited) => true,
-                _ => false,
-            };
-            if !same {
-                let detail = format!("{id} is {:?}, history says {:?}", rec.state, t.place);
+            let places: Vec<_> = records.iter().map(|(place, _)| *place).collect();
+            // Nothing is left of a thread that ended, once its stack is free.
+            if places != [t.place] && !(t.place == Place::Gone && places.is_empty()) {
+                let detail = format!("{id} is {places:?}, history says {:?}", t.place);
                 faults.push((Oracle::State, detail));
             }
-            let left = match rec.budget {
-                BudgetMode::Own { remaining_ns, .. } => remaining_ns,
-                BudgetMode::Donated { .. } => u64::MAX,
-            };
-            if (left, rec.total_runtime_ns) != (t.left(), t.units()) {
-                let detail = format!(
-                    "{id} has {left} ns left after {} ns, history says {} after {}",
-                    rec.total_runtime_ns,
-                    t.left(),
-                    t.units()
-                );
-                faults.push((Oracle::Conservation, detail));
+            for (_, rec) in records {
+                let left = match rec.budget {
+                    BudgetMode::Own { remaining_ns, .. } => remaining_ns,
+                    BudgetMode::Donated { .. } => u64::MAX,
+                };
+                if (left, rec.total_runtime_ns) != (t.left(), t.units()) {
+                    let detail = format!(
+                        "{id} has {left} ns left after {} ns, history says {} after {}",
+                        rec.total_runtime_ns,
+                        t.left(),
+                        t.units()
+                    );
+                    faults.push((Oracle::Conservation, detail));
+                }
             }
         }
         for (&id, g) in &self.groups {
-            let got = sched.group(id).map(|g| g.total_service_ns);
+            let got = match engine {
+                Engine::Whole(sched) => sched.group(id).map(|g| g.total_service_ns),
+                Engine::Shared(ports) => ports.core.total_service_ns(id),
+            };
             if got != Ok(g.service) {
                 let detail = format!("group {id} was served {got:?}, history says {}", g.service);
                 faults.push((Oracle::Conservation, detail));
             }
         }
-        for (rq, &busy) in sched.cpus_slice().iter().zip(&self.busy) {
-            if rq.total_dispatched_ns != busy {
-                let detail = format!(
-                    "CPU busy {} ns, history says {busy}",
-                    rq.total_dispatched_ns
-                );
-                faults.push((Oracle::Conservation, detail));
+        if let Engine::Whole(sched) = engine {
+            if let Err(fault) = SchedulerOracle::verify(sched) {
+                faults.push((Oracle::State, format!("{fault:?}")));
+            }
+            for (rq, &busy) in sched.cpus_slice().iter().zip(&self.busy) {
+                if rq.total_dispatched_ns != busy {
+                    let detail = format!(
+                        "CPU busy {} ns, history says {busy}",
+                        rq.total_dispatched_ns
+                    );
+                    faults.push((Oracle::Conservation, detail));
+                }
             }
         }
         for (oracle, detail) in faults {
@@ -948,6 +1177,8 @@ pub enum Plant {
     Node,
     /// An exit where a thread only blocks.
     Stop,
+    /// The threads of group 1 one level lower.
+    Level,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -956,23 +1187,333 @@ pub struct Outcome {
     pub first: Option<Divergence>,
 }
 
+/// The one record that `Scheduler` has of a thread, with the place that it names.
+fn whole_records(sched: &Scheduler, id: u64) -> Vec<(Place, ThreadRecord)> {
+    let place = |rec: &ThreadRecord| match (rec.state, rec.on_queue_cpu) {
+        (ThreadState::Ready, Some(cpu)) => Place::Queued(cpu),
+        (ThreadState::Ready, None) => rec.posted_to().map_or(Place::Gone, Place::Posted),
+        (ThreadState::Running { cpu, .. }, _) => Place::Running(cpu),
+        (ThreadState::Blocked, _) => Place::Parked,
+        (ThreadState::Throttled, _) => Place::Throttled,
+        (ThreadState::Exited, _) => Place::Gone,
+    };
+    let record = sched.thread(id).ok();
+    record
+        .map(|rec| (place(rec), rec.clone()))
+        .into_iter()
+        .collect()
+}
+
+/// A [`SchedCore`] with all its ports in one hand.
+struct Ports {
+    core: SchedCore,
+    ports: Vec<CpuPort>,
+    mask: AtomicIrqMask,
+    /// When the last dispatch of each CPU wants the next one.
+    due: Vec<Option<u64>>,
+    /// The thread that blocked or ended on each CPU, until its registers are gone from there.
+    stopped: Vec<Option<(u64, bool)>>,
+}
+
+impl Ports {
+    fn at(mask: &AtomicIrqMask, cpu: usize) -> At<'_, AtomicIrqMask> {
+        let hook = &NoopYield;
+        At { cpu, mask, hook }
+    }
+
+    /// One dispatch, at the time `now` or without any time gone.
+    fn turn(
+        &mut self,
+        cpu: usize,
+        now: Option<u64>,
+        gives_up: bool,
+    ) -> Result<TickOutcome, SchedError> {
+        let (at, port) = (Self::at(&self.mask, cpu), &mut self.ports[cpu]);
+        let now = now.unwrap_or(port.now_ns());
+        let mut budget = AllocBudget::unlimited();
+        let mut outcome = if gives_up {
+            self.core.yield_current(port, now, &mut budget, at)?
+        } else {
+            self.core.tick(port, now, &mut budget, at)?
+        };
+        let stopped = self.stopped[cpu].take();
+        let (switches, due) = match &mut outcome.action {
+            DispatchAction::Switch {
+                from,
+                next_deadline_ns,
+                ..
+            }
+            | DispatchAction::Idle {
+                from,
+                next_deadline_ns,
+            } => {
+                let loaded = *from;
+                // The registers of a thread that stopped before are still to be saved. For the
+                // judge nothing ran. Whoever names another thread, or none, is wrong.
+                if let Some((id, _)) = stopped {
+                    *from = if loaded == Some(id) {
+                        None
+                    } else {
+                        loaded.or(Some(id))
+                    };
+                }
+                (
+                    loaded.is_some() || port.current().is_some(),
+                    *next_deadline_ns,
+                )
+            }
+            DispatchAction::Continue {
+                thread,
+                lane,
+                next_deadline_ns,
+            } => {
+                let (to, lane, due) = (*thread, *lane, *next_deadline_ns);
+                // It stopped, and something let it go on before its registers were saved.
+                if stopped == Some((to, false)) {
+                    outcome.action = DispatchAction::Switch {
+                        from: None,
+                        to,
+                        lane,
+                        next_deadline_ns: due,
+                    };
+                }
+                (false, due)
+            }
+            DispatchAction::RunFinalizer {
+                next_deadline_ns, ..
+            } => (false, *next_deadline_ns),
+        };
+        if switches {
+            self.core.switched(port, at)?;
+        }
+        self.due[cpu] = due;
+        if let Some((id, true)) = stopped {
+            self.core.reap(id, at)?;
+        }
+        Ok(outcome)
+    }
+
+    fn stop(&mut self, cpu: usize, gone: bool) -> Result<u64, SchedError> {
+        let (at, port) = (Self::at(&self.mask, cpu), &mut self.ports[cpu]);
+        let (now, id) = (port.now_ns(), port.current().map(|t| t.id));
+        let id = id.ok_or(SchedError::WrongState)?;
+        if gone {
+            self.core.exit(port, now, at)?;
+        } else {
+            let seen = self.core.wakes_of(id, at)?;
+            self.core.block(port, now, seen, false, at)?;
+        }
+        self.stopped[cpu] = Some((id, gone));
+        Ok(id)
+    }
+
+    /// Wake a thread, or give it CPU time.
+    fn wake(&mut self, id: u64, grant: Option<u64>) -> Wake {
+        let mut state = || self.core.cell_of(id)?.record.map(|t| t.state);
+        let stands = matches!(state(), Some(ThreadState::Blocked | ThreadState::Throttled));
+        let at = Self::at(&self.mask, 0);
+        let kick = match grant {
+            Some(grant) => self.core.refill(id, grant, at)?,
+            None => self.core.wake(id, at)?,
+        };
+        let sent = self.core.cell_of(id).and_then(|cell| cell.announced_to);
+        Ok(sent.filter(|_| stands).map(|cpu| (cpu, kick.is_some())))
+    }
+
+    /// Every record of a thread, with its place. A cell that names another CPU than the one
+    /// that has the record counts as a second record.
+    fn records(&mut self, id: u64) -> Vec<(Place, ThreadRecord)> {
+        let (mut all, mut on) = (Vec::new(), None);
+        if let Some(cell) = self.core.cell_of(id) {
+            on = cell.on;
+            all.extend(cell.record.map(|t| {
+                let place = match (t.state, cell.announced_to) {
+                    (ThreadState::Ready, Some(cpu)) => Place::Posted(cpu),
+                    (ThreadState::Blocked, _) => Place::Parked,
+                    (ThreadState::Throttled, _) => Place::Throttled,
+                    _ => Place::Gone,
+                };
+                (place, t.clone())
+            }));
+        }
+        for (cpu, port) in self.ports.iter().enumerate() {
+            let running = port.current().map(|t| (Place::Running(cpu), t));
+            let ready = self
+                .core
+                .ready_on(cpu)
+                .iter()
+                .map(|t| (Place::Queued(cpu), t));
+            let here = ready.chain(running).filter(|(_, t)| t.id == id);
+            all.extend(here.map(|(place, t)| (place, t.clone())));
+        }
+        let astray = matches!(&all[..], [(place, _)] if place.on() != on);
+        if astray {
+            all.push((Place::Gone, all[0].1.clone()));
+        }
+        all
+    }
+}
+
+enum Engine {
+    Whole(Box<Scheduler<'static>>),
+    Shared(Box<Ports>),
+}
+
+impl Engine {
+    fn new(kind: Kind, cpus: &[CpuTopology], inbox: usize, groups: &[Group]) -> Self {
+        let mut budget = AllocBudget::unlimited();
+        match kind {
+            Kind::Whole => {
+                let mut sched =
+                    Scheduler::try_new(cpus, inbox, &mut budget).expect("valid topology");
+                for &(id, weight, cap) in groups {
+                    let added = sched.add_group(id, weight, cap, &mut budget);
+                    added.expect("a new group");
+                }
+                Self::Whole(Box::new(sched))
+            }
+            Kind::Shared => {
+                let mut core =
+                    SchedCore::try_new(cpus, inbox, 128, &mut budget).expect("valid topology");
+                for &(id, weight, cap) in groups {
+                    let added = core.add_group(id, weight, cap, &mut budget);
+                    added.expect("a new group");
+                }
+                let ports = (0..cpus.len())
+                    .map(|cpu| core.open_port(cpu, 0, &mut budget).expect("one port each"))
+                    .collect();
+                Self::Shared(Box::new(Ports {
+                    core,
+                    ports,
+                    mask: AtomicIrqMask::new(false),
+                    due: vec![None; cpus.len()],
+                    stopped: vec![None; cpus.len()],
+                }))
+            }
+        }
+    }
+
+    fn spawn(&mut self, spec: ThreadSpec) -> Result<(), SchedError> {
+        match self {
+            Self::Whole(sched) => {
+                sched.spawn_thread(spec, &mut AllocBudget::unlimited(), &NoopYield)
+            }
+            Self::Shared(p) => p.core.spawn(&spec, Ports::at(&p.mask, 0)).map(|_| ()),
+        }
+    }
+
+    fn tick(&mut self, cpu: usize, now: u64) -> Result<TickOutcome, SchedError> {
+        match self {
+            Self::Whole(sched) => {
+                sched.on_timer_tick(cpu, now, &mut AllocBudget::unlimited(), &NoopYield)
+            }
+            Self::Shared(ports) => ports.turn(cpu, Some(now), false),
+        }
+    }
+
+    fn dispatch(&mut self, cpu: usize) -> Result<DispatchAction, SchedError> {
+        match self {
+            Self::Whole(sched) => {
+                sched.dispatch_cpu(cpu, &mut AllocBudget::unlimited(), &NoopYield)
+            }
+            Self::Shared(ports) => ports.turn(cpu, None, false).map(|outcome| outcome.action),
+        }
+    }
+
+    fn yield_current(&mut self, cpu: usize, id: u64) -> Result<DispatchAction, SchedError> {
+        match self {
+            Self::Whole(sched) => {
+                sched.yield_current(cpu, id, &mut AllocBudget::unlimited(), &NoopYield)
+            }
+            Self::Shared(ports) => ports.turn(cpu, None, true).map(|outcome| outcome.action),
+        }
+    }
+
+    fn stop(&mut self, cpu: usize, gone: bool) -> Result<u64, SchedError> {
+        let budget = &mut AllocBudget::unlimited();
+        match self {
+            Self::Whole(sched) if gone => sched.exit_current(cpu, budget, &NoopYield),
+            Self::Whole(sched) => sched
+                .block_current(cpu, false, budget, &NoopYield)
+                .map(|(id, _)| id),
+            Self::Shared(ports) => ports.stop(cpu, gone),
+        }
+    }
+
+    fn wake(&mut self, id: u64) -> Wake {
+        match self {
+            Self::Whole(sched) => sched
+                .wake_remote(id, &NoopYield)
+                .map(|(cpu, ipi, _)| Some((cpu, ipi))),
+            Self::Shared(ports) => ports.wake(id, None),
+        }
+    }
+
+    fn refill(&mut self, id: u64, grant: u64) -> Wake {
+        match self {
+            Self::Whole(sched) => sched
+                .refill_thread(id, grant, &NoopYield)
+                .map(|wake| wake.map(|(cpu, ipi, _)| (cpu, ipi))),
+            Self::Shared(ports) => ports.wake(id, Some(grant)),
+        }
+    }
+
+    fn change(&mut self, id: u64, change: Change) -> Result<(), SchedError> {
+        match (self, change) {
+            (Self::Whole(sched), Change::Cancel(severity)) => sched.mark_cancel(id, severity),
+            (Self::Whole(sched), Change::Boost(boost)) => sched.set_pi_boost(id, boost),
+            (Self::Shared(p), Change::Cancel(severity)) => {
+                let at = Ports::at(&p.mask, 0);
+                p.core.mark_cancel(id, severity, at).map(|_| ())
+            }
+            (Self::Shared(p), Change::Boost(boost)) => {
+                let at = Ports::at(&p.mask, 0);
+                p.core.set_pi_boost(id, boost, at).map(|_| ())
+            }
+            (engine, Change::Grant(grant)) => engine.refill(id, grant).map(|_| ()),
+        }
+    }
+
+    fn due(&self, cpu: usize) -> Option<u64> {
+        match self {
+            Self::Whole(sched) => sched.compute_next_deadline(cpu).ok().flatten(),
+            Self::Shared(ports) => ports.due[cpu],
+        }
+    }
+}
+
+/// Id, weight and number of virtual CPUs.
+type Group = (u64, u64, Option<usize>);
+
 struct Bench {
-    sched: Scheduler<'static>,
+    engine: Engine,
     judge: Judge,
     rng: DetRng,
-    budget: AllocBudget,
     plant: Plant,
     next_id: u64,
 }
 
 impl Bench {
-    fn new(cpus: &[CpuTopology], seed: u64, plant: Plant, only: Option<Oracle>) -> Self {
-        let mut budget = AllocBudget::unlimited();
+    fn new(
+        kind: Kind,
+        cpus: &[CpuTopology],
+        inbox: usize,
+        groups: &[Group],
+        (seed, plant): (u64, Plant),
+        only: Option<Oracle>,
+    ) -> Self {
+        let mut judge = Judge::new(kind, cpus, inbox, only);
+        let mut given = groups.to_vec();
+        for (id, weight, cap) in &mut given {
+            judge.group(*id, *weight, *cap);
+            if plant == Plant::Weight {
+                *weight = 100;
+            }
+        }
         Self {
-            sched: Scheduler::try_new(cpus, INBOX, &mut budget).expect("valid topology"),
-            judge: Judge::new(cpus, only),
+            engine: Engine::new(kind, cpus, inbox, &given),
+            judge,
             rng: DetRng::new(seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-            budget,
             plant,
             next_id: 1,
         }
@@ -988,24 +1529,13 @@ impl Bench {
         self.judge.fault(Oracle::State, cpu, detail);
     }
 
-    fn add_group(&mut self, id: u64, weight: u64, cap: Option<usize>) {
-        let given = if self.plant == Plant::Weight {
-            100
-        } else {
-            weight
-        };
-        self.sched
-            .add_group(id, given, cap, &mut self.budget)
-            .expect("a new group");
-        self.judge.group(id, weight, cap);
-    }
-
     fn spawn(&mut self, told: ThreadSpec) {
         let mut given = told;
         match self.plant {
             Plant::Deadline => given.deadline_ns = told.deadline_ns.map(|d| (1 << 62) - d),
             Plant::Lane if told.lane == LaneKind::Cancel => given.lane = LaneKind::Ready,
             Plant::Node => given.home_node ^= 1,
+            Plant::Level if told.group == 1 => given.base_priority -= 1,
             Plant::Grant => {
                 if let BudgetMode::Own { remaining_ns, .. } = &mut given.budget {
                     *remaining_ns += 1;
@@ -1017,30 +1547,38 @@ impl Bench {
     }
 
     fn spawn_as(&mut self, told: ThreadSpec, given: ThreadSpec) {
-        match self.sched.spawn_thread(given, &mut self.budget, &NoopYield) {
-            Ok(()) => self.judge.spawned(&told),
-            Err(error) => self.refused(told.initial_cpu, "spawn", error),
+        let cpu = told.initial_cpu;
+        let shared = self.judge.kind == Kind::Shared;
+        let full = shared && self.judge.posts[cpu] == self.judge.inbox;
+        match self.engine.spawn(given) {
+            Ok(()) if !full => self.judge.spawned(&told),
+            Err(SchedError::InboxFull) if full => {
+                self.judge.tally.hit("spawn refused by a full inbox");
+            }
+            got => {
+                let detail = format!("spawn: {got:?}, full inbox: {full}");
+                self.judge.fault(Oracle::State, cpu, detail);
+            }
         }
     }
 
     fn tick(&mut self, cpu: usize, now: u64) {
-        match self
-            .sched
-            .on_timer_tick(cpu, now, &mut self.budget, &NoopYield)
-        {
+        match self.engine.tick(cpu, now) {
             Ok(outcome) => self.judge.ticked(cpu, now, &outcome),
             Err(error) => self.refused(cpu, "tick", error),
         }
         if self.plant == Plant::Charge && now > 20 * MS && self.judge.running(cpu).is_some() {
             self.plant = Plant::None;
-            if let Err(error) = self.sched.charge_running(cpu, 1_000) {
+            if let Engine::Whole(sched) = &mut self.engine
+                && let Err(error) = sched.charge_running(cpu, 1_000)
+            {
                 self.refused(cpu, "charge", error);
             }
         }
     }
 
     fn dispatch(&mut self, cpu: usize) {
-        match self.sched.dispatch_cpu(cpu, &mut self.budget, &NoopYield) {
+        match self.engine.dispatch(cpu) {
             Ok(action) => self.judge.turned(cpu, false, &action),
             Err(error) => self.refused(cpu, "dispatch", error),
         }
@@ -1050,10 +1588,7 @@ impl Bench {
         let Some(id) = self.judge.running(cpu) else {
             return;
         };
-        match self
-            .sched
-            .yield_current(cpu, id, &mut self.budget, &NoopYield)
-        {
+        match self.engine.yield_current(cpu, id) {
             Ok(action) => {
                 self.judge.tally.hit("yield");
                 self.judge.turned(cpu, true, &action);
@@ -1066,21 +1601,14 @@ impl Bench {
         if self.judge.running(cpu).is_none() {
             return;
         }
-        let stopped = if gone || self.plant == Plant::Stop {
-            self.sched.exit_current(cpu, &mut self.budget, &NoopYield)
-        } else {
-            self.sched
-                .block_current(cpu, false, &mut self.budget, &NoopYield)
-                .map(|(id, _)| id)
-        };
-        match stopped {
+        match self.engine.stop(cpu, gone || self.plant == Plant::Stop) {
             Ok(id) => self.judge.stopped(cpu, id, gone),
             Err(error) => self.refused(cpu, "stop", error),
         }
     }
 
     fn wake(&mut self, id: u64) {
-        let got = self.sched.wake_remote(id, &NoopYield);
+        let got = self.engine.wake(id);
         self.judge.woken(id, got);
     }
 
@@ -1092,7 +1620,7 @@ impl Bench {
 
     /// The next timer: on time, late, or early for no reason.
     fn next_tick(&mut self, cpu: usize, now: u64) -> u64 {
-        let due = self.sched.compute_next_deadline(cpu).ok().flatten();
+        let due = self.engine.due(cpu);
         let next = match (due, self.below(8)) {
             (Some(at), 0..=4) => at,
             (Some(at), 5 | 6) => at.saturating_add(self.below(MS)),
@@ -1115,9 +1643,16 @@ impl Bench {
                 }
             }
             7 => {
-                if let Some(id) = self.pick(live) {
-                    // A caller that insists fills the inbox of that CPU.
-                    let times = if self.below(4) == 0 { INBOX + 1 } else { 1 };
+                // Whoever insists fills an inbox. `SchedCore` posts once for each thread.
+                let insists = self.below(4) == 0;
+                let shared = self.judge.kind == Kind::Shared;
+                if insists && shared {
+                    for id in self.judge.ids(live) {
+                        self.wake(id);
+                        self.grant(id, 1);
+                    }
+                } else if let Some(id) = self.pick(live) {
+                    let times = if insists { self.judge.inbox + 1 } else { 1 };
                     for _ in 0..times {
                         self.wake(id);
                     }
@@ -1127,31 +1662,34 @@ impl Bench {
             11 => {
                 if let Some(id) = self.pick(live) {
                     let severity = self.below(4) as u8;
-                    match self.sched.mark_cancel(id, severity) {
-                        Ok(()) => self.judge.cancelled(id, severity),
-                        Err(error) => self.refused(cpu, "cancel", error),
-                    }
+                    self.change(id, Change::Cancel(severity));
                 }
             }
             12 => {
                 if let Some(id) = self.pick(live) {
                     let boost = Some(self.below(7) as u8).filter(|b| *b > 3);
-                    match self.sched.set_pi_boost(id, boost) {
-                        Ok(()) => self.judge.boosted(id, boost),
-                        Err(error) => self.refused(cpu, "boost", error),
-                    }
+                    self.change(id, Change::Boost(boost));
                 }
             }
             _ => {
                 let poor = self.pick(|t| live(t) && t.left() == 0);
                 if let Some(id) = poor.or_else(|| self.pick(live)) {
                     let grant = 1 + self.below(8 * MS);
-                    let got = self.sched.refill_thread(id, grant, &NoopYield);
-                    self.judge.refilled(id, grant, got);
+                    self.grant(id, grant);
                 }
             }
         }
         self.dispatch(cpu);
+    }
+
+    fn grant(&mut self, id: u64, grant: u64) {
+        let got = self.engine.refill(id, grant);
+        self.judge.refilled(id, grant, got);
+    }
+
+    fn change(&mut self, id: u64, change: Change) {
+        let got = self.engine.change(id, change);
+        self.judge.asked(id, change, got);
     }
 
     fn spawn_any(&mut self, now: u64) {
@@ -1216,8 +1754,8 @@ fn drive(
                     return Ok(());
                 }
                 step(&mut bench, id, now);
-                let Bench { judge, sched, .. } = &mut *bench;
-                judge.audit(id, sched);
+                let Bench { judge, engine, .. } = &mut *bench;
+                judge.audit(id, engine);
                 bench.next_tick(id, now)
             };
             vcpu.sleep_until(next)?;
@@ -1262,13 +1800,14 @@ fn busy_thread(id: u64, group: u64, lane: LaneKind, cpu: usize) -> ThreadSpec {
     }
 }
 
-/// Every operation in seeded order on two to four CPUs. Group 3 may use two slots.
-pub fn churn(seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
+/// Every operation in seeded order on two to four CPUs. Group 3 may use two slots of
+/// [`Scheduler`]. [`SchedCore`] hands the slots round among the CPUs, which this judge does not
+/// know. [`race`] checks that.
+pub fn churn(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
     let cpus = 2 + (seed % 3) as usize;
-    let mut bench = Bench::new(&machine(cpus), seed, plant, only);
-    for (id, weight, cap) in [(1, 100, None), (2, 300, None), (3, 200, Some(2))] {
-        bench.add_group(id, weight, cap);
-    }
+    let cap = (kind == Kind::Whole).then_some(2);
+    let groups = [(1, 100, None), (2, 300, None), (3, 200, cap)];
+    let bench = Bench::new(kind, &machine(cpus), 4, &groups, (seed, plant), only);
     drive(bench, seed, 400 * MS, |bench, cpu, now| {
         bench.mix(cpu, now);
     })
@@ -1277,7 +1816,7 @@ pub fn churn(seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, S
 /// Pinned threads that never block, in phases of two seconds. Seed 0 confines the lighter
 /// group to one of two CPUs. Seed 1 confines it to one of four, then lets it spread out.
 /// Other seeds draw weights, CPUs and phases.
-pub fn hold(seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
+pub fn hold(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
     const PHASE: u64 = 2_000 * MS;
     /// The groups that are busy, each with a CPU where it is.
     type Busy = BTreeSet<(u64, usize)>;
@@ -1316,9 +1855,9 @@ pub fn hold(seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, St
             (machine(cpus), weights, phases)
         }
     };
-    let mut bench = Bench::new(&topology, seed, plant, only);
-    for (g, &weight) in (1u64..).zip(&weights) {
-        bench.add_group(g, weight, None);
+    let groups: Vec<Group> = (1..).zip(weights).map(|(g, w)| (g, w, None)).collect();
+    let mut bench = Bench::new(kind, &topology, 8, &groups, (seed, plant), only);
+    for (g, ..) in groups {
         for cpu in 0..topology.len() {
             bench.spawn(busy_thread(g * 100 + cpu as u64, g, LaneKind::Ready, cpu));
         }
@@ -1345,10 +1884,15 @@ pub fn hold(seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, St
 /// Five cancellations that never finish beside one ordinary thread on CPU 0, while CPU 1 runs
 /// another ordinary thread of the same group. `demoted` gives the scheduler one of the five
 /// as an ordinary thread.
-pub fn flood(seed: u64, demoted: bool, only: Option<Oracle>) -> Result<Outcome, String> {
+pub fn flood(
+    kind: Kind,
+    seed: u64,
+    demoted: bool,
+    only: Option<Oracle>,
+) -> Result<Outcome, String> {
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
-    let mut bench = Bench::new(&cpus, seed, Plant::None, only);
-    bench.add_group(1, 100, None);
+    let groups = [(1, 100, None)];
+    let mut bench = Bench::new(kind, &cpus, 8, &groups, (seed, Plant::None), only);
     for id in 1..=5 {
         let told = busy_thread(id, 1, LaneKind::Cancel, 0);
         let mut given = told;
@@ -1361,5 +1905,930 @@ pub fn flood(seed: u64, demoted: bool, only: Option<Oracle>) -> Result<Outcome, 
     bench.spawn(busy_thread(7, 1, LaneKind::Ready, 1));
     drive(bench, seed, 1_000 * MS, |bench, cpu, now| {
         bench.tick(cpu, now);
+    })
+}
+
+// Several virtual CPUs inside one `SchedCore` at the same time.
+
+/// What the caller of the scheduler does wrong on purpose in a race.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Slip {
+    None,
+    /// Some interrupts between CPUs do not arrive.
+    Kick,
+    /// A CPU reports the switch before it has saved the registers.
+    Switched,
+    /// A thread looks for letters first and reads its wake count after that.
+    Seen,
+    /// A slot counts as left while its thread still runs.
+    Slot,
+    /// Some CPU time that was promised never comes.
+    Grant,
+    /// Interrupts are masked before the call, as under another lock.
+    Mask,
+    /// The clock stands still, so no slice ends.
+    Clock,
+}
+
+/// The interrupt mask of a virtual CPU. Every lock of the scheduler masks once, so the depth is
+/// the number of locks that the CPU holds or asks for.
+#[derive(Default)]
+struct Nest {
+    depth: Cell<u32>,
+    worst: Cell<u32>,
+}
+
+impl IrqMask for Nest {
+    fn save_and_mask(&self) -> bool {
+        let depth = self.depth.get();
+        self.depth.set(depth + 1);
+        self.worst.set(self.worst.get().max(depth + 1));
+        depth != 0
+    }
+
+    fn restore(&self, _prev_masked: bool) {
+        self.depth.set(self.depth.get() - 1);
+    }
+
+    fn is_masked(&self) -> bool {
+        self.depth.get() != 0
+    }
+}
+
+/// A thread as the observer of a race knows it.
+#[derive(Clone, Debug, Default)]
+struct Runner {
+    group: u64,
+    pinned: bool,
+    /// Its spawn has returned, so others may name it.
+    known: bool,
+    ended: bool,
+    /// Letters sent to it, and those that it has read.
+    mail: u64,
+    read: u64,
+    /// It went to sleep, and nobody has woken it since.
+    sleeps: bool,
+    /// The CPU that has its registers.
+    on: Option<usize>,
+    last: Option<usize>,
+    registers: u64,
+    /// How many dispatches each CPU had done when the thread last became ready.
+    ready: Option<Vec<u64>>,
+    /// Dispatches of all CPUs since then.
+    waited: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RacingCpu {
+    /// In a call of the scheduler, or between two calls that belong together.
+    inside: bool,
+    kicked: bool,
+    /// The thread whose code runs here.
+    executes: Option<u64>,
+    dispatches: u64,
+    /// While it sleeps: how many dispatches each CPU had done when it began.
+    asleep: Option<Vec<u64>>,
+}
+
+/// What the observer writes down, between two steps of a virtual CPU and never during one.
+#[derive(Default)]
+struct Account {
+    runners: BTreeMap<u64, Runner>,
+    cpus: Vec<RacingCpu>,
+    next_id: u64,
+    /// Changes from outside that are still to come.
+    changes_left: u64,
+    /// Wakes and refills that a full inbox has refused. Someone tries them again.
+    owed: usize,
+    granted: u64,
+    remaining: u64,
+    charged: u64,
+    runtime: u64,
+    tally: Tally,
+    fault: Option<String>,
+}
+
+struct Race {
+    core: SchedCore,
+    account: Mutex<Account>,
+    clock: AtomicU64,
+    /// For each group, how many of its threads may run at once.
+    caps: Vec<(u64, Option<usize>)>,
+    /// No thread sleeps before the end, and nothing changes from outside. Then every thread has
+    /// to get its turns.
+    crowd: bool,
+    /// Many threads begin on one CPU, whose queue has to grow. Memory is often short.
+    many: bool,
+    /// All CPUs are on one node, so each may take what waits anywhere.
+    one_node: bool,
+    patience: u64,
+    slip: Slip,
+}
+
+/// How many dispatches of all CPUs a thread in a crowd may wait. All others of its group can be
+/// before it. For each of them the group may first have to be overdue and then let both groups
+/// have the turns that the clocks give. In a crowd a slice is two dispatches long.
+fn patience(cpus: usize, threads: usize) -> u64 {
+    let overdue = 2 * GROUP_WAIT_NS / DEFAULT_TIMESLICE_NS;
+    let turns = 2 * u64::from(CLOCK_TURN_LIMIT + 1);
+    (threads / 2) as u64 * (overdue + 2 * turns * cpus as u64)
+}
+
+fn crowd_size(cpus: usize) -> usize {
+    2 * cpus + 2
+}
+
+impl Account {
+    fn blame(&mut self, detail: impl FnOnce() -> String) {
+        if self.fault.is_none() {
+            self.fault = Some(detail());
+        }
+    }
+
+    fn dispatches(&self) -> Vec<u64> {
+        self.cpus.iter().map(|cpu| cpu.dispatches).collect()
+    }
+
+    /// Whoever sent something to the thread has come back from the scheduler.
+    fn became_ready(&mut self, id: u64) {
+        let now = self.dispatches();
+        if let Some(t) = self.runners.get_mut(&id)
+            && ((t.sleeps && t.mail > t.read) || t.ready.is_some())
+        {
+            t.sleeps = false;
+            t.waited = 0;
+            t.ready = Some(now);
+        }
+    }
+
+    fn executing(&self, group: u64) -> usize {
+        let ids = self.cpus.iter().filter_map(|cpu| cpu.executes);
+        ids.filter(|id| self.runners[id].group == group).count()
+    }
+}
+
+impl Race {
+    fn account(&self) -> MutexGuard<'_, Account> {
+        self.account
+            .lock()
+            .expect("a virtual CPU of this race panicked")
+    }
+
+    /// Nothing new comes, and threads end when they run.
+    fn closing(&self, seen: &Account) -> bool {
+        if self.crowd {
+            seen.dispatches().iter().sum::<u64>() > 2 * self.patience
+        } else {
+            seen.changes_left == 0
+        }
+    }
+
+    fn over(&self) -> bool {
+        let seen = self.account();
+        seen.fault.is_some() || (seen.runners.is_empty() && self.closing(&seen))
+    }
+
+    fn has_room(&self, seen: &Account, group: u64) -> bool {
+        let cap = self.caps.iter().find(|(id, _)| *id == group);
+        cap.and_then(|(_, cap)| *cap)
+            .is_none_or(|cap| seen.executing(group) < cap)
+    }
+
+    /// `me` sleeps. When no CPU is inside the scheduler and no interrupt is on its way, nothing
+    /// may wait that could go on.
+    fn rest(&self, seen: &mut Account, me: usize) {
+        let busy = seen.owed != 0 || seen.cpus.iter().any(|cpu| cpu.inside || cpu.kicked);
+        let Some(began) = seen.cpus[me].asleep.clone().filter(|_| !busy) else {
+            return;
+        };
+        let all = seen.cpus.iter().all(|cpu| cpu.asleep.is_some());
+        let mut fault = None;
+        for (id, t) in &seen.runners {
+            if t.sleeps && t.mail > t.read {
+                fault = Some(format!("{id} sleeps and has {} letters", t.mail - t.read));
+            }
+            let Some(ready) = &t.ready else { continue };
+            // A CPU that is busy may first have to come round to the thread.
+            let came_round = seen.cpus.iter().enumerate().all(|(cpu, other)| {
+                other.executes.is_none() || other.dispatches >= ready[cpu].max(began[cpu]) + 2
+            });
+            let can_run = self.one_node && !t.pinned && self.has_room(seen, t.group);
+            if all || (can_run && came_round) {
+                fault = Some(format!(
+                    "{id} is ready while CPU {me} sleeps, all asleep: {all}"
+                ));
+            }
+        }
+        if let Some(fault) = fault {
+            let state = format!("{fault}. {:?} {:?}", seen.runners, seen.cpus);
+            seen.blame(|| state);
+        }
+    }
+}
+
+/// One virtual CPU of a race.
+struct Racer<'a> {
+    race: &'a Race,
+    at: At<'a, Nest>,
+    rng: DetRng,
+    /// Threads that still need a wake, and a refill before it if there is a grant.
+    owed: Vec<(u64, u64)>,
+}
+
+impl Racer<'_> {
+    fn below(&mut self, limit: u64) -> u64 {
+        (self.rng.next_u64() >> 16) % limit
+    }
+
+    fn pause(&self, point: &'static str) {
+        self.at.hook.yield_at(point);
+    }
+
+    /// Something holds this CPU up for as long as the others need for a dispatch or two, as
+    /// an NMI could. Between two steps in the wrong order that is when the mistake shows.
+    fn linger(&self, point: &'static str, pauses: usize) {
+        for _ in 0..pauses {
+            self.pause(point);
+        }
+    }
+
+    fn cpu<R>(&self, change: impl FnOnce(&mut RacingCpu) -> R) -> R {
+        change(&mut self.race.account().cpus[self.at.cpu])
+    }
+
+    fn kick(&mut self, cpus: CpuSet) {
+        let count = self.race.account().cpus.len();
+        for cpu in (0..count).filter(|cpu| cpus >> cpu & 1 != 0) {
+            if self.race.slip == Slip::Kick && self.below(4) == 0 {
+                continue;
+            }
+            self.race.account().cpus[cpu].kicked = true;
+        }
+    }
+
+    fn owe(&mut self, id: u64, grant: u64) {
+        self.owed.push((id, grant));
+        self.race.account().owed += 1;
+    }
+
+    /// Judge the answer to something that was asked for thread `id`.
+    fn answered(&mut self, id: u64, what: &str, got: Result<Option<CpuId>, SchedError>) -> bool {
+        match got {
+            Ok(cpu) => {
+                self.race.account().became_ready(id);
+                self.kick(cpu.map_or(0, |cpu| 1 << cpu));
+            }
+            Err(SchedError::InboxFull) => self.race.account().tally.hit("refused by a full inbox"),
+            Err(error) => {
+                let mut seen = self.race.account();
+                if seen.runners.get(&id).is_some_and(|t| !t.ended) {
+                    seen.blame(|| format!("{what} of {id}: {error:?}"));
+                }
+            }
+        }
+        got.is_ok()
+    }
+
+    fn wake(&mut self, id: u64) {
+        let got = self.race.core.wake(id, self.at);
+        if got == Err(SchedError::BudgetExhausted) {
+            return self.owe(id, 1 + MS);
+        }
+        self.answered(id, "wake", got);
+        if got == Err(SchedError::InboxFull) {
+            self.owe(id, 0);
+        }
+    }
+
+    fn write_to(&mut self, id: u64) {
+        if let Some(t) = self.race.account().runners.get_mut(&id) {
+            t.mail += 1;
+        }
+        self.wake(id);
+    }
+
+    fn grant(&mut self, id: u64, grant: u64) -> bool {
+        let lost = self.race.slip == Slip::Grant && self.below(4) == 0;
+        let got = if lost {
+            Ok(None)
+        } else {
+            self.race.core.refill(id, grant, self.at)
+        };
+        if got.is_ok() {
+            self.race.account().granted += grant;
+        }
+        self.answered(id, "refill", got)
+    }
+
+    fn pay_debts(&mut self) {
+        for (id, grant) in std::mem::take(&mut self.owed) {
+            self.race.account().owed -= 1;
+            if grant == 0 || self.grant(id, grant) {
+                self.wake(id);
+            } else if self.race.account().runners.contains_key(&id) {
+                self.owe(id, grant);
+            }
+        }
+    }
+
+    /// Spawn a thread, `here` if it has to stay on this CPU.
+    fn spawn(&mut self, group: u64, budget: u64, here: bool) {
+        let cpus = self.race.account().cpus.len() as u64;
+        let id = {
+            let mut seen = self.race.account();
+            seen.next_id += 1;
+            seen.next_id
+        };
+        let (any, crowd) = (self.below(cpus) as usize, self.race.crowd);
+        let cpu = if here { self.at.cpu } else { any };
+        let pinned = self.below(4) == 0 || here;
+        let spec = ThreadSpec {
+            base_priority: if !crowd && self.below(4) == 0 { 5 } else { 4 },
+            pinned,
+            budget: BudgetMode::Own {
+                remaining_ns: budget,
+                exhaustion: match self.below(3) {
+                    0 => ExhaustionPolicy::Cancel,
+                    1 => ExhaustionPolicy::Fail,
+                    _ => ExhaustionPolicy::Throttle,
+                },
+            },
+            ..busy_thread(id, group, LaneKind::Ready, cpu)
+        };
+        // The spawn counts as a first letter that wakes it.
+        let runner = Runner {
+            group,
+            pinned,
+            mail: 1,
+            sleeps: true,
+            ..Runner::default()
+        };
+        self.race.account().runners.insert(id, runner);
+        let got = self.race.core.spawn(&spec, self.at);
+        if self.answered(id, "spawn", got) {
+            let mut seen = self.race.account();
+            seen.granted += budget;
+            if let Some(t) = seen.runners.get_mut(&id) {
+                t.known = true;
+            }
+        } else {
+            self.race.account().runners.remove(&id);
+        }
+    }
+
+    /// Another thread or a device asks for something.
+    fn meddle(&mut self) {
+        {
+            let mut seen = self.race.account();
+            if seen.changes_left == 0 {
+                return;
+            }
+            seen.changes_left -= 1;
+        }
+        let ids: Vec<u64> = {
+            let seen = self.race.account();
+            let known = seen.runners.iter().filter(|(_, t)| t.known && !t.ended);
+            known.map(|(&id, _)| id).collect()
+        };
+        let kind = self.below(8);
+        if ids.is_empty() || (kind == 0 && ids.len() < 8) {
+            let group = 1 + self.below(self.race.caps.len() as u64);
+            let budget = [1 << 40, 3 * MS][self.below(2) as usize];
+            return self.spawn(group, budget, false);
+        }
+        let id = ids[self.below(ids.len() as u64) as usize];
+        match kind {
+            1..=4 => self.write_to(id),
+            5 => {
+                let grant = 1 + self.below(MS);
+                self.grant(id, grant);
+            }
+            6 => {
+                let boost = Some(self.below(7) as u8).filter(|b| *b > 3);
+                let got = self.race.core.set_pi_boost(id, boost, self.at);
+                self.answered(id, "boost", got);
+            }
+            _ => {
+                let severity = self.below(4) as u8;
+                let got = self.race.core.mark_cancel(id, severity, self.at);
+                self.answered(id, "cancel", got);
+            }
+        }
+    }
+
+    fn now(&mut self) -> u64 {
+        let step = match (self.race.slip, self.race.crowd) {
+            (Slip::Clock, _) => 0,
+            (_, true) => DEFAULT_TIMESLICE_NS / 2,
+            _ => 1 + self.below(DEFAULT_TIMESLICE_NS / 2),
+        };
+        self.race.clock.fetch_add(step, Relaxed) + step
+    }
+
+    fn blame(&self, detail: impl FnOnce() -> String) {
+        self.race.account().blame(detail);
+    }
+
+    /// From the first dispatch until the race is over.
+    fn run(&mut self, port: &mut CpuPort, stopped: &dyn Fn() -> bool) {
+        let me = self.at.cpu;
+        // The thread whose registers are on this CPU, and what they hold.
+        let (mut loaded, mut registers) = (None, 0);
+        // The thread that has blocked or ended since the last dispatch.
+        let mut left: Option<(u64, bool)> = None;
+        let mut gives_up = false;
+        while !self.race.over() && !stopped() {
+            self.cpu(|cpu| {
+                cpu.executes = None;
+                cpu.inside = true;
+                cpu.kicked = false;
+            });
+            self.pay_debts();
+            if self.below(3) == 0 {
+                self.meddle();
+            }
+
+            let now = self.now();
+            let short = if self.race.many { 2 } else { 8 };
+            let mut budget = if !self.race.crowd && self.below(short) == 0 {
+                AllocBudget::fail_on(1)
+            } else {
+                AllocBudget::unlimited()
+            };
+            let (core, at) = (&self.race.core, self.at);
+            let got = if gives_up && port.current().is_some() {
+                core.yield_current(port, now, &mut budget, at)
+            } else {
+                core.tick(port, now, &mut budget, at)
+            };
+            let outcome = match got {
+                Ok(outcome) => outcome,
+                Err(SchedError::OutOfMemory) => {
+                    self.race.account().tally.hit("no memory");
+                    continue;
+                }
+                Err(error) => return self.blame(|| format!("dispatch: {error:?}")),
+            };
+            let spent = match outcome.budget_event {
+                BudgetEvent::ThreadBudgetExhausted { thread }
+                | BudgetEvent::ThreadThrottled { thread, .. }
+                | BudgetEvent::RegionCancelledCostBudget { thread, .. } => Some(thread),
+                BudgetEvent::None | BudgetEvent::DonatedCallCancelledCostBudget { .. } => None,
+            };
+            {
+                let mut seen = self.race.account();
+                seen.charged += outcome.charged_ns;
+                if let Some(id) = spent {
+                    seen.tally.hit("budget spent");
+                    if let Some(t) = seen.runners.get_mut(&id) {
+                        // The refill that follows is a letter too.
+                        t.sleeps = true;
+                        t.mail += 1;
+                    }
+                }
+            }
+            if let Some(id) = spent {
+                let grant = MS + self.below(1 << 30);
+                self.owe(id, grant);
+            }
+
+            let (from, to, deadline) = match outcome.action {
+                DispatchAction::Switch {
+                    from,
+                    to,
+                    next_deadline_ns,
+                    ..
+                } => (from, Some(to), next_deadline_ns),
+                DispatchAction::Idle {
+                    from,
+                    next_deadline_ns,
+                } => (from, None, next_deadline_ns),
+                DispatchAction::Continue {
+                    thread,
+                    next_deadline_ns,
+                    ..
+                } => (Some(thread), Some(thread), next_deadline_ns),
+                DispatchAction::RunFinalizer { ticket_id, .. } => {
+                    return self.blame(|| format!("ran finalizer {ticket_id}"));
+                }
+            };
+            if from != loaded {
+                return self.blame(|| {
+                    format!("CPU {me} has the registers of {loaded:?} and is told to save {from:?}")
+                });
+            }
+            if from != to {
+                if self.race.slip == Slip::Switched {
+                    self.switched(port);
+                    // Those whom this report calls come at once, and another CPU needs a
+                    // whole dispatch to take the thread.
+                    let kicks = port.take_kicks();
+                    self.kick(kicks);
+                    self.linger("race_save", 512);
+                }
+                self.pause("race_save");
+                if let Some(id) = from {
+                    let mut seen = self.race.account();
+                    let now = seen.dispatches();
+                    let stopped = spent == Some(id) || left.is_some_and(|(gone, _)| gone == id);
+                    if let Some(t) = seen.runners.get_mut(&id) {
+                        t.on = None;
+                        t.last = Some(me);
+                        t.registers = registers;
+                        if !stopped {
+                            t.waited = 0;
+                            t.ready = Some(now);
+                        }
+                    }
+                }
+                if self.race.slip != Slip::Switched {
+                    self.switched(port);
+                }
+                self.pause("race_load");
+                if let Some(id) = to {
+                    let mut seen = self.race.account();
+                    let Some(t) = seen.runners.get_mut(&id) else {
+                        return seen.blame(|| format!("CPU {me} runs {id}, which is gone"));
+                    };
+                    if let Some(other) = t.on.replace(me) {
+                        return seen.blame(|| {
+                            format!("CPU {me} loads {id} while CPU {other} has its registers")
+                        });
+                    }
+                    registers = t.registers;
+                    let moved = t.last.is_some_and(|last| last != me);
+                    seen.tally.hit("switch");
+                    if moved {
+                        seen.tally.hit("thread that changes its CPU");
+                    }
+                }
+                loaded = to;
+            }
+            let kicks = port.take_kicks();
+            self.kick(kicks);
+            if let Some((id, true)) = left.take() {
+                self.reap(id);
+            }
+
+            let running = port.current().map(|t| t.id);
+            if running != to {
+                return self.blame(|| format!("CPU {me} was given {to:?} and has {running:?}"));
+            }
+            {
+                let mut seen = self.race.account();
+                seen.cpus[me].dispatches += 1;
+                let limit = self.race.patience;
+                let mut late = None;
+                for (id, t) in &mut seen.runners {
+                    if Some(*id) != running && t.ready.is_some() {
+                        t.waited += 1;
+                        if self.race.crowd && t.waited > limit {
+                            late = Some(*id);
+                        }
+                    }
+                }
+                let waits = seen.runners.values().map(|t| t.waited).max().unwrap_or(0);
+                seen.tally.longest_wait = seen.tally.longest_wait.max(waits);
+                seen.tally.trace = (seen.tally.trace ^ running.unwrap_or(0) ^ ((me as u64) << 40))
+                    .wrapping_mul(0x0100_0000_01b3);
+                if let Some(id) = late {
+                    seen.blame(|| format!("{id} waited {limit} dispatches"));
+                }
+            }
+            let Some(id) = running else {
+                if deadline.is_none() && self.owed.is_empty() {
+                    self.sleep(stopped);
+                }
+                self.pause("irq_spin_wait");
+                continue;
+            };
+            {
+                let mut seen = self.race.account();
+                if let Some(t) = seen.runners.get_mut(&id) {
+                    t.sleeps = false;
+                    t.ready = None;
+                    t.waited = 0;
+                }
+                seen.cpus[me].inside = false;
+                seen.cpus[me].executes = Some(id);
+                let group = seen.runners[&id].group;
+                let cap = self.race.caps.iter().find(|(id, _)| *id == group);
+                let (cap, count) = (cap.and_then(|(_, cap)| *cap), seen.executing(group));
+                if cap.is_some_and(|cap| count > cap) {
+                    seen.blame(|| format!("{count} threads of group {group} run, cap {cap:?}"));
+                }
+            }
+            for _ in 0..self.below(6) {
+                if self.cpu(|cpu| cpu.kicked) {
+                    break;
+                }
+                self.pause("race_user");
+            }
+            gives_up = self.below(4) == 0;
+            left = self.end_of_burst(port, id, &mut registers);
+        }
+    }
+
+    fn switched(&self, port: &mut CpuPort) {
+        if let Err(error) = self.race.core.switched(port, self.at) {
+            self.blame(|| format!("switched: {error:?}"));
+        }
+        self.pause("race_switched");
+    }
+
+    /// The thread reads its letters, goes on, blocks or ends. The answer names it if it stopped.
+    fn end_of_burst(
+        &mut self,
+        port: &mut CpuPort,
+        id: u64,
+        registers: &mut u64,
+    ) -> Option<(u64, bool)> {
+        let me = self.at.cpu;
+        let ends = self.below(6) == 0;
+        let keeps_slot = self.below(2) == 0;
+        let (unread, closing) = {
+            let mut seen = self.race.account();
+            seen.cpus[me].inside = true;
+            let closing = self.race.closing(&seen);
+            let t = seen.runners.get_mut(&id)?;
+            let unread = t.mail > t.read;
+            t.read = t.mail;
+            *registers += 1;
+            t.ended = !unread && (closing || (ends && !self.race.crowd));
+            (unread, closing)
+        };
+        if unread || (self.race.crowd && !closing) {
+            return None;
+        }
+        let ended = self.race.account().runners[&id].ended;
+        if ended {
+            self.cpu(|cpu| cpu.executes = None);
+            let now = self.now();
+            match self.race.core.exit(port, now, self.at) {
+                Ok(gone) if gone == id => return Some((id, true)),
+                got => self.blame(|| format!("exit of {id}: {got:?}")),
+            }
+            return None;
+        }
+
+        let has_letters = || {
+            let seen = self.race.account();
+            seen.runners[&id].mail > seen.runners[&id].read
+        };
+        let early = self.race.slip == Slip::Seen;
+        if early && has_letters() {
+            return None;
+        }
+        if early {
+            self.linger("race_seen", 64);
+        }
+        let wakes = match self.race.core.wakes_of(id, self.at) {
+            Ok(wakes) => wakes,
+            Err(error) => {
+                self.blame(|| format!("wakes of {id}: {error:?}"));
+                return None;
+            }
+        };
+        self.pause("race_seen");
+        if !early && has_letters() {
+            return None;
+        }
+        {
+            let mut seen = self.race.account();
+            if !keeps_slot {
+                seen.cpus[me].executes = None;
+            }
+            if let Some(t) = seen.runners.get_mut(&id) {
+                t.sleeps = true;
+            }
+        }
+        let now = self.now();
+        match self.race.core.block(port, now, wakes, keeps_slot, self.at) {
+            Ok((_, token)) => {
+                if self.race.slip != Slip::Slot {
+                    self.pause("race_slot");
+                    self.cpu(|cpu| cpu.executes = None);
+                }
+                if let Some(token) = token {
+                    match self.race.core.ack_slot_relinquish(token, me) {
+                        Ok(cpus) => self.kick(cpus),
+                        Err(error) => self.blame(|| format!("slot of {id}: {error:?}")),
+                    }
+                    self.race.account().tally.hit("slot left in two steps");
+                }
+                if self.race.slip == Slip::Slot {
+                    self.linger("race_slot", 64);
+                }
+                for _ in 0..4 {
+                    self.pause("race_slot");
+                }
+                Some((id, false))
+            }
+            Err(SchedError::WakePending) => {
+                let mut seen = self.race.account();
+                seen.tally.hit("wake before the block");
+                if let Some(t) = seen.runners.get_mut(&id) {
+                    t.sleeps = false;
+                    t.ready = None;
+                }
+                None
+            }
+            Err(error) => {
+                self.blame(|| format!("block of {id}: {error:?}"));
+                None
+            }
+        }
+    }
+
+    fn reap(&mut self, id: u64) {
+        let got = self.race.core.reap(id, self.at);
+        let mut seen = self.race.account();
+        match got {
+            Ok(record) => {
+                if let BudgetMode::Own { remaining_ns, .. } = record.budget {
+                    seen.remaining += remaining_ns;
+                }
+                seen.runtime += record.total_runtime_ns;
+                seen.runners.remove(&id);
+            }
+            Err(error) => seen.blame(|| format!("reap of {id}: {error:?}")),
+        }
+    }
+
+    /// Only an interrupt from another CPU ends this. A device can still raise one here, and
+    /// what it does may be for any thread.
+    fn sleep(&mut self, stopped: &dyn Fn() -> bool) {
+        let me = self.at.cpu;
+        {
+            let mut seen = self.race.account();
+            let now = seen.dispatches();
+            seen.cpus[me].asleep = Some(now);
+            seen.cpus[me].inside = false;
+        }
+        while self.owed.is_empty() && !self.race.over() && !stopped() {
+            let sleeper = {
+                let mut seen = self.race.account();
+                if seen.cpus[me].kicked {
+                    break;
+                }
+                self.race.rest(&mut seen, me);
+                let all = seen.cpus.iter().all(|cpu| cpu.asleep.is_some());
+                let sleepers = seen.runners.iter().find(|(_, t)| t.known && t.sleeps);
+                let id = sleepers.map(|(&id, _)| id);
+                if !self.race.closing(&seen) {
+                    None
+                } else if id.is_none() && all && !seen.runners.is_empty() && seen.owed == 0 {
+                    // Every CPU is asleep, and nobody is left to write to.
+                    let stuck = !seen.cpus.iter().any(|cpu| cpu.inside || cpu.kicked);
+                    let state = format!("nothing goes on: {:?}", seen.runners);
+                    if stuck {
+                        seen.blame(|| state);
+                    }
+                    None
+                } else {
+                    id
+                }
+            };
+            if self.below(4) == 0 {
+                self.cpu(|cpu| cpu.inside = true);
+                match sleeper {
+                    Some(id) => self.write_to(id),
+                    None => self.meddle(),
+                }
+                self.cpu(|cpu| cpu.inside = false);
+            }
+            self.pause("irq_spin_wait");
+        }
+        self.cpu(|cpu| {
+            cpu.asleep = None;
+            cpu.inside = true;
+        });
+    }
+}
+
+/// What a race reached, and the first rule that it broke.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RaceOutcome {
+    pub tally: Tally,
+    pub fault: Option<String>,
+}
+
+/// Two to four virtual CPUs dispatch, steal, wake, ask, block, spawn and end threads on one
+/// [`SchedCore`]. They change over inside its calls, at each point that it names. In a `crowd`
+/// more threads want to run than there are CPUs and slots.
+pub fn race(seed: u64, crowd: bool, slip: Slip) -> Result<RaceOutcome, String> {
+    let cpus = 2 + (seed % 3) as usize;
+    let one_node = seed & 8 == 0;
+    let topology: Vec<_> = (0..cpus)
+        .map(|c| CpuTopology::uniform(c, c / 2, if one_node { 0 } else { c / 2 }))
+        .collect();
+    let cap = 1 + (seed / 3 % 2) as usize;
+    let many = !crowd && seed % 5 == 4;
+    let caps = vec![(1, None), (2, Some(cap))];
+    let mut budget = AllocBudget::unlimited();
+    // Small, so that an inbox is full now and then.
+    let inbox = if crowd || many { 16 } else { 4 };
+    let mut core = SchedCore::try_new(&topology, inbox, 64, &mut budget)
+        .map_err(|error| format!("{error:?}"))?;
+    for &(id, cap) in &caps {
+        core.add_group(id, 100, cap, &mut budget)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    let ports: Vec<_> = (0..cpus)
+        .map(|cpu| {
+            core.open_port(cpu, 0, &mut budget)
+                .map(Some)
+                .map(Mutex::new)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("{error:?}"))?;
+    let race = Race {
+        core,
+        account: Mutex::new(Account {
+            cpus: vec![RacingCpu::default(); cpus],
+            changes_left: if crowd { 0 } else { 60 * cpus as u64 },
+            ..Account::default()
+        }),
+        clock: AtomicU64::new(0),
+        caps,
+        crowd,
+        many,
+        one_node,
+        patience: patience(cpus, crowd_size(cpus)),
+        slip,
+    };
+    // A CPU that waits for its turn makes no progress under PCT, so it proves nothing there
+    // about how long a thread waits.
+    let mode = if crowd || seed.is_multiple_of(2) {
+        ScheduleMode::Uniform
+    } else {
+        ScheduleMode::pct(2, 1 << 13).map_err(|e| format!("PCT mode: {e:?}"))?
+    };
+    cpu::explore_with_mode(cpus, mode, seed, 1 << 20, |vcpu| {
+        let id = vcpu.id();
+        let mut port = ports[id].lock().expect("each port once").take();
+        let hook = LabYield::new(vcpu);
+        let nest = Nest::default();
+        if slip == Slip::Mask {
+            nest.depth.set(1);
+        }
+        let mut racer = Racer {
+            race: &race,
+            at: At {
+                cpu: id,
+                mask: &nest,
+                hook: &hook,
+            },
+            rng: DetRng::new(
+                (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((id as u64 + 1) << 32),
+            ),
+            owed: Vec::new(),
+        };
+        if (crowd || many) && id == 0 {
+            racer.cpu(|cpu| cpu.inside = true);
+            // A queue has room for eight at first.
+            let threads = if many { 12 } else { crowd_size(cpus) };
+            for thread in 0..threads as u64 {
+                racer.spawn(1 + thread % 2, 1 << 50, many);
+            }
+        }
+        if let Some(port) = &mut port {
+            racer.run(port, &|| hook.finish().is_err());
+        }
+        if nest.worst.get() > 1 {
+            let worst = nest.worst.get();
+            racer.blame(|| format!("CPU {id} went for {worst} locks at once"));
+        }
+        hook.finish()
+    })
+    .map_err(|stop| format!("fos-lab stopped: {stop:?}"))?;
+
+    let Race {
+        mut core, account, ..
+    } = race;
+    let mut seen = account.into_inner().map_err(|error| error.to_string())?;
+    let sums = (seen.granted, seen.runtime);
+    let served: u64 = [1, 2]
+        .iter()
+        .filter_map(|&g| core.total_service_ns(g).ok())
+        .sum();
+    let billed = (seen.remaining + seen.charged, served);
+    if sums != billed {
+        seen.blame(|| format!("granted and run {sums:?}, left or billed {billed:?}"));
+    }
+    let queued = (0..cpus).any(|cpu| !core.ready_on(cpu).is_empty());
+    let known = (1..=seen.next_id).any(|id| core.cell_of(id).is_some());
+    let taken = core.slots_of(2).any(|(occupant, _)| occupant.is_some());
+    let counted = [1, 2]
+        .iter()
+        .any(|&g| core.members_of(g).any(|threads| threads != 0));
+    if queued || known || taken || counted {
+        seen.blame(|| {
+            format!("left behind: queue {queued}, cell {known}, slot {taken}, count {counted}")
+        });
+    }
+    Ok(RaceOutcome {
+        tally: seen.tally,
+        fault: seen.fault,
     })
 }

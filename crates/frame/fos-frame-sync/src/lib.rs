@@ -315,9 +315,9 @@ impl MpscInbox {
             .then(|| slot.val.load(Ordering::Relaxed))
     }
 
-    /// Inspect the next committed ticket without freeing the cell. The
+    /// Inspect the next committed ticket without freeing the cell. The single
     /// consumer can reserve output before committing with `pop`.
-    pub fn front(&mut self) -> Option<(usize, u64)> {
+    pub fn front(&self) -> Option<(usize, u64)> {
         let pos = self.dequeue_pos.load(Ordering::Relaxed);
         self.published_at(pos).map(|ticket| (pos, ticket))
     }

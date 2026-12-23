@@ -3,12 +3,15 @@
 //! (`fos-7dr8`, `fos-dej1`, `fos-htx4`, `fos-lwt2`, `fos-5gru`, `fos-2pri`) and `FOS-INV-34`.
 #![forbid(unsafe_code)]
 
-use fos_frame_sync::{AllocBudget, LockClass, NoopYield, SyncError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use fos_frame_sync::{AllocBudget, AtomicIrqMask, LockClass, NoopYield, SyncError, YieldHook};
 use fos_nucleus_region::{Budget, CancelKind, RegionError, RegionOp, RegionReply, RegionRuntime};
+use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
     BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CpuTopology, DEFAULT_TIMESLICE_NS,
     DispatchAction, ExhaustionPolicy, FinalizerWork, LaneKind, OracleFault, SchedError, Scheduler,
-    SchedulerOracle, ThreadSpec, ThreadState,
+    SchedulerOracle, ThreadSpec, ThreadState, TickOutcome,
 };
 
 fn unlimited_own_budget() -> BudgetMode {
@@ -786,6 +789,8 @@ fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
     check_weighted_clock();
     check_tick_balance();
     check_pinned_groups();
+    check_far_weights();
+    check_waiting_groups();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [
@@ -999,6 +1004,134 @@ fn check_pinned_groups() {
         "group 1 got {first} ns of {elapsed} ns, group 2 got {second} ns"
     );
     SchedulerOracle::verify(&s).unwrap();
+}
+
+/// Threads that never block. Each CPU looks once in a slice, so each look ends a turn.
+trait Load {
+    fn add(&mut self, new: ThreadSpec);
+    /// Who runs on `cpu` from now on.
+    fn turn(&mut self, cpu: usize, now_ns: u64) -> u64;
+}
+
+impl Load for Scheduler<'_> {
+    fn add(&mut self, new: ThreadSpec) {
+        self.arrives(new);
+    }
+
+    fn turn(&mut self, cpu: usize, now_ns: u64) -> u64 {
+        let mut budget = AllocBudget::unlimited();
+        self.on_timer_tick(cpu, now_ns, &mut budget, &NoopYield)
+            .unwrap();
+        self.cpu(cpu).unwrap().current.unwrap()
+    }
+}
+
+impl Load for SharedTurns {
+    fn add(&mut self, new: ThreadSpec) {
+        self.core.spawn(&new, quiet(0, &self.mask)).unwrap();
+    }
+
+    fn turn(&mut self, cpu: usize, now_ns: u64) -> u64 {
+        self.look(cpu, now_ns);
+        self.ports[cpu].current().unwrap().id
+    }
+}
+
+/// The turns of each of `threads`, given as group and CPU, and the most turns of its CPU that
+/// went to others before it had the next one.
+fn turns_under(
+    mut s: Box<dyn Load>,
+    cpus: usize,
+    threads: &[(u64, usize)],
+    slices: u64,
+) -> Vec<(u64, u64)> {
+    for (id, &(group, cpu)) in (0..).zip(threads) {
+        let mut t = spec(id, group, 4, LaneKind::Ready, cpu, None);
+        t.pinned = true;
+        s.add(t);
+    }
+    let mut seen = vec![(0, 0, 0); threads.len()];
+    for slice in 0..slices {
+        for cpu in 0..cpus {
+            let runs = s.turn(cpu, slice * DEFAULT_TIMESLICE_NS);
+            for (id, (turns, waits, longest)) in (0..).zip(&mut seen) {
+                if id == runs {
+                    (*turns, *waits) = (*turns + 1, 0);
+                } else if threads[id as usize].1 == cpu {
+                    *waits += 1;
+                    *longest = u64::max(*longest, *waits);
+                }
+            }
+        }
+    }
+    seen.into_iter()
+        .map(|(turns, _, longest)| (turns, longest))
+        .collect()
+}
+
+/// Both schedulers with these group weights, for a load on `cpus` CPUs of one cache domain.
+fn loads(cpus: usize, weights: &[u64]) -> [Box<dyn Load>; 2] {
+    let cpus: Vec<_> = (0..cpus)
+        .map(|cpu| CpuTopology::uniform(cpu, 0, 0))
+        .collect();
+    let mut b = AllocBudget::unlimited();
+    let mut whole = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
+    let mut core = SchedCore::try_new(&cpus, 64, 64, &mut b).unwrap();
+    for (group, &weight) in (1..).zip(weights) {
+        whole.add_group(group, weight, None, &mut b).unwrap();
+        core.add_group(group, weight, None, &mut b).unwrap();
+    }
+    let ports = (0..cpus.len()).map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
+    let shared = SharedTurns {
+        ports: ports.collect(),
+        core,
+        filler: 0,
+        now: 0,
+        mask: AtomicIrqMask::new(false),
+    };
+    [Box::new(whole), Box::new(shared)]
+}
+
+/// The clocks divide the machine, and not each CPU. No group may wait for ever for that.
+fn check_waiting_groups() {
+    use fos_nucleus_sched::{CLOCK_TURN_LIMIT, GROUP_WAIT_NS};
+    let wait = GROUP_WAIT_NS / DEFAULT_TIMESLICE_NS;
+    let turns = u64::from(CLOCK_TURN_LIMIT) + 1;
+
+    // Group 1 is confined to CPU 0. Thread 2 of group 2 fills CPU 1 and uses up the share of
+    // its group there, so by the clocks thread 1, which is on CPU 0 too, never gets a turn.
+    let slices = 6 * wait;
+    for s in loads(2, &[100, 100]) {
+        let got = turns_under(s, 2, &[(1, 0), (2, 0), (2, 1)], slices);
+        let (had, longest) = got[1];
+        assert!(longest <= wait + 2 * turns, "{got:?}");
+        assert!((4..=slices / 20).contains(&had), "{got:?}");
+    }
+
+    // One heavy group beside many light ones. All of these are overdue most of the time, and
+    // still take no more than one turn in 17 from the heavy one.
+    let (light, slices) = (20, 4 * wait);
+    let weights: Vec<_> = [1000].into_iter().chain([1; 20]).collect();
+    let threads: Vec<_> = (1..=light + 1).map(|group| (group, 0)).collect();
+    for s in loads(1, &weights) {
+        let got = turns_under(s, 1, &threads, slices);
+        assert!(got[0].0 * 100 >= slices * 92, "{got:?}");
+        assert!(got.iter().all(|(turns, _)| *turns != 0), "{got:?}");
+        let longest = got[1..].iter().map(|(_, longest)| *longest).max();
+        assert!(longest <= Some(wait + (light + 1) * turns), "{got:?}");
+    }
+}
+
+/// On one CPU a turn of a light group is worth many of a heavy one, also when a balancing pass
+/// comes in between.
+fn check_far_weights() {
+    for ratio in [3, 10, 30, 100] {
+        let slices = 8 * (ratio + 1);
+        for s in loads(1, &[10 * ratio, 10]) {
+            let got = turns_under(s, 1, &[(1, 0), (2, 0)], slices);
+            assert!(got[1].0.abs_diff(8) <= 2, "1 to {ratio}: {got:?}");
+        }
+    }
 }
 
 /// `fos-lwt2`: Saturate a CPU during simultaneous closes alongside critical service threads;
@@ -1678,6 +1811,7 @@ fn check_occupied_slot() {
 #[test]
 fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
     check_occupied_slot();
+    check_thief_turns_of_both();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -2231,7 +2365,196 @@ fn check_steal_order() {
 }
 
 fn streak(s: &Scheduler, cpu: usize) -> u32 {
-    s.group(1).unwrap().queues.as_slice()[cpu].cancel_streak
+    s.group(1).unwrap().queues.as_slice()[cpu].history.own[4]
+}
+
+/// Two CPUs of one cache domain drive a scheduler. A thread that gets a turn ends with it.
+trait Turns {
+    /// The thread waits in the queue of CPU 0.
+    fn arrives(&mut self, new: ThreadSpec);
+    fn comes(&mut self, id: u64, lane: LaneKind, severity: u8, pinned: bool) {
+        self.arrives(waiting(id, lane, severity, pinned));
+    }
+    /// Who gets the next turn on `cpu`.
+    fn next(&mut self, cpu: usize) -> u64;
+}
+
+fn waiting(id: u64, lane: LaneKind, severity: u8, pinned: bool) -> ThreadSpec {
+    ThreadSpec {
+        cancel_severity: severity,
+        pinned,
+        ..spec(id, 1, 4, lane, 0, None)
+    }
+}
+
+impl Turns for Scheduler<'_> {
+    fn arrives(&mut self, new: ThreadSpec) {
+        self.spawn_thread(new, &mut AllocBudget::unlimited(), &NoopYield)
+            .unwrap();
+    }
+
+    fn next(&mut self, cpu: usize) -> u64 {
+        let mut budget = AllocBudget::unlimited();
+        self.dispatch_cpu(cpu, &mut budget, &NoopYield).unwrap();
+        SchedulerOracle::verify(self).unwrap();
+        self.exit_current(cpu, &mut budget, &NoopYield).unwrap()
+    }
+}
+
+/// Between its turns each CPU runs a thread of a higher level. Otherwise CPU 0 would not take in
+/// who has come, and a wake would go to CPU 1 at once.
+struct SharedTurns {
+    core: SchedCore,
+    ports: Vec<CpuPort>,
+    filler: u64,
+    now: u64,
+    mask: AtomicIrqMask,
+}
+
+fn quiet(cpu: usize, mask: &AtomicIrqMask) -> At<'_, AtomicIrqMask> {
+    At {
+        cpu,
+        mask,
+        hook: &NoopYield,
+    }
+}
+
+impl SharedTurns {
+    fn spawn(&mut self, cpu: usize, new: &ThreadSpec) {
+        self.core.spawn(new, quiet(cpu, &self.mask)).unwrap();
+        self.tick(cpu);
+    }
+
+    fn tick(&mut self, cpu: usize) {
+        self.look(cpu, self.now + 1);
+    }
+
+    fn look(&mut self, cpu: usize, now_ns: u64) {
+        self.now = now_ns;
+        let (port, at) = (&mut self.ports[cpu], quiet(cpu, &self.mask));
+        let mut budget = AllocBudget::unlimited();
+        let next = self.core.tick(port, self.now, &mut budget, at).unwrap();
+        if !matches!(next.action, DispatchAction::Continue { .. }) {
+            self.core.switched(port, at).unwrap();
+        }
+    }
+
+    fn ends(&mut self, cpu: usize) -> u64 {
+        let at = quiet(cpu, &self.mask);
+        self.core.exit(&mut self.ports[cpu], self.now, at).unwrap()
+    }
+
+    fn fill(&mut self, cpu: usize) {
+        self.filler += 1;
+        let mut filler = spec(self.filler, 1, 6, LaneKind::Ready, cpu, None);
+        filler.pinned = true;
+        self.spawn(cpu, &filler);
+    }
+}
+
+impl Turns for SharedTurns {
+    fn arrives(&mut self, new: ThreadSpec) {
+        self.spawn(0, &new);
+    }
+
+    fn next(&mut self, cpu: usize) -> u64 {
+        self.ends(cpu);
+        self.tick(cpu);
+        let id = self.ends(cpu);
+        self.fill(cpu);
+        id
+    }
+}
+
+/// A thief must not cost the threads that it may not take their place (`FOS-INV-25`).
+fn check_thief_turns(new: impl Fn() -> Box<dyn Turns>) {
+    // A theft while 2 still waits in the sweep of 1. Who came later does not join that sweep.
+    // Until it is over the thief takes who came first, and then thread 5 begins the next one.
+    let mut s = new();
+    s.comes(1, LaneKind::Cancel, 0, true);
+    s.comes(2, LaneKind::Cancel, 0, true);
+    assert_eq!(s.next(0), 1);
+    s.comes(3, LaneKind::Cancel, 9, true);
+    s.comes(4, LaneKind::Cancel, 1, false);
+    s.comes(5, LaneKind::Cancel, 9, false);
+    let order = [s.next(1), s.next(0), s.next(1), s.next(0)];
+    assert_eq!(order, [4, 2, 5, 3]);
+
+    // Ordinary thread 1 waits among cancellations, while a thief takes other ordinary ones.
+    let mut s = new();
+    s.comes(1, LaneKind::Ready, 0, true);
+    for round in 0..u64::from(CANCEL_STREAK_LIMIT) {
+        s.comes(100 + round, LaneKind::Cancel, 0, true);
+        s.comes(200 + round, LaneKind::Ready, 0, false);
+        assert_eq!([s.next(0), s.next(1)], [100 + round, 200 + round]);
+    }
+    s.comes(300, LaneKind::Cancel, 0, true);
+    assert_eq!([s.next(0), s.next(0)], [1, 300]);
+
+    // A thief takes a full streak of cancellations. The next turn of CPU 0 is still for one,
+    // and the next theft is not.
+    let mut s = new();
+    s.comes(1, LaneKind::Ready, 0, false);
+    s.comes(2, LaneKind::Cancel, 0, true);
+    let last = 100 + u64::from(CANCEL_STREAK_LIMIT);
+    for id in 100..=last {
+        s.comes(id, LaneKind::Cancel, 0, false);
+    }
+    for id in 100..last {
+        assert_eq!(s.next(1), id);
+    }
+    assert_eq!([s.next(0), s.next(1), s.next(1)], [2, 1, last]);
+
+    // Cancellations of a higher level come and go. They do not use up the streak of this one,
+    // and an ordinary thread up there does not restart it.
+    let mut s = new();
+    let upper = |id, lane| ThreadSpec {
+        base_priority: 5,
+        ..waiting(id, lane, 0, true)
+    };
+    s.comes(1, LaneKind::Ready, 0, true);
+    for round in 0..u64::from(CANCEL_STREAK_LIMIT) {
+        s.arrives(upper(100 + round, LaneKind::Cancel));
+        s.comes(200 + round, LaneKind::Cancel, 0, true);
+        s.arrives(upper(300 + round, LaneKind::Ready));
+        let turns = [s.next(0), s.next(0), s.next(0)];
+        assert_eq!(turns, [100 + round, 300 + round, 200 + round]);
+    }
+    for id in 400..400 + u64::from(CANCEL_STREAK_LIMIT) {
+        s.arrives(upper(id, LaneKind::Cancel));
+        assert_eq!(s.next(0), id);
+    }
+    s.comes(500, LaneKind::Cancel, 0, true);
+    assert_eq!([s.next(0), s.next(0)], [1, 500]);
+    s.comes(2, LaneKind::Ready, 0, true);
+    s.comes(501, LaneKind::Cancel, 0, true);
+    assert_eq!([s.next(0), s.next(0)], [501, 2]);
+}
+
+fn check_thief_turns_of_both() {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    check_thief_turns(|| {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 64, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        Box::new(s)
+    });
+    check_thief_turns(|| {
+        let mut b = AllocBudget::unlimited();
+        let mut core = SchedCore::try_new(&cpus, 8, 512, &mut b).unwrap();
+        core.add_group(1, 100, None, &mut b).unwrap();
+        let ports = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut b).unwrap());
+        let mut s = SharedTurns {
+            core,
+            ports: ports.into(),
+            filler: 1000,
+            now: 0,
+            mask: AtomicIrqMask::new(false),
+        };
+        s.fill(0);
+        s.fill(1);
+        Box::new(s)
+    });
 }
 
 /// Two cancellations that never finish share CPU 0 with ordinary thread 3, while CPU 1 runs
@@ -2286,10 +2609,14 @@ fn check_remote_streak() {
         s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
         assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(id));
     }
-    assert_eq!((streak(&s, 0), streak(&s, 1)), (CANCEL_STREAK_LIMIT, 0));
+    let stolen = |s: &Scheduler<'_>| s.group(1).unwrap().queues.as_slice()[0].history.stolen[4];
+    assert_eq!(
+        (stolen(&s), streak(&s, 0), streak(&s, 1)),
+        (CANCEL_STREAK_LIMIT, 0, 0)
+    );
     s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
     assert_eq!(s.cpu(1).unwrap().current, Some(99));
-    assert_eq!(streak(&s, 0), 0);
+    assert_eq!((stolen(&s), streak(&s, 0), streak(&s, 1)), (0, 0, 0));
     // SCHED-1 regression: an equal-priority Cancel arriving mid-slice MUST NOT
     // immediately preempt the streak-breaking Ready thread before its slice expires!
     s.spawn_thread(
@@ -2358,7 +2685,7 @@ fn check_pinned_winner() {
             s.set_pi_boost(1, Some(5)).unwrap();
         } else {
             let queues = &mut s.group_mut(1).unwrap().queues;
-            queues.get_mut(0).unwrap().cancel_streak = CANCEL_STREAK_LIMIT;
+            queues.get_mut(0).unwrap().history.own[4] = CANCEL_STREAK_LIMIT;
         }
         let priority = if boost { 5 } else { 4 };
         s.spawn_thread(
@@ -4096,4 +4423,660 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
     assert!(!sum_uc.passed(), "UnlockedSharedCounter must fail");
     assert_eq!(sum_uc.work_completed, want_uc);
     assert!(sum_uc.shared_counter < want_uc);
+}
+
+/// Host threads that act as CPUs on one [`SchedCore`] (`fos-8jmrg`).
+struct Machine {
+    core: SchedCore,
+    /// Inter-processor interrupts. Nothing else wakes an idle CPU.
+    kicked: Vec<AtomicBool>,
+    /// How many can still do something, and above that how often one fell asleep.
+    awake: AtomicU64,
+    live: AtomicU64,
+    /// The registers of each thread. The words order nothing by themselves, so
+    /// what a CPU saves reaches the next one only if the scheduler sees to it.
+    saved: Vec<AtomicU64>,
+    /// Whose turn it is in each pair of threads.
+    turns: Vec<AtomicU64>,
+    runtime_ns: AtomicU64,
+    /// CPU time that threads gave each other, and what arrived.
+    granted_ns: AtomicU64,
+    arrived_ns: AtomicU64,
+}
+
+const BEGINS_WITH_NS: u64 = 1 << 40;
+const FELL_ASLEEP: u64 = 1 << 32;
+
+impl Machine {
+    fn kick(&self, cpus: CpuSet) {
+        for (cpu, kicked) in self.kicked.iter().enumerate() {
+            if cpus >> cpu & 1 != 0 {
+                kicked.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn falls_asleep(&self) {
+        self.awake.fetch_add(FELL_ASLEEP - 1, Ordering::SeqCst);
+    }
+
+    /// Everybody sleeps, no interrupt is on its way, and there is work.
+    fn lost(&self) -> bool {
+        let before = self.awake.load(Ordering::SeqCst);
+        before.is_multiple_of(FELL_ASLEEP)
+            && !self
+                .kicked
+                .iter()
+                .any(|kicked| kicked.load(Ordering::SeqCst))
+            && self.awake.load(Ordering::SeqCst) == before
+            && self.live.load(Ordering::SeqCst) != 0
+    }
+
+    fn sleep(&self, cpu: usize) {
+        self.falls_asleep();
+        while !self.kicked[cpu].load(Ordering::SeqCst) && self.live.load(Ordering::SeqCst) != 0 {
+            assert!(!self.lost(), "everybody sleeps, and there is work");
+            std::thread::yield_now();
+        }
+        self.awake.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// One CPU, from its first dispatch until no thread is left. In a pair, each
+    /// thread takes `rounds` turns and sleeps in between.
+    fn run(&self, mut port: CpuPort, rounds: u64) {
+        let mask = AtomicIrqMask::new(false);
+        let at = At {
+            cpu: port.cpu(),
+            mask: &mask,
+            hook: &HostYield,
+        };
+        let _alarm = Alarm(&self.live);
+        let mut budget = AllocBudget::unlimited();
+        let (mut now, mut registers, mut gives_up, mut ended) = (0, 0, false, None);
+        while self.live.load(Ordering::SeqCst) != 0 {
+            self.kicked[at.cpu].store(false, Ordering::SeqCst);
+            now += DEFAULT_TIMESLICE_NS / 3;
+            let next = if gives_up {
+                self.core.yield_current(&mut port, now, &mut budget, at)
+            } else {
+                self.core.tick(&mut port, now, &mut budget, at)
+            };
+            let (from, to, deadline) = match next.unwrap().action {
+                DispatchAction::Switch {
+                    from,
+                    to,
+                    next_deadline_ns,
+                    ..
+                } => (from, Some(to), next_deadline_ns),
+                DispatchAction::Idle {
+                    from,
+                    next_deadline_ns,
+                } => (from, None, next_deadline_ns),
+                _ => (None, None, None),
+            };
+            if let Some(from) = from {
+                self.saved[from as usize].store(registers, Ordering::Relaxed);
+            }
+            if from.is_some() || to.is_some() {
+                self.core.switched(&mut port, at).unwrap();
+            }
+            if let Some(to) = to {
+                registers = self.saved[to as usize].load(Ordering::Relaxed);
+            }
+            self.kick(port.take_kicks());
+            if let Some(tid) = ended.take() {
+                let record = self.core.reap(tid, at).unwrap();
+                self.runtime_ns
+                    .fetch_add(record.total_runtime_ns, Ordering::Relaxed);
+                let BudgetMode::Own { remaining_ns, .. } = record.budget else {
+                    panic!("thread {tid} lost its own budget");
+                };
+                let had = remaining_ns + record.total_runtime_ns;
+                self.arrived_ns
+                    .fetch_add(had - BEGINS_WITH_NS, Ordering::Relaxed);
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            let Some(tid) = port.current().map(|t| t.id) else {
+                if deadline.is_none() {
+                    self.sleep(at.cpu);
+                }
+                continue;
+            };
+            let (other, turn) = (tid ^ 1, &self.turns[tid as usize / 2]);
+            let seen = self.core.wakes_of(tid, at).unwrap();
+            let whose = turn.load(Ordering::Relaxed);
+            if whose % 2 != tid % 2 {
+                match self.core.block(&mut port, now, seen, false, at) {
+                    Ok(_) | Err(SchedError::WakePending) => {}
+                    Err(err) => panic!("thread {tid} cannot block: {err:?}"),
+                }
+            } else {
+                registers += 1;
+                // The other thread may be on any CPU, on its way to one, or gone.
+                let grant = 1 + tid + registers;
+                if let Ok(cpu) = self.core.refill(other, grant, at) {
+                    self.granted_ns.fetch_add(grant, Ordering::Relaxed);
+                    self.kick(cpu.map_or(0, |cpu| 1 << cpu));
+                }
+                turn.store(whose + 1, Ordering::Relaxed);
+                match self.core.wake(other, at) {
+                    Ok(cpu) => self.kick(cpu.map_or(0, |cpu| 1 << cpu)),
+                    // It has taken its last turn.
+                    Err(SchedError::WrongState | SchedError::InvalidThread) => {}
+                    Err(err) => panic!("nobody can wake thread {other}: {err:?}"),
+                }
+                if registers == rounds {
+                    assert_eq!(self.core.exit(&mut port, now, at), Ok(tid));
+                    ended = Some(tid);
+                }
+            }
+            self.kick(port.take_kicks());
+            gives_up = registers % 3 == 1;
+        }
+    }
+}
+
+struct HostYield;
+
+impl YieldHook for HostYield {
+    fn yield_at(&self, point: &'static str) {
+        if point == "irq_spin_wait" {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// A CPU that fails ends the run of the others.
+struct Alarm<'a>(&'a AtomicU64);
+
+impl Drop for Alarm<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Three CPUs dispatch, steal, block and wake at the same time. No thread, wake,
+/// saved register or nanosecond gets lost, with and without a limit on the
+/// group's virtual CPUs. Miri runs this with the reorderings that Rust allows.
+#[test]
+fn fos_8jmrg_cpus_that_run_at_once_lose_no_thread_wake_or_register() {
+    const CPUS: usize = 3;
+    const ROUNDS: u64 = 4;
+    for (cap, threads) in [(None, 6), (Some(1), 4), (Some(2), 6)] {
+        let mut budget = AllocBudget::unlimited();
+        let topologies: Vec<_> = (0..CPUS)
+            .map(|cpu| CpuTopology::uniform(cpu, cpu / 2, 0))
+            .collect();
+        let mut core = SchedCore::try_new(&topologies, 8, threads, &mut budget).unwrap();
+        core.add_group(1, 100, cap, &mut budget).unwrap();
+        let ports: Vec<_> = (0..CPUS)
+            .map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap())
+            .collect();
+        let words = |count| (0..count).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let mut machine = Machine {
+            core,
+            kicked: (0..CPUS).map(|_| AtomicBool::new(false)).collect(),
+            awake: AtomicU64::new(CPUS as u64 + 1),
+            live: AtomicU64::new(threads as u64),
+            saved: words(threads),
+            turns: words(threads / 2),
+            runtime_ns: AtomicU64::new(0),
+            granted_ns: AtomicU64::new(0),
+            arrived_ns: AtomicU64::new(0),
+        };
+        std::thread::scope(|scope| {
+            let machine = &machine;
+            for port in ports {
+                scope.spawn(move || machine.run(port, ROUNDS));
+            }
+            // A device interrupt starts them, while the CPUs already run. In
+            // each pair the one that waits comes first.
+            let _alarm = Alarm(&machine.live);
+            let mask = AtomicIrqMask::new(false);
+            for tid in (0..threads as u64).map(|tid| tid ^ 1) {
+                let spec = ThreadSpec {
+                    budget: BudgetMode::Own {
+                        remaining_ns: BEGINS_WITH_NS,
+                        exhaustion: ExhaustionPolicy::Throttle,
+                    },
+                    ..spec(tid, 1, 4, LaneKind::Ready, tid as usize % CPUS, None)
+                };
+                let at = At {
+                    cpu: 0,
+                    mask: &mask,
+                    hook: &HostYield,
+                };
+                let kick = machine.core.spawn(&spec, at).unwrap();
+                machine.kick(kick.map_or(0, |cpu| 1 << cpu));
+            }
+            machine.falls_asleep();
+        });
+        for registers in &mut machine.saved {
+            assert_eq!(*registers.get_mut(), ROUNDS);
+        }
+        for turn in &mut machine.turns {
+            assert_eq!(*turn.get_mut(), 2 * ROUNDS);
+        }
+        let core = &mut machine.core;
+        assert!((0..CPUS).all(|cpu| core.ready_on(cpu).is_empty()));
+        assert!((0..threads as u64).all(|tid| core.cell_of(tid).is_none()));
+        assert!(core.slots_of(1).all(|(occupant, _)| occupant.is_none()));
+        assert!(core.members_of(1).all(|threads| threads == 0));
+        assert_eq!(
+            core.total_service_ns(1).unwrap(),
+            *machine.runtime_ns.get_mut()
+        );
+        let granted = *machine.granted_ns.get_mut();
+        assert!(granted != 0);
+        assert_eq!(*machine.arrived_ns.get_mut(), granted);
+    }
+}
+
+/// The CPU that has just said that a thread's registers are saved stands still
+/// there until the other CPU has read them, or for some time.
+struct StandsStill<'a> {
+    said: &'a AtomicBool,
+    read: &'a AtomicBool,
+}
+
+impl YieldHook for StandsStill<'_> {
+    fn yield_at(&self, point: &'static str) {
+        if point == "sched_switched" {
+            self.said.store(true, Ordering::Relaxed);
+            for _ in 0..500 {
+                if self.read.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// CPU 1 takes a thread that CPU 0 has preempted, or wakes one that has blocked
+/// there. It gets the thread only once its registers are saved, and reads what
+/// was saved, although CPU 0 does nothing after it has said so.
+#[test]
+fn fos_8jmrg_the_next_cpu_reads_the_registers_that_the_last_one_saved() {
+    const SAVED: u64 = 7;
+    let to = |got: Result<TickOutcome, SchedError>| match got.unwrap().action {
+        DispatchAction::Switch { to, .. } => Some(to),
+        _ => None,
+    };
+    for (blocks, early) in [(false, false), (true, false), (true, true)] {
+        let mut budget = AllocBudget::unlimited();
+        let topologies = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+        let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+        core.add_group(1, 100, None, &mut budget).unwrap();
+        let mut here = core.open_port(0, 0, &mut budget).unwrap();
+        let mut there = core.open_port(1, 0, &mut budget).unwrap();
+        let mask = AtomicIrqMask::new(false);
+        let at = At {
+            cpu: 0,
+            mask: &mask,
+            hook: &HostYield,
+        };
+        for tid in [1, 2] {
+            let mine = spec(tid, 1, 4, LaneKind::Ready, 0, None);
+            let pinned = tid == 2;
+            core.spawn(&ThreadSpec { pinned, ..mine }, at).unwrap();
+        }
+        assert_eq!(to(core.tick(&mut here, 1, &mut budget, at)), Some(1));
+        core.switched(&mut here, at).unwrap();
+        let second = if blocks {
+            let seen = core.wakes_of(1, at).unwrap();
+            core.block(&mut here, 2, seen, false, at).unwrap();
+            core.tick(&mut here, 2, &mut budget, at)
+        } else {
+            core.yield_current(&mut here, 2, &mut budget, at)
+        };
+        assert_eq!(to(second), Some(2));
+
+        let next = At { cpu: 1, ..at };
+        // The registers are still on CPU 0, so an idle CPU 1 gets nothing.
+        assert_eq!(to(core.tick(&mut there, 2, &mut budget, next)), None);
+        if early {
+            assert_eq!(core.wake(1, at), Ok(None), "woken away from its registers");
+            assert_eq!(to(core.tick(&mut there, 2, &mut budget, next)), None);
+            continue;
+        }
+
+        let saved = AtomicU64::new(0);
+        let (said, read) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (core, saved, said, read) = (&core, &saved, &said, &read);
+            let other = scope.spawn(move || {
+                let mask = AtomicIrqMask::new(false);
+                let at = At {
+                    cpu: 1,
+                    mask: &mask,
+                    hook: &HostYield,
+                };
+                let mut budget = AllocBudget::unlimited();
+                while !said.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                if blocks {
+                    core.wake(1, at).unwrap();
+                }
+                while to(core.tick(&mut there, 2, &mut budget, at)) != Some(1) {
+                    std::thread::yield_now();
+                }
+                core.switched(&mut there, at).unwrap();
+                let registers = saved.load(Ordering::Relaxed);
+                read.store(true, Ordering::Relaxed);
+                assert_eq!(registers, SAVED, "read before CPU 0 saved them");
+            });
+            saved.store(SAVED, Ordering::Relaxed);
+            let still = At {
+                hook: &StandsStill { said, read },
+                ..at
+            };
+            core.switched(&mut here, still).unwrap();
+            // A wake that has not seen the change yet goes to CPU 0, which passes it on.
+            while !other.is_finished() {
+                core.tick(&mut here, 2, &mut budget, at).unwrap();
+                std::thread::yield_now();
+            }
+        });
+    }
+}
+
+/// Two CPUs, one after the other. The second gets no more order from the first
+/// than the scheduler itself gives.
+fn one_then_the_other(first: impl FnOnce() + Send, second: impl FnOnce()) {
+    let done = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(move || {
+            first();
+            done.store(true, Ordering::Relaxed);
+        });
+        while !done.load(Ordering::Relaxed) && !other.is_finished() {
+            std::thread::yield_now();
+        }
+        second();
+    });
+}
+
+/// A CPU says that it has nothing to run and then looks into its inbox. A waker
+/// posts and then looks what the CPU runs. The same holds for a CPU that waits
+/// for a slot and one that leaves it. Whoever comes second has to see the first.
+#[test]
+fn fos_8jmrg_of_two_cpus_that_cross_the_second_sees_the_first() {
+    let to = |got: Result<TickOutcome, SchedError>| match got.unwrap().action {
+        DispatchAction::Switch { to, .. } => Some(to),
+        _ => None,
+    };
+    for (cap, first) in [(None, 0), (None, 1), (Some(1), 0), (Some(1), 1)] {
+        let mut budget = AllocBudget::unlimited();
+        let topologies = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+        let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+        core.add_group(1, 100, cap, &mut budget).unwrap();
+        let mut here = core.open_port(0, 0, &mut budget).unwrap();
+        let mut there = core.open_port(1, 0, &mut budget).unwrap();
+        let masks = [(); 2].map(|()| AtomicIrqMask::new(false));
+        let at = |cpu: usize| At {
+            cpu,
+            mask: &masks[cpu],
+            hook: &HostYield,
+        };
+        let pinned = |tid, cpu| ThreadSpec {
+            pinned: true,
+            ..spec(tid, 1, 4, LaneKind::Ready, cpu, None)
+        };
+        let core = &core;
+        core.spawn(&pinned(1, 0), at(0)).unwrap();
+        assert_eq!(to(core.tick(&mut here, 1, &mut budget, at(0))), Some(1));
+        core.switched(&mut here, at(0)).unwrap();
+        let stop = move |port: &mut CpuPort, tid| {
+            let seen = core.wakes_of(tid, at(0)).unwrap();
+            core.block(port, 2, seen, false, at(0)).unwrap();
+        };
+        let dispatch = |port: &mut CpuPort| {
+            let mut budget = AllocBudget::unlimited();
+            to(core.tick(port, 2, &mut budget, at(port.cpu())))
+        };
+
+        match (cap, first) {
+            (None, 0) => one_then_the_other(
+                || {
+                    stop(&mut here, 1);
+                    assert_eq!(dispatch(&mut here), None);
+                    core.switched(&mut here, at(0)).unwrap();
+                },
+                || assert_eq!(core.wake(1, at(1)), Ok(Some(0)), "CPU 0 sleeps on"),
+            ),
+            (None, _) => {
+                core.spawn(&pinned(2, 0), at(0)).unwrap();
+                stop(&mut here, 1);
+                assert_eq!(dispatch(&mut here), Some(2));
+                core.switched(&mut here, at(0)).unwrap();
+                one_then_the_other(
+                    || assert_eq!(core.wake(1, at(1)), Ok(None), "CPU 0 is busy"),
+                    || {
+                        stop(&mut here, 2);
+                        assert_eq!(dispatch(&mut here), Some(1), "CPU 0 falls asleep");
+                    },
+                );
+            }
+            (_, 0) => {
+                core.spawn(&pinned(2, 1), at(1)).unwrap();
+                one_then_the_other(
+                    || {
+                        stop(&mut here, 1);
+                        assert_eq!(here.take_kicks(), 0, "nobody waits yet");
+                    },
+                    || assert_eq!(dispatch(&mut there), Some(2), "CPU 1 falls asleep"),
+                );
+            }
+            _ => {
+                core.spawn(&pinned(2, 1), at(1)).unwrap();
+                one_then_the_other(
+                    || assert_eq!(dispatch(&mut there), None, "the slot is taken"),
+                    || {
+                        stop(&mut here, 1);
+                        assert_eq!(here.take_kicks(), 1 << 1, "CPU 1 waits on");
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// A slot waits for a CPU, and that CPU has got something more urgent to run.
+/// The next one that waits gets the slot.
+#[test]
+fn fos_8jmrg_a_cpu_that_does_not_use_its_slot_passes_it_on() {
+    let mut budget = AllocBudget::unlimited();
+    let topologies = [0, 1, 2].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+    let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+    core.add_group(1, 100, Some(1), &mut budget).unwrap();
+    core.add_group(2, 100, None, &mut budget).unwrap();
+    let mut ports = [0, 1, 2].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+    let mask = AtomicIrqMask::new(false);
+    let at = |cpu| At {
+        cpu,
+        mask: &mask,
+        hook: &HostYield,
+    };
+    let pinned = |tid, group, prio, cpu| ThreadSpec {
+        pinned: true,
+        ..spec(tid, group, prio, LaneKind::Ready, cpu, None)
+    };
+    let dispatch = |port: &mut CpuPort, now_ns| {
+        let mut budget = AllocBudget::unlimited();
+        let got = core.tick(port, now_ns, &mut budget, at(port.cpu()));
+        let DispatchAction::Switch { to, .. } = got.unwrap().action else {
+            return (None, port.take_kicks());
+        };
+        core.switched(port, at(port.cpu())).unwrap();
+        (Some(to), port.take_kicks())
+    };
+
+    for (cpu, port) in ports.iter_mut().enumerate() {
+        core.spawn(&pinned(cpu as u64 + 1, 1, 4, cpu), at(cpu))
+            .unwrap();
+        let to = (cpu == 0).then_some(1);
+        assert_eq!(dispatch(port, 1), (to, 0), "CPU {cpu}");
+    }
+    let seen = core.wakes_of(1, at(0)).unwrap();
+    core.block(&mut ports[0], 2, seen, false, at(0)).unwrap();
+    assert_eq!(ports[0].take_kicks(), 1 << 1, "the slot is for CPU 1");
+    core.spawn(&pinned(4, 2, 5, 1), at(1)).unwrap();
+    assert_eq!(
+        dispatch(&mut ports[1], 2),
+        (Some(4), 1 << 2),
+        "CPU 1 keeps it"
+    );
+    assert_eq!(
+        dispatch(&mut ports[2], 2),
+        (Some(3), 0),
+        "CPU 2 has no slot"
+    );
+}
+
+/// Two CPUs want the last slot of a group at the same time. One of them gets it.
+#[test]
+fn fos_8jmrg_two_cpus_that_want_the_last_slot_get_it_once() {
+    for round in 0..12 {
+        let mut budget = AllocBudget::unlimited();
+        let topologies = [0, 1].map(|cpu| CpuTopology::uniform(cpu, 0, 0));
+        let mut core = SchedCore::try_new(&topologies, 8, 4, &mut budget).unwrap();
+        core.add_group(1, 100, Some(1), &mut budget).unwrap();
+        let ports = [0, 1].map(|cpu| core.open_port(cpu, 0, &mut budget).unwrap());
+        let core = &core;
+        let arrived = &AtomicUsize::new(0);
+        let running = std::thread::scope(|scope| {
+            let cpus = ports.map(|mut port| {
+                scope.spawn(move || {
+                    let mask = AtomicIrqMask::new(false);
+                    let cpu = port.cpu();
+                    let at = At {
+                        cpu,
+                        mask: &mask,
+                        hook: &HostYield,
+                    };
+                    let pinned = ThreadSpec {
+                        pinned: true,
+                        ..spec(cpu as u64 + 1, 1, 4, LaneKind::Ready, cpu, None)
+                    };
+                    core.spawn(&pinned, at).unwrap();
+                    let mut budget = AllocBudget::unlimited();
+                    arrived.fetch_add(1, Ordering::Relaxed);
+                    while arrived.load(Ordering::Relaxed) < 2 {
+                        std::hint::spin_loop();
+                    }
+                    let got = core.tick(&mut port, 1, &mut budget, at).unwrap().action;
+                    usize::from(matches!(got, DispatchAction::Switch { .. }))
+                })
+            });
+            cpus.map(|cpu| cpu.join().unwrap()).iter().sum::<usize>()
+        });
+        assert_eq!(running, 1, "round {round}: threads in one slot");
+    }
+}
+
+/// Threads come and go in a table that is full. Whoever is still there is found,
+/// also behind the place of one that has gone.
+#[test]
+fn fos_8jmrg_a_thread_that_goes_hides_no_other() {
+    const LIVE: u64 = 6;
+    let mut budget = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0)];
+    let mut core = SchedCore::try_new(&topology, 8, LIVE as usize, &mut budget).unwrap();
+    core.add_group(1, 100, None, &mut budget).unwrap();
+    let mut port = core.open_port(0, 0, &mut budget).unwrap();
+    let mask = AtomicIrqMask::new(false);
+    let at = At {
+        cpu: 0,
+        mask: &mask,
+        hook: &NoopYield,
+    };
+    let comes = |tid| core.spawn(&spec(tid, 1, 4, LaneKind::Ready, 0, None), at);
+    let mut live: Vec<u64> = (0..LIVE).collect();
+    for &tid in &live {
+        comes(tid).unwrap();
+    }
+    core.tick(&mut port, 1, &mut budget, at).unwrap();
+    core.switched(&mut port, at).unwrap();
+    for new in LIVE..60 {
+        let gone = core.exit(&mut port, new, at).unwrap();
+        core.tick(&mut port, new, &mut budget, at).unwrap();
+        core.switched(&mut port, at).unwrap();
+        core.reap(gone, at).unwrap();
+        live.retain(|&tid| tid != gone);
+        assert_eq!(live.len() as u64, LIVE - 1);
+        for &tid in &live {
+            assert!(core.wakes_of(tid, at).is_ok(), "{tid} after {gone} left");
+            assert_eq!(comes(tid), Err(SchedError::DuplicateId));
+        }
+        assert_eq!(core.wakes_of(gone, at), Err(SchedError::InvalidThread));
+        comes(new).unwrap();
+        live.push(new);
+    }
+}
+
+/// A thread has blocked, and there is no memory to take in who has come. The CPU
+/// cannot go back to that thread, so it goes on with what it has and looks again
+/// at once. A CPU that has nobody to leave is refused and stays as it was.
+#[test]
+fn fos_8jmrg_a_cpu_leaves_a_blocked_thread_without_any_memory() {
+    let mut budget = AllocBudget::unlimited();
+    let topology = [CpuTopology::uniform(0, 0, 0)];
+    let mut core = SchedCore::try_new(&topology, 32, 32, &mut budget).unwrap();
+    core.add_group(1, 100, None, &mut budget).unwrap();
+    let mut port = core.open_port(0, 0, &mut budget).unwrap();
+    let mask = AtomicIrqMask::new(false);
+    let at = At {
+        cpu: 0,
+        mask: &mask,
+        hook: &NoopYield,
+    };
+    let comes = |tid| {
+        let new = spec(tid, 1, 4, LaneKind::Ready, 0, None);
+        core.spawn(&new, at).unwrap()
+    };
+    // A queue starts with room for eight.
+    for tid in 1..=8 {
+        comes(tid);
+    }
+    let refused = core.tick(&mut port, 1, &mut AllocBudget::fail_on(1), at);
+    assert_eq!(refused, Err(SchedError::OutOfMemory));
+    assert_eq!(core.switched(&mut port, at), Err(SchedError::WrongState));
+    core.tick(&mut port, 1, &mut budget, at).unwrap();
+    core.switched(&mut port, at).unwrap();
+
+    for tid in 9..=17 {
+        comes(tid);
+    }
+    let refused = core.tick(&mut port, 2, &mut AllocBudget::fail_on(1), at);
+    assert_eq!(refused, Err(SchedError::OutOfMemory));
+    assert_eq!(port.current().map(|t| t.id), Some(1));
+
+    let seen = core.wakes_of(1, at).unwrap();
+    core.block(&mut port, 3, seen, false, at).unwrap();
+    let left = core.tick(&mut port, 3, &mut AllocBudget::fail_on(1), at);
+    let DispatchAction::Switch {
+        from: Some(1),
+        to,
+        next_deadline_ns: Some(3),
+        ..
+    } = left.unwrap().action
+    else {
+        panic!("{left:?}");
+    };
+    core.switched(&mut port, at).unwrap();
+
+    // Nobody got lost: each of them runs and ends.
+    let mut ran = vec![to];
+    while core.exit(&mut port, 4, at).is_ok() {
+        core.tick(&mut port, 4, &mut budget, at).unwrap();
+        core.switched(&mut port, at).unwrap();
+        ran.extend(port.current().map(|t| t.id));
+    }
+    ran.sort_unstable();
+    assert_eq!(ran, (2..=17).collect::<Vec<_>>());
 }

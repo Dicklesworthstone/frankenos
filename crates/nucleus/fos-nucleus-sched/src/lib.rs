@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod port;
+pub mod shared;
 pub mod smp;
 pub mod timer;
 
@@ -36,6 +37,13 @@ pub const DEFAULT_TIMESLICE_NS: u64 = 4_000_000;
 
 /// Group-weight rebalancing interval in nanoseconds (10 ms, `docs/spec/sched.md`).
 pub const BALANCE_INTERVAL_NS: u64 = 10_000_000;
+
+/// A group is overdue on a CPU when a thread of it has been ready there for this long and the
+/// group had no turn (`docs/spec/sched.md`, "No group waits for ever").
+pub const GROUP_WAIT_NS: u64 = 64 * BALANCE_INTERVAL_NS;
+
+/// Turns that the clocks give in a row, on one CPU and level, before an overdue group gets one.
+pub const CLOCK_TURN_LIMIT: u32 = 16;
 
 /// Nominal 1.0x core capacity scale (§8.8).
 pub const NOMINAL_CAPACITY: u32 = 1024;
@@ -133,6 +141,10 @@ pub enum SchedError {
     FinalizerOvercommitted,
     DuplicateTicketDebit,
     BudgetExhausted,
+    /// A wake came since the thread looked. It keeps running and looks again.
+    WakePending,
+    /// The table of threads has no free cell.
+    ThreadTableFull,
     Timer(TimerError),
     Region(RegionError),
 }
@@ -276,6 +288,21 @@ impl BudgetMode {
         }
     }
 
+    /// Whether a new thread can start with it.
+    fn admissible(&self) -> bool {
+        self.active_ns() != 0
+            && !matches!(
+                self,
+                Self::Donated {
+                    server_grace_ns: 0,
+                    ..
+                } | Self::Donated {
+                    call_cancelled: true,
+                    ..
+                }
+            )
+    }
+
     fn exhausted_state(&self) -> Option<ThreadState> {
         if self.active_ns() != 0 {
             return None;
@@ -370,15 +397,40 @@ pub struct ThreadRecord {
     pub in_cancel_cohort: bool,
     streak_break: bool,
     pub on_queue_cpu: Option<CpuId>,
+    /// When it entered the run queue that it waits in.
+    ready_since_ns: u64,
 }
 
 impl ThreadRecord {
+    /// The CPU whose inbox holds the wake of this thread.
+    pub fn posted_to(&self) -> Option<CpuId> {
+        self.pending_wake.map(|(cpu, _)| cpu)
+    }
+
     fn wall_slice_ns(&self, capacity: u32) -> u64 {
         let units = self.slice_remaining_ns.min(self.budget.active_ns());
         units
             .saturating_mul(u64::from(NOMINAL_CAPACITY))
             .saturating_sub(u64::from(self.service_remainder))
             .div_ceil(u64::from(capacity))
+    }
+
+    /// Account for the time that the thread ran on a CPU of this capacity. The
+    /// answer is its nominal service, the part that its budget paid for and
+    /// whether that spent the budget.
+    fn charge(&mut self, elapsed_ns: u64, capacity: u32) -> (u128, u64, BudgetEvent) {
+        // u64 wall time times u32 capacity fits with room for the carry.
+        // Round once per thread, including across yields and migration.
+        let scaled =
+            u128::from(elapsed_ns) * u128::from(capacity) + u128::from(self.service_remainder);
+        let unit = u128::from(NOMINAL_CAPACITY);
+        self.service_remainder = (scaled % unit) as u32;
+        let service = scaled / unit;
+        let counted = u64::try_from(service).unwrap_or(u64::MAX);
+        self.total_runtime_ns = self.total_runtime_ns.saturating_add(counted);
+        self.slice_remaining_ns = self.slice_remaining_ns.saturating_sub(counted);
+        let (charged, event) = self.debit(service);
+        (service, charged, event)
     }
 
     /// Return the funded debit and report only transitions into exhaustion.
@@ -448,6 +500,24 @@ impl ThreadRecord {
         }
     }
 
+    /// Move into the `Cancel` lane, behind a sweep that has begun.
+    fn cancel(&mut self, severity: u8, next_seq: &mut u64) {
+        // A repeat is not a new arrival. Keep the waiter's place even
+        // when another cancellation source raises its urgency.
+        if let Lane::Cancel {
+            severity: current, ..
+        } = &mut self.lane
+        {
+            *current = (*current).max(severity);
+            return;
+        }
+        self.lane = Lane::Cancel {
+            severity,
+            enqueue_seq: alloc_seq(next_seq),
+        };
+        self.in_cancel_cohort = false;
+    }
+
     /// Effective priority: own priority capped by budget ceiling, raised by PI boost (§8.3).
     pub fn effective_priority(&self) -> u8 {
         let base = self.base_priority.min(self.budget_ceiling);
@@ -483,6 +553,47 @@ pub struct ThreadSpec {
     pub home_node: usize,
     pub pinned: bool,
     pub budget: BudgetMode,
+}
+
+impl ThreadSpec {
+    /// The record of the new thread, ready on its first CPU.
+    fn record(&self, enqueue_seq: u64) -> ThreadRecord {
+        ThreadRecord {
+            id: self.id,
+            home_region: self.home_region,
+            group: self.group,
+            base_priority: self.base_priority,
+            budget_ceiling: self.budget_ceiling,
+            pi_boost: None,
+            lane: match self.lane {
+                LaneKind::Cancel => Lane::Cancel {
+                    severity: self.cancel_severity,
+                    enqueue_seq,
+                },
+                LaneKind::Timed => Lane::Timed {
+                    deadline_ns: self.deadline_ns.unwrap_or(u64::MAX),
+                    enqueue_seq,
+                },
+                LaneKind::Ready => Lane::Ready { enqueue_seq },
+            },
+            state: ThreadState::Ready,
+            last_cpu: self.initial_cpu,
+            home_node: self.home_node,
+            pinned: self.pinned,
+            direct_switch_partner: None,
+            team_id: None,
+            budget: self.budget,
+            slice_remaining_ns: DEFAULT_TIMESLICE_NS,
+            service_remainder: 0,
+            total_runtime_ns: 0,
+            wake_gen: 1,
+            pending_wake: None,
+            in_cancel_cohort: false,
+            streak_break: false,
+            on_queue_cpu: Some(self.initial_cpu),
+            ready_since_ns: 0,
+        }
+    }
 }
 
 /// Kernel finalizer work item carrying a protected ticket (§8.2, `fos-lwt2`).
@@ -657,6 +768,61 @@ impl GroupSlotPool {
     }
 }
 
+/// Dispatches in a row, for each priority level.
+pub type Streaks = [u32; PRIORITY_LEVELS];
+
+/// Count a turn that a CPU has given out of its own queue.
+fn count_turn(clock_turns: &mut Streaks, level: u8, overdue: bool) {
+    if let Some(turns) = clock_turns.get_mut(usize::from(level)) {
+        *turns = if overdue { 0 } else { turns.saturating_add(1) };
+    }
+}
+
+/// The turns that a group had out of one run queue (§§8.2, 8.3). Some threads there only the
+/// owner CPU may run, and a theft brings them no closer to a turn. So thefts have their own
+/// count and end no wait. In a one-slot group a thief follows the owner's order, and its
+/// thefts count as turns of the owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnHistory {
+    /// `Cancel` dispatches in a row.
+    pub own: Streaks,
+    pub stolen: Streaks,
+    /// When the owner last gave it a turn, for each priority level.
+    pub last_ns: [u64; PRIORITY_LEVELS],
+}
+
+impl TurnHistory {
+    const NONE: Self = Self {
+        own: [0; PRIORITY_LEVELS],
+        stolen: [0; PRIORITY_LEVELS],
+        last_ns: [0; PRIORITY_LEVELS],
+    };
+
+    fn streaks(&self, theft: bool) -> Streaks {
+        if theft { self.stolen } else { self.own }
+    }
+
+    /// Count a dispatch. The answer is whether it ended a long run of cancellations.
+    fn count(&mut self, theft: bool, level: u8, lane: LaneKind, now_ns: u64) -> bool {
+        let streaks = if theft {
+            &mut self.stolen
+        } else {
+            if let Some(last) = self.last_ns.get_mut(usize::from(level)) {
+                *last = now_ns;
+            }
+            &mut self.own
+        };
+        let Some(streak) = streaks.get_mut(usize::from(level)) else {
+            return false;
+        };
+        if lane == LaneKind::Cancel {
+            *streak = streak.saturating_add(1);
+            return false;
+        }
+        core::mem::take(streak) >= CANCEL_STREAK_LIMIT
+    }
+}
+
 /// One CPU's account of a group. Between two balancing passes only that
 /// CPU's charges write the clock (§8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,8 +835,7 @@ pub struct GroupQueue {
     divisor: u64,
     // The same service without a weight, for the next pass to add up.
     service_ns: u128,
-    /// Cancel dispatches in a row out of this CPU's run queue (§8.2).
-    pub cancel_streak: u32,
+    pub history: TurnHistory,
 }
 
 impl GroupQueue {
@@ -679,7 +844,7 @@ impl GroupQueue {
         remainder: 0,
         divisor: 1,
         service_ns: 0,
-        cancel_streak: 0,
+        history: TurnHistory::NONE,
     };
 }
 
@@ -725,13 +890,13 @@ impl SchedulingGroup {
         )
     }
 
-    /// Move the local clocks into the machine clock. The streaks go on.
+    /// Move the local clocks into the machine clock. The history goes on.
     fn fold(&mut self) {
         (self.vruntime_ns, self.vruntime_remainder) = self.folded_clock();
         for cpu in 0..self.queues.len() {
             if let Some(queue) = self.queues.get_mut(cpu) {
                 *queue = GroupQueue {
-                    cancel_streak: queue.cancel_streak,
+                    history: queue.history,
                     ..GroupQueue::EMPTY
                 };
             }
@@ -747,6 +912,8 @@ pub struct CpuRunQueue {
     pub current: Option<ThreadId>,
     pub idle: bool,
     pub now_ns: u64,
+    /// Turns since the last one of an overdue group, for each priority level.
+    clock_turns: Streaks,
     pub slice_deadline_ns: Option<u64>,
     // A failed dispatch cannot undo service already observed at now_ns.
     pending_budget_event: BudgetEvent,
@@ -778,6 +945,7 @@ impl CpuRunQueue {
             current: None,
             idle: true,
             now_ns: 0,
+            clock_turns: [0; PRIORITY_LEVELS],
             slice_deadline_ns: None,
             pending_budget_event: BudgetEvent::None,
             timers: None,
@@ -846,8 +1014,13 @@ pub struct TickOutcome {
 /// forwards any slot the thief CPU is about to release locally.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueueTurn {
-    Local { returning: Option<ThreadId> },
-    Steal { local_slot: Option<GroupId> },
+    Local {
+        returning: Option<ThreadId>,
+        turn_over: bool,
+    },
+    Steal {
+        local_slot: Option<GroupId>,
+    },
 }
 
 /// Selection can be superseded by a finalizer or refused at lock
@@ -855,6 +1028,302 @@ enum QueueTurn {
 struct QueueChoice {
     tid: ThreadId,
     start_sweep: bool,
+    /// Its group had waited for too long. The clocks did not choose it.
+    overdue: bool,
+}
+
+/// What the wait of a group is measured against at the end of a turn (§8.3).
+struct Floor {
+    now_ns: u64,
+    clock_turns: Streaks,
+}
+
+impl Floor {
+    /// Since when the group of `t` has waited for a turn at the level of `t`, if that is too long.
+    fn overdue_since(&self, t: &ThreadRecord, group: &GroupTurn) -> Option<u64> {
+        let level = usize::from(t.effective_priority());
+        let since = t.ready_since_ns.max(*group.last_turn_ns.get(level)?);
+        let due = *self.clock_turns.get(level)? >= CLOCK_TURN_LIMIT;
+        (due && self.now_ns.saturating_sub(since) >= GROUP_WAIT_NS).then_some(since)
+    }
+}
+
+/// What the rules of a dispatch know about a group on one CPU (§§8.2, 8.3).
+#[derive(Clone, Copy)]
+struct GroupTurn {
+    id: GroupId,
+    one_slot: bool,
+    /// Its threads may run: it is not throttled, and a slot is free or comes
+    /// back with this switch.
+    open: bool,
+    vruntime_ns: u128,
+    total_service_ns: u64,
+    cancel_streaks: Streaks,
+    last_turn_ns: [u64; PRIORITY_LEVELS],
+}
+
+/// Choose among the ready threads of one run queue without touching a slot, a
+/// slice, the queue or a cohort. `returning` is the running thread at the end
+/// of its turn, with the FIFO number that it gets if it goes back. A thief says
+/// which threads it may move. `floor` is there at the end of a turn. Every scheduler here
+/// chooses with this function.
+fn pick<'a>(
+    ready: impl Iterator<Item = &'a ThreadRecord> + Clone,
+    groups: impl Iterator<Item = GroupId>,
+    facts: impl Fn(GroupId) -> Option<GroupTurn>,
+    returning: Option<(ThreadId, u64)>,
+    movable: Option<&dyn Fn(&ThreadRecord) -> bool>,
+    floor: Option<Floor>,
+) -> Option<QueueChoice> {
+    // In a one-slot group, moving a sibling also prevents the owner
+    // from dispatching its winner. Choose first, then check mobility.
+    let competes =
+        |t: &ThreadRecord, g: &GroupTurn| g.one_slot || movable.is_none_or(|moves| moves(t));
+    let candidates = ready
+        .clone()
+        .filter_map(|t| Some((t, facts(t.group)?)))
+        .filter(|(t, g)| g.open && competes(t, g));
+    let choose = |leader: &ThreadRecord, group: &GroupTurn| {
+        let peers = ready.clone().filter(|t| {
+            t.group == group.id && t.effective_priority() == leader.effective_priority()
+        });
+        // Members of the last sweep can be left that a thief may not take.
+        let sweeping = peers.clone().any(|t| t.in_cancel_cohort);
+        let eligible = peers.filter(|t| competes(t, group));
+        let level = usize::from(leader.effective_priority());
+        let streak = group.cancel_streaks.get(level).copied().unwrap_or(0);
+        pick_lane(eligible, group.one_slot, streak, sweeping, returning)
+    };
+    let Some(moves) = movable else {
+        let waits = |t: &ThreadRecord| returning.is_none_or(|(id, _)| id != t.id);
+        let overdue = |t: &ThreadRecord, g: &GroupTurn| {
+            let floor = floor.as_ref().filter(|_| waits(t))?;
+            floor.overdue_since(t, g)
+        };
+        let (leader, group) = candidates.min_by_key(|(t, g)| {
+            let since = overdue(t, g);
+            (
+                Reverse(t.effective_priority()),
+                since.is_none(),
+                since,
+                g.vruntime_ns,
+                g.total_service_ns,
+                g.id,
+            )
+        })?;
+        return choose(leader, &group).map(|choice| QueueChoice {
+            overdue: overdue(leader, &group).is_some(),
+            ..choice
+        });
+    };
+    // A thief ranks groups by cleanup, deadline and FIFO at the
+    // highest priority. The group's lane rules still choose its winner.
+    let rank = |(t, _): &(&ThreadRecord, GroupTurn)| {
+        let lane = match t.lane {
+            Lane::Cancel { .. } => (0, 0),
+            Lane::Timed { deadline_ns, .. } => (1, deadline_ns),
+            Lane::Ready { .. } => (2, 0),
+        };
+        (Reverse(t.effective_priority()), lane, t.lane.enqueue_seq())
+    };
+    let can_move = |choice: &QueueChoice| ready.clone().any(|t| t.id == choice.tid && moves(t));
+    let (leader, group) = candidates.clone().min_by_key(rank)?;
+    if let Some(choice) = choose(leader, &group).filter(can_move) {
+        return Some(choice);
+    }
+    if !candidates
+        .clone()
+        .any(|(t, g)| g.id != group.id && moves(t))
+    {
+        return None;
+    }
+    // Only a fixed winner can require this second search. Check each
+    // other group once without allocating a list of skipped siblings.
+    groups
+        .filter(|id| *id != group.id)
+        .filter_map(|id| {
+            let pair = candidates
+                .clone()
+                .filter(|(t, _)| t.group == id)
+                .min_by_key(rank)?;
+            let choice = choose(pair.0, &pair.1).filter(can_move)?;
+            Some((rank(&pair), choice))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, choice)| choice)
+}
+
+/// Apply the lane rules to one group's threads of one priority in one run queue.
+fn pick_lane<'a>(
+    eligible: impl Iterator<Item = &'a ThreadRecord> + Clone,
+    one_slot: bool,
+    cancel_streak: u32,
+    sweeping: bool,
+    returning: Option<(ThreadId, u64)>,
+) -> Option<QueueChoice> {
+    let sequence = |t: &ThreadRecord| match returning {
+        Some((tid, seq)) if tid == t.id => seq,
+        _ => t.lane.enqueue_seq(),
+    };
+    if one_slot
+        && let Some(holder) = eligible
+            .clone()
+            .filter(|t| t.is_boosted())
+            .min_by_key(|t| sequence(t))
+    {
+        return Some(QueueChoice {
+            tid: holder.id,
+            start_sweep: false,
+            overdue: false,
+        });
+    }
+
+    // Timed precedes Ready. Both can break a long cancellation streak.
+    let ordinary = eligible
+        .clone()
+        .filter_map(|t| match t.lane {
+            Lane::Timed { deadline_ns, .. } => Some((0, deadline_ns, sequence(t), t.id)),
+            Lane::Ready { .. } => Some((1, 0, sequence(t), t.id)),
+            Lane::Cancel { .. } => None,
+        })
+        .min();
+    if ordinary.is_none() || cancel_streak < CANCEL_STREAK_LIMIT {
+        // An existing cohort always outranks a later arrival. Without
+        // one, the first successful Cancel dispatch freezes the sweep. If only
+        // the owner may run what is left of one, a thief takes who came first.
+        let cancel = eligible
+            .filter_map(|t| {
+                let Lane::Cancel { severity, .. } = t.lane else {
+                    return None;
+                };
+                let next = !t.in_cancel_cohort;
+                let severity = if next && sweeping { 0 } else { severity };
+                Some((next, Reverse(severity), sequence(t), t.id))
+            })
+            .min();
+        if let Some((next, _, _, tid)) = cancel {
+            let start_sweep = next && !sweeping;
+            return Some(QueueChoice {
+                tid,
+                start_sweep,
+                overdue: false,
+            });
+        }
+    }
+    ordinary.map(|(_, _, _, tid)| QueueChoice {
+        tid,
+        start_sweep: false,
+        overdue: false,
+    })
+}
+
+/// Whether a ready thread takes the CPU from the running one before its slice ends.
+fn preempts(cand: &ThreadRecord, cur: &ThreadRecord) -> bool {
+    if cand.effective_priority() != cur.effective_priority() {
+        return cand.effective_priority() > cur.effective_priority();
+    }
+    if cand.group != cur.group {
+        return false;
+    }
+    // Equal-priority displacement by PI-boosted holder or Cancel against ordinary Ready (§8.3).
+    if cand.is_boosted() != cur.is_boosted() {
+        return cand.is_boosted();
+    }
+    cand.lane.kind() == LaneKind::Cancel && cur.lane.kind() == LaneKind::Ready && !cur.streak_break
+}
+
+/// How far a CPU is from another one. A thief looks at the nearest first (§8.5).
+fn distance(a: &CpuTopology, b: &CpuTopology) -> u8 {
+    if a.cache_domain == b.cache_domain {
+        0
+    } else if a.numa_node == b.numa_node {
+        1
+    } else {
+        2
+    }
+}
+
+/// What a waker can know about a CPU.
+struct CpuLoad {
+    topology: CpuTopology,
+    idle: bool,
+    priority: Option<u8>,
+}
+
+/// Wake placement rule (§8.5):
+/// 1. Thread's last CPU if idle or running lower-priority work (and compatible with lease/pin)
+/// 2. Idle CPU sharing cache domain with last CPU
+/// 3. Idle CPU on thread's home NUMA node
+/// 4. Thread's last CPU
+fn place_wake(
+    t: &ThreadRecord,
+    cpus: impl Iterator<Item = CpuLoad> + Clone,
+) -> Result<CpuId, SchedError> {
+    let last = cpus.clone().nth(t.last_cpu).ok_or(SchedError::InvalidCpu)?;
+    let compatible = last.topology.admits(t.group);
+    let fallback = compatible
+        .then_some(t.last_cpu)
+        .ok_or(SchedError::WrongState);
+    let acceptable = last.idle
+        || last
+            .priority
+            .is_some_and(|priority| priority < t.effective_priority());
+    if t.pinned || (compatible && acceptable) {
+        return fallback;
+    }
+    let mut idle = cpus.filter(|cpu| cpu.idle && cpu.topology.admits(t.group));
+    let near = |cpu: &CpuLoad| cpu.topology.cache_domain == last.topology.cache_domain;
+    let home = |cpu: &CpuLoad| cpu.topology.numa_node == t.home_node;
+    idle.clone()
+        .find(near)
+        .or_else(|| idle.find(home))
+        .map_or(fallback, |cpu| Ok(cpu.topology.cpu))
+}
+
+/// The part of a group's weight that a CPU has for its demand (§8.3).
+fn share_of(weight: u64, demand: u64, total_demand: u64) -> u64 {
+    // demand <= total_demand, so the result fits even if the
+    // intermediate product exceeds the share counter.
+    (u128::from(weight) * u128::from(demand) / u128::from(total_demand)) as u64
+}
+
+/// The part before the first balancing pass, and while a CPU had no demand at
+/// the last one. Without it the first charge there would leap ahead.
+fn even_share(weight: u64, cpu_count: usize) -> u64 {
+    weight
+        .saturating_mul(u64::from(NOMINAL_CAPACITY))
+        .checked_div(cpu_count as u64)
+        .unwrap_or(weight)
+        .max(1)
+}
+
+/// What all CPUs can serve in one balancing interval and two slices.
+fn balance_room<'a>(cpus: impl Iterator<Item = &'a CpuTopology>) -> u128 {
+    cpus.map(|topology| {
+        u128::from(BALANCE_INTERVAL_NS) * u128::from(topology.capacity)
+            / u128::from(NOMINAL_CAPACITY)
+            + 2 * u128::from(DEFAULT_TIMESLICE_NS)
+    })
+    .sum()
+}
+
+/// The next group in front of one in a balancing pass, with its clock before and after it.
+#[derive(Clone, Copy)]
+struct Ahead {
+    was: u128,
+    now: u128,
+    weight: u64,
+}
+
+/// The clock of a group after a balancing pass. Only the distance to the next one in front
+/// shrinks. One can owe what the CPUs serve in this time and the other can have it to come,
+/// each over its own weight. One slice of a light group is worth many of a heavy one.
+/// Equal clocks stay equal.
+fn limit_credit(clock: u128, weight: u64, ahead: Option<Ahead>, room: u128) -> u128 {
+    let most = |weight: u64| room * VRUNTIME_SCALE / u128::from(weight);
+    ahead.map_or(clock, |front| {
+        front.now - (front.was - clock).min(most(weight) + most(front.weight))
+    })
 }
 
 /// Per-CPU scheduler coordinator over `N` independent `CpuRunQueue`s (no global run-queue lock).
@@ -959,12 +1428,8 @@ impl<'r> Scheduler<'r> {
         let cpu_count = self.cpus.len();
         let slots = GroupSlotPool::try_new(slot_cap, budget)?;
         let mut per_cpu_share = FallibleVec::try_with_capacity(cpu_count, budget)?;
-        let base_share = weight
-            .saturating_mul(u64::from(NOMINAL_CAPACITY))
-            .checked_div(cpu_count as u64)
-            .unwrap_or(weight);
         for _ in 0..cpu_count {
-            per_cpu_share.try_push(base_share.max(1), budget)?;
+            per_cpu_share.try_push(even_share(weight, cpu_count), budget)?;
         }
         let mut queues = FallibleVec::try_with_capacity(cpu_count, budget)?;
         for _ in 0..cpu_count {
@@ -1029,34 +1494,11 @@ impl<'r> Scheduler<'r> {
                 regions.core.open(caller_region)?;
             }
         }
-        if spec.budget.active_ns() == 0
-            || matches!(
-                spec.budget,
-                BudgetMode::Donated {
-                    server_grace_ns: 0,
-                    ..
-                } | BudgetMode::Donated {
-                    call_cancelled: true,
-                    ..
-                }
-            )
-        {
+        if !spec.budget.admissible() {
             return Err(SchedError::BudgetExhausted);
         }
 
         let seq = alloc_seq(&mut self.next_seq);
-        let lane = match spec.lane {
-            LaneKind::Cancel => Lane::Cancel {
-                severity: spec.cancel_severity,
-                enqueue_seq: seq,
-            },
-            LaneKind::Timed => Lane::Timed {
-                deadline_ns: spec.deadline_ns.unwrap_or(u64::MAX),
-                enqueue_seq: seq,
-            },
-            LaneKind::Ready => Lane::Ready { enqueue_seq: seq },
-        };
-
         // Acquire ONLY `spec.initial_cpu`'s run-queue lock (docs/spec/locking.md).
         {
             let rq = self
@@ -1072,30 +1514,8 @@ impl<'r> Scheduler<'r> {
             push_res?;
         }
 
-        let rec = ThreadRecord {
-            id: spec.id,
-            home_region: spec.home_region,
-            group: spec.group,
-            base_priority: spec.base_priority,
-            budget_ceiling: spec.budget_ceiling,
-            pi_boost: None,
-            lane,
-            state: ThreadState::Ready,
-            last_cpu: spec.initial_cpu,
-            home_node: spec.home_node,
-            pinned: spec.pinned,
-            direct_switch_partner: None,
-            team_id: None,
-            budget: spec.budget,
-            slice_remaining_ns: DEFAULT_TIMESLICE_NS,
-            service_remainder: 0,
-            total_runtime_ns: 0,
-            wake_gen: 1,
-            pending_wake: None,
-            in_cancel_cohort: false,
-            streak_break: false,
-            on_queue_cpu: Some(spec.initial_cpu),
-        };
+        let mut rec = spec.record(seq);
+        rec.ready_since_ns = self.cpu(spec.initial_cpu)?.now_ns;
         let eff_prio = rec.effective_priority();
         if let Err(err) = self.threads.try_insert(spec.id, rec, budget) {
             // Roll back run-queue entry on OOM so no dangling thread ID remains.
@@ -1128,20 +1548,7 @@ impl<'r> Scheduler<'r> {
             .threads
             .get_mut(&tid)
             .ok_or(SchedError::InvalidThread)?;
-        // A repeat is not a new arrival. Keep the waiter's place even
-        // when another cancellation source raises its urgency.
-        if let Lane::Cancel {
-            severity: current, ..
-        } = &mut t.lane
-        {
-            *current = (*current).max(severity);
-            return Ok(());
-        }
-        t.lane = Lane::Cancel {
-            severity,
-            enqueue_seq: alloc_seq(&mut self.next_seq),
-        };
-        t.in_cancel_cohort = false;
+        t.cancel(severity, &mut self.next_seq);
         Ok(())
     }
 
@@ -1294,41 +1701,17 @@ impl<'r> Scheduler<'r> {
         )
     }
 
-    /// Wake placement rule (§8.5):
-    /// 1. Thread's last CPU if idle or running lower-priority work (and compatible with lease/pin)
-    /// 2. Idle CPU sharing cache domain with last CPU
-    /// 3. Idle CPU on thread's home NUMA node
-    /// 4. Thread's last CPU
+    /// Where a wake of this thread goes (§8.5), see [`place_wake`].
     pub fn choose_wake_cpu(&self, tid: ThreadId) -> Result<CpuId, SchedError> {
-        let t = self.thread(tid)?;
-        let last = t.last_cpu;
-        let last_rq = self.cpus.get(last).ok_or(SchedError::InvalidCpu)?;
-        let compatible = last_rq.topology.admits(t.group);
-        let fallback = compatible.then_some(last).ok_or(SchedError::WrongState);
-        if t.pinned {
-            return fallback;
-        }
-        let t_prio = t.effective_priority();
-        let last_acceptable = last_rq.idle
-            || last_rq
+        let loads = self.cpus.as_slice().iter().map(|rq| CpuLoad {
+            topology: rq.topology,
+            idle: rq.idle,
+            priority: rq
                 .current
                 .and_then(|cur| self.threads.get(&cur))
-                .is_some_and(|cur| cur.effective_priority() < t_prio);
-        if compatible && last_acceptable {
-            return Ok(last);
-        }
-        let cache = last_rq.topology.cache_domain;
-        for rq in self.cpus.as_slice() {
-            if rq.idle && rq.topology.cache_domain == cache && rq.topology.admits(t.group) {
-                return Ok(rq.topology.cpu);
-            }
-        }
-        for rq in self.cpus.as_slice() {
-            if rq.idle && rq.topology.numa_node == t.home_node && rq.topology.admits(t.group) {
-                return Ok(rq.topology.cpu);
-            }
-        }
-        fallback
+                .map(ThreadRecord::effective_priority),
+        });
+        place_wake(self.thread(tid)?, loads)
     }
 
     /// Lock-free cross-CPU remote wake via target `MpscInbox` (`fos-7dr8`, §8.1).
@@ -1454,6 +1837,7 @@ impl<'r> Scheduler<'r> {
                 result?;
                 t.pending_wake = None;
                 t.on_queue_cpu = Some(cpu);
+                t.ready_since_ns = rq.now_ns;
                 t.last_cpu = cpu;
                 admitted += 1;
             }
@@ -1539,18 +1923,8 @@ impl<'r> Scheduler<'r> {
             let at = order.as_slice().partition_point(|&(c, _)| c >= clock);
             order.try_insert(at, (clock, gid), budget)?;
         }
-        // What all CPUs can serve in one interval and two slices.
-        let room: u128 = self
-            .cpus
-            .as_slice()
-            .iter()
-            .map(|rq| {
-                u128::from(BALANCE_INTERVAL_NS) * u128::from(rq.topology.capacity)
-                    / u128::from(NOMINAL_CAPACITY)
-                    + 2 * u128::from(DEFAULT_TIMESLICE_NS)
-            })
-            .sum();
-        let mut ahead: Option<(u128, u128)> = None;
+        let room = balance_room(self.cpus.as_slice().iter().map(|rq| &rq.topology));
+        let mut ahead: Option<Ahead> = None;
 
         // Fund the entire pass before updating any fractional credit. A
         // retry after allocation failure must not credit early groups twice.
@@ -1587,13 +1961,12 @@ impl<'r> Scheduler<'r> {
             let grp = self.groups.get_mut(&gid).ok_or(SchedError::InvalidGroup)?;
             grp.fold();
             if total_demand != 0 {
-                // Shorten the distance to the neighbour ahead, whose own clock
-                // may have moved up. Equal clocks stay equal.
-                if let Some((was, now)) = ahead {
-                    let credit = room * VRUNTIME_SCALE / u128::from(grp.weight);
-                    grp.vruntime_ns = now - (was - clock).min(credit);
-                }
-                ahead = Some((clock, grp.vruntime_ns));
+                grp.vruntime_ns = limit_credit(clock, grp.weight, ahead, room);
+                ahead = Some(Ahead {
+                    was: clock,
+                    now: grp.vruntime_ns,
+                    weight: grp.weight,
+                });
             }
             let scaled_weight = grp
                 .weight
@@ -1611,10 +1984,7 @@ impl<'r> Scheduler<'r> {
                 let mut assigned: u64 = 0;
                 for c in 0..cpu_count {
                     let d = capped_demand.as_slice()[c];
-                    // d <= total_demand, so the result fits even if the
-                    // intermediate product exceeds the share counter.
-                    let share = (u128::from(scaled_weight) * u128::from(d)
-                        / u128::from(total_demand)) as u64;
+                    let share = share_of(scaled_weight, d, total_demand);
                     assigned = assigned.saturating_add(share);
                     if let Some(slot) = grp.per_cpu_share.get_mut(c) {
                         *slot = share;
@@ -1641,26 +2011,16 @@ impl<'r> Scheduler<'r> {
         let Some(tid) = cur_tid else {
             return Ok((0, BudgetEvent::None));
         };
-        // u64 wall time times u32 capacity fits with room for the carry.
-        // Round once per thread, including across yields and migration.
         let (group_id, service, charged, event, slice) = {
             let t = self.thread_mut(tid)?;
-            let scaled =
-                u128::from(elapsed_ns) * u128::from(capacity) + u128::from(t.service_remainder);
-            let unit = u128::from(NOMINAL_CAPACITY);
-            t.service_remainder = (scaled % unit) as u32;
-            let service = scaled / unit;
-            let counted = u64::try_from(service).unwrap_or(u64::MAX);
-            t.total_runtime_ns = t.total_runtime_ns.saturating_add(counted);
-            t.slice_remaining_ns = t.slice_remaining_ns.saturating_sub(counted);
-            let (charged, event) = t.debit(service);
+            let (service, charged, event) = t.charge(elapsed_ns, capacity);
             (t.group, service, charged, event, t.wall_slice_ns(capacity))
         };
 
         // A late sample still counts in full against fairness. It cannot
         // create budget or turn an unsigned overrun into positive credit.
         if service != 0 {
-            let cpu_count = self.cpus.len() as u64;
+            let cpu_count = self.cpus.len();
             let grp = self.group_mut(group_id)?;
             let counted = u64::try_from(service).unwrap_or(u64::MAX);
             grp.total_service_ns = grp.total_service_ns.saturating_add(counted);
@@ -1672,11 +2032,7 @@ impl<'r> Scheduler<'r> {
             let share = if raw_share != 0 {
                 raw_share
             } else {
-                grp.weight
-                    .saturating_mul(u64::from(NOMINAL_CAPACITY))
-                    .checked_div(cpu_count)
-                    .unwrap_or(grp.weight)
-                    .max(1)
+                even_share(grp.weight, cpu_count)
             };
             // Convert only the fraction when the share changes. For a fixed
             // share, arbitrarily many samples cost exactly one whole sample.
@@ -2013,7 +2369,11 @@ impl<'r> Scheduler<'r> {
         // but leave it running until the winner's admission can commit.
         let runnable = current.filter(|t| t.budget.active_ns() != 0 && !cur_throttled);
         let returning = runnable.filter(|_| expired).map(|t| t.id);
-        let candidate = self.pick_from_queue(cpu, QueueTurn::Local { returning })?;
+        let turn = QueueTurn::Local {
+            returning,
+            turn_over: expired || prev_cur.is_none(),
+        };
+        let candidate = self.pick_from_queue(cpu, turn)?;
         let priority = candidate
             .as_ref()
             .map(|c| self.thread(c.tid))
@@ -2028,6 +2388,8 @@ impl<'r> Scheduler<'r> {
             && (expired || prev_cur.is_none_or(|cur| self.should_preempt(cur, choice.tid)))
         {
             let action = self.activate_thread(cpu, prev_cur, choice.tid, None, budget, hook)?;
+            let level = self.thread(choice.tid)?.effective_priority();
+            count_turn(&mut self.cpu_mut(cpu)?.clock_turns, level, choice.overdue);
             if choice.start_sweep {
                 self.freeze_cancel_cohort(cpu, choice.tid)?;
             }
@@ -2149,6 +2511,7 @@ impl<'r> Scheduler<'r> {
             t.state = ThreadState::Ready;
             t.slice_remaining_ns = DEFAULT_TIMESLICE_NS;
             t.on_queue_cpu = Some(cpu);
+            t.ready_since_ns = rq.now_ns;
             t.lane.requeue(&mut self.next_seq);
         }
         Ok(())
@@ -2279,161 +2642,52 @@ impl<'r> Scheduler<'r> {
         }
     }
 
-    /// Project the caller's return without touching its slot, slice, queue
-    /// or cohort. Requeue assigns the same FIFO sequence at commit.
+    /// Choose out of the run queue of `cpu`, see [`pick`]. Requeue assigns the
+    /// same FIFO sequence to a returning thread at commit.
     fn pick_from_queue(
         &self,
         cpu: CpuId,
         turn: QueueTurn,
     ) -> Result<Option<QueueChoice>, SchedError> {
         let rq = self.cpu(cpu)?;
-        let is_steal = matches!(turn, QueueTurn::Steal { .. });
-        let (returning, local_slot) = match turn {
-            QueueTurn::Local { returning } => (returning, self.local_slot_group(cpu)?),
-            QueueTurn::Steal { local_slot } => (None, local_slot),
+        let movable: &dyn Fn(&ThreadRecord) -> bool = &ThreadRecord::is_stealable;
+        let (returning, local_slot, movable, turn_over) = match turn {
+            QueueTurn::Local {
+                returning,
+                turn_over,
+            } => (returning, self.local_slot_group(cpu)?, None, turn_over),
+            QueueTurn::Steal { local_slot } => (None, local_slot, Some(movable), false),
         };
-        let runnable = || {
-            rq.local_threads
-                .as_slice()
-                .iter()
-                .copied()
-                .chain(returning)
-                .filter_map(|tid| self.threads.get(&tid))
-                .filter(|t| t.state == ThreadState::Ready || Some(t.id) == returning)
-                .filter(|t| t.budget.active_ns() != 0 && rq.topology.admits(t.group))
-        };
-        // In a one-slot group, moving a sibling also prevents the owner
-        // from dispatching its winner. Choose first, then check mobility.
-        let competes = |t: &ThreadRecord, g: &SchedulingGroup| {
-            !is_steal || g.slots.cap == Some(1) || t.is_stealable()
-        };
-        let candidates = runnable()
-            .filter_map(|t| Some((t, self.groups.get(&t.group)?)))
-            .filter(|(t, g)| competes(t, g))
-            .filter(|(_, g)| !g.throttled && (Some(g.id) == local_slot || g.slots.has_free_slot()));
-        let choose = |leader: &ThreadRecord, group: &SchedulingGroup| {
-            let eligible = runnable().filter(|t| {
-                t.group == group.id
-                    && t.effective_priority() == leader.effective_priority()
-                    && competes(t, group)
-            });
-            self.pick_lane(cpu, eligible, group, returning)
-        };
-        if !is_steal {
-            let selected = candidates.min_by_key(|(t, g)| {
-                (
-                    Reverse(t.effective_priority()),
-                    g.vruntime_on(cpu),
-                    g.total_service_ns,
-                    g.id,
-                )
-            });
-            return Ok(selected.and_then(|(t, g)| choose(t, g)));
-        }
-        // A thief ranks groups by cleanup, deadline and FIFO at the
-        // highest priority. The group's lane rules still choose its winner.
-        let rank = |(t, _): &(&ThreadRecord, &SchedulingGroup)| {
-            let lane = match t.lane {
-                Lane::Cancel { .. } => (0, 0),
-                Lane::Timed { deadline_ns, .. } => (1, deadline_ns),
-                Lane::Ready { .. } => (2, 0),
-            };
-            (Reverse(t.effective_priority()), lane, t.lane.enqueue_seq())
-        };
-        let Some((leader, group)) = candidates.clone().min_by_key(rank) else {
-            return Ok(None);
-        };
-        let movable = |choice: &QueueChoice| {
-            self.threads
-                .get(&choice.tid)
-                .is_some_and(ThreadRecord::is_stealable)
-        };
-        if let Some(choice) = choose(leader, group).filter(movable) {
-            return Ok(Some(choice));
-        }
-
-        if !candidates
-            .clone()
-            .any(|(t, g)| g.id != group.id && t.is_stealable())
-        {
-            return Ok(None);
-        }
-        // Only a fixed winner can require this second search. Check each
-        // other group once without allocating a list of skipped siblings.
-        Ok(self
-            .groups
+        let ready = rq
+            .local_threads
             .as_slice()
             .iter()
-            .filter(|(id, _)| *id != group.id)
-            .filter_map(|(id, _)| {
-                let pair = candidates
-                    .clone()
-                    .filter(|(t, _)| t.group == *id)
-                    .min_by_key(rank)?;
-                let choice = choose(pair.0, pair.1).filter(movable)?;
-                Some((rank(&pair), choice))
+            .copied()
+            .chain(returning)
+            .filter_map(|tid| self.threads.get(&tid))
+            .filter(|t| t.state == ThreadState::Ready || Some(t.id) == returning)
+            .filter(|t| t.budget.active_ns() != 0 && rq.topology.admits(t.group));
+        let steals = matches!(turn, QueueTurn::Steal { .. });
+        let facts = |id: GroupId| {
+            let g = self.groups.get(&id)?;
+            let history = g.queues.get(cpu)?.history;
+            Some(GroupTurn {
+                id,
+                one_slot: g.slots.cap == Some(1),
+                open: !g.throttled && (Some(id) == local_slot || g.slots.has_free_slot()),
+                vruntime_ns: g.vruntime_on(cpu),
+                total_service_ns: g.total_service_ns,
+                cancel_streaks: history.streaks(steals && g.slots.cap != Some(1)),
+                last_turn_ns: history.last_ns,
             })
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, choice)| choice))
-    }
-
-    /// Apply the lane rules to one group's threads in the run queue of `cpu`.
-    fn pick_lane<'a>(
-        &self,
-        cpu: CpuId,
-        eligible: impl Iterator<Item = &'a ThreadRecord> + Clone,
-        group: &SchedulingGroup,
-        returning: Option<ThreadId>,
-    ) -> Option<QueueChoice> {
-        let sequence = |t: &ThreadRecord| {
-            if Some(t.id) == returning {
-                self.next_seq
-            } else {
-                t.lane.enqueue_seq()
-            }
         };
-        if group.slots.cap == Some(1)
-            && let Some(holder) = eligible
-                .clone()
-                .filter(|t| t.is_boosted())
-                .min_by_key(|t| sequence(t))
-        {
-            return Some(QueueChoice {
-                tid: holder.id,
-                start_sweep: false,
-            });
-        }
-
-        // Timed precedes Ready. Both can break a long cancellation streak.
-        let ordinary = eligible
-            .clone()
-            .filter_map(|t| match t.lane {
-                Lane::Timed { deadline_ns, .. } => Some((0, deadline_ns, sequence(t), t.id)),
-                Lane::Ready { .. } => Some((1, 0, sequence(t), t.id)),
-                Lane::Cancel { .. } => None,
-            })
-            .min();
-        let streak = group.queues.get(cpu).map_or(0, |q| q.cancel_streak);
-        if ordinary.is_none() || streak < CANCEL_STREAK_LIMIT {
-            // An existing cohort always outranks a later arrival. Without
-            // one, the first successful Cancel dispatch freezes the sweep.
-            let cancel = eligible
-                .filter_map(|t| {
-                    let Lane::Cancel { severity, .. } = t.lane else {
-                        return None;
-                    };
-                    let next = !(group.cancel_cohort_open && t.in_cancel_cohort);
-                    Some((next, Reverse(severity), sequence(t), t.id))
-                })
-                .min();
-            if let Some((start_sweep, _, _, tid)) = cancel {
-                return Some(QueueChoice { tid, start_sweep });
-            }
-        }
-        ordinary.map(|(_, _, _, tid)| QueueChoice {
-            tid,
-            start_sweep: false,
-        })
+        let groups = self.groups.as_slice().iter().map(|(id, _)| *id);
+        let returning = returning.map(|tid| (tid, self.next_seq));
+        let floor = turn_over.then_some(Floor {
+            now_ns: rq.now_ns,
+            clock_turns: rq.clock_turns,
+        });
+        Ok(pick(ready, groups, facts, returning, movable, floor))
     }
 
     /// The winner is already running. Freeze only its remaining peers
@@ -2457,28 +2711,13 @@ impl<'r> Scheduler<'r> {
     }
 
     fn should_preempt(&self, current_tid: ThreadId, candidate_tid: ThreadId) -> bool {
-        let (Some(cur), Some(cand)) = (
+        match (
             self.threads.get(&current_tid),
             self.threads.get(&candidate_tid),
-        ) else {
-            return false;
-        };
-        if cand.effective_priority() > cur.effective_priority() {
-            return true;
+        ) {
+            (Some(cur), Some(cand)) => preempts(cand, cur),
+            _ => false,
         }
-        if cand.effective_priority() == cur.effective_priority() && cand.group == cur.group {
-            // Equal-priority displacement by PI-boosted holder or Cancel against ordinary Ready (§8.3).
-            if cand.is_boosted() != cur.is_boosted() {
-                return cand.is_boosted();
-            }
-            if cand.lane.kind() == LaneKind::Cancel
-                && cur.lane.kind() == LaneKind::Ready
-                && !cur.streak_break
-            {
-                return true;
-            }
-        }
-        false
     }
 
     fn activate_thread(
@@ -2512,7 +2751,7 @@ impl<'r> Scheduler<'r> {
         } else if local_slot != Some(t.group) && !group.slots.has_free_slot() {
             return Err(SchedError::SlotBusy);
         }
-        let (gid, lane_kind) = (t.group, t.lane.kind());
+        let (gid, level, lane_kind) = (t.group, t.effective_priority(), t.lane.kind());
         let source = if redispatch {
             Some(cpu)
         } else {
@@ -2554,26 +2793,19 @@ impl<'r> Scheduler<'r> {
         // acknowledges the local slot before reacquiring any generation.
         let result = (|| {
             self.requeue_current_locked(cpu, budget)?;
-            let slice = self
-                .thread(tid)?
-                .wall_slice_ns(self.cpu(cpu)?.topology.capacity);
+            let rq = self.cpu(cpu)?;
+            let now_ns = rq.now_ns;
+            let slice = self.thread(tid)?.wall_slice_ns(rq.topology.capacity);
             let grp = self.group_mut(gid)?;
             let slot = match requested {
                 Some((id, generation)) => Some(grp.slots.acquire_specific(id, generation, tid)?),
                 None => grp.slots.acquire_any(tid)?,
             };
-            // The streak belongs to the queue that the thread waited in.
-            let queue = grp
-                .queues
-                .get_mut(source.unwrap_or(cpu))
-                .ok_or(SchedError::InvalidCpu)?;
-            let broke_cancel_streak =
-                lane_kind != LaneKind::Cancel && queue.cancel_streak >= CANCEL_STREAK_LIMIT;
-            if lane_kind == LaneKind::Cancel {
-                queue.cancel_streak = queue.cancel_streak.saturating_add(1);
-            } else {
-                queue.cancel_streak = 0;
-            }
+            // The history belongs to the queue that the thread waited in.
+            let owner = source.unwrap_or(cpu);
+            let theft = owner != cpu && grp.slots.cap != Some(1);
+            let queue = grp.queues.get_mut(owner).ok_or(SchedError::InvalidCpu)?;
+            let broke_cancel_streak = queue.history.count(theft, level, lane_kind, now_ns);
             let rq = self.cpu_mut(cpu)?;
             if source == Some(cpu) {
                 rq.remove_thread(tid);
@@ -2628,15 +2860,7 @@ impl<'r> Scheduler<'r> {
                 if vtopo.leased_to.is_some() {
                     continue;
                 }
-                let matches_tier = match tier {
-                    0 => vtopo.cache_domain == thief_topo.cache_domain,
-                    1 => {
-                        vtopo.cache_domain != thief_topo.cache_domain
-                            && vtopo.numa_node == thief_topo.numa_node
-                    }
-                    _ => vtopo.numa_node != thief_topo.numa_node,
-                };
-                if !matches_tier {
+                if distance(&thief_topo, &vtopo) != tier {
                     continue;
                 }
                 let v_len = self.cpus.as_slice()[victim].local_threads.len();
@@ -2869,7 +3093,7 @@ impl SchedulerOracle {
             }
             let placement = match rec.state {
                 ThreadState::Running { cpu, .. } => Some(cpu),
-                ThreadState::Ready => queued_cpu.or(rec.pending_wake.map(|(cpu, _)| cpu)),
+                ThreadState::Ready => queued_cpu.or(rec.posted_to()),
                 _ => None,
             };
             if let Some(cpu) = placement

@@ -48,13 +48,104 @@ Fixed constants for G1:
 * `DEFAULT_TIMESLICE_NS = 4_000_000` (4 ms base quantum, normalized by core
   capacity where `1024 = 1.0x`).
 * `BALANCE_INTERVAL_NS = 10_000_000` (10 ms group-weight rebalancing interval).
+* `GROUP_WAIT_NS = 64 * BALANCE_INTERVAL_NS` (640 ms) and `CLOCK_TURN_LIMIT = 16`: when a
+  group is overdue on a CPU, and how many turns the clocks give before it gets one.
 * Finalizer floor `1/10` (10%) of per-CPU service under saturation and contention
   ceiling `C_max = 6/10` (60%, leaving `R_crit >= 4/10` for critical system
   services such as `witnessd`, `blockd`, and `netd`).
 
-Per-CPU run queues hold no global scheduler lock (DEC-19). Every per-CPU queue
-mutation acquires `LockClass::RunQueue(cpu)` through `CpuLockState` and releases
-it before touching any other CPU. In the multicore boot and lab coordinator
+### State and its owners
+
+Several CPUs run one scheduler at the same time (`SchedCore`). There is no lock
+over all of it (DEC-19). Every piece of state has one owner:
+
+* **The port of a CPU** (`CpuPort`). Only that CPU has it, and a call that acts
+  for a CPU proves so by passing it exclusively. It holds the record of the
+  running thread, the clock of the CPU and its view of the group clocks.
+  Charging the running thread takes no lock.
+* **The run queue of a CPU**, behind its own `IrqSpinMutex` of class
+  `RunQueue(cpu)`. It holds the records of the threads that are ready there, and
+  per group the cancel streaks and its last turns. Only its CPU inserts. A thief may remove, with
+  `try_lock`. Storage grows outside the lock.
+* **The cell of a thread**, behind its own leaf lock of class `IrqShared`. It
+  holds the record while the thread is blocked, throttled, exited or woken but
+  not yet admitted, and the requests of other CPUs while it is not.
+* **Shared words**: the slots of a group and the CPUs that wait for one, what a
+  CPU runs, whose registers it still has, which CPUs are idle, and what a group
+  has ready and has been served per CPU.
+
+So the record of a thread is in one place at a time, and moving it is what
+changes the thread's state. No path takes a lock while it holds another.
+
+**Moves.** Each line is one linearization point.
+
+| Move | Under | From | To |
+|---|---|---|---|
+| wake, refill | cell | blocked or throttled | woken, with a ticket in the inbox of the chosen CPU |
+| admit | cell, then own queue | woken | ready |
+| switch | own queue | ready, running | running, ready |
+| steal | the other queue, then cell | ready there | running here |
+| block, throttle, exit | cell | running | in the cell |
+
+A thief removes the record, releases that queue and only then writes the new
+place into the cell. Requests that arrive in between go to the old CPU, which
+finds that the thread has left and drops the ticket. They are not lost: the thief
+takes all requests out of the cell in the step that writes the place.
+
+**Requests.** Boost, cancellation and refill of a thread that is ready or running
+wait in its cell. One ticket in the inbox of its CPU announces them, however many
+there are. The CPU applies them when it drains its inbox. A full inbox refuses
+the request and changes nothing.
+
+**No lost wake-up.** Each wake counts up the thread's `wake_gen`. A thread that
+is about to block reads the count, then checks what it waits for, then blocks
+with the count that it read. If the count has moved, `block` refuses with
+`WakePending` and the thread keeps running.
+
+**No start before the registers are saved.** A word per CPU names the thread whose
+registers are still on it. The CPU writes it when it reports `switched`, after
+it has saved them, with release order. Until then no thief takes the thread, a
+wake sends it to the same CPU, and nobody frees its stack.
+
+**No idle CPU with work in its inbox.** A CPU first publishes what it will run,
+or that it is idle, then looks into its inbox again, with a full fence between
+the two. A waker posts first and then reads what the CPU runs, with the same
+fence. One of the two sees the other. An idle CPU also enters itself in the set
+of idle CPUs and then tries once more to steal. Whoever leaves a thread ready
+that others may take looks into that set afterwards and has the nearest idle CPU
+interrupted (`CpuPort::take_kicks`).
+
+**No forgotten waiter for a slot, and no unfair one.** A CPU that leaves a ready
+thread aside because the group has no free slot enters itself at the group, then
+looks for a free slot again, with a full fence between the two. Whoever gives a
+slot back reserves it for the next waiting CPU, in the order of their numbers,
+and has that CPU interrupted. A running thread whose turn is over does so as
+well when another CPU waits. A CPU that no longer needs the slot reserved for it
+passes it on in the same dispatch.
+
+**Balancing.** Each CPU publishes the service of a group as a count that only
+grows. One CPU at a time runs the pass, by `try_lock`. It notes the counts that it
+read, computes the machine clocks and shares and publishes all of them under one
+version. A CPU takes them over at its next dispatch when the version is even and
+did not change while it read. Service after the noted count stays in its local
+clock, so none is lost or counted twice.
+
+**After an error** the running thread keeps running. If none ran, the caller
+dispatches again. Tickets that could not be taken in for want of memory stay in
+the inbox, in their order. A CPU whose thread has just blocked or ended cannot go
+back to it. Without memory it chooses among the threads that it already has, or
+idles, and its next deadline is now.
+
+`SchedCore` covers threads, groups, slots and their budgets. It does not have
+kernel finalizers, region timers (NUC.10) or direct switches yet. `Scheduler` has
+them, for one caller that owns all CPUs. Both use the same functions for the
+order of threads, the wake placement, the charge and the group clocks. The boot
+image runs `Scheduler` on one CPU and `SmpScheduler` on several until `SchedCore`
+takes over from both (`fos-gmu0o.3.2`).
+
+In `Scheduler`, every queue mutation acquires `LockClass::RunQueue(cpu)` through `CpuLockState`
+and releases it before touching any other CPU. In the multicore boot and lab
+coordinator
 (`fos-nucleus-sched::smp::SmpScheduler`, `fos-gmu0o.3.2`), each CPU discovered
 by `FRM.07` owns an independent `IrqSpinLock<LocalRunQueue>` (`SCHED_QUEUE_LOCK_BASE + cpu`)
 plus a lock-free `StaticWakeInbox`; offline CPUs are tolerated and recorded
@@ -62,11 +153,12 @@ with zero dispatches, forced migration preserves 4-word register patterns across
 CPUs, and per-object call/return stamps (`Channel`, `Port`, `HandleSlot`) are
 verified independently for linearizability over the cross-CPU monotonic clock.
 
-* **Remote wake (`enqueue_remote_wake`):** A waker increments the thread's
+* **Remote wake (`wake_remote`):** A waker increments the thread's
   `wake_gen` and posts a packed `(thread_id, wake_gen)` ticket into the target
   CPU's lock-free `MpscInbox` (`fos-frame-sync`) without taking the remote
-  run-queue lock. The target drains its inbox before dispatching or entering idle
-  and ignores stale or already-queued tickets so each thread has at most one
+  run-queue lock. `SchedCore` posts one only for a thread that sleeps. The target
+  drains its inbox before dispatching or entering idle and ignores a ticket whose
+  place in the ring the thread does not name, so each thread has at most one
   runnable instance (`fos-7dr8`). A refused post preserves the preceding
   generation, blocked state and sleeping group's virtual runtime. A failed
   drain keeps the ticket ahead of newer posts until its next attempt.
@@ -91,14 +183,15 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   3. Select the highest non-empty effective priority level
      `min(base_priority, budget_ceiling).max(pi_boost)`.
   4. Within the level, pick the eligible `SchedulingGroup` whose clock on this
-     CPU is furthest back (`fos-htx4`, see **Group clocks** below).
+     CPU is furthest back (`fos-htx4`, see **Group clocks** below). At the end of a
+     turn an overdue group can come first, see **No group waits for ever**.
   5. Within the group turn, serve `Cancel` (frozen sweep cohort ordered by
      severity then FIFO, bounded by `CANCEL_STREAK_LIMIT`), then `Timed`
      (earliest deadline first), then `Ready` (round-robin on `slice_remaining_ns`).
-     Count consecutive `Cancel` dispatches per group **and run queue**. An
-     ordinary thread that runs on one CPU does nothing for an ordinary thread
-     waiting on another, so it must not restart that queue's count. A stolen
-     thread counts for the queue it was taken from.
+     Count consecutive `Cancel` dispatches per group, priority level **and run
+     queue**. An ordinary thread that runs on one CPU, or at another level, does
+     nothing for an ordinary thread that waits here, so it must not restart this
+     count. Thefts out of a queue have a count of their own, see step 6.
      Inside a one-slot group, a PI-boosted lock holder outranks non-boosted
      cancel threads so the holder clears its lock while the frozen cancel cohort
      still drains (`fos-2pri`, `fos-dej1`).
@@ -111,8 +204,20 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      severity and FIFO rules as a local turn within the chosen group.
      If a one-slot group's winner cannot migrate, leave its slot free
      for the owner CPU and consider other groups on the same queue.
-     A successful steal starts its cancellation sweep on the source
-     queue. A failed try-lock or allocation does not start a sweep.
+     Some of the threads that wait there only the owner CPU may run. A
+     theft brings them no closer to a turn, so it must not cost them their
+     place (`FOS-INV-25`):
+     - Consecutive `Cancel` thefts of a group and level have their own count
+       per source queue. The turns of the owner neither raise nor restart it,
+       and thefts do not touch the owner's count.
+     - A theft starts a cancellation sweep on the source queue only when
+       no member of the last one waits there at that level. If all that
+       remain must stay, it takes the first arrival among the others,
+       whatever its severity, and starts no sweep.
+     In a one-slot group a thief competes for the owner's only slot. It
+     follows the owner's order there, pinned threads included, and its
+     thefts count as turns of the owner.
+     A failed try-lock or allocation counts nothing and starts no sweep.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
      timed deadline, earliest finalizer deadline and the local wheel's
      slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
@@ -128,18 +233,38 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   Never add service over a divided weight to the machine clock. That counts
   the width of a group twice: groups that run on different numbers of CPUs
   settle away from their weighted share and drift from it without limit.
-  Keep fractional virtual time with the local clock between passes and with
-  the machine clock across them. At a fixed share, splitting a sample cannot
-  change the clock or the next selection. When the share changes, convert the
-  carry to the new denominator, rounding down.
+  A local clock is the service since the last pass over the CPU's part of the
+  weight, computed from the whole sum, so splitting a sample cannot change the
+  clock or the next selection. The machine clock keeps its fraction across
+  passes.
   A group that is confined to few CPUs falls behind the others, which is what
   gives it those CPUs. Limit the credit it can take elsewhere later: at the
   pass, order the groups with eligible work by their clocks and shorten each
-  distance between two neighbours to `room / weight` of the one behind, where
-  `room` is what all CPUs can serve in one interval and two slices. The order
-  never changes and no clock goes back. A group whose first thread wakes or
-  spawns at a priority starts no further back than the furthest back of the
-  groups that have work there.
+  distance between two neighbours to `room` over the weight of the one behind plus
+  `room` over the weight of the one in front, where `room` is what all CPUs can
+  serve in one interval and two slices. That is what the first can have to come and
+  what the second can owe. With the first part alone, a pass would forgive a light
+  group most of the slice that it just had, which is worth many slices of a heavy
+  one, and weights that are far apart would not hold even on one CPU. The order
+  never changes and no clock goes back. A group that had no thread ready or
+  running on any CPU starts, when one wakes or spawns, no further back than the
+  furthest back of the groups that have work at that priority on that CPU.
+* **No group waits for ever (§8.3, `fos-htx4`).** The clocks divide the machine and
+  not each CPU. A group that gets its whole share on CPU 1 has nothing to come on
+  CPU 0, so by the clocks alone its thread on CPU 0 would wait for as long as that
+  lasts. Therefore the owner of a run queue notes when it last gave each group a turn
+  at each level. A group is overdue there once a thread of it has been ready in this
+  queue for `GROUP_WAIT_NS` and the group had no turn. When a turn ends and the
+  clocks have given the last `CLOCK_TURN_LIMIT` turns of that CPU and level, the group
+  that has been overdue for longest gets the next one. Within the group step 5
+  decides. The turn is charged like any other. A preemption does not use this rule,
+  and a theft neither uses it nor ends a wait.
+  The price: these turns do not follow the weights. They are at most one in 17 of a
+  CPU and level, however many groups wait, and one slice per `GROUP_WAIT_NS` for each
+  group.
+  This is a floor and no balance. The plan also wants the pass to move threads of
+  over-served groups towards CPUs where they are under-served. That does not exist
+  yet, so a thread that is not pinned can wait for `GROUP_WAIT_NS` too.
 * **Region timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
   boundary each CPU owns a wheel and a port. Arm funds a binding for the
   timer's generation and region before publishing the handle. On a monotonic
@@ -245,12 +370,17 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   The bound in group turns: let `C` be the largest number of cancel-lane threads
   of one group and priority that waited in a run queue while one of them, `T`,
   waited there. `T` runs within `2C + ceil(2C / CANCEL_STREAK_LIMIT)` dispatches
-  that take a thread of that group and priority out of that queue. At most
-  `C - 1` finish the sweep that `T` missed, at most `C - 1` go before it in its
-  own, and the streak rule adds one ordinary turn at once and one for each
-  full streak. Turns of a boosted holder of a one-slot group do not count
-  here. Nothing in G1 limits how long such a holder may keep its boost;
+  that take a thread of that group and priority out of that queue. If `T` may not
+  be stolen, only the turns of its own CPU count, and thefts cost it nothing.
+  At most `C - 1` were there first and go before it, at most `C - 1` go before
+  it in its own sweep, and each of the two streak counts adds one ordinary turn
+  at once and one for each full streak. Turns of a boosted holder of a one-slot
+  group do not count here. Nothing in G1 limits how long such a holder may keep its boost;
   `NUC.04` bounds that debt.
+  Between groups: while a group has eligible work in a run queue, at the highest level
+  there that has any, it gets a turn of that CPU within `GROUP_WAIT_NS` and
+  `(CLOCK_TURN_LIMIT + 1) * G` further turns, where `G` is the largest number of groups
+  that waited there meanwhile.
 * `FOS-INV-34` (no server throttling on donated budget): a thread running under
   `BudgetMode::Donated` is never moved to `Throttled`; caller exhaustion cancels
   the call and records caller debt.
@@ -260,7 +390,7 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   While these sets stay the same, the service of a group over any window differs
   from the reference by at most
   `4 * cpus * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS)` nominal ns
-  `[TARGET]`. The lab checks this number; `PL-sched` decides whether it is good
+  `[TARGET]`, apart from the turns of overdue groups. The lab checks this number; `PL-sched` decides whether it is good
   enough on hardware (`OQ-58`).
 * `FOS-INV-07` (CPU budgets): every nominal ns that a CPU ran under a thread is
   counted once. A thread's runtime is the work of its intervals, an own budget
@@ -329,12 +459,34 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
 * `fos-htx4`: run skewed thread counts `(97, 1, 1, 1)` vs `(1, 1, 1, 1)` across
   four CPUs for two equal-weight groups; verify machine-wide share lag stays
   within bound under capped-demand weight division. Repeat with pinned groups on
-  different numbers of CPUs, where local demand alone gives the wrong split.
+  different numbers of CPUs, where local demand alone gives the wrong split. With
+  weights up to 1 to 100 on one CPU each group gets its turns. A thread whose group has
+  its share elsewhere still gets a turn in time, and twenty light groups that are all
+  overdue take no more than one turn in 17 from a heavy one.
 * `fos-8jmrg` campaign: seeded virtual CPUs run ticks, blocks, wakes, yields,
   exits, spawns, cancellations, boosts and refills against one scheduler, in
   phases of changing and of constant demand. Judge every step. Each of the four
   history oracles must catch its own planted defect: the scheduler is given a
   different deadline, lane, weight or grant than the judge.
+* `fos-8jmrg` under Miri: host threads act as CPUs on one `SchedCore`, with the
+  reorderings that Rust allows. One test stops a CPU right after it has said that a
+  thread's registers are saved. The CPU that runs the thread next must read what was
+  saved. It fails if that word is stored without `Release` ordering. Another test
+  lets two CPUs cross: one falls asleep while the other wakes a thread, or one waits
+  for a slot while the other leaves it. Whoever comes second must see the first, and
+  that fails without any one of the full fences. In others two CPUs want the last slot
+  of a group and only one may get it, a CPU passes on a slot that it does not use, and
+  a thread that goes hides no other in the table. At the end of every run the counts
+  that divide the weights are back at zero.
+* `fos-8jmrg` race: two to four virtual CPUs are inside one `SchedCore` at once and
+  change over at each point that it names. An observer checks that no two CPUs hold the
+  registers of one thread, that no thread with an unread letter sleeps, that nothing
+  waits while a CPU that could run it sleeps, that no more threads of a group run than
+  its cap, that every granted ns is charged or left, that a ready thread waits a bounded
+  number of dispatches in a crowd, and that no CPU asks for two locks at once. Each rule
+  must catch a planted mistake of the caller: a lost interrupt, a switch reported before
+  the save, a wake count read too late, a slot left too early, a lost grant, a call under
+  another lock, a clock that stands still.
 * `fos-lwt2`: saturate a CPU with simultaneous closes alongside critical service
   threads; verify finalizer floor, contention ceiling `C_max`, and single debit
   per protected ticket, catching a seeded double debit.
