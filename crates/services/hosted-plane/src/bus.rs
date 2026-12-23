@@ -28,7 +28,7 @@ use crate::crash::{
     SealedCrashBlob,
 };
 use crate::doctor::diagnose_profile_readonly;
-use crate::durable;
+use crate::durable::{self, GoOn};
 use crate::graph::{EdgeKind, SystemGraph};
 use crate::identity::{
     FirstAuthorityManifest, IdentityAuthority, IdentityError, LoginTransport, ModelIdentity,
@@ -47,18 +47,20 @@ use crate::witness::{
     WitnessRecord, keep_cut, now_ms,
 };
 use crate::workflow::{
-    EditKeyScope, ForkBranchRecord, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock,
-    WorkspaceProfile, WorkspaceProjection, depot_not_writable, is_protected, is_server_operation,
-    lease_conflict, live_swarm, lock_server, lock_stores, open_depot, promotion_effect,
-    query_workspace_records, record_cut, swarm_receipt, undo_effect, wait_for_stores,
-    workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
-    workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork, workspace_fork_edit,
-    workspace_idem_compact, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
-    workspace_lease_renew, workspace_promote, workspace_situation, workspace_undo,
+    EditKeyScope, ForkBranchRecord, LiveStores, Touched, WorkflowError, WorkspaceJail,
+    WorkspaceLock, WorkspaceProfile, WorkspaceProjection, depot_not_writable, discard_copies,
+    is_protected, is_server_operation, lease_conflict, live_swarm, lock_server, lock_stores,
+    open_depot, promotion_effect, query_workspace_records, record_cut, swarm_receipt, undo_effect,
+    wait_for_stores, workspace_budget_carve, workspace_compare, workspace_discard,
+    workspace_edit_scoped, workspace_edit_status_scoped, workspace_epoch_advance,
+    workspace_fork_edit, workspace_fork_from, workspace_idem_compact, workspace_lease_acquire,
+    workspace_lease_list, workspace_lease_release, workspace_lease_renew, workspace_promote,
+    workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,13 +74,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod mcp;
+mod turn;
 pub use mcp::serve_stdio;
 
 const MAX_FRAME_BYTES: usize = 65_536;
 const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 const MAX_OCI_LAYERS: usize = 64;
-const MAX_NERVE_CONNECTIONS: usize = 16;
-const SERVICE_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a worker has for its first line.
+const SERVICE_WORKER_LIMIT: Duration = Duration::from_secs(10);
 // How long start-up waits for another writer to finish with the stores.
 const STORES_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_OCI_DOMAIN: &str = "oci";
@@ -172,6 +175,9 @@ pub struct FaultHooks {
     /// The time for every lease, in place of the clock. Two runs then write the
     /// same records, and `shadow` replays calls at the time they were made.
     pub lease_clock_ms: Option<u64>,
+    /// A store that stands still: as long as somebody holds this, no request that
+    /// reads the files outside of its turn gets any further (`fos-zckc7.4`).
+    pub hold_files: Option<Arc<Mutex<()>>>,
 }
 
 /// Live supervised OS service process tracked by `HostedState` (`RTM.07` hosted slice,
@@ -321,6 +327,11 @@ pub struct HostedState {
     view_unsaved: Option<String>,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
+    // What the request of this turn found out before it. The owner of this process
+    // has no turns and finds out everything during the call.
+    ready: Option<turn::Ready>,
+    // The files that changed lately, for those who read them before their turn.
+    touched: RefCell<Touched>,
 }
 
 impl Drop for HostedState {
@@ -332,6 +343,8 @@ impl Drop for HostedState {
 enum DispatchOutcome {
     Reply(JsonValue),
     DropConnection,
+    /// This has to be done first, outside of a turn. Nothing has happened yet.
+    Later(turn::Work),
 }
 
 fn config_from(records: &[WitnessRecord]) -> Result<ConfigTransactor, PlaneError> {
@@ -431,6 +444,8 @@ impl HostedState {
             depot_refused,
             view_unsaved: None,
             cuts,
+            ready: None,
+            touched: RefCell::default(),
         };
         state.advance_counters();
         // A full disk can refuse the save. The view in memory is complete.
@@ -646,7 +661,7 @@ impl HostedState {
         let args = as_sent(method, args.clone());
         match self.dispatch_method("fos", op_id, &caller, true, op_id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
-            DispatchOutcome::DropConnection => Self::err_envelope(
+            DispatchOutcome::DropConnection | DispatchOutcome::Later(_) => Self::err_envelope(
                 op_id,
                 MediationPosture::from_participating(true),
                 "fos",
@@ -2137,6 +2152,8 @@ impl HostedState {
                 let prof_root = self.jail.root().to_path_buf();
                 let ready = self.prepare_depot_change();
                 let refused = ready.and_then(|()| self.record_cuts()).err();
+                let copy = self.ready.as_mut().and_then(|ready| ready.copy.take());
+                let files = turn::known_files(&self.touched, self.ready.as_ref());
                 let (log, depot, view, ws_proj) = (
                     &mut self.witness,
                     &mut self.depot,
@@ -2150,6 +2167,7 @@ impl HostedState {
                     held: Some(lock),
                     live: Some(&live),
                     now_ms: self.faults.lease_clock_ms,
+                    files: Some(files),
                 };
                 let res: Result<JsonValue, WorkflowError> = match method {
                     Method::WorkspaceSituation => workspace_situation(profile, &ws_root),
@@ -2322,7 +2340,7 @@ impl HostedState {
                     ),
                     Method::WorkspaceFork => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
-                        workspace_fork(profile, &ws_root, branch, principal)
+                        workspace_fork_from(profile, &ws_root, branch, principal, copy)
                     }
                     Method::WorkspaceForkEdit => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
@@ -2392,6 +2410,7 @@ impl HostedState {
                             held: Some(lock),
                             live: Some(&live),
                             now_ms: self.faults.lease_clock_ms,
+                            files: Some(files),
                         };
                         workspace_promote(profile, &ws_root, branch, principal, force, approved)
                     }
@@ -3173,6 +3192,7 @@ impl HostedState {
             ".stage-{zone_name}-{}-{stage_seq}",
             std::process::id()
         ));
+        self.touched.borrow_mut().note(&stage_dir);
         if let Err(e) = DirBuilder::new().mode(0o755).create(&stage_dir) {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -3297,6 +3317,9 @@ impl HostedState {
             ".old-{zone_name}-{}-{stage_seq}",
             std::process::id()
         ));
+        for dir in [&zone_dir, &old_dir] {
+            self.touched.borrow_mut().note(dir);
+        }
         if let Err(e) = durable::replace_dir(&stage_dir, &zone_dir, &old_dir) {
             durable::discard(&stage_dir);
             return DispatchOutcome::Reply(Self::err_envelope(
@@ -3509,28 +3532,36 @@ impl HostedState {
         })
     }
 
-    fn ping_service_sock(sock: &Path, expected_pid: u32) -> Result<String, String> {
+    /// Ask a worker whether it is well. `go_on` is asked while it does not answer.
+    fn ping_service_sock(
+        sock: &Path,
+        expected_pid: u32,
+        go_on: GoOn<'_>,
+    ) -> Result<String, String> {
         let mut stream =
             UnixStream::connect(sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            .set_read_timeout(Some(turn::LOOK_EVERY))
+            .and_then(|()| stream.set_write_timeout(Some(SERVICE_WORKER_LIMIT)))
             .map_err(|e| format!("time limits of ping: {e}"))?;
         stream
             .write_all(b"{\"op\":\"ping\"}\n")
             .map_err(|e| format!("write ping: {e}"))?;
-        stream.flush().map_err(|e| format!("flush ping: {e}"))?;
-        let mut line = String::new();
-        let n = BufReader::new(stream)
-            .take((MAX_FRAME_BYTES + 1) as u64)
-            .read_line(&mut line)
-            .map_err(|e| format!("read pong: {e}"))?;
-        if n > MAX_FRAME_BYTES {
-            return Err("pong exceeded MAX_FRAME_BYTES".into());
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            go_on().map_err(|e| format!("read pong: {e}"))?;
+            let mut chunk = [0_u8; 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Err("service worker closed socket without complete pong".into()),
+                Ok(n) => line.extend_from_slice(&chunk[..n]),
+                Err(e) if turn::is_pause(&e) => {}
+                Err(e) => return Err(format!("read pong: {e}")),
+            }
+            if line.len() > MAX_FRAME_BYTES {
+                return Err("pong exceeded MAX_FRAME_BYTES".into());
+            }
         }
-        if n == 0 || !line.ends_with('\n') {
-            return Err("service worker closed socket without complete pong".into());
-        }
+        let line = String::from_utf8_lossy(&line);
         let reply = parse_json(line.trim()).map_err(|e| format!("parse pong: {e}"))?;
         if reply.get("ok").and_then(JsonValue::as_bool) != Some(true) {
             return Err(format!("unhealthy pong: {line}"));
@@ -3609,7 +3640,7 @@ impl HostedState {
             )]
             let _ = tx.send(res);
         });
-        let ready_line = match rx.recv_timeout(SERVICE_WORKER_READY_TIMEOUT) {
+        let ready_line = match rx.recv_timeout(SERVICE_WORKER_LIMIT) {
             Ok(Ok((n, line))) if n > 0 && n <= MAX_FRAME_BYTES && line.ends_with('\n') => Ok(line),
             Ok(Ok((n, _))) if n > MAX_FRAME_BYTES => {
                 Err("service-worker ready line exceeded MAX_FRAME_BYTES".to_string())
@@ -3658,7 +3689,7 @@ impl HostedState {
                 "service-worker ready pid mismatch ({reported_pid:?} != {child_pid})"
             ));
         }
-        let token_digest = match Self::ping_service_sock(&svc_sock, child_pid) {
+        let token_digest = match Self::ping_service_sock(&svc_sock, child_pid, &|| Ok(())) {
             Ok(d) => d,
             Err(e) => {
                 end_child(&mut child);
@@ -4310,7 +4341,22 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        match Self::ping_service_sock(sock, pid) {
+        let ready = self.ready.as_ref().and_then(|ready| ready.pong.as_ref());
+        let said = match ready.filter(|pong| pong.region == svc.region_id) {
+            Some(pong) => pong.said.clone(),
+            // The owner of this process asks, and sets no deadline.
+            None => {
+                let until = Instant::now() + turn::USUAL_LIMIT;
+                Self::ping_service_sock(sock, pid, &|| {
+                    if Instant::now() < until {
+                        Ok(())
+                    } else {
+                        Err(std::io::ErrorKind::TimedOut.into())
+                    }
+                })
+            }
+        };
+        match said {
             Ok(token_digest) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
@@ -4462,6 +4508,7 @@ impl HostedState {
                 let profile = WorkspaceProfile {
                     vault: Some(&self.vault),
                     now_ms: self.faults.lease_clock_ms,
+                    files: Some(turn::known_files(&self.touched, self.ready.as_ref())),
                     ..WorkspaceProfile::offline(self.jail.root())
                 };
                 let workspace = self.workspace_now()?;
@@ -5159,7 +5206,7 @@ impl HostedState {
         let session_id = known.unwrap_or_else(|| format!("sess_{}", self.next_session_seq));
         if !replayed {
             let zone_id = format!("hosted_zone_{}", self.next_session_seq);
-            let mut fields = session::record_of(&new, caller);
+            let mut fields = session::record_of(&new, caller, &self.look());
             fields.extend([
                 ("session_id", JsonValue::str_val(&session_id)),
                 ("alias", JsonValue::str_val(alias)),
@@ -5235,7 +5282,7 @@ impl HostedState {
                 return refusal("PERMISSION_DENIED", "this session did not start that one");
             }
             // The name is free afterwards, so one agent could take the place of another.
-            if let Some(why) = self.sessions.nobody_asked(caller, now_ms()) {
+            if let Some(why) = self.sessions.nobody_asked(caller, now_ms(), &self.look()) {
                 return refusal("PERMISSION_DENIED", &why);
             }
         }
@@ -5375,7 +5422,9 @@ impl HostedState {
         };
         let proposer = self.approvals.challenge(operation_id);
         let proposer = proposer.map_or("", |ch| ch.proposer_id.as_str());
-        if let Some(why) = self.sessions.dependence(proposer, caller, now_ms()) {
+        let sessions = &self.sessions;
+        let dependence = sessions.dependence(proposer, caller, now_ms(), &self.look());
+        if let Some(why) = dependence {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -6869,6 +6918,7 @@ impl HostedState {
                     request_id, posture, surface, &e,
                 ));
             }
+            self.touched.borrow_mut().note(&etc_dir);
             if missing && let Err(e) = durable::create_dirs(&etc_dir) {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
@@ -9419,31 +9469,23 @@ impl HostedState {
         }
     }
 
-    fn handle_fos_frame(&mut self, line: &str, operator: bool, peer: Peer) -> DispatchOutcome {
-        let req = match parse_json(line) {
-            Ok(v) if matches!(v, JsonValue::Object(_)) => v,
-            Ok(_) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    "invalid",
-                    MediationPosture::ObserveOnly,
-                    "fos",
-                    "PARSE_ERROR",
-                    "request frame must be a JSON object",
-                    JsonValue::Null,
-                ));
-            }
-            Err(e) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    "invalid",
-                    MediationPosture::ObserveOnly,
-                    "fos",
-                    "PARSE_ERROR",
-                    &e,
-                    JsonValue::Null,
-                ));
-            }
+    /// The request in a line of `nerve.sock`, or the reply that says why there is none.
+    fn fos_frame(line: &str) -> Result<JsonValue, JsonValue> {
+        let why = match parse_json(line) {
+            Ok(request @ JsonValue::Object(_)) => return Ok(request),
+            Ok(_) => "request frame must be a JSON object".to_owned(),
+            Err(e) => e,
         };
-        self.answer("fos", &req, operator, peer)
+        let posture = MediationPosture::ObserveOnly;
+        let reply = Self::err_envelope(
+            "invalid",
+            posture,
+            "fos",
+            "PARSE_ERROR",
+            &why,
+            JsonValue::Null,
+        );
+        Err(reply)
     }
 
     /// The reply to a request from a socket, as it goes out.
@@ -9596,6 +9638,11 @@ impl HostedState {
             let refusal = WorkflowError::new("INTERFACE_MISMATCH", why, JsonValue::Null);
             return Self::refusal(&req_id, posture, surface, &refusal);
         }
+        if let Some(asked) = asked
+            && let Some(work) = self.needs(&caller, asked, &op_id, &args)
+        {
+            return DispatchOutcome::Later(work);
+        }
         let planted = (surface == "fos").then(|| self.faults.mismatch_next_fos_req_id.take());
         let reply_id = planted.flatten().unwrap_or(req_id);
         self.dispatch_method(
@@ -9730,6 +9777,7 @@ impl HostedServer {
         stores: WorkspaceLock,
     ) -> Result<Self, PlaneError> {
         let tool = mcp::situation_tool()?;
+        discard_copies(&jail)?;
         // The sockets come first, because a full disk can refuse them. Opening the
         // stores cuts unfinished lines, and only a running server can report that.
         let unbind = |socks: &[&Path]| {
@@ -9751,16 +9799,19 @@ impl HostedServer {
         let state = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));
         let handled = Arc::new(AtomicU64::new(0));
+        let lines = Arc::new(turn::Lines::default());
 
         let listen = |listener, operator| {
             let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
-            spawn_listener(listener, operator, state, stop, Arc::clone(&handled))
+            let (lines, handled) = (Arc::clone(&lines), Arc::clone(&handled));
+            spawn_listener(listener, operator, state, lines, stop, handled)
         };
         let nerve_thread = listen(nerve_listener, false);
         let operator_thread = listen(operator_listener, true);
         let mcp_thread = mcp::listen(
             mcp_listener,
             Arc::clone(&state),
+            Arc::clone(&lines),
             Arc::clone(&stop),
             Arc::clone(&handled),
             tool,
@@ -9835,6 +9886,7 @@ fn spawn_listener(
     listener: UnixListener,
     operator: bool,
     state: Arc<Mutex<HostedState>>,
+    lines: Arc<turn::Lines>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
 ) -> JoinHandle<()> {
@@ -9842,19 +9894,16 @@ fn spawn_listener(
         thread::scope(|scope| {
             let mut live: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
             for incoming in listener.incoming() {
+                turn::wait_for_room(&mut live, |worker| worker.is_finished(), &stop);
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = incoming else {
                     continue;
                 };
-                live.retain(|worker| !worker.is_finished());
-                if live.len() >= MAX_NERVE_CONNECTIONS {
-                    continue;
-                }
-                let (state, handled, stop) = (&state, &handled, &stop);
+                let (state, lines, handled, stop) = (&state, &lines, &handled, &stop);
                 let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                    serve_nerve_connection(stream, operator, state, handled, stop);
+                    serve_nerve_connection(stream, operator, state, lines, handled, stop);
                 });
                 if let Ok(worker) = worker {
                     live.push(worker);
@@ -9868,6 +9917,7 @@ fn serve_nerve_connection(
     mut stream: UnixStream,
     operator: bool,
     state: &Mutex<HostedState>,
+    lines: &turn::Lines,
     handled: &AtomicU64,
     stop: &AtomicBool,
 ) {
@@ -9899,16 +9949,7 @@ fn serve_nerve_connection(
                     return;
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if turn::is_pause(&e) => continue,
             Err(_) => return,
         }
     }
@@ -9923,16 +9964,24 @@ fn serve_nerve_connection(
         return;
     }
     let peer = Peer::of(&stream);
-    let outcome = {
-        let Ok(mut guard) = state.lock() else {
-            return;
-        };
-        guard.handle_fos_frame(trimmed, operator, peer)
-    };
+    let answered = HostedState::fos_frame(trimmed).and_then(|request| {
+        let refused = |e: &WorkflowError| HostedState::refused_early("fos", &request, e);
+        let limit = turn::limit_of(request.get("deadline_ms")).map_err(|e| refused(&e))?;
+        let gone = || turn::is_gone(&stream);
+        let limits = turn::Limits::new(limit, &gone, stop);
+        turn::attend(state, lines, &limits, |host| {
+            Some(host.answer("fos", &request, operator, peer))
+        })
+        .or_else(|ended| match ended.refusal() {
+            Some(e) => Err(refused(&e)),
+            None => Ok(None),
+        })
+    });
+    let outcome = answered.unwrap_or_else(|reply| Some(DispatchOutcome::Reply(reply)));
     // Increment before writing the reply so any client observing the reply (or EOF on
     // DropConnection) is guaranteed to see the updated `handled_requests()` count.
     handled.fetch_add(1, Ordering::SeqCst);
-    if let DispatchOutcome::Reply(reply) = outcome {
+    if let Some(DispatchOutcome::Reply(reply)) = outcome {
         let mut wire = reply::to_wire(&reply);
         wire.push('\n');
         if wire.len() > MAX_REPLY_FRAME_BYTES {
@@ -10483,7 +10532,7 @@ mod settle_tests {
         let (caller, args) = (Caller::local("a"), as_sent(method, args));
         match state.dispatch_method("fos", "r", &caller, true, op_id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
-            DispatchOutcome::DropConnection => panic!("no reply to {op_id}"),
+            _ => panic!("no reply to {op_id}"),
         }
     }
 
@@ -11063,7 +11112,7 @@ mod lease_tests {
             let (state, args) = (&mut self.state, as_sent(method, args.clone()));
             match state.dispatch_method("fos", "r", who, true, &op_id, method, &args) {
                 DispatchOutcome::Reply(reply) => reply,
-                DispatchOutcome::DropConnection => panic!("no reply to {op_id}"),
+                _ => panic!("no reply to {op_id}"),
             }
         }
 
@@ -13632,7 +13681,7 @@ mod recorded_tests {
         let who = Caller::local(who);
         match state.dispatch_method("fos", "r", &who, true, id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
-            DispatchOutcome::DropConnection => panic!("no reply to {id}"),
+            _ => panic!("no reply to {id}"),
         }
     }
 

@@ -1741,7 +1741,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         let (code, out, err) = eval_cmd(
             &mut sh,
             &format!(
-                "fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {cfg_head_1} --deadline 100 --actor admin:net"
+                "fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {cfg_head_1} --deadline-tick 100 --actor admin:net"
             ),
         )?;
         if code != 0 || !out.contains("config trial started id=t1 revision=2") {

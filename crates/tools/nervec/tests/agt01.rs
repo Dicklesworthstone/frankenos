@@ -4966,6 +4966,70 @@ fn fos_zckc7_25_the_warnings_of_the_plane_reach_the_caller() {
     peer.join().expect("peer");
 }
 
+/// Each request says how long its client waits. What is no such time is refused before
+/// anything is sent, and a plane that ends a request in time is heard (`fos-zckc7.4`).
+#[test]
+fn fos_zckc7_4_every_command_can_name_a_deadline() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+    let good = [
+        (None, 25_000),
+        (Some("500ms"), 500),
+        (Some("20m"), 1_200_000),
+        (Some("1d"), 86_400_000),
+    ];
+    let dir = socket_dir("deadline");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let peer = std::thread::spawn(move || {
+        for (said, ms) in good {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            let request = parse_json(line.trim()).expect("request");
+            let sent = request.get("deadline_ms");
+            assert_eq!(sent, Some(&JsonValue::Int(ms)), "{said:?}");
+            let id = request.get("request_id").and_then(JsonValue::as_str);
+            let reply = r#"{"ok":false,"data":null,"meta":{"anchor":"w1_7_ab","request_id":"ASKED"},"warnings":[],"error":{"code":"DEADLINE_EXCEEDED","class":"deadline","message":"over","wrote":"none","retryable":true}}"#;
+            let reply = reply.replace("ASKED", id.expect("id"));
+            writeln!(&stream, "{reply}").expect("reply");
+        }
+        listener
+    });
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("interface");
+    let mut run = |deadline: Option<&str>| {
+        let words = ["workspace", "doctor", "--plane-socket"];
+        let words = words
+            .into_iter()
+            .chain([sock.to_str().unwrap(), "--format", "json"]);
+        let deadline = deadline.map(|said| ["--deadline", said]);
+        let words = words.chain(deadline.into_iter().flatten());
+        fos.execute(&words.map(String::from).collect::<Vec<_>>(), None)
+    };
+    let code = |envelope: &JsonValue| envelope.get("error")?.get("code").cloned();
+    for (said, _) in good {
+        let got = run(said);
+        assert_eq!(got.exit_code, 8, "{}", got.rendered);
+        assert_eq!(code(&got.envelope), Some(jstr("DEADLINE_EXCEEDED")));
+        let checked = validate_agent_envelope(&got.envelope, &[]);
+        assert!(checked.is_ok(), "{checked:?} {}", got.rendered);
+    }
+    let listener = peer.join().expect("peer");
+    for wrong in ["", "0s", "25h", "soon", "5", "-1s"] {
+        let got = run(Some(wrong));
+        assert_eq!(got.exit_code, 2, "{}", got.rendered);
+        assert_eq!(code(&got.envelope), Some(jstr("INVALID_ARGUMENT")));
+    }
+    listener.set_nonblocking(true).expect("nonblocking");
+    assert!(listener.accept().is_err(), "a refused command was sent");
+}
+
 /// A secret is a parameter that a command reads from its input. A definition that puts one
 /// elsewhere is refused, and so is a command with one among its words (`fos-zckc7.21`).
 #[test]

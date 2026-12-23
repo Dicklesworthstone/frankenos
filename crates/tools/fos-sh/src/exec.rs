@@ -9,6 +9,7 @@ use crate::plane_client::{
     JsonVal, PlaneClient, PlaneError, PlaneReply, exit_for_class, how_to_ask, only_reads,
     recovery_query, refusal, warnings_in,
 };
+use nervec::plane_session::Deadline;
 use nervec::secret_input;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -2790,6 +2791,22 @@ impl ShellState {
                 return 2;
             }
             self.approval = Some(args.remove(at));
+        }
+        let mut deadline = None;
+        let mut ours = args.iter().take_while(|arg| *arg != "--");
+        if let Some(at) = ours.position(|arg| arg == "--deadline") {
+            deadline = args.get(at + 1).and_then(|said| Deadline::parse(said));
+            if deadline.is_none() {
+                stderr.push_str(&format!("fos: --deadline takes {}\n", Deadline::FORM));
+                return 2;
+            }
+            args.drain(at..at + 2);
+        }
+        if let Some(client) = &mut self.plane_client {
+            client.deadline = deadline.unwrap_or_default();
+        } else if deadline.is_some() {
+            stderr.push_str("fos: --deadline is for requests to a plane, and none is connected\n");
+            return 2;
         }
         let Some((sub, rest)) = args.split_first() else {
             stderr.push_str(
@@ -6397,7 +6414,7 @@ impl ShellState {
                     "trial-start" => {
                         if cargs.len() < 3 {
                             stderr.push_str(
-                                "usage: fos config trial-start <trial_id> <key> <val> --expected-head <head> [--deadline <tick>] [--actor <p>] [--json]\n",
+                                "usage: fos config trial-start <trial_id> <key> <val> --expected-head <head> [--deadline-tick <tick>] [--actor <p>] [--json]\n",
                             );
                             return 2;
                         }
@@ -6418,12 +6435,12 @@ impl ShellState {
                                     };
                                     expected_head = Some(v.clone());
                                 }
-                                "--deadline" => {
+                                "--deadline-tick" => {
                                     i += 1;
                                     let Some(v) = cargs.get(i).and_then(|s| s.parse::<u64>().ok())
                                     else {
                                         stderr.push_str(
-                                            "fos config trial-start: --deadline requires integer\n",
+                                            "fos config trial-start: --deadline-tick requires integer\n",
                                         );
                                         return 2;
                                     };

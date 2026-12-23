@@ -6,17 +6,54 @@
 //! file. It knows nothing about the wire: the caller sends, and `after` says what the
 //! code of a refusal means for the session.
 
+use crate::codegen::duration_ms;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Beside `nerve.sock`. People approve there what others ask for.
 pub const OPERATOR_SOCK: &str = "oper.sock";
 const SECRET: &str = "fos-session-";
 const DIGITS: usize = 64;
+
+/// How long a request may take (`fos-zckc7.4`, option `--deadline` of plan D.5). The
+/// plane ends one that it has not carried out by then, and has done nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline {
+    ms: u32,
+}
+
+impl Default for Deadline {
+    fn default() -> Self {
+        Self { ms: 25_000 }
+    }
+}
+
+impl Deadline {
+    const MOST_MS: u32 = 86_400_000;
+    /// What `--deadline` takes.
+    pub const FORM: &str = "a time such as 500ms, 30s or 20m, and at most 1d";
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let ms = u32::try_from(duration_ms(text)?).ok()?;
+        (ms <= Self::MOST_MS).then_some(Self { ms })
+    }
+
+    /// The value of `deadline_ms` in a request.
+    pub fn ms(self) -> u32 {
+        self.ms
+    }
+
+    /// How long the client listens. It is longer, so that it hears a refusal, and the
+    /// result of a request that was being carried out when the time was over.
+    pub fn patience(self) -> Duration {
+        Duration::from_millis(self.ms.into()) + Duration::from_secs(5)
+    }
+}
 
 /// What to do after a reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

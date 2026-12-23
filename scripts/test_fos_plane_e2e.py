@@ -1126,6 +1126,45 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
             subprocess.run(unmount, check=False, capture_output=True, timeout=60)
 
 
+def check_deadlines(plane: Path, root: Path, *, fos: Path | None = None, nervec: Path | None = None) -> dict[str, object]:
+    """A command waits as long as its deadline says, and hears from the plane when that is over (fos-zckc7.4). The worker
+    that all of them ask is stopped. It goes on when the short deadlines have ended their commands."""
+    place = root / f"deadlines-{'fos' if fos else 'nervec'}"
+    (place / "w").mkdir(parents=True)
+    server, worker, commands = hst02.Plane(plane, place / "p", place / "w"), None, {}
+    try:
+        if not server.command("workspace-init", [], "--budget", "1000")["ok"] or not server.serve()["ok"]:
+            raise ValueError("no server for the deadlines")
+        sock = server.profile / "nerve.sock"
+        session_secret(sock, "operator")
+        asked = server.request("ann", "start", "service.start", name="web")["data"]["pid"]
+        os.kill(asked, signal.SIGSTOP)
+        worker = asked
+        for given in ([], ["--deadline", "1s"], ["--deadline", "1h"]):
+            words = [str(fos), "--nerve-sock", str(sock), "-c", " ".join(["fos service ping web", *given])]
+            if nervec:
+                words = [str(nervec), "fos", "--nerve", str(ROOT / "nerve/plane.nerve"), "service", "ping", "--name", "web",
+                         "--principal", "operator", "--plane-socket", str(sock), "--format", "json", *given]
+            commands[" ".join(given)] = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said = {given: commands[given].communicate(timeout=300)[0] for given in ("--deadline 1s", "")}
+        patient = commands["--deadline 1h"].poll() is None
+        os.kill(worker, signal.SIGCONT)
+        worker = None
+        said["--deadline 1h"] = commands["--deadline 1h"].communicate(timeout=300)[0]
+        codes = {given: commands[given].returncode for given in said}
+        over = all("DEADLINE_EXCEEDED" in said[given] for given in ("--deadline 1s", ""))
+        if codes != {"--deadline 1s": 8, "": 8, "--deadline 1h": 0} or not over or not patient:
+            raise ValueError(f"deadlines: {codes}, the last one waited: {patient}, {said}")
+        return {"status": "passed", "exit_codes": codes}
+    finally:
+        if worker:
+            os.kill(worker, signal.SIGCONT)
+        for command in commands.values():
+            command.kill()
+            command.communicate()
+        server.close()
+
+
 class Bare(int):
     """A wide integer that a test sends as a JSON number, which nobody may take."""
 
@@ -1225,8 +1264,9 @@ def check_nervec_methods(plane: Path, nervec: Path, root: Path, seed: int = 7) -
             raise ValueError(f"the walk over every method, {name}: {str(failed[:1])[:900]}")
         return made[0]
 
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(9) as pool:
         gateway = pool.submit(check_gateway, plane, nervec, root)
+        deadlines = pool.submit(check_deadlines, plane, root, nervec=nervec)
         wide = pool.submit(check_wide_integers, plane, nervec, root)
         receipts = pool.submit(check_lost_receipt, plane, root, nervec=nervec)
         secrets = pool.submit(check_secret_input, plane, root, nervec=nervec)
@@ -1235,7 +1275,7 @@ def check_nervec_methods(plane: Path, nervec: Path, root: Path, seed: int = 7) -
         return {"seed": seed, **compare_walks(*(made.replies for made in walks)),
                 "judged_by_the_kit": judged_by_the_kit(nervec, [line for made in walks for line in made.lines]),
                 "gateway": gateway.result(), "secrets": secrets.result(), "wide_integers": wide.result(),
-                "lost_receipt": receipts.result()}
+                "lost_receipt": receipts.result(), "deadlines": deadlines.result()}
 
 
 def judged_by_the_kit(nervec: Path, replies: list[tuple[str, str]]) -> dict[str, int]:
@@ -2971,8 +3011,11 @@ def main() -> int:
                     errors.append(f"ending a session failed: {ended!r} {back.stderr!r}")
                 results["approvals"] = {"own request": "refused", "without a terminal": "refused", "a person": "approved"}
 
-            results["secret_input"] = check_secret_input(plane_bin, tmp_path, fos=fos_bin)
-            results["lost_receipt"] = check_lost_receipt(plane_bin, tmp_path, fos=fos_bin)
+            with ThreadPoolExecutor(1) as pool:
+                deadlines = pool.submit(check_deadlines, plane_bin, tmp_path, fos=fos_bin)
+                results["secret_input"] = check_secret_input(plane_bin, tmp_path, fos=fos_bin)
+                results["lost_receipt"] = check_lost_receipt(plane_bin, tmp_path, fos=fos_bin)
+                results["deadlines"] = deadlines.result()
 
             # 24-27. Live SecretsVault custody broker + zero canary leakage (SEC.05 / fos-phl4l)
             canary1 = "CANARY_E2E_V1_DO_NOT_LEAK"
@@ -3055,7 +3098,7 @@ def main() -> int:
                     r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")
                     if r_rev_imp.returncode != 5 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
                         errors.append(f"config reverse import negative failed: {r_rev_imp.stderr!r}")
-                    r_tr = run_approved(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
+                    r_tr = run_approved(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline-tick 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
                     if r_tr.returncode != 0 or "outcome=reverted revision=3" not in r_tr.stdout:
                         errors.append(f"config trial revert failed: {r_tr.stdout!r} {r_tr.stderr!r}")
                     r_rb = run_approved(fos_bin, nerve_sock, "fos config rollback 0 --actor admin:sys")

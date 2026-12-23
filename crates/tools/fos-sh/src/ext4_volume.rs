@@ -24,7 +24,6 @@ pub const EXT4_ROOT_INO: u32 = 2;
 pub const EXT4_INODE_SIZE: usize = 256;
 pub const EXT4_INODES_PER_GROUP: u32 = 128;
 pub const EXT4_BLOCKS_PER_GROUP: u32 = (BLOCK_SIZE as u32) * 8;
-pub const EXT4_DESC_SIZE: u16 = 32;
 pub const EXT4_EXTRA_ISIZE: u16 = 32;
 
 pub const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
@@ -470,7 +469,6 @@ impl Ext4Volume {
             let name_bytes = volume_name.as_bytes();
             let copy_len = name_bytes.len().min(16);
             sb[0x78..0x78 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-            put_u16(sb, 0x100, EXT4_DESC_SIZE);
             put_u32(sb, 0x108, self.clock);
             put_u16(sb, 0x15C, EXT4_EXTRA_ISIZE);
             put_u16(sb, 0x15E, EXT4_EXTRA_ISIZE);

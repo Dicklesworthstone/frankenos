@@ -62,6 +62,8 @@ arguments, effect class, approvals, operation log and envelope.
 * A refusal of a method is a result with `isError` and its envelope in
   `structuredContent`. Protocol errors are for malformed requests and for a
   handshake with a session that is unknown, ended or expired.
+* `_meta["fos/deadline_ms"]` says how long the client waits, as
+  [hosted-plane.md](hosted-plane.md) defines it (`fos-zckc7.4`).
 * `_meta["fos/op_id"]` names the operation, in a call and in its result. A
   call without one gets the name that `fos` would give it: from the
   principal, the method and the idempotency key, or else a random one.

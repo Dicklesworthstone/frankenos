@@ -165,14 +165,29 @@ pub(crate) fn remove_empty_dirs(root: &Path, start: Option<&Path>) -> Result<(),
     Ok(())
 }
 
+/// Write a new file into a directory that nobody else reads yet. A power cut can
+/// undo it until `sync_tree` has been there.
+pub(crate) fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    disk(DiskStep::Write)?;
+    file.write_all(bytes)
+}
+
+/// Asked between two files of long work. An error ends the work there.
+pub(crate) type GoOn<'a> = &'a dyn Fn() -> io::Result<()>;
+
 /// Sync every file and directory in `dir`. Links have no content of their own.
-fn sync_tree(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_tree(dir: &Path, go_on: GoOn<'_>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            sync_tree(&entry.path())?;
+            sync_tree(&entry.path(), go_on)?;
         } else if kind.is_file() {
+            go_on()?;
             File::open(entry.path())?.sync_all()?;
         }
     }
@@ -184,7 +199,7 @@ fn sync_tree(dir: &Path) -> io::Result<()> {
 /// durable before it gets the name. `old` keeps what was there until then. All
 /// three names are in one directory.
 pub(crate) fn replace_dir(stage: &Path, dest: &Path, old: &Path) -> Result<(), Failure> {
-    sync_tree(stage).map_err(Failure::Unchanged)?;
+    sync_tree(stage, &|| Ok(())).map_err(Failure::Unchanged)?;
     let replaces = fs::symlink_metadata(dest).is_ok();
     if replaces {
         fs::rename(dest, old).map_err(Failure::Unchanged)?;
@@ -386,6 +401,7 @@ mod tests {
             ("audit", include_str!("audit.rs"), 0),
             ("bus", include_str!("bus.rs"), 0),
             ("bus/mcp", include_str!("bus/mcp.rs"), 0),
+            ("bus/turn", include_str!("bus/turn.rs"), 0),
             ("config", include_str!("config.rs"), 0),
             ("confinement", include_str!("confinement.rs"), 0),
             ("crash", include_str!("crash.rs"), 0),

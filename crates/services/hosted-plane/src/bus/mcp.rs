@@ -6,7 +6,8 @@
 use super::{
     Arc, AtomicBool, AtomicU64, BTreeMap, BufRead, BufReader, Caller, DispatchOutcome, HostedState,
     JoinHandle, JsonValue as J, MAX_FRAME_BYTES, MAX_REPLY_FRAME_BYTES, MediationPosture, Mutex,
-    Ordering, Peer, PlaneError, Read, UnixListener, UnixStream, Write, now_ms, parse_json, thread,
+    Ordering, Peer, PlaneError, Read, UnixListener, UnixStream, WorkflowError, Write, now_ms,
+    parse_json, thread, turn,
 };
 use crate::methods::{Contract, Method};
 use fos_kernel_crypto::sha256::sha256;
@@ -19,12 +20,13 @@ use std::time::Duration;
 const LEGACY: &str = "2024-11-05";
 const MODERN: &str = "2026-07-28";
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
-const MAX_CONNECTIONS: usize = 16;
 const SITUATION: &str = "fos_workspace_situation";
 /// In `_meta` of the handshake: the `principal` and the `secret` of a session.
 const SESSION_KEY: &str = "fos/session";
 /// In `_meta` of a call: the name of the operation, and in `_meta` of its result.
 pub(super) const OP_ID_KEY: &str = "fos/op_id";
+/// In `_meta` of a request: how long its client waits, in milliseconds.
+const DEADLINE_KEY: &str = "fos/deadline_ms";
 /// A harness shows every listed tool to its model. The other methods are behind
 /// these two (plan §23.5).
 const SEARCH: &str = "fos_catalogue_search";
@@ -158,6 +160,7 @@ fn send(writer: &mut impl Write, message: &J, most: usize) -> io::Result<()> {
 pub(super) fn listen(
     listener: UnixListener,
     state: Arc<Mutex<HostedState>>,
+    lines: Arc<turn::Lines>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
     tool: J,
@@ -166,20 +169,18 @@ pub(super) fn listen(
         thread::scope(|scope| {
             let mut live: Vec<(UnixStream, thread::ScopedJoinHandle<'_, ()>)> = Vec::new();
             for stream in listener.incoming() {
+                turn::wait_for_room(&mut live, |(_, worker)| worker.is_finished(), &stop);
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                live.retain(|(_, worker)| !worker.is_finished());
-                if live.len() >= MAX_CONNECTIONS {
-                    continue;
-                }
                 let Ok(control) = stream.try_clone() else {
                     continue;
                 };
-                let (state, handled, tool, stop) = (&state, &handled, &tool, &stop);
+                let (state, lines, handled) = (&state, &lines, &handled);
+                let (tool, stop) = (&tool, &stop);
                 let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                    serve(stream, state, handled, tool, stop);
+                    serve(stream, state, lines, handled, tool, stop);
                 });
                 if let Ok(worker) = worker {
                     live.push((control, worker));
@@ -201,6 +202,7 @@ pub(super) fn listen(
 fn serve(
     stream: UnixStream,
     state: &Mutex<HostedState>,
+    lines: &turn::Lines,
     handled: &AtomicU64,
     tool: &J,
     stop: &AtomicBool,
@@ -223,14 +225,28 @@ fn serve(
         }
         let outcome = match parse_json(&line) {
             Ok(request) => {
-                let Ok(mut host) = state.lock() else { break };
-                dispatch(&mut host, &mut session, from, tool, &request)
+                let meta = request.get("params").and_then(|params| params.get("_meta"));
+                match turn::limit_of(meta.and_then(|meta| meta.get(DEADLINE_KEY))) {
+                    Err(e) => refused_early(&session, &request, &e),
+                    Ok(limit) => {
+                        let gone = || turn::is_gone(peer.get_ref());
+                        let limits = turn::Limits::new(limit, &gone, stop);
+                        let answered = turn::attend(state, lines, &limits, |host| {
+                            dispatch(host, &mut session, from, tool, &request)
+                        });
+                        match answered.map_err(turn::Ended::refusal) {
+                            Ok(outcome) => outcome,
+                            Err(Some(e)) => refused_early(&session, &request, &e),
+                            Err(None) => break,
+                        }
+                    }
+                }
             }
             Err(_) => Some(error(&J::Null, -32700, "invalid JSON")),
         };
         match outcome {
             None => continue, // Notifications never have a JSON-RPC reply.
-            Some(DispatchOutcome::DropConnection) => break,
+            Some(DispatchOutcome::DropConnection | DispatchOutcome::Later(_)) => break,
             Some(DispatchOutcome::Reply(reply)) => {
                 // Increment before writing the reply so clients observing the reply
                 // are guaranteed to see the updated `handled_requests()` count.
@@ -267,6 +283,40 @@ fn error(id: &J, code: i64, message: &str) -> DispatchOutcome {
             ]),
         ),
     ]))
+}
+
+/// The answer to a request that never had its last turn. A notification gets none.
+fn refused_early(session: &Session, request: &J, e: &WorkflowError) -> Option<DispatchOutcome> {
+    let id = request.get("id")?;
+    if !matches!(id, J::Int(_) | J::Str(_)) || string(request, "method") != Some("tools/call") {
+        let code = match e.code {
+            "INVALID_ARGUMENT" => -32602,
+            _ => -32603,
+        };
+        return Some(error(id, code, &e.message));
+    }
+    let who = match session {
+        Session::Ready(who) | Session::Modern(who) => who.as_ref(),
+        Session::New | Session::Initializing(_) => None,
+    };
+    let frame = J::obj(vec![
+        ("request_id", J::str_val(key_of(id))),
+        (
+            "tool_participating",
+            J::Bool(who.is_some_and(|who| who.participating)),
+        ),
+    ]);
+    let env = HostedState::refused_early("mcp", &frame, e);
+    let modern = matches!(session, Session::Modern(_));
+    Some(success(id, modern, result_of(env, None)))
+}
+
+/// The number or name of a request, as a name.
+fn key_of(id: &J) -> String {
+    match id {
+        J::Str(name) => name.clone(),
+        _ => id.to_canonical_string(),
+    }
 }
 
 fn success(id: &J, modern: bool, fields: Vec<(&str, J)>) -> DispatchOutcome {
@@ -398,10 +448,7 @@ fn dispatch(
     }
     let reply_id = host.faults.mismatch_next_mcp_req_id.take().map(J::str_val);
     let reply_id = reply_id.as_ref().unwrap_or(id);
-    let key = match id {
-        J::Str(s) => s.clone(),
-        _ => id.to_canonical_string(),
-    };
+    let key = key_of(id);
     let can_read = host.workspace_root.is_some();
     if method == Some("tools/list") {
         if !only(params, &["_meta"]) {

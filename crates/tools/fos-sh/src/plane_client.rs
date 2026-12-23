@@ -6,7 +6,7 @@
 //! 1 MiB reply), and fail-closed error reporting (Doctrine C8, C10).
 #![forbid(unsafe_code)]
 
-use nervec::plane_session::{Next, OPERATOR_SOCK, PlaneSession, unique};
+use nervec::plane_session::{Deadline, Next, OPERATOR_SOCK, PlaneSession, unique};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -784,6 +784,8 @@ pub struct PlaneClient {
     last_op: String,
     /// Of a person who approves something. An agent's is in a file.
     own_session: Option<PlaneSession>,
+    /// For the requests from now on.
+    pub deadline: Deadline,
 }
 
 impl PlaneClient {
@@ -795,6 +797,7 @@ impl PlaneClient {
             next_op: Arc::new(AtomicU64::new(1)),
             last_op: String::new(),
             own_session: None,
+            deadline: Deadline::default(),
         }
     }
 
@@ -885,6 +888,7 @@ impl PlaneClient {
             ("tool_participating", JsonVal::Bool(true)),
             ("op_id", JsonVal::s(op_id)),
             ("method", JsonVal::s(method)),
+            ("deadline_ms", JsonVal::Int(self.deadline.ms().into())),
             ("args", args),
         ];
         req.extend(secret.map(|secret| ("session", JsonVal::s(secret))));
@@ -893,7 +897,7 @@ impl PlaneClient {
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(self.deadline.patience()));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
         let mut wire = req.to_json_string();
@@ -1038,7 +1042,7 @@ mod tests {
 
     /// What a `fos` command does when the plane answers its request with `reply`.
     /// `{}` stands for the id of the request, and `{args}` for its arguments as a
-    /// text. None closes the connection.
+    /// text, and `{deadline}` for its deadline. None closes the connection.
     fn answered(command: &str, reply: Option<&str>) -> (i32, String, String) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1057,7 +1061,9 @@ mod tests {
             let id = request.get("request_id").and_then(JsonVal::as_str).unwrap();
             let args = request.get("args").unwrap().to_json_string();
             let args = JsonVal::s(&args).to_json_string();
+            let deadline = request.get("deadline_ms").unwrap().to_json_string();
             if let Some(reply) = reply {
+                let reply = reply.replace("{deadline}", &deadline);
                 let reply = reply.replace("{}", id).replace("\"{args}\"", &args);
                 let line = format!("{reply}\n");
                 conn.write_all(line.as_bytes()).unwrap();
@@ -1143,6 +1149,39 @@ mod tests {
         // This one is an argument of a program in a zone.
         let (_, err) = run("fos zone exec none -- echo --require-approval");
         assert!(!err.contains("--require-approval requires"), "{err}");
+    }
+
+    /// Each request says how long its client waits, and a deadline is for one command.
+    #[test]
+    fn fos_zckc7_4_every_command_can_name_a_deadline() {
+        let echo = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"DEADLINE_EXCEEDED","class":"deadline","message":"{deadline}"}}"#;
+        let list = "fos service list";
+        for (command, ms) in [
+            (list.to_owned(), "25000"),
+            (format!("{list} --deadline 500ms"), "500"),
+            (format!("{list} --deadline 20m"), "1200000"),
+            (format!("{list} --deadline 1d"), "86400000"),
+            // The first one only prints how it is used.
+            (format!("fos service token --deadline 1s; {list}"), "25000"),
+        ] {
+            let (code, _, err) = answered(&command, Some(echo));
+            let said = format!("DEADLINE_EXCEEDED: {ms}\n");
+            assert_eq!((code, err.ends_with(&said)), (8, true), "{err}");
+        }
+        let run = |command: &str| {
+            let done = crate::exec::ShellState::new().eval_script(command).unwrap();
+            (done.exit_code, done.stderr)
+        };
+        for wrong in ["", " 0s", " 25h", " soon", " 5", " -1s"] {
+            let (code, err) = run(&format!("{list} --deadline{wrong}"));
+            assert_eq!(code, 2, "{err}");
+            assert!(err.starts_with("fos: --deadline takes "), "{err}");
+        }
+        let (code, err) = run(&format!("{list} --deadline 1s"));
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("none is connected"), "{err}");
+        let (_, err) = run("fos zone exec none -- echo --deadline");
+        assert!(!err.contains("--deadline takes"), "{err}");
     }
 
     #[test]

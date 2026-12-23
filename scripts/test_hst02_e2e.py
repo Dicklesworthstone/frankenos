@@ -50,6 +50,8 @@ APPROVALS = 5  # one without a kill, two with a kill right after the spend, two 
 SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
 FEW_IDS = 400  # requests, with three operation ids for each 20 of them
 CERTIFICATES = 10  # edits, each with a kill
+CLIENTS = 32  # processes that go on while a request waits
+MEANWHILE = 10  # requests, one after the other, during a report. A server that lets nobody else in answers the first and the last few.
 AN_HOUR = 3_600_000  # An approval lasts a minute if nobody asks for more. A busy machine needs longer for some scenarios.
 # Appendix D.1 to D.3, written by hand.
 ENVELOPE = ["ok", "tool_version", "data", "meta", "warnings", "commands"]
@@ -125,6 +127,31 @@ for frame in frames:
 sys.stdout.buffer.write(reply)
 """
 PERSON = DETACHED + CHILD
+# A client that waits as long as it takes, and prints each reply. Its line is empty if the server hangs up.
+# It says when it is connected, and does not ask before it gets a line.
+PATIENT = """
+import socket, sys
+sock, *frames = sys.argv[1:]
+
+def connected():
+    conn = socket.socket(socket.AF_UNIX)
+    conn.connect(sock)
+    return conn
+
+first = [connected()]
+print("connected", flush=True)
+sys.stdin.readline()
+for frame in frames:
+    reply = b""
+    try:
+        with first.pop() if first else connected() as conn:
+            conn.sendall(frame.encode() + b"\\n")
+            with conn.makefile("rb") as stream:
+                reply = stream.readline()
+    except OSError:
+        pass
+    print(reply.decode().strip(), flush=True)
+"""
 # A command at a terminal that a program at another terminal opened for it, as agents do.
 OPENED = DETACHED + """
 command = os.fork()
@@ -318,9 +345,9 @@ class Plane:
     def faults(self, text, op):
         return form_faults(text, op)
 
-    def send(self, frame, sock="nerve.sock"):
+    def send(self, frame, sock="nerve.sock", timeout=60):
         with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(60)
+            conn.settimeout(timeout)
             conn.connect(str(self.profile / sock))
             conn.sendall(json.dumps(frame).encode() + b"\n")
             with conn.makefile("rb") as stream:
@@ -937,6 +964,161 @@ def services_of_killed_servers(binary, root, seed, steps):
         check("no worker is left", ended(started), sorted(running(started)))
         steps.append(("counts", True, {"workers": len(started), "servers": len(plane.servers)}))
     finally:
+        plane.close()
+
+
+def requests_that_wait(binary, root, seed, steps):
+    """A request that cannot go on stops nobody else, and ends when its time is over (fos-zckc7.4).
+
+    What cannot go on is a ping of a stopped worker. This process stops it and lets it go on, so no step but the ones
+    with a big workspace depends on how fast the host is.
+    """
+    workspace = root / "tw"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "a").write_text("a")
+    plane = Plane(binary, root / "tp", workspace)
+    clients, stopped = [], set()
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def frame(who, op, method, deadline_ms, **fields):
+        return {**plane.frame(who, op, method, fields), "deadline_ms": deadline_ms}
+
+    def halt(pid):
+        os.kill(pid, signal.SIGSTOP)
+        stopped.add(pid)
+
+    def go_on(pid):
+        os.kill(pid, signal.SIGCONT)
+        stopped.remove(pid)
+
+    def ping(pool, op):
+        """It waits for the worker of `web`, for an hour if it has to."""
+        waiting = pool.submit(plane.send, frame("ann", op, "service.ping", AN_HOUR, name="web"), timeout=600)
+        time.sleep(1)  # A ping that comes later proves less, but breaks nothing.
+        return waiting
+
+    def leases():
+        return plane.request("ann", f"leases-{os.urandom(4).hex()}", "workspace.lease.list")["data"]
+
+    def meanwhile(op, method, **fields):
+        """Its reply, how long it took, and how long each list of the leases took that was asked for until then."""
+        reads, began = [], time.monotonic()
+        with ThreadPoolExecutor(1) as pool:
+            request = pool.submit(plane.send, frame("ann", op, method, AN_HOUR, **fields), timeout=600)
+            while not request.done():
+                asked = time.monotonic()
+                leases()
+                reads.append(time.monotonic() - asked)
+            return json.loads(request.result()), time.monotonic() - began, reads
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serves", plane.serve().get("ok")):
+            return
+        names = [f"c{n}" for n in range(CLIENTS)]
+        check("everybody is known", all([plane.introduce(who) for who in ("ann", "bob", *names)]))
+        worker = plane.request("ann", "start", "service.start", name="web")["data"]["pid"]
+
+        halt(worker)
+        with ThreadPoolExecutor(1) as pool:
+            waiting = ping(pool, "waits")
+            for who in names:
+                wanted = [("own", "acquire", {"path": f"own/{who}"}), ("list", "list", {}), ("one", "acquire", {"path": "one"})]
+                sent = [frame(who, f"{who}-{op}", f"workspace.lease.{verb}", AN_HOUR, **of) for op, verb, of in wanted]
+                clients.append(subprocess.Popen(
+                    [sys.executable, "-Ic", PATIENT, str(plane.profile / "nerve.sock"), *map(json.dumps, sent)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            # Without this, each would be done before the next one comes.
+            there = [client.stdout.readline().strip() for client in clients]
+            check(f"{CLIENTS} clients are connected at once", there == ["connected"] * CLIENTS, there)
+            for client in clients:
+                client.stdin.write("go on\n")
+                client.stdin.flush()
+            said = [[code(json.loads(line)) if line else "no answer" for line in client.communicate(timeout=600)[0].splitlines()]
+                    for client in clients]
+            check(f"{CLIENTS} clients go on while a request waits", not waiting.done())
+            go_on(worker)
+            pong = json.loads(waiting.result())
+        check("each of them has what it asked for", all(got[:2] == ["ok", "ok"] for got in said), said)
+        check("one of them has what all want", sorted(word for got in said for word in got[2:]) == ["LEASE_CONFLICT"] * (CLIENTS - 1) + ["ok"], said)
+        check("the one that waited is answered", pong.get("ok"), pong)
+
+        halt(worker)
+        before = len(plane.chain()[0])
+        late = [json.loads(plane.send(frame("ann", "late", "service.ping", 1000, name="web"))),
+                json.loads(plane.send(frame("ann", "early", "workspace.fork", 1, branch="early")))]
+        go_on(worker)
+        for reply in late:
+            error = reply.get("error") or {}
+            check("its time is over", (error.get("code"), error.get("class"), error.get("wrote"), error.get("retryable"))
+                  == ("DEADLINE_EXCEEDED", "deadline", "none", True), reply)
+        left = [path.name for path in (plane.profile / "forks").glob("*")]
+        check("it has done nothing", len(plane.chain()[0]) == before and not left, (before, len(plane.chain()[0]), left))
+        again = plane.request("ann", "early", "workspace.fork", branch="early")
+        check("the same request can be sent again", again.get("ok"), again)
+        with ThreadPoolExecutor(2) as pool:
+            both = list(pool.map(lambda who: code(plane.request(who, f"{who}-both", "workspace.fork", branch="both")), ("ann", "bob")))
+        check("one of two forks wins", sorted(both) == ["BRANCH_ALREADY_EXISTS", "ok"], both)
+
+        # The store is as slow as it needs to be: the workspace grows until its copy takes a while.
+        files, took, reads = 0, 0, []
+        while took < 4 and files < 32_000:
+            for n in range(files, max(1000, 2 * files)):
+                (workspace / "src" / f"d{n % 100}").mkdir(exist_ok=True)
+                (workspace / "src" / f"d{n % 100}" / f"f{n}").write_text(f"{n}" * 200)
+            files = max(1000, 2 * files)
+            big, took, reads = meanwhile(f"big-{files}", "workspace.fork", branch=f"b{files}")
+            if not check(f"a fork of {files} files", big.get("ok"), big):
+                return
+        check("nobody waits for half as long as a fork takes", max(reads) < took / 2, {"files": files, "reads": len(reads)})
+
+        # These read every file. The new ones are holes, so they are as big as it takes and need no space.
+        plane.request("ann", "a", "workspace.lease.acquire", path="src/a")
+        holes = []
+        for method, fields in (("workspace.situation", {}), ("workspace.undo", {"agent": "ann"})):
+            took, during = 0, []
+            while len(during) < MEANWHILE and took < 20:
+                for _ in range(max(4, len(holes))):
+                    holes.append(workspace / "src" / f"hole{len(holes)}")
+                    holes[-1].touch()
+                    os.truncate(holes[-1], 16 << 20)
+                plane.request("ann", f"edit-{len(holes)}", "workspace.edit", path="src/a", content=f"{len(holes)}")
+                reply, took, during = meanwhile(f"{method}-{len(holes)}", method, **fields)
+            check(f"others go on during {method}", reply.get("ok") and len(during) >= MEANWHILE, (len(holes), len(during), reply))
+        check("the undo is done", (workspace / "src" / "a").read_text() == "a")
+        for hole in holes:
+            os.truncate(hole, 0)
+
+        held = leases()
+        rebuilt = plane.request("ann", "rebuild", "atlas.rebuild")["data"]
+        check("the log gives the state that they saw", rebuilt["matched_live_cut"] and not plane.chain()[1], rebuilt)
+        plane.kill()
+
+        # A server that stops ends what waits, and says so.
+        check("serves for a few requests", plane.serve("--max-requests", "4").get("ok"))
+        worker = plane.request("ann", "again", "service.start", name="web")["data"]["pid"]
+        halt(worker)
+        with ThreadPoolExecutor(1) as pool:
+            waiting = ping(pool, "stopped")
+            same = [leases() == held for _ in range(3)]
+            reply = json.loads(waiting.result())
+        error = reply.get("error") or {}
+        check("the leases are there after a restart", all(same), held)
+        check("the server says that it stops", (error.get("code"), error.get("class"), error.get("wrote"))
+              == ("SERVER_STOPPING", "unavailable", "none"), reply)
+        server = plane.servers[-1]
+        check("the server stops by itself", server.wait(60) == 0 and json.loads(server.stdout.readline())["clean_teardown"])
+        stopped.clear()  # It ended its worker.
+        steps.append(("counts", True, {"clients": len(clients), "files": files, "reads": len(reads), "holes": len(holes)}))
+    finally:
+        for pid in stopped:
+            os.kill(pid, signal.SIGCONT)
+        for client in clients:
+            client.kill()
+            client.wait()
         plane.close()
 
 
@@ -2586,7 +2768,7 @@ def main():
                          ("fos-zckc7.3", approvals_across_kills), ("fos-zckc7.14", services_of_killed_servers),
                          ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
                          ("fos-zckc7.5", every_method), ("fos-hvqp0.1", certificates_across_kills),
-                         ("fos-9is0m.1", callers_and_sessions),
+                         ("fos-9is0m.1", callers_and_sessions), ("fos-zckc7.4", requests_that_wait),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
                 found = list(pool.map(run, range(len(scenarios)), [scenario for _, scenario in scenarios]))

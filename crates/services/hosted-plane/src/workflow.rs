@@ -21,7 +21,7 @@ use crate::atlas::{HostedAtlas, Lease, LeaseTable, lease_end, workspace_path};
 use crate::bus::host_os_name;
 use crate::config::trial_op_id;
 use crate::confinement::{ProbeOverrides, probe_host_confinement};
-use crate::durable::{self, Failure};
+use crate::durable::{self, Failure, GoOn};
 use crate::json::JsonValue;
 use crate::reply;
 use crate::secrets::SecretsVault;
@@ -31,12 +31,14 @@ use crate::witness::{
 };
 use depotd::{Depot, ObjectKind, blake3_hex};
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -286,42 +288,105 @@ impl WorkspaceJail {
     }
 
     /// Return deterministic `rel_path -> blake3_hex(bytes)` for every regular file under root.
-    pub fn tree_map(&self) -> Result<BTreeMap<String, String>, WorkflowError> {
-        let mut entries: BTreeMap<String, String> = BTreeMap::new();
-        self.collect_tree(&self.root, String::new(), &mut entries)?;
+    pub fn tree_map(&self) -> Result<Tree, WorkflowError> {
+        self.tree_while(&|| Ok(()))
+    }
+
+    /// The same. `go_on` is asked at each file.
+    fn tree_while(&self, go_on: GoOn<'_>) -> Result<Tree, WorkflowError> {
+        let mut entries = Tree::new();
+        self.each_file(&self.root, "", &mut |rel, bytes| {
+            go_on().map_err(|e| {
+                let why = format!("reading the files ended early: {e}");
+                WorkflowError::new("IO_ERROR", why, JsonValue::Null)
+            })?;
+            entries.insert(rel, blake3_hex(&bytes));
+            Ok(())
+        })?;
         Ok(entries)
+    }
+
+    /// Bring `files` up to date with what is at `path` now. That can be a file, a
+    /// directory or nothing.
+    fn read_again(&self, path: &Path, files: &mut Tree) -> Result<(), WorkflowError> {
+        let Ok(below) = path.strip_prefix(&self.root) else {
+            return Ok(());
+        };
+        let (mut at, mut rel) = (self.root.clone(), String::new());
+        let mut parts = below.components().peekable();
+        while let Some(part) = parts.next() {
+            let name = part.as_os_str().to_string_lossy();
+            if name.starts_with(".fos-tmp-") {
+                break;
+            }
+            at.push(part);
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str(&name);
+            let meta = match fs::symlink_metadata(&at) {
+                Err(e) if went_away(&e) => None,
+                meta => Some(meta.map_err(|e| unreadable("stat", &at, &e))?),
+            };
+            let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
+            if is_dir && parts.peek().is_some() {
+                continue;
+            }
+            // Here and below, only what is found now.
+            files.remove(&rel);
+            let inside = format!("{rel}/");
+            let old = files.range(inside.clone()..).map(|(name, _)| name);
+            let old: Vec<String> = old
+                .take_while(|name| name.starts_with(&inside))
+                .cloned()
+                .collect();
+            for name in old {
+                files.remove(&name);
+            }
+            let real = real_name(&at);
+            if real != at {
+                return self.read_again(&real, files);
+            }
+            if is_dir {
+                self.each_file(&at, &rel, &mut |rel, bytes| {
+                    files.insert(rel, blake3_hex(&bytes));
+                    Ok(())
+                })?;
+            } else if meta.is_some_and(|meta| meta.is_file())
+                && let Some(bytes) = read_file(&at)?
+            {
+                files.insert(rel, blake3_hex(&bytes));
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// Deterministically digest every regular file under `workspace_root`.
     pub fn tree_digest(&self) -> Result<(String, usize), WorkflowError> {
         let entries = self.tree_map()?;
-        let arr: Vec<JsonValue> = entries
-            .iter()
-            .map(|(path, digest)| {
-                JsonValue::obj(vec![
-                    ("path", JsonValue::str_val(path)),
-                    ("digest", JsonValue::str_val(digest)),
-                ])
-            })
-            .collect();
-        let canonical = JsonValue::Array(arr).to_canonical_string();
-        Ok((blake3_hex(canonical.as_bytes()), entries.len()))
+        Ok((digest_of_tree(&entries), entries.len()))
     }
 
-    fn collect_tree(
+    /// Read every regular file below `dir`, in the order of the names. One that goes
+    /// away or becomes something else meanwhile is left out, as if it had gone before.
+    fn each_file(
         &self,
         dir: &Path,
-        prefix: String,
-        out: &mut BTreeMap<String, String>,
+        prefix: &str,
+        each: &mut dyn FnMut(String, Vec<u8>) -> Result<(), WorkflowError>,
     ) -> Result<(), WorkflowError> {
         let mut items: Vec<(String, PathBuf)> = Vec::new();
-        let rd = fs::read_dir(dir).map_err(|e| {
-            WorkflowError::new(
-                "IO_ERROR",
-                format!("read_dir {} failed: {e}", dir.display()),
-                JsonValue::Null,
-            )
-        })?;
+        let rd = match fs::read_dir(dir) {
+            Err(e) if went_away(&e) && !prefix.is_empty() => return Ok(()),
+            rd => rd.map_err(|e| {
+                WorkflowError::new(
+                    "IO_ERROR",
+                    format!("read_dir {} failed: {e}", dir.display()),
+                    JsonValue::Null,
+                )
+            })?,
+        };
         for entry in rd {
             let entry = entry.map_err(|e| {
                 WorkflowError::new("IO_ERROR", format!("dir entry error: {e}"), JsonValue::Null)
@@ -339,31 +404,173 @@ impl WorkspaceJail {
             } else {
                 format!("{prefix}/{name}")
             };
-            let meta = fs::symlink_metadata(&path).map_err(|e| {
-                WorkflowError::new(
-                    "IO_ERROR",
-                    format!("stat {} failed: {e}", path.display()),
-                    JsonValue::Null,
-                )
-            })?;
+            let meta = match fs::symlink_metadata(&path) {
+                Err(e) if went_away(&e) => continue,
+                meta => meta.map_err(|e| unreadable("stat", &path, &e))?,
+            };
             if meta.file_type().is_symlink() {
                 continue;
             }
             if meta.is_dir() {
-                self.collect_tree(&path, rel, out)?;
+                self.each_file(&path, &rel, each)?;
             } else if meta.is_file() {
-                let bytes = fs::read(&path).map_err(|e| {
-                    WorkflowError::new(
-                        "IO_ERROR",
-                        format!("read {} failed: {e}", path.display()),
-                        JsonValue::Null,
-                    )
-                })?;
-                out.insert(rel, blake3_hex(&bytes));
+                if let Some(bytes) = read_file(&path)? {
+                    each(rel, bytes)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The files of a directory: the path of each below it, and the digest of its bytes.
+pub(crate) type Tree = BTreeMap<String, String>;
+
+/// The name that the system has for this, if it exists. On a Mac, `A` can be the
+/// file `a`.
+fn real_name(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Whether something has gone or is of another kind since its name was read.
+fn went_away(e: &io::Error) -> bool {
+    use io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | IsADirectory | NotADirectory)
+}
+
+fn unreadable(what: &str, path: &Path, e: &io::Error) -> WorkflowError {
+    let why = format!("{what} {} failed: {e}", path.display());
+    WorkflowError::new("IO_ERROR", why, JsonValue::Null)
+}
+
+/// Nothing, if the file has gone meanwhile.
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>, WorkflowError> {
+    match fs::read(path) {
+        Err(e) if went_away(&e) => Ok(None),
+        bytes => bytes.map(Some).map_err(|e| unreadable("read", path, &e)),
+    }
+}
+
+/// The paths that a server is about to change or has changed, the newest last.
+/// Whoever changes a file of the workspace or of a branch notes it here first.
+#[derive(Debug, Default)]
+pub(crate) struct Touched {
+    /// How many older ones are not in the list any more.
+    forgotten: u64,
+    paths: VecDeque<PathBuf>,
+    /// How often a turn read all files of a directory.
+    #[cfg(test)]
+    pub(crate) read_in_turn: usize,
+}
+
+impl Touched {
+    pub(crate) const KEPT: usize = 16_384;
+
+    pub(crate) fn note(&mut self, path: &Path) {
+        if self.paths.len() == Self::KEPT {
+            self.paths.pop_front();
+            self.forgotten += 1;
+        }
+        self.paths.push_back(real_name(path));
+    }
+
+    /// The mark for what comes from now on.
+    pub(crate) fn mark(&self) -> u64 {
+        self.forgotten + self.paths.len() as u64
+    }
+
+    /// Each path once that was noted since then. Nothing, if some are forgotten.
+    fn since(&self, mark: u64) -> Option<BTreeSet<&Path>> {
+        let known = usize::try_from(mark.checked_sub(self.forgotten)?).ok()?;
+        let paths = self.paths.iter().skip(known);
+        Some(paths.map(PathBuf::as_path).collect())
+    }
+}
+
+/// The files of some directories, read before the turn of the request that needs
+/// them (`fos-zckc7.4`).
+#[derive(Debug)]
+pub(crate) struct Reading {
+    mark: u64,
+    /// By their real paths.
+    trees: BTreeMap<PathBuf, Result<Tree, WorkflowError>>,
+}
+
+impl Reading {
+    /// `mark` is from the turn that asked for this. What the server changes from
+    /// then on is read again in the last turn.
+    pub(crate) fn make(roots: Vec<PathBuf>, mark: u64, go_on: GoOn<'_>) -> Self {
+        let read = |root: PathBuf| {
+            let tree = WorkspaceJail::open(&root).and_then(|dir| dir.tree_while(go_on));
+            (root, tree)
+        };
+        let trees = roots.into_iter().map(read).collect();
+        Self { mark, trees }
+    }
+
+    /// Whether a turn can work with this now.
+    pub(crate) fn serves(&self, roots: &[PathBuf], touched: &Touched) -> bool {
+        let has = |root| self.trees.contains_key(root);
+        roots.iter().all(has) && touched.since(self.mark).is_some()
+    }
+}
+
+/// What a turn knows about files without reading all of them.
+#[derive(Clone, Copy)]
+pub(crate) struct KnownFiles<'a> {
+    pub(crate) touched: &'a RefCell<Touched>,
+    pub(crate) reading: Option<&'a Reading>,
+}
+
+impl KnownFiles<'_> {
+    /// `tree` was read at this mark or later. What it is now, if that is known.
+    pub(crate) fn follow(
+        self,
+        dir: &WorkspaceJail,
+        mark: u64,
+        tree: &Tree,
+    ) -> Option<Result<Tree, WorkflowError>> {
+        let touched = self.touched.borrow();
+        let paths = touched.since(mark)?;
+        if paths.iter().any(|path| dir.root.starts_with(path)) {
+            return None;
+        }
+        let mut tree = tree.clone();
+        let read = |path| dir.read_again(path, &mut tree);
+        let read = paths.into_iter().try_for_each(read);
+        Some(read.map(|()| tree))
+    }
+}
+
+/// The directories of these branches, or of all, as far as they are still in use.
+pub(crate) fn branch_dirs(
+    workspace: &WorkspaceProjection,
+    jail: &ProfileJail,
+    names: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let branches = workspace.branches.values();
+    let wanted = branches.filter(|branch| {
+        branch.status == BranchStatus::Active
+            && names.is_none_or(|names| names.contains(&branch.branch))
+    });
+    let dir = |branch: &ForkBranchRecord| {
+        let dir = fork_dir_in_profile(jail, &branch.branch).ok()?;
+        fs::canonicalize(dir).ok()
+    };
+    wanted.filter_map(dir).collect()
+}
+
+fn digest_of_tree(files: &Tree) -> String {
+    let arr: Vec<JsonValue> = files
+        .iter()
+        .map(|(path, digest)| {
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(path)),
+                ("digest", JsonValue::str_val(digest)),
+            ])
+        })
+        .collect();
+    blake3_hex(JsonValue::Array(arr).to_canonical_string().as_bytes())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1225,6 +1432,8 @@ pub struct WorkspaceProfile<'a> {
     pub(crate) live: Option<&'a LiveStores<'a>>,
     /// The time for leases, in place of the clock.
     pub(crate) now_ms: Option<u64>,
+    /// Only a server has this. Without it, all files are read in the call.
+    pub(crate) files: Option<KnownFiles<'a>>,
 }
 
 /// The stores of a running server, lent to one call. Opening them again would
@@ -1304,11 +1513,54 @@ impl<'a> WorkspaceProfile<'a> {
             held: None,
             live: None,
             now_ms: None,
+            files: None,
         }
     }
 
     fn now(self) -> u64 {
         self.now_ms.unwrap_or_else(now_ms)
+    }
+
+    /// Say that this file or directory changes now. This comes before the change.
+    fn touch(self, path: &Path) {
+        if let Some(files) = self.files {
+            files.touched.borrow_mut().note(path);
+        }
+    }
+
+    /// The files of this directory as they are now.
+    fn tree_map(self, dir: &WorkspaceJail) -> Result<Tree, WorkflowError> {
+        let known = self.files.and_then(|files| {
+            let reading = files.reading?;
+            let tree = match reading.trees.get(dir.root())? {
+                Ok(tree) => tree,
+                Err(e) => return Some(Err(e.clone())),
+            };
+            files.follow(dir, reading.mark, tree)
+        });
+        let Some(tree) = known else {
+            return self.read_all(dir);
+        };
+        // In a test nobody else writes, so a difference is a change without a note.
+        #[cfg(test)]
+        if let Ok(tree) = &tree {
+            assert_eq!(Ok(tree), dir.tree_map().as_ref(), "a change was not noted");
+        }
+        tree
+    }
+
+    /// Everybody waits for this if it happens in a turn.
+    fn read_all(self, dir: &WorkspaceJail) -> Result<Tree, WorkflowError> {
+        #[cfg(test)]
+        if let Some(files) = self.files {
+            files.touched.borrow_mut().read_in_turn += 1;
+        }
+        dir.tree_map()
+    }
+
+    fn tree_digest(self, dir: &WorkspaceJail) -> Result<(String, usize), WorkflowError> {
+        let tree = self.tree_map(dir)?;
+        Ok((digest_of_tree(&tree), tree.len()))
     }
 
     pub(crate) fn holding(self, lock: &'a WorkspaceLock) -> Self {
@@ -3006,6 +3258,7 @@ fn edit_in_scoped(
         .map_err(WorkflowError::from_plane)?;
 
     // 7. Atomic write + fsync + rename into real workspace file.
+    profile.touch(&phys_path);
     atomic_write_file(&phys_path, new_bytes).map_err(|_| edit_unknown(Some(&op_id)))?;
 
     // 8. Durable `OpCommit` receipt + Atlas rebuild (`FOS-INV-15`, `FOS-INV-16`).
@@ -3262,6 +3515,7 @@ fn undo_in(
             )
             .map_err(WorkflowError::from_plane)?;
 
+        profile.touch(&step.phys_path);
         if let Some(bytes) = step.restore_bytes {
             atomic_write_file(&step.phys_path, &bytes)?;
         } else if step.phys_path.exists() {
@@ -3305,7 +3559,7 @@ fn undo_in(
 
     let head = witness.head_seq();
     let digest = writer.cut_digest()?;
-    let (tree_digest, file_count) = ws.tree_digest()?;
+    let (tree_digest, file_count) = profile.tree_digest(&ws)?;
     let matches_initial = proj.initial_tree_digest.as_deref() == Some(tree_digest.as_str());
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
@@ -3837,7 +4091,7 @@ pub fn workspace_situation<'a>(
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
     let atlas = read_atlas(profile, &jail, &records)?;
-    let (tree_digest, file_count) = ws.tree_digest()?;
+    let (tree_digest, file_count) = profile.tree_digest(&ws)?;
     let confinement = probe_host_confinement(&ProbeOverrides {
         participating_tools: true,
         broker_active: false,
@@ -4046,6 +4300,113 @@ fn diff_line_counts(primary: &[u8], branch: &[u8]) -> (usize, usize) {
     (added, removed)
 }
 
+/// The names of private copies begin with this. No branch can have such a name.
+const COPY: &str = ".copy-";
+static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
+
+/// A copy of the workspace on its way to be a branch. Nobody else sees it, so it
+/// can be made without a turn (`fos-zckc7.4`). It goes away with this value.
+#[derive(Debug)]
+pub(crate) struct WorkspaceCopy {
+    dir: PathBuf,
+    files: Tree,
+    /// From the turn that asked for it, if it was made before the last turn.
+    mark: Option<u64>,
+}
+
+impl Drop for WorkspaceCopy {
+    fn drop(&mut self) {
+        // It is not there any more if it became a branch.
+        durable::discard(&self.dir);
+    }
+}
+
+impl WorkspaceCopy {
+    /// Copy all files, durably. `go_on` is asked before each step with a file.
+    pub(crate) fn make(
+        profile_root: &Path,
+        workspace_root: &Path,
+        mark: Option<u64>,
+        go_on: GoOn<'_>,
+    ) -> Result<Self, WorkflowError> {
+        let failed = |e: io::Error| {
+            let why = format!("copying the workspace failed, and no branch was made: {e}");
+            WorkflowError::new("IO_ERROR", why, JsonValue::Null)
+        };
+        let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
+        let ws = WorkspaceJail::open(workspace_root)?;
+        ensure_disjoint_roots(&jail, &ws)?;
+        let nth = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+        let name = format!("forks/{COPY}{}-{nth}", std::process::id());
+        let dir = jail.resolve_rel(&name).map_err(WorkflowError::from_plane)?;
+        durable::create_dirs(&dir).map_err(|failure| match failure {
+            Failure::Unchanged(e) | Failure::Unsettled(e) => failed(e),
+        })?;
+        let mut copy = Self {
+            dir,
+            files: Tree::new(),
+            mark,
+        };
+        ws.each_file(ws.root(), "", &mut |rel, bytes| {
+            go_on().map_err(failed)?;
+            durable::write_unsynced(&copy.dir.join(&rel), &bytes).map_err(failed)?;
+            copy.files.insert(rel, blake3_hex(&bytes));
+            Ok(())
+        })?;
+        durable::sync_tree(&copy.dir, go_on).map_err(failed)?;
+        // Copying can take long, and people edit files without telling the server.
+        // The last turn reads only what the server itself has changed since.
+        if mark.is_some() {
+            copy.follow(&ws, &ws.tree_while(go_on)?)?;
+        }
+        Ok(copy)
+    }
+
+    /// Copy each file again that is not as in `now`, and remove those that are gone.
+    fn follow(&mut self, ws: &WorkspaceJail, now: &Tree) -> Result<(), WorkflowError> {
+        let old = self.files.keys().filter(|rel| !now.contains_key(*rel));
+        for rel in old.cloned().collect::<Vec<String>>() {
+            remove_workspace_file(&self.dir, &self.dir.join(&rel))?;
+            self.files.remove(&rel);
+        }
+        for (rel, digest) in now {
+            if self.files.get(rel) == Some(digest) {
+                continue;
+            }
+            let (_, src) = ws.resolve_rel(rel)?;
+            let bytes = fs::read(&src).map_err(|e| {
+                let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
+                let why = format!("reading a file of the workspace failed: {e}");
+                WorkflowError::new("IO_ERROR", why, JsonValue::obj(path))
+            })?;
+            atomic_write_file(&self.dir.join(rel), &bytes)?;
+            // Of what is in the copy, even if the file has changed once more.
+            self.files.insert(rel.clone(), blake3_hex(&bytes));
+        }
+        Ok(())
+    }
+}
+
+/// Remove the copies that a killed server left. Only the one server of a profile
+/// may do this, before it serves.
+pub(crate) fn discard_copies(jail: &ProfileJail) -> Result<(), PlaneError> {
+    let Ok(entries) = fs::read_dir(jail.resolve_rel("forks")?) else {
+        return Ok(()); // There never was a branch.
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| PlaneError::Io(e.to_string()))?;
+        if entry.file_name().to_string_lossy().starts_with(COPY) {
+            durable::discard(&entry.path());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a branch can still get this name.
+pub(crate) fn is_free_branch(workspace: &WorkspaceProjection, branch: &str) -> bool {
+    validate_branch_name(branch).is_ok() && !workspace.branches.contains_key(branch)
+}
+
 /// Fork the primary workspace into an isolated candidate branch directory under `<profile>/forks/<branch>/`.
 /// Primary workspace files are copied read-only without mutating the primary workspace.
 pub fn workspace_fork<'a>(
@@ -4054,10 +4415,20 @@ pub fn workspace_fork<'a>(
     branch: &str,
     agent: &str,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_fork_from(profile.into(), workspace_root, branch, agent, None)
+}
+
+/// The same with a copy that was made before, or with the reason why there is none.
+pub(crate) fn workspace_fork_from(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    branch: &str,
+    agent: &str,
+    copy: Option<Result<WorkspaceCopy, WorkflowError>>,
+) -> Result<JsonValue, WorkflowError> {
     validate_branch_name(branch)?;
     validate_agent_name(agent)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let profile = profile.into();
     let (jail, mut witness, _depot, _guard) = open_profile_stores(profile)?;
     ensure_disjoint_roots(&jail, &ws)?;
     let proj = projection_of(profile, witness.records())?;
@@ -4084,8 +4455,17 @@ pub fn workspace_fork<'a>(
         ));
     }
 
-    let (base_tree_digest, file_count) = ws.tree_digest()?;
-    let primary_map = ws.tree_map()?;
+    // What takes long or needs space comes before the intent, so its failure leaves
+    // no open operation.
+    let mut copy = match copy {
+        Some(copy) => copy?,
+        None => WorkspaceCopy::make(jail.root(), ws.root(), None, &|| Ok(()))?,
+    };
+    let known = profile.files.zip(copy.mark);
+    let known = known.and_then(|(files, mark)| files.follow(&ws, mark, &copy.files));
+    let now = known.unwrap_or_else(|| profile.read_all(&ws))?;
+    copy.follow(&ws, &now)?;
+    let (base_tree_digest, file_count) = (digest_of_tree(&copy.files), copy.files.len());
 
     let op_seq = witness.head_seq() + 1;
     let op_id = format!("op-fork-{branch}-{op_seq}");
@@ -4102,18 +4482,9 @@ pub fn workspace_fork<'a>(
         )
         .map_err(WorkflowError::from_plane)?;
 
-    durable::create_dirs(&fork_dir).map_err(file_error)?;
+    profile.touch(&fork_dir);
+    durable::rename(&copy.dir, &fork_dir).map_err(file_error)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
-    for rel in primary_map.keys() {
-        let (_n1, src) = ws.resolve_rel(rel)?;
-        let (_n2, dst) = fork_jail.resolve_rel(rel)?;
-        let bytes = fs::read(&src).map_err(|e| {
-            let path = vec![("path", reply::untrusted(rel, "hosted-plane"))];
-            let why = format!("reading a file of the workspace failed: {e}");
-            WorkflowError::new("IO_ERROR", why, JsonValue::obj(path))
-        })?;
-        atomic_write_file(&dst, &bytes)?;
-    }
 
     let commit = witness
         .append(
@@ -4283,6 +4654,7 @@ pub fn workspace_fork_edit(
         )
         .map_err(WorkflowError::from_plane)?;
 
+    profile.touch(&phys_path);
     atomic_write_file(&phys_path, new_bytes)?;
 
     let commit = witness
@@ -4307,7 +4679,7 @@ pub fn workspace_fork_edit(
         )
         .map_err(WorkflowError::from_plane)?;
     let atlas = view_after_change(profile, &jail, &witness)?;
-    let (branch_tree_digest, _) = fork_jail.tree_digest()?;
+    let (branch_tree_digest, _) = profile.tree_digest(&fork_jail)?;
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
@@ -4344,8 +4716,9 @@ pub fn workspace_compare<'a>(
     let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
 
-    let (primary_tree_digest, primary_files) = ws.tree_digest()?;
-    let primary_map = ws.tree_map()?;
+    let primary_map = profile.tree_map(&ws)?;
+    let primary_files = primary_map.len();
+    let primary_tree_digest = digest_of_tree(&primary_map);
 
     let selected: Vec<String> = match branches {
         Some(list) if !list.is_empty() => {
@@ -4392,8 +4765,9 @@ pub fn workspace_compare<'a>(
             continue;
         }
         let fork_jail = WorkspaceJail::open(&fork_dir)?;
-        let (branch_tree_digest, branch_file_count) = fork_jail.tree_digest()?;
-        let branch_map = fork_jail.tree_map()?;
+        let branch_map = profile.tree_map(&fork_jail)?;
+        let branch_file_count = branch_map.len();
+        let branch_tree_digest = digest_of_tree(&branch_map);
 
         let mut added: Vec<JsonValue> = Vec::new();
         let mut modified: Vec<JsonValue> = Vec::new();
@@ -4666,7 +5040,8 @@ fn plan_promotion(
         ));
     }
 
-    let (primary_tree_digest, _) = ws.tree_digest()?;
+    let primary_map = profile.tree_map(ws)?;
+    let primary_tree_digest = digest_of_tree(&primary_map);
     if !force && primary_tree_digest != br.base_tree_digest {
         return Err(WorkflowError::new(
             "PROMOTE_BASE_CONFLICT",
@@ -4690,8 +5065,7 @@ fn plan_promotion(
 
     let fork_dir = fork_dir_in_profile(jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
-    let primary_map = ws.tree_map()?;
-    let branch_map = fork_jail.tree_map()?;
+    let branch_map = profile.tree_map(&fork_jail)?;
 
     // The author of the branch chose the paths. They have no place in the words
     // that the one who promotes it reads (FOS-INV-38).
@@ -4708,6 +5082,15 @@ fn plan_promotion(
         )
     };
 
+    // Somebody can have edited a file directly since the files were read.
+    let unmoved = |rel: &str, bytes: &[u8]| {
+        if force || primary_map.get(rel) == Some(&blake3_hex(bytes)) {
+            return Ok(());
+        }
+        let why = "a file of the workspace changed while this promotion was about to begin";
+        Err(refused("PROMOTE_BASE_CONFLICT", why.into(), rel))
+    };
+
     // Collect removals first so file->dir and dir->file transitions execute cleanly
     // (removals clear old paths and empty parent dirs before writes create replacements)
     // and compose symmetrically with reverse-order `workspace_undo`.
@@ -4718,6 +5101,7 @@ fn plan_promotion(
             let (_n, p_phys) = ws.resolve_rel(rel).map_err(|e| outside(e, rel))?;
             let pre_bytes = fs::read(&p_phys)
                 .map_err(|e| refused("IO_ERROR", format!("reading a file failed: {e}"), rel))?;
+            unmoved(rel, &pre_bytes)?;
             removed_paths.insert(rel.clone());
             changes.push(PromoteChange::Remove {
                 rel: rel.clone(),
@@ -4793,6 +5177,7 @@ fn plan_promotion(
                 let b = fs::read(&p_phys).map_err(|e| {
                     refused("IO_ERROR", format!("reading a target failed: {e}"), rel)
                 })?;
+                unmoved(rel, &b)?;
                 (true, Some(b))
             }
             Ok(meta) if meta.is_dir() => {
@@ -4955,6 +5340,7 @@ pub fn workspace_promote(
                         ]),
                     )
                     .map_err(WorkflowError::from_plane)?;
+                profile.touch(&phys_primary);
                 atomic_write_file(&phys_primary, &new_bytes)?;
                 witness
                     .append(
@@ -5015,6 +5401,7 @@ pub fn workspace_promote(
                     )
                     .map_err(WorkflowError::from_plane)?;
                 if phys_primary.exists() {
+                    profile.touch(&phys_primary);
                     remove_workspace_file(ws.root(), &phys_primary)?;
                 }
                 witness
@@ -5048,7 +5435,7 @@ pub fn workspace_promote(
         }
     }
 
-    let (promoted_tree_digest, _) = ws.tree_digest()?;
+    let (promoted_tree_digest, _) = profile.tree_digest(&ws)?;
     let commit = witness
         .append(
             &promo_op,
@@ -5141,6 +5528,7 @@ pub fn workspace_discard<'a>(
 
     let fork_dir = fork_dir_in_profile(&jail, branch)?;
     if fork_dir.exists() {
+        profile.touch(&fork_dir);
         durable::remove(&fork_dir).map_err(file_error)?;
     }
 

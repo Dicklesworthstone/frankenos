@@ -21,6 +21,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 /// Opens the vault of every server of these tests that has one.
 const PASSPHRASE: &str = "passphrase-of-the-tests";
@@ -3068,6 +3071,53 @@ fn verify_workspace_fork_compare_promote() {
     assert!(plane.server.shutdown().unwrap());
 }
 
+/// Somebody changes a file without the server, just after a promotion has read it.
+/// The promotion does not overwrite it.
+#[test]
+fn fos_zckc7_4_a_promotion_keeps_what_others_changed() {
+    let root = CleanupDir(temp_profile_dir("moved"));
+    let (profile, ws) = (root.0.join("profile"), root.0.join("workspace"));
+    fs::create_dir(&ws).unwrap();
+    for name in ["a", "b"] {
+        fs::write(ws.join(name), "old").unwrap();
+    }
+    hosted_plane::workflow::workspace_init(&profile, &ws, 300, 30, 30).unwrap();
+    let mut plane = Served::new(&profile, &ws);
+    let of = |branch: &str| text_args(&[("branch", branch)]);
+    let store = Arc::new(Mutex::new(()));
+    let mut state = plane.server.state().lock().unwrap();
+    state.faults_mut().hold_files = Some(Arc::clone(&store));
+    drop(state);
+    for (branch, moved) in [("late", true), ("early", false)] {
+        plane.done("ann", "workspace.fork", of(branch));
+        let edit = [("branch", branch), ("path", "a"), ("content", branch)];
+        plane.done("ann", "workspace.fork.edit", text_args(&edit));
+        let (idle, still) = (Arc::strong_count(&store), store.lock().unwrap());
+        let reply = thread::scope(|scope| {
+            let promotion = scope.spawn(|| plane.ask("ann", "workspace.promote", of(branch)));
+            while Arc::strong_count(&store) == idle && !promotion.is_finished() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // It reads `a` first and waits then. If it has not read it yet, this
+            // proves less, but it breaks nothing.
+            thread::sleep(Duration::from_millis(300));
+            if moved {
+                fs::write(ws.join("a"), "from outside").unwrap();
+            }
+            drop(still);
+            promotion.join().unwrap()
+        });
+        let (code, content) = if moved {
+            ("PROMOTE_BASE_CONFLICT", "from outside")
+        } else {
+            ("ok", branch)
+        };
+        assert_eq!(verdict(&reply), code, "{reply:?}");
+        assert_eq!(fs::read_to_string(ws.join("a")).unwrap(), content);
+    }
+    assert!(plane.server.shutdown().unwrap());
+}
+
 /// A worker of a service never removes a file that is not its socket. Its input has
 /// ended, so it has no server either. When it noticed that first, it removed the
 /// file: in 24 of 40 runs (`fos-zckc7.14`).
@@ -4304,7 +4354,7 @@ fn fos_zckc7_10_requests_see_what_others_wrote() {
 
 #[test]
 fn fos_zckc7_10_one_server_serves_a_profile() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let shared = Shared::new("one");
     let answers = |server: &HostedServer| {

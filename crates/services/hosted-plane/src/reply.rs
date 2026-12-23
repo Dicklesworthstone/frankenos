@@ -269,12 +269,14 @@ const CODES: &[(Class, &[&str])] = &[
             "CUSTODY_UNAVAILABLE",
             "NO_REPLY",
             "REPORT_UNAVAILABLE",
+            "SERVER_STOPPING",
             "SERVICE_DEAD",
             "TRANSPORT_INTERRUPTED",
             "WORKSPACE_BUSY",
             "WORKSPACE_NOT_BOUND",
         ],
     ),
+    (Class::Deadline, &["DEADLINE_EXCEEDED"]),
     (Class::Upstream, &["PEER_ERROR", "SERVICE_SPAWN_ERROR"]),
     (
         Class::UnknownOutcome,
@@ -493,7 +495,8 @@ pub fn refusal(meta: JsonValue, code: &str, message: &str, evidence: JsonValue) 
         (_, "RECORDED_VIEW_NOT_UPDATED") => "complete",
         _ => "none",
     };
-    let again = code == "WORKSPACE_BUSY";
+    let soon = code == "WORKSPACE_BUSY";
+    let again = soon || matches!(code, "DEADLINE_EXCEEDED" | "SERVER_STOPPING");
     let mut error = vec![
         ("code", JsonValue::str_val(code)),
         ("class", JsonValue::str_val(class.name())),
@@ -502,7 +505,7 @@ pub fn refusal(meta: JsonValue, code: &str, message: &str, evidence: JsonValue) 
         ("retryable", JsonValue::Bool(again)),
         ("fix", JsonValue::Array(repair(code))),
     ];
-    if again {
+    if soon {
         error.push(("retry_after_ms", JsonValue::Int(250)));
     }
     if evidence != JsonValue::Null {
@@ -666,9 +669,10 @@ mod tests {
     use crate::methods::Method;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 8] = [
+    const SOURCES: [(&str, &str); 9] = [
         ("bus.rs", include_str!("bus.rs")),
         ("bus/mcp.rs", include_str!("bus/mcp.rs")),
+        ("bus/turn.rs", include_str!("bus/turn.rs")),
         ("confinement.rs", include_str!("confinement.rs")),
         ("durable.rs", include_str!("durable.rs")),
         ("main.rs", include_str!("main.rs")),

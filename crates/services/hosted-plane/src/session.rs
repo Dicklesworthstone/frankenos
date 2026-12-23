@@ -13,7 +13,8 @@ use crate::reply;
 use crate::witness::{PlaneError, WitnessKind, WitnessRecord};
 use crate::workflow::WorkflowError;
 use depotd::blake3_hex;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
@@ -101,12 +102,61 @@ pub struct Process {
 /// How to read the process with this number, and the number of the one above it.
 /// Nothing, if there is none.
 type Look<'a> = &'a dyn Fn(u32) -> Found;
-type Found = io::Result<Option<(Process, u32)>>;
+pub(crate) type Found = io::Result<Option<(Process, u32)>>;
 
 /// Ask the system, for so long at most.
-fn system() -> impl Fn(u32) -> Found {
+pub(crate) fn system() -> impl Fn(u32) -> Found {
     let until = Instant::now() + SYSTEM_LIMIT;
     move |pid| process(pid, until)
+}
+
+/// What the system said about some processes. It can take long, so no turn waits
+/// for it (`fos-zckc7.4`). A turn uses what is here and notes what is missing.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    known: BTreeMap<u32, Result<Option<(Process, u32)>, String>>,
+    missing: RefCell<BTreeSet<u32>>,
+}
+
+impl Seen {
+    pub(crate) fn look(&self, pid: u32) -> Found {
+        let Some(known) = self.known.get(&pid) else {
+            self.missing.borrow_mut().insert(pid);
+            return Err(io::Error::other("nobody asked about this process yet"));
+        };
+        known.clone().map_err(io::Error::other)
+    }
+
+    /// The processes that were looked for in vain since the last time.
+    pub(crate) fn missing(&self) -> BTreeSet<u32> {
+        self.missing.take()
+    }
+
+    /// Ask the system about this process.
+    pub(crate) fn learn(&mut self, pid: u32) {
+        let found = system()(pid).map_err(|e| e.to_string());
+        self.known.insert(pid, found);
+    }
+
+    /// Ask it about the process of a caller and those above it.
+    pub(crate) fn learn_line(&mut self, pid: u32) {
+        let ask = system();
+        let read = RefCell::new(BTreeMap::new());
+        let line = line_of(
+            &|pid| {
+                let found = ask(pid)?;
+                read.borrow_mut().insert(pid, Ok(found.clone()));
+                Ok(found)
+            },
+            pid,
+        );
+        match line {
+            Ok(_) => self.known.extend(read.into_inner()),
+            Err(e) => {
+                self.known.insert(pid, Err(e.to_string()));
+            }
+        }
+    }
 }
 
 impl Process {
@@ -491,11 +541,12 @@ impl Sessions {
 
     /// The same for a caller on the channel of the people, before it does something
     /// that only a person may do.
-    pub(crate) fn nobody_asked(&self, caller: &Caller, now_ms: u64) -> Option<String> {
-        self.nobody_asked_with(caller, now_ms, &system())
-    }
-
-    fn nobody_asked_with(&self, caller: &Caller, now_ms: u64, look: Look<'_>) -> Option<String> {
+    pub(crate) fn nobody_asked(
+        &self,
+        caller: &Caller,
+        now_ms: u64,
+        look: Look<'_>,
+    ) -> Option<String> {
         if caller.is_local() {
             return None;
         }
@@ -508,15 +559,6 @@ impl Sessions {
     /// Why this reviewer is not independent of the proposer, if so. A name proves
     /// nothing here: one process can introduce many.
     pub(crate) fn dependence(
-        &self,
-        proposer: &str,
-        reviewer: &Caller,
-        now_ms: u64,
-    ) -> Option<String> {
-        self.dependence_with(proposer, reviewer, now_ms, &system())
-    }
-
-    fn dependence_with(
         &self,
         proposer: &str,
         reviewer: &Caller,
@@ -571,8 +613,12 @@ pub(crate) enum Introduced<'a> {
 }
 
 /// The fields of the log about a new session.
-pub(crate) fn record_of(new: &Introduced<'_>, caller: &Caller) -> Vec<(&'static str, JsonValue)> {
-    let line = matches!(new, Introduced::New { .. }).then(|| caller.peer.line(&system()));
+pub(crate) fn record_of(
+    new: &Introduced<'_>,
+    caller: &Caller,
+    look: Look<'_>,
+) -> Vec<(&'static str, JsonValue)> {
+    let line = matches!(new, Introduced::New { .. }).then(|| caller.peer.line(look));
     fields_of(new, caller, line.and_then(Result::ok).map(kept_of))
 }
 
@@ -980,7 +1026,7 @@ mod tests {
         ] {
             let reviewer = log.at(own, who, true, Some(pid));
             let sessions = &log.sessions;
-            let why = sessions.dependence_with(asked_by, &reviewer, NOW, &look);
+            let why = sessions.dependence(asked_by, &reviewer, NOW, &look);
             assert_eq!(why.is_none(), independent, "{who} {pid}: {why:?}");
         }
         // Only the person can end the session of somebody else.
@@ -992,11 +1038,11 @@ mod tests {
             (53, false),
         ] {
             let caller = log.at(5, "bob", true, Some(pid));
-            let why = log.sessions.nobody_asked_with(&caller, NOW, &look);
+            let why = log.sessions.nobody_asked(&caller, NOW, &look);
             assert_eq!(why.is_none(), person, "{pid}: {why:?}");
         }
         let owner = Caller::local("root");
-        assert_eq!(log.sessions.nobody_asked(&owner, NOW), None);
+        assert_eq!(log.sessions.nobody_asked(&owner, NOW, &look), None);
 
         // What the system does not say is no proof of another party.
         let silent = |_: u32| -> Found { Err(io::Error::other("silent")) };
@@ -1005,9 +1051,9 @@ mod tests {
         let looks: [Look<'_>; 2] = [&silent, &look];
         for (reviewer, look) in [&bob, &unknown].into_iter().zip(looks) {
             let sessions = &log.sessions;
-            let why = sessions.dependence_with("ann", reviewer, NOW, look);
+            let why = sessions.dependence("ann", reviewer, NOW, look);
             assert!(why.is_some(), "{reviewer:?}");
-            let why = sessions.nobody_asked_with(reviewer, NOW, look);
+            let why = sessions.nobody_asked(reviewer, NOW, look);
             assert!(why.is_some(), "{reviewer:?}");
         }
         log.introduce("cid", 10, None, AGENT).unwrap();
@@ -1015,7 +1061,7 @@ mod tests {
         let dan = log.at(11, "dan", true, Some(31));
         let why = |asked_by: &str, reviewer: &Caller, now_ms: u64| {
             let sessions = &log.sessions;
-            sessions.dependence_with(asked_by, reviewer, now_ms, &look)
+            sessions.dependence(asked_by, reviewer, now_ms, &look)
         };
         assert!(why("ann", &dan, NOW).is_some());
         // Until nothing that the unknown process asked for can be open.
@@ -1033,10 +1079,10 @@ mod tests {
         }
         let look = |pid: u32| -> Found { Ok(computer.get(&pid).cloned()) };
         let sessions = &log.sessions;
-        assert_eq!(sessions.dependence_with("ann", &new, NOW, &look), None);
+        assert_eq!(sessions.dependence("ann", &new, NOW, &look), None);
         // The agent may still be there if the system does not say.
         let partly = |pid: u32| if pid == 21 { silent(pid) } else { look(pid) };
-        let why = sessions.dependence_with("ann", &new, NOW, &partly);
+        let why = sessions.dependence("ann", &new, NOW, &partly);
         assert!(why.is_some());
     }
 

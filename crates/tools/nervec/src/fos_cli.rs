@@ -17,7 +17,7 @@ use crate::hosted::{
 };
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::{BUILTIN_TYPES, parse_and_validate};
-use crate::plane_session::{Next, PlaneSession, unique};
+use crate::plane_session::{Deadline, Next, PlaneSession, unique};
 use crate::secret_input;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,6 +351,7 @@ pub fn option_takes_value(flag: &str) -> bool {
             | "--epoch"
             | "--session-mac"
             | "--socket"
+            | "--deadline"
             | "--embedding"
             | "--limit"
             | "--format"
@@ -700,6 +701,7 @@ fn build_dynamic_command_tree(
             for extra in [
                 "--socket",
                 "--plane-socket",
+                "--deadline",
                 "--principal",
                 "--stale-authority",
                 "--session",
@@ -958,7 +960,7 @@ fn introduce(sock: &str, principal: &str, secret: &str) -> io::Result<JsonValue>
         ("args", jobj(vec![])),
     ]);
     let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Deadline::default().patience()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())?;
     let mut line = String::new();
@@ -1655,6 +1657,7 @@ impl FosRuntime {
                         | "--embedding"
                         | "--socket"
                         | "--plane-socket"
+                        | "--deadline"
                         | "--principal"
                         | "--idempotency-key"
                         | "--session"
@@ -1774,6 +1777,7 @@ impl FosRuntime {
         let mut session_arg: Option<String> = None;
         let mut epoch_arg: Option<u64> = None;
         let mut session_mac: Option<String> = None;
+        let mut deadline = Deadline::default();
         let mut raw_params: BTreeMap<String, String> = BTreeMap::new();
 
         let declares =
@@ -1872,6 +1876,24 @@ impl FosRuntime {
                         return self.invalid_options(format, meta_full);
                     };
                     principal_override = Some(v.clone());
+                }
+                "--deadline" if !declares("deadline") => {
+                    j += 1;
+                    let Some(said) = args.get(j).and_then(|v| Deadline::parse(v)) else {
+                        return self.err_reply(
+                            2,
+                            "INVALID_ARGUMENT",
+                            "usage",
+                            &format!("--deadline takes {}", Deadline::FORM),
+                            "cli.flags",
+                            "none",
+                            false,
+                            "Pass --deadline 30s",
+                            format,
+                            meta_full,
+                        );
+                    };
+                    deadline = said;
                 }
                 "--stale-authority" => {
                     if spec.local_r0_discovery {
@@ -2232,6 +2254,7 @@ impl FosRuntime {
             ("tool_participating", JsonValue::Bool(true)),
             ("op_id", jstr(&op_id)),
             ("method", jstr(&wire_method)),
+            ("deadline_ms", JsonValue::Int(deadline.ms().into())),
             ("args", jobj(wire_args)),
         ];
         if let Some(s) = session_arg.as_deref().or(own_secret) {
@@ -2264,7 +2287,7 @@ impl FosRuntime {
                 );
             }
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(deadline.patience()));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let is_live_mutation = spec.effect != "R0" && !dry_run;
         let ask = status_query(svc_def, &method_def.name);
