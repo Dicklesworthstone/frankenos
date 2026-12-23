@@ -1,7 +1,8 @@
 //! Live multi-process Unix-socket ext4 filesystem server & client (`STO.05`, `fos-7tr81`).
 //!
-//! Serves a real Linux-interoperable 4 KiB extent-based [`Ext4Volume`] over a local Unix
-//! domain socket using bounded newline-delimited JSON frames with:
+//! Serves a real Linux-interoperable ext4 image over a local Unix domain socket, using bounded
+//! newline-delimited JSON frames. An image with a journal is served by FrankenFS
+//! ([`FfsCoreVolume`]), one without by the local [`Ext4Volume`]. With:
 //! - fail-closed `fsck_validate()` before binding the socket (refuses corrupt images),
 //! - per-client `MountActivation` request/byte accounting and cancellation isolation (`FOS-INV-50`),
 //! - strict `mount_gen` fencing (stale mount generations fail closed with zero mutation),
@@ -11,8 +12,11 @@
 
 use crate::change_notify::{ChangeEvent, ChangeKind};
 use crate::device::FfsdError;
-use crate::ext4_fs::{EntryKind, Ext4Volume};
-use crate::recovery_binding::{BackendEngine, EmbeddingKind, PersistenceProfile};
+use crate::ext4_fs::{Ext4DirEntry, Ext4FsckReport, Ext4Stat, Ext4Volume};
+use crate::ffs_core_volume::{FfsCoreVolume, has_journal};
+use crate::recovery_binding::{
+    BackendEngine, BlockTraceRecorder, EmbeddingKind, PersistenceProfile,
+};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -306,9 +310,91 @@ impl ServeOptions {
     }
 }
 
+/// What the socket server needs of a filesystem. Paths are absolute. A mutation that returns `Ok`
+/// is durable.
+pub trait ServedVolume {
+    fn engine(&self) -> BackendEngine;
+    fn block_count(&self) -> u32;
+    fn stat(&self, path: &str) -> Result<Ext4Stat, FfsdError>;
+    /// Sorted by name, without `.` and `..`.
+    fn list_dir(&self, path: &str) -> Result<Vec<Ext4DirEntry>, FfsdError>;
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, FfsdError>;
+    fn mkdir(&mut self, path: &str) -> Result<u32, FfsdError>;
+    fn mkdir_p(&mut self, path: &str) -> Result<u32, FfsdError>;
+    /// Create a file, or replace its content whole.
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u32, FfsdError>;
+    fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, FfsdError>;
+    fn unlink(&mut self, path: &str) -> Result<(), FfsdError>;
+    fn rmdir(&mut self, path: &str) -> Result<(), FfsdError>;
+    fn rename(&mut self, src: &str, dst: &str) -> Result<(), FfsdError>;
+    fn sync(&mut self) -> Result<(), FfsdError>;
+    fn fsck_validate(&self) -> Result<Ext4FsckReport, FfsdError>;
+
+    /// Whose request the next block writes belong to, for a volume that records them.
+    fn set_active_op(&mut self, _op: String, _client: String, _name: String, _mount_gen: u64) {}
+    fn clear_active_op(&mut self) {}
+    fn trace_recorder(&self) -> Option<&BlockTraceRecorder> {
+        None
+    }
+}
+
+impl ServedVolume for Ext4Volume {
+    fn engine(&self) -> BackendEngine {
+        BackendEngine::ServedExt4Fs
+    }
+    fn block_count(&self) -> u32 {
+        Ext4Volume::block_count(self)
+    }
+    fn stat(&self, path: &str) -> Result<Ext4Stat, FfsdError> {
+        Ext4Volume::stat(self, path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Vec<Ext4DirEntry>, FfsdError> {
+        Ext4Volume::list_dir(self, path)
+    }
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, FfsdError> {
+        Ext4Volume::read_file(self, path)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<u32, FfsdError> {
+        Ext4Volume::mkdir(self, path)
+    }
+    fn mkdir_p(&mut self, path: &str) -> Result<u32, FfsdError> {
+        Ext4Volume::mkdir_p(self, path)
+    }
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<u32, FfsdError> {
+        Ext4Volume::write_file(self, path, data)
+    }
+    fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<u32, FfsdError> {
+        Ext4Volume::append_file(self, path, suffix)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), FfsdError> {
+        Ext4Volume::unlink(self, path)
+    }
+    fn rmdir(&mut self, path: &str) -> Result<(), FfsdError> {
+        Ext4Volume::rmdir(self, path)
+    }
+    fn rename(&mut self, src: &str, dst: &str) -> Result<(), FfsdError> {
+        Ext4Volume::rename(self, src, dst)
+    }
+    fn sync(&mut self) -> Result<(), FfsdError> {
+        Ext4Volume::sync(self)
+    }
+    fn fsck_validate(&self) -> Result<Ext4FsckReport, FfsdError> {
+        Ext4Volume::fsck_validate(self)
+    }
+    fn set_active_op(&mut self, op: String, client: String, name: String, mount_gen: u64) {
+        Ext4Volume::set_active_op(self, op, client, name, mount_gen);
+    }
+    fn clear_active_op(&mut self) {
+        Ext4Volume::clear_active_op(self);
+    }
+    fn trace_recorder(&self) -> Option<&BlockTraceRecorder> {
+        Ext4Volume::trace_recorder(self)
+    }
+}
+
 /// Stateful in-process handler for the live `ffsd serve` daemon.
-pub struct Ext4SocketServer {
-    vol: Ext4Volume,
+pub struct Ext4SocketServer<V: ServedVolume = Ext4Volume> {
+    vol: V,
     mount_gen: u64,
     durable_seq: u64,
     change_seq: u64,
@@ -357,9 +443,31 @@ impl Ext4SocketServer {
             opts.trace_path,
             opts.include_block_hex,
         )?;
-        Ok(Self {
+        Ok(Self::over(vol, opts.mount_gen))
+    }
+}
+
+impl<V: ServedVolume> Ext4SocketServer<V> {
+    /// Check an open volume before it serves any request.
+    pub fn serving(vol: V, mount_gen: u64) -> Result<Self, FfsdError> {
+        if mount_gen == 0 {
+            return Err(FfsdError::StaleMountGeneration {
+                expected: 1,
+                observed: 0,
+            });
+        }
+        if !vol.fsck_validate()?.valid {
+            return Err(FfsdError::OracleViolation(
+                "the volume did not pass its check".into(),
+            ));
+        }
+        Ok(Self::over(vol, mount_gen))
+    }
+
+    fn over(vol: V, mount_gen: u64) -> Self {
+        Self {
             vol,
-            mount_gen: opts.mount_gen,
+            mount_gen,
             durable_seq: 0,
             change_seq: 0,
             next_watch_id: 1,
@@ -369,7 +477,7 @@ impl Ext4SocketServer {
             watches: BTreeMap::new(),
             leases: BTreeMap::new(),
             shutdown_requested: false,
-        })
+        }
     }
 
     fn check_lease_fence(&self, caller: &str, target_norm: &str) -> Option<String> {
@@ -422,7 +530,7 @@ impl Ext4SocketServer {
         self.durable_seq
     }
 
-    pub fn volume(&self) -> &Ext4Volume {
+    pub fn volume(&self) -> &V {
         &self.vol
     }
 
@@ -737,10 +845,7 @@ impl Ext4SocketServer {
                             if idx > 0 {
                                 items.push(',');
                             }
-                            let kind = match e.kind {
-                                EntryKind::Directory => "dir",
-                                EntryKind::File => "file",
-                            };
+                            let kind = e.kind.as_str();
                             items.push_str(&format!(
                                 "{{\"ino\":{},\"kind\":\"{kind}\",\"name\":\"{}\"}}",
                                 e.ino,
@@ -769,10 +874,7 @@ impl Ext4SocketServer {
                 };
                 match self.vol.stat(path) {
                     Ok(st) => {
-                        let kind = match st.kind {
-                            EntryKind::Directory => "dir",
-                            EntryKind::File => "file",
-                        };
+                        let kind = st.kind.as_str();
                         format!(
                             "{{\"ok\":true,\"op\":\"stat\",\"mount_gen\":{},\"durable_seq\":{},\"ino\":{},\"kind\":\"{kind}\",\"mode\":{},\"size\":{},\"links\":{},\"blocks_512\":{},\"extents\":{}}}",
                             self.mount_gen,
@@ -1474,7 +1576,26 @@ pub fn serve_unix_socket_with_options(
             sock_path.display()
         )));
     }
-    let mut server = Ext4SocketServer::open_with_options(image_path, opts)?;
+    if !has_journal(image_path)? {
+        let server = Ext4SocketServer::open_with_options(image_path, opts)?;
+        return serve(server, image_path, sock_path);
+    }
+    if opts.trace_path.is_some() || opts.persistence_profile != PersistenceProfile::HonestSyncAll {
+        return Err(FfsdError::Io(
+            "block traces and dishonest flush profiles exist only for images without a journal"
+                .into(),
+        ));
+    }
+    let volume = FfsCoreVolume::open_file(image_path, opts.mount_gen)?;
+    let server = Ext4SocketServer::serving(volume, opts.mount_gen)?;
+    serve(server, image_path, sock_path)
+}
+
+fn serve<V: ServedVolume>(
+    mut server: Ext4SocketServer<V>,
+    image_path: &Path,
+    sock_path: &Path,
+) -> Result<(), FfsdError> {
     let check = server.volume().fsck_validate()?;
     // Bind inside a private `0o700` staging directory, set `0o600`, then atomically
     // publish via `hard_link` (fails closed with EEXIST on race; zero open-mode window).
@@ -1525,10 +1646,11 @@ pub fn serve_unix_socket_with_options(
                 s.source_revision.as_str(),
             )
         } else {
+            let engine = server.volume().engine();
             (
-                BackendEngine::ServedExt4Fs.as_str(),
-                BackendEngine::ServedExt4Fs.expected_format_id(),
-                BackendEngine::ServedExt4Fs.expected_features(),
+                engine.as_str(),
+                engine.expected_format_id(),
+                engine.expected_features(),
                 PersistenceProfile::HonestSyncAll.as_str(),
                 std::process::id(),
                 "unknown",
@@ -1619,7 +1741,7 @@ fn write_reply_line(stream: &mut UnixStream, line: &str) {
 /// Stream read chunk size for `ffsd` Unix-socket IPC framing (not a CPU page size).
 const SOCKET_READ_CHUNK_BYTES: usize = 4096;
 
-fn handle_connection(server: &mut Ext4SocketServer, stream: &mut UnixStream) {
+fn handle_connection<V: ServedVolume>(server: &mut Ext4SocketServer<V>, stream: &mut UnixStream) {
     let deadline = Instant::now() + SOCKET_IO_TIMEOUT;
     let mut raw = Vec::new();
     let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];

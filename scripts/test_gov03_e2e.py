@@ -422,7 +422,7 @@ def run_e2e_suite(events_path: Path | None) -> int:
                 and p.get("inventory", {}).get("c_census_rows") == 21
                 and p.get("workspace_manifests", {}).get("sibling_path_escapes") == 0
                 and [closure["manifest"] for closure in p.get("workspace_manifests", {}).get("linked_closures", [])]
-                == ["crates/services/atlasd/Cargo.toml"]
+                == ["crates/services/atlasd/Cargo.toml", "crates/services/ffsd/Cargo.toml"]
             )
             else f"unexpected clean summary: {p.get('inventory')} {p.get('workspace_manifests')}"
         ),
@@ -656,7 +656,7 @@ def run_e2e_suite(events_path: Path | None) -> int:
     escape_dir.mkdir(parents=True, exist_ok=True)
     escape_toml = (
         '[package]\nname = "fake-escape"\nversion = "0.1.0"\nedition = "2024"\n\n'
-        '[dependencies]\nasupersync = { path = "../../../asupersync" }\n'
+        '[dependencies]\nfrankensearch = { path = "../../../frankensearch" }\n'
     )
     (escape_dir / "Cargo.toml").write_text(escape_toml, encoding="utf-8")
     exec_case(
@@ -691,13 +691,13 @@ def run_e2e_suite(events_path: Path | None) -> int:
         ),
     )
 
-    # 10. Unlinked admitted_commit honesty violation rejected
+    # 10. Unlinked admitted_commit honesty violation rejected (no crate here links frankensearch)
     c10_dir = scratch / "case10"
     c10_dir.mkdir()
     c10_lock = c10_dir / "constellation.lock"
     mut_c10 = lock_text.replace(
-        'admitted_commit = ""\nobserved_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"',
-        'admitted_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"\nobserved_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"',
+        'admitted_commit = ""\nobserved_commit = "a01ca5aefb3d1d872404965070fd9b3f8c968662"',
+        'admitted_commit = "a01ca5aefb3d1d872404965070fd9b3f8c968662"\nobserved_commit = "a01ca5aefb3d1d872404965070fd9b3f8c968662"',
         1,
     )
     assert mut_c10 != lock_text, "case10 mutation must modify lock"

@@ -9,6 +9,18 @@ publish = false
 
 [dependencies]
 depotd = { path = "../depotd" }
+# FrankenFS at one revision, and the runtime that its operations take their context from.
+ffs-block = { git = "https://github.com/Dicklesworthstone/frankenfs", rev = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028" }
+ffs-core = { git = "https://github.com/Dicklesworthstone/frankenfs", rev = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028", default-features = false }
+ffs-error = { git = "https://github.com/Dicklesworthstone/frankenfs", rev = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028" }
+ffs-types = { git = "https://github.com/Dicklesworthstone/frankenfs", rev = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028" }
+asupersync = "0.7.0"
+# Also part of FrankenFS. `pure` keeps its build script from compiling C and assembly (UCR-42).
+blake3 = { version = "1.8.7", default-features = false, features = ["pure"] }
+
+# The library's frames and scans are several times larger and slower without it.
+[profile.dev]
+opt-level = 1
 
 [lints.rust]
 unsafe_code = "forbid"

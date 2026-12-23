@@ -2134,6 +2134,7 @@ fn fos_0268x_vptb5_two_view_ledger_permutations_overwrite_rename_and_concurrency
                         }
                     }
                     ffsd::ext4_fs::EntryKind::Directory => walk(vol, &path, out),
+                    ffsd::ext4_fs::EntryKind::Other => panic!("special file {path}"),
                 }
             }
         }

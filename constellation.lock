@@ -15,7 +15,7 @@ plan_sections = ["3.6", "28", "32.3", "32.4"]
 [convergence]
 target_asupersync_line = "0.7.0"
 target_raptorq_source = "asupersync-builtin"
-workspace_linked_suite_crates = ["fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"]
+workspace_linked_suite_crates = ["asupersync", "ffs-block", "ffs-core", "ffs-error", "ffs-types", "fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"]
 ucr19_open = true
 observed_asupersync_lines = ["0.5.0", "0.6.2", "0.7.0"]
 observed_asupersync_source_identities = 7
@@ -33,12 +33,12 @@ first_gate = "G1"
 owner = "RTM.03"
 role = "Runtime of every service; semantic model for Nucleus; base of `fos-lab`"
 audited = true
-admitted_commit = ""
+admitted_commit = "d6364ac476b51b5dea9abeb10d7897d96ac8fba3"
 observed_commit = "48af8f9ca3b7da32841d5606b4847377984ebae4"
 observed_lock_sha256 = "6fffde5c326d1e26f0bcdcf4594e8f7cebe70b17b3dd582a7b5228e43df39bc3"
 asupersync_line = "0.7.0"
 raptorq_source = "asupersync-builtin"
-distance_from_target = "target-producer (path vs registry 0.7.0 split across consumers; UCR-01..05,19,21,23,34 open)"
+distance_from_target = "target-producer (path vs registry 0.7.0 split across consumers; `ffsd` links the crates.io 0.7.0 built from the admitted commit; UCR-01..05,19,21,23,34 open)"
 unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-01", "UCR-02", "UCR-03", "UCR-04", "UCR-05", "UCR-19", "UCR-21", "UCR-23", "UCR-34"]
@@ -176,17 +176,17 @@ first_gate = "G1"
 owner = "STO.09"
 role = "`ffsd`, the filesystem server"
 audited = true
-admitted_commit = ""
-observed_commit = "e20f2d372"
-observed_lock_sha256 = "453ac388"
+admitted_commit = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028"
+observed_commit = "3066f19ac197bd9cc562a2b546c3bcedf8d3c028"
+observed_lock_sha256 = "453ac388f9b2f5a880305befdbe323a617f922bdcf8d91e47f2f49d5b0fd7dfd"
 asupersync_line = "0.7.0"
 raptorq_source = "asupersync-builtin"
-distance_from_target = "registry-0.7.0 vs producer path-0.7.0 split; UCR-08,09,25,35,37 open"
+distance_from_target = "registry asupersync 0.7.0, linked without the C zstd library; UCR-08,09,25,35,37 open"
 unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
 open_ucrs = ["UCR-08", "UCR-09", "UCR-25", "UCR-35", "UCR-37"]
 aliases = []
-nested_crates = [{ crate = "ffs-core", role = "FrankenFS native core engine", first_gate = "G1" }, { crate = "ffs-fuse", role = "FrankenFS FUSE adapter", first_gate = "G1" }]
+nested_crates = [{ crate = "ffs-core", role = "FrankenFS native core engine", first_gate = "G1" }, { crate = "ffs-fuse", role = "FrankenFS FUSE adapter", first_gate = "G1" }, { crate = "ffs-block", role = "FrankenFS block devices", first_gate = "G1" }, { crate = "ffs-error", role = "FrankenFS errors", first_gate = "G1" }, { crate = "ffs-types", role = "FrankenFS block, inode and transaction numbers", first_gate = "G1" }]
 
 [[project]]
 id = "frankengraphdb"

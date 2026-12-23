@@ -1295,12 +1295,15 @@ ISOLATED = {
             ],
         },
     ),
+    # FrankenFS serves its ext4 images, at the revision that constellation.lock names.
     "ffsd": dict(
         root="services/ffsd",
+        network=True,
         targets={
             "src/lib.rs": ("lib", "ffsd", None),
             "src/main.rs": ("bin", "ffsd", None),
             "tests/agt07.rs": ("test", "agt07", "agt07"),
+            "tests/ffs_core.rs": ("test", "ffs_core", "ffs_core"),
             "tests/sto05.rs": ("test", "sto05", "sto05"),
             "tests/sto07.rs": ("test", "sto07", "sto07"),
             "tests/sto08.rs": ("test", "sto08", "sto08"),
@@ -1314,6 +1317,20 @@ ISOLATED = {
                 "fos_pth3_revoked_shared_target_lease_blocks_promotion_and_undo_discard",
                 "fos_q3mj_check_manifest_owner_revalidation_merge_drivers_and_switch_power_cuts",
                 "fos_fytb_stalled_seal_custody_survival_and_e2e_harness",
+            ],
+            "ffs_core": [
+                "a_batch_has_one_verdict_and_separate_items_have_their_own",
+                "a_cancelled_request_prepares_nothing",
+                "a_change_too_large_for_the_journal_is_refused_whole",
+                "a_power_failure_at_any_point_keeps_a_prefix_with_every_acknowledged_change",
+                "a_reader_sees_a_change_only_after_its_verdict_and_a_rival_rename_loses",
+                "a_reply_before_the_journal_boundary_is_noticed",
+                "a_stalled_preparation_neither_blocks_nor_joins_a_later_one",
+                "after_a_failed_boundary_nothing_is_served_until_the_image_is_opened_again",
+                "an_image_that_ffsd_formats_has_a_journal_that_works",
+                "cancellation_races_publication_and_the_loser_leaves_nothing",
+                "the_socket_serves_an_image_with_a_journal_and_a_restart_keeps_it",
+                "what_an_open_file_without_a_name_held_is_free_after_a_restart",
             ],
             "sto05": [
                 "fos_by1f_interleaved_mount_activations_and_isolated_cancel",
@@ -1354,8 +1371,7 @@ ISOLATED = {
             ],
         },
     ),
-    # The one crate here with dependencies outside the repository: FrankenSQLite
-    # at the revision that constellation.lock names, and what that needs.
+    # FrankenSQLite at the revision that constellation.lock names, and what that needs.
     "atlasd": dict(
         root="services/atlasd",
         network=True,

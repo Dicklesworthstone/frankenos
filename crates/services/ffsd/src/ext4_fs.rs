@@ -26,12 +26,14 @@ pub const EXT4_OS_LINUX: u32 = 0;
 pub const EXT4_DYNAMIC_REV: u32 = 1;
 pub const EXT4_GOOD_OLD_FIRST_INO: u32 = 11;
 pub const EXT4_ROOT_INO: u32 = 2;
+pub const EXT4_JOURNAL_INO: u32 = 8;
 pub const EXT4_INODE_SIZE: usize = 256;
 pub const EXT4_INODES_PER_GROUP: u32 = 128;
 pub const EXT4_BLOCKS_PER_GROUP: u32 = (BLOCK_SIZE as u32) * 8; // 32,768 blocks per 4 KiB bitmap
-pub const EXT4_DESC_SIZE: u16 = 32;
 pub const EXT4_EXTRA_ISIZE: u16 = 32;
 
+pub const EXT4_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+pub const EXT4_FEATURE_COMPAT_EXT_ATTR: u32 = 0x0008;
 pub const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 pub const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 pub const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
@@ -60,6 +62,8 @@ pub const FIRST_DATA_BLOCK_NUM: u32 = INODE_TABLE_START_BLOCK + INODE_TABLE_BLOC
 pub const MIN_VOLUME_BLOCKS: u32 = 32;
 pub const MAX_VOLUME_BLOCKS: u32 = EXT4_BLOCKS_PER_GROUP;
 pub const DEFAULT_VOLUME_BLOCKS: u32 = 256; // 1 MiB
+/// The smallest journal that ext4 accepts (`mke2fs(8)`).
+pub const MIN_JOURNAL_BLOCKS: u32 = 1024;
 
 const DETERMINISTIC_EPOCH: u32 = 1_765_900_000;
 
@@ -67,6 +71,19 @@ const DETERMINISTIC_EPOCH: u32 = 1_765_900_000;
 pub enum EntryKind {
     File,
     Directory,
+    /// A symbolic link or a special file. `ffsd` names it, and neither follows nor opens it.
+    /// The local engine makes and accepts none.
+    Other,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "dir",
+            Self::Other => "other",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +111,7 @@ pub struct Ext4FsckReport {
     pub inode_count: u32,
     pub free_blocks: u32,
     pub free_inodes: u32,
-    pub used_dirs: u16,
+    pub used_dirs: u32,
     pub reachable_files: usize,
     pub reachable_dirs: usize,
     pub valid: bool,
@@ -324,14 +341,34 @@ impl Ext4Volume {
         volume_name: &str,
     ) -> Result<Self, FfsdError> {
         let mut vol = Self::format_memory(block_count, volume_name)?;
-        let mut f = File::create(path).map_err(|e| FfsdError::Io(e.to_string()))?;
-        for blk in &vol.blocks {
-            f.write_all(blk).map_err(|e| FfsdError::Io(e.to_string()))?;
-        }
-        f.sync_all().map_err(|e| FfsdError::Io(e.to_string()))?;
+        vol.write_new_file(path)?;
         vol.backing_path = Some(path.to_path_buf());
         vol.dirty_blocks.clear();
         Ok(vol)
+    }
+
+    /// Create an ext4 image with a journal at `path` and durably sync it. FrankenFS serves it
+    /// ([`crate::ffs_core_volume`]). This engine writes no journal, so it refuses the image.
+    pub fn create_journaled_file(
+        path: &Path,
+        block_count: u32,
+        journal_blocks: u32,
+        volume_name: &str,
+    ) -> Result<Ext4FsckReport, FfsdError> {
+        let mut vol = Self::format_memory(block_count, volume_name)?;
+        vol.add_journal(journal_blocks)?;
+        let report = vol.fsck_validate()?;
+        vol.write_new_file(path)?;
+        Ok(report)
+    }
+
+    fn write_new_file(&self, path: &Path) -> Result<(), FfsdError> {
+        let io = |e: std::io::Error| FfsdError::Io(e.to_string());
+        let mut f = File::create(path).map_err(io)?;
+        for blk in &self.blocks {
+            f.write_all(blk).map_err(io)?;
+        }
+        f.sync_all().map_err(io)
     }
 
     /// Open and mount an existing ext4 disk image from `path`, validating superblock & geometry.
@@ -396,7 +433,6 @@ impl Ext4Volume {
         let feature_incompat = get_u32(sb, 0x60);
         let feature_ro_compat = get_u32(sb, 0x64);
         let supported_incompat = EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS;
-        const EXT4_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
         if log_block_size != 2
             || first_data_block != 0
             || sb_blocks != block_count
@@ -711,7 +747,6 @@ impl Ext4Volume {
             let name_bytes = volume_name.as_bytes();
             let copy_len = name_bytes.len().min(16);
             sb[0x78..0x78 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
-            put_u16(sb, 0x100, EXT4_DESC_SIZE);
             put_u32(sb, 0x108, self.clock); // s_mkfs_time
             put_u16(sb, 0x15C, EXT4_EXTRA_ISIZE);
             put_u16(sb, 0x15E, EXT4_EXTRA_ISIZE);
@@ -751,6 +786,54 @@ impl Ext4Volume {
         };
         self.write_inode(EXT4_ROOT_INO, &root_inode)?;
         self.init_dir_block(FIRST_DATA_BLOCK_NUM, EXT4_ROOT_INO, EXT4_ROOT_INO);
+        Ok(())
+    }
+
+    /// Give a fresh volume an empty journal: inode 8, which no directory names, in one run of blocks.
+    fn add_journal(&mut self, journal_blocks: u32) -> Result<(), FfsdError> {
+        if !(MIN_JOURNAL_BLOCKS..self.block_count).contains(&journal_blocks) {
+            return Err(FfsdError::Io(format!(
+                "a journal needs {MIN_JOURNAL_BLOCKS} blocks or more and must fit in the {} of the image, not {journal_blocks}",
+                self.block_count
+            )));
+        }
+        let extents = self.alloc_blocks(journal_blocks as usize)?;
+        // Unlike the rest of ext4, a journal is big-endian.
+        let journal = &mut self.blocks[extents[0].phys_start as usize];
+        for (at, value) in [
+            (0x00, 0xC03B_3998), // h_magic
+            (0x04, 4),           // h_blocktype: superblock, version 2
+            (0x0C, BLOCK_SIZE as u32),
+            (0x10, journal_blocks), // s_maxlen
+            (0x14, 1),              // s_first: the log starts after this block
+            (0x18, 1),              // s_sequence
+            (0x1C, 0),              // s_start: nothing to recover
+            (0x40, 1),              // s_nr_users
+        ] {
+            journal[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+        }
+        let inode = InodeDisk {
+            mode: EXT4_S_IFREG | 0o600,
+            uid: 0,
+            size: journal_blocks * BLOCK_SIZE as u32,
+            atime: self.clock,
+            ctime: self.clock,
+            mtime: self.clock,
+            dtime: 0,
+            gid: 0,
+            links_count: 1,
+            blocks_512: journal_blocks * (BLOCK_SIZE / 512) as u32,
+            flags: EXT4_EXTENTS_FL,
+            extents,
+        };
+        self.write_inode(EXT4_JOURNAL_INO, &inode)?;
+        let sb = &mut self.blocks[0][EXT4_SB_OFFSET..EXT4_SB_OFFSET + 1024];
+        // Who mounts the image keeps extended attributes, some of them in a block of their own. Without
+        // the feature `e2fsck` takes such a block for damage.
+        let features = EXT4_FEATURE_COMPAT_HAS_JOURNAL | EXT4_FEATURE_COMPAT_EXT_ATTR;
+        put_u32(sb, 0x5C, features);
+        put_u32(sb, 0xE0, EXT4_JOURNAL_INO); // s_journal_inum
+        self.sync_counters(0);
         Ok(())
     }
 
@@ -1742,6 +1825,9 @@ impl Ext4Volume {
         let file_type = match src_entry.kind {
             EntryKind::Directory => EXT4_FT_DIR,
             EntryKind::File => EXT4_FT_REG_FILE,
+            EntryKind::Other => {
+                return Err(FfsdError::Io(format!("`{src}` is a special file")));
+            }
         };
         let dotdot_loc = if src_entry.kind == EntryKind::Directory && src_parent != dst_parent {
             Some(
@@ -1858,6 +1944,9 @@ impl Ext4Volume {
 
         // Walk reachable tree from root `/` (inode 2).
         let mut claimed_blocks: BTreeSet<u32> = (0..FIRST_DATA_BLOCK_NUM).collect();
+        if get_u32(sb, 0xE0) == EXT4_JOURNAL_INO {
+            claimed_blocks.extend(self.read_inode(EXT4_JOURNAL_INO)?.phys_blocks());
+        }
         let mut claimed_inodes: BTreeSet<u32> = (1..EXT4_GOOD_OLD_FIRST_INO).collect();
         let mut expected_links: BTreeMap<u32, u16> = BTreeMap::new();
         let mut visited_dirs: BTreeSet<u32> = BTreeSet::new();
@@ -1960,6 +2049,12 @@ impl Ext4Volume {
                                 )));
                             }
                             stack.push((e.ino, dir_ino));
+                        }
+                        EntryKind::Other => {
+                            return Err(FfsdError::OracleViolation(format!(
+                                "directory entry `{}` is a special file",
+                                e.name
+                            )));
                         }
                         EntryKind::File => {
                             reachable_files += 1;
@@ -2067,7 +2162,7 @@ impl Ext4Volume {
             inode_count: self.inode_count,
             free_blocks: actual_free_blocks,
             free_inodes: actual_free_inodes,
-            used_dirs: bg_used_dirs,
+            used_dirs: u32::from(bg_used_dirs),
             reachable_files,
             reachable_dirs,
             valid: true,
@@ -2075,7 +2170,7 @@ impl Ext4Volume {
     }
 }
 
-fn split_path(path: &str) -> Result<Vec<&str>, FfsdError> {
+pub(crate) fn split_path(path: &str) -> Result<Vec<&str>, FfsdError> {
     if !path.starts_with('/') {
         return Err(FfsdError::Io(format!(
             "ext4 path must be absolute: `{path}`"

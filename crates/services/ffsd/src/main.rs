@@ -156,10 +156,13 @@ fn main() -> ExitCode {
         "client" => run_client_cmd(rest),
         "ext4-format" => {
             let Some((path, pos)) = parse_image_flag(rest) else {
-                eprintln!("usage: ffsd ext4-format --image <path> [--blocks <N>] [--label <name>]");
+                eprintln!(
+                    "usage: ffsd ext4-format --image <path> [--blocks <N>] [--journal-blocks <N>] [--label <name>]"
+                );
                 return ExitCode::from(2);
             };
             let mut blocks = DEFAULT_VOLUME_BLOCKS;
+            let mut journal_blocks = None;
             let mut label = "FrankenOS".to_string();
             let mut i = 0;
             while i < pos.len() {
@@ -170,6 +173,13 @@ fn main() -> ExitCode {
                         return ExitCode::from(2);
                     };
                     blocks = n;
+                } else if pos[i] == "--journal-blocks" {
+                    i += 1;
+                    let Some(n) = pos.get(i).and_then(|s| s.parse::<u32>().ok()) else {
+                        eprintln!("invalid --journal-blocks value");
+                        return ExitCode::from(2);
+                    };
+                    journal_blocks = Some(n);
                 } else if pos[i] == "--label" {
                     i += 1;
                     if let Some(l) = pos.get(i) {
@@ -178,24 +188,23 @@ fn main() -> ExitCode {
                 }
                 i += 1;
             }
-            match Ext4Volume::create_file(&path, blocks, &label) {
-                Ok(vol) => match vol.fsck_validate() {
-                    Ok(rep) => {
-                        println!(
-                            "{{\"ok\":true,\"blocks\":{},\"inodes\":{},\"free_blocks\":{},\"free_inodes\":{},\"label\":\"{}\"}}",
-                            rep.block_count,
-                            rep.inode_count,
-                            rep.free_blocks,
-                            rep.free_inodes,
-                            ffsd::server::json_escape(&rep.volume_name)
-                        );
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("ext4-format verify failed: {e}");
-                        ExitCode::from(1)
-                    }
-                },
+            let made = match journal_blocks {
+                Some(n) => Ext4Volume::create_journaled_file(&path, blocks, n, &label),
+                None => Ext4Volume::create_file(&path, blocks, &label)
+                    .and_then(|vol| vol.fsck_validate()),
+            };
+            match made {
+                Ok(rep) => {
+                    println!(
+                        "{{\"ok\":true,\"blocks\":{},\"inodes\":{},\"free_blocks\":{},\"free_inodes\":{},\"label\":\"{}\"}}",
+                        rep.block_count,
+                        rep.inode_count,
+                        rep.free_blocks,
+                        rep.free_inodes,
+                        ffsd::server::json_escape(&rep.volume_name)
+                    );
+                    ExitCode::SUCCESS
+                }
                 Err(e) => {
                     eprintln!("ext4-format failed: {e}");
                     ExitCode::from(1)
@@ -330,10 +339,7 @@ fn main() -> ExitCode {
             };
             match Ext4Volume::open_file(&path).and_then(|vol| vol.stat(target)) {
                 Ok(st) => {
-                    let kind = match st.kind {
-                        EntryKind::Directory => "dir",
-                        EntryKind::File => "file",
-                    };
+                    let kind = st.kind.as_str();
                     println!(
                         "{{\"ino\":{},\"kind\":\"{kind}\",\"mode\":{},\"size\":{},\"links\":{},\"blocks_512\":{},\"extents\":{}}}",
                         st.ino, st.mode, st.size, st.links, st.blocks_512, st.extent_count

@@ -12,6 +12,7 @@ pub mod crash_states;
 pub mod device;
 pub mod ext4;
 pub mod ext4_fs;
+pub mod ffs_core_volume;
 pub mod formats;
 pub mod lease_fence;
 pub mod recovery_binding;

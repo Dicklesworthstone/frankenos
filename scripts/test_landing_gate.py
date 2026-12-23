@@ -2571,7 +2571,7 @@ class Landing(unittest.TestCase):
         remote = ["rch", "exec", "--require-remote", "--", "cargo"]
         commands = gate.isolated_commands(remote)
         networked = {crate for crate, spec in gate.ISOLATED.items() if spec.get("network")}
-        self.assertEqual(networked, {"atlasd"})
+        self.assertEqual(networked, {"atlasd", "ffsd"})
         for crate in gate.ISOLATED:
             for lane in ("clippy", "test"):
                 command = commands[f"{crate}-{lane}"]

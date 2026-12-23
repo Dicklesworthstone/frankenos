@@ -14,10 +14,19 @@ pub const TOTAL_BLOCKS: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FfsdError {
     OutOfBounds(u64),
-    InjectedWriteError { lba: u64, page_version: u64 },
-    UncoveredWriteError { lba: u64, page_version: u64 },
+    InjectedWriteError {
+        lba: u64,
+        page_version: u64,
+    },
+    UncoveredWriteError {
+        lba: u64,
+        page_version: u64,
+    },
     ActivationCancelled(String),
-    StaleMountGeneration { expected: u64, observed: u64 },
+    StaleMountGeneration {
+        expected: u64,
+        observed: u64,
+    },
     TxNotFound(String),
     TxAborted(String),
     TxAlreadyPublished(String),
@@ -27,6 +36,11 @@ pub enum FfsdError {
     CorpusMismatch(String),
     OmittedCutPoint(usize),
     OracleViolation(String),
+    /// The change needs a block that another open preparation holds, or lost a race for one.
+    Conflict(String),
+    /// A decided change may or may not survive a restart. The volume serves nothing until it is
+    /// opened again.
+    Stopped(String),
     Io(String),
 }
 
