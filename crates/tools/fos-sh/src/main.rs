@@ -1,14 +1,14 @@
 //! `fos-sh` binary entrypoint (`RUN.01 G3`, `plan §26.4`):
 //! supports `-c <script>`, interactive REPL (`fos-sh [--root-image <path> | --ffsd-sock <path>] [--init-root] [--prompt]`),
-//! `fos-sh mcp serve --profile <dir> [--hosted-plane <path>]` (`AGT.04`, `plan §23.5`),
-//! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test [--hosted-plane <path>]`,
+//! `fos-sh mcp serve --profile <dir> [--actor <name>] [--hosted-plane <path>]` (`AGT.04`, `plan §23.5`),
+//! `--run01-self-test [--nerve-dir <dir>]`, `--plane-self-test --person <command> [--hosted-plane <path>]`,
 //! and `--ffsd-self-test [--ffsd <path>]`.
 #![forbid(unsafe_code)]
 
 use fos_sh::completion::LineEditor;
 use fos_sh::exec::{ShellState, sha256_hex};
 use fos_sh::ffsd_client::FfsdClient;
-use fos_sh::plane_client::{JsonVal, parse_json};
+use fos_sh::plane_client::{JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json};
 use fos_sh::run_run01_self_test;
 use std::env;
 use std::fs;
@@ -84,6 +84,7 @@ fn main() -> ExitCode {
     let mut script_arg: Option<String> = None;
     let mut self_test = false;
     let mut plane_self_test = false;
+    let mut person: Option<String> = None;
     let mut ffsd_self_test = false;
     let mut hosted_plane_bin: Option<PathBuf> = None;
     let mut ffsd_bin: Option<PathBuf> = None;
@@ -160,6 +161,10 @@ fn main() -> ExitCode {
             "--plane-self-test" => {
                 plane_self_test = true;
             }
+            "--person" => {
+                i += 1;
+                person = args.get(i).cloned();
+            }
             "--hosted-plane" => {
                 if hosted_plane_bin.is_some() {
                     eprintln!("fos-sh: duplicate --hosted-plane argument");
@@ -190,7 +195,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh mcp serve [--profile <dir>] [--hosted-plane <path>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
+                    "usage: fos-sh [--root-image <path> [--init-root] | --ffsd-sock <path> [--ffsd-client-id <id>] [--ffsd-mount-gen <gen>]] [--nerve-sock <path>] [--prompt] [-c <script>] | fos-sh mcp serve [--profile <dir>] [--hosted-plane <path>] | fos-sh --run01-self-test [--nerve-dir <dir>] | fos-sh --plane-self-test --person <command> [--hosted-plane <path>] | fos-sh --ffsd-self-test [--ffsd <path>]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -236,7 +241,13 @@ fn main() -> ExitCode {
     }
 
     if plane_self_test {
-        return run_plane_self_test(hosted_plane_bin.as_deref());
+        let Some(person) = person else {
+            eprintln!(
+                "fos-sh: --plane-self-test did not run. Some of its commands need the approval of somebody at another terminal, whom --person <command> starts. `python3 scripts/test_hst02_e2e.py --approve` is one"
+            );
+            return ExitCode::from(2);
+        };
+        return run_plane_self_test(hosted_plane_bin.as_deref(), &person);
     }
 
     if ffsd_self_test {
@@ -292,7 +303,11 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        let interactive = force_prompt || io::stdin().is_terminal();
+        let terminal = io::stdin().is_terminal();
+        if !terminal {
+            sh.commands_come_on_stdin();
+        }
+        let interactive = force_prompt || terminal;
         run_repl(&mut sh, interactive)
     }
 }
@@ -311,6 +326,77 @@ fn eval_cmd(sh: &mut ShellState, script: &str) -> Result<(i32, String, String), 
         .eval_script(script)
         .map_err(|e| format!("parse `{script}`: {e}"))?;
     Ok((out.exit_code, out.stdout, out.stderr))
+}
+
+/// A process at another terminal that approves what this one names.
+struct Person {
+    process: ChildGuard,
+    replies: BufReader<std::process::ChildStdout>,
+}
+
+impl Person {
+    /// `command` is given the profile. It reads the names of approvals, and answers
+    /// each with the reply to its vote.
+    fn at(command: &str, profile: &Path) -> Result<Self, String> {
+        let mut process = Command::new("/bin/sh")
+            .args(["-c", &format!("{command} \"$0\"")])
+            .arg(profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("start a person: {e}"))?;
+        let replies = process.stdout.take().ok_or("no replies of a person")?;
+        Ok(Self {
+            process: ChildGuard(process),
+            replies: BufReader::new(replies),
+        })
+    }
+
+    fn approve(&mut self, name: &str) -> Result<(), String> {
+        let asked = self.process.0.stdin.as_mut().ok_or("no person to ask")?;
+        writeln!(asked, "{name}").map_err(|e| format!("ask a person: {e}"))?;
+        let mut reply = String::new();
+        let answered = self.replies.read_line(&mut reply);
+        answered.map_err(|e| format!("the answer of a person: {e}"))?;
+        let given = parse_json(reply.trim()).ok();
+        let given = given.and_then(|reply| reply.get("ok")?.as_bool());
+        if given != Some(true) {
+            return Err(format!("nobody approved {name}: {reply}"));
+        }
+        Ok(())
+    }
+}
+
+/// A shell with a person who can be asked.
+struct Attended {
+    shell: ShellState,
+    person: Person,
+}
+
+impl Attended {
+    /// Run a command. If it needs an approval, run the command that the refusal
+    /// names, let the person approve, and run it again.
+    fn eval(&mut self, script: &str) -> Result<(i32, String, String), String> {
+        let first = eval_cmd(&mut self.shell, script)?;
+        // With --json the refusal is one envelope and names no command.
+        let plain = script.replace(" --json", "");
+        let said = match first.0 {
+            91 if plain != script => eval_cmd(&mut self.shell, &plain)?.2,
+            91 => first.2.clone(),
+            _ => return Ok(first),
+        };
+        let Some(ask) = said.lines().find_map(|line| line.strip_prefix("1. ask: ")) else {
+            return Ok(first);
+        };
+        let (code, _, err) = eval_cmd(&mut self.shell, ask)?;
+        if code != 0 {
+            return Err(format!("`{ask}` failed: {err}"));
+        }
+        let name = ask.split_whitespace().nth(3).unwrap_or_default();
+        self.person.approve(name)?;
+        let approved = format!("{script} --require-approval {name}");
+        eval_cmd(&mut self.shell, &approved)
+    }
 }
 
 fn resolve_hosted_plane_bin(explicit_bin: Option<&Path>) -> Result<PathBuf, String> {
@@ -335,14 +421,16 @@ fn resolve_hosted_plane_bin(explicit_bin: Option<&Path>) -> Result<PathBuf, Stri
 }
 
 /// Direct streaming MCP stdio gateway (`plan §23.5`, `docs/spec/mcp-gateway.md`).
-/// Delegates raw stdin/stdout directly to `hosted-plane mcp-stdio --profile <dir>`
-/// without elevating authority beyond the bound profile's `hosted.observer` channel.
+/// Delegates raw stdin/stdout directly to `hosted-plane mcp-stdio --profile <dir>`.
+/// With `--actor`, the harness has the tools of that agent, whose session this
+/// introduces as every `fos` command does. Without it, the harness can only read
+/// the situation of the workspace.
 fn run_mcp_subcommand(
     rest: &[String],
     mut hosted_plane_bin: Option<PathBuf>,
     mut nerve_sock: Option<PathBuf>,
 ) -> ExitCode {
-    let usage = "usage: fos-sh mcp serve --profile <dir> [--hosted-plane <path>]";
+    let usage = "usage: fos-sh mcp serve --profile <dir> [--actor <name>] [--hosted-plane <path>]";
     let Some((action, tail)) = rest.split_first() else {
         eprintln!("{usage}");
         return ExitCode::from(2);
@@ -357,9 +445,23 @@ fn run_mcp_subcommand(
     }
 
     let mut profile: Option<PathBuf> = None;
+    let mut actor: Option<String> = None;
     let mut j = 0;
     while j < tail.len() {
         match tail[j].as_str() {
+            "--actor" => {
+                if actor.is_some() {
+                    eprintln!("fos mcp serve: duplicate --actor argument");
+                    return ExitCode::from(2);
+                }
+                j += 1;
+                let Some(name) = tail.get(j).filter(|s| !s.is_empty() && !s.starts_with('-'))
+                else {
+                    eprintln!("fos mcp serve: --actor requires the name of the agent");
+                    return ExitCode::from(2);
+                };
+                actor = Some(name.clone());
+            }
             "--profile" => {
                 if profile.is_some() {
                     eprintln!("fos mcp serve: duplicate --profile argument");
@@ -471,7 +573,25 @@ fn run_mcp_subcommand(
         }
     };
 
-    match Command::new(&hosted_bin)
+    let mut gateway = Command::new(&hosted_bin);
+    if let Some(actor) = &actor {
+        let mut client = PlaneClient::new(profile_dir.join("nerve.sock"));
+        match client.secret_for(actor) {
+            // Not an argument, which every user of the machine can read.
+            Ok(secret) => gateway
+                .env("FOS_MCP_PRINCIPAL", actor)
+                .env("FOS_MCP_SESSION", secret),
+            Err(e) => {
+                eprintln!("fos mcp serve: no session for `{actor}`: {e}");
+                let code = match &e {
+                    PlaneError::Remote { class, .. } => exit_for_class(class),
+                    _ => 7,
+                };
+                return ExitCode::from(u8::try_from(code).unwrap_or(7));
+            }
+        };
+    }
+    match gateway
         .args(["mcp-stdio", "--profile"])
         .arg(&profile_dir)
         .stdin(Stdio::inherit())
@@ -493,8 +613,8 @@ fn run_mcp_subcommand(
     }
 }
 
-fn run_plane_self_test(explicit_bin: Option<&Path>) -> ExitCode {
-    match run_plane_self_test_inner(explicit_bin) {
+fn run_plane_self_test(explicit_bin: Option<&Path>, person: &str) -> ExitCode {
+    match run_plane_self_test_inner(explicit_bin, person) {
         Ok(report) => {
             println!("{report}");
             ExitCode::SUCCESS
@@ -506,7 +626,12 @@ fn run_plane_self_test(explicit_bin: Option<&Path>) -> ExitCode {
     }
 }
 
-fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, String> {
+fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Result<String, String> {
+    const PASSPHRASE: &str = "passphrase-of-the-self-test";
+    /// Every command of this test goes through here, so a person can be asked.
+    fn eval_cmd(sh: &mut Attended, script: &str) -> Result<(i32, String, String), String> {
+        sh.eval(script)
+    }
     let hosted_bin = resolve_hosted_plane_bin(explicit_bin)?;
 
     let nanos = SystemTime::now()
@@ -561,6 +686,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             .arg("--workspace")
             .arg(&workspace)
             .args(["--timeout-secs", "600"])
+            .env("FOS_VAULT_PASSPHRASE", PASSPHRASE)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -585,8 +711,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             .and_then(JsonVal::as_str)
             .ok_or_else(|| format!("missing nerve_sock in {ready_line}"))?;
 
-        let mut sh = ShellState::new();
-        sh.set_nerve_socket(PathBuf::from(nerve_sock));
+        let mut shell = ShellState::new();
+        shell.set_nerve_socket(PathBuf::from(nerve_sock));
+        let person = Person::at(person, &profile)?;
+        let mut sh = Attended { shell, person };
 
         // 1. Live situation (human + JSON)
         let (code, out, err) = eval_cmd(&mut sh, "fos situation")?;
@@ -793,7 +921,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
 
         // 11. Negative controls: disconnected shell + confined zone refusal
         let mut disconnected = ShellState::new();
-        let (code, _out, err) = eval_cmd(&mut disconnected, "fos atlas query")?;
+        let (code, _out, err) = crate::eval_cmd(&mut disconnected, "fos atlas query")?;
         if code != 7 || !err.contains("PLANE_UNAVAILABLE") {
             return Err(format!(
                 "T11 disconnected negative failed: code={code} err={err}"
@@ -826,7 +954,9 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         });
         let mut hostile_sh = ShellState::new();
         hostile_sh.set_nerve_socket(hostile_sock);
-        let (code, _out, err) = eval_cmd(&mut hostile_sh, "fos situation")?;
+        let hostile = hostile_sh.eval_script("fos situation");
+        let hostile = hostile.map_err(|e| format!("T12 parse: {e}"))?;
+        let (code, err) = (hostile.exit_code, hostile.stderr);
         let _ = srv.join();
         if code != 7 || !err.contains("MISMATCHED_REQUEST_ID") {
             return Err(format!(
@@ -977,7 +1107,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T16 zone destroy failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, &format!("fos zone check-auth dev {old_tok}"))?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {old_tok} | fos zone check-auth dev"),
+        )?;
         if code != 5 || !out.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T16 revoked authority check failed: code={code} out={out} err={err}"
@@ -1015,8 +1148,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T17 service ping failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) =
-            eval_cmd(&mut sh, &format!("fos service check-auth example {tok_1}"))?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {tok_1} | fos service check-auth example"),
+        )?;
         if code != 0 || !out.contains("AUTHORIZED example") {
             return Err(format!(
                 "T17 service check-auth failed: code={code} out={out} err={err}"
@@ -1048,8 +1183,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T18 service restart failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, _out, err) =
-            eval_cmd(&mut sh, &format!("fos service check-auth example {tok_1}"))?;
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {tok_1} | fos service check-auth example"),
+        )?;
         if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T18 old authority must be revoked after restart: code={code} err={err}"
@@ -1078,8 +1215,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T19 faulted service ping must fail closed: code={code} err={err}"
             ));
         }
-        let (code, _out, err) =
-            eval_cmd(&mut sh, &format!("fos service check-auth example {tok_2}"))?;
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {tok_2} | fos service check-auth example"),
+        )?;
         if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T19 faulted authority must be revoked: code={code} err={err}"
@@ -1114,8 +1253,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         // Give the OS a brief moment to deliver SIGKILL before polling supervisor liveness.
         thread::sleep(std::time::Duration::from_millis(50));
-        let (code, _out, err) =
-            eval_cmd(&mut sh, &format!("fos service check-auth example {tok_3}"))?;
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {tok_3} | fos service check-auth example"),
+        )?;
         if code != 5 || !err.contains("REVOKED_AUTHORITY") {
             return Err(format!(
                 "T20 external crash must auto-revoke tok_3: code={code} err={err}"
@@ -1158,11 +1299,11 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
-        // T22: Canonical approval challenge + negative controls (self-vote, proposer-controlled
-        // reviewer, mutated compensation summary, presence replay) + independent approval!
+        // T22: This process asks for an approval, so it cannot give it, under no name and on
+        // neither socket (`fos-9is0m.1`). scripts/test_fos_plane_e2e.py has the person.
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos approval challenge op-gate-1 service.fault '{\"name\":\"example\"}' rollback-via-restart nonce-gate-1 --actor alice --json",
+            "fos approval challenge op-gate-1 service.fault '{\"name\":\"example\"}' rollback-via-restart nonce-gate-1 --actor operator --json",
         )?;
         let ch1 = parse_json(&out).map_err(|e| format!("T22 parse challenge: {e}"))?;
         let dig_1 = ch1
@@ -1176,96 +1317,55 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T22 approval challenge failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer alice"
-            ),
-        )?;
-        if code != 5 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
-            return Err(format!(
-                "T22 self-vote must fail with DEPENDENT_REVIEWER_REFUSED: code={code} err={err}"
-            ));
-        }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer helper --controller alice"
-            ),
-        )?;
-        if code != 5 || !err.contains("DEPENDENT_REVIEWER_REFUSED") {
-            return Err(format!(
-                "T22 proposer-controlled reviewer must fail: code={code} err={err}"
-            ));
-        }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos approval vote op-gate-1 {dig_1} no-rollback-mutated nonce-gate-1 --reviewer op-bob"
-            ),
-        )?;
-        if code != 4 || !err.contains("CHALLENGE_SUMMARY_MISMATCH") {
-            return Err(format!(
-                "T22 mutated compensation summary must fail: code={code} err={err}"
-            ));
-        }
-        let (code, out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer op-bob --spawner init.supervisor"
-            ),
-        )?;
-        if code != 0 || !out.contains("admitted=1 ready=true") {
-            return Err(format!(
-                "T22 independent reviewer vote failed: code={code} out={out} err={err}"
-            ));
-        }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            &format!(
-                "fos approval vote op-gate-1 {dig_1} rollback-via-restart nonce-gate-1 --reviewer op-carol --spawner init.supervisor"
-            ),
-        )?;
-        if code != 5 || !err.contains("STALE_PRESENCE_REPLAY") {
-            return Err(format!(
-                "T22 replayed presence nonce must fail: code={code} err={err}"
-            ));
-        }
-
-        // The approval is for a fault, so it does not stop the service (`fos-9is0m.2`).
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            "fos service stop example --require-approval op-gate-1",
-        )?;
-        if code != 91 || !err.contains("APPROVAL_EFFECT_MISMATCH") {
-            return Err(format!(
-                "T22 an approval of a fault must not stop the service: code={code} err={err}"
-            ));
+        let mut agent = PlaneClient::new(PathBuf::from(nerve_sock));
+        let mut person = agent
+            .for_a_person()
+            .map_err(|e| format!("T22 a session for a person: {e}"))?;
+        for (own_socket, reviewer, refusal) in [
+            (true, "operator", "WRONG_CHANNEL"),
+            (true, "op-bob", "WRONG_CHANNEL"),
+            (false, "op-bob", "DEPENDENT_REVIEWER_REFUSED"),
+        ] {
+            let client = if own_socket { &mut agent } else { &mut person };
+            let args = JsonVal::obj(vec![
+                ("operation_id", JsonVal::s("op-gate-1")),
+                ("signed_challenge_digest", JsonVal::s(&dig_1)),
+                (
+                    "presented_compensation_summary",
+                    JsonVal::s("rollback-via-restart"),
+                ),
+                ("presence_nonce", JsonVal::s("nonce-gate-1")),
+                ("approved", JsonVal::Bool(true)),
+            ]);
+            let voted = client.call(reviewer, "approval.vote", args);
+            if !matches!(&voted, Err(PlaneError::Remote { code, .. }) if code == refusal) {
+                return Err(format!(
+                    "T22 the vote of {reviewer} must fail with {refusal}: {voted:?}"
+                ));
+            }
         }
         let (code, out, err) = eval_cmd(&mut sh, "fos approval status op-gate-1")?;
         if code != 0
-            || !out.contains("consumed=false ready=true method=service.fault target=example")
+            || !out.contains("consumed=false ready=false method=service.fault target=example")
         {
             return Err(format!(
-                "T22 the refused approval must stay unused: code={code} out={out} err={err}"
+                "T22 nobody approved: code={code} out={out} err={err}"
             ));
         }
 
-        // T23: Approved fault succeeds and consumes `op-gate-1`; re-use on restarted service fails!
-        let (code, out, err) = eval_cmd(
+        // T23: The fault still waits for its approval. One that needs none stops the service.
+        let (code, _out, err) = eval_cmd(
             &mut sh,
             "fos service fault example --require-approval op-gate-1",
         )?;
-        if code != 0 || !out.contains("reaped=true") {
+        if code != 91 || !err.contains("APPROVAL_REQUIRED") {
             return Err(format!(
-                "T23 approved gated fault failed: code={code} out={out} err={err}"
+                "T23 the open request approves nothing: code={code} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, "fos approval status op-gate-1")?;
-        if code != 0 || !out.contains("consumed=true ready=false") {
-            return Err(format!(
-                "T23 approval must be marked consumed: code={code} out={out} err={err}"
-            ));
+        let (code, out, err) = eval_cmd(&mut sh, "fos service fault example")?;
+        if code != 0 || !out.contains("reaped=true") {
+            return Err(format!("T23 fault failed: code={code} out={out} err={err}"));
         }
         let (code, out, err) = eval_cmd(&mut sh, "fos service start example --json")?;
         let st5 = parse_json(&out).map_err(|e| format!("T23 parse start5: {e}"))?;
@@ -1279,48 +1379,37 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T23 restart example failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            "fos service fault example --require-approval op-gate-1",
-        )?;
-        if code != 4 || !err.contains("APPROVAL_ALREADY_CONSUMED") {
-            return Err(format!(
-                "T23 consumed approval replay must fail: code={code} err={err}"
-            ));
-        }
 
         // T24: Secrets custody broker (`SEC.05` / `fos-phl4l`): locked refusal, role separation,
         // wrong passphrase refusal, operator unlock, secret add, write-only list, raw export denial!
         const CANARY_V1: &str = "CANARY_SEC05_LIVE_DO_NOT_LEAK";
         const CANARY_V2: &str = "CANARY_SEC05_ROTATED_V2";
-        let (code, _out, err) = eval_cmd(&mut sh, &format!("fos secret add api-key {CANARY_V1}"))?;
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {CANARY_V1} | fos secret add api-key"),
+        )?;
         if code != 5 || !err.contains("VAULT_LOCKED") {
             return Err(format!(
                 "T24 locked vault must refuse add: code={code} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(&mut sh, "fos secret unlock wrong-passphrase")?;
+        let (code, _out, err) = eval_cmd(&mut sh, "echo wrong-passphrase | fos secret unlock")?;
         if code != 5 || !err.contains("INVALID_OPERATOR_PASSPHRASE") {
             return Err(format!(
                 "T24 wrong passphrase must fail: code={code} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
-            "fos secret unlock frankenos-operator-unlock --role broker",
-        )?;
-        if code != 5 || !err.contains("OPERATOR_ROLE_REQUIRED") {
-            return Err(format!(
-                "T24 broker role unlock must fail: code={code} err={err}"
-            ));
-        }
-        let (code, out, err) = eval_cmd(&mut sh, "fos secret unlock frankenos-operator-unlock")?;
+        let (code, out, err) =
+            eval_cmd(&mut sh, &format!("echo {PASSPHRASE} | fos secret unlock"))?;
         if code != 0 || !out.contains("vault unlocked") {
             return Err(format!(
                 "T24 operator unlock failed: code={code} out={out} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, &format!("fos secret add api-key {CANARY_V1}"))?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {CANARY_V1} | fos secret add api-key"),
+        )?;
         if code != 0
             || !out.contains("secret stored id=api-key version=1")
             || out.contains(CANARY_V1)
@@ -1345,10 +1434,20 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
-        // T25: Operation- and session-bound broker signing + wrong destination/session refusal!
+        // T25: Operation- and session-bound broker signing. A reference is for the session that its
+        // client has, so the client has to make a request first (`fos-zckc7.19`).
+        let (code, _out, err) = eval_cmd(
+            &mut sh,
+            "fos secret sign ref-1 agent-a https://api.example digest-abc",
+        )?;
+        if code == 0 || !err.contains("UNKNOWN_CREDENTIAL_REF") {
+            return Err(format!(
+                "T25 nobody issued this reference: code={code} err={err}"
+            ));
+        }
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos secret issue-ref ref-1 agent-a api-key https://api.example sess-1 --uses 5",
+            "fos secret issue-ref ref-1 agent-a api-key https://api.example --uses 5",
         )?;
         if code != 0 || !out.contains("credential-ref issued ref=ref-1") {
             return Err(format!(
@@ -1357,7 +1456,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) = eval_cmd(
             &mut sh,
-            "fos secret sign ref-1 agent-a https://evil.example sess-1 digest-abc",
+            "fos secret sign ref-1 agent-a https://evil.example digest-abc",
         )?;
         if code != 5 || !err.contains("DESTINATION_NOT_AUTHORIZED") {
             return Err(format!(
@@ -1366,16 +1465,16 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) = eval_cmd(
             &mut sh,
-            "fos secret sign ref-1 agent-a https://api.example sess-wrong digest-abc",
+            "fos secret sign ref-1 agent-b https://api.example digest-abc",
         )?;
-        if code != 5 || !err.contains("SESSION_BINDING_MISMATCH") {
+        if code == 0 || !err.contains("UNKNOWN_CREDENTIAL_REF") {
             return Err(format!(
-                "T25 wrong session must fail: code={code} err={err}"
+                "T25 the reference of another agent must fail: code={code} err={err}"
             ));
         }
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc --json",
+            "fos secret sign ref-1 agent-a https://api.example digest-abc --json",
         )?;
         let sgn1 = parse_json(&out).map_err(|e| format!("T25 parse sign1: {e}"))?;
         let sig_v1 = sgn1
@@ -1396,8 +1495,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
 
         // T26: Live secret rotation WITHOUT restarting service `example` + live revocation!
-        let (code, out, err) =
-            eval_cmd(&mut sh, &format!("fos secret rotate api-key {CANARY_V2}"))?;
+        let (code, out, err) = eval_cmd(
+            &mut sh,
+            &format!("echo {CANARY_V2} | fos secret rotate api-key"),
+        )?;
         if code != 0
             || !out.contains("secret rotated id=api-key version=2")
             || out.contains(CANARY_V2)
@@ -1414,7 +1515,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, out, err) = eval_cmd(
             &mut sh,
-            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc --json",
+            "fos secret sign ref-1 agent-a https://api.example digest-abc --json",
         )?;
         let sgn2 = parse_json(&out).map_err(|e| format!("T26 parse sign2: {e}"))?;
         let sig_v2 = sgn2
@@ -1446,7 +1547,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) = eval_cmd(
             &mut sh,
-            "fos secret sign ref-1 agent-a https://api.example sess-1 digest-abc",
+            "fos secret sign ref-1 agent-a https://api.example digest-abc",
         )?;
         if code != 5 || !err.contains("SECRET_REVOKED") {
             return Err(format!(
@@ -1461,7 +1562,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let main_wlog = fs::read_to_string(profile.join("witness.log")).unwrap_or_default();
         let sec_wlog = fs::read_to_string(profile.join("secrets-witness.log")).unwrap_or_default();
-        for needle in [CANARY_V1, CANARY_V2, "frankenos-operator-unlock"] {
+        for needle in [CANARY_V1, CANARY_V2, PASSPHRASE] {
             if atlas_raw.contains(needle) || main_wlog.contains(needle) || sec_wlog.contains(needle)
             {
                 return Err(format!(
@@ -1684,7 +1785,8 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ));
         }
 
-        // T34: Live truthful host confinement probe (`HST.03` / `fos-9is0m`) + feature-hide control!
+        // T34: Live truthful host confinement probe (`HST.03` / `fos-9is0m`). What it says
+        // about a host without a feature is checked in tests/hst03.rs of the plane.
         let (code, conf_raw, err) = eval_cmd(&mut sh, "fos confinement --json")?;
         let conf_j = parse_json(&conf_raw).map_err(|e| format!("T34 parse confinement: {e}"))?;
         let conf_d = conf_j.get("data").unwrap_or(&JsonVal::Null);
@@ -1699,20 +1801,6 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         if code != 0 || conf_kf || conf_lvl.is_empty() || conf_lvl == "KERNEL_ENFORCED" {
             return Err(format!(
                 "T34 confinement probe must be truthful Hosted: code={code} out={conf_raw} err={err}"
-            ));
-        }
-        let (code, conf_hide_raw, err) =
-            eval_cmd(&mut sh, "fos confinement --hide network --json")?;
-        let conf_hj =
-            parse_json(&conf_hide_raw).map_err(|e| format!("T34 parse hidden confinement: {e}"))?;
-        let hidden_lvl = conf_hj
-            .get("data")
-            .and_then(|d| d.get("achieved_level"))
-            .and_then(JsonVal::as_str)
-            .unwrap_or("");
-        if code != 0 || hidden_lvl == "BROKERED_EFFECTS" || hidden_lvl == "KERNEL_ENFORCED" {
-            return Err(format!(
-                "T34 hidden network feature must downgrade confinement: code={code} out={conf_hide_raw} err={err}"
             ));
         }
 
@@ -1825,21 +1913,8 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T36 unauthorized sink must refute: code={code} out={uc_bad_sink} err={err}"
             ));
         }
-        let (code, uc_omit, err) = eval_cmd(
-            &mut sh,
-            "fos audit use-cert agent-audit --allow-sink https://api.allowed.example --allow-sink https://cdn.allowed.example --tamper-omit-one --json",
-        )?;
-        if code != 0
-            || !uc_omit.contains("\"verdict\":\"Refuted\"")
-            || !uc_omit.contains("incomplete_scope")
-        {
-            return Err(format!(
-                "T36 omitted receipt completeness check failed: code={code} out={uc_omit} err={err}"
-            ));
-        }
-
-        // T37: Live Non-Use Certificate (`SEC.11`) + truncation/retired-handle withheld controls
-        // + delegated subtree-touch refutation!
+        // T37: Live Non-Use Certificate (`SEC.11`) + delegated subtree-touch refutation. Its
+        // verifier meets cut histories and lost handles in the tests of hosted-plane.
         let (code, nu_ok_raw, err) = eval_cmd(
             &mut sh,
             "fos audit non-use-cert agent-audit /workspace/other --json",
@@ -1862,30 +1937,6 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         {
             return Err(format!(
                 "T37 a place that no record covers must withhold: code={code} out={nu_place} err={err}"
-            ));
-        }
-        let (code, nu_trunc, err) = eval_cmd(
-            &mut sh,
-            "fos audit non-use-cert agent-audit /vault/secrets --tamper-truncate-start 99 --json",
-        )?;
-        if code != 0
-            || !nu_trunc.contains("\"verdict\":\"Withheld\"")
-            || !nu_trunc.contains("truncated_history")
-        {
-            return Err(format!(
-                "T37 truncated history must withhold: code={code} out={nu_trunc} err={err}"
-            ));
-        }
-        let (code, nu_ret, err) = eval_cmd(
-            &mut sh,
-            "fos audit non-use-cert agent-audit /vault/secrets --tamper-omit-retired --json",
-        )?;
-        if code != 0
-            || !nu_ret.contains("\"verdict\":\"Withheld\"")
-            || !nu_ret.contains("missing_retired_handle:h-del-1")
-        {
-            return Err(format!(
-                "T37 omitted retired handle must withhold: code={code} out={nu_ret} err={err}"
             ));
         }
         let (code, _, err) = eval_cmd(
@@ -2000,6 +2051,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
             ),
         )?;
         if code != 2
+            || (out.clone() + &err).contains("core-vault-key-v1")
             || out.contains(core_canary)
             || err.contains(core_canary)
             || profile.join("crash_partition.sealed").exists()
@@ -2008,11 +2060,11 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, seal_raw, err) = eval_cmd(
             &mut sh,
-            &format!("fos crash seal-core {auto_crash_id} core-vault-key-v1 --json"),
+            &format!("echo core-vault-key-v1 | fos crash seal-core {auto_crash_id} --json"),
         )?;
         if code != 0
             || !seal_raw.contains("\"plaintext_absent_in_blob\":true")
-            || !seal_raw.contains("\"external_egress_bytes\":0")
+            || !seal_raw.contains("\"external_egress_bytes\":\"0\"")
             || seal_raw.contains(core_canary)
             || seal_raw.contains(&worker_private)
             || seal_raw.contains("boot_slot")
@@ -2063,7 +2115,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T40 locked vault must refuse open: code={code} err={err}"
             ));
         }
-        let (code, _, err) = eval_cmd(&mut sh, "fos crash unlock-vault bad-vault-key")?;
+        let (code, _, err) = eval_cmd(&mut sh, "echo bad-vault-key | fos crash unlock-vault")?;
         if code != 0 {
             return Err(format!("T40 unlock bad key command failed: {err}"));
         }
@@ -2076,7 +2128,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T40 wrong seal key must fail MAC check: code={code} err={err}"
             ));
         }
-        let (code, _, err) = eval_cmd(&mut sh, "fos crash unlock-vault core-vault-key-v1")?;
+        let (code, _, err) = eval_cmd(&mut sh, "echo core-vault-key-v1 | fos crash unlock-vault")?;
         if code != 0 {
             return Err(format!("T40 unlock valid vault key failed: {err}"));
         }
@@ -2091,7 +2143,9 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, _out, err) = eval_cmd(
             &mut sh,
-            &format!("fos crash open-harvest {auto_crash_id} --clearance operator --key wrong-key"),
+            &format!(
+                "echo wrong-key | fos crash open-harvest {auto_crash_id} --clearance operator --key"
+            ),
         )?;
         if code != 5 || !err.contains("WRONG_VAULT_KEY") {
             return Err(format!(
@@ -2101,7 +2155,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, core_op_raw, err) = eval_cmd(
             &mut sh,
             &format!(
-                "fos crash open-harvest {auto_crash_id} --clearance operator --key core-vault-key-v1 --json"
+                "echo core-vault-key-v1 | fos crash open-harvest {auto_crash_id} --clearance operator --key --json"
             ),
         )?;
         if code != 0
@@ -2120,7 +2174,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, core_priv_raw, err) = eval_cmd(
             &mut sh,
             &format!(
-                "fos crash open-harvest {auto_crash_id} --clearance private_secret --key core-vault-key-v1 --json"
+                "echo core-vault-key-v1 | fos crash open-harvest {auto_crash_id} --clearance private_secret --key --json"
             ),
         )?;
         if code != 0
@@ -2337,16 +2391,16 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T44 remote password must fail: code={code} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(&mut sh, "fos identity grant-approval k-login")?;
+        let (code, _out, err) = eval_cmd(&mut sh, "fos identity may-approve k-login")?;
         if code != 5 || !err.contains("SELF_APPROVAL_FORBIDDEN") {
             return Err(format!(
                 "T44 self-approval with login key must fail: code={code} err={err}"
             ));
         }
-        let (code, out, err) = eval_cmd(&mut sh, "fos identity grant-approval k-approve")?;
-        if code != 0 || !out.contains("identity approval granted key=k-approve") {
+        let (code, out, err) = eval_cmd(&mut sh, "fos identity may-approve k-approve")?;
+        if code != 0 || !out.contains("key k-approve may approve") {
             return Err(format!(
-                "T44 distinct approval key grant failed: code={code} out={out} err={err}"
+                "T44 a distinct approval key may approve: code={code} out={out} err={err}"
             ));
         }
 
@@ -2378,7 +2432,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, rev2_raw, err) = eval_cmd(&mut sh, "fos identity revoke k-agent-2 --json")?;
         if code != 0
             || !rev2_raw.contains("\"stale_atlas_still_active\":true")
-            || !rev2_raw.contains("\"auth_epoch\":2")
+            || !rev2_raw.contains("\"auth_epoch\":\"2\"")
         {
             return Err(format!(
                 "T45 revoke k-agent-2 failed: code={code} out={rev2_raw} err={err}"
@@ -2396,7 +2450,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, rev1_raw, err) = eval_cmd(&mut sh, "fos identity revoke k-login --json")?;
         if code != 0
             || !rev1_raw.contains("\"stale_atlas_still_active\":true")
-            || !rev1_raw.contains("\"auth_epoch\":3")
+            || !rev1_raw.contains("\"auth_epoch\":\"3\"")
         {
             return Err(format!(
                 "T45 revoke k-login failed: code={code} out={rev1_raw} err={err}"
@@ -2434,7 +2488,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         )?;
         if code != 0
             || !recov_raw.contains("\"principal_id\":\"human/recovery-console\"")
-            || !recov_raw.contains("\"auth_epoch\":3")
+            || !recov_raw.contains("\"auth_epoch\":\"3\"")
         {
             return Err(format!(
                 "T46 valid local-console recovery auth failed: code={code} out={recov_raw} err={err}"
@@ -2445,7 +2499,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, asof1_raw, err) = eval_cmd(&mut sh, "fos anchor as-of 1 --json")?;
         if code != 0
             || !asof1_raw.contains("\"outcome\":\"Verified\"")
-            || !asof1_raw.contains("\"cut_seq\":1")
+            || !asof1_raw.contains("\"cut_seq\":\"1\"")
         {
             return Err(format!(
                 "T47 as-of cut 1 failed: code={code} out={asof1_raw} err={err}"
@@ -2491,17 +2545,21 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T47 verify anchor failed: code={code} out={ver_raw} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
+        // No client can ask the plane to spoil its own evidence, or claim a role in the vault.
+        for refused in [
             "fos anchor verify anc-1 --tamper-cut-hash blake3:0000000000000000",
-        )?;
-        if code != 14 || !err.contains("CHAIN_TAMPERED") {
-            return Err(format!(
-                "T47 divergent chain anchor must fail closed: code={code} err={err}"
-            ));
+            "fos anchor export-verify --tamper",
+            "fos audit use-cert agent-audit --tamper-omit-one",
+            "fos audit non-use-cert agent-audit /vault/secrets --tamper-omit-retired",
+            "echo some-passphrase | fos secret unlock --role operator",
+        ] {
+            let (code, _out, err) = eval_cmd(&mut sh, refused)?;
+            if code != 2 {
+                return Err(format!("T47 `{refused}` must be refused: {code} {err}"));
+            }
         }
 
-        // T48: Deterministic Checkpoint Export Closure + Tamper Refusal + Fresh Restore Drill (`STA.11` / `fos-c2qsh`)!
+        // T48: Deterministic Checkpoint Export Closure + Fresh Restore Drill (`STA.11` / `fos-c2qsh`)!
         let (code, exp_raw, err) = eval_cmd(&mut sh, "fos anchor export-verify --json")?;
         if code != 0
             || !exp_raw.contains("\"deterministic_bytes\":true")
@@ -2512,13 +2570,6 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 "T48 deterministic export + fresh restore drill failed: code={code} out={exp_raw} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(&mut sh, "fos anchor export-verify --tamper")?;
-        if code != 14 || (!err.contains("CHAIN_TAMPERED") && !err.contains("EXPORT_TAMPERED")) {
-            return Err(format!(
-                "T48 tampered export bundle must fail closed: code={code} err={err}"
-            ));
-        }
-
         // T49: Conserved External Exposure Ledger (`AGT.08` / `fos-isw9w`): reserve-protection,
         // unknown-usage cancel conservative charge, refund on known usage, anti-double-release!
         let (code, _out, err) = eval_cmd(&mut sh, "fos exposure reserve exp-over 900")?;
@@ -2541,8 +2592,8 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         }
         let (code, rec1_raw, err) = eval_cmd(&mut sh, "fos exposure reconcile exp-1 --json")?;
         if code != 0
-            || !rec1_raw.contains("\"actual_spent\":200")
-            || !rec1_raw.contains("\"refunded\":0")
+            || !rec1_raw.contains("\"actual_spent\":\"200\"")
+            || !rec1_raw.contains("\"refunded\":\"0\"")
             || !rec1_raw.contains("\"conserved\":true")
         {
             return Err(format!(
@@ -2562,10 +2613,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         let (code, rec2_raw, err) =
             eval_cmd(&mut sh, "fos exposure reconcile exp-2 --actual 35 --json")?;
         if code != 0
-            || !rec2_raw.contains("\"actual_spent\":35")
-            || !rec2_raw.contains("\"refunded\":65")
-            || !rec2_raw.contains("\"available\":615")
-            || !rec2_raw.contains("\"spent\":235")
+            || !rec2_raw.contains("\"actual_spent\":\"35\"")
+            || !rec2_raw.contains("\"refunded\":\"65\"")
+            || !rec2_raw.contains("\"available\":\"615\"")
+            || !rec2_raw.contains("\"spent\":\"235\"")
             || !rec2_raw.contains("\"conserved\":true")
         {
             return Err(format!(
@@ -2655,38 +2706,78 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
         ]
         .join("\n")
             + "\n";
-        let mut mcp_child = Command::new(&self_exe)
-            .args(["mcp", "serve", "--profile"])
-            .arg(&profile)
-            .arg("--hosted-plane")
-            .arg(&hosted_bin)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("T53 spawn fos-sh mcp serve: {e}"))?;
-        if let Some(mut child_in) = mcp_child.stdin.take() {
-            child_in
-                .write_all(mcp_wire.as_bytes())
-                .map_err(|e| format!("T53 write mcp stdin: {e}"))?;
+        let served = |actor: &[&str], wire: &str| -> Result<Vec<JsonVal>, String> {
+            let mut mcp_child = Command::new(&self_exe)
+                .args(["mcp", "serve"])
+                .args(actor)
+                .arg("--profile")
+                .arg(&profile)
+                .arg("--hosted-plane")
+                .arg(&hosted_bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("T53 spawn fos-sh mcp serve: {e}"))?;
+            if let Some(mut child_in) = mcp_child.stdin.take() {
+                child_in
+                    .write_all(wire.as_bytes())
+                    .map_err(|e| format!("T53 write mcp stdin: {e}"))?;
+            }
+            let mcp_out = mcp_child
+                .wait_with_output()
+                .map_err(|e| format!("T53 wait fos-sh mcp serve: {e}"))?;
+            if !mcp_out.status.success() {
+                return Err(format!(
+                    "T53 fos-sh mcp serve failed: status={:?} stderr={}",
+                    mcp_out.status.code(),
+                    String::from_utf8_lossy(&mcp_out.stderr)
+                ));
+            }
+            String::from_utf8_lossy(&mcp_out.stdout)
+                .lines()
+                .map(parse_json)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("T53 parse mcp stdout: {e}"))
+        };
+        // The same harness with the name of an agent has the tools of that agent
+        // (`fos-zckc7.6`). A vote is not among them, by any name.
+        let agent_wire = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"fos-sh-self-test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fos_catalogue_invoke","arguments":{"name":"fos_depot_publish","arguments":{"root_name":"mcp-self-test","content":"x"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fos_approval_vote","arguments":{"operation_id":"none","vote":"approve"}}}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let agent_lines = served(&["--actor", "mcp-self-test"], &agent_wire)?;
+        let result = |at: usize| agent_lines.get(at).and_then(|line| line.get("result"));
+        let failed = |at: usize| result(at)?.get("isError").and_then(JsonVal::as_bool);
+        let tools = result(1).and_then(|r| r.get("tools"));
+        let tools = tools.and_then(JsonVal::as_array).unwrap_or(&[]);
+        let listed = |name: &str| {
+            let mut names = tools.iter().filter_map(|tool| tool.get("name")?.as_str());
+            names.any(|listed| listed == name)
+        };
+        let voted = result(3).and_then(|r| r.get("structuredContent")?.get("error")?.get("code"));
+        if agent_lines.len() != 4
+            || ![
+                "fos_workspace_edit",
+                "fos_mail_send",
+                "fos_catalogue_search",
+            ]
+            .iter()
+            .all(|name| listed(name))
+            || listed("fos_approval_vote")
+            || failed(2) != Some(false)
+            || voted.and_then(JsonVal::as_str) != Some("WRONG_CHANNEL")
+        {
+            return Err(format!("T53 the channel of an agent: {agent_lines:?}"));
         }
-        let mcp_out = mcp_child
-            .wait_with_output()
-            .map_err(|e| format!("T53 wait fos-sh mcp serve: {e}"))?;
-        if !mcp_out.status.success() {
-            return Err(format!(
-                "T53 fos-sh mcp serve failed: status={:?} stderr={}",
-                mcp_out.status.code(),
-                String::from_utf8_lossy(&mcp_out.stderr)
-            ));
-        }
-        let mcp_lines: Vec<JsonVal> = String::from_utf8_lossy(&mcp_out.stdout)
-            .lines()
-            .map(parse_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("T53 parse mcp stdout: {e}"))?;
+        let mcp_lines = served(&[], &mcp_wire)?;
         if mcp_lines.len() != 7
-            || mcp_lines[0].get("id").and_then(JsonVal::as_i64) != Some(1)
+            || mcp_lines[0].get("id") != Some(&JsonVal::Int(1))
             || mcp_lines[1]
                 .get("result")
                 .and_then(|r| r.get("tools"))
@@ -2715,7 +2806,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Stri
                 .and_then(|e| e.get("code"))
                 .and_then(JsonVal::as_i64)
                 != Some(-32600)
-            || mcp_lines[6].get("id").and_then(JsonVal::as_i64) != Some(5)
+            || mcp_lines[6].get("id") != Some(&JsonVal::Int(5))
             || mcp_lines[6].get("result").is_none()
         {
             return Err(format!(
@@ -3061,7 +3152,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         let (rc, out, err) = eval_cmd(
             &mut sh,
             &format!(
-                "fos service restart example && fos service check-auth example {svc_token_before}"
+                "fos service restart example && echo {svc_token_before} | fos service check-auth example"
             ),
         )?;
         if rc == 0 || !out.contains("REVOKED_AUTHORITY") {
@@ -3400,7 +3491,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
     let (rc, out, err) = eval_cmd(
         &mut sh2,
         &format!(
-            "cat /home/agent/test.txt && cat /home/agent/peer.txt && fos service check-auth example {svc_token_after} && fos zone exec dev -- cat /etc/os-release && fos fsck"
+            "cat /home/agent/test.txt && cat /home/agent/peer.txt && echo {svc_token_after} | fos service check-auth example && fos zone exec dev -- cat /etc/os-release && fos fsck"
         ),
     )?;
     if rc != 0
@@ -3415,7 +3506,7 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
     }
     let (rc_old_tok, out_old_tok, _) = eval_cmd(
         &mut sh2,
-        &format!("fos service check-auth example {svc_token_before}"),
+        &format!("echo {svc_token_before} | fos service check-auth example"),
     )?;
     if rc_old_tok == 0 || !out_old_tok.contains("REVOKED_AUTHORITY") {
         return Err("T11 revoked service token resurrected after reboot".into());

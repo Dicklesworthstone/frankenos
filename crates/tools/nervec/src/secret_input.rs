@@ -1,0 +1,56 @@
+//! Secrets that a person or a program gives to a command (`fos-zckc7.21`).
+//!
+//! A secret is never a word of a command. Every process of the computer can read those
+//! words, a shell keeps them in its history and an agent in the log of its session.
+
+use std::io::{self, IsTerminal, Read};
+
+/// No secret is longer.
+pub const MOST_BYTES: usize = 64 * 1024;
+
+/// What to say to somebody who gave a secret as a word. It does not repeat the word.
+pub fn not_a_word(command: &str) -> String {
+    format!(
+        "a secret cannot be a word of a command, because every process can read those. Give it on standard input: {command} < file"
+    )
+}
+
+/// The secret on the standard input of this process. Nobody is asked at a terminal.
+pub fn from_stdin() -> io::Result<String> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        let why = "a secret has to come on standard input, and that is a terminal";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    let mut given = Vec::new();
+    let most = MOST_BYTES as u64 + 1;
+    stdin.lock().take(most).read_to_end(&mut given)?;
+    one_line(given)
+}
+
+/// A secret without the line end that an editor adds. The refusal of another text says only
+/// what is wrong with it.
+pub fn one_line(given: Vec<u8>) -> io::Result<String> {
+    let no = |why: &str| {
+        let why = format!("a secret is one line of text, and this one {why}");
+        Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+    };
+    if given.len() > MOST_BYTES {
+        return no("has more than 64 KiB");
+    }
+    let Ok(mut text) = String::from_utf8(given) else {
+        return no("is not UTF-8");
+    };
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    match text.as_str() {
+        "" => no("is empty"),
+        line if line.contains(['\n', '\r']) => no("has a line break"),
+        line if line.contains(char::is_control) => no("has a control character"),
+        _ => Ok(text),
+    }
+}

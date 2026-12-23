@@ -25,6 +25,17 @@ pub const MAX_FFSD_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const FFSD_IO_TIMEOUT: Duration = Duration::from_secs(30);
 static NEXT_FFSD_OP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// What changes something in the service without an id by which it knows a
+/// repetition. A poll takes the events out of their queue.
+const CHANGES_WITHOUT_ID: [&str; 6] = [
+    "cancel_client",
+    "lease_release",
+    "shutdown",
+    "watch_close",
+    "watch_poll",
+    "watch_register",
+];
+
 /// Live Unix-socket handle bound to one `ffsd serve` instance and pinned `mount_gen`.
 #[derive(Clone, Debug)]
 pub struct FfsdClient {
@@ -139,7 +150,7 @@ impl FfsdClient {
                 JsonVal::Int(i64::try_from(g).map_err(|_| "mount_gen overflow".to_string())?),
             ));
         }
-        let reply = send_frame(&sock_path, &JsonVal::obj(fields))?;
+        let reply = send_frame(&sock_path, &JsonVal::obj(fields)).map_err(Failure::why)?;
         let got_op = reply
             .get("op")
             .and_then(JsonVal::as_str)
@@ -228,7 +239,28 @@ impl FfsdClient {
     }
 
     fn call_checked(&self, expected_op: &str, payload: &JsonVal) -> Result<JsonVal, String> {
-        let reply = send_frame(&self.sock_path, payload)?;
+        let mut sent = send_frame(&self.sock_path, payload);
+        let lost = matches!(sent, Err(Failure::NoAnswer(_)));
+        let mut unknown = lost && CHANGES_WITHOUT_ID.contains(&expected_op);
+        if lost && payload.get("op_id").is_some() {
+            // The service keeps the answer to each operation id as long as its mount
+            // lives, so the same frame again cannot act twice.
+            sent = send_frame(&self.sock_path, payload);
+            unknown = match &sent {
+                // These two come before the service looks at the id.
+                Err(Failure::Refused(why)) => {
+                    why.starts_with("STALE_MOUNT_GEN") || why.starts_with("ACTIVATION_CANCELLED")
+                }
+                Err(_) => true,
+                Ok(_) => false,
+            };
+        }
+        let reply = sent.map_err(|failure| match failure.why() {
+            why if unknown => format!(
+                "OUTCOME_UNKNOWN: `{expected_op}` may have happened, look before you repeat it: {why}"
+            ),
+            why => why,
+        })?;
         let got_op = reply
             .get("op")
             .and_then(JsonVal::as_str)
@@ -785,34 +817,57 @@ impl Ext4Backend {
     }
 }
 
-fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, String> {
+/// Why a frame has no good answer. Each text starts with its code.
+enum Failure {
+    /// The service did not get the frame.
+    NotSent(String),
+    /// The service got the frame, or a part of it, and no whole answer came back.
+    NoAnswer(String),
+    Refused(String),
+}
+
+impl Failure {
+    fn why(self) -> String {
+        match self {
+            Self::NotSent(why) | Self::NoAnswer(why) | Self::Refused(why) => why,
+        }
+    }
+}
+
+fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, Failure> {
     let encoded = payload.to_json_string();
     if encoded.len() + 1 > MAX_FFSD_FRAME_BYTES {
-        return Err("FRAME_TOO_LARGE: request exceeds 16 MiB ffsd limit".into());
+        let why = "FRAME_TOO_LARGE: request exceeds 16 MiB ffsd limit";
+        return Err(Failure::NotSent(why.into()));
     }
-    let mut stream = UnixStream::connect(sock_path)
-        .map_err(|e| format!("FFSD_UNAVAILABLE: connect {}: {e}", sock_path.display()))?;
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        let why = format!("FFSD_UNAVAILABLE: connect {}: {e}", sock_path.display());
+        Failure::NotSent(why)
+    })?;
     let _ = stream.set_read_timeout(Some(FFSD_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(FFSD_IO_TIMEOUT));
     stream
         .write_all(encoded.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
         .and_then(|()| stream.flush())
-        .map_err(|e| format!("FFSD_IO_ERROR: write failed: {e}"))?;
+        .map_err(|e| Failure::NoAnswer(format!("FFSD_IO_ERROR: write failed: {e}")))?;
 
     let mut reader = BufReader::new(stream.take((MAX_FFSD_FRAME_BYTES as u64) + 1));
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
-        .map_err(|e| format!("FFSD_IO_ERROR: read failed: {e}"))?;
+        .map_err(|e| Failure::NoAnswer(format!("FFSD_IO_ERROR: read failed: {e}")))?;
     if n > MAX_FFSD_FRAME_BYTES {
-        return Err("FRAME_TOO_LARGE: ffsd reply exceeded 16 MiB limit".into());
+        let why = "FRAME_TOO_LARGE: ffsd reply exceeded 16 MiB limit";
+        return Err(Failure::NoAnswer(why.into()));
     }
     if n == 0 || !line.ends_with('\n') {
-        return Err("FFSD_IO_ERROR: server closed connection without complete reply".into());
+        let why = "FFSD_IO_ERROR: server closed connection without complete reply";
+        return Err(Failure::NoAnswer(why.into()));
     }
-    let parsed = parse_json(line.trim())
-        .map_err(|e| format!("PROTOCOL_ERROR: malformed ffsd JSON reply: {e}"))?;
+    let parsed = parse_json(line.trim()).map_err(|e| {
+        Failure::NoAnswer(format!("PROTOCOL_ERROR: malformed ffsd JSON reply: {e}"))
+    })?;
     match parsed.get("ok").and_then(JsonVal::as_bool) {
         Some(true) => Ok(parsed),
         Some(false) => {
@@ -825,9 +880,12 @@ fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, String> {
                 .or_else(|| parsed.get("error"))
                 .and_then(JsonVal::as_str)
                 .unwrap_or("ffsd operation refused");
-            Err(format!("{code}: {msg}"))
+            Err(Failure::Refused(format!("{code}: {msg}")))
         }
-        None => Err("PROTOCOL_ERROR: ffsd reply missing boolean `ok` field".into()),
+        None => {
+            let why = "PROTOCOL_ERROR: ffsd reply missing boolean `ok` field";
+            Err(Failure::NoAnswer(why.into()))
+        }
     }
 }
 
@@ -880,5 +938,115 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(format!("PROTOCOL_ERROR: invalid hex byte 0x{b:02x}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::ffsd_exit;
+    use std::io::ErrorKind::WouldBlock;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+    use std::time::Instant;
+
+    /// The next connection. A client that does not come is a failure, not a wait.
+    fn next(service: &UnixListener) -> UnixStream {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match service.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == WouldBlock && Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("no frame came: {e}"),
+            }
+        }
+    }
+
+    /// What a call returns, and the frames that reached a service which gives each
+    /// connection the next of `answers`. An empty answer is a lost one.
+    fn against<T: Send>(
+        name: &str,
+        answers: &[&str],
+        call: impl FnOnce(&FfsdClient) -> Result<T, String> + Send,
+    ) -> (Result<T, String>, Vec<String>) {
+        // The path of a socket must be short.
+        let sock = PathBuf::from(format!("/tmp/ff-{}-{name}", std::process::id()));
+        let service = UnixListener::bind(&sock).unwrap();
+        service.set_nonblocking(true).unwrap();
+        let client = FfsdClient {
+            sock_path: sock.clone(),
+            client_id: "alice".into(),
+            mount_gen: 7,
+            op_seq: Arc::new(AtomicU64::new(1)),
+        };
+        let mut frames = Vec::new();
+        let returned = thread::scope(|scope| {
+            let called = scope.spawn(|| call(&client));
+            for answer in answers {
+                let mut stream = next(&service);
+                let mut frame = String::new();
+                BufReader::new(&stream).read_line(&mut frame).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+                frames.push(frame);
+            }
+            called.join().unwrap()
+        });
+        assert!(service.accept().is_err(), "{name}: one frame too many");
+        std::fs::remove_file(sock).unwrap();
+        (returned, frames)
+    }
+
+    #[test]
+    fn fos_zckc7_6_a_change_without_an_answer_is_asked_for_by_its_id() {
+        const LOST: &str = "";
+        const DONE: &str = "{\"ok\":true,\"op\":\"append\",\"mount_gen\":7,\"ino\":12}\n";
+        const FULL: &str = "{\"ok\":false,\"code\":\"FS_ERROR\",\"message\":\"no space\"}\n";
+        const REMOUNTED: &str = "{\"ok\":false,\"code\":\"STALE_MOUNT_GEN\",\"message\":\"8\"}\n";
+        const ENDED: &str = "{\"ok\":false,\"code\":\"ACTIVATION_CANCELLED\",\"message\":\"\"}\n";
+        let append = |client: &FfsdClient| client.append_file("/log", b"line");
+
+        // A lost answer and one that was cut short.
+        for (name, first) in [("lost", LOST), ("cut", &DONE[..20])] {
+            let (done, frames) = against(name, &[first, DONE], append);
+            assert_eq!(done, Ok(12));
+            assert_eq!(frames[0], frames[1]);
+            assert!(frames[0].contains("\"op_id\""), "{frames:?}");
+        }
+        let (refused, _) = against("refused", &[LOST, FULL], append);
+        assert_eq!(ffsd_exit(&refused.unwrap_err()), 9);
+
+        for (name, second) in [("gone", LOST), ("remounted", REMOUNTED), ("ended", ENDED)] {
+            let (unknown, _) = against(name, &[LOST, second], append);
+            let unknown = unknown.unwrap_err();
+            assert!(
+                unknown.starts_with("OUTCOME_UNKNOWN: `append`"),
+                "{unknown}"
+            );
+            assert_eq!(ffsd_exit(&unknown), 11);
+        }
+
+        // These have no id, and a read changes nothing.
+        type Call = fn(&FfsdClient) -> Result<(), String>;
+        let calls: [(&str, Call); 6] = [
+            ("release", |client| client.lease_release(3)),
+            ("cancel", |client| client.cancel_client("bob")),
+            ("register", |client| {
+                client.watch_register("/", true, None).map(drop)
+            }),
+            ("poll", |client| client.watch_poll(1, None).map(drop)),
+            ("close", |client| client.watch_close(1)),
+            ("stop", |client| client.shutdown()),
+        ];
+        for (name, call) in calls {
+            let (lost, _) = against(name, &[LOST], call);
+            assert_eq!(ffsd_exit(&lost.unwrap_err()), 11, "{name}");
+        }
+        let (read, _) = against("read", &[LOST], |client| client.read_file("/log"));
+        assert_eq!(ffsd_exit(&read.unwrap_err()), 7);
     }
 }

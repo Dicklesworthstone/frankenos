@@ -55,6 +55,8 @@ pub enum TypeExpr {
     List(Box<TypeExpr>),
     Epistemic(Box<TypeExpr>),
     Untrusted(Box<TypeExpr>),
+    /// Named values, all of one type.
+    Map(Box<TypeExpr>),
 }
 
 impl TypeExpr {
@@ -66,11 +68,21 @@ impl TypeExpr {
             Self::List(inner) => format!("[{}]", inner.canonical_name()),
             Self::Epistemic(inner) => format!("Epistemic<{}>", inner.canonical_name()),
             Self::Untrusted(inner) => format!("Untrusted<{}>", inner.canonical_name()),
+            Self::Map(inner) => format!("Map<{}>", inner.canonical_name()),
         }
     }
 
     pub fn is_optional(&self) -> bool {
         matches!(self, Self::Option(_))
+    }
+
+    /// Whether nobody but the caller and the plane may see it.
+    pub fn is_secret(&self) -> bool {
+        match self {
+            Self::Named(name) => name == "SecretText",
+            Self::Option(inner) => inner.is_secret(),
+            _ => false,
+        }
     }
 
     pub fn wire_encoding(&self) -> &'static str {
@@ -85,7 +97,10 @@ impl TypeExpr {
                 "bool" => "boolean",
                 "Duration" => "duration-string",
                 "Timestamp" => "rfc3339-timestamp",
-                "Text" | "RelPath" | "FieldSet" | "Hash" => "utf8-string",
+                "Text" | "SecretText" | "RelPath" | "FieldSet" | "Hash" => "utf8-string",
+                "Name" => "identifier-string",
+                "Scalar" => "scalar",
+                "WitnessPayload" => "object",
                 s if s.ends_with("Handle") => "capability-handle",
                 s if s.ends_with("Id") || s.ends_with("Alias") || s.ends_with("Ref") => {
                     "identifier-string"
@@ -98,6 +113,7 @@ impl TypeExpr {
             Self::List(_) => "array",
             Self::Epistemic(_) => "epistemic-tagged-record",
             Self::Untrusted(_) => "untrusted-string",
+            Self::Map(_) => "object",
         }
     }
 
@@ -108,7 +124,8 @@ impl TypeExpr {
             | Self::Page(inner)
             | Self::List(inner)
             | Self::Epistemic(inner)
-            | Self::Untrusted(inner) => inner.collect_named(out),
+            | Self::Untrusted(inner)
+            | Self::Map(inner) => inner.collect_named(out),
         }
     }
 }
@@ -173,7 +190,22 @@ pub struct MethodDef {
     pub dry_run: bool,
     pub errors: Vec<String>,
     pub tier: Option<String>,
+    pub wire: Option<String>,
     pub span: Span,
+}
+
+impl MethodDef {
+    /// The `method` of a request for it. A definition says so where the name is not
+    /// simply `service.method`.
+    pub fn wire_name(&self, service: &str) -> String {
+        let plain = || format!("{}.{}", service.to_ascii_lowercase(), self.name);
+        self.wire.clone().unwrap_or_else(plain)
+    }
+
+    /// The name of the schema of its replies, which every form of a call gives.
+    pub fn schema_name(&self, service: &str, major: u32) -> String {
+        format!("fos.{}.v{major}", self.wire_name(service))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

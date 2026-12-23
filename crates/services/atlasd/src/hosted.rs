@@ -5,6 +5,7 @@
 //! and the tests compare the two after every record.
 
 use fsqlite::SqliteValue;
+use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{OpLifecycle, workspace_path};
 use hosted_plane::json::JsonValue;
 use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord};
@@ -98,8 +99,16 @@ const ROOT: &str = "INSERT INTO depot_roots \
 const INTENT: &str = "INSERT INTO operations \
      (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
       valid_from_seq, valid_to_seq) \
-     SELECT ?2, ?3, ?4, ?5, ?1, NULL, 0, NULL, ?1, NULL \
+     SELECT ?2, ?3, ?4, ?5, ?1, ?6, ?7, ?8, ?1, NULL \
      WHERE NOT EXISTS (SELECT 1 FROM operations WHERE op_id = ?2)";
+/// The request that an operation belongs to is open from its first operation on. If the name is
+/// that of another operation, `one_operation` refuses this row.
+const REQUEST: &str = "INSERT INTO operations \
+     (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
+      valid_from_seq, valid_to_seq) \
+     SELECT ?2, ?3, ?4, ?5, ?1, NULL, 0, NULL, ?1, NULL \
+     WHERE NOT EXISTS (SELECT 1 FROM operations \
+                       WHERE op_id = ?2 AND principal = ?3 AND method = ?4)";
 const END_OPERATION: &str = "UPDATE operations SET valid_to_seq = ?1 \
      WHERE op_id = ?2 AND principal = ?3 AND method = ?4 AND valid_to_seq IS NULL";
 const COMMIT: &str = "INSERT INTO operations \
@@ -107,8 +116,14 @@ const COMMIT: &str = "INSERT INTO operations \
       valid_from_seq, valid_to_seq) \
      SELECT op_id, principal, method, ?3, intent_seq, ?1, executions + 1, ?4, ?1, NULL \
      FROM operations WHERE op_id = ?2 AND valid_to_seq = ?1";
-/// A commit without an intent. If the operation has a current row, it is of another principal or
-/// method, and `one_operation` refuses this one.
+/// The answer to a request. Its own commit, if it has one, was the same execution.
+const ANSWER: &str = "INSERT INTO operations \
+     (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
+      valid_from_seq, valid_to_seq) \
+     SELECT op_id, principal, method, ?3, intent_seq, ?1, 1, ?4, ?1, NULL \
+     FROM operations WHERE op_id = ?2 AND valid_to_seq = ?1";
+/// A commit or an answer without an intent. If the operation has a current row, it is of another
+/// principal or method, and `one_operation` refuses this one.
 const COMMIT_ALONE: &str = "INSERT INTO operations \
      (op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
       valid_from_seq, valid_to_seq) \
@@ -170,6 +185,36 @@ fn change(sql: &'static str, params: Vec<SqliteValue>) -> Change {
     Change { sql, params, one }
 }
 
+/// The request that an operation with a name of its own belongs to: its name, principal and
+/// method.
+fn request_of(record: &WitnessRecord) -> Option<[SqliteValue; 3]> {
+    let request = record.payload.get("of_request")?;
+    let text = |name| request.get(name)?.as_str().map(SqliteValue::from);
+    text("digest")?;
+    Some([text("op_id")?, text("principal")?, text("method")?])
+}
+
+/// The end of the operation `[seq, op_id, principal, method]`. `next` is the statement for one
+/// that the log knows already.
+fn end(next: &'static str, this: Vec<SqliteValue>, receipt: Option<JsonValue>) -> [Change; 3] {
+    let ended: [SqliteValue; 2] = [OpLifecycle::Committed.as_str().into(), text_of(receipt)];
+    let mut row = this[..2].to_vec();
+    row.extend(ended.clone());
+    let mut alone = this.clone();
+    alone.extend(ended);
+    [
+        change(END_OPERATION, this),
+        change(next, row),
+        change(COMMIT_ALONE, alone),
+    ]
+}
+
+fn text_of(value: Option<JsonValue>) -> SqliteValue {
+    value.map_or(SqliteValue::Null, |value| {
+        value.to_canonical_string().as_str().into()
+    })
+}
+
 fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
     let seq = last.seq + 1;
     let got = i64::try_from(record.seq).ok();
@@ -198,6 +243,13 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             record.record_hash.as_str().into(),
         ],
     )];
+    if matches!(record.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
+        && let Some([op_id, principal, method]) = request_of(record)
+    {
+        let state = OpLifecycle::IntentOnly.as_str().into();
+        let row = vec![at.clone(), op_id, principal, method, state];
+        changes.push(change(REQUEST, row));
+    }
     match record.kind {
         WitnessKind::SessionRegister => {
             let id = fields.text("session_id")?;
@@ -246,6 +298,10 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
                     changes.push(change(RENEWED_LEASE, vec![at, path, until]));
                 }
             }
+            Some("request.done") => {
+                let this = vec![at, op_id, principal, fields.text("method")?];
+                changes.extend(end(ANSWER, this, payload.get("receipt").cloned()));
+            }
             _ => {}
         },
         WitnessKind::MailIntent => {}
@@ -265,21 +321,22 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             changes.push(change(READ_MAIL, key));
         }
         WitnessKind::OpIntent => {
-            let state = OpLifecycle::IntentOnly.as_str().into();
-            let row = vec![at, op_id, principal, fields.text("method")?, state];
+            // Nothing follows the record of a request for an approval.
+            let receipt = receipt_of_request(record);
+            let (state, commit, executions) = match receipt {
+                Some(_) => (OpLifecycle::Committed, at.clone(), 1),
+                None => (OpLifecycle::IntentOnly, SqliteValue::Null, 0),
+            };
+            let state = state.as_str().into();
+            let mut row = vec![at, op_id, principal, fields.text("method")?, state];
+            row.extend([commit, SqliteValue::Integer(executions), text_of(receipt)]);
             changes.push(change(INTENT, row));
         }
         WitnessKind::OpCommit => {
-            let method = fields.text("method")?;
-            let state: SqliteValue = OpLifecycle::Committed.as_str().into();
-            let receipt = payload.get("receipt").map(JsonValue::to_canonical_string);
-            let receipt = receipt.map_or(SqliteValue::Null, |text| text.as_str().into());
-            let this = vec![at.clone(), op_id.clone(), principal, method];
-            let mut row = this.clone();
-            row.extend([state.clone(), receipt.clone()]);
-            changes.push(change(END_OPERATION, this));
-            changes.push(change(COMMIT, vec![at, op_id, state, receipt]));
-            changes.push(change(COMMIT_ALONE, row));
+            let this = vec![at, op_id, principal, fields.text("method")?];
+            let receipt = payload.get("receipt").cloned();
+            let receipt = receipt.or_else(|| receipt_of_vote(record));
+            changes.extend(end(COMMIT, this, receipt));
         }
     }
     let chain = record.record_hash.clone();
@@ -391,7 +448,7 @@ pub(crate) mod tests {
             let who = dice.pick(&AGENTS);
             let path = dice.pick(&PATHS);
             let own = format!("op-{n}");
-            match dice.roll(12) {
+            match dice.roll(15) {
                 0 => {
                     let id = format!("s-{}", dice.roll(4));
                     let payload = object(&[
@@ -474,12 +531,62 @@ pub(crate) mod tests {
                     let payload = object(&[("message_id", id)]);
                     log.add(who, &own, WitnessKind::MailAck, payload);
                 }
+                10 => {
+                    // Operations with names of their own, and what their request was told.
+                    let request = format!("{who}/request-{}", dice.roll(4));
+                    let method = object(&[("method", "workspace.fork")]);
+                    let mut of = with(method.clone(), "op_id", JsonValue::str_val(&request));
+                    of = with(of, "principal", JsonValue::str_val(who));
+                    of = with(of, "digest", JsonValue::str_val("blake3:0"));
+                    let part = with(method.clone(), "of_request", of);
+                    let done = with(method.clone(), "event", JsonValue::str_val("request.done"));
+                    let done = with(done, "receipt", object(&[("told", &own)]));
+                    match dice.roll(4) {
+                        0 => log.add(who, &own, WitnessKind::OpIntent, part),
+                        1 => log.add(who, &own, WitnessKind::OpCommit, part),
+                        2 => log.add(who, &request, WitnessKind::OpCommit, method),
+                        _ => log.add(who, &request, WitnessKind::SessionEvent, done),
+                    }
+                }
+                11 => {
+                    // A request for an approval. The record of an older plane has no effect.
+                    let op = format!("{who}/ask-{}", dice.roll(4));
+                    let mut payload = object(&[
+                        ("method", "approval.challenge"),
+                        ("operation_id", &op),
+                        ("proposer_id", who),
+                        ("effect_identity", "blake3:1"),
+                        ("target_summary", "docs"),
+                        ("compensation_summary", "none"),
+                        ("presence_nonce", "7"),
+                        ("canonical_digest", "blake3:2"),
+                    ]);
+                    payload = with(payload, "issued_at_ms", JsonValue::Int(n as i64));
+                    payload = with(payload, "expires_at_ms", JsonValue::Int(9_000));
+                    if dice.roll(2) == 0 {
+                        let effect = object(&[("method", "workspace.promote")]);
+                        payload = with(payload, "effect", effect);
+                    }
+                    log.add(who, &op, WitnessKind::OpIntent, payload);
+                }
+                12 => {
+                    let mut payload = object(&[
+                        ("method", "approval.vote"),
+                        ("operation_id", "ask"),
+                        ("reviewer_id", who),
+                    ]);
+                    payload = with(payload, "approved", JsonValue::Bool(true));
+                    if dice.roll(2) == 0 {
+                        payload = with(payload, "admitted_count", JsonValue::Int(1));
+                    }
+                    log.add(who, &own, WitnessKind::OpCommit, payload);
+                }
                 roll => {
                     // Few names, so that an operation comes back after its intent or its commit.
                     let op = format!("{who}/{}", dice.roll(8));
                     let payload = object(&[("method", "lease.acquire")]);
                     let kind = match roll {
-                        10 => WitnessKind::OpIntent,
+                        13 => WitnessKind::OpIntent,
                         _ => WitnessKind::OpCommit,
                     };
                     let payload = match dice.roll(2) {
@@ -583,7 +690,7 @@ pub(crate) mod tests {
         let names = same(&["domain", "root_name", "digest", "generation", "owner"]);
         let roots = rows(store, seq, "depot_roots", "domain, root_name", &names);
         let mut names = same(&["op_id", "principal", "method", "state"]);
-        names.extend(same(&["intent_seq", "commit_seq"]));
+        names.extend(same(&["intent_seq", "commit_seq", "receipt"]));
         names.push(("execution_count", "executions"));
         let operations = rows(store, seq, "operations", "op_id", &names);
         JsonValue::obj(vec![
@@ -603,6 +710,17 @@ pub(crate) mod tests {
         };
         for name in ["applied_seq", "witness_head_hash", "cut_digest"] {
             assert!(all.remove(name).is_some(), "{name}");
+        }
+        // The plane does not print what a request was told.
+        let Some(JsonValue::Array(rows)) = all.get_mut("operations") else {
+            unreachable!()
+        };
+        for (row, operation) in rows.iter_mut().zip(atlas.operations.values()) {
+            let receipt = operation.receipt.as_ref();
+            let receipt = receipt.map_or(JsonValue::Null, |receipt| {
+                JsonValue::str_val(receipt.to_canonical_string())
+            });
+            *row = with(row.clone(), "receipt", receipt);
         }
         JsonValue::Object(all)
     }
@@ -633,6 +751,7 @@ pub(crate) mod tests {
             "UPDATE mail SET acked = 1 - acked WHERE valid_to_seq IS NULL",
             "UPDATE sessions SET valid_from_seq = valid_from_seq - 1",
             "UPDATE operations SET valid_to_seq = valid_from_seq",
+            "UPDATE operations SET receipt = 'other' WHERE receipt IS NOT NULL",
             "DELETE FROM depot_roots",
         ] {
             let store = copy(&log.records, 240);
@@ -661,6 +780,11 @@ pub(crate) mod tests {
         let lease = [("path", "docs"), ("lease_id", "lease-1")];
         let ended = with(object(&lease), "event", JsonValue::str_val("lease.expire"));
         let ended = with(ended, "fence_token", JsonValue::Int(1));
+        let done = with(method("a"), "event", JsonValue::str_val("request.done"));
+        let request = [("op_id", "op-1"), ("principal", "agent:bob")];
+        let request = with(object(&request), "method", JsonValue::str_val("a"));
+        let request = with(request, "digest", JsonValue::str_val("blake3:0"));
+        let part = with(method("b"), "of_request", request);
         for (who, op, kind, payload, want) in [
             // The end of a lease that no one holds.
             (
@@ -685,6 +809,15 @@ pub(crate) mod tests {
                 method("b"),
                 "engine",
             ),
+            // The answer to a request of another agent, and an operation that belongs to it.
+            (
+                "agent:bob",
+                "op-1",
+                WitnessKind::SessionEvent,
+                done,
+                "engine",
+            ),
+            ("agent:bob", "op-3", WitnessKind::OpIntent, part, "engine"),
         ] {
             let record = log.next(who, op, kind, payload);
             assert!(

@@ -1008,7 +1008,11 @@ impl Planes {
                 "workspace.lease.renew"
             }
             Call::Release => "workspace.lease.release",
-            Call::Show => "workspace.lease.list",
+            // All leases: the path of the question picks one from the reply.
+            Call::Show => {
+                args.clear();
+                "workspace.lease.list"
+            }
         };
         let op_id = format!("shadow-{}", self.asked);
         let args = JsonValue::obj(args);

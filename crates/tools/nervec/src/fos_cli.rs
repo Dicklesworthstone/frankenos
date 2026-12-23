@@ -7,16 +7,21 @@
 
 use crate::ast::{EffectClass, InterfaceDef, MethodDef, ServiceDef, TypeExpr};
 use crate::codegen::{cli_commands, is_valid_duration_str};
-use crate::contract_kit::{class_exit, exit_class, valid_disposition, validate_agent_envelope};
+use crate::contract_kit::{
+    class_exit, exit_class, is_warning, reply_exit, unknown_field, valid_disposition,
+    validate_agent_envelope,
+};
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
     valid_lease_path, valid_lease_timestamp,
 };
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
-use crate::parser::parse_and_validate;
+use crate::parser::{BUILTIN_TYPES, parse_and_validate};
+use crate::plane_session::{Next, PlaneSession, unique};
+use crate::secret_input;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -146,6 +151,8 @@ pub struct FosRuntime {
     lab: LabTransport,
     dynamic_iface: Option<InterfaceDef>,
     next_plane_req: u64,
+    /// Between an introduction and the request that made it necessary.
+    plane_session: Option<PlaneSession>,
     pub principal: String,
     pub session: String,
     pub zone: String,
@@ -619,7 +626,7 @@ fn build_command_tree(
     Ok(out)
 }
 
-/// Build a 100% AST-driven command tree for `fos.workspace@2` or any dynamically loaded
+/// Build a 100% AST-driven command tree for `fos.workspace@3` or any dynamically loaded
 /// non-`fos.lease` Nerve interface (`fos-rgwtt`, `fos-qrl56`), without hardcoding methods.
 fn build_dynamic_command_tree(
     iface: &InterfaceDef,
@@ -759,6 +766,12 @@ fn is_bool_type(ty: &TypeExpr) -> bool {
     }
 }
 
+/// A list of these is given as `a,b,c`, any other as JSON.
+fn is_plain_text(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named(n) if BUILTIN_TYPES.contains(&n.as_str())
+        && !matches!(n.as_str(), "Scalar" | "WitnessPayload"))
+}
+
 fn is_dir_handle_type(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Named(n) => n == "DirHandle",
@@ -779,13 +792,10 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
                 _ => Err("expected boolean true or false".into()),
             },
             "u64" => {
-                let v = parse_canonical_u64_str(raw)
-                    .map_err(|_| "expected canonical unsigned integer".to_string())?;
-                if let Ok(signed) = i64::try_from(v) {
-                    Ok(JsonValue::Int(signed))
-                } else {
-                    Ok(jstr(&v.to_string()))
-                }
+                // As text: a peer may read a number as binary64 (plan, Appendix D).
+                parse_canonical_u64_str(raw)
+                    .map(|v| jstr(&v.to_string()))
+                    .map_err(|_| "expected canonical unsigned integer".to_string())
             }
             "u32" => {
                 let v = parse_canonical_u64_str(raw)
@@ -838,9 +848,10 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
                 }
                 Ok(jstr(raw))
             }
+            // Whether the workspace has room for this path, the peer decides and says.
             "RelPath" => {
-                if raw.trim().is_empty() || !valid_lease_path(raw) {
-                    return Err("invalid relative path".into());
+                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                    return Err("expected a relative path".into());
                 }
                 Ok(jstr(raw))
             }
@@ -851,7 +862,7 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
                 Ok(jstr(raw))
             }
         },
-        TypeExpr::List(_) => {
+        TypeExpr::List(inner) if is_plain_text(inner) => {
             let items = if raw.is_empty() {
                 Vec::new()
             } else {
@@ -859,100 +870,100 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
             };
             Ok(JsonValue::Array(items))
         }
+        TypeExpr::List(_) => match parse_json(raw) {
+            Ok(items @ JsonValue::Array(_)) => Ok(items),
+            _ => Err("expected a JSON array".into()),
+        },
+        TypeExpr::Map(_) => match parse_json(raw) {
+            Ok(named @ JsonValue::Object(_)) => Ok(named),
+            _ => Err("expected a JSON object".into()),
+        },
         TypeExpr::Page(_) => Ok(jstr(raw)),
     }
 }
 
-/// Derive the wire `op_id` for a dynamic Nerve command (`fos-zckc7.18`):
-/// - With `--idempotency-key`, bind deterministically to `(principal, method, key)` so a
-///   retry across processes is the same operation while distinct keys never collide.
-/// - Without a key, draw 128 bits of OS randomness so separate processes never share an id.
-fn derive_dynamic_op_id(
-    principal: &str,
-    wire_method: &str,
-    idempotency_key: Option<&str>,
-    seq: u64,
-) -> String {
-    if let Some(key) = idempotency_key {
-        let preimage = format!(
-            "fos-nervec-op-v1\0{}\0{principal}\0{}\0{wire_method}\0{}\0{key}",
-            principal.len(),
-            wire_method.len(),
-            key.len()
-        );
-        let digest = crate::sha256::sha256_hex(preimage.as_bytes());
-        return format!("nervec-op-{}", &digest[..32]);
-    }
-    let mut entropy = [0u8; 16];
-    let got_os_random = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut entropy))
-        .is_ok();
-    if got_os_random {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut hex = String::with_capacity(32);
-        for b in entropy {
-            hex.push(HEX[(b >> 4) as usize] as char);
-            hex.push(HEX[(b & 0x0f) as usize] as char);
+impl FosReply {
+    /// With what the peer's refusal says beyond its message (D.3): the holder of a lease,
+    /// for example. The peer marks in it what other principals wrote.
+    fn with_details(mut self, peer: Option<&JsonValue>) -> Self {
+        let evidence = peer.and_then(|e| e.get("evidence"));
+        let wait = peer.and_then(|e| e.get("retry_after_ms"));
+        if let JsonValue::Object(reply) = &mut self.envelope
+            && let Some(JsonValue::Object(error)) = reply.get_mut("error")
+        {
+            if let Some(evidence @ JsonValue::Object(_)) = evidence {
+                error.insert("evidence".into(), evidence.clone());
+            }
+            if let Some(wait @ JsonValue::Str(ms)) = wait
+                && parse_canonical_u64_str(ms).is_ok()
+                && error.get("retryable") == Some(&JsonValue::Bool(true))
+            {
+                error.insert("retry_after_ms".into(), wait.clone());
+            }
         }
-        return format!("nervec-op-r-{hex}");
+        self.rendered = render_envelope(&self.envelope, self.format);
+        self
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let fallback = format!(
-        "fos-nervec-rand-v1\0{}\0{nanos}\0{seq}\0{principal}\0{wire_method}",
-        std::process::id()
-    );
-    let digest = crate::sha256::sha256_hex(fallback.as_bytes());
-    format!("nervec-op-r-{}", &digest[..32])
+
+    /// The warnings of a peer, before those of this program.
+    fn with_warnings(mut self, peer: Vec<JsonValue>) -> Self {
+        if let JsonValue::Object(reply) = &mut self.envelope
+            && let Some(JsonValue::Array(own)) = reply.get_mut("warnings")
+        {
+            own.splice(0..0, peer);
+        }
+        self.rendered = render_envelope(&self.envelope, self.format);
+        self
+    }
 }
 
-fn resolve_dynamic_wire_method(iface: &InterfaceDef, svc: &ServiceDef, m: &MethodDef) -> String {
-    if iface.name == "fos.workspace" && iface.major == 2 && svc.name == "Workspace" {
-        return match m.name.as_str() {
-            "situation" => "workspace.situation".into(),
-            "atlas" => "workspace.atlas".into(),
-            "carve_budget" => "workspace.budget.carve".into(),
-            "edit" => "workspace.edit".into(),
-            "edit_status" => "workspace.edit.status".into(),
-            "undo" => "workspace.undo".into(),
-            "swarm_run" => "workspace.swarm.run".into(),
-            "swarm_status" => "workspace.swarm.status".into(),
-            "fork" => "workspace.fork".into(),
-            "fork_edit" => "workspace.fork.edit".into(),
-            "compare" => "workspace.compare".into(),
-            "promote" => "workspace.promote".into(),
-            "discard" => "workspace.discard".into(),
-            "oci_import" => "oci.import".into(),
-            "oci_list" => "oci.list".into(),
-            "oci_materialize" => "oci.materialize".into(),
-            "service_start" => "service.start".into(),
-            "service_restart" => "service.restart".into(),
-            "service_fault" => "service.fault".into(),
-            "approval_challenge" => "approval.challenge".into(),
-            "approval_vote" => "approval.vote".into(),
-            "secret_sign" => "secret.sign".into(),
-            "secret_rotate" => "secret.rotate".into(),
-            "secret_revoke" => "secret.revoke".into(),
-            "doctor" => "plane.doctor".into(),
-            "confinement" => "plane.confinement".into(),
-            "config_commit" => "config.commit".into(),
-            "config_rollback" => "config.rollback".into(),
-            "config_views" => "config.views".into(),
-            "audit_use_cert" => "audit.cert.use".into(),
-            "audit_non_use_cert" => "audit.cert.non-use".into(),
-            "crash_list" => "crash.list".into(),
-            "crash_seal_core" => "crash.seal-core".into(),
-            "graph_query" => "graph.query".into(),
-            "identity_bind_agent" => "identity.bind-agent".into(),
-            "anchor_as_of" => "anchor.as-of".into(),
-            "anchor_export_verify" => "anchor.export-verify".into(),
-            "exposure_reconcile" => "exposure.reconcile".into(),
-            "capsule_assemble" => "capsule.assemble".into(),
-            other => format!("workspace.{other}"),
-        };
+/// A condition that did not prevent success (Appendix D.1).
+fn warning(code: &str, message: &str, field: Option<&str>) -> JsonValue {
+    let mut fields = vec![("code", jstr(code)), ("message", jstr(message))];
+    fields.extend(field.map(|field| ("field", jstr(field))));
+    jobj(fields)
+}
+
+/// The spelling that somebody used was read as this command.
+fn intent_corrected(alias: &str, command: &str) -> JsonValue {
+    let message = format!("`{alias}` was read as `{command}`");
+    warning("INTENT_CORRECTED", &message, Some("command"))
+}
+
+/// What a peer warns of (`fos-zckc7.25`). The caller hears of a warning without a
+/// code, but not its text: it could be anything.
+fn warnings_of(reply: &JsonValue) -> Vec<JsonValue> {
+    let sent = reply.get("warnings");
+    let all = sent.and_then(JsonValue::as_array).unwrap_or_default();
+    let mut good: Vec<JsonValue> = all.iter().filter(|w| is_warning(w)).cloned().collect();
+    let list = matches!(sent, None | Some(JsonValue::Array(_)));
+    if !list || good.len() < all.len() {
+        let message = "the peer sent a warning that is not a record of a code and a message";
+        good.push(warning("PEER_WARNING_UNREADABLE", message, None));
     }
-    format!("{}.{}", svc.name.to_ascii_lowercase(), m.name)
+    good
+}
+
+/// Tell the plane whose secret this is.
+fn introduce(sock: &str, principal: &str, secret: &str) -> io::Result<JsonValue> {
+    let id = format!("nervec-fos-session-{:016x}", unique());
+    let frame = jobj(vec![
+        ("request_id", jstr(&id)),
+        ("surface", jstr("fos")),
+        ("principal", jstr(principal)),
+        ("tool_participating", JsonValue::Bool(true)),
+        ("op_id", jstr(&id)),
+        ("method", jstr("session.register")),
+        ("session", jstr(secret)),
+        ("args", jobj(vec![])),
+    ]);
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(stream.take(1 << 20)).read_line(&mut line)?;
+    parse_json(line.trim()).map_err(|_| io::Error::other("the reply is not JSON"))
 }
 
 /// The command that asks what became of a change of this service whose reply was
@@ -984,7 +995,7 @@ fn status_query(service: &ServiceDef, method: &str) -> String {
 impl FosRuntime {
     /// Construct a `FosRuntime` from ANY valid `.nerve` interface file:
     /// - `fos.lease@1` keeps its exact strict G1 bootstrap binding contract (`fos-rgwtt`);
-    /// - `fos.workspace@2` and any other `.nerve` interface use the 100% AST-driven dynamic
+    /// - `fos.workspace@3` and any other `.nerve` interface use the 100% AST-driven dynamic
     ///   command tree and Unix-socket dispatcher (`fos-rgwtt`, `fos-qrl56`).
     pub fn from_nerve(nerve_src: &str, narrow_clearance: bool) -> Result<Self, String> {
         Self::from_lease_nerve(nerve_src, narrow_clearance, false)
@@ -1012,6 +1023,7 @@ impl FosRuntime {
             lab: LabTransport::new(),
             dynamic_iface,
             next_plane_req: 1,
+            plane_session: None,
             principal: SAMPLE_PRINCIPAL.to_string(),
             session: "ses_g1_01".to_string(),
             zone: "zone_dev_01".to_string(),
@@ -1390,7 +1402,7 @@ impl FosRuntime {
             return self.invalid_options(format, meta_full);
         }
         // Only registered spellings of visible, local discovery operations.
-        let mut warnings: Vec<String> = Vec::new();
+        let mut warnings: Vec<JsonValue> = Vec::new();
         if positional.len() == 1 && options.iter().all(common) {
             let alias = positional[0].as_str();
             let target = match alias {
@@ -1405,7 +1417,7 @@ impl FosRuntime {
                     && target.is_some_and(|t| t == c.key())
             }) {
                 if alias != "robot-docs" {
-                    warnings.push(format!("intent_corrected: `{alias}` -> `{}`", c.key()));
+                    warnings.push(intent_corrected(alias, &c.key()));
                 }
                 positional.clone_from(&c.path);
             }
@@ -1680,7 +1692,7 @@ impl FosRuntime {
         }
 
         // Local R0 discovery typo correction (strictly limited to visible R0 local discovery).
-        let mut warnings: Vec<String> = Vec::new();
+        let mut warnings: Vec<JsonValue> = Vec::new();
         if positional.len() == 1 {
             let alias = positional[0].as_str();
             let target = match alias {
@@ -1695,7 +1707,7 @@ impl FosRuntime {
                     && target.is_some_and(|t| t == c.key())
             }) {
                 if alias != "robot-docs" {
-                    warnings.push(format!("intent_corrected: `{alias}` -> `{}`", c.key()));
+                    warnings.push(intent_corrected(alias, &c.key()));
                 }
                 positional.clone_from(&c.path);
             }
@@ -1763,6 +1775,9 @@ impl FosRuntime {
         let mut epoch_arg: Option<u64> = None;
         let mut session_mac: Option<String> = None;
         let mut raw_params: BTreeMap<String, String> = BTreeMap::new();
+
+        let declares =
+            |name: &str| matched_ast.is_some_and(|(_, m)| m.params.iter().any(|p| p.name == name));
 
         let mut pos_matched = 0usize;
         let mut j = 0usize;
@@ -1871,9 +1886,7 @@ impl FosRuntime {
                     dry_run = true;
                 }
                 "--idempotency-key" => {
-                    let has_idem_param = matched_ast
-                        .is_some_and(|(_, m)| m.params.iter().any(|p| p.name == "idempotency_key"));
-                    if spec.idempotency != "key" && !has_idem_param {
+                    if spec.idempotency != "key" && !declares("idempotency_key") {
                         return self.invalid_options(format, meta_full);
                     }
                     j += 1;
@@ -1898,7 +1911,8 @@ impl FosRuntime {
                     };
                     session_arg = Some(v.clone());
                 }
-                "--epoch" => {
+                // Of the session, unless the method has an epoch of its own.
+                "--epoch" if !declares("epoch") => {
                     if spec.local_r0_discovery {
                         return self.invalid_options(format, meta_full);
                     }
@@ -1929,14 +1943,22 @@ impl FosRuntime {
                     let Some((_, m)) = matched_ast else {
                         return self.invalid_options(format, meta_full);
                     };
-                    let param_name = other.trim_start_matches("--").replace('-', "_");
-                    let Some(pdef) = m.params.iter().find(|p| p.name == param_name) else {
+                    // `--name=value` is no option. Its value can be a secret, so nobody repeats it.
+                    let (name, joined) = match other.split_once('=') {
+                        Some((name, _)) => (name, "=..."),
+                        None => (other, ""),
+                    };
+                    let param_name = name.trim_start_matches("--").replace('-', "_");
+                    let mut params = m.params.iter();
+                    let Some(pdef) = params
+                        .find(|p| p.name == param_name && (joined.is_empty() || p.ty.is_secret()))
+                    else {
                         return self.err_reply(
                             2,
                             "USAGE_ERROR",
                             "usage",
                             &format!(
-                                "unrecognized option `{other}` for `{}`. Selectors and write flags are never auto-corrected",
+                                "unrecognized option `{name}{joined}` for `{}`. Selectors and write flags are never auto-corrected",
                                 spec.cli_form()
                             ),
                             "cli.flags",
@@ -1947,7 +1969,29 @@ impl FosRuntime {
                             meta_full,
                         );
                     };
-                    if is_bool_type(&pdef.ty) {
+                    if pdef.ty.is_secret() {
+                        // The option says that there is one. Whatever follows is not repeated.
+                        let global = ["--format", "--meta", "--embedding", "--dry-run"];
+                        let next = args.get(j + 1).map(String::as_str);
+                        let option = |word: &str| {
+                            global.contains(&word) || spec.flags.iter().any(|f| f == word)
+                        };
+                        if !joined.is_empty() || next.is_some_and(|word| !option(word)) {
+                            return self.err_reply(
+                                2,
+                                "SECRET_IN_COMMAND",
+                                "usage",
+                                &secret_input::not_a_word(&format!("{} {name}", spec.cli_form())),
+                                "cli.flags",
+                                "none",
+                                false,
+                                "Change the secret if others use this computer",
+                                format,
+                                meta_full,
+                            );
+                        }
+                        raw_params.insert(param_name, String::new());
+                    } else if is_bool_type(&pdef.ty) {
                         if let Some(next_val) = args
                             .get(j + 1)
                             .filter(|v| matches!(v.as_str(), "true" | "false"))
@@ -2028,6 +2072,29 @@ impl FosRuntime {
                         return self.invalid_options(format, meta_full);
                     }
                     wire_args.push((p.name.as_str(), jstr(raw)));
+                }
+                continue;
+            }
+            if p.ty.is_secret() {
+                if p.ty.is_optional() && !raw_params.contains_key(&p.name) {
+                    continue;
+                }
+                match secret_input::from_stdin() {
+                    Ok(secret) => wire_args.push((p.name.as_str(), jstr(&secret))),
+                    Err(why) => {
+                        return self.err_reply(
+                            2,
+                            "INVALID_ARGUMENT",
+                            "usage",
+                            &format!("no `{}`: {why}", p.name),
+                            "cli.stdin",
+                            "none",
+                            false,
+                            &format!("{} < file", spec.cli_form()),
+                            format,
+                            meta_full,
+                        );
+                    }
                 }
                 continue;
             }
@@ -2121,17 +2188,41 @@ impl FosRuntime {
         }
 
         let req_id = format!("nervec-fos-req-{}", self.next_plane_req);
-        let eff_principal = principal_override
-            .as_deref()
-            .unwrap_or(self.principal.as_str());
-        let wire_method = resolve_dynamic_wire_method(&iface, svc_def, method_def);
-        let op_id = derive_dynamic_op_id(
-            eff_principal,
-            &wire_method,
-            idempotency_key.as_deref(),
-            self.next_plane_req,
-        );
         self.next_plane_req = self.next_plane_req.saturating_add(1);
+        let eff_principal = principal_override.unwrap_or_else(|| self.principal.clone());
+        let eff_principal = eff_principal.as_str();
+        let wire_method = method_def.wire_name(&svc_def.name);
+        // A command that is sent again with its key is the same operation (fos-zckc7.18).
+        let op_id = match &idempotency_key {
+            Some(key) => {
+                let own = format!("fos-operation-v1\n{eff_principal}\n{wire_method}\n{key}");
+                format!("nervec-fos-op-{}", &sha256_hex(own.as_bytes())[..32])
+            }
+            None => format!("nervec-fos-op-{:016x}", unique()),
+        };
+        let own_session = match (&session_arg, self.plane_session.take()) {
+            (Some(_), _) => Ok(None),
+            (None, Some(own)) => Ok(Some(own)),
+            (None, None) => PlaneSession::of(Path::new(&sock), eff_principal).map(Some),
+        };
+        let mut own_session = match own_session {
+            Ok(own) => own,
+            Err(e) => {
+                return self.err_reply(
+                    7,
+                    "TRANSPORT_UNAVAILABLE",
+                    "unavailable",
+                    &format!("failed to connect to {sock}: {e}"),
+                    &spec.interface,
+                    "none",
+                    true,
+                    "Ensure the target Nerve Unix socket daemon is running",
+                    format,
+                    meta_full,
+                );
+            }
+        };
+        let own_secret = own_session.as_ref().and_then(PlaneSession::secret);
 
         let mut req_fields = vec![
             ("request_id", jstr(&req_id)),
@@ -2143,7 +2234,7 @@ impl FosRuntime {
             ("method", jstr(&wire_method)),
             ("args", jobj(wire_args)),
         ];
-        if let Some(ref s) = session_arg {
+        if let Some(s) = session_arg.as_deref().or(own_secret) {
             req_fields.push(("session", jstr(s)));
         }
         if let Some(ep) = epoch_arg {
@@ -2254,7 +2345,7 @@ impl FosRuntime {
             }
         };
         let _ = n;
-        let Ok(parsed) = parse_json(reply_line.trim()) else {
+        let Ok(mut parsed) = parse_json(reply_line.trim()) else {
             if is_live_mutation {
                 return self.err_reply(
                     11,
@@ -2282,12 +2373,10 @@ impl FosRuntime {
                 meta_full,
             );
         };
-        if let Some(obs_req_id) = parsed
+        let answers = parsed
             .get("meta")
-            .and_then(|m| m.get("request_id"))
-            .and_then(JsonValue::as_str)
-            && obs_req_id != req_id
-        {
+            .and_then(|m| m.get("request_id")?.as_str());
+        if answers != Some(req_id.as_str()) {
             if is_live_mutation {
                 return self.err_reply(
                     11,
@@ -2316,6 +2405,38 @@ impl FosRuntime {
             );
         }
 
+        // Such a refusal comes before the plane looks at the request.
+        let refusal = parsed.get("error").and_then(|e| e.get("code")?.as_str());
+        let introduced = match own_session.as_mut().map(|own| (own.after(refusal), own)) {
+            Some((Ok(Next::Introduce), own)) => {
+                introduce(&sock, eff_principal, own.secret().unwrap_or_default()).map(Some)
+            }
+            Some((Err(e), _)) => Err(e),
+            Some((Ok(Next::Answer), _)) | None => Ok(None),
+        };
+        match introduced {
+            Ok(Some(reply)) if reply.get("ok") == Some(&JsonValue::Bool(true)) => {
+                self.plane_session = own_session;
+                return self.execute_dynamic(args, None);
+            }
+            Ok(Some(refused)) => parsed = refused,
+            Ok(None) => {}
+            Err(e) => {
+                return self.err_reply(
+                    7,
+                    "TRANSPORT_INTERRUPTED",
+                    "unavailable",
+                    &format!("no session with {sock}: {e}"),
+                    &spec.interface,
+                    "none",
+                    true,
+                    "Run the same command again",
+                    format,
+                    meta_full,
+                );
+            }
+        }
+
         self.embedding = "Hosted";
         self.peer_anchor = parsed
             .get("meta")
@@ -2323,7 +2444,8 @@ impl FosRuntime {
             .filter(|anchor| valid_identifier(anchor))
             .map(String::from);
         let mut ok = parsed.get("ok").and_then(JsonValue::as_bool);
-        let schema = format!("{}.{}.v{}", iface.name, method_def.name, iface.major);
+        let warned = warnings_of(&parsed);
+        let schema = method_def.schema_name(&svc_def.name, iface.major);
         // The class of a refusal decides the exit code. A reply without one says
         // nothing that can be relied on.
         let err_obj = parsed.get("error");
@@ -2340,12 +2462,13 @@ impl FosRuntime {
                     JsonValue::Object(_) | JsonValue::Null => raw_data,
                     other => jobj(vec![("value", other)]),
                 };
-                if dry_run && data.get("dry_run").and_then(JsonValue::as_bool) != Some(true) {
-                    return self.err_reply(
+                // A peer that ignores the field makes the change and says ok.
+                if dry_run && data.get("dry_run") != Some(&JsonValue::Bool(true)) {
+                    let unsure = self.err_reply(
                         11,
                         "OUTCOME_UNKNOWN",
                         "unknown_outcome",
-                        "peer answered ok to a dry_run request without confirming dry_run: true; check workspace and log before retrying",
+                        "the peer accepted a dry run without saying that it was one, so it may have made the change",
                         &spec.interface,
                         "unknown",
                         false,
@@ -2353,11 +2476,12 @@ impl FosRuntime {
                         format,
                         meta_full,
                     );
+                    return unsure.with_warnings(warned);
                 }
                 let seq = data
                     .get("witness_head_seq")
                     .or_else(|| data.get("witness_seq"))
-                    .and_then(|v| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                    .and_then(|seq| crate::json::decode_strict_u64(seq, "witness_seq").ok())
                     .unwrap_or(self.projection_seq);
                 let anchor = self.peer_anchor.clone();
                 let anchor = anchor.unwrap_or_else(|| format_anchor(self.projection_gen, seq));
@@ -2376,6 +2500,7 @@ impl FosRuntime {
                     meta_full,
                     true,
                 )
+                .with_warnings(warned)
             }
             Some(false) => {
                 let err_code = err_obj
@@ -2425,6 +2550,8 @@ impl FosRuntime {
                     format,
                     meta_full,
                 )
+                .with_details(err_obj)
+                .with_warnings(warned)
             }
             None => {
                 if is_live_mutation {
@@ -2517,7 +2644,7 @@ impl FosRuntime {
         data: JsonValue,
         page: Option<JsonValue>,
         causal_covered: Option<bool>,
-        warnings: Vec<String>,
+        warnings: Vec<JsonValue>,
         commands: Vec<JsonValue>,
         format: OutputFormat,
         meta_full: bool,
@@ -2529,10 +2656,7 @@ impl FosRuntime {
             ("tool_version", jstr(FOS_TOOL_VERSION)),
             ("data", data),
             ("meta", meta),
-            (
-                "warnings",
-                JsonValue::Array(warnings.into_iter().map(|w| jstr(&w)).collect()),
-            ),
+            ("warnings", JsonValue::Array(warnings)),
             ("commands", JsonValue::Array(commands)),
         ]);
         let rendered = render_envelope(&env, format);
@@ -2548,8 +2672,13 @@ impl FosRuntime {
 
     /// One command of `fix`, with the effect that its method has.
     fn repair(&self, command: &str) -> JsonValue {
-        let mut known = self.commands.iter();
-        let spec = known.find(|spec| command.starts_with(&spec.cli_form()));
+        // `fos workspace edit-status` is not `fos workspace edit`.
+        let named = |spec: &&CommandSpec| {
+            let rest = command.strip_prefix(&spec.cli_form());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        };
+        let known = self.commands.iter().filter(named);
+        let spec = known.max_by_key(|spec| spec.path.len());
         let effect = spec.map_or("R0", |spec| spec.effect.as_str());
         jobj(vec![
             ("command", jstr(command)),
@@ -2601,7 +2730,6 @@ impl FosRuntime {
             ("wrote", jstr(wrote)),
             ("retryable", JsonValue::Bool(retryable)),
             ("fix", JsonValue::Array(commands)),
-            ("safe_alternative", jstr("fos capabilities")),
         ]);
         let env = jobj(vec![
             ("ok", JsonValue::Bool(false)),
@@ -2709,7 +2837,6 @@ impl FosRuntime {
                 ("wrote", jstr("none")),
                 ("retryable", JsonValue::Bool(true)),
                 ("fix", JsonValue::Array(vec![self.repair("fos situation")])),
-                ("safe_alternative", jstr("fos situation")),
             ]);
             let env = jobj(vec![
                 ("ok", JsonValue::Bool(false)),
@@ -2737,7 +2864,7 @@ impl FosRuntime {
         &self,
         format: OutputFormat,
         meta_full: bool,
-        warnings: Vec<String>,
+        warnings: Vec<JsonValue>,
     ) -> FosReply {
         // D.6: Omit unreachable commands completely; reachable-but-unheld show `held: false`.
         let entries: Vec<JsonValue> = self
@@ -2802,7 +2929,7 @@ impl FosRuntime {
         &self,
         format: OutputFormat,
         meta_full: bool,
-        warnings: Vec<String>,
+        warnings: Vec<JsonValue>,
     ) -> FosReply {
         let visible_clis: Vec<JsonValue> = self
             .commands
@@ -2814,6 +2941,10 @@ impl FosRuntime {
             ("guide_version", jstr("1.0")),
             ("default_robot_format", jstr("toon")),
             ("reads_tty_in_robot_mode", JsonValue::Bool(false)),
+            (
+                "secrets",
+                jstr("on standard input, never as a word; an option for one takes no value"),
+            ),
             ("visible_commands", JsonValue::Array(visible_clis)),
             (
                 "command_flags",
@@ -3015,7 +3146,7 @@ impl FosRuntime {
         }
         if let Some(error) = reply.get("error") {
             let (code, name, message) = match (
-                reply.get("exit_code").and_then(JsonValue::as_i64),
+                reply_exit(&reply),
                 error.get("code").and_then(JsonValue::as_str),
             ) {
                 (Some(3), Some("NOT_FOUND")) if method != "list" => {
@@ -3481,11 +3612,7 @@ impl FosRuntime {
             return lost(self);
         }
         if let Some(error) = reply.get("error") {
-            let Some(code) = reply
-                .get("exit_code")
-                .and_then(JsonValue::as_i64)
-                .and_then(|v| u8::try_from(v).ok())
-            else {
+            let Some(code) = reply_exit(&reply) else {
                 return lost(self);
             };
             // No peer-controlled text (including a reflected key) becomes
@@ -3931,11 +4058,7 @@ impl FosRuntime {
             return lost(self);
         }
         if let Some(error) = reply.get("error") {
-            let Some(code) = reply
-                .get("exit_code")
-                .and_then(JsonValue::as_i64)
-                .and_then(|v| u8::try_from(v).ok())
-            else {
+            let Some(code) = reply_exit(&reply) else {
                 return lost(self);
             };
             if reply.get("data") != Some(&JsonValue::Null)
@@ -4171,6 +4294,14 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                             .map_or_else(|| "false".to_string(), toon_scalar);
                         out.push_str(&format!("{pad}  {c},{r},{e},{d}\n"));
                     }
+                } else if indent == 0 && k == "warnings" && !items.is_empty() {
+                    let count = items.len();
+                    out.push_str(&format!("warnings[{count}]{{code,message,field}}:\n"));
+                    for item in items {
+                        let cell = |key| item.get(key).map_or("null".to_string(), toon_scalar);
+                        let (code, message) = (cell("code"), cell("message"));
+                        out.push_str(&format!("  {code},{message},{}\n", cell("field")));
+                    }
                 } else if items.is_empty() {
                     out.push_str(&format!("{pad}{k}[0]:\n"));
                 } else {
@@ -4187,28 +4318,31 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
     }
 }
 
+/// The fields of a reply, in the order of Appendix D.1.
+const FIELDS: [&str; 7] = [
+    "ok",
+    "tool_version",
+    "data",
+    "meta",
+    "warnings",
+    "commands",
+    "error",
+];
+
 pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
+    let fields = FIELDS
+        .iter()
+        .filter_map(|&name| Some((name, env.get(name)?)));
     match format {
-        OutputFormat::Json => env.to_canonical_string(),
+        OutputFormat::Json => {
+            let fields = fields.map(|(name, v)| format!("\"{name}\":{}", v.to_canonical_string()));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
+        }
         OutputFormat::Toon => {
             let mut out = String::new();
-            if let JsonValue::Object(map) = env {
-                // Canonical Appendix D.9 top-level key order
-                for key in [
-                    "ok",
-                    "tool_version",
-                    "data",
-                    "meta",
-                    "warnings",
-                    "commands",
-                    "error",
-                ] {
-                    if let Some(v) = map.get(key) {
-                        let mut single = BTreeMap::new();
-                        single.insert(key.to_string(), v.clone());
-                        render_toon_obj(&single, 0, &mut out);
-                    }
-                }
+            for (name, v) in fields {
+                let single = BTreeMap::from([(name.to_string(), v.clone())]);
+                render_toon_obj(&single, 0, &mut out);
             }
             out
         }
@@ -4269,6 +4403,12 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
                 }
             } else if let Some(data) = env.get("data") {
                 out.push_str(&format!("{}\n", data.to_canonical_string()));
+            }
+            let warnings = env.get("warnings").and_then(JsonValue::as_array);
+            for warning in warnings.unwrap_or_default() {
+                // As a scalar of TOON a text has no control characters.
+                let cell = |key| warning.get(key).map_or(String::new(), toon_scalar);
+                out.push_str(&format!("WARNING {}: {}\n", cell("code"), cell("message")));
             }
             out
         }
@@ -4339,17 +4479,20 @@ pub fn verify_cli_stream_with_options(
             {
                 return Err("INVALID_ENVELOPE: incomplete CLI envelope".into());
             }
+            let warnings = parsed.get("warnings").and_then(JsonValue::as_array);
+            if !warnings.unwrap_or_default().iter().all(is_warning) {
+                return Err("INVALID_ENVELOPE: a warning without a code and a message".into());
+            }
+            if parsed.as_object().and_then(unknown_field).is_some() {
+                return Err("INVALID_ENVELOPE: a field that Appendix D.1 does not know".into());
+            }
             if ok && parsed.get("error").is_some() {
                 return Err("INVALID_ENVELOPE: ok=true must not carry error".to_string());
             }
             if !ok && parsed.get("error").is_none() {
                 return Err("INVALID_ENVELOPE: ok=false must carry error".to_string());
             }
-            if ok != (code == 0)
-                || parsed
-                    .get("exit_code")
-                    .is_some_and(|v| v.as_i64() != Some(code))
-            {
+            if ok != (code == 0) {
                 return Err("FOREIGN_EXIT_CODE: envelope and process exit disagree".into());
             }
             if let Some(expected_emb) = expected_embedding {
@@ -4494,15 +4637,20 @@ pub fn verify_cli_stream_with_options(
             }
             for (i, key) in [(4, "warnings"), (5, "commands")] {
                 let rows = children(i);
-                let columns = if key == "commands" && !rows.is_empty() {
-                    "{command,rationale,effect,destructive}"
-                } else {
-                    ""
+                let columns = match (rows.is_empty(), key) {
+                    (true, _) => "",
+                    (_, "warnings") => "{code,message,field}",
+                    _ => "{command,rationale,effect,destructive}",
                 };
                 if top_lines[i] != format!("{key}[{}]{columns}:", rows.len())
                     || rows.iter().any(|row| {
                         if key == "warnings" {
-                            !row.starts_with("  - ")
+                            let row = row.strip_prefix("  ").and_then(|row| row.split_once(','));
+                            let stable =
+                                |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+                            !row.is_some_and(|(code, _)| {
+                                !code.is_empty() && code.chars().all(stable)
+                            })
                         } else {
                             !row.starts_with("  ")
                                 || !(row.ends_with(",false") || row.ends_with(",true"))

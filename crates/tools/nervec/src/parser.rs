@@ -28,7 +28,7 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-const BUILTIN_TYPES: &[&str] = &[
+pub(crate) const BUILTIN_TYPES: &[&str] = &[
     "u8",
     "u16",
     "u32",
@@ -39,6 +39,8 @@ const BUILTIN_TYPES: &[&str] = &[
     "i128",
     "bool",
     "Text",
+    // One line that only its caller and the plane may see. It goes into a method and comes out of none.
+    "SecretText",
     "Duration",
     "Timestamp",
     "Hash",
@@ -49,6 +51,12 @@ const BUILTIN_TYPES: &[&str] = &[
     "LeaseId",
     "DirHandle",
     "LeaseAdminHandle",
+    // Visible ASCII without spaces, at most 256 bytes (FOS-INV-38).
+    "Name",
+    // A setting: a boolean, an integer or a text.
+    "Scalar",
+    // The payload of a Witness record, whose form its kind decides.
+    "WitnessPayload",
 ];
 
 const BUILTIN_ERRORS: &[&str] = &[
@@ -391,6 +399,7 @@ impl Parser {
                 "page" => TypeExpr::Page(Box::new(inner)),
                 "Epistemic" => TypeExpr::Epistemic(Box::new(inner)),
                 "Untrusted" => TypeExpr::Untrusted(Box::new(inner)),
+                "Map" => TypeExpr::Map(Box::new(inner)),
                 _ => {
                     return Err(Diagnostic {
                         code: "UnknownGenericType",
@@ -559,6 +568,7 @@ impl Parser {
         let mut dry_run = false;
         let mut errors = Vec::new();
         let mut tier = None;
+        let mut wire = None;
 
         loop {
             self.skip_docs();
@@ -635,6 +645,28 @@ impl Parser {
                     self.expect_sym(';')?;
                     tier = Some(tname);
                 }
+                "wire" => {
+                    let tok = self.cur().clone();
+                    let TokKind::Str(wname) = tok.kind else {
+                        return Err(Diagnostic {
+                            code: "ExpectedWireName",
+                            span: tok.span,
+                            method: Some(name.clone()),
+                            message: "expected a quoted name after `wire`".to_string(),
+                        });
+                    };
+                    self.pos += 1;
+                    if wire.is_some() {
+                        return Err(Diagnostic {
+                            code: "DuplicateWireClause",
+                            span: cspan,
+                            method: Some(name.clone()),
+                            message: format!("duplicate `wire` declaration on method `{name}`"),
+                        });
+                    }
+                    self.expect_sym(';')?;
+                    wire = Some(wname);
+                }
                 other => {
                     return Err(Diagnostic {
                         code: "UnknownMethodClause",
@@ -657,6 +689,7 @@ impl Parser {
             dry_run,
             errors,
             tier,
+            wire,
             span,
         })
     }
@@ -776,6 +809,12 @@ pub fn parse_and_validate(src: &str) -> Result<InterfaceDef, Vec<Diagnostic>> {
     } else {
         Err(diagnostics)
     }
+}
+
+fn is_wire_name(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let word = |w: &str| w.starts_with(|c: char| c.is_ascii_lowercase()) && w.bytes().all(plain);
+    name.contains('.') && name.split('.').all(word)
 }
 
 pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
@@ -907,6 +946,53 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
         }
     };
 
+    // A secret that a peer sends is a parameter and nothing else. A keyed method keeps a digest
+    // of its request, on which anybody who reads the log could test their guesses.
+    let holds_secret = |ty: &TypeExpr| {
+        let mut names = Vec::new();
+        ty.collect_named(&mut names);
+        names.iter().any(|name| name == "SecretText")
+    };
+    let misplaced = |span: Span, method: Option<&str>, message: String| Diagnostic {
+        code: "MisplacedSecret",
+        span,
+        method: method.map(ToOwned::to_owned),
+        message,
+    };
+    let fields = iface.records.iter().flat_map(|r| &r.fields);
+    for f in fields.chain(iface.errors.iter().flat_map(|e| &e.fields)) {
+        if holds_secret(&f.ty) {
+            let message = format!(
+                "field `{}` cannot hold a secret, only a parameter can",
+                f.name
+            );
+            diags.push(misplaced(f.span, None, message));
+        }
+    }
+    for m in iface.services.iter().flat_map(|svc| &svc.methods) {
+        let of = |message: String| misplaced(m.span, Some(&m.name), message);
+        let secrets = m.params.iter().filter(|p| holds_secret(&p.ty)).count();
+        let mut types = m.params.iter().map(|p| &p.ty);
+        if holds_secret(&m.ret) || types.any(|ty| holds_secret(ty) != ty.is_secret()) {
+            diags.push(of(format!(
+                "`{}` can only take `SecretText` or `Option<SecretText>`",
+                m.name
+            )));
+        }
+        if secrets > 1 {
+            diags.push(of(format!(
+                "`{}` takes {secrets} secrets, and a command can read one",
+                m.name
+            )));
+        }
+        if secrets > 0 && m.idempotency_key {
+            diags.push(of(format!(
+                "`{}` has a key, so it cannot take a secret",
+                m.name
+            )));
+        }
+    }
+
     for r in &iface.records {
         let mut seen = BTreeSet::new();
         for f in &r.fields {
@@ -938,6 +1024,7 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
     }
 
     let mut seen_services = BTreeSet::new();
+    let mut seen_wire_names = BTreeSet::new();
     for svc in &iface.services {
         if !seen_services.insert(&svc.name) {
             diags.push(Diagnostic {
@@ -955,6 +1042,25 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                     span: m.span,
                     method: Some(m.name.clone()),
                     message: format!("duplicate method `{}` in service `{}`", m.name, svc.name),
+                });
+            }
+            let wire = m.wire_name(&svc.name);
+            if m.wire.is_some() && !is_wire_name(&wire) {
+                diags.push(Diagnostic {
+                    code: "InvalidWireName",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "`{wire}` is no wire name: use words of a-z, 0-9 and `-`, joined by dots"
+                    ),
+                });
+            }
+            if !seen_wire_names.insert(wire.clone()) {
+                diags.push(Diagnostic {
+                    code: "DuplicateWireName",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!("two methods have the wire name `{wire}`"),
                 });
             }
             // fos-gad core requirement: every method MUST declare an effect class!
@@ -1048,7 +1154,8 @@ fn type_contains_capability_handle<'a>(
         | TypeExpr::Page(inner)
         | TypeExpr::List(inner)
         | TypeExpr::Epistemic(inner)
-        | TypeExpr::Untrusted(inner) => type_contains_capability_handle(inner, records, visited),
+        | TypeExpr::Untrusted(inner)
+        | TypeExpr::Map(inner) => type_contains_capability_handle(inner, records, visited),
         TypeExpr::Named(n) => {
             if n.ends_with("Handle") {
                 return true;

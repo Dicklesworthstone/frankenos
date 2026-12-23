@@ -42,24 +42,59 @@ mixed dialects, malformed IDs, oversized or incomplete lines, and authority
 fields supplied by the peer. Preserve string and integer IDs. A disconnect
 ends that session and never replays a call.
 
-An ordinary peer of the workspace socket gets only the bound workspace's
+**A channel with a session** (`fos-zckc7.6`) has the tools of its agent. The
+handshake presents the name and the secret of a session of `nerve.sock` in
+`_meta["fos/session"]`, and the server checks both again for every request.
+So a channel ends with its session, and one session cannot use the name of
+another. A call goes the way of a request on `nerve.sock`: the same
+arguments, effect class, approvals, operation log and envelope.
+
+* `tools/list` has the methods with `tier core` in `nerve/*.nerve`, because a
+  harness shows every listed tool to its model. The tool
+  `fos_catalogue_search` finds all methods by words, 20 at a time, and
+  `fos_catalogue_invoke` calls one by its name. Neither shows a method that
+  only a person may call (`approval.vote`) or that is always refused.
+* A tool has the wire name of its method with `fos_` before it and `_` for
+  `.` and `-`. `_meta["fos/method"]` has the wire name itself.
+* A tool that takes a secret marks that field `writeOnly`, and its description
+  says that the client may keep the arguments of its calls (`fos-zckc7.21`).
+  The gateway cannot prevent that. A command reads a secret from its input.
+* A refusal of a method is a result with `isError` and its envelope in
+  `structuredContent`. Protocol errors are for malformed requests and for a
+  handshake with a session that is unknown, ended or expired.
+* `_meta["fos/op_id"]` names the operation, in a call and in its result. A
+  call without one gets the name that `fos` would give it: from the
+  principal, the method and the idempotency key, or else a random one.
+
+`fos mcp serve --profile DIR --actor NAME` starts such a gateway on standard
+input and output. It introduces the session as every `fos` command does and
+hands the secret to its child in the environment. The harness never sees it.
+Each request has a channel of its own that repeats the handshake, because a
+harness can be silent for hours and the server has 16 channels at most. When
+the server is away, a request waits for up to five seconds and is then
+refused as not sent. When a reply is lost, the harness gets an error with the
+name of the operation, to ask `fos_op_reconcile` about. It never repeats a
+call itself.
+
+**A channel without a session** gets only the bound workspace's
 R0 situation report under `hosted.observer`. Without a workspace it gets
-no tools. Serve the validated `fos.workspace@2` core descriptor from
+no tools. Serve the validated `fos.workspace@3` core descriptor from
 `nervec`, accepting only the channel-local handle `bound`. Project the
 declared fields and encode wide counters as decimal strings. Neither the
 workspace path nor private lease and budget records belong in this report.
 Check the grant again on invocation, including when using a hosted method
-name directly. The in-process profile owner can bind the existing HST.02
-operator workflows to a fresh channel before completing initialization.
-That grant never crosses the wire. A connection number is for correlation
-only and cannot be presented to the gateway to obtain rights.
+name directly. A connection number is for correlation only and cannot be
+presented to the gateway to obtain rights.
 
 The Hosted control uses two simultaneous connections, attempts to call
 before initialization, tries a forged principal and a hidden mutator,
 and checks discovery and a successful read against the workspace. It also
-checks a second profile without that grant. FastMCP is an external client
-until its dependency closure is admitted. This does not qualify native
-transport, client OAuth, or the complete AGT.04 tool catalogue.
+checks a second profile without that grant. `scripts/test_fos_plane_e2e.py`
+makes the same calls of every method on `nerve.sock`, as `fos` commands and
+as tools, and compares each result. It has 24 harnesses open at once while
+the server starts again, and tries a forged and an ended session and a tool
+that nobody defined. FastMCP is an external client until its dependency
+closure is admitted. This does not qualify native transport or client OAuth.
 
 ## Nerve interface
 

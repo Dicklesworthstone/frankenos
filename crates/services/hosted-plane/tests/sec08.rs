@@ -141,10 +141,10 @@ fn fos_nffg_fos_6165_authoritative_revocation_delegation_recovery_and_epistemic_
     assert!(auth.verify_session_active(&bound.session_id).is_ok());
 
     // Revoking `appr-id` refuses subsequent approvals AND double-revoke refuses cleanly!
-    assert_eq!(auth.attempt_grant_approval_with_key("appr-id"), Ok(()));
+    assert_eq!(auth.may_approve("appr-id"), Ok(()));
     auth.revoke_key("human/admin", "appr-id").unwrap();
     assert_eq!(
-        auth.attempt_grant_approval_with_key("appr-id"),
+        auth.may_approve("appr-id"),
         Err(IdentityError::KeyRevokedAuthoritatively("appr-id".into()))
     );
     assert_eq!(

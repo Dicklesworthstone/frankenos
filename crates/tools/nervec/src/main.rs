@@ -3,10 +3,12 @@
 
 use nervec::check::check_evolution;
 use nervec::codegen::{
-    generate_bundle, verify_bundle_inventory, verify_wire_against_generated, write_bundle,
+    generate_bundle, method_table, verify_bundle_inventory, verify_wire_against_generated,
+    write_bundle,
 };
 use nervec::contract_kit::{
-    run_contract_kit, run_cross_transport_retry_matrix, validate_agent_envelope,
+    judge_replies, reply_exit, run_contract_kit, run_cross_transport_retry_matrix,
+    validate_agent_envelope,
 };
 use nervec::fos_cli::{
     FOS_TOOL_VERSION, FosRuntime, OutputFormat, render_envelope, run_fos_retry_scenario,
@@ -18,6 +20,7 @@ use nervec::hosted::{
 };
 use nervec::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use nervec::parser::parse_and_validate;
+use nervec::plane_session::PlaneSession;
 use nervec::validator::validate_binding_trace_json;
 use std::collections::BTreeMap;
 use std::env;
@@ -165,6 +168,40 @@ fn cmd_generate(args: &[String]) -> ExitCode {
         ("artifacts", JsonValue::Array(names)),
     ]));
     ExitCode::SUCCESS
+}
+
+/// Print the table of methods that the hosted plane is built from.
+fn cmd_method_table(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: nervec method-table <interface.nerve>...");
+        return ExitCode::from(2);
+    }
+    let mut ifaces = Vec::new();
+    for path in args {
+        let src = match read_text(&PathBuf::from(path)) {
+            Ok(src) => src,
+            Err(rc) => return rc,
+        };
+        match parse_and_validate(&src) {
+            Ok(iface) => ifaces.push(iface),
+            Err(diags) => {
+                for diag in diags {
+                    eprintln!("{path}: {diag}");
+                }
+                return ExitCode::from(1);
+            }
+        }
+    }
+    match method_table(&ifaces) {
+        Ok(table) => {
+            print!("{table}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_check(args: &[String]) -> ExitCode {
@@ -505,6 +542,64 @@ fn cmd_contract_kit(args: &[String]) -> ExitCode {
             ]));
             ExitCode::from(1)
         }
+    }
+}
+
+/// Judge the replies of any server, one in each line of a file or of standard input. `--foreign`
+/// names a text of another principal, which no reply may show without its mark.
+fn cmd_judge_replies(args: &[String]) -> ExitCode {
+    let (mut foreign, mut file) = (Vec::new(), None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match (arg == "--foreign").then(|| rest.next()) {
+            Some(Some(text)) => foreign.push(text.as_str()),
+            None if file.is_none() && !arg.starts_with("--") => file = Some(PathBuf::from(arg)),
+            _ => {
+                eprintln!("usage: nervec judge-replies [--foreign <text>]... [<file>]");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let unavailable = |code: &str, message: &str| {
+        print_json(&jobj(vec![
+            ("status", jstr("unavailable")),
+            ("code", jstr(code)),
+            ("message", jstr(message)),
+        ]));
+        ExitCode::from(2)
+    };
+    let text = match file {
+        Some(path) => match read_text(&path) {
+            Ok(text) => text,
+            Err(rc) => return rc,
+        },
+        None => match std::io::read_to_string(std::io::stdin()) {
+            Ok(text) => text,
+            Err(e) => return unavailable("IO_ERROR", &format!("failed to read the replies: {e}")),
+        },
+    };
+    let (judged, refused) = judge_replies(&text, &foreign);
+    if judged == 0 {
+        return unavailable("NO_REPLIES", "there was no reply to judge");
+    }
+    let passed = refused.is_empty();
+    let refused = refused.iter().map(|(line, why)| {
+        jobj(vec![
+            ("line", JsonValue::Int(*line as i64)),
+            ("row", jstr(why.row)),
+            ("code", jstr(why.code)),
+            ("detail", jstr(&why.detail)),
+        ])
+    });
+    print_json(&jobj(vec![
+        ("status", jstr(if passed { "passed" } else { "failed" })),
+        ("judged", JsonValue::Int(judged as i64)),
+        ("refused", JsonValue::Array(refused.collect())),
+    ]));
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 
@@ -1126,7 +1221,6 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         if let Err(err) = verify_wire_against_generated(&bundle_dir, "mcp", method, &arg_doc) {
             let structured = jobj(vec![
                 ("ok", JsonValue::Bool(false)),
-                ("exit_code", JsonValue::Int(2)),
                 ("tool_version", jstr("nervec-mcp-surface/0.1.0")),
                 ("data", JsonValue::Null),
                 (
@@ -1217,11 +1311,7 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
     let frame = jobj(frame_pairs);
 
     let emit_mcp = |rpc_id: JsonValue, env: JsonValue| -> ExitCode {
-        let exit = env
-            .get("exit_code")
-            .and_then(JsonValue::as_i64)
-            .and_then(|c| u8::try_from(c).ok())
-            .unwrap_or(16);
+        let exit = reply_exit(&env).unwrap_or(16);
         let is_err = env.get("ok").and_then(JsonValue::as_bool) != Some(true);
         print_json(&jobj(vec![
             ("jsonrpc", jstr("2.0")),
@@ -1237,8 +1327,16 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         ExitCode::from(exit)
     };
 
-    let make_local_err = |code: i64,
-                          class: &str,
+    let ask_status = jobj(vec![
+        (
+            "command",
+            jstr("fos lease status --idempotency-key <saved-key>"),
+        ),
+        ("rationale", jstr("Ask what became of the request")),
+        ("effect", jstr("R0")),
+        ("destructive", JsonValue::Bool(false)),
+    ]);
+    let make_local_err = |class: &str,
                           err_code: &str,
                           msg: &str,
                           wrote: &str,
@@ -1246,7 +1344,6 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                           fix: Vec<JsonValue>| {
         jobj(vec![
             ("ok", JsonValue::Bool(false)),
-            ("exit_code", JsonValue::Int(code)),
             ("tool_version", jstr("nervec-mcp-surface/0.1.0")),
             ("data", JsonValue::Null),
             (
@@ -1279,13 +1376,12 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         Err(_) => emit_mcp(
             rpc_id,
             make_local_err(
-                7,
                 "unavailable",
                 "HOSTED_TRANSPORT_ERROR",
                 "MCP transport could not connect before admission",
                 "none",
                 true,
-                vec![jstr("retry connection after service becomes reachable")],
+                vec![],
             ),
         ),
         Ok(Err(_)) => {
@@ -1293,26 +1389,24 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                 emit_mcp(
                     rpc_id,
                     make_local_err(
-                        11,
                         "unknown_outcome",
                         "REPLY_LOST_UNKNOWN",
                         "dispatch may have occurred; do not resend; query fos_lease_status by saved key",
                         "unknown",
                         false,
-                        vec![jstr("fos_lease_status --idempotency-key <saved-key>")],
+                        vec![ask_status.clone()],
                     ),
                 )
             } else {
                 emit_mcp(
                     rpc_id,
                     make_local_err(
-                        7,
                         "unavailable",
                         "REPLY_UNAVAILABLE",
                         "could not verify read-only MCP reply",
                         "none",
                         true,
-                        vec![jstr("retry read-only query")],
+                        vec![],
                     ),
                 )
             }
@@ -1339,20 +1433,18 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                     return emit_mcp(
                         rpc_id,
                         make_local_err(
-                            11,
                             "unknown_outcome",
                             "UNVERIFIED_MUTATION_REPLY",
                             "untrusted or wrong-class MCP reply after possible mutation; query fos_lease_status",
                             "unknown",
                             false,
-                            vec![jstr("fos_lease_status --idempotency-key <saved-key>")],
+                            vec![ask_status.clone()],
                         ),
                     );
                 }
                 return emit_mcp(
                     rpc_id,
                     make_local_err(
-                        7,
                         "unavailable",
                         "UNVERIFIED_READ_REPLY",
                         "untrusted or wrong-class MCP reply on read",
@@ -1466,12 +1558,7 @@ fn cmd_approve_challenge(args: &[String]) -> ExitCode {
     match send_unix_line(&sock_path, &jobj(pairs)) {
         Ok(Ok(reply)) => {
             print_json(&reply);
-            let exit = reply
-                .get("exit_code")
-                .and_then(JsonValue::as_i64)
-                .and_then(|c| u8::try_from(c).ok())
-                .unwrap_or(16);
-            ExitCode::from(exit)
+            ExitCode::from(reply_exit(&reply).unwrap_or(16))
         }
         _ => {
             eprintln!("approve-challenge transport failed");
@@ -2057,17 +2144,19 @@ service Telemetry {
                         drop(stream);
                         continue;
                     }
-                    let mut data_fields = vec![
-                        ("echo_method", jstr(method)),
-                        ("echo_args", args),
-                        ("witness_seq", JsonValue::Int(42)),
-                    ];
-                    if is_dry {
-                        data_fields.push(("dry_run", JsonValue::Bool(true)));
-                    }
+                    let ignores = args.get("target").and_then(JsonValue::as_str)
+                        == Some("src/ignores-dry-run");
                     let reply = jobj(vec![
                         ("ok", JsonValue::Bool(true)),
-                        ("data", jobj(data_fields)),
+                        (
+                            "data",
+                            jobj(vec![
+                                ("echo_method", jstr(method)),
+                                ("echo_args", args),
+                                ("dry_run", JsonValue::Bool(is_dry && !ignores)),
+                                ("witness_seq", jstr("42")),
+                            ]),
+                        ),
                         ("meta", jobj(vec![("request_id", jstr(req_id))])),
                     ]);
                     let mut wire = reply.to_canonical_string();
@@ -2164,6 +2253,37 @@ service Telemetry {
     }
     verify_cli_stream_with_options(OutputFormat::Toon, rc, &out, Some("Hosted"), None)?;
 
+    // Fault control: a peer that does not say that it only previewed may have
+    // made the change (`fos-1hy83`).
+    let (rc, out, _) = run_nervec_fos_cmd(
+        &nervec_bin,
+        &[
+            "--nerve",
+            &custom_nerve_str,
+            "telemetry",
+            "reset",
+            "--target",
+            "src/ignores-dry-run",
+            "--reason",
+            "maintenance",
+            "--idempotency-key",
+            "k-reset-2",
+            "--dry-run",
+            "--socket",
+            &mock_sock_str,
+            "--format",
+            "json",
+        ],
+    )?;
+    if rc != 11 {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = srv_thread.join();
+        return Err(format!(
+            "Suite A ignored dry run expected exit 11, got {rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+
     // Fault control: live R2 reset with mid-flight peer disconnect MUST return exit 11 OUTCOME_UNKNOWN
     drop_next_reset.store(true, Ordering::SeqCst);
     let (rc, out, _) = run_nervec_fos_cmd(
@@ -2244,9 +2364,9 @@ service Telemetry {
     stop_flag.store(true, Ordering::SeqCst);
     let _ = srv_thread.join();
     let observed_count = observed_frames.lock().map(|g| g.len()).unwrap_or(0);
-    if observed_count != 4 {
+    if observed_count != 5 {
         return Err(format!(
-            "Suite A expected exactly 4 observed socket frames (negative controls must send 0), got {observed_count}"
+            "Suite A expected exactly 5 observed socket frames (negative controls must send 0), got {observed_count}"
         ));
     }
     if rc_new != 0 {
@@ -2408,7 +2528,7 @@ service Telemetry {
         .ok_or_else(|| "Suite B capabilities missing data.methods".to_string())?;
     if ws_cmds.len() != 41 {
         return Err(format!(
-            "Suite B expected 41 methods (2 discovery + 39 fos.workspace@2), got {}",
+            "Suite B expected 41 methods (2 discovery + 39 fos.workspace@3), got {}",
             ws_cmds.len()
         ));
     }
@@ -2585,24 +2705,26 @@ service Telemetry {
 
     // B7: Acquire lease over `nerve.sock`, execute real leased `workspace edit`, verify disk bytes,
     //     reconcile with `workspace edit-status`, then roll back via `workspace undo`!
-    let lease_resp = send_plane_rpc(
-        &nerve_sock,
-        &jobj(vec![
-            ("request_id", jstr("self-test-lease-1")),
-            ("surface", jstr("fos")),
-            ("principal", jstr(SUITE_B_AGENT)),
-            ("tool_participating", JsonValue::Bool(true)),
-            ("op_id", jstr("op-self-test-lease-1")),
-            ("method", jstr("workspace.lease.acquire")),
-            (
-                "args",
-                jobj(vec![
-                    ("path", jstr("demo.txt")),
-                    ("reason", jstr("nervec-fos-self-test")),
-                ]),
-            ),
-        ]),
-    )?;
+    //     The edit above introduced this agent, and its secret is where `nervec fos` keeps it.
+    let session = PlaneSession::of(&nerve_sock, SUITE_B_AGENT)
+        .map_err(|e| format!("session of {SUITE_B_AGENT}: {e}"))?;
+    let mut lease = vec![
+        ("request_id", jstr("self-test-lease-1")),
+        ("surface", jstr("fos")),
+        ("principal", jstr(SUITE_B_AGENT)),
+        ("tool_participating", JsonValue::Bool(true)),
+        ("op_id", jstr("op-self-test-lease-1")),
+        ("method", jstr("workspace.lease.acquire")),
+        (
+            "args",
+            jobj(vec![
+                ("path", jstr("demo.txt")),
+                ("reason", jstr("nervec-fos-self-test")),
+            ]),
+        ),
+    ];
+    lease.extend(session.secret().map(|secret| ("session", jstr(secret))));
+    let lease_resp = send_plane_rpc(&nerve_sock, &jobj(lease))?;
     if lease_resp.get("ok").and_then(JsonValue::as_bool) != Some(true) {
         return Err(format!(
             "Suite B workspace.lease.acquire failed: {}",
@@ -2667,21 +2789,30 @@ service Telemetry {
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
 
-    let (rc, out, _) = run_nervec_fos_cmd(
-        &nervec_bin,
-        &[
-            "--nerve",
-            &ws_nerve_str,
-            "workspace",
-            "undo",
-            "--principal",
-            SUITE_B_AGENT,
-            "--plane-socket",
-            &nerve_sock_str,
-            "--format",
-            "json",
-        ],
-    )?;
+    // Without `--agent` it would undo everybody's work, which a person has to
+    // allow. Its own work the agent may undo alone.
+    let undo = [
+        "--nerve",
+        &ws_nerve_str,
+        "workspace",
+        "undo",
+        "--principal",
+        SUITE_B_AGENT,
+        "--plane-socket",
+        &nerve_sock_str,
+        "--format",
+        "json",
+        "--agent",
+        SUITE_B_AGENT,
+    ];
+    let (rc, out, _) = run_nervec_fos_cmd(&nervec_bin, &undo[..undo.len() - 2])?;
+    if rc != 91 || !ws_dir.join("demo.txt").exists() {
+        return Err(format!(
+            "Suite B undo of everybody's work expected exit 91 and the file, got rc={rc}: {out}"
+        ));
+    }
+    verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
+    let (rc, out, _) = run_nervec_fos_cmd(&nervec_bin, &undo)?;
     if rc != 0 || ws_dir.join("demo.txt").exists() {
         return Err(format!(
             "Suite B workspace undo failed or left demo.txt: rc={rc} out={out}"
@@ -2886,7 +3017,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: nervec <parse|generate|check|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|retry-matrix|fos|fos-scenario|fos-workspace-self-test|fos-verify-stream|hosted-sample|mcp-call|approve-challenge|wait-child> ..."
+            "usage: nervec <parse|generate|check|method-table|validate-binding|verify-wire|verify-bundle|verify-parity|contract-kit|judge-replies|retry-matrix|fos|fos-scenario|fos-workspace-self-test|fos-verify-stream|hosted-sample|mcp-call|approve-challenge|wait-child> ..."
         );
         return ExitCode::from(2);
     };
@@ -2894,11 +3025,13 @@ fn main() -> ExitCode {
         "parse" => cmd_parse(rest),
         "generate" => cmd_generate(rest),
         "check" => cmd_check(rest),
+        "method-table" => cmd_method_table(rest),
         "validate-binding" => cmd_validate_binding(rest),
         "verify-wire" => cmd_verify_wire(rest),
         "verify-bundle" => cmd_verify_bundle(rest),
         "verify-parity" => cmd_verify_parity(rest),
         "contract-kit" => cmd_contract_kit(rest),
+        "judge-replies" => cmd_judge_replies(rest),
         "retry-matrix" => cmd_retry_matrix(rest),
         "fos" => cmd_fos(rest),
         "fos-scenario" => cmd_fos_scenario(rest),

@@ -41,19 +41,26 @@ import io
 import json
 import os
 import platform
+import re
 import select
+import shlex
+import signal
 import socket
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import test_hst02_e2e as hst02  # noqa: E402
 
 
 def file_sha256(path: Path | None) -> str | None:
@@ -62,7 +69,88 @@ def file_sha256(path: Path | None) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def file_name(text: str) -> str:
+    """The name that the clients give a file (crates/tools/nervec/src/plane_session.rs)."""
+    plain = b"abcdefghijklmnopqrstuvwxyz0123456789-_"
+    return "".join(chr(b) if b in plain or (b == 46 and at) else f"%{b:02x}" for at, b in enumerate(text.encode()))
+
+
+def session_file(sock_path: Path, principal: str) -> Path:
+    place = str(sock_path.parent.resolve() / sock_path.name)
+    return Path(os.environ["FOS_SESSION_DIR"]) / file_name(place) / file_name(principal)
+
+
+def session_secret(sock_path: Path, principal: str) -> str:
+    """The secret that the clients use for this name here, or a new one that they will use."""
+    file = session_file(sock_path, principal)
+    if file.is_file():
+        return file.read_text().strip()
+    secret = "fos-session-" + os.urandom(32).hex()
+    reply = send_nerve_rpc(sock_path, {
+        "request_id": "introduction", "surface": "fos", "principal": principal, "tool_participating": True,
+        "op_id": f"op-introduction-{principal}", "method": "session.register", "session": secret, "args": {},
+    })
+    if reply.get("ok") is not True:
+        raise ValueError(f"no session for {principal}: {reply}")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(secret + "\n")
+    return secret
+
+
+def share_sessions(server: Path, proxy: Path) -> None:
+    """A relay stands for the server, so the clients need the same secrets there."""
+    for file in session_file(server, "x").parent.glob("[!.]*"):
+        there = session_file(proxy, "x").parent
+        there.mkdir(parents=True, exist_ok=True)
+        (there / file.name).write_text(file.read_text())
+
+
+# A shell in a terminal of its own, which nobody in this test started: the first process ends at once.
+OTHER_TERMINAL = r"""
+import json, os, pty, select, signal, sys, time
+first = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == first:
+    time.sleep(0.01)
+os.setsid()
+answer, command = sys.argv[1], sys.argv[2:]
+child, tty = pty.fork()
+if not child:
+    os.execv(command[0], command)
+seen, answered, end = b"", False, time.monotonic() + 40
+while time.monotonic() < end:
+    if not select.select([tty], [], [], 0.5)[0]:
+        continue
+    try:
+        piece = os.read(tty, 4096)
+    except OSError:
+        break
+    if not piece:
+        break
+    seen += piece
+    if not answered and (b"leaves it open: " in seen or b"to end it: " in seen):
+        os.write(tty, answer.encode() + b"\n")
+        answered = True
+else:
+    os.kill(child, signal.SIGKILL)
+code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+print(json.dumps({"code": code, "answered": answered, "seen": seen.decode("utf-8", "replace")}))
+"""
+
+
+def at_another_terminal(answer: str, *command: str) -> dict[str, object]:
+    run = subprocess.run([sys.executable, "-I", "-c", OTHER_TERMINAL, answer, *command],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    if not run.stdout:
+        raise ValueError(f"no terminal: {run.stderr[-300:]}")
+    return json.loads(run.stdout)
+
+
 def send_nerve_rpc(sock_path: Path, req: dict[str, object]) -> dict[str, object]:
+    if "session" not in req:
+        req = {**req, "session": session_secret(sock_path, str(req["principal"]))}
+    req = {**req, "args": hst02.as_sent(str(req["method"]), req["args"])}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(8)
         conn.connect(str(sock_path))
@@ -71,7 +159,7 @@ def send_nerve_rpc(sock_path: Path, req: dict[str, object]) -> dict[str, object]
             raw = stream.readline(1048577)
     if not raw:
         raise ValueError("nerve.sock closed without reply")
-    return json.loads(raw.decode("utf-8"))
+    return hst02.read(raw)
 
 
 def run_plane(plane_bin: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -85,15 +173,14 @@ def run_plane(plane_bin: Path, args: list[str]) -> subprocess.CompletedProcess[s
 
 def classify_missing_shell_exit(
     *,
-    direct_ok: bool,
     socket_ok: bool,
     mcp_ok: bool,
     nervec_ok: bool,
-    direct_only: bool,
+    without_shell: bool,
 ) -> int:
-    if not (direct_ok and socket_ok and mcp_ok and nervec_ok):
+    if not (socket_ok and mcp_ok and nervec_ok):
         return 1
-    return 0 if direct_only else 2
+    return 0 if without_shell else 2
 
 
 def find_bin(explicit: Path | None, candidates: tuple[Path, ...]) -> Path | None:
@@ -105,7 +192,9 @@ def find_bin(explicit: Path | None, candidates: tuple[Path, ...]) -> Path | None
     return None
 
 
-def run_fos(fos_bin: Path, nerve_sock: Path | None, script: str, *, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_fos(fos_bin: Path, nerve_sock: Path | None, script: str, *, env_extra: dict[str, str] | None = None,
+            given: str = "") -> subprocess.CompletedProcess[str]:
+    """`given` is the standard input. A secret goes there."""
     cmd = [str(fos_bin)]
     if nerve_sock is not None:
         cmd.extend(["--nerve-sock", str(nerve_sock)])
@@ -114,16 +203,64 @@ def run_fos(fos_bin: Path, nerve_sock: Path | None, script: str, *, env_extra: d
     env.pop("FOS_NERVE_SOCK", None)
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
+    return subprocess.run(cmd, input=given, capture_output=True, text=True, timeout=20, env=env)
+
+
+PEOPLE: dict[Path, hst02.Person] = {}
+
+
+def approve(sock: Path, name: str) -> None:
+    """A person at another terminal gives this approval."""
+    if sock.parent not in PEOPLE:
+        PEOPLE[sock.parent] = hst02.Person(sock.parent)
+    given = PEOPLE[sock.parent].approve(name)
+    if not given["ok"]:
+        raise ValueError(f"nobody approved {name}: {given}")
+
+
+def run_approved(fos_bin: Path, nerve_sock: Path, script: str, given: str = "") -> subprocess.CompletedProcess[str]:
+    """Commands joined by `&&`. Where one needs an approval, its caller runs the command that the refusal names, a
+    person approves, and it runs again."""
+    out, err = "", ""
+    for command in script.split(" && "):
+        run = run_fos(fos_bin, nerve_sock, command, given=given)
+        if run.returncode == 91:
+            # With --json the refusal is one envelope and names no command.
+            said = run_fos(fos_bin, nerve_sock, command.replace(" --json", ""), given=given) if "--json" in command else run
+            ask = re.search(r"^1\. ask: (.+)$", said.stderr, re.M)
+            asked = run_fos(fos_bin, nerve_sock, ask[1]) if ask else said
+            if asked.returncode:
+                raise ValueError(f"no approval of `{command}`: {said.stderr[-400:]} {asked.stderr[-400:]}")
+            name = ask[1].split()[3]
+            approve(nerve_sock, name)
+            run = run_fos(fos_bin, nerve_sock, f"{command} --require-approval {name}", given=given)
+        out, err = out + run.stdout, err + run.stderr
+        if run.returncode:
+            break
+    return subprocess.CompletedProcess(script, run.returncode, out, err)
+
+
+def approved_rpc(sock: Path, req: dict[str, object]) -> dict[str, object]:
+    """A request, sent again with the approval that it needs."""
+    refused = send_nerve_rpc(sock, req)["error"]
+    if refused["code"] != "APPROVAL_REQUIRED":
+        raise ValueError(f"{req['method']} needs no approval: {refused}")
+    name, effect = f"ask-{req['op_id']}", {key: refused["evidence"][key] for key in ("effect_method", "effect_args")}
+    asked = send_nerve_rpc(sock, {**req, "request_id": name, "op_id": name, "method": "approval.challenge", "args": {
+        "operation_id": name, **effect, "compensation_summary": "undo it", "presence_nonce": name}})
+    if not asked["ok"]:
+        raise ValueError(f"no request for an approval: {asked}")
+    approve(sock, name)
+    return send_nerve_rpc(sock, {**req, "args": {**req["args"], "approval_op_id": name}})
 
 
 def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> dict:
     """Track the faulted, restarted worker from OS observation through harvest."""
-    def call(command: str) -> dict:
-        reply = run_fos(fos, server, f"fos crash {command} --json")
+    def call(command: str, key: str = "") -> dict:
+        reply = run_approved(fos, server, f"fos crash {command} --json", key)
         if reply.returncode != 0 or "CANARY_E2E_CORE" in reply.stdout + reply.stderr:
             raise ValueError(f"crash {command.split()[0]} failed or disclosed client data")
-        return json.loads(reply.stdout)["data"]
+        return hst02.read(reply.stdout)["data"]
 
     summary = call("list")
     crashes = summary["crashes"]
@@ -147,6 +284,7 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
             "surface": "fos", "principal": "operator", "tool_participating": True,
             "request_id": f"invalid-{field}", "op_id": f"op-{field}", "method": "crash.seal-core",
             "args": {"crash_id": crash_id, "vault_key": "k1", field: "CANARY_E2E_CORE"},
+            "session": session_secret(server, "operator"),
         }
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(5)
@@ -159,23 +297,23 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
                 or refused["meta"]["request_id"] != request["request_id"]
                 or b"CANARY_E2E_CORE" in raw or partition.exists()):
             raise ValueError(f"client field {field} reached crash capture")
-    missing = run_fos(fos, server, "fos crash seal-core absent k1")
+    missing = run_fos(fos, server, "fos crash seal-core absent", given="k1")
     if missing.returncode != 3 or "CRASH_NOT_FOUND" not in missing.stderr or partition.exists():
         raise ValueError("unknown crash accepted")
-    sealed = call(f"seal-core {crash_id} k1")
+    sealed = call(f"seal-core {crash_id}", "k1")
     opaque = partition.read_bytes()
     if (not opaque or b"worker_pid=" in opaque or b"CANARY_E2E_CORE" in opaque
             or sealed["record_digest"] != record["record_digest"] or "boot_slot" in sealed):
         raise ValueError("sealed evidence mismatch")
-    second = run_fos(fos, server, f"fos crash seal-core {crashes[1]['crash_id']} k1")
+    second = run_fos(fos, server, f"fos crash seal-core {crashes[1]['crash_id']}", given="k1")
     if second.returncode != 4 or "CRASH_CONFLICT" not in second.stderr or partition.read_bytes() != opaque:
         raise ValueError("unharvested evidence overwritten")
     if call("harvest --slot slot-a")["crash_id"] != crash_id:
         raise ValueError("harvested a different record")
-    call("unlock-vault k1")
-    if call(f"open-harvest {crash_id} --clearance operator --key k1") != original:
+    call("unlock-vault", "k1")
+    if call(f"open-harvest {crash_id} --clearance operator --key", "k1") != original:
         raise ValueError("worker observation changed during harvest")
-    private = call(f"open-harvest {crash_id} --clearance private_secret --key k1")
+    private = call(f"open-harvest {crash_id} --clearance private_secret --key", "k1")
     if private["private_payload"] != f"worker_pid={worker['new_pid']} generation={worker['generation']}":
         raise ValueError("wrong process in private diagnostic")
     return {"count": len(crashes), "signal": original["signal"], "rejected_fields": 7}
@@ -184,6 +322,7 @@ def check_worker_crash(fos: Path, server: Path, profile: Path, worker: dict) -> 
 def intercept_reply(fos: Path, server: Path, proxy: Path, command: str, *, corrupt: dict | None = None):
     """Wait for the actual service decision, then drop or misbind that one reply."""
     observed = []
+    share_sessions(server, proxy)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.settimeout(5)
         listener.bind(str(proxy))
@@ -202,7 +341,7 @@ def intercept_reply(fos: Path, server: Path, proxy: Path, command: str, *, corru
                         if corrupt:
                             bad = {**reply, "data": {**reply["data"], **corrupt}}
                             client.sendall((json.dumps(bad) + "\n").encode())
-                        observed.append(reply)
+                        observed.append(hst02.read(json.dumps(reply)))
             except (OSError, ValueError):
                 return  # No complete receipt. The caller requires one below.
 
@@ -257,33 +396,12 @@ def check_edit_retry(
     require(key.encode() not in cut, "key disclosure")
     status = run_fos(fos, server, f"fos edit-status alice --idem {key} --json")
     require(status.returncode == 0, "status by key")
-    saved = json.loads(status.stdout)["data"]
+    saved = hst02.read(status.stdout)["data"]
     require(saved["op_id"] == original["op_id"] and saved["witness_seq"] == original["witness_seq"]
             and saved["replayed"] is True and saved["charged"] == 0, "receipt identity")
 
     # Cross-surface agreement on the EXACT SAME stored operation (fos-zckc7.2):
-    # direct CLI, live nerve.sock (workspace.edit.status + op.reconcile), and nervec fos.
-    direct_st = run_plane(
-        plane,
-        [
-            "workspace-edit-status",
-            "--profile", str(profile),
-            "--workspace", str(workspace),
-            "--agent", "alice",
-            "--idempotency-key", key,
-        ],
-    )
-    require(direct_st.returncode == 0 and key not in direct_st.stdout + direct_st.stderr, "direct cross-surface status")
-    direct_saved = json.loads(direct_st.stdout)["data"]
-    require(
-        direct_saved["op_id"] == saved["op_id"]
-        and direct_saved["witness_seq"] == saved["witness_seq"]
-        and direct_saved["post_digest"] == saved["post_digest"]
-        and direct_saved["cost"] == 2
-        and direct_saved["charged"] == 0
-        and direct_saved["replayed"] is True,
-        "direct cross-surface receipt agreement",
-    )
+    # live nerve.sock (workspace.edit.status + op.reconcile) and nervec fos.
     sock_st = send_nerve_rpc(
         server,
         {
@@ -336,7 +454,7 @@ def check_edit_retry(
             timeout=20,
         )
         require(nv.returncode == 0 and key not in nv.stdout + nv.stderr, "nervec_fos status")
-        nv_data = json.loads(nv.stdout)["data"]
+        nv_data = hst02.read(nv.stdout)["data"]
         require(
             nv_data["op_id"] == saved["op_id"]
             and nv_data["witness_seq"] == saved["witness_seq"]
@@ -366,8 +484,10 @@ def check_edit_retry(
             raise ValueError("workspace edit recovery diverged at cold startup")
         ready = json.loads(cold.stdout.readline())
         require(ready.get("event") == "workspace.serve.ready", "cold startup")
+        # The log says who alice is, so her secret opens the copy as well.
+        share_sessions(server, Path(ready["nerve_sock"]))
         lookup = run_fos(fos, Path(ready["nerve_sock"]), f"fos edit-status alice --idem {key} --json")
-        require(lookup.returncode == 0 and json.loads(lookup.stdout)["data"] == saved, "cold receipt")
+        require(lookup.returncode == 0 and hst02.read(lookup.stdout)["data"] == saved, "cold receipt")
         require(cold.wait(timeout=12) == 0, "cold exit")
         done = json.loads(cold.stdout.readline())
         require(done.get("clean_teardown") and done["handled_requests"] == 1
@@ -396,7 +516,7 @@ def check_edit_retry(
             and commits[0]["seq"] == saved["witness_seq"] and commits[0]["payload"]["receipt"]["cost"] == 2, "Witness")
     situation = run_fos(fos, server, "fos situation --json")
     require(situation.returncode == 0, "situation")
-    view = json.loads(situation.stdout)["data"]
+    view = hst02.read(situation.stdout)["data"]
     budget = [r["budget"] for r in view["child_budgets"] if r["agent"] == "alice"]
     require(len(budget) == 1 and budget[0]["spent"] == 2 and budget[0]["available"] == 88
             and view["committed_edits_total"] == 1 and view["atlas_applied_seq"] == len(rows)
@@ -455,7 +575,7 @@ def check_edit_retry(
     # Corrupted edit receipts (wrong agent or cost) must fail closed as OUTCOME_UNKNOWN / TRANSPORT_INTERRUPTED.
     for tag, cmd, corruption, expect_rc, expect_code in (
         ("bad-agent", edit + opts + " --json", {"agent": "mallory"}, 11, "OUTCOME_UNKNOWN"),
-        ("bad-cost", edit + opts + " --json", {"cost": 99, "charged": 0}, 11, "OUTCOME_UNKNOWN"),
+        ("bad-cost", edit + opts + " --json", {"cost": "99", "charged": "0"}, 11, "OUTCOME_UNKNOWN"),
         ("bad-status-agent", f"fos edit-status alice --idem {key} --json", {"agent": "mallory"}, 7, "TRANSPORT_INTERRUPTED"),
     ):
         bad_rep, _ = intercept_reply(fos, server, profile.parent / f"edit-{tag}.sock", cmd, corrupt=corruption)
@@ -476,7 +596,6 @@ def check_edit_retry(
         "conflicts": ["target", "cost", "content"],
         "cross_surface_agreed": {
             "cli": {"status": "passed", "op_id": saved["op_id"], "witness_seq": saved["witness_seq"]},
-            "direct": {"status": "passed", "op_id": direct_saved["op_id"], "witness_seq": direct_saved["witness_seq"]},
             "live_socket": {"status": "passed", "op_id": sock_st["data"]["op_id"], "witness_seq": sock_st["data"]["witness_seq"]},
             "nervec_fos": nervec_surface,
         },
@@ -484,205 +603,789 @@ def check_edit_retry(
     }
 
 
-def check_direct_edit_retry(plane: Path, root: Path, *, redactions: list[str]) -> dict[str, object]:
-    """Direct hosted-plane workspace-edit regression (fos-zckc7.2): runs with zero shell dependency."""
-    def require(ok: bool, step: str) -> None:
+class KeptWalk(hst02.Plane):
+    """The walk over every method of the plane, with each reply kept. A call gets a key where its method takes one,
+    and the operations of each walk have names of their own."""
+
+    KEY_NAMES_THE_OPERATION = True  # for `fos`, and the walks that are compared make the same calls
+
+    def __init__(self, turn: str, *of: object) -> None:
+        super().__init__(*of)
+        self.turn, self.served, self.replies, self.lines = turn, hst02.definitions(), [], []
+
+    def raw(self, who, op, method, **fields):
+        op += self.turn
+        # `fos` refuses some first requests by itself, and those introduce nobody.
+        if who and ("agent", who) not in self.secrets:
+            self.introduce(who)
+        if self.served[method]["key"]:
+            fields = {"idempotency_key": op, **fields}
+
+        def send(given):
+            text = self.call(who, op, method, given)
+            self.replies.append((method, json.loads(text)))
+            self.lines.append((who, (text if isinstance(text, str) else text.decode()).strip()))
+            return text
+
+        return self.with_approval(who, op, fields, send)
+
+    def faults(self, text, op):
+        return super().faults(text, op + self.turn)
+
+
+class CommandWalk(KeptWalk):
+    """The same calls, each as a command of `fos`."""
+
+    NO_DRY_RUN = {"DRY_RUN_UNSUPPORTED", "INVALID_OPTION"}  # a method that only reads has no such option
+
+    def __init__(self, nervec: Path, *of: object) -> None:
+        super().__init__("-fos", *of)
+        self.nervec, self.exit_code = str(nervec), 0
+
+    def secret(self, who, channel="agent"):
+        if channel != "agent":
+            return super().secret(who, channel)
+        file = session_file(self.profile / "nerve.sock", who)
+        if not file.is_file():
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(super().secret(who, channel) + "\n")
+        self.secrets[channel, who] = file.read_text().strip()
+        return self.secrets[channel, who]
+
+    def call(self, who, op, method, fields):
+        # No command lets its caller name the operation, and a person votes at the prompt of `fos-sh`.
+        if op.startswith(hst02.ORDERS) or method == "approval.vote":
+            self.exit_code = None
+            return super().call(who, op, method, fields)
+        defined = self.served[method]
+        file = "workspace" if defined["interface"].startswith("fos.workspace@") else "plane"
+        given = ""
+        words = [self.nervec, "fos", "--nerve", str(ROOT / f"nerve/{file}.nerve"),
+                 *(name.lower().replace("_", "-") for name in defined["command"]), "--principal", who,
+                 "--plane-socket", str(self.profile / "nerve.sock"), "--format", "json"]
+        for name, value in fields.items():
+            if name == "dry_run":
+                words.append("--dry-run")
+                continue
+            if name in hst02.secrets_of(defined):
+                words, given = [*words, "--" + name.replace("_", "-")], value if isinstance(value, str) else json.dumps(value)
+                continue
+            if "[Name]" in defined["params"].get(name, ("",))[0]:
+                value = ",".join(value)
+            words += ["--" + name.replace("_", "-"), value if isinstance(value, str) else json.dumps(value)]
+        run = subprocess.run(words, input=given, capture_output=True, text=True, timeout=60)
+        self.exit_code = run.returncode
+        return run.stdout
+
+    def faults(self, text, op):
+        reply = json.loads(text)
+        error = reply.get("error") or {}
+        error.pop("where", None)  # only `fos` has it
+        faults = hst02.form_faults(json.dumps(reply), reply["meta"]["request_id"])
+        if self.exit_code not in (None, hst02.EXIT_CODES[error["class"]] if error else 0):
+            faults.append(("exit", self.exit_code))
+        return faults
+
+
+def in_order(value: object) -> object:
+    """Atlas sorts operations by their ids, and those differ. Sort them by their places in the log. A request and the
+    operation that it consists of begin with the same record. Which terminal a person has and at which millisecond
+    something happens is chance, so two walks can agree by accident. So is the size of a sealed crash: the number of
+    the process is in it, and that number has more or fewer digits. Only the type of such a value counts."""
+    chance = ("_at_ms", "expires_ms", "terminal", "ciphertext_bytes")
+    if isinstance(value, dict):
+        return {name: type(item).__name__ if name.endswith(chance) else in_order(item) for name, item in value.items()}
+    if isinstance(value, list):
+        kept = [in_order(item) for item in value]
+        of_log = all(isinstance(item, dict) and "intent_seq" in item for item in kept)
+        places = ("intent_seq", "commit_seq")
+        return sorted(kept, key=lambda item: [int(item[place] or 0) for place in places]) if of_log else kept
+    return value
+
+
+def differences(value: object, first: object, second: object, at: str = "") -> list[str]:
+    """Where a value is not that of two walks over the socket. What differs between those two, such as a time, has
+    to be of the same type."""
+    if type(value) is not type(first):
+        return [f"{at}: {type(value).__name__} for {type(first).__name__}"]
+    if isinstance(first, dict) and isinstance(second, dict):
+        if set(first) == set(second) != set(value):
+            return [f"{at}: {sorted(set(first) ^ set(value))}"]
+        return [place for name in first.keys() & second.keys() & value.keys()
+                for place in differences(value[name], first[name], second[name], f"{at}.{name}")]
+    if isinstance(first, list) and isinstance(second, list):
+        if len(first) == len(second) != len(value):
+            return [f"{at}: {len(value)} for {len(first)}"]
+        return [place for n, of in enumerate(zip(value, first, second)) for place in differences(*of, f"{at}[{n}]")]
+    return [f"{at}: {str(value)[:80]!r} for {str(first)[:80]!r}"] if first == second != value else []
+
+
+class Gateway:
+    """The gateway that a harness starts for its agent. It has no time limit, as that of a silent harness has none."""
+
+    def __init__(self, plane: str, profile: Path, who: str = "", secret: str = "") -> None:
+        env = {**os.environ, "FOS_MCP_PRINCIPAL": who, "FOS_MCP_SESSION": secret}
+        self.process = subprocess.Popen([plane, "mcp-stdio", "--profile", str(profile)], env=env, text=True,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.opened = self.ask("open", "initialize", protocolVersion="2024-11-05", capabilities={},
+                               clientInfo={"name": "e2e", "version": "1"})
+        self.say({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def say(self, message: dict[str, object]) -> None:
+        self.process.stdin.write(json.dumps(message) + "\n")
+        self.process.stdin.flush()
+
+    def ask(self, number: str, method: str, /, **params: object) -> dict[str, object]:
+        self.say({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
+        reply = json.loads(self.process.stdout.readline())
+        if reply["id"] != number:
+            raise ValueError(f"the reply to {number} names {reply['id']}")
+        return reply
+
+    def tool(self, op: str, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        """The envelope that a call of this tool gives, which a model that only reads text sees as well."""
+        reply = self.ask(op, "tools/call", name=name, arguments=arguments, _meta={"fos/op_id": op})
+        if "result" not in reply:
+            raise ValueError(f"no result for the tool {name}: {reply}")
+        result = reply["result"]
+        envelope = result["structuredContent"]
+        if [json.loads(part["text"]) for part in result["content"]] != [envelope] or result["isError"] == envelope["ok"]:
+            raise ValueError(f"the result of {name} says two things: {reply}")
+        return envelope
+
+    def close(self) -> None:
+        self.process.stdin.close()
+        self.process.stdout.close()
+        self.process.wait(timeout=60)
+
+
+class ToolWalk(KeptWalk):
+    """The same calls, each as a tool of the gateway of its agent."""
+
+    def __init__(self, _nervec: Path, *of: object) -> None:
+        super().__init__("-mcp", *of)
+        self.gateways: dict[str, Gateway] = {}
+
+    def call(self, who, op, method, fields):
+        # A vote is no tool, and a gateway has the name of its agent.
+        if method == "approval.vote" or not who:
+            return super().call(who, op, method, fields)
+        if who not in self.gateways:
+            self.gateways[who] = Gateway(self.binary, self.profile, who, self.secret(who))
+        name, fields = "fos_" + re.sub("[.-]", "_", method), hst02.as_sent(method, fields)
+        if self.served[method]["core"]:
+            return json.dumps(self.gateways[who].tool(op, name, fields))
+        return json.dumps(self.gateways[who].tool(op, "fos_catalogue_invoke", {"name": name, "arguments": fields}))
+
+    def close(self):
+        for gateway in self.gateways.values():
+            gateway.close()
+        super().close()
+
+
+WIDE = "^(0|[1-9][0-9]{0,19})$"  # Appendix D: the decimal text of a 64-bit integer
+
+
+def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
+    """What a harness finds and what it does not: the tools of its agent, and with no session those of an observer."""
+    (root / "gw").mkdir()
+    server = hst02.Plane(plane, root / "gp", root / "gw")
+    if not (server.command("workspace-init", [], "--budget", "1000")["ok"] and server.serve()["ok"]):
+        raise ValueError("no server for the gateway")
+    gateways = []
+
+    def gateway(*of: str) -> Gateway:
+        gateways.append(Gateway(server.binary, server.profile, *of))
+        return gateways[-1]
+
+    def refused(where: str, reply: dict[str, object], *codes: str) -> None:
+        found = (reply.get("error") or {}).get("code")
+        if found not in codes:
+            raise ValueError(f"{where}: {found} for {codes}")
+
+    try:
+        defined = {name: of for name, of in hst02.definitions().items() if of["authority"] not in ("vote", "never")}
+        tool_of = {name: "fos_" + re.sub("[.-]", "_", name) for name in defined}
+        server.introduce("ann")
+        ann = gateway("ann", server.secret("ann"))
+        listed = {tool["name"] for tool in ann.ask("list", "tools/list")["result"]["tools"]}
+        core = {tool_of[name] for name, of in defined.items() if of["core"]}
+        if listed != core | {"fos_catalogue_search", "fos_catalogue_invoke"}:
+            raise ValueError(f"other tools are listed: {sorted(listed ^ core)}")
+        found, offset = [], 0
+        while offset is not None:
+            page = ann.tool(f"page-{offset}", "fos_catalogue_search", {"offset": offset})["data"]
+            found, offset = found + page["tools"], page["next_offset"]
+        if sorted(tool["_meta"]["fos/method"] for tool in found) != sorted(defined) or page["total"] != len(defined):
+            raise ValueError(f"the catalogue has {len(found)} of {len(defined)} methods")
+        for tool in found:
+            of = defined[tool["_meta"]["fos/method"]]
+            takes = set(of["params"]) | ({"idempotency_key"} if of["key"] else set()) | ({"dry_run"} if of["dry_run"] else set())
+            if set(tool["inputSchema"]["properties"]) != takes or tool["name"] != tool_of[tool["_meta"]["fos/method"]]:
+                raise ValueError(f"the tool {tool['name']} takes {sorted(tool['inputSchema']['properties'])}")
+            wide = [name for name, (kind, _) in of["params"].items() if "u64" in kind]
+            texts = [name for name, schema in tool["inputSchema"]["properties"].items() if schema.get("pattern") == WIDE
+                     and schema["type"] == "string"]
+            if sorted(wide) != sorted(texts):
+                raise ValueError(f"the tool {tool['name']} takes {texts} as wide integers, not {wide}")
+            hidden = [name for name, schema in tool["inputSchema"]["properties"].items() if schema.get("writeOnly")]
+            if hidden != hst02.secrets_of(of) or bool(hidden) != ("may keep the arguments" in tool["description"]):
+                raise ValueError(f"the tool {tool['name']} hides {hidden}: {tool['description']}")
+        search = ann.tool("find", "fos_catalogue_search", {"query": "Rotate secret"})["data"]
+        if "fos_secret_rotate" not in [tool["name"] for tool in search["tools"]]:
+            raise ValueError(f"a search does not find its method: {search}")
+
+        # A name that nobody defined, in the three forms. None leaves a record.
+        kept = len(server.chain()[0])
+        refused("socket", server.request("ann", "u1", "workspace.nobody"), "UNKNOWN_METHOD")
+        refused("mcp", ann.tool("u2", "fos_catalogue_invoke", {"name": "fos_workspace_nobody"}), "UNKNOWN_METHOD")
+        refused("mcp, not in the catalogue", ann.tool("u3", "fos_workspace_nobody", {}), "UNKNOWN_METHOD")
+        typed = subprocess.run([str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"), "workspace", "nobody",
+                                "--principal", "ann", "--plane-socket", str(server.profile / "nerve.sock"),
+                                "--format", "json"], capture_output=True, text=True, timeout=60)
+        if typed.returncode != 2 or json.loads(typed.stdout)["ok"]:
+            raise ValueError(f"fos took a command that nobody defined: {typed.returncode} {typed.stdout[:300]}")
+        # A person votes, and no tool does. What nobody may do has no tool either.
+        vote = {"operation_id": "none", "presence_nonce": "n", "signed_challenge_digest": "blake3:" + "a" * 64,
+                "presented_compensation_summary": "c"}
+        refused("a vote", ann.tool("u4", "fos_approval_vote", vote), "WRONG_CHANNEL")
+        if len(server.chain()[0]) != kept:
+            raise ValueError("a refused call left a record")
+
+        # More harnesses than the server has channels for, all open at once, and a server that starts again.
+        many = [f"many-{n}" for n in range(24)]
+        for who in many:
+            server.introduce(who)
+        with ThreadPoolExecutor(len(many)) as pool:
+            swarm = list(pool.map(lambda who: gateway(who, server.secret(who)), many))
+            server.kill()
+            server.serve()
+            replies = list(pool.map(lambda one: one.tool("s", "fos_workspace_situation", {"workspace": "bound"}), swarm))
+        if not all(reply["ok"] for reply in replies):
+            raise ValueError(f"a harness of the swarm got no answer: {replies}")
+
+        observer = gateway().ask("list", "tools/list")["result"]["tools"]
+        if [tool["name"] for tool in observer] != ["fos_workspace_situation"]:
+            raise ValueError(f"a harness with no session has {observer}")
+        stranger = gateway("ann", "fos-session-" + "0" * 64).opened
+        ended = server.request("many-0", "end", "session.end")
+        later = swarm[0].ask("later", "tools/list")
+        for reply, code in ((stranger, "SESSION_UNKNOWN"), (later, "SESSION_ENDED")):
+            if not ended["ok"] or not reply.get("error", {}).get("message", "").startswith(code):
+                raise ValueError(f"a session that is none: {reply} for {code}")
+        return {"status": "passed", "core": len(core), "catalogue": len(found), "harnesses": len(gateways)}
+    finally:
+        for one in gateways:
+            one.close()
+        server.close()
+
+
+# A command at a terminal of its own. Each time it shows what the next step waits for, somebody types the keys of that step.
+TYPED = hst02.DETACHED.replace("os.openpty()[1]", "own", 1).replace("os.setsid()", "os.setsid()\nthere, own = os.openpty()") + """
+import json, select, sys
+steps, command = json.loads(sys.argv[1]), sys.argv[2:]
+def settings():
+    # A Mac sets PENDIN by itself when a program goes back to whole lines. It is no setting of anybody.
+    now = termios.tcgetattr(own)
+    now[3] &= ~getattr(termios, "PENDIN", 0)
+    return now
+before = settings()
+child = os.fork()
+if not child:
+    for fd in range(3):
+        os.dup2(own, fd)
+    os.execv(command[0], command)
+seen, read, code, end = "", 0, None, time.monotonic() + 60
+while time.monotonic() < end:
+    if select.select([there], [], [], 0.1)[0]:
+        seen += os.read(there, 4096).decode("utf-8", "replace")
+    elif code is not None:
+        break
+    if steps and steps[0][0] in seen[read:]:
+        read = len(seen)
+        os.write(there, steps.pop(0)[1].encode())
+    if code is None:
+        ended, status = os.waitpid(child, os.WNOHANG)
+        code = os.waitstatus_to_exitcode(status) if ended else None
+if code is None:
+    os.kill(child, 9)
+print(json.dumps({"code": code, "seen": seen, "not typed": steps, "as before": settings() == before}))
+"""
+
+
+def typed_at_terminal(steps: list[tuple[str, str]], *command: str) -> dict[str, object]:
+    run = subprocess.run([sys.executable, "-I", "-c", TYPED, json.dumps(steps), *command], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=90)
+    if not run.stdout:
+        raise ValueError(f"no terminal: {run.stderr[-300:]}")
+    return json.loads(run.stdout)
+
+
+def commands_with_secrets(fos: Path | None, nervec: Path | None, sock: Path) -> list[tuple[list[str], list[str]]]:
+    """Every command that takes a secret, and the same with a word in place of the secret (`{}`)."""
+    commands = []
+    if fos:
+        for given, word in (("secret unlock", " {}"), ("secret add held", " {}"), ("crash seal-core held", " {}"),
+                            ("secret rotate held --expected-version 1", " {}"), ("crash unlock-vault", " {}"),
+                            ("crash open-harvest held --key", " {}"), ("service check-auth held", " {}")):
+            shell = [str(fos), "--nerve-sock", str(sock), "-c"]
+            commands.append(([*shell, f"fos {given}"], [*shell, f"fos {given}{word}"]))
+    for method in hst02.definitions().values() if nervec else ():
+        for secret in hst02.secrets_of(method):
+            file = "workspace" if method["interface"].startswith("fos.workspace@") else "plane"
+            words = [str(nervec), "fos", "--nerve", str(ROOT / f"nerve/{file}.nerve"),
+                     *(name.lower().replace("_", "-") for name in method["command"]), "--principal", "operator",
+                     "--plane-socket", str(sock), "--format", "json"]
+            for name, (kind, default) in method["params"].items():
+                if name != secret and not default and not kind.startswith("Option<") and kind != "DirHandle":
+                    words += ["--" + name.replace("_", "-"), "1" if kind == "u64" else "held"]
+            words.append("--" + secret.replace("_", "-"))
+            commands.append((words, [*words, "{}"]))
+    return commands
+
+
+def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nervec: Path | None = None) -> dict[str, object]:
+    """A secret comes on standard input or from a terminal that does not show it. No command line has it, and a
+    command that does is refused before it sends anything (fos-zckc7.21)."""
+    place = root / f"secrets-{'fos' if fos else 'nervec'}"
+    place.mkdir()
+    server = hst02.Plane(plane, place / "p", place / "w")
+    (place / "w").mkdir()
+    canary = "CANARY-INPUT-" + uuid.uuid4().hex
+
+    def need(good: object, what: str, detail: object = "") -> None:
+        if not good:
+            raise ValueError(f"{what}: {str(detail).replace(canary, '<the secret>')[-600:]}")
+
+    def run(command: list[str], given: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, input=given, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+
+    try:
+        need(server.command("workspace-init", [], "--budget", "1000")["ok"] and server.serve()["ok"], "no server")
+        sock = server.profile / "nerve.sock"
+        session_secret(sock, "operator")
+        commands = commands_with_secrets(fos, nervec, sock)
+
+        # A server that is stopped does not answer, so all commands run at the same time and have read their secret.
+        server.servers[-1].send_signal(signal.SIGSTOP)
+        try:
+            held = [subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True) for command, _ in commands]
+            for process in held:
+                process.stdin.write(canary + "\n")
+                process.stdin.close()
+                process.stdin = None
+            time.sleep(1)
+            listed = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
+            ended = [process.args for process in held if process.poll() is not None]
+        finally:
+            server.servers[-1].send_signal(signal.SIGCONT)
+        said = [process.communicate(timeout=60)[0] for process in held]
+        lines = {int(line.split()[0]): line for line in listed.splitlines()}
+        for process, (command, _), text in zip(held, commands, said):
+            need(process.args not in ended, "a command did not wait for its server", (command, text))
+            # The list shows whole command lines: the last word of each command is there.
+            need(command[-1] in lines.get(process.pid, ""), "a running command is not in the list", command)
+            need(process.returncode not in (0, 2) and canary not in text, "not the answer of the plane", (command, text))
+        need(canary not in listed, "a process shows the secret", [line for line in listed.splitlines() if canary in line])
+
+        # No server is there. A command that sends anything would say so with another code.
+        nobody = commands_with_secrets(fos, nervec, place / "nobody.sock")
+        refused = [([word.replace("{}", canary) for word in as_word], "") for _, as_word in nobody]
+        refused += [(command, given) for command, _ in nobody
+                    for given in ("", "\n", f"{canary}\nmore", f"{canary}\x1b[A", f"{canary}\n\n", canary * 2000)]
+        with ThreadPoolExecutor(8) as pool:
+            for (command, given), reply in zip(refused, pool.map(lambda of: run(*of), refused)):
+                need(reply.returncode == 2 and canary not in reply.stdout, "a bad secret is not refused at once",
+                     (command, given[:80], reply.returncode, reply.stdout))
+        sent = run(nobody[0][0], canary)
+        need(sent.returncode == 7 and canary not in sent.stdout, "without a server, a good secret", sent)
+
+        quiet = "import termios as t; now = t.tcgetattr(0); now[3] &= ~t.ECHO; t.tcsetattr(0, t.TCSANOW, now)"
+        left = typed_at_terminal([], sys.executable, "-I", "-c", quiet)
+        need(left["code"] == 0 and not left["as before"], "a terminal that a command left quiet is not noticed", left)
+        terminals = 0
+        if fos:
+            shown = "(not shown): "
+            shell = [str(fos), "--nerve-sock", str(sock)]
+            # Mistakes that somebody corrects with Ctrl-U and Backspace.
+            keys = f"wrong\x15{hst02.PASSPHRASE}é\x7f\r"
+
+            def at_terminal(code: int, steps: list[tuple[str, str]], *command: str) -> str:
+                nonlocal terminals
+                terminals += 1
+                done = typed_at_terminal(steps, *command)
+                hidden = canary not in done["seen"] and hst02.PASSPHRASE not in done["seen"] and "wrong" not in done["seen"]
+                need(done["code"] == code and hidden and done["as before"] and not done["not typed"], "at a terminal", done)
+                return done["seen"]
+
+            ask = re.search(r"^1\. ask: (.+?)\r?$", at_terminal(91, [(shown, keys)], *shell, "-c", "fos secret unlock"), re.M)
+            asked = run_fos(fos, sock, ask[1])
+            need(asked.returncode == 0, "no request for an approval", asked)
+            approve(sock, ask[1].split()[3])
+            unlock = f"fos secret unlock --require-approval {ask[1].split()[3]}"
+            # In a shell that reads its commands from the same terminal.
+            seen = at_terminal(0, [("$ ", unlock + "\n"), (shown, keys), ("$ ", "exit\n")], *shell)
+            need("vault unlocked" in seen, "the secret that somebody typed did not arrive", seen)
+            for stop in "\x03\x04\x1c":
+                at_terminal(130, [(shown, canary + stop)], *shell, "-c", "fos secret add held")
+            at_terminal(2, [(shown, "\r")], *shell, "-c", "fos secret add held")
+            # The commands of a script are no secrets, and a command must not take the next one for its own.
+            script = run([*shell], f"fos secret add held\necho {canary}-next\n")
+            need(f"{canary}-next" in script.stdout and "commands come on standard input" in script.stdout, "a script", script)
+        else:
+            done = typed_at_terminal([], *commands[0][0])
+            need(done["code"] == 2 and done["as before"], "nervec at a terminal", done)
+        logs = [file.name for file in server.profile.rglob("*") if file.is_file() and canary.encode() in file.read_bytes()]
+        need(not logs, "a file of the plane has the secret", logs)
+        return {"status": "passed", "held": len(held), "refused": len(refused), "terminals": terminals}
+    finally:
+        server.close()
+
+
+def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nervec: Path | None = None) -> dict[str, object]:
+    """A change is done, and the log refuses its receipt. Every client says so (fos-zckc7.25). The log can grow no
+    further than into the middle of that record. On Linux a limit of the server's file size does that. macOS does not
+    count what is appended, so the profile is on a full volume there, and the log ends with its last block."""
+    place, block = root / f"receipts-{'fos' if fos else 'nervec'}", 4096
+    (place / "w").mkdir(parents=True)
+    (place / "v").mkdir()
+    full_disk = hst02.host_os() == "macos"
+    mount, unmount = hst02.small_image(place / "v.dmg", place / "v")
+    of = (plane, place / "v" / "p", place / "w")
+    server, log = KeptWalk("-socket", *of), place / "v" / "p" / "witness.log"
+
+    def told(text: str | bytes) -> tuple[bool, list[str]]:
+        reply = json.loads(text)
+        return reply["ok"], [warning["code"] if isinstance(warning, dict) else warning for warning in reply["warnings"]]
+
+    def carve(form: KeptWalk, op: str) -> tuple[bool, list[str]]:
+        return told(form.raw("ann", op, "workspace.budget.carve", agent=op, amount=5))
+
+    def shell(op: str) -> tuple[bool, list[str]]:
+        run = run_fos(fos, place / "v" / "p" / "nerve.sock", f"fos budget carve {op} 5")
+        return run.returncode == 0, re.findall("^warning: ([A-Z_]+): ", run.stderr, re.MULTILINE)
+
+    def tool(op: str) -> tuple[bool, list[str]]:
+        gateway = ToolWalk(nervec, *of)
+        gateway.secrets = server.secrets
+        try:
+            return carve(gateway, op)
+        finally:
+            gateway.gateways["ann"].close()
+
+    clients = {"socket": lambda op: carve(server, op), "mcp": tool}
+    if nervec:
+        command = CommandWalk(nervec, *of)
+        command.secrets = server.secrets
+        clients["nervec fos"] = lambda op: command.secret("ann") and carve(command, op)
+    if fos:
+        clients["fos-sh"] = shell
+    wrong = []
+    try:
+        for step in mount if full_disk else []:
+            subprocess.run(step, check=True, capture_output=True, text=True, timeout=60)
+        if not server.command("workspace-init", [], "--budget", "1000")["ok"] or not server.serve()["ok"]:
+            raise ValueError("no server for the lost receipts")
+        for number, (name, send) in enumerate(clients.items()):
+            # The first request may also introduce its sender. The second one shows how long the records are.
+            clean = [send(f"r{number}-1")]
+            before = log.stat().st_size
+            clean.append(send(f"r{number}-2"))
+            whole, receipt = log.stat().st_size - before, len(log.read_bytes().splitlines(keepends=True)[-1])
+            if full_disk:
+                # Records that are shorter than a receipt move the end of the block into the next receipt.
+                for pad in range(100):
+                    size = log.stat().st_size
+                    if size + whole - receipt <= -(-size // block) * block < size + whole:
+                        break
+                    server.raw("ann", f"pad{number}-{pad}", "exposure.reserve", res_id=f"p{number}-{pad}", max_exposure=0)
+                hst02.fill(place / "v")
+            else:
+                server.kill()
+                server.serve(largest_file=log.stat().st_size + whole - receipt // 2)
+            recorded = len(log.read_bytes().splitlines())
+            lost = send(f"r{number}-3")
+            if full_disk:
+                os.truncate(place / "v" / "fill", 0)
+            else:
+                server.kill()
+            records, broken = server.chain()
+            new = [record["kind"] for record in records[recorded:]]
+            if clean != [(True, [])] * 2 or lost != (True, ["RECEIPT_NOT_RECORDED"]) or broken \
+                    or new != ["SessionRegister", "OpIntent", "OpCommit"]:
+                wrong.append((name, clean, lost, new, broken))
+            if not full_disk:
+                server.serve()
+        if wrong:
+            raise ValueError(f"a lost receipt: {wrong}")
+        return {"status": "passed", "clients": list(clients)}
+    finally:
+        server.close()
+        if full_disk:
+            subprocess.run(unmount, check=False, capture_output=True, timeout=60)
+
+
+class Bare(int):
+    """A wide integer that a test sends as a JSON number, which nobody may take."""
+
+
+def check_wide_integers(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
+    """A wide integer arrives as it was sent, in the three forms and both ways, also for a client that reads each number
+    as binary64. For such a client 2^53 and 2^53 + 1 are the same number (plan, Appendix D; fos-zckc7.22)."""
+    (root / "ww").mkdir()
+    place, budget, most = (plane, root / "wp", root / "ww"), 1 << 62, (1 << 64) - 1
+    server, command, tool = KeptWalk("-socket", *place), CommandWalk(nervec, *place), ToolWalk(nervec, *place)
+    forms, calls = {"socket": server, "fos": command, "mcp": tool}, 0
+
+    def ask(form: str, key: str, method: str, **fields: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        reply = json.loads(forms[form].raw("ann", key, method, **fields), parse_int=float)
+        code = hst02.EXIT_CODES[reply["error"]["class"]] if not reply["ok"] else 0
+        if form == "fos" and command.exit_code != code:
+            raise ValueError(f"wide integers: fos ends with {command.exit_code} and not {code} for {reply}")
+        return reply
+
+    def edit(form: str, key: str, cost: object) -> dict[str, object]:
+        return ask(form, key, "workspace.edit", path="a", content=key, cost=cost, idempotency_key=key)
+
+    def same(step: str, found: object, wanted: object) -> None:
+        if found != wanted:
+            raise ValueError(f"wide integers: {step}: {str(found)[:600]} for {str(wanted)[:300]}")
+
+    try:
+        if not (server.command("workspace-init", [], "--budget", str(budget))["ok"] and server.serve()["ok"]):
+            raise ValueError("no server for the wide integers")
+        server.introduce("ann")
+        command.secrets = tool.secrets = server.secrets  # one agent
+        command.secret("ann")
+        same("lease", ask("socket", "lease", "workspace.lease.acquire", path="a")["ok"], True)
+
+        first = int(edit("socket", "first", 0)["data"]["budget_available_after"])
+        made, spent = [], 0
+        for cost in (0, 1 << 53, (1 << 53) + 1):
+            for form in forms:
+                spent, key = spent + cost, f"{form}-{cost}"
+                data = edit(form, key, cost)["data"]
+                told = {name: data[name] for name in ("cost", "charged", "budget_available_after")}
+                same(key, told, {"cost": str(cost), "charged": str(cost), "budget_available_after": str(first - spent)})
+                made.append((key, cost, data))
+        kept = len(server.chain()[0])
+
+        # The same edit in another form is a repetition. So the digest of its arguments does not depend on the form.
+        for key, cost, data in made:
+            for form in forms:
+                again = edit(form, key, cost)["data"]
+                receipt = again.get("receipt", again)  # under another name of the operation it is the whole answer
+                same(f"{key} again as {form}", (again["replayed"], receipt["op_id"], receipt["cost"], receipt["charged"]),
+                     (True, data["op_id"], str(cost), "0"))
+            known = ask("mcp", f"known-{key}", "op.reconcile", op_id=data["op_id"])["data"]
+            same(f"{key} reconciled", known["receipt"]["cost"], str(cost))
+
+        # The log cannot hold more than 2^63 - 1. The refusal says which number arrived.
+        for form in forms:
+            error = edit(form, f"most-{form}", most)["error"]
+            same(f"2^64 - 1 as {form}", (error["code"], error["wrote"], error["evidence"]),
+                 ("INVALID_INPUT", "none", {"cost": str(most), "most": str((1 << 63) - 1)}))
+        for wrong in (most + 1, "01", "+1", "-1", "1e3", "1.0", " 1", ""):
+            for form in forms:
+                error = edit(form, f"wrong-{form}", wrong)["error"]
+                same(f"{wrong!r} as {form}", (error["class"], error["wrote"]), ("usage", "none"))
+                if form == "fos":
+                    same(f"who refuses {wrong!r}", error["where"].split(".")[0], "cli")
+        for form in ("socket", "mcp"):
+            same(f"a number as {form}", edit(form, f"bare-{form}", Bare(5))["error"]["code"], "INVALID_ARGUMENT")
+        same("records of refusals and repetitions", len(server.chain()[0]), kept)
+
+        # The log keeps each number exactly.
+        server.kill()
+        same("serve again", server.serve()["ok"], True)
+        same("after a new start", edit("socket", "last", 1)["data"]["budget_available_after"], str(first - spent - 1))
+
+        # The judge of the walks sees one number among the texts.
+        data, of = made[-1][2], server.served["workspace.edit"]
+        same("judge, reply as sent", hst02.misfits(data, of["reply"], of["records"]), [])
+        planted = {**data, "charged": int(data["charged"])}
+        same("judge, planted number", hst02.misfits(planted, of["reply"], of["records"]), ["data.charged is not u64"])
+        return {"status": "passed", "forms": len(forms), "calls": calls, "edits": len(made)}
+    finally:
+        tool.close()
+        server.close()
+
+
+def check_nervec_methods(plane: Path, nervec: Path, root: Path, seed: int = 7) -> dict[str, object]:
+    """Every method gives the same result as a request on the socket, as a `fos` command and as a tool (fos-zckc7.6)."""
+    def walk(name: str, form: type[KeptWalk], extra: object) -> KeptWalk:
+        place, steps, made = root / f"nm-{name}", [], []
+        place.mkdir()
+        hst02.every_method(plane, place, seed, steps, lambda *of: made.append(form(extra, *of)) or made[0])
+        failed = [(step, detail) for step, passed, detail in steps if not passed]
+        if failed or not steps:
+            raise ValueError(f"the walk over every method, {name}: {str(failed[:1])[:900]}")
+        return made[0]
+
+    with ThreadPoolExecutor(8) as pool:
+        gateway = pool.submit(check_gateway, plane, nervec, root)
+        wide = pool.submit(check_wide_integers, plane, nervec, root)
+        receipts = pool.submit(check_lost_receipt, plane, root, nervec=nervec)
+        secrets = pool.submit(check_secret_input, plane, root, nervec=nervec)
+        of = ("first", "second", "fos", "mcp"), (KeptWalk, KeptWalk, CommandWalk, ToolWalk), ("", "-2", nervec, nervec)
+        walks = list(pool.map(walk, *of))
+        return {"seed": seed, **compare_walks(*(made.replies for made in walks)),
+                "judged_by_the_kit": judged_by_the_kit(nervec, [line for made in walks for line in made.lines]),
+                "gateway": gateway.result(), "secrets": secrets.result(), "wide_integers": wide.result(),
+                "lost_receipt": receipts.result()}
+
+
+def judged_by_the_kit(nervec: Path, replies: list[tuple[str, str]]) -> dict[str, int]:
+    """The contract kit accepts each reply as it was sent, and none with a planted defect (fos-zckc7.24)."""
+    def judge(lines: list[str], *options: str) -> list[tuple[int, str]]:
+        run = subprocess.run([str(nervec), "judge-replies", *options], input="".join(line + "\n" for line in lines),
+                             capture_output=True, text=True, timeout=60)
+        report = json.loads(run.stdout)
+        refused = [(of["line"], of["code"]) for of in report["refused"]]
+        if report["judged"] != len(lines) or run.returncode != bool(refused):
+            raise ValueError(f"the kit judged {report['judged']} of {len(lines)} replies, exit {run.returncode}")
+        return refused
+
+    # Only who did not write a text has to see whose it is.
+    foreign = ("--foreign", hst02.ORDERS.strip())
+    shown = [line for who, line in replies if who in hst02.READERS]
+    for lines, options in (([line for _, line in replies], ()), (shown, foreign)):
+        refused = judge(lines, *options)
+        if refused or not lines:
+            raise ValueError(f"the kit refuses {len(refused)} of {len(lines)} replies: "
+                             f"{[(why, lines[n - 1][:600]) for n, why in refused[:5]]}")
+
+    known = [json.loads(line) for line in shown]
+    marked = next(reply for reply in known if reply["ok"] and hst02.ORDERS in json.dumps(reply["data"]))
+    denied = next(reply for reply in known if (reply.get("error") or {}).get("class") == "denied")
+
+    def but(**changed: object) -> dict[str, object]:
+        return {**denied, "error": {**denied["error"], **changed}}
+
+    lost = {"class": "unknown_outcome", "wrote": "unknown", "retryable": False}
+    again = {"command": "fos workspace edit", "rationale": "Send it again", "effect": "R1", "destructive": False}
+    planted = [
+        ("UNKNOWN_ENVELOPE_FIELD", {**marked, "exit_code": 0}),
+        ("ERROR_MISSING_ON_FAIL", {name: value for name, value in denied.items() if name != "error"}),
+        ("UNKNOWN_ERROR_CLASS", but(**{"class": "refused"})),
+        ("CONFLATED_RETRY_AND_ESCALATE", but(retryable=True)),
+        ("RESEND_ADVICE_FORBIDDEN", but(**lost, fix=[again])),
+        ("FOS_INV_38_UNWRAPPED_DATA", json.loads(json.dumps(marked).replace('"untrusted"', '"text"'))),
+    ]
+    good = [marked, denied, but(**lost)]
+    refused = judge([json.dumps(reply) for reply in [*good, *(reply for _, reply in planted)]], *foreign)
+    if refused != [(len(good) + n, why) for n, (why, _) in enumerate(planted, 1)]:
+        raise ValueError(f"the kit judges planted defects wrongly: {refused}")
+    return {"replies": len(replies), "for_foreign_text": len(shown), "planted": len(planted)}
+
+
+def compare_walks(first: list, second: list, fos: list, mcp: list) -> dict[str, object]:
+    walks = (first, second, fos, mcp)
+    if any([m for m, _ in of] != [m for m, _ in first] for of in walks):
+        raise ValueError(f"the walks asked for other methods: {[len(of) for of in walks]}")
+    differ, by_itself = {}, 0  # each place, with the first call that shows it
+    for n, ((method, a), (_, b), (_, c), (_, d)) in enumerate(zip(*walks)):
+        for form, reply in (("fos", c), ("mcp", d)):
+            refused = reply.get("error") or {}
+            if str(refused.get("where", "")).startswith("cli."):
+                # `fos` does not send what cannot be right. The plane has to refuse it as well, for the same reason.
+                by_itself += 1
+                places = [] if (a.get("error") or {}).get("class") in ("usage", "unsupported") else ["refused by fos alone"]
+            else:
+                of = [{"ok": r["ok"], "data": r["data"], "schema": r["meta"]["schema"] if r["ok"] else None,
+                       "error": {k: (r.get("error") or {}).get(k) for k in ("code", "class", "wrote", "retryable", "evidence")}}
+                      for r in (reply, a, b)]
+                places = differences(*map(in_order, of))
+            for place in places:
+                differ.setdefault(f"{form} {method}{place}", n)
+    if differ:
+        raise ValueError(f"the forms of a call differ in {len(differ)} places: {list(differ.items())[:40]}")
+    votes = sum(method == "approval.vote" for method, _ in fos)
+    return {"status": "passed", "forms": 3, "methods": len({m for m, _ in fos}) - 1, "calls": len(fos) - votes,
+            "refused_by_fos_itself": by_itself, "votes_not_compared": votes}
+
+
+def check_nervec_operations(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
+    """Each command is a process of its own, and so is each of its operations (fos-zckc7.18)."""
+    def require(ok: bool, step: str, detail: object = None) -> None:
         if not ok:
-            raise ValueError(f"direct edit regression diverged at {step}")
+            raise ValueError(f"nervec operations diverged at {step}: {str(detail)[:600]}")
 
-    profile = root / "direct-prof"
-    workspace = root / "direct-ws"
-    (workspace / "src").mkdir(parents=True)
-    (workspace / "src/app.rs").write_bytes(b"A")
-    (workspace / "src/peer.rs").write_bytes(b"P")
-    (workspace / "src/bob.rs").write_bytes(b"B0")
-    key = os.urandom(16).hex()
-    fresh_key = os.urandom(16).hex()
-    private_b = f"B-private-{os.urandom(8).hex()}"
-    redactions.extend([key, fresh_key, private_b])
-    op_ref = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    before_digest = hashlib.sha256(b"A").hexdigest()
-    after_digest = hashlib.sha256(private_b.encode("utf-8")).hexdigest()
+    profile, workspace = root / "nv-prof", root / "nv-ws"
+    workspace.mkdir()
+    bound = ["--profile", str(profile), "--workspace", str(workspace)]
+    require(run_plane(plane, ["workspace-init", *bound, "--budget", "1000"]).returncode == 0, "init")
 
-    require(
-        run_plane(plane, ["workspace-init", "--profile", str(profile), "--workspace", str(workspace),
-                          "--budget", "1000", "--cleanup-reserve", "50", "--final-turn-reserve", "50"]).returncode == 0,
-        "workspace-init",
-    )
-    require(
-        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
-                          "--agent", "alice", "--amount", "100", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
-        "budget-carve",
-    )
-    for rel in ("src/app.rs", "src/peer.rs"):
-        require(
-            run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
-                              "--agent", "alice", "--path", rel, "--reason", "fos-zckc7.2-direct"]).returncode == 0,
-            f"lease {rel}",
-        )
+    @contextmanager
+    def serving():
+        with subprocess.Popen([str(plane), "workspace-serve", *bound, "--timeout-secs", "60"],
+                              stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                yield Path(json.loads(proc.stdout.readline())["nerve_sock"])
+            finally:
+                proc.kill()
 
-    first = run_plane(
-        plane,
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
-         "--agent", "alice", "--path", "src/app.rs", "--content", private_b, "--cost", "2", "--idempotency-key", key],
-    )
-    require(first.returncode == 0 and key not in first.stdout + first.stderr and private_b not in first.stdout + first.stderr, "first edit")
-    orig = json.loads(first.stdout)["data"]
-    require(
-        orig["charged"] == 2
-        and orig["replayed"] is False
-        and orig["budget_available_after"] == 88
-        and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b
-        and (workspace / "src/peer.rs").read_bytes() == b"P",
-        "first edit state",
-    )
-    journal = profile / "witness.log"
-    cut = journal.read_bytes()
-    require(key.encode("utf-8") not in cut and private_b.encode("utf-8") not in cut, "key/content non-disclosure")
+    def start(sock: Path, who: str, name: str, key: str) -> tuple[int, dict[str, object]]:
+        run = subprocess.run(
+            [str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"), "workspace", "service-start",
+             "--name", name, "--principal", who, "--idempotency-key", key, "--plane-socket", str(sock), "--format", "json"],
+            capture_output=True, text=True, timeout=30)
+        return run.returncode, json.loads(run.stdout)
 
-    status = run_plane(
-        plane,
-        ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace),
-         "--agent", "alice", "--idempotency-key", key],
-    )
-    require(
-        status.returncode == 0
-        and key not in status.stdout + status.stderr
-        and private_b not in status.stdout + status.stderr,
-        "status lookup",
-    )
-    saved = json.loads(status.stdout)["data"]
-    require(
-        saved["op_id"] == orig["op_id"]
-        and saved["witness_seq"] == orig["witness_seq"]
-        and saved["post_digest"] == orig["post_digest"]
-        and saved["charged"] == 0
-        and saved["replayed"] is True
-        and journal.read_bytes() == cut,
-        "status read-only agreement",
-    )
+    def operations() -> list[dict[str, object]]:
+        rows = [json.loads(line) for line in (profile / "witness.log").read_bytes().splitlines()]
+        return [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "service.start"]
 
-    exact = run_plane(
-        plane,
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
-         "--agent", "alice", "--path", "src/app.rs", "--content", private_b, "--cost", "2", "--idempotency-key", key],
-    )
-    require(
-        exact.returncode == 0
-        and key not in exact.stdout + exact.stderr
-        and private_b not in exact.stdout + exact.stderr,
-        "exact replay",
-    )
-    exact_d = json.loads(exact.stdout)["data"]
-    require(
-        exact_d["op_id"] == orig["op_id"]
-        and exact_d["witness_seq"] == orig["witness_seq"]
-        and exact_d["charged"] == 0
-        and exact_d["replayed"] is True
-        and journal.read_bytes() == cut,
-        "exact replay zero charge",
-    )
+    with serving() as sock:
+        for who, name, key in (("ann", "one", "k5"), ("ann", "two", "k6"), ("bob", "three", "k5")):
+            exit_code, reply = start(sock, who, name, key)
+            # Only the answer to a repetition has the field.
+            require(exit_code == 0 and reply["data"]["name"] == name and "replayed" not in reply["data"], f"start {name}", reply)
+        # The server dies after the change. Its reply is lost with it.
+        relay = root / "nv-drop.sock"
+        session_secret(sock, "ann")
+        share_sessions(sock, relay)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(20)
+            listener.bind(str(relay))
+            listener.listen(1)
 
-    for label, rel, body, cost in (
-        ("target", "src/peer.rs", private_b, "2"),
-        ("cost", "src/app.rs", private_b, "3"),
-        ("content", "src/app.rs", "changed-body", "2"),
-    ):
-        conf = run_plane(
-            plane,
-            ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
-             "--agent", "alice", "--path", rel, "--content", body, "--cost", cost, "--idempotency-key", key],
-        )
-        require(
-            conf.returncode == 4
-            and key not in conf.stdout + conf.stderr
-            and private_b not in conf.stdout + conf.stderr
-            and json.loads(conf.stdout)["error"]["code"] == "IDEMPOTENCY_CONFLICT"
-            and journal.read_bytes() == cut
-            and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b
-            and (workspace / "src/peer.rs").read_bytes() == b"P",
-            f"conflict {label}",
-        )
+            def drop_once() -> None:
+                client, _ = listener.accept()
+                with client, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+                    upstream.connect(str(sock))
+                    with client.makefile("rb") as asked, upstream.makefile("rb") as answered:
+                        upstream.sendall(asked.readline(65537))
+                        answered.readline(1048577)
 
-    # Independent Witness balance reconstruction vs Atlas situation
-    rows = [json.loads(line) for line in cut.splitlines()]
-    commits = [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "workspace.edit"]
-    require(len(commits) == 1 and commits[0]["op_id"] == orig["op_id"] and commits[0]["seq"] == orig["witness_seq"], "witness commit count")
-    sit = run_plane(plane, ["workspace-situation", "--profile", str(profile), "--workspace", str(workspace)])
-    require(sit.returncode == 0, "workspace-situation")
-    sit_d = json.loads(sit.stdout)["data"]
-    alice_b = [b["budget"] for b in sit_d["child_budgets"] if b["agent"] == "alice"]
-    require(len(alice_b) == 1 and alice_b[0]["spent"] == 2 and alice_b[0]["available"] == 88, "atlas balance reconciliation")
-
-    # Scoped uniqueness on the real binary: distinct principal `bob` may use the exact same key independently
-    require(
-        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
-                          "--agent", "bob", "--amount", "50", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
-        "bob budget-carve",
-    )
-    require(
-        run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
-                          "--agent", "bob", "--path", "src/bob.rs", "--reason", "fos-zckc7.2-scoped"]).returncode == 0,
-        "bob lease",
-    )
-    bob_edit = run_plane(
-        plane,
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
-         "--agent", "bob", "--path", "src/bob.rs", "--content", "B1", "--cost", "2", "--idempotency-key", key],
-    )
-    require(bob_edit.returncode == 0 and key not in bob_edit.stdout + bob_edit.stderr, "bob scoped same key")
-    bob_d = json.loads(bob_edit.stdout)["data"]
-    require(
-        bob_d["op_id"] != orig["op_id"]
-        and bob_d["charged"] == 2
-        and bob_d["replayed"] is False
-        and bob_d["budget_available_after"] == 38
-        and (workspace / "src/bob.rs").read_bytes() == b"B1"
-        and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b,
-        "bob scoped key isolation",
-    )
-
-    # Fresh key on second file must still succeed
-    second = run_plane(
-        plane,
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace),
-         "--agent", "alice", "--path", "src/peer.rs", "--content", "Q", "--cost", "2", "--idempotency-key", fresh_key],
-    )
-    require(second.returncode == 0, "fresh key second file")
-    second_d = json.loads(second.stdout)["data"]
-    require(
-        second_d["charged"] == 2
-        and second_d["replayed"] is False
-        and second_d["budget_available_after"] == 86
-        and (workspace / "src/peer.rs").read_bytes() == b"Q",
-        "fresh key second file state",
-    )
-
-    # Malformed/duplicate direct CLI flag controls must fail with exit 2
-    for bad_args in (
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
-         "--path", "src/peer.rs", "--content", "x", "--idempotency-key", "--cost", "2"],
-        ["workspace-edit", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
-         "--path", "src/peer.rs", "--content", "x", "--cost", "1", "--cost", "2"],
-        ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace), "--agent", "alice",
-         "--idempotency-key", key, "--content", "nope"],
-    ):
-        require(run_plane(plane, bad_args).returncode == 2, f"malformed direct args {bad_args[0]}")
-
-    return {
-        "status": "passed",
-        "redacted_op_ref": op_ref,
-        "op_id": orig["op_id"],
-        "commit_seq": orig["witness_seq"],
-        "spend": 2,
-        "available_after_first": 88,
-        "available_after_second": 86,
-        "before_digest": before_digest,
-        "after_digest": after_digest,
-        "conflicts": ["target", "cost", "content"],
-        "first_divergence": None,
-        "teardown": "clean",
-    }
+            relaying = threading.Thread(target=drop_once)
+            relaying.start()
+            exit_code, reply = start(relay, "ann", "four", "k7")
+            relaying.join(timeout=20)
+        require(exit_code == 11 and reply["error"]["code"] == "OUTCOME_UNKNOWN", "lost reply", reply)
+    before = operations()
+    require([r["payload"]["receipt"]["name"] for r in before] == ["one", "two", "three", "four"], "one operation each", before)
+    with serving() as sock:
+        exit_code, reply = start(sock, "ann", "four", "k7")
+        require(exit_code == 0 and reply["data"]["replayed"] and reply["data"]["request_compared"]
+                and reply["data"]["receipt"]["name"] == "four", "retry", reply)
+        exit_code, reply = start(sock, "ann", "five", "k7")
+        require(exit_code == 4 and reply["error"]["code"] == "IDEMPOTENCY_CONFLICT", "another request under the key", reply)
+        # A name that no interface defines (fos-zckc7.6).
+        reply = send_nerve_rpc(sock, {"request_id": "guess", "surface": "fos", "principal": "ann", "op_id": "guess",
+                                      "tool_participating": True, "method": "workspace.guess", "args": {}})
+        require((reply["error"]["code"], reply["error"]["wrote"]) == ("UNKNOWN_METHOD", "none"), "undefined method", reply)
+        guess = subprocess.run([str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"), "workspace", "guess",
+                                "--principal", "ann", "--plane-socket", str(sock), "--format", "json"],
+                               capture_output=True, text=True, timeout=20)
+        reply = json.loads(guess.stdout)
+        require((guess.returncode, reply["error"]["class"], reply["error"]["wrote"]) == (2, "usage", "none"),
+                "undefined command", reply)
+    require(operations() == before, "nothing ran twice")
+    return {"started": len(before), "retry": "receipt", "another request": "IDEMPOTENCY_CONFLICT"}
 
 
 def check_live_socket_edit_retry(
@@ -715,20 +1418,8 @@ def check_live_socket_edit_retry(
                           "--budget", "1000", "--cleanup-reserve", "50", "--final-turn-reserve", "50"]).returncode == 0,
         "init",
     )
-    require(
-        run_plane(plane, ["workspace-budget-carve", "--profile", str(profile), "--workspace", str(workspace),
-                          "--agent", "alice", "--amount", "100", "--cleanup-reserve", "5", "--final-turn-reserve", "5"]).returncode == 0,
-        "carve",
-    )
-    for rel in ("src/app.rs", "src/peer.rs"):
-        require(
-            run_plane(plane, ["workspace-lease", "acquire", "--profile", str(profile), "--workspace", str(workspace),
-                              "--agent", "alice", "--path", rel, "--reason", "fos-zckc7.2-socket"]).returncode == 0,
-            f"lease {rel}",
-        )
-
     srv = subprocess.Popen(
-        [str(plane), "workspace-serve", "--profile", str(profile), "--workspace", str(workspace), "--timeout-secs", "30"],
+        [str(plane), "workspace-serve", "--profile", str(profile), "--workspace", str(workspace), "--timeout-secs", "900"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -739,10 +1430,27 @@ def check_live_socket_edit_retry(
         ready = json.loads(srv.stdout.readline())
         require(ready.get("event") == "workspace.serve.ready", "ready event")
         nerve_sock = Path(ready["nerve_sock"])
+        asked = 0
+
+        def ask(who: str, method: str, **args: object) -> dict[str, object]:
+            nonlocal asked
+            asked += 1
+            reply = send_nerve_rpc(nerve_sock, {
+                "request_id": f"sock-ask-{asked}-{op_ref}", "surface": "fos", "principal": who, "tool_participating": True,
+                "op_id": f"op-sock-ask-{asked}-{op_ref}", "method": method, "args": args})
+            require(reply.get("ok") is True, f"{method} of {who}")
+            return reply["data"]
+
+        for who, amount, places in (("alice", 100, ("src/app.rs", "src/peer.rs")), ("bob", 50, ("src/bob.rs",))):
+            ask("operator", "workspace.budget.carve", agent=who, amount=amount, cleanup_reserve=5, final_turn_reserve=5)
+            for place in places:
+                ask(who, "workspace.lease.acquire", path=place, reason="fos-zckc7.2-socket")
 
         # Drop first reply through a real relay AFTER upstream Witness commit
         proxy = root / "sock-drop.sock"
         observed: list[dict[str, object]] = []
+        session_secret(nerve_sock, "alice")
+        share_sessions(nerve_sock, proxy)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.settimeout(5)
             listener.bind(str(proxy))
@@ -757,7 +1465,7 @@ def check_live_socket_edit_retry(
                         upstream.connect(str(nerve_sock))
                         with client.makefile("rb") as req_s, upstream.makefile("rb") as rep_s:
                             upstream.sendall(req_s.readline(65537))
-                            observed.append(json.loads(rep_s.readline(1048577)))
+                            observed.append(hst02.read(rep_s.readline(1048577)))
                 except (OSError, ValueError):
                     return
 
@@ -784,7 +1492,7 @@ def check_live_socket_edit_retry(
         require(client_saw_drop and len(observed) == 1 and observed[0].get("ok") is True, "lost reply drop")
         orig = observed[0]["data"]
         assert isinstance(orig, dict)
-        require(orig["charged"] == 2 and orig["replayed"] is False, "first charge")
+        require(orig["charged"] == 2 and orig["replayed"] is False and orig["budget_available_after"] == 88, "first charge")
 
         journal = profile / "witness.log"
         cut = journal.read_bytes()
@@ -836,13 +1544,13 @@ def check_live_socket_edit_retry(
             "socket op.reconcile agreement",
         )
 
-        # Direct hosted-plane agrees with live socket
-        direct_st = run_plane(
-            plane,
-            ["workspace-edit-status", "--profile", str(profile), "--workspace", str(workspace),
-             "--agent", "alice", "--idempotency-key", key],
-        )
-        require(direct_st.returncode == 0 and json.loads(direct_st.stdout)["data"] == saved, "direct vs socket agreement")
+        # The balance in the view is that of the log, which holds one edit.
+        rows = [json.loads(line) for line in cut.splitlines()]
+        commits = [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "workspace.edit"]
+        require([(r["op_id"], r["seq"]) for r in commits] == [(saved["op_id"], saved["witness_seq"])], "one commit")
+        balance = [b["budget"] for b in ask("operator", "workspace.situation")["child_budgets"] if b["agent"] == "alice"]
+        require([(b["spent"], b["available"]) for b in balance] == [(2, 88)], "balance")
+        cut = journal.read_bytes()  # with the session of the operator, if that was new
 
         # Optional nervec fos surface agrees on the exact same stored operation
         if nervec is not None:
@@ -855,7 +1563,7 @@ def check_live_socket_edit_retry(
                 capture_output=True, text=True, timeout=20,
             )
             require(nv.returncode == 0 and key not in nv.stdout + nv.stderr, "nervec_fos status")
-            nv_d = json.loads(nv.stdout)["data"]
+            nv_d = hst02.read(nv.stdout)["data"]
             require(
                 nv_d["op_id"] == saved["op_id"]
                 and nv_d["witness_seq"] == saved["witness_seq"]
@@ -877,6 +1585,7 @@ def check_live_socket_edit_retry(
         try:
             require(cold.stdout is not None and bool(select.select([cold.stdout], [], [], 8)[0]), "cold ready")
             cold_ready = json.loads(cold.stdout.readline())
+            share_sessions(nerve_sock, Path(cold_ready["nerve_sock"]))
             cold_st = send_nerve_rpc(
                 Path(cold_ready["nerve_sock"]),
                 {
@@ -933,7 +1642,9 @@ def check_live_socket_edit_retry(
             require(
                 conf.get("ok") is False
                 and conf["error"]["code"] == "IDEMPOTENCY_CONFLICT"
-                and journal.read_bytes() == cut,
+                and journal.read_bytes() == cut
+                and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b
+                and (workspace / "src/peer.rs").read_bytes() == b"P",
                 f"socket conflict {label}",
             )
 
@@ -953,12 +1664,24 @@ def check_live_socket_edit_retry(
             fresh.get("ok") is True
             and fresh["data"]["charged"] == 2
             and fresh["data"]["replayed"] is False
+            and fresh["data"]["budget_available_after"] == 86
             and (workspace / "src/peer.rs").read_bytes() == b"Q",
             "socket fresh key",
         )
+        # The same key from another agent names another operation.
+        others = ask("bob", "workspace.edit", path="src/bob.rs", content="B1", cost=2, idempotency_key=key)
+        require(
+            others["op_id"] != saved["op_id"]
+            and others["charged"] == 2
+            and others["replayed"] is False
+            and others["budget_available_after"] == 38
+            and (workspace / "src/bob.rs").read_bytes() == b"B1"
+            and (workspace / "src/app.rs").read_text(encoding="utf-8") == private_b,
+            "socket scoped key",
+        )
 
         # Authenticated epoch, dry-run zero-mutation, session isolation & compaction over live socket (`fos-zckc7.1`).
-        adv_ep = send_nerve_rpc(
+        adv_ep = approved_rpc(
             nerve_sock,
             {
                 "request_id": f"sock-ep1-{op_ref}",
@@ -986,8 +1709,8 @@ def check_live_socket_edit_retry(
                     "content": "STALE_SHOULD_NOT_WRITE",
                     "cost": 1,
                     "idempotency_key": f"k-stale-{op_ref}",
-                    "session": "sess-e2e-a",
-                    "epoch": 0,
+                    "key_session": "sess-e2e-a",
+                    "key_epoch": 0,
                 },
             },
         )
@@ -1012,8 +1735,8 @@ def check_live_socket_edit_retry(
                     "content": "DRY_PREVIEW_ONLY",
                     "cost": 2,
                     "idempotency_key": f"k-ep1-{op_ref}",
-                    "session": "sess-e2e-a",
-                    "epoch": 1,
+                    "key_session": "sess-e2e-a",
+                    "key_epoch": 1,
                     "dry_run": True,
                 },
             },
@@ -1040,8 +1763,8 @@ def check_live_socket_edit_retry(
                     "content": "R_EPOCH_1",
                     "cost": 2,
                     "idempotency_key": f"k-ep1-{op_ref}",
-                    "session": "sess-e2e-a",
-                    "epoch": 1,
+                    "key_session": "sess-e2e-a",
+                    "key_epoch": 1,
                 },
             },
         )
@@ -1063,8 +1786,8 @@ def check_live_socket_edit_retry(
                 "method": "workspace.edit.status",
                 "args": {
                     "idempotency_key": f"k-ep1-{op_ref}",
-                    "session": "sess-e2e-b",
-                    "epoch": 1,
+                    "key_session": "sess-e2e-b",
+                    "key_epoch": 1,
                 },
             },
         )
@@ -1072,7 +1795,7 @@ def check_live_socket_edit_retry(
             cross_sess.get("ok") is False and cross_sess["error"]["code"] == "OUTCOME_UNKNOWN",
             "socket cross-session status isolation",
         )
-        compact_ep1 = send_nerve_rpc(
+        compact_ep1 = approved_rpc(
             nerve_sock,
             {
                 "request_id": f"sock-compact-{op_ref}",
@@ -1103,8 +1826,8 @@ def check_live_socket_edit_retry(
                     "content": "R_EPOCH_1",
                     "cost": 2,
                     "idempotency_key": f"k-ep1-{op_ref}",
-                    "session": "sess-e2e-a",
-                    "epoch": 1,
+                    "key_session": "sess-e2e-a",
+                    "key_epoch": 1,
                 },
             },
         )
@@ -1129,6 +1852,10 @@ def check_live_socket_edit_retry(
         if srv.stderr is not None:
             srv.stderr.close()
 
+    # Both have servers of their own, and they take longer than the rest.
+    if nervec is not None:
+        nervec_res["operations"] = check_nervec_operations(plane, nervec, root)
+        nervec_res["methods"] = check_nervec_methods(plane, nervec, root)
     return (
         {
             "status": "passed",
@@ -1137,6 +1864,7 @@ def check_live_socket_edit_retry(
             "commit_seq": saved["witness_seq"],
             "spend": 2,
             "available_after_first": 88,
+            "available_after_second": 86,
             "conflicts": ["target", "cost", "content"],
             "cold_restart_verified": True,
             "mcp": mcp_res,
@@ -1242,8 +1970,8 @@ def verify_edit_retry_protocol(adapter: _ReferenceEditAdapter) -> tuple[bool, st
     if any(key in line for line in adapter.witness):
         return False, "key_disclosure"
     cli_st = adapter.status("alice", key, surface="cli")
-    direct_st = adapter.status("alice", key, surface="direct")
-    if not (cli_st.get("ok") and direct_st.get("ok") and cli_st["data"] == direct_st["data"]):
+    sock_st = adapter.status("alice", key, surface="live_socket")
+    if not (cli_st.get("ok") and sock_st.get("ok") and cli_st["data"] == sock_st["data"]):
         return False, "cross_surface_agreement"
     exact = adapter.submit("alice", "src/app.rs", "B", 2, key)
     if (
@@ -1319,14 +2047,14 @@ def run_edit_retry_unit_controls() -> int:
         )
 
     # Missing-shell three-state exit disposition controls (Doctrine C5)
-    rc_missing_ok = classify_missing_shell_exit(direct_ok=True, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=False)
-    rc_direct_only = classify_missing_shell_exit(direct_ok=True, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=True)
-    rc_direct_fail = classify_missing_shell_exit(direct_ok=False, socket_ok=True, mcp_ok=True, nervec_ok=True, direct_only=False)
+    rc_missing_ok = classify_missing_shell_exit(socket_ok=True, mcp_ok=True, nervec_ok=True, without_shell=False)
+    rc_without_shell = classify_missing_shell_exit(socket_ok=True, mcp_ok=True, nervec_ok=True, without_shell=True)
+    rc_socket_fail = classify_missing_shell_exit(socket_ok=False, mcp_ok=True, nervec_ok=True, without_shell=False)
     record(
         "missing_shell_three_state_exit",
-        (rc_missing_ok, rc_direct_only, rc_direct_fail) == (2, 0, 1),
+        (rc_missing_ok, rc_without_shell, rc_socket_fail) == (2, 0, 1),
         "(2, 0, 1)",
-        str((rc_missing_ok, rc_direct_only, rc_direct_fail)),
+        str((rc_missing_ok, rc_without_shell, rc_socket_fail)),
     )
 
     failed = [c for c in checks if c["status"] != "passed"]
@@ -1385,6 +2113,10 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
                 and error["wrote"] == ("unknown" if unknown else "none")
                 and error["retryable"] is not unknown, "transport outcome")
 
+    # The callers introduce themselves first, so that the log holds nothing but operations afterwards.
+    with serve(profile, 2) as own_socket:
+        for who in ("lead", "operator"):
+            session_secret(own_socket, who)
     before = journal.read_bytes()
     check_transport(run_fos(fos, root / "absent.sock", start), False)
     require(journal.read_bytes() == before, "pre-dispatch")
@@ -1411,15 +2143,16 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
         (status, "query.sock", None),
         (start, "wrong.sock", {"actor": "other"}),
         (start, "op.sock", {"op_id": original["op_id"] + "-other"}),
-        (start, "seq.sock", {"witness_head_seq": original["before_witness_seq"] + 1}),
-        (start, "seq-short.sock", {"witness_head_seq": original["before_witness_seq"] + 3}),
+        (start, "seq.sock", {"witness_head_seq": str(original["before_witness_seq"] + 1)}),
+        (start, "seq-short.sock", {"witness_head_seq": str(original["before_witness_seq"] + 3)}),
     ]
     blocked_file = ws / "swarm/blocked-e2e"
     blocked_file.write_bytes(b"blocks-run-dir")
     with serve(cold, 7 + len(relays)) as server:
+        share_sessions(own_socket, server)
         for command in (status, start):
             reply = run_fos(fos, server, command)
-            require(reply.returncode == 0 and json.loads(reply.stdout)["data"] == expected, "cold receipt")
+            require(reply.returncode == 0 and hst02.read(reply.stdout)["data"] == expected, "cold receipt")
         for command in (start.replace("agents 2", "agents 3"), start.replace("agent 8", "agent 9"),
                         start.replace("--undo", "")):
             refusal = run_fos(fos, server, command)
@@ -1432,7 +2165,7 @@ def check_swarm_retry(fos: Path, plane: Path, root: Path) -> dict:
             reply, observed = intercept_reply(fos, server, root / path, command, corrupt=corruption)
             check_transport(reply, command == start)
             require(observed == expected, "relay receipt")
-        view = json.loads(run_fos(fos, server, "fos situation --json").stdout)["data"]
+        view = hst02.read(run_fos(fos, server, "fos situation --json").stdout)["data"]
         require(not view["active_leases"] and sorted((b["agent"], b["budget"]["spent"])
                 for b in view["child_budgets"]) == [("ack-agent-1", 2), ("ack-agent-2", 2)], "charges")
     blocked_file.unlink()
@@ -1718,9 +2451,11 @@ def check_mcp(
         catalogue = json.loads((bundle / "mcp_tools.json").read_text(encoding="utf-8"))
         descriptor, = [entry for entry in catalogue["tools"] if entry["name"] == tool]
         binding = descriptor["schema"]
-        if (binding["schema_id"] != "fos.workspace.situation.v2" or binding["tier"] != "core"
+        if (binding["schema_id"] != "fos.workspace.situation.v3" or binding["tier"] != "core"
                 or binding["effect"] != "R0" or binding["requires"] or binding["returns"] != "SituationReport"):
             raise ValueError("generated workspace observer binding changed")
+        if called["structuredContent"]["meta"]["schema"] != binding["schema_id"]:
+            raise ValueError("the live reply names another form than its definition")
         expected = descriptor["inputSchema"]
         expected["properties"]["workspace"]["enum"] = ["bound"]
         if schema != expected:
@@ -1781,12 +2516,16 @@ def main() -> int:
     parser.add_argument("--nervec", type=Path, default=None)
     parser.add_argument("--fastmcp", type=Path, help="Also require a stock FastMCP CLI to inspect and invoke both protocols")
     parser.add_argument("--tree", default=os.getenv("FOS_SOURCE_TREE", "unbound"), help="Exported source tree identity")
-    parser.add_argument("--direct-only", action="store_true", help="Run direct hosted-plane, live nerve.sock, and MCP checks without requiring fos-sh")
+    parser.add_argument("--without-shell", action="store_true", help="Run the live nerve.sock, nervec and MCP checks, which need no fos-sh")
     parser.add_argument("--unit", action="store_true", help="Run standalone fos-zckc7.2 seeded-mutant and protocol unit controls")
     args = parser.parse_args()
 
     if args.unit:
         return run_edit_retry_unit_controls()
+
+    # The secrets of the clients go there, and not into the home directory of whoever runs this.
+    sessions = tempfile.TemporaryDirectory(prefix="fos-sessions-")
+    os.environ["FOS_SESSION_DIR"] = sessions.name
 
     run_id = f"fos-plane-{uuid.uuid4().hex[:10]}"
     host_info = {
@@ -1821,7 +2560,7 @@ def main() -> int:
     }
 
     missing = []
-    if fos_bin is None and not args.direct_only:
+    if fos_bin is None and not args.without_shell:
         missing.append("fos-sh binary")
     if plane_bin is None:
         missing.append("hosted-plane binary")
@@ -1845,28 +2584,21 @@ def main() -> int:
     results: dict[str, object] = {}
     redactions: list[str] = []
 
-    # fos-zckc7.2: even when the shell binary is absent (or --direct-only is passed),
-    # run the direct hosted-plane, live nerve.sock, optional nervec_fos, and MCP regressions
+    # fos-zckc7.2: even when the shell binary is absent (or --without-shell is passed),
+    # run the live nerve.sock, optional nervec_fos, and MCP regressions
     # and report each surface separately.
-    if fos_bin is None or args.direct_only:
+    if fos_bin is None or args.without_shell:
         surfaces: dict[str, object] = {
             "cli": {
                 "status": "did-not-run",
-                "reason": "direct-only mode" if args.direct_only else "missing fos-sh binary",
+                "reason": "run without the shell" if args.without_shell else "missing fos-sh binary",
             }
         }
-        with tempfile.TemporaryDirectory(prefix="fos-plane-direct-", dir="/tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="fos-plane-bare-", dir="/tmp") as tmp:
             tmp_path = Path(tmp)
-            direct_ok = False
             socket_ok = False
             mcp_ok = False
             nervec_ok = True
-            try:
-                surfaces["direct"] = check_direct_edit_retry(plane_bin, tmp_path, redactions=redactions)
-                direct_ok = True
-            except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
-                surfaces["direct"] = {"status": "failed", "first_divergence": str(exc)}
-                errors.append(f"direct edit regression failed: {exc}")
             try:
                 sock_res, nv_res = check_live_socket_edit_retry(
                     plane_bin,
@@ -1887,11 +2619,10 @@ def main() -> int:
                 surfaces.setdefault("nervec_fos", {"status": "did-not-run"})
                 errors.append(f"live_socket edit regression failed: {exc}")
         rc = classify_missing_shell_exit(
-            direct_ok=direct_ok,
             socket_ok=socket_ok,
             mcp_ok=mcp_ok,
             nervec_ok=nervec_ok,
-            direct_only=args.direct_only,
+            without_shell=args.without_shell,
         )
         report = {
             "run": run_id,
@@ -1907,7 +2638,8 @@ def main() -> int:
             "results": results,
             "errors": errors,
             "teardown": "clean",
-            "replay_cmd": f"python3 -IB scripts/test_fos_plane_e2e.py --hosted-plane {plane_bin} --direct-only",
+            "replay_cmd": f"python3 -IB scripts/test_fos_plane_e2e.py --hosted-plane {plane_bin} --without-shell"
+            + (f" --nervec {nervec_bin}" if nervec_bin is not None else ""),
         }
         rendered = json.dumps(report, indent=2, sort_keys=True)
         if any(secret and secret in rendered for secret in redactions):
@@ -1967,11 +2699,12 @@ def main() -> int:
                 str(plane_bin), "workspace-serve",
                 "--profile", str(profile),
                 "--workspace", str(workspace),
-                "--timeout-secs", "45",
+                "--timeout-secs", "900",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env={**os.environ, "FOS_VAULT_PASSPHRASE": hst02.PASSPHRASE},
         )
         try:
             assert srv_proc.stdout is not None
@@ -2046,7 +2779,7 @@ def main() -> int:
             if r_sw.returncode != 0:
                 errors.append(f"fos swarm start --agents 12 failed: rc={r_sw.returncode} out={r_sw.stdout!r} err={r_sw.stderr!r}")
             else:
-                sw_env = json.loads(r_sw.stdout)
+                sw_env = hst02.read(r_sw.stdout)
                 sw_data = sw_env.get("data", {})
                 results["swarm_12"] = {
                     "agent_count": sw_data.get("agent_count"),
@@ -2064,14 +2797,14 @@ def main() -> int:
             if r_at.returncode != 0:
                 errors.append(f"fos atlas query failed: {r_at.stderr!r}")
             else:
-                at_env = json.loads(r_at.stdout)
+                at_env = hst02.read(r_at.stdout)
                 at_data = at_env.get("data", {})
                 results["atlas_alice_matches"] = at_data.get("matched_records")
                 if not at_data.get("rebuilt_from_empty_view") or (at_data.get("matched_records") or 0) < 3:
                     errors.append(f"atlas query unexpected: {at_data!r}")
 
             # 9. Live Undo restoring src/app.rs!
-            r_un = run_fos(fos_bin, nerve_sock, "fos undo --agent alice --force")
+            r_un = run_approved(fos_bin, nerve_sock, "fos undo --agent alice --force")
             disk_after_undo = (workspace / "src/app.rs").read_text(encoding="utf-8")
             results["disk_after_undo"] = disk_after_undo
             if (r_un.returncode != 0 or disk_after_undo != "pub fn answer() -> u32 { 0 }\n"
@@ -2153,7 +2886,7 @@ def main() -> int:
             if r_svc1.returncode != 0:
                 errors.append(f"service start failed: rc={r_svc1.returncode} err={r_svc1.stderr!r}")
             else:
-                s1 = json.loads(r_svc1.stdout).get("data", {})
+                s1 = hst02.read(r_svc1.stdout).get("data", {})
                 pid1 = s1.get("pid")
                 tok1 = s1.get("active_token", "")
                 r_ping1 = run_fos(fos_bin, nerve_sock, "fos service ping example")
@@ -2163,12 +2896,12 @@ def main() -> int:
                 if r_rs.returncode != 0:
                     errors.append(f"service restart failed: rc={r_rs.returncode} err={r_rs.stderr!r}")
                 else:
-                    s2 = json.loads(r_rs.stdout).get("data", {})
+                    s2 = hst02.read(r_rs.stdout).get("data", {})
                     pid2 = s2.get("new_pid")
                     results["service_pids"] = [pid1, pid2]
                     if pid2 == pid1 or s2.get("old_pid") != pid1:
                         errors.append(f"service restart did not replace OS PID: {s2!r}")
-                    r_old_auth = run_fos(fos_bin, nerve_sock, f"fos service check-auth example {tok1}")
+                    r_old_auth = run_fos(fos_bin, nerve_sock, "fos service check-auth example", given=tok1)
                     if r_old_auth.returncode != 5 or "REVOKED_AUTHORITY" not in r_old_auth.stderr:
                         errors.append(f"old service authority not revoked: rc={r_old_auth.returncode} err={r_old_auth.stderr!r}")
                 r_flt = run_fos(fos_bin, nerve_sock, "fos service fault example")
@@ -2183,45 +2916,89 @@ def main() -> int:
             r_ch = run_fos(
                 fos_bin,
                 nerve_sock,
-                "fos approval challenge op-e2e-1 service.fault '{\"name\":\"example\"}' rollback-restart nonce-e2e-1 --actor alice --json",
+                "fos approval challenge op-e2e-1 service.fault '{\"name\":\"example\"}' rollback-restart nonce-e2e-1 --actor operator --json",
             )
             if r_ch.returncode != 0:
                 errors.append(f"approval challenge failed: {r_ch.stderr!r}")
             else:
-                dig = json.loads(r_ch.stdout).get("data", {}).get("canonical_digest", "")
-                r_self = run_fos(
-                    fos_bin,
-                    nerve_sock,
-                    f"fos approval vote op-e2e-1 {dig} rollback-restart nonce-e2e-1 --reviewer alice",
-                )
-                r_okv = run_fos(
-                    fos_bin,
-                    nerve_sock,
-                    f"fos approval vote op-e2e-1 {dig} rollback-restart nonce-e2e-1 --reviewer op-bob --spawner init.supervisor",
-                )
+                def fos_at(terminal_answer: str, *scripts: str) -> dict[str, object]:
+                    """Commands of one shell in another terminal."""
+                    lines = [shlex.join([str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c", s]) for s in scripts]
+                    return at_another_terminal(terminal_answer, "/bin/sh", "-c", " && ".join(lines))
+
+                vote = "fos approval vote op-e2e-1 --reviewer op-bob"
+                # Without a terminal there is nobody to ask, whatever the name.
+                r_self = subprocess.run([str(fos_bin), "--nerve-sock", str(nerve_sock), "-c", vote], capture_output=True, text=True,
+                                        timeout=20, stdin=subprocess.DEVNULL, start_new_session=True)
+                # An agent that asks and then answers its own question at its own terminal.
+                asks = "fos approval challenge op-e2e-2 service.fault '{\"name\":\"example\"}' undo nonce-e2e-2 --actor carol --json"
+                own = fos_at("approve", asks, "fos approval vote op-e2e-2 --reviewer op-carol")
+                unsure = fos_at("maybe", vote)
+                early = run_fos(fos_bin, nerve_sock, "fos approval status op-e2e-1")
+                # What others wrote cannot move the cursor of the person or reorder the line.
+                hostile = send_nerve_rpc(nerve_sock, {
+                    "request_id": "hostile", "surface": "fos", "principal": "alice", "tool_participating": True,
+                    "op_id": "op-hostile", "method": "approval.challenge",
+                    "args": {"operation_id": "op-e2e-3", "effect_method": "service.fault", "effect_args": '{"name":"example"}',
+                             "compensation_summary": "undo\x1b[2K\u202e", "presence_nonce": "nonce-e2e-3"},
+                })
+                denied = fos_at("deny", "fos approval vote op-e2e-3 --reviewer op-bob")
+                r_okv = fos_at("approve", vote)
                 r_other = run_fos(fos_bin, nerve_sock, "fos service stop example --require-approval op-e2e-1")
                 r_app = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
+                r_again = run_fos(fos_bin, nerve_sock, "fos service fault example --require-approval op-e2e-1")
+                ended = fos_at("end", "fos session end carol")
+                back = run_fos(fos_bin, nerve_sock, "fos approval status op-e2e-2")
                 if r_other.returncode != 91 or "APPROVAL_EFFECT_MISMATCH" not in r_other.stderr:
                     errors.append(f"approval of a fault stopped the service: {r_other.stdout!r} {r_other.stderr!r}")
-                if r_self.returncode != 5 or "DEPENDENT_REVIEWER_REFUSED" not in r_self.stderr:
-                    errors.append(f"self-approval negative failed: {r_self.stderr!r}")
-                if r_okv.returncode != 0 or "admitted=1 ready=true" not in r_okv.stdout:
-                    errors.append(f"independent approval failed: {r_okv.stdout!r} {r_okv.stderr!r}")
+                if r_self.returncode != 5 or "TERMINAL_REQUIRED" not in r_self.stderr:
+                    errors.append(f"a vote without a terminal: {r_self.stdout!r} {r_self.stderr!r}")
+                if own["code"] != 5 or not own["answered"] or "DEPENDENT_REVIEWER_REFUSED" not in own["seen"]:
+                    errors.append(f"an agent approved its own request: {own!r}")
+                if unsure["code"] != 5 or "NOT_DECIDED" not in unsure["seen"] or "consumed=false ready=false" not in early.stdout:
+                    errors.append(f"no decision counted as one: {unsure!r} {early.stdout!r}")
+                if hostile.get("ok") is not True or denied["code"] != 0 or "approved=false" not in denied["seen"]:
+                    errors.append(f"denial failed: {hostile!r} {denied!r}")
+                if "\x1b" in denied["seen"] or "\u202e" in denied["seen"] or "\\u{202e}" not in denied["seen"]:
+                    errors.append(f"the terminal obeyed a foreign text: {denied!r}")
+                if r_okv["code"] != 0 or "admitted=1 ready=true" not in r_okv["seen"] or "service.fault" not in r_okv["seen"]:
+                    errors.append(f"independent approval failed: {r_okv!r}")
                 if r_app.returncode != 0 or "reaped=true" not in r_app.stdout:
                     errors.append(f"approved gated fault failed: {r_app.stdout!r} {r_app.stderr!r}")
+                if r_again.returncode != 4 or "APPROVAL_ALREADY_CONSUMED" not in r_again.stderr:
+                    errors.append(f"one approval worked twice: {r_again.stdout!r} {r_again.stderr!r}")
+                if ended["code"] != 0 or "ended session of=carol" not in ended["seen"] or back.returncode != 0:
+                    errors.append(f"ending a session failed: {ended!r} {back.stderr!r}")
+                results["approvals"] = {"own request": "refused", "without a terminal": "refused", "a person": "approved"}
+
+            results["secret_input"] = check_secret_input(plane_bin, tmp_path, fos=fos_bin)
+            results["lost_receipt"] = check_lost_receipt(plane_bin, tmp_path, fos=fos_bin)
 
             # 24-27. Live SecretsVault custody broker + zero canary leakage (SEC.05 / fos-phl4l)
             canary1 = "CANARY_E2E_V1_DO_NOT_LEAK"
             canary2 = "CANARY_E2E_V2_ROTATED"
-            r_ul = run_fos(fos_bin, nerve_sock, "fos secret unlock frankenos-operator-unlock")
-            r_sa = run_fos(fos_bin, nerve_sock, f"fos secret add api-key {canary1}")
+            r_ul = run_approved(fos_bin, nerve_sock, "fos secret unlock", hst02.PASSPHRASE)
+            r_sa = run_approved(fos_bin, nerve_sock, "fos secret add api-key", canary1)
             r_raw = run_fos(fos_bin, nerve_sock, "fos secret export-raw api-key")
-            r_ir = run_fos(fos_bin, nerve_sock, "fos secret issue-ref ref-1 agent-a api-key https://api.example sess-1 --uses 5")
-            r_s1 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1 --json")
-            r_rot = run_fos(fos_bin, nerve_sock, f"fos secret rotate api-key {canary2}")
-            r_s2 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1 --json")
-            r_rev = run_fos(fos_bin, nerve_sock, "fos secret revoke api-key")
-            r_s3 = run_fos(fos_bin, nerve_sock, "fos secret sign ref-1 agent-a https://api.example sess-1 dig1")
+            # A reference works for the session that its client has when it is issued, and for no other (fos-zckc7.19).
+            sign = "fos secret sign ref-1 agent-a https://api.example dig1"
+            issue = "fos secret issue-ref ref-1 agent-a api-key https://api.example --uses 5"
+            r_ie = run_fos(fos_bin, nerve_sock, issue)
+            r_s0 = run_fos(fos_bin, nerve_sock, sign)
+            r_ir = run_approved(fos_bin, nerve_sock, issue)
+            r_so = run_fos(fos_bin, nerve_sock, sign.replace("agent-a", "agent-b"))
+            r_s1 = run_fos(fos_bin, nerve_sock, f"{sign} --json")
+            for what, run, status, said in (
+                ("a reference for a client without a session", r_ie, 3, "SESSION_NOT_FOUND"),
+                ("a reference that nobody issued", r_s0, 3, "UNKNOWN_CREDENTIAL_REF"),
+                ("the reference of another agent", r_so, 3, "UNKNOWN_CREDENTIAL_REF"),
+            ):
+                if run.returncode != status or said not in run.stderr:
+                    errors.append(f"{what}: expected {status} {said}, got {run.returncode} {run.stderr!r}")
+            r_rot = run_approved(fos_bin, nerve_sock, "fos secret rotate api-key", canary2)
+            r_s2 = run_fos(fos_bin, nerve_sock, f"{sign} --json")
+            r_rev = run_approved(fos_bin, nerve_sock, "fos secret revoke api-key")
+            r_s3 = run_fos(fos_bin, nerve_sock, sign)
             if r_ul.returncode != 0 or r_sa.returncode != 0 or r_ir.returncode != 0 or r_rot.returncode != 0 or r_rev.returncode != 0:
                 errors.append(f"secret lifecycle failed: ul={r_ul.stderr!r} sa={r_sa.stderr!r} ir={r_ir.stderr!r} rot={r_rot.stderr!r} rev={r_rev.stderr!r}")
             if r_raw.returncode != 5 or "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY" not in r_raw.stderr:
@@ -2245,7 +3022,7 @@ def main() -> int:
             if r_doc.returncode != 0:
                 errors.append(f"fos doctor failed: {r_doc.stderr!r}")
             else:
-                doc_d = json.loads(r_doc.stdout).get("data", {})
+                doc_d = hst02.read(r_doc.stdout).get("data", {})
                 results["doctor"] = {
                     "overall_status": doc_d.get("overall_status"),
                     "observed_reads": doc_d.get("observed_reads"),
@@ -2261,15 +3038,15 @@ def main() -> int:
                 errors.append(f"fos config get failed: {r_c0.stderr!r}")
             else:
                 head0 = json.loads(r_c0.stdout).get("data", {}).get("authority_head", "")
-                r_own = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 1.1.1.1 --expected-head {head0} --actor alice")
+                r_own = run_approved(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 1.1.1.1 --expected-head {head0} --actor alice")
                 if r_own.returncode != 5 or "OWNER_PERMISSION_DENIED" not in r_own.stderr:
                     errors.append(f"config wrong-owner negative failed: {r_own.stderr!r}")
-                r_c1 = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver=1.1.1.1 zone.hostname=franken-dev --expected-head {head0} --actor admin:net --json")
+                r_c1 = run_approved(fos_bin, nerve_sock, f"fos config set net.dns.nameserver=1.1.1.1 zone.hostname=franken-dev --expected-head {head0} --actor admin:net --json")
                 if r_c1.returncode != 0:
                     errors.append(f"config commit 1 failed: {r_c1.stderr!r}")
                 else:
                     head1 = json.loads(r_c1.stdout).get("data", {}).get("new_head", "")
-                    r_cas = run_fos(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 8.8.8.8 --expected-head {head0} --actor admin:net")
+                    r_cas = run_approved(fos_bin, nerve_sock, f"fos config set net.dns.nameserver 8.8.8.8 --expected-head {head0} --actor admin:net")
                     if r_cas.returncode != 4 or "AUTHORITY_HEAD_MISMATCH" not in r_cas.stderr:
                         errors.append(f"config stale CAS negative failed: {r_cas.stderr!r}")
                     r_zcfg = run_fos(fos_bin, nerve_sock, "fos zone create cfgzone --image debian:stable && fos config views --zone cfgzone && fos zone exec cfgzone -- cat /etc/resolv.conf")
@@ -2278,10 +3055,10 @@ def main() -> int:
                     r_rev_imp = run_fos(fos_bin, nerve_sock, "fos config import-view resolv.conf 'nameserver 8.8.8.8'")
                     if r_rev_imp.returncode != 5 or "GENERATED_VIEW_READ_ONLY" not in r_rev_imp.stderr:
                         errors.append(f"config reverse import negative failed: {r_rev_imp.stderr!r}")
-                    r_tr = run_fos(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
+                    r_tr = run_approved(fos_bin, nerve_sock, f"fos config trial-start t1 net.dns.nameserver 9.9.9.9 --expected-head {head1} --deadline 100 --actor admin:net && fos config trial-eval 101 --withhold --actor admin:net")
                     if r_tr.returncode != 0 or "outcome=reverted revision=3" not in r_tr.stdout:
                         errors.append(f"config trial revert failed: {r_tr.stdout!r} {r_tr.stderr!r}")
-                    r_rb = run_fos(fos_bin, nerve_sock, "fos config rollback 0 --actor admin:sys")
+                    r_rb = run_approved(fos_bin, nerve_sock, "fos config rollback 0 --actor admin:sys")
                     if r_rb.returncode != 0 or "revision=4 restored_from=0" not in r_rb.stdout:
                         errors.append(f"config rollback 0 failed: {r_rb.stdout!r} {r_rb.stderr!r}")
 
@@ -2342,7 +3119,7 @@ def main() -> int:
                             errors.append(f"graph non-interference failed: g1={g1_d!r} g2={g2_d!r}")
 
             # 44-52. Live SEC.08 IdentityAuthority, STA.10/11 Anchors/Export+Restore, AGT.08/09 Exposure & Situation Capsules
-            r_id = run_fos(
+            r_id = run_approved(
                 fos_bin,
                 nerve_sock,
                 "fos identity enroll e1 kl:f1 ka:f2 kr:f3 && fos identity delegate kl kag1 agent/c1 f4 && fos identity bind-agent kag1 m1 claude-opus-4-6 --json",
@@ -2364,7 +3141,7 @@ def main() -> int:
             )
             if (
                 r_ex.returncode != 0
-                or '"actual_spent":200' not in r_ex.stdout
+                or '"actual_spent":"200"' not in r_ex.stdout
                 or '"state":"Withheld"' not in r_ex.stdout
                 or "CAPSULE_SECRET_CANARY_777" in r_ex.stdout
             ):
@@ -2379,10 +3156,6 @@ def main() -> int:
                 srv_proc.wait(timeout=5)
 
         try:
-            results["direct_edit_retry"] = check_direct_edit_retry(plane_bin, tmp_path, redactions=redactions)
-        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
-            errors.append(str(exc) if str(exc).startswith("direct edit regression") else f"direct edit regression incomplete ({type(exc).__name__})")
-        try:
             results["swarm_retry"] = check_swarm_retry(fos_bin, plane_bin, tmp_path)
         except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired,
                 threading.BrokenBarrierError) as exc:
@@ -2394,7 +3167,6 @@ def main() -> int:
     mcp_raw = results.get("mcp")
     mcp_summary = {"status": "passed", **mcp_raw} if isinstance(mcp_raw, dict) else {"status": "failed"}
     surfaces_summary = {
-        "direct": results.get("direct_edit_retry", {"status": "failed"}),
         "live_socket": cross.get("live_socket", {"status": "failed"}),
         "cli": cross.get("cli", {"status": "failed"}),
         "nervec_fos": cross.get("nervec_fos", {"status": "did-not-run"}),

@@ -17,9 +17,11 @@ core-fault recording, and once-only fallback-boot harvesting (`crates/services/h
   in the restricted diagnostic. Omit the boot slot and frames and report
   `backtrace_state=unavailable`. A wait error cannot establish an exit or authorize
   a replacement. An explicit service fault must record the outcome of the wait too.
-- `fos crash seal-core <crash_id> <vault_key>` selects a local observation. Reject unknown
+- `fos crash seal-core <crash_id>` selects a local observation and reads the vault key as
+  every secret ([secrets-broker.md](secrets-broker.md)). Reject unknown
   records and caller-supplied fault fields before touching the partition. Preserve the
   observed kind and status through harvest, and refuse to replace an unharvested record.
+  A repeated call is therefore refused with `CRASH_CONFLICT` (`fos-3uuir`).
   The separate `rel06` exercise models slot fallback and nested core faults.
 - `CrashRecord` / `CrashView`: separates public fault metadata (`crash_id`, `component`,
   `boot_slot`, `trap_or_signal`, `record_digest`), operator diagnostic fields (`region_id`,

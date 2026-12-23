@@ -7,7 +7,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Standalone std-only tool crate (plan §32.1: tools must not link services).
+# Std-only tool crate (plan §32.1: tools must not link services).
+[dependencies]
+# The secrets of the sessions with a hosted plane, which `nervec fos` uses as well.
+nervec = { path = "../nervec" }
 
 [lints.rust]
 unsafe_code = "forbid"

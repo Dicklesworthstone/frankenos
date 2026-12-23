@@ -1,6 +1,8 @@
 //! `SEC.05 G2` integration tests (`fos-phl4l`: `fos-o8t7`, `fos-pio9`, `fos-86nr`, `fos-p148`, `fos-dq7u`).
 #![forbid(unsafe_code)]
 
+mod person;
+
 use hosted_plane::secrets::run_sec05_integrated;
 use std::env;
 use std::fs;
@@ -53,7 +55,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
     let op = hosted_plane::secrets::VaultRole::OperatorUnlock {
         operator_id: "op".into(),
     };
-    let mut v = hosted_plane::secrets::SecretsVault::open(witness, "pw", policy, boot);
+    let mut v = hosted_plane::secrets::SecretsVault::open(witness, Some("pw"), policy, boot);
     v.unlock_vault(&op, "pw").unwrap();
     // Regression: empty or delimiter-containing `secret_id` must fail closed before writing
     // Witness so custody recovery can never be bricked, and storing a secret value like `"v1"`
@@ -241,7 +243,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
                 ]),
             )
             .unwrap();
-        let mut v_bind = SecretsVault::open(w_bind, "pw", policy_r(), boot_r());
+        let mut v_bind = SecretsVault::open(w_bind, Some("pw"), policy_r(), boot_r());
         assert_eq!(
             v_bind.unlock_vault(&op, "pw"),
             Err(SecretError::Witness(
@@ -254,7 +256,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
         let dir_schema = temp_profile("sec05-bad-schema");
         let jail_schema = ProfileJail::open(&dir_schema).unwrap();
         let w_schema = HostedWitness::open(&jail_schema, "witness.log").unwrap();
-        let mut v_schema = SecretsVault::open(w_schema, "pw", policy_r(), boot_r());
+        let mut v_schema = SecretsVault::open(w_schema, Some("pw"), policy_r(), boot_r());
         v_schema.unlock_vault(&op, "pw").unwrap();
         v_schema
             .add_secret(&op, "s1", b"SECRET_SCHEMA_CHECK".to_vec())
@@ -267,7 +269,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
         }
         fs::write(&sealed_path, doc.to_canonical_string()).unwrap();
         let w_schema2 = HostedWitness::open(&jail_schema, "witness.log").unwrap();
-        let mut v_schema2 = SecretsVault::open(w_schema2, "pw", policy_r(), boot_r());
+        let mut v_schema2 = SecretsVault::open(w_schema2, Some("pw"), policy_r(), boot_r());
         assert_eq!(
             v_schema2.unlock_vault(&op, "pw"),
             Err(SecretError::Witness("custody_unavailable:partial".into()))
@@ -314,7 +316,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
                 ]),
             )
             .unwrap();
-        let mut v_rev = SecretsVault::open(w_rev, "pw", policy_r(), boot_r());
+        let mut v_rev = SecretsVault::open(w_rev, Some("pw"), policy_r(), boot_r());
         assert_eq!(
             v_rev.unlock_vault(&op, "pw"),
             Err(SecretError::Witness(
@@ -336,7 +338,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
         let dir_h = temp_profile("sec05-hardening");
         let jail_h = ProfileJail::open(&dir_h).unwrap();
         let w_h = HostedWitness::open(&jail_h, "witness.log").unwrap();
-        let mut vh = SecretsVault::open(w_h, "pw", policy_r(), boot_r());
+        let mut vh = SecretsVault::open(w_h, Some("pw"), policy_r(), boot_r());
         let bad_op = hosted_plane::secrets::VaultRole::OperatorUnlock {
             operator_id: String::new(),
         };
@@ -495,7 +497,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
             }
             fs::write(&sealed_h, extra.to_canonical_string()).unwrap();
             let w_chk = HostedWitness::open(&jail_h, "witness.log").unwrap();
-            let mut v_chk = SecretsVault::open(w_chk, "pw", policy_r(), boot_r());
+            let mut v_chk = SecretsVault::open(w_chk, Some("pw"), policy_r(), boot_r());
             assert_eq!(
                 v_chk.unlock_vault(&op, "pw"),
                 Err(SecretError::Witness("custody_unavailable:partial".into()))
@@ -503,7 +505,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
             // Whitespace tampering
             fs::write(&sealed_h, format!(" {orig_sealed}\n")).unwrap();
             let w_chk2 = HostedWitness::open(&jail_h, "witness.log").unwrap();
-            let mut v_chk2 = SecretsVault::open(w_chk2, "pw", policy_r(), boot_r());
+            let mut v_chk2 = SecretsVault::open(w_chk2, Some("pw"), policy_r(), boot_r());
             assert_eq!(
                 v_chk2.unlock_vault(&op, "pw"),
                 Err(SecretError::Witness("custody_unavailable:partial".into()))
@@ -517,7 +519,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
             }
             fs::write(&sealed_h, upper.to_canonical_string()).unwrap();
             let w_chk3 = HostedWitness::open(&jail_h, "witness.log").unwrap();
-            let mut v_chk3 = SecretsVault::open(w_chk3, "pw", policy_r(), boot_r());
+            let mut v_chk3 = SecretsVault::open(w_chk3, Some("pw"), policy_r(), boot_r());
             assert_eq!(
                 v_chk3.unlock_vault(&op, "pw"),
                 Err(SecretError::Witness("custody_unavailable:partial".into()))
@@ -526,7 +528,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
         // Restore canonical sealed file and confirm cold restart restores tightened_egress_zones!
         fs::write(&sealed_h, &orig_sealed).unwrap();
         let w_re = HostedWitness::open(&jail_h, "witness.log").unwrap();
-        let mut v_re = SecretsVault::open(w_re, "pw", policy_r(), boot_r());
+        let mut v_re = SecretsVault::open(w_re, Some("pw"), policy_r(), boot_r());
         v_re.unlock_vault(&op, "pw").unwrap();
         assert!(
             v_re.is_zone_egress_tightened("zone-declass-persist"),
@@ -550,7 +552,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
                 ]),
             )
             .unwrap();
-        let mut v_null = SecretsVault::open(w_null, "pw", policy_r(), boot_r());
+        let mut v_null = SecretsVault::open(w_null, Some("pw"), policy_r(), boot_r());
         assert_eq!(
             v_null.unlock_vault(&op, "pw"),
             Err(SecretError::Witness(
@@ -574,7 +576,7 @@ fn fos_86nr_fos_p148_session_binding_rotation_revocation_and_canary_redaction() 
                 ]),
             )
             .unwrap();
-        let mut v_plus = SecretsVault::open(w_plus, "pw", policy_r(), boot_r());
+        let mut v_plus = SecretsVault::open(w_plus, Some("pw"), policy_r(), boot_r());
         assert_eq!(
             v_plus.unlock_vault(&op, "pw"),
             Err(SecretError::Witness(
@@ -628,11 +630,14 @@ struct Served {
     child: std::process::Child,
     _stdout: std::io::BufReader<std::process::ChildStdout>,
     client: hosted_plane::bus::FosUnixClient,
+    profile: PathBuf,
     tag: &'static str,
     seq: u32,
 }
 
 impl Served {
+    const PASSPHRASE: &str = "passphrase-of-the-tests";
+
     fn start(profile: &std::path::Path, ws: &std::path::Path, tag: &'static str) -> Self {
         use std::io::BufRead;
         let bin = env::var("FOS_TEST_BIN")
@@ -644,7 +649,7 @@ impl Served {
             .arg("--workspace")
             .arg(ws)
             .args(["--timeout-secs", "300"])
-            .env_remove("FOS_VAULT_PASSPHRASE")
+            .env("FOS_VAULT_PASSPHRASE", Self::PASSPHRASE)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -662,6 +667,7 @@ impl Served {
             child,
             _stdout: stdout,
             client,
+            profile: profile.to_path_buf(),
             tag,
             seq: 0,
         }
@@ -675,15 +681,17 @@ impl Served {
     ) -> hosted_plane::json::JsonValue {
         use hosted_plane::json::JsonValue;
         self.seq += 1;
-        let args = JsonValue::obj(
-            args.iter()
-                .map(|&(k, v)| (k, JsonValue::str_val(v)))
-                .collect(),
-        );
+        let args = args.iter().map(|&(k, v)| match v.parse() {
+            Ok(n) if k == "expected_version" => (k, JsonValue::Int(n)),
+            _ => (k, JsonValue::str_val(v)),
+        });
+        let args = JsonValue::obj(args.collect());
         let op = format!("k378y-{}-{}", self.tag, self.seq);
-        self.client
-            .call(actor, true, &op, method, args)
-            .expect("call")
+        person::approved(&self.profile, &op, method, args, |op, method, args| {
+            self.client
+                .call(actor, true, op, method, args)
+                .expect("call")
+        })
     }
 
     fn edit(&mut self, content: &str, key: &str) -> hosted_plane::json::JsonValue {
@@ -713,7 +721,7 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
     use hosted_plane::json::{JsonValue, parse_json};
     use std::io::Read;
 
-    const PASS: &str = "frankenos-operator-unlock";
+    const PASS: &str = Served::PASSPHRASE;
     let code = |reply: &JsonValue| -> Option<String> {
         let error = reply.get("error")?.get("code")?.as_str()?;
         Some(error.to_string())
@@ -758,7 +766,6 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
     let sign = [
         ("ref_id", "ref"),
         ("destination", "https://api.example"),
-        ("session_binding", "session"),
         ("payload_digest", "digest"),
     ];
     let stale = {
@@ -792,7 +799,11 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
         assert!(ok(&a.call(
             "operator",
             "secret.rotate",
-            &[("secret_id", "key"), ("value", &new)]
+            &[
+                ("secret_id", "key"),
+                ("value", &new),
+                ("expected_version", "1")
+            ]
         )));
         assert!(ok(&a.call(
             "operator",
@@ -809,7 +820,6 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
             ("ref_id", "ref"),
             ("client_id", "alice"),
             ("allowed_destination", "https://api.example"),
-            ("bound_session_id", "session"),
         ];
         assert!(ok(&a.call("operator", "secret.issue-ref", &issue)));
         assert!(ok(&a.call("alice", "secret.sign", &sign)));
@@ -876,16 +886,11 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
         "secret.unlock",
         &[("passphrase", PASS)]
     )));
-    // Regression: `secret.list` must honor caller `role` instead of unconditionally
-    // elevating to `OperatorUnlock`.
-    assert_eq!(
-        code(&b.call("alice", "secret.list", &[("role", "broker")])).as_deref(),
-        Some("OPERATOR_ROLE_REQUIRED")
-    );
-    assert_eq!(
-        code(&b.call("alice", "secret.list", &[("role", "bogus")])).as_deref(),
-        Some("INVALID_ARGUMENT")
-    );
+    // Nobody can claim a role in the vault.
+    for role in ["broker", "operator", "bogus"] {
+        let claim = b.call("alice", "secret.list", &[("role", role)]);
+        assert_eq!(code(&claim).as_deref(), Some("INVALID_ARGUMENT"), "{role}");
+    }
     let list = b.call("operator", "secret.list", &[]);
     assert!(ok(&list));
     let rows = data(&list, "secrets").unwrap();
@@ -918,16 +923,24 @@ fn fos_k378y_cold_restart_restores_sealed_custody_and_fails_closed() {
     let reply = b.call(
         "operator",
         "secret.rotate",
-        &[("secret_id", "aux"), ("value", &third)],
+        &[
+            ("secret_id", "aux"),
+            ("value", &third),
+            ("expected_version", "1"),
+        ],
     );
     assert_eq!(code(&reply).as_deref(), Some("SECRET_REVOKED"));
-    let reply = b.call(
-        "operator",
-        "secret.rotate",
-        &[("secret_id", "key"), ("value", &third)],
-    );
+    let third_version = [
+        ("secret_id", "key"),
+        ("value", third.as_str()),
+        ("expected_version", "2"),
+    ];
+    let reply = b.call("operator", "secret.rotate", &third_version);
     assert!(ok(&reply));
     assert_eq!(data(&reply, "version").and_then(|v| v.as_u64()), Some(3));
+    // The same call again replaces nothing (`fos-3uuir`).
+    let again = b.call("operator", "secret.rotate", &third_version);
+    assert_eq!(code(&again).as_deref(), Some("SECRET_VERSION_CONFLICT"));
 
     // An unrelated leased edit is accepted, and charged, exactly once.
     let first = b.edit("entry=cold", "after");

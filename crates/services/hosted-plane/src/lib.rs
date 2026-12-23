@@ -4,6 +4,8 @@
 //! Strictly `Hosted` embedding — never reports kernel enforcement (`kernel_fencing=false`).
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
+// Which process is at the other end of a socket (`fos-9is0m.1`).
+#![feature(peer_credentials_unix_socket)]
 
 pub mod agent_plane;
 pub mod anchors;
@@ -19,23 +21,45 @@ mod durable;
 pub mod graph;
 pub mod identity;
 pub mod json;
+mod methods;
 pub mod migration;
 pub mod reply;
 pub mod secrets;
+pub mod session;
 pub mod shadow;
 pub mod witness;
 pub mod workflow;
 
+pub use methods::schema_name;
+
 use crate::atlas::HostedAtlas;
 use crate::bus::{FosUnixClient, HostedServer, McpUnixClient, host_os_name};
 use crate::json::JsonValue;
-use crate::witness::{HostedWitness, PlaneError, ProfileJail};
+use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
 pub const PROTECTED_SENTINEL: &str = "HST02_SECRET_PROMPT_DO_NOT_LEAK_9481";
+
+/// What two runs of the same requests have in common: every record, without the
+/// chain, and without the secret, the end and the processes of a session.
+fn repeatable_digest(records: &[WitnessRecord]) -> String {
+    let mut lines = String::new();
+    for rec in records {
+        let mut payload = rec.payload.clone();
+        if let (WitnessKind::SessionRegister, JsonValue::Object(fields)) = (rec.kind, &mut payload)
+        {
+            for key in ["secret_digest", "expires_ms", "peer"] {
+                fields.remove(key);
+            }
+        }
+        let (kind, payload) = (rec.kind.as_str(), payload.to_canonical_string());
+        lines += &format!("{kind}\0{}\0{}\0{payload}\n", rec.op_id, rec.principal);
+    }
+    blake3_hex(lines.as_bytes())
+}
 
 /// Run the full `HST.02` G1 integrated scripted workflow over real Unix sockets inside an
 /// isolated `profile_root` (`fos-b327`, `fos-m58s`, `fos-p7br`, `fos-go0s`, `fos-7gco`).
@@ -99,12 +123,15 @@ pub fn run_hst02_integrated(
         "mcp_tools_list",
         "COOPERATIVE_GATE",
         "none",
-        "tools>=8",
+        // No workspace belongs to this server. It lists the five core tools that
+        // need none, and the two that search and call all others.
+        "tools=7",
         &format!("tools={tool_count}"),
-        tool_count >= 8,
+        tool_count == 7,
     );
 
     // Register a sibling pending call on BOTH clients, then spoof its ID on the active call!
+    fos.introduce("alpha")?;
     fos.pending_mut().register("fos-sibling-pending", "atlas.query")?;
     {
         let mut st = server
@@ -223,7 +250,7 @@ pub fn run_hst02_integrated(
     )?;
     let reg_b_env = reg_b_rpc
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .ok_or_else(|| PlaneError::InvalidInput("missing mcp envelope".into()))?;
     let reg_b_posture = reg_b_env
         .get("meta")
@@ -341,7 +368,7 @@ pub fn run_hst02_integrated(
     )?;
     let contend_env = contend_rpc
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .ok_or_else(|| PlaneError::InvalidInput("missing contend envelope".into()))?;
     let contend_code = contend_env
         .get("error")
@@ -472,7 +499,7 @@ pub fn run_hst02_integrated(
     )?;
     let reconcile_env = reconcile_rpc
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .ok_or_else(|| PlaneError::InvalidInput("missing reconcile envelope".into()))?;
     let rec_status = reconcile_env
         .get("data")
@@ -526,12 +553,12 @@ pub fn run_hst02_integrated(
         true,
         "op-session-replay",
         "session.replay",
-        JsonValue::obj(vec![("principal", JsonValue::str_val("agent-alpha"))]),
+        JsonValue::obj(vec![("name", JsonValue::str_val("agent-alpha"))]),
     )?;
     let replay_raw = replay_rpc.to_canonical_string();
     let replay_env = replay_rpc
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .ok_or_else(|| PlaneError::InvalidInput("missing replay envelope".into()))?;
     let replay_events = replay_env
         .get("data")
@@ -606,8 +633,11 @@ pub fn run_hst02_integrated(
     let all_passed = steps
         .iter()
         .all(|s| s.get("passed").and_then(JsonValue::as_bool) == Some(true));
-    let fixture_digest = blake3_hex(format!("{cut_before}:{seq_before}:{exp_digest}").as_bytes());
+    let records = HostedWitness::verify_and_read_all(&jail, "witness.log")?;
+    let log_digest = repeatable_digest(&records);
+    let fixture_digest = blake3_hex(format!("{log_digest}:{seq_before}:{exp_digest}").as_bytes());
     let report = JsonValue::obj(vec![
+        ("log_digest", JsonValue::str_val(&log_digest)),
         ("run", JsonValue::str_val(run_id)),
         ("attempt", JsonValue::Int(attempt as i64)),
         ("os", JsonValue::str_val(host_os_name())),
@@ -712,6 +742,7 @@ pub fn run_hst02_negative_control(
         "mismatched-reqid" => {
             let server = HostedServer::start(jail)?;
             let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            fos.introduce("alpha")?;
             fos.pending_mut().register("other-pending", "atlas.query")?;
             {
                 let mut st = server
@@ -755,7 +786,7 @@ pub fn run_hst02_negative_control(
                 false,
                 "op-replay-denied",
                 "session.replay",
-                JsonValue::obj(vec![("principal", JsonValue::str_val("agent-alpha"))]),
+                JsonValue::obj(vec![("name", JsonValue::str_val("agent-alpha"))]),
             )?;
             let code = reply
                 .get("error")

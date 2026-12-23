@@ -553,7 +553,7 @@ fn run_all_other_ten_families_in_fos_lab() {
                 text(&lease_obj, "token")
             ),
         );
-        assert_eq!(field(&fence, "exit_code").as_i64(), Some(0));
+        assert_eq!(field(&fence, "ok"), &JsonValue::Bool(true));
         assert_eq!(text(field(&fence, "data"), "handoff"), "SyncPending");
         check_write(&mut svc, "decider", &lease_obj, false);
         assert_foreign_labels(&mut svc, secret_canary);

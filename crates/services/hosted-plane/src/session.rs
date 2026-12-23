@@ -1,0 +1,1151 @@
+//! Who a caller is (`fos-9is0m.1`).
+//!
+//! A client makes a random secret, keeps it, and introduces it once with
+//! `session.register`. Every later request carries it. The server takes the name
+//! of the caller, who started it and its channel from the session, never from the
+//! arguments of a request. The log holds a digest of the secret, not the secret.
+//!
+//! Processes of one user can read each other's files and memory. So this stops
+//! accidents and simple misuse, and not a determined attacker with the same user id.
+
+use crate::json::JsonValue;
+use crate::reply;
+use crate::witness::{PlaneError, WitnessKind, WitnessRecord};
+use crate::workflow::WorkflowError;
+use depotd::blake3_hex;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+/// How long a session lasts. Its client introduces a new secret afterwards.
+pub const LIFETIME_MS: u64 = 24 * 3_600_000;
+/// A person approves something and is done. Nobody has to end a session that was
+/// left over.
+pub const OPERATOR_LIFETIME_MS: u64 = 10 * 60_000;
+/// The longest time for which a request for approval stays open.
+pub(crate) const MAX_APPROVAL_TTL_MS: u64 = 86_400_000;
+/// How long the plane waits for the system to say what started a process.
+const SYSTEM_LIMIT: Duration = Duration::from_secs(10);
+
+/// What a record of `SessionEvent` says when a session ends.
+const END: &str = "session.end";
+
+const SECRET: &str = "fos-session-";
+const SECRET_DIGITS: usize = 64;
+
+/// A secret for a new session.
+pub fn new_secret() -> io::Result<String> {
+    let mut random = [0_u8; SECRET_DIGITS / 2];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let digits: Vec<String> = random.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{SECRET}{}", digits.concat()))
+}
+
+/// A secret in this form, or none.
+fn well_formed(secret: &str) -> bool {
+    let digits = secret.strip_prefix(SECRET).unwrap_or("");
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    digits.len() == SECRET_DIGITS && digits.bytes().all(hex)
+}
+
+/// Whether a secret of a session is somewhere in these bytes.
+pub(crate) fn shows_secret(bytes: &[u8]) -> bool {
+    let whole = SECRET.len() + SECRET_DIGITS;
+    let mut parts = bytes.windows(whole);
+    parts.any(|part| std::str::from_utf8(part).is_ok_and(well_formed))
+}
+
+fn digest_of(secret: &str) -> String {
+    blake3_hex(format!("fos-session-digest-v1\0{secret}").as_bytes())
+}
+
+/// The process at the other end of a connection, as the system reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+}
+
+impl Peer {
+    pub fn of(stream: &UnixStream) -> Self {
+        let Ok(cred) = stream.peer_cred() else {
+            return Self::default();
+        };
+        // 0 is a process that this one cannot see, for example outside a container.
+        let pid = cred.pid.and_then(|pid| u32::try_from(pid).ok());
+        Self {
+            pid: pid.filter(|pid| *pid > 0),
+            uid: Some(cred.uid),
+        }
+    }
+
+    /// This process and those that started it, the nearest first.
+    fn line(self, look: Look<'_>) -> io::Result<Vec<Process>> {
+        let unknown = || io::Error::other("the system does not say which process it is");
+        line_of(look, self.pid.ok_or_else(unknown)?)
+    }
+}
+
+/// One process, with a name that no later process gets. A number is used again
+/// after its process ends, so the name includes the start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Process {
+    name: String,
+    /// The terminal that it belongs to. When a window is closed, a later one can
+    /// get the same.
+    terminal: Option<String>,
+}
+
+/// How to read the process with this number, and the number of the one above it.
+/// Nothing, if there is none.
+type Look<'a> = &'a dyn Fn(u32) -> Found;
+type Found = io::Result<Option<(Process, u32)>>;
+
+/// Ask the system, for so long at most.
+fn system() -> impl Fn(u32) -> Found {
+    let until = Instant::now() + SYSTEM_LIMIT;
+    move |pid| process(pid, until)
+}
+
+impl Process {
+    fn to_json(&self) -> JsonValue {
+        let terminal = self.terminal.as_ref();
+        let terminal = terminal.map_or(JsonValue::Null, JsonValue::str_val);
+        let name = JsonValue::str_val(&self.name);
+        JsonValue::obj(vec![("name", name), ("terminal", terminal)])
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let text = |key: &str| value.get(key)?.as_str().map(String::from);
+        Some(Self {
+            name: text("name")?,
+            terminal: text("terminal"),
+        })
+    }
+
+    /// Whether it still runs. If the system does not say, it may.
+    fn runs(&self, look: Look<'_>) -> bool {
+        let number = self.name.split_once('@').map_or("", |(number, _)| number);
+        let Ok(now) = number.parse().map_or(Ok(None), look) else {
+            return true;
+        };
+        now.is_some_and(|(now, _)| now.name == self.name)
+    }
+}
+
+/// What the log keeps of a line: the process itself and those above it that run on
+/// a terminal. A client often ends after one request, but the shell or the agent
+/// that runs it goes on. What has no terminal, such as the program that draws the
+/// windows, also starts processes for other people.
+fn kept_of(line: Vec<Process>) -> Vec<Process> {
+    let line = line.into_iter().enumerate();
+    let kept = line.filter(|(at, process)| *at == 0 || process.terminal.is_some());
+    kept.map(|(_, process)| process).collect()
+}
+
+/// Whether one of these is in the other line too, or still runs at a terminal of it.
+fn meet(kept: &[Process], line: &[Process], look: Look<'_>) -> bool {
+    kept.iter().any(|known| {
+        let terminal = known.terminal.is_some();
+        let same_terminal = terminal && line.iter().any(|now| now.terminal == known.terminal);
+        line.iter().any(|now| now.name == known.name) || (same_terminal && known.runs(look))
+    })
+}
+
+/// This process and those above it. They are read one after the other, because a
+/// list of all processes takes long on a busy computer. In between, a process can
+/// end and its number can go to another one. A process that names the same parent
+/// later had it all the time, so two readings that agree are right.
+fn line_of(look: Look<'_>, pid: u32) -> io::Result<Vec<Process>> {
+    const READINGS: usize = 8;
+    let mut before = None;
+    for _ in 0..READINGS {
+        match one_reading(look, pid)? {
+            Some(line) if before.as_ref() == Some(&line) => return Ok(line),
+            line => before = line,
+        }
+    }
+    Err(io::Error::other(
+        "a process above this one is hidden, or they keep changing",
+    ))
+}
+
+/// Nothing if a process above was gone before it was read.
+fn one_reading(look: Look<'_>, pid: u32) -> io::Result<Option<Vec<Process>>> {
+    const MOST: usize = 256;
+    let mut line: Vec<Process> = Vec::new();
+    let mut next = pid;
+    while next != 0 {
+        let Some((process, parent)) = look(next)?.filter(|_| line.len() < MOST) else {
+            if line.is_empty() {
+                return Err(io::Error::other("this process has ended"));
+            }
+            return Ok(None);
+        };
+        next = parent;
+        line.push(process);
+    }
+    Ok(Some(line))
+}
+
+/// The sender of one request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub principal: String,
+    /// The principals that started this session, the nearest first.
+    pub spawners: Vec<String>,
+    /// It came over the channel for people who approve.
+    pub operator: bool,
+    pub peer: Peer,
+    /// The number of its session.
+    pub session: Option<String>,
+    /// The digest of a secret that this request introduces, and of the secret of
+    /// the session that starts the new one.
+    pub(crate) introduces: Option<(String, Option<String>)>,
+}
+
+impl Caller {
+    /// Someone for whom the owner of this process speaks. No request over a socket
+    /// gets this.
+    pub fn local(principal: &str) -> Self {
+        Self {
+            principal: principal.to_owned(),
+            operator: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this is one of those. Everyone at a socket has a session, or asks for one.
+    pub(crate) fn is_local(&self) -> bool {
+        self.operator && self.session.is_none() && self.introduces.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub principal: String,
+    pub spawner: Option<String>,
+    pub operator: bool,
+    pub expires_ms: u64,
+    /// What `kept_of` left of the process that introduced it and of those above, or
+    /// nothing if the system did not say.
+    pub processes: Vec<Process>,
+    pub ended: bool,
+}
+
+impl Session {
+    /// Whether something that it asked for can still be open.
+    fn counts(&self, now_ms: u64) -> bool {
+        self.expires_ms.saturating_add(MAX_APPROVAL_TTL_MS) > now_ms
+    }
+
+    /// Whether an agent introduced it: a program that runs at a terminal and does
+    /// not start its commands there. The shell of a person does.
+    fn by_an_agent(&self) -> bool {
+        let Some((own, above)) = self.processes.split_first() else {
+            return false;
+        };
+        above.iter().any(|process| process.terminal != own.terminal)
+    }
+}
+
+/// All sessions with a secret, as the log gives them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sessions {
+    by_id: BTreeMap<String, Session>,
+    by_digest: BTreeMap<String, String>,
+    applied_seq: u64,
+}
+
+fn refuse(code: &'static str, message: &str) -> WorkflowError {
+    WorkflowError::new(code, message, JsonValue::Null)
+}
+
+impl Sessions {
+    pub fn from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+        let mut sessions = Self::default();
+        for rec in records {
+            sessions.apply(rec)?;
+        }
+        Ok(sessions)
+    }
+
+    pub fn applied_seq(&self) -> u64 {
+        self.applied_seq
+    }
+
+    pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        let damaged = |what: &str| {
+            PlaneError::ChainTampered(format!("the session at seq {} has no {what}", rec.seq))
+        };
+        let text = |key: &str| rec.payload.get(key).and_then(JsonValue::as_str);
+        // A record without a digest only names an agent. Nobody can use it.
+        if let (WitnessKind::SessionRegister, Some(digest)) = (rec.kind, text("secret_digest")) {
+            let id = text("session_id").ok_or_else(|| damaged("number"))?;
+            let expires = rec.payload.get("expires_ms").and_then(JsonValue::as_u64);
+            let peer = rec.payload.get("peer");
+            let processes = peer.and_then(|peer| peer.get("processes")?.as_array());
+            let processes = processes.into_iter().flatten();
+            let session = Session {
+                principal: rec.principal.clone(),
+                spawner: text("spawner").map(String::from),
+                operator: text("channel") == Some("operator"),
+                expires_ms: expires.ok_or_else(|| damaged("end"))?,
+                processes: processes.filter_map(Process::from_json).collect(),
+                ended: false,
+            };
+            self.by_digest.insert(digest.to_owned(), id.to_owned());
+            self.by_id.insert(id.to_owned(), session);
+        }
+        if rec.kind == WitnessKind::SessionEvent
+            && text("event") == Some(END)
+            && let Some(session) = text("session_id").and_then(|id| self.by_id.get_mut(id))
+        {
+            session.ended = true;
+        }
+        self.applied_seq = rec.seq;
+        Ok(())
+    }
+
+    /// This session and those that started it, the nearest first.
+    fn line<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Session> {
+        let mut next = self.by_id.get(id);
+        std::iter::from_fn(move || {
+            let session = next?;
+            let spawner = session.spawner.as_deref();
+            next = spawner.and_then(|id| self.by_id.get(id));
+            Some(session)
+        })
+    }
+
+    /// A session lasts no longer than the one that started it.
+    fn alive(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
+        if self.line(id).any(|session| session.ended) {
+            return Err(refuse(
+                "SESSION_ENDED",
+                "this session has ended. Introduce a new secret with `session.register`",
+            ));
+        }
+        if self.line(id).any(|session| session.expires_ms <= now_ms) {
+            return Err(refuse(
+                "SESSION_EXPIRED",
+                "this session has expired. Introduce a new secret with `session.register`",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Session> {
+        self.by_id.get(id)
+    }
+
+    /// The session on this channel that has the name and can still be used.
+    pub fn held_by(
+        &self,
+        principal: &str,
+        operator: bool,
+        now_ms: u64,
+    ) -> Option<(&str, &Session)> {
+        let mut sessions = self.by_id.iter();
+        let held = sessions.find(|(id, session)| {
+            session.principal == principal
+                && session.operator == operator
+                && self.alive(id, now_ms).is_ok()
+        });
+        held.map(|(id, session)| (id.as_str(), session))
+    }
+
+    /// Whether the first of these started the second, or both are the same.
+    pub fn started(&self, first: &str, second: &str) -> bool {
+        let mut line = std::iter::successors(Some(second), |id| {
+            self.by_id.get(*id).and_then(|s| s.spawner.as_deref())
+        });
+        line.any(|id| id == first)
+    }
+
+    /// Who sent a request with this secret.
+    pub(crate) fn caller(
+        &self,
+        secret: Option<&str>,
+        principal: &str,
+        operator: bool,
+        peer: Peer,
+        now_ms: u64,
+    ) -> Result<Caller, WorkflowError> {
+        let Some(secret) = secret else {
+            return Err(refuse(
+                "SESSION_REQUIRED",
+                "every request carries the secret of its session in `session`. Introduce one with `session.register`",
+            ));
+        };
+        let Some(id) = self.by_digest.get(&digest_of(secret)) else {
+            return Err(refuse(
+                "SESSION_UNKNOWN",
+                "nobody introduced this secret here. Do so with `session.register`",
+            ));
+        };
+        self.alive(id, now_ms)?;
+        let mut line = self.line(id);
+        let own = line.next().filter(|own| own.principal == principal);
+        let Some(own) = own.filter(|own| own.operator == operator) else {
+            return Err(refuse(
+                "SESSION_MISMATCH",
+                "this session belongs to another principal or to another socket",
+            ));
+        };
+        Ok(Caller {
+            principal: own.principal.clone(),
+            spawners: line.map(|session| session.principal.clone()).collect(),
+            operator,
+            peer,
+            session: Some(id.clone()),
+            introduces: None,
+        })
+    }
+
+    /// The new session that a request introduces, or the one that an earlier try
+    /// of the same client got. Its reply can have been lost.
+    pub(crate) fn introduced<'a>(
+        &'a self,
+        caller: &'a Caller,
+        now_ms: u64,
+    ) -> Result<Introduced<'a>, WorkflowError> {
+        let Some((digest, spawner)) = &caller.introduces else {
+            return Ok(Introduced::NameOnly);
+        };
+        if let Some(id) = self.by_digest.get(digest) {
+            self.alive(id, now_ms)?;
+            let known = &self.by_id[id];
+            if known.principal != caller.principal || known.operator != caller.operator {
+                return Err(refuse(
+                    "SESSION_MISMATCH",
+                    "this session belongs to another principal or to another socket",
+                ));
+            }
+            return Ok(Introduced::Known(id));
+        }
+        let lifetime = if caller.operator {
+            OPERATOR_LIFETIME_MS
+        } else {
+            LIFETIME_MS
+        };
+        let mut expires_ms = now_ms.saturating_add(lifetime);
+        let mut started_by = None;
+        if let Some(digest) = spawner {
+            let Some(id) = self.by_digest.get(digest) else {
+                return Err(refuse(
+                    "SESSION_UNKNOWN",
+                    "nobody introduced the secret in `spawner`",
+                ));
+            };
+            self.alive(id, now_ms)?;
+            for session in self.line(id) {
+                expires_ms = expires_ms.min(session.expires_ms);
+            }
+            started_by = Some(id.as_str());
+        }
+        if let Some((_, holder)) = self.held_by(&caller.principal, caller.operator, now_ms) {
+            return Err(WorkflowError::new(
+                "SESSION_NAME_TAKEN",
+                "another session has this name. It ends with `session.end` or when it expires",
+                JsonValue::obj(vec![(
+                    "expires_ms",
+                    JsonValue::Int(i64::try_from(holder.expires_ms).unwrap_or(i64::MAX)),
+                )]),
+            ));
+        }
+        Ok(Introduced::New {
+            digest,
+            started_by,
+            expires_ms,
+        })
+    }
+
+    /// Why no person can have asked for this, if so. An agent starts its commands
+    /// without a terminal, or opens another one for them. Whatever else runs at the
+    /// terminal of an agent may belong to it.
+    fn no_person(&self, line: &[Process], now_ms: u64, look: Look<'_>) -> Option<String> {
+        let own = line.first().and_then(|process| process.terminal.as_ref());
+        let Some(own) = own else {
+            return Some("this command is not at a terminal, so nobody was asked".into());
+        };
+        let mut terminals = line.iter().filter_map(|process| process.terminal.as_ref());
+        if terminals.any(|terminal| terminal != own) {
+            return Some(
+                "a program at another terminal opened the one of this command, so nobody was asked"
+                    .into(),
+            );
+        }
+        let mut agents = self
+            .by_id
+            .values()
+            .filter(|session| !session.operator && session.counts(now_ms) && session.by_an_agent());
+        let here = agents.find(|session| meet(&session.processes, line, look))?;
+        let name = &here.principal;
+        Some(format!(
+            "the agent `{name}` works at this terminal. Do this at another terminal"
+        ))
+    }
+
+    /// The same for a caller on the channel of the people, before it does something
+    /// that only a person may do.
+    pub(crate) fn nobody_asked(&self, caller: &Caller, now_ms: u64) -> Option<String> {
+        self.nobody_asked_with(caller, now_ms, &system())
+    }
+
+    fn nobody_asked_with(&self, caller: &Caller, now_ms: u64, look: Look<'_>) -> Option<String> {
+        if caller.is_local() {
+            return None;
+        }
+        match caller.peer.line(look) {
+            Ok(line) => self.no_person(&line, now_ms, look),
+            Err(e) => Some(format!("nobody can say what started this command: {e}")),
+        }
+    }
+
+    /// Why this reviewer is not independent of the proposer, if so. A name proves
+    /// nothing here: one process can introduce many.
+    pub(crate) fn dependence(
+        &self,
+        proposer: &str,
+        reviewer: &Caller,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.dependence_with(proposer, reviewer, now_ms, &system())
+    }
+
+    fn dependence_with(
+        &self,
+        proposer: &str,
+        reviewer: &Caller,
+        now_ms: u64,
+        look: Look<'_>,
+    ) -> Option<String> {
+        let own = self.by_id.iter().filter(|(_, s)| s.principal == proposer);
+        let mut started = own.clone().filter(|(id, _)| {
+            let session = reviewer.session.as_deref();
+            session.is_some_and(|session| self.started(id, session))
+        });
+        if started.next().is_some() {
+            return Some("a session of the proposer started the reviewer's".into());
+        }
+        // Without a session, the owner of this process speaks for the reviewer.
+        let introduced = self.by_id.get(reviewer.session.as_deref()?);
+        let introduced = introduced.map_or(&[][..], |session| &session.processes);
+        let own = own.filter(|(_, session)| session.counts(now_ms));
+        let own: Vec<&[Process]> = own.map(|(_, s)| s.processes.as_slice()).collect();
+        if own.iter().any(|processes| processes.is_empty()) {
+            return Some("the system did not say which process the proposer is".into());
+        }
+        let line = match reviewer.peer.line(look) {
+            Ok(line) if !introduced.is_empty() => line,
+            Ok(_) => return Some("the system did not say who introduced the reviewer".into()),
+            Err(e) => return Some(format!("nobody can say what started the reviewer: {e}")),
+        };
+        let same = |processes: &&[Process]| {
+            meet(processes, &line, look) || meet(processes, introduced, look)
+        };
+        if own.iter().any(same) {
+            return Some(
+                "one process or one terminal started the proposer and the reviewer. Approve in another terminal"
+                    .into(),
+            );
+        }
+        // An agent without a terminal is known only by the command that introduced it,
+        // so its next command would look like another party.
+        self.no_person(&line, now_ms, look)
+    }
+}
+
+pub(crate) enum Introduced<'a> {
+    /// The owner of this process gives an agent a name. No secret, no session.
+    NameOnly,
+    Known(&'a str),
+    New {
+        digest: &'a str,
+        started_by: Option<&'a str>,
+        expires_ms: u64,
+    },
+}
+
+/// The fields of the log about a new session.
+pub(crate) fn record_of(new: &Introduced<'_>, caller: &Caller) -> Vec<(&'static str, JsonValue)> {
+    let line = matches!(new, Introduced::New { .. }).then(|| caller.peer.line(&system()));
+    fields_of(new, caller, line.and_then(Result::ok).map(kept_of))
+}
+
+fn fields_of(
+    new: &Introduced<'_>,
+    caller: &Caller,
+    kept: Option<Vec<Process>>,
+) -> Vec<(&'static str, JsonValue)> {
+    let Introduced::New {
+        digest,
+        started_by,
+        expires_ms,
+    } = new
+    else {
+        return Vec::new();
+    };
+    let channel = if caller.operator { "operator" } else { "agent" };
+    let expires = i64::try_from(*expires_ms).unwrap_or(i64::MAX);
+    let uid = caller.peer.uid;
+    let processes = kept.map_or(JsonValue::Null, |processes| {
+        JsonValue::Array(processes.iter().map(Process::to_json).collect())
+    });
+    vec![
+        ("secret_digest", JsonValue::str_val(*digest)),
+        (
+            "spawner",
+            started_by.map_or(JsonValue::Null, JsonValue::str_val),
+        ),
+        ("channel", JsonValue::str_val(channel)),
+        ("expires_ms", JsonValue::Int(expires)),
+        (
+            "peer",
+            JsonValue::obj(vec![
+                (
+                    "uid",
+                    uid.map_or(JsonValue::Null, |uid| JsonValue::Int(uid.into())),
+                ),
+                ("processes", processes),
+            ]),
+        ),
+    ]
+}
+
+/// The sender of a request that introduces a secret.
+pub(crate) fn newcomer(
+    frame: &JsonValue,
+    principal: &str,
+    operator: bool,
+    peer: Peer,
+) -> Result<Caller, WorkflowError> {
+    let secret = |key: &str| match frame.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => match value.as_str().filter(|secret| well_formed(secret)) {
+            Some(secret) => Ok(Some(digest_of(secret))),
+            None => Err(refuse(
+                "INVALID_ARGUMENT",
+                "the secret of a session is `fos-session-` and 64 random digits of 0-9 and a-f",
+            )),
+        },
+    };
+    if !reply::is_name(principal) {
+        return Err(refuse("INVALID_ARGUMENT", "`principal` is not a name"));
+    }
+    let Some(own) = secret("session")? else {
+        return Err(refuse(
+            "SESSION_REQUIRED",
+            "`session.register` introduces the secret in `session`",
+        ));
+    };
+    Ok(Caller {
+        principal: principal.to_owned(),
+        spawners: Vec::new(),
+        operator,
+        peer,
+        session: None,
+        introduces: Some((own, secret("spawner")?)),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process(pid: u32, _until: Instant) -> Found {
+    // Reading the file of a process that ends meanwhile gives ESRCH.
+    const GONE: i32 = 3;
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(GONE) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    // The name of the program is in brackets and can hold anything.
+    let stat = String::from_utf8_lossy(&stat);
+    let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
+    // proc(5) counts them from 1, and the state after the brackets is the third.
+    if let Some(&[_, parent, _, _, terminal]) = fields.first_chunk()
+        && let (Ok(parent), Some(start)) = (parent.parse(), fields.get(19))
+    {
+        let process = Process {
+            name: format!("{pid}@{start}"),
+            terminal: (terminal != "0").then(|| terminal.to_owned()),
+        };
+        return Ok(Some((process, parent)));
+    }
+    Err(io::Error::other("this process has an unknown form"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process(pid: u32, until: Instant) -> Found {
+    use std::process::Stdio;
+    let mut asked = std::process::Command::new("/bin/ps")
+        .args(["-o", "ppid=,tty=,lstart=", "-p", &pid.to_string()])
+        // The environment of the plane can hold the words that open its vault.
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // One line fits into a pipe, so `ps` never waits for a reader.
+    while asked.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            asked.kill()?;
+            asked.wait()?;
+            return Err(io::Error::other("the system took too long"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let shown = asked.wait_with_output()?;
+    let said = String::from_utf8_lossy(&shown.stdout);
+    let fields: Vec<&str> = said.split_ascii_whitespace().collect();
+    if let Some((&[parent, terminal], start)) = fields.split_first_chunk()
+        && let Ok(parent) = parent.parse()
+    {
+        let process = Process {
+            name: format!("{pid}@{}", start.join("_")),
+            terminal: (!terminal.starts_with('?')).then(|| terminal.to_owned()),
+        };
+        return Ok(Some((process, parent)));
+    }
+    // For a number without a process it ends with 1 and says nothing.
+    if shown.status.code() == Some(1) && fields.is_empty() && shown.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(io::Error::other("`ps` failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
+
+    fn secret(n: u8) -> String {
+        format!("{SECRET}{}", format!("{n:02x}").repeat(SECRET_DIGITS / 2))
+    }
+
+    /// The records that a server would write for these introductions.
+    #[derive(Default)]
+    struct Log {
+        sessions: Sessions,
+        seq: u64,
+    }
+
+    impl Log {
+        fn add(&mut self, principal: &str, kind: WitnessKind, payload: JsonValue) {
+            self.seq += 1;
+            let rec = WitnessRecord {
+                seq: self.seq,
+                prev_hash: String::new(),
+                op_id: format!("o{}", self.seq),
+                principal: principal.to_owned(),
+                kind,
+                payload,
+                record_hash: String::new(),
+            };
+            self.sessions.apply(&rec).unwrap();
+        }
+
+        fn introduce(
+            &mut self,
+            principal: &str,
+            own: u8,
+            spawner: Option<u8>,
+            (operator, processes): (bool, &[Process]),
+        ) -> Result<String, &'static str> {
+            let mut frame = vec![("session", JsonValue::str_val(secret(own)))];
+            frame.extend(spawner.map(|n| ("spawner", JsonValue::str_val(secret(n)))));
+            let caller = newcomer(&JsonValue::obj(frame), principal, operator, Peer::default());
+            let caller = caller.map_err(|e| e.code)?;
+            let new = self.sessions.introduced(&caller, NOW).map_err(|e| e.code)?;
+            if let Introduced::Known(id) = new {
+                return Ok(id.to_owned());
+            }
+            let id = format!("sess_{}", self.seq + 1);
+            let mut fields = fields_of(&new, &caller, Some(processes.to_vec()));
+            fields.push(("session_id", JsonValue::str_val(&id)));
+            self.add(
+                principal,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(fields),
+            );
+            Ok(id)
+        }
+
+        fn end(&mut self, id: &str) {
+            let ended = vec![
+                ("event", JsonValue::str_val(END)),
+                ("session_id", JsonValue::str_val(id)),
+            ];
+            self.add("any", WitnessKind::SessionEvent, JsonValue::obj(ended));
+        }
+
+        fn who(&self, own: u8, principal: &str, operator: bool) -> Caller {
+            self.at(own, principal, operator, None)
+        }
+
+        /// The same from the process with this number.
+        fn at(&self, own: u8, principal: &str, operator: bool, pid: Option<u32>) -> Caller {
+            let (secret, peer) = (secret(own), Peer { pid, uid: None });
+            let caller = self
+                .sessions
+                .caller(Some(&secret), principal, operator, peer, NOW);
+            caller.unwrap()
+        }
+
+        fn refused(&self, own: Option<&str>, principal: &str, operator: bool, at: u64) -> String {
+            let caller = self
+                .sessions
+                .caller(own, principal, operator, Peer::default(), at);
+            caller.map_or_else(|e| e.code.to_owned(), |_| "ok".to_owned())
+        }
+    }
+
+    /// Nobody knows anything about its processes.
+    const AGENT: (bool, &[Process]) = (false, &[]);
+
+    #[test]
+    fn fos_9is0m_1_only_a_live_session_of_that_name_is_a_caller() {
+        let mut log = Log::default();
+        log.introduce("ann", 1, None, AGENT).unwrap();
+        let ann = secret(1);
+        let cases = [
+            (Some(&*ann), "ann", false, NOW, "ok"),
+            (None, "ann", false, NOW, "SESSION_REQUIRED"),
+            (Some("ann"), "ann", false, NOW, "SESSION_UNKNOWN"),
+            (Some(&*secret(2)), "ann", false, NOW, "SESSION_UNKNOWN"),
+            // A stolen secret does not give the thief's name a session, and it does
+            // not open the channel for approvals.
+            (Some(&*ann), "bob", false, NOW, "SESSION_MISMATCH"),
+            (Some(&*ann), "ann", true, NOW, "SESSION_MISMATCH"),
+            (Some(&*ann), "ann", false, NOW + LIFETIME_MS - 1, "ok"),
+            (
+                Some(&*ann),
+                "ann",
+                false,
+                NOW + LIFETIME_MS,
+                "SESSION_EXPIRED",
+            ),
+        ]
+        .map(|(own, who, operator, at, expected)| {
+            (own.map(str::to_owned), who, operator, at, expected)
+        });
+        for (own, who, operator, at, expected) in cases {
+            let got = log.refused(own.as_deref(), who, operator, at);
+            assert_eq!(got, expected, "{who} {operator} {at}");
+        }
+        log.end("sess_1");
+        assert_eq!(log.refused(Some(&ann), "ann", false, NOW), "SESSION_ENDED");
+        // A secret that was used up opens nothing again.
+        assert_eq!(log.introduce("ann", 1, None, AGENT), Err("SESSION_ENDED"));
+        log.introduce("ann", 3, None, AGENT).unwrap();
+    }
+
+    #[test]
+    fn fos_9is0m_1_a_name_has_one_session_and_a_retry_gets_the_same() {
+        let mut log = Log::default();
+        let first = log.introduce("ann", 1, None, AGENT);
+        assert_eq!(log.introduce("ann", 1, None, AGENT), first);
+        assert_eq!(log.seq, 1);
+        for (who, own, operator, expected) in [
+            ("ann", 2, false, "SESSION_NAME_TAKEN"),
+            ("bob", 1, false, "SESSION_MISMATCH"),
+            ("ann", 1, true, "SESSION_MISMATCH"),
+        ] {
+            let got = log.introduce(who, own, None, (operator, AGENT.1));
+            assert_eq!(got, Err(expected), "{who} {own} {operator}");
+        }
+        assert_eq!(
+            log.introduce("cid", 3, Some(9), AGENT),
+            Err("SESSION_UNKNOWN")
+        );
+        for bad in ["", "fos-session-", "fos-session-12", &secret(1)[1..]] {
+            let frame = JsonValue::obj(vec![("session", JsonValue::str_val(bad))]);
+            let caller = newcomer(&frame, "eve", false, Peer::default());
+            assert_eq!(caller.unwrap_err().code, "INVALID_ARGUMENT", "{bad}");
+        }
+        assert_eq!(log.seq, 1);
+    }
+
+    #[test]
+    fn fos_9is0m_1_a_session_ends_with_the_one_that_started_it() {
+        let mut log = Log::default();
+        let ann = log.introduce("ann", 1, None, AGENT).unwrap();
+        let bob = log.introduce("bob", 2, Some(1), AGENT).unwrap();
+        log.introduce("cid", 3, Some(2), AGENT).unwrap();
+        let cid = log.who(3, "cid", false);
+        assert_eq!(cid.spawners, ["bob", "ann"]);
+        assert!(log.sessions.started(&ann, cid.session.as_deref().unwrap()));
+        assert!(!log.sessions.started(cid.session.as_deref().unwrap(), &ann));
+        log.end(&bob);
+        assert_eq!(log.refused(Some(&secret(1)), "ann", false, NOW), "ok");
+        for (own, who) in [(2, "bob"), (3, "cid")] {
+            let got = log.refused(Some(&secret(own)), who, false, NOW);
+            assert_eq!(got, "SESSION_ENDED", "{who}");
+        }
+    }
+
+    /// Processes of one computer: agents that run commands in their windows, and a
+    /// person in another window. The name of each says how it was started.
+    fn computer() -> BTreeMap<u32, (Process, u32)> {
+        let rows = [
+            (1, 0, "init", ""),
+            (10, 1, "windows", ""),
+            (20, 10, "agent-shell", "t1"),
+            (21, 20, "agent", "t1"),
+            // An agent starts its commands without a terminal.
+            (22, 21, "agent-command", ""),
+            (23, 22, "fos-ask", ""),
+            (24, 22, "fos-vote", ""),
+            // Or at one that it opens for them, or it leaves one behind.
+            (25, 21, "fos-opened", "t8"),
+            (26, 1, "fos-left", "t1"),
+            (30, 10, "person-shell", "t2"),
+            (31, 30, "fos-person", "t2"),
+            // A service that nobody watches runs its commands in the same way.
+            (40, 1, "service", ""),
+            (41, 40, "service-ask", ""),
+            (42, 40, "service-vote", ""),
+            (50, 10, "other-agent", "t3"),
+            (51, 50, "other-command", ""),
+            (52, 50, "other-opened", "t9"),
+            (53, 1, "other-left", "t3"),
+        ];
+        let row = |(pid, parent, name, terminal): (u32, u32, &str, &str)| {
+            let process = Process {
+                name: format!("{pid}@{name}"),
+                terminal: (!terminal.is_empty()).then(|| terminal.to_owned()),
+            };
+            (pid, (process, parent))
+        };
+        rows.map(row).into()
+    }
+
+    /// The names differ in every case. Only somebody at a terminal where no agent
+    /// works, and whom the proposer did not start, is another party.
+    #[test]
+    fn fos_9is0m_1_a_reviewer_comes_from_somewhere_else() {
+        let mut computer = computer();
+        let mut log = Log::default();
+        let look = |pid: u32| -> Found { Ok(computer.get(&pid).cloned()) };
+        let kept = |pid: u32| kept_of(line_of(&look, pid).unwrap());
+        let names: Vec<_> = kept(23).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["23@fos-ask", "21@agent", "20@agent-shell"]);
+        for (own, who, spawner, operator, pid) in [
+            (1, "ann", None, false, 23),
+            (2, "same", None, true, 23),
+            (3, "next", None, true, 24),
+            (4, "spawned", Some(1), true, 31),
+            (5, "bob", None, true, 31),
+            // The person also asks for things at the same terminal.
+            (6, "bob", None, false, 31),
+            (7, "eve", None, false, 41),
+            (8, "fay", None, true, 42),
+            (9, "cat", None, false, 51),
+        ] {
+            let done = log.introduce(who, own, spawner, (operator, &kept(pid)));
+            assert!(done.is_ok(), "{who}: {done:?}");
+        }
+        for (asked_by, own, who, pid, independent) in [
+            ("ann", 2, "same", 23, false),
+            // The proposer made this secret, whoever uses it.
+            ("ann", 2, "same", 31, false),
+            // The next command of the same agent.
+            ("ann", 3, "next", 24, false),
+            ("ann", 3, "next", 25, false),
+            ("ann", 3, "next", 26, false),
+            ("ann", 4, "spawned", 31, false),
+            ("ann", 5, "bob", 31, true),
+            // Somebody else's secret in the hands of the proposer.
+            ("ann", 5, "bob", 24, false),
+            ("ann", 5, "bob", 26, false),
+            // A person in the window of the agent cannot be told from it.
+            ("ann", 5, "bob", 20, false),
+            // Another agent is no person either.
+            ("ann", 5, "bob", 51, false),
+            ("ann", 5, "bob", 52, false),
+            ("ann", 5, "bob", 53, false),
+            ("cat", 5, "bob", 31, true),
+            // An agent without a terminal does not approve what its last command
+            // asked for.
+            ("eve", 8, "fay", 42, false),
+            ("eve", 5, "bob", 31, true),
+        ] {
+            let reviewer = log.at(own, who, true, Some(pid));
+            let sessions = &log.sessions;
+            let why = sessions.dependence_with(asked_by, &reviewer, NOW, &look);
+            assert_eq!(why.is_none(), independent, "{who} {pid}: {why:?}");
+        }
+        // Only the person can end the session of somebody else.
+        for (pid, person) in [
+            (31, true),
+            (24, false),
+            (25, false),
+            (26, false),
+            (53, false),
+        ] {
+            let caller = log.at(5, "bob", true, Some(pid));
+            let why = log.sessions.nobody_asked_with(&caller, NOW, &look);
+            assert_eq!(why.is_none(), person, "{pid}: {why:?}");
+        }
+        let owner = Caller::local("root");
+        assert_eq!(log.sessions.nobody_asked(&owner, NOW), None);
+
+        // What the system does not say is no proof of another party.
+        let silent = |_: u32| -> Found { Err(io::Error::other("silent")) };
+        let bob = log.at(5, "bob", true, Some(31));
+        let unknown = log.who(5, "bob", true);
+        let looks: [Look<'_>; 2] = [&silent, &look];
+        for (reviewer, look) in [&bob, &unknown].into_iter().zip(looks) {
+            let sessions = &log.sessions;
+            let why = sessions.dependence_with("ann", reviewer, NOW, look);
+            assert!(why.is_some(), "{reviewer:?}");
+            let why = sessions.nobody_asked_with(reviewer, NOW, look);
+            assert!(why.is_some(), "{reviewer:?}");
+        }
+        log.introduce("cid", 10, None, AGENT).unwrap();
+        log.introduce("dan", 11, None, (true, &[])).unwrap();
+        let dan = log.at(11, "dan", true, Some(31));
+        let why = |asked_by: &str, reviewer: &Caller, now_ms: u64| {
+            let sessions = &log.sessions;
+            sessions.dependence_with(asked_by, reviewer, now_ms, &look)
+        };
+        assert!(why("ann", &dan, NOW).is_some());
+        // Until nothing that the unknown process asked for can be open.
+        let last = NOW + LIFETIME_MS + MAX_APPROVAL_TTL_MS - 1;
+        assert!(why("cid", &bob, last).is_some());
+        assert_eq!(why("cid", &bob, last + 1), None);
+
+        // The window of the agent is closed, and the next one gets its terminal.
+        let new = log.at(5, "bob", true, Some(61));
+        computer.retain(|pid, _| !(20..=26).contains(pid));
+        for (pid, parent) in [(60, 10), (61, 60)] {
+            let terminal = Some("t1".to_owned());
+            let name = format!("{pid}@new");
+            computer.insert(pid, (Process { name, terminal }, parent));
+        }
+        let look = |pid: u32| -> Found { Ok(computer.get(&pid).cloned()) };
+        let sessions = &log.sessions;
+        assert_eq!(sessions.dependence_with("ann", &new, NOW, &look), None);
+        // The agent may still be there if the system does not say.
+        let partly = |pid: u32| if pid == 21 { silent(pid) } else { look(pid) };
+        let why = sessions.dependence_with("ann", &new, NOW, &partly);
+        assert!(why.is_some());
+    }
+
+    /// Only the line itself is read, not every process of the computer.
+    #[test]
+    fn fos_9is0m_1_a_number_that_was_used_again_is_no_parent() {
+        use std::cell::Cell;
+
+        let of = |name: &str, parent: u32| -> Found {
+            let (name, terminal) = (name.to_owned(), None);
+            Ok(Some((Process { name, terminal }, parent)))
+        };
+        let reads = Cell::new(0);
+        let names = |look: Look<'_>| {
+            reads.set(0);
+            let line = line_of(look, 30).ok()?;
+            Some(line.into_iter().map(|p| p.name).collect::<Vec<_>>())
+        };
+        let count = || reads.replace(reads.get() + 1);
+        let quiet = |pid: u32| {
+            count();
+            match pid {
+                30 => of("client", 20),
+                20 => of("shell", 1),
+                1 => of("init", 0),
+                _ => panic!("{pid} is not above the client"),
+            }
+        };
+        assert_eq!(names(&quiet).unwrap(), ["client", "shell", "init"]);
+        assert_eq!(reads.get(), 6, "each of the three twice");
+
+        // The shell ends after the first read, and a stranger gets its number.
+        let reused = |pid: u32| match (pid, count()) {
+            (30, 0) => of("client", 20),
+            (30, _) => of("client", 1),
+            (20, _) => of("stranger", 1),
+            _ => of("init", 0),
+        };
+        assert_eq!(names(&reused).unwrap(), ["client", "init"]);
+
+        // The same, but the number stays free.
+        let gone = |pid: u32| match (pid, count()) {
+            (30, 0) => of("client", 20),
+            (30, _) => of("client", 1),
+            (20, _) => Ok(None),
+            _ => of("init", 0),
+        };
+        assert_eq!(names(&gone).unwrap(), ["client", "init"]);
+
+        // Without an answer nobody is taken for independent.
+        let hidden = |pid: u32| match pid {
+            30 => of("client", 20),
+            _ => Ok(None),
+        };
+        assert_eq!(names(&hidden), None);
+        let circle = |pid: u32| of("circle", 50 - pid);
+        assert_eq!(names(&circle), None);
+        assert_eq!(names(&|_| Ok(None)), None);
+    }
+
+    #[test]
+    fn fos_9is0m_1_the_system_says_what_started_a_process() {
+        // What it says is tested here, and not how fast it is on a busy computer.
+        let system = || {
+            let until = Instant::now() + 30 * SYSTEM_LIMIT;
+            move |pid| process(pid, until)
+        };
+        let own = std::process::id();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 600 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let out = child.stdout.take().unwrap();
+        io::BufRead::read_line(&mut io::BufReader::new(out), &mut line).unwrap();
+        let sleeper: u32 = line.trim().parse().unwrap();
+        let peer = |pid| Peer {
+            pid: Some(pid),
+            uid: None,
+        };
+        let line = peer(sleeper).line(&system());
+        let again = peer(sleeper).line(&system());
+        let runs = line.as_ref().is_ok_and(|line| line[0].runs(&system()));
+        let stopped = std::process::Command::new("kill")
+            .arg(sleeper.to_string())
+            .status();
+        assert!(stopped.unwrap().success());
+        // The shell ends only after it has collected the sleeper, so no trace is left.
+        child.wait().unwrap();
+        let line = line.unwrap();
+        assert_eq!(line, again.unwrap());
+        for (at, pid) in [sleeper, child.id(), own].into_iter().enumerate() {
+            let (number, start) = line[at].name.split_once('@').unwrap();
+            assert_eq!(number, pid.to_string());
+            assert!(!start.is_empty(), "{line:?}");
+        }
+        assert!(runs && !line[0].runs(&system()));
+        assert!(Peer::default().line(&system()).is_err());
+        assert!(peer(sleeper).line(&system()).is_err());
+    }
+
+    #[test]
+    fn fos_9is0m_1_a_secret_is_recognized_anywhere() {
+        let secret = secret(0xa7);
+        let around = format!("x = \"{secret}\";");
+        assert!(shows_secret(around.as_bytes()));
+        for text in ["", SECRET, &around[..60], &around.replace('a', "A")] {
+            assert!(!shows_secret(text.as_bytes()), "{text}");
+        }
+    }
+}

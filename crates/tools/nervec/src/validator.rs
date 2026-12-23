@@ -4,6 +4,7 @@
 //! directly against DEC-87, §23.2, and Appendix D invariants so a defect shared by
 //! generated client and server adapters is still caught.
 
+use crate::contract_kit::class_exit;
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,7 +137,7 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
         }
 
         // Cross-event D.2 disposition checks for unknown outcome (11) and misclassified budget (6).
-        let exit_code = map.get("exit_code").and_then(JsonValue::as_i64);
+        // An event may report how a process ended. If it does not, its class says it.
         let class = map
             .get("class")
             .and_then(JsonValue::as_str)
@@ -146,6 +147,10 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
                     .and_then(JsonValue::as_str)
             })
             .unwrap_or("");
+        let exit_code = map
+            .get("exit_code")
+            .and_then(JsonValue::as_i64)
+            .or_else(|| class_exit(class).map(i64::from));
         let wrote = map
             .get("wrote")
             .and_then(JsonValue::as_str)
@@ -551,13 +556,9 @@ pub fn validate_binding_trace_json(input: &str) -> Result<Vec<BindingViolation>,
             }
 
             "challenge" => {
-                let exit = map.get("exit_code").and_then(JsonValue::as_i64);
-                let class = map.get("class").and_then(JsonValue::as_str);
-                let wrote = map.get("wrote").and_then(JsonValue::as_str);
-                let retryable = map.get("retryable").and_then(JsonValue::as_bool);
-                if exit != Some(91)
-                    || class != Some("challenge")
-                    || wrote != Some("none")
+                if exit_code != Some(91)
+                    || class != "challenge"
+                    || wrote != "none"
                     || retryable != Some(false)
                 {
                     violations.push(BindingViolation {

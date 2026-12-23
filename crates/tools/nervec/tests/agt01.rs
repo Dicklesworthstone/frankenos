@@ -7,6 +7,7 @@ use nervec::codegen::{
     REQUIRED_EIGHT_ARTIFACTS, generate_bundle, verify_bundle_inventory,
     verify_wire_against_generated, write_bundle,
 };
+use nervec::contract_kit::reply_exit;
 use nervec::hosted::{
     Exchange, LabFault, LabTransport, check_vector_pair_parity, compare_hosted_transcript,
     compare_lab_and_hosted_vectors, run_hosted_sample_transcript, start_lease_sample,
@@ -430,7 +431,7 @@ fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
         r#"{"method":"show","principal":"reader","args":{"id":"lease-0001","clearance":1}}"#,
         r#"{"method":"list","principal":"reader","args":{"holder":[]}}"#,
     ] {
-        assert_eq!(send(invalid).get("exit_code").unwrap().as_i64(), Some(2));
+        assert_eq!(reply_exit(&send(invalid)), Some(2));
     }
     for (op, field, expected) in [
         (acquire, "token", "9007199254740993"),
@@ -446,7 +447,7 @@ fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
                 keyed.replace(r#""reason":"test""#, r#""reason":null"#),
             ] {
                 let rejected = send(&malformed);
-                assert_eq!(rejected.get("exit_code").unwrap().as_i64(), Some(2));
+                assert_eq!(reply_exit(&rejected), Some(2));
                 assert_eq!(
                     rejected
                         .get("error")
@@ -458,11 +459,7 @@ fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
                 );
             }
             let refused = send(&request);
-            assert_eq!(
-                refused.get("exit_code"),
-                Some(&JsonValue::Int(2)),
-                "{surface} {field}"
-            );
+            assert_eq!(reply_exit(&refused), Some(2), "{surface} {field}");
             let error = refused.get("error").unwrap();
             assert_eq!(error.get("code").unwrap().as_str(), Some("MISSING_KEY"));
             assert_eq!(error.get("wrote").unwrap().as_str(), Some("none"));
@@ -470,7 +467,7 @@ fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
         }
         for extra in [r#""dry_run":true,"#, r#""idempotency_key":"saved","#] {
             let response = send(&op.replace(r#""args":{"#, &format!(r#""args":{{{extra}"#)));
-            assert_eq!(response.get("exit_code"), Some(&JsonValue::Int(0)));
+            assert_eq!(reply_exit(&response), Some(0));
             let data = response.get("data").unwrap();
             assert_eq!(data.get(field).unwrap().as_str(), Some(expected));
         }
@@ -479,9 +476,9 @@ fn check_unkeyed_mutations(mut send: impl FnMut(&str) -> JsonValue) {
 
 fn check_recovery_authority() {
     let mut lab = LabTransport::new();
-    let call = |lab: &mut LabTransport, src: &str, code: i64| {
+    let call = |lab: &mut LabTransport, src: &str, code: u8| {
         let reply = lab.call(&parse_json(src).unwrap()).expect("lab transport");
-        assert_eq!(reply.get("exit_code"), Some(&JsonValue::Int(code)));
+        assert_eq!(reply_exit(&reply), Some(code));
         if code != 0 {
             assert_eq!(reply.get("data"), Some(&JsonValue::Null));
             assert!(!reply.to_canonical_string().contains("PRIVATE_PATH"));
@@ -547,13 +544,9 @@ fn check_recovery_authority() {
 }
 
 fn check_subtree_handoff() {
-    let request = |lab: &mut LabTransport, body: &str, code: i64, expected: &str| {
+    let request = |lab: &mut LabTransport, body: &str, code: u8, expected: &str| {
         let reply = lab.call(&parse_json(body).unwrap()).unwrap();
-        assert_eq!(
-            reply.get("exit_code").unwrap().as_i64(),
-            Some(code),
-            "{expected}"
-        );
+        assert_eq!(reply_exit(&reply), Some(code), "{expected}");
         if code != 0 {
             assert_eq!(reply.get("data"), Some(&JsonValue::Null));
             let err = reply.get("error").unwrap();
@@ -1121,13 +1114,13 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
 
     // `AGT.02` G1 (`fos-as5`, `fos-hvi`, `fos-wc5`, `fos-mpfwh`):
     // 1. Contract kit (`fos-as5`): wide ints > 2^53, 6 epistemic states incl. Withheld,
-    //    duplicate keys before conversion, 12 seeded §23.3 violations, all tree `.nerve` files.
+    //    duplicate keys before conversion, 14 seeded §23.3 violations, all tree `.nerve` files.
     let kit = nervec::contract_kit::run_contract_kit(&root.join("nerve"))
         .expect("AGT.02 contract kit must pass");
     assert_eq!(kit.wide_ints_roundtripped, 3);
     assert_eq!(kit.epistemic_states_roundtripped, 6);
     assert_eq!(kit.duplicate_key_rejections, 3);
-    assert_eq!(kit.seeded_violations_caught, 12);
+    assert_eq!(kit.seeded_violations_caught, 14);
     assert!(kit.interfaces_checked >= 1);
 
     // 2. Cross-transport dry-run + lost live reply + single-key retry (`fos-hvi`).
@@ -1299,7 +1292,7 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
         .expect("interface_digests object");
     for iface in [
         "fos.lease@1",
-        "fos.workspace@2",
+        "fos.workspace@3",
         "fos.probe@2",
         "fos.probe@3",
     ] {
@@ -1318,8 +1311,8 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     for cell in [
         "fos.lease@1/full",
         "fos.lease@1/narrow",
-        "fos.workspace@2/full",
-        "fos.workspace@2/narrow",
+        "fos.workspace@3/full",
+        "fos.workspace@3/narrow",
         "fos.probe@2/full",
         "fos.probe@2/narrow",
         "fos.probe@3/full",
@@ -1883,10 +1876,7 @@ service S {
             let p = sec_dir.join(name);
             fs::write(
                 &p,
-                format!(
-                    "{}\n",
-                    nervec::json::JsonValue::Object(wrapper).to_canonical_string()
-                ),
+                format!("{}\n", nervec::json::JsonValue::Object(wrapper).to_canonical_string()),
             )
             .expect("write tampered store");
             p
@@ -1901,11 +1891,8 @@ service S {
             );
         }
         assert!(
-            nervec::hosted::LabTransport::load_from_store(&write_signed(
-                "bad-epoch.json",
-                bad_epoch
-            ))
-            .is_err(),
+            nervec::hosted::LabTransport::load_from_store(&write_signed("bad-epoch.json", bad_epoch))
+                .is_err(),
             "load_store must reject epoch == 0"
         );
 
@@ -1950,8 +1937,11 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    // The secrets of these sessions stay out of the home of whoever runs the tests.
+    let secrets = socket_dir("fos-6s70x-sessions");
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
         .arg("fos-workspace-self-test")
+        .env("FOS_SESSION_DIR", &secrets)
         .output()
         .expect("run nervec fos-workspace-self-test");
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -1965,11 +1955,12 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     let field = |key: &str| report.get(key).cloned().unwrap_or(JsonValue::Null);
     assert_eq!(field("status").as_str(), Some("passed"), "{stdout}");
     assert_eq!(field("embedding").as_str(), Some("Hosted"), "{stdout}");
-    // Four frames reach the wire peer: snapshot, dry-run reset, the dropped
-    // live reset and v4 capture-metrics. Negative controls must send none.
+    // Five frames reach the wire peer: snapshot, dry-run reset, the dry run
+    // that the peer ignores, the dropped live reset and v4 capture-metrics.
+    // Negative controls must send none.
     assert_eq!(
         field("suite_a_custom_nerve_frames").as_i64(),
-        Some(4),
+        Some(5),
         "{stdout}"
     );
     assert_eq!(
@@ -2047,7 +2038,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
                         "workspace.lease.acquire" => {
                             leased = true;
                             format!(
-                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":2}}}}\n"
+                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":\"2\"}}}}\n"
                             )
                         }
                         "workspace.edit" => {
@@ -2066,15 +2057,22 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
                                 let _ = fs::write(ws_path.join(rel), content);
                             }
                             format!(
-                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":3}}}}\n"
+                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":\"3\"}}}}\n"
+                            )
+                        }
+                        "workspace.undo"
+                            if req.get("args").and_then(|a| a.get("agent")).is_none() =>
+                        {
+                            format!(
+                                "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\"}},\"error\":{{\"code\":\"APPROVAL_REQUIRED\",\"class\":\"challenge\",\"message\":\"a person has to allow it\"}}}}\n"
                             )
                         }
                         // Seeded defect: report ok without deleting demo.txt on disk.
                         "workspace.undo" => format!(
-                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":4}}}}\n"
+                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":\"4\"}}}}\n"
                         ),
                         _ => format!(
-                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":1,\"witness_seq\":1}}}}\n"
+                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":\"1\",\"witness_seq\":\"1\"}}}}\n"
                         ),
                     };
                     let _ = stream.write_all(reply.as_bytes());
@@ -2116,6 +2114,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     let ctrl_run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
         .args(["fos-workspace-self-test", "--hosted-plane"])
         .arg(&shim)
+        .env("FOS_SESSION_DIR", &secrets)
         .output()
         .expect("run seeded Suite B break control");
     stop.store(true, Ordering::SeqCst);
@@ -2164,6 +2163,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
             "workspace.edit",
             "workspace.edit.status",
             "workspace.undo",
+            "workspace.undo",
         ],
         "seeded control must prove Suite B executed all steps through B7d undo"
     );
@@ -2172,7 +2172,9 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
 mod agt02_g1_suite {
     use super::LEASE_NERVE;
     use nervec::codegen::{generate_bundle, write_bundle};
-    use nervec::contract_kit::{validate_agent_envelope, validate_agent_envelope_strict};
+    use nervec::contract_kit::{
+        reply_exit, validate_agent_envelope, validate_agent_envelope_strict,
+    };
     use nervec::fos_cli::{OutputFormat, verify_cli_stream_with_options};
     use nervec::hosted::{
         LabTransport, SAMPLE_PRINCIPAL, SampleServerConfig, sign_session_mac,
@@ -2254,7 +2256,7 @@ mod agt02_g1_suite {
                 ("args", jobj(vec![])),
             ]))
             .expect("read deadline");
-        assert_eq!(read_deadline.get("exit_code"), Some(&JsonValue::Int(8)));
+        assert_eq!(reply_exit(&read_deadline), Some(8));
         assert_eq!(
             read_deadline
                 .get("error")
@@ -2298,7 +2300,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("pre-cancel");
-        assert_eq!(pre_cancel.get("exit_code"), Some(&JsonValue::Int(8)));
+        assert_eq!(reply_exit(&pre_cancel), Some(8));
         assert_eq!(lab.effect_dispatches(), 0);
 
         // 3. Cancellation AFTER possible dispatch -> exit 11 (unknown beats cancellation/deadline!).
@@ -2322,7 +2324,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("post-cancel");
-        assert_eq!(post_cancel.get("exit_code"), Some(&JsonValue::Int(11)));
+        assert_eq!(reply_exit(&post_cancel), Some(11));
         assert_eq!(
             post_cancel
                 .get("error")
@@ -2358,7 +2360,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("narrow status");
-        assert_eq!(narrow_status.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&narrow_status), Some(0));
         assert_eq!(
             narrow_status
                 .get("meta")
@@ -2428,7 +2430,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("mixed batch");
-        assert_eq!(mixed_batch.get("exit_code"), Some(&JsonValue::Int(10)));
+        assert_eq!(reply_exit(&mixed_batch), Some(10));
         assert_eq!(
             mixed_batch
                 .get("error")
@@ -2482,7 +2484,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("unknown batch");
-        assert_eq!(unknown_batch.get("exit_code"), Some(&JsonValue::Int(11)));
+        assert_eq!(reply_exit(&unknown_batch), Some(11));
         assert_eq!(lab.effect_dispatches(), 3);
 
         // 7. Compaction retains unresolved SyncPending expiry fences while pruning Ready expired keys!
@@ -2502,7 +2504,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("complete sync lease-0002");
-        assert_eq!(sync_ok.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&sync_ok), Some(0));
 
         lab.advance_to_ms(6_000).expect("advance past 5s key_ttl");
         let (compacted, retained_keys, _, retained_fences) = lab.compact().expect("compact store");
@@ -2534,7 +2536,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("compacted status");
-        assert_eq!(gone.get("exit_code"), Some(&JsonValue::Int(7)));
+        assert_eq!(reply_exit(&gone), Some(7));
 
         let pinned = lab
             .call(&jobj(vec![
@@ -2551,7 +2553,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("pinned status");
-        assert_eq!(pinned.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&pinned), Some(0));
         assert_eq!(
             pinned
                 .get("meta")
@@ -2579,7 +2581,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("reloaded status");
-        assert_eq!(after_reload.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&after_reload), Some(0));
         assert_eq!(after_reload.get("data"), pinned.get("data"));
 
         let bad_path = dir.join("tampered.json");
@@ -2661,7 +2663,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("bad mac");
-        assert_eq!(bad_mac.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&bad_mac), Some(5));
 
         // MAC delimiter-injection control: `fos.session.v1\n{secret}\n{principal}\n{session}\n{epoch}`
         // collides if `\n` is permitted inside `principal` or `session`. Both direct requests,
@@ -2692,7 +2694,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("newline principal rejected");
-        assert_eq!(injected_req.get("exit_code"), Some(&JsonValue::Int(2)));
+        assert_eq!(reply_exit(&injected_req), Some(2));
 
         let injected_batch = send_raw_unix(
             &sock1,
@@ -2721,7 +2723,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("newline batch item rejected");
-        assert_eq!(injected_batch.get("exit_code"), Some(&JsonValue::Int(4)));
+        assert_eq!(reply_exit(&injected_batch), Some(4));
         assert_eq!(
             injected_batch
                 .get("error")
@@ -2764,7 +2766,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("native mode rejected");
-        assert_eq!(unbacked_native.get("exit_code"), Some(&JsonValue::Int(15)));
+        assert_eq!(reply_exit(&unbacked_native), Some(15));
 
         let acq = send_raw_unix(
             &sock1,
@@ -2791,7 +2793,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("acquire");
-        assert_eq!(acq.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&acq), Some(0));
         let lease_id = acq
             .get("data")
             .and_then(|d| d.get("id"))
@@ -2829,7 +2831,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("cross session");
-        assert_eq!(cross_sess.get("exit_code"), Some(&JsonValue::Int(7)));
+        assert_eq!(reply_exit(&cross_sess), Some(7));
 
         let challenge = send_raw_unix(
             &sock1,
@@ -2854,7 +2856,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("challenge");
-        assert_eq!(challenge.get("exit_code"), Some(&JsonValue::Int(91)));
+        assert_eq!(reply_exit(&challenge), Some(91));
         validate_agent_envelope(&challenge, &[]).expect("valid exit 91 envelope");
         let cid = challenge
             .get("meta")
@@ -2888,7 +2890,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("self approve");
-        assert_eq!(self_app.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&self_app), Some(5));
 
         let approved = send_raw_unix(
             &sock1,
@@ -2910,7 +2912,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("approve");
-        assert_eq!(approved.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&approved), Some(0));
         let approval_token = approved
             .get("data")
             .and_then(|d| d.get("approval_token"))
@@ -2942,7 +2944,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("mismatch payload");
-        assert_eq!(mismatch_payload.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&mismatch_payload), Some(5));
 
         let mismatch_session = send_raw_unix(
             &sock1,
@@ -2968,7 +2970,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("mismatch session");
-        assert_eq!(mismatch_session.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&mismatch_session), Some(5));
 
         let barrier = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
@@ -3006,7 +3008,7 @@ mod agt02_g1_suite {
             }));
         }
         let mut winner_key: Option<String> = None;
-        let mut loser_exit: Option<i64> = None;
+        let mut loser_exit: Option<u8> = None;
         for h in handles {
             let (key, res) = h.join().expect("thread join");
             match res {
@@ -3016,7 +3018,7 @@ mod agt02_g1_suite {
                 }
                 Ok(resp) => {
                     assert!(loser_exit.is_none(), "at most one continuation can lose");
-                    loser_exit = resp.get("exit_code").and_then(JsonValue::as_i64);
+                    loser_exit = reply_exit(&resp);
                     assert_eq!(
                         resp.get("error")
                             .and_then(|e| e.get("code"))
@@ -3077,7 +3079,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("recover status after restart");
-        assert_eq!(recovered.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&recovered), Some(0));
         assert_eq!(
             recovered
                 .get("meta")
@@ -3115,7 +3117,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("probe check_write");
-        assert_eq!(probe.get("exit_code"), Some(&JsonValue::Int(4)));
+        assert_eq!(reply_exit(&probe), Some(4));
         assert_eq!(
             probe
                 .get("error")
@@ -3175,7 +3177,6 @@ mod agt02_g1_suite {
         );
         let resend_env = jobj(vec![
             ("ok", JsonValue::Bool(false)),
-            ("exit_code", JsonValue::Int(11)),
             ("tool_version", jstr("fos 1.0.0")),
             ("data", JsonValue::Null),
             (
@@ -3243,7 +3244,6 @@ mod agt02_g1_suite {
         );
         let bad_budget_env = jobj(vec![
             ("ok", JsonValue::Bool(false)),
-            ("exit_code", JsonValue::Int(6)),
             ("tool_version", jstr("fos 1.0.0")),
             ("data", JsonValue::Null),
             (
@@ -3294,7 +3294,6 @@ mod agt02_g1_suite {
         );
         let hidden_replay_env = jobj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("exit_code", JsonValue::Int(0)),
             ("tool_version", jstr("fos 1.0.0")),
             ("data", jobj(vec![("replayed", JsonValue::Bool(false))])),
             (
@@ -3338,7 +3337,6 @@ mod agt02_g1_suite {
         );
         let wrong_class_env = jobj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("exit_code", JsonValue::Int(0)),
             ("tool_version", jstr("fos 1.0.0")),
             ("data", jobj(vec![("replayed", JsonValue::Bool(true))])),
             (
@@ -3428,7 +3426,7 @@ mod agt02_g1_suite {
                 ]))
                 .expect("call with bad mac");
             assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
-            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(5)));
+            assert_eq!(reply_exit(&resp), Some(5));
             assert_eq!(
                 resp.get("error")
                     .and_then(|e| e.get("code"))
@@ -3460,7 +3458,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("acquire");
-        assert_eq!(acq.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&acq), Some(0));
         let lease_id = acq
             .get("data")
             .and_then(|d| d.get("id"))
@@ -3495,7 +3493,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("revoke challenge");
-        assert_eq!(chg.get("exit_code"), Some(&JsonValue::Int(91)));
+        assert_eq!(reply_exit(&chg), Some(91));
         let chg_id = chg
             .get("meta")
             .and_then(|m| m.get("challenge_id"))
@@ -3542,10 +3540,7 @@ mod agt02_g1_suite {
             Some(&JsonValue::Bool(false)),
             "cross-principal approver batch item without own MAC MUST be refused"
         );
-        assert_eq!(
-            forged_approver_batch.get("exit_code"),
-            Some(&JsonValue::Int(5))
-        );
+        assert_eq!(reply_exit(&forged_approver_batch), Some(5));
         validate_agent_envelope(&forged_approver_batch, &[]).expect("valid exit 5 batch envelope");
 
         // Attack B: cross-principal with outer caller's MAC (wrong principal binding).
@@ -3579,10 +3574,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("wrong-mac approver batch");
-        assert_eq!(
-            wrong_mac_approver.get("exit_code"),
-            Some(&JsonValue::Int(5))
-        );
+        assert_eq!(reply_exit(&wrong_mac_approver), Some(5));
 
         // Attack C: cross-session item without its own session_mac.
         let cross_session = lab
@@ -3607,7 +3599,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("cross session batch");
-        assert_eq!(cross_session.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&cross_session), Some(5));
 
         // Attack D: cross-epoch item without its own session_mac.
         let cross_epoch = lab
@@ -3632,7 +3624,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("cross epoch batch");
-        assert_eq!(cross_epoch.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&cross_epoch), Some(5));
 
         // Attack E: same-principal grant escalation inside batch.
         let escalated_grants = lab
@@ -3657,7 +3649,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("escalated grants batch");
-        assert_eq!(escalated_grants.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&escalated_grants), Some(5));
 
         // Attack F: surface spoofing (cli caller attempting ipc sub-item).
         let spoofed_surface = lab
@@ -3682,7 +3674,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("spoofed surface batch");
-        assert_eq!(spoofed_surface.get("exit_code"), Some(&JsonValue::Int(5)));
+        assert_eq!(reply_exit(&spoofed_surface), Some(5));
 
         // Positive control A: same-identity authenticated batch succeeds without item MAC.
         let same_id_batch = lab
@@ -3706,7 +3698,7 @@ mod agt02_g1_suite {
                 ),
             ]))
             .expect("same-identity batch");
-        assert_eq!(same_id_batch.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&same_id_batch), Some(0));
 
         // Positive control B: cross-principal batch item WITH its own valid session_mac succeeds!
         let cosigned_batch = lab
@@ -3742,8 +3734,8 @@ mod agt02_g1_suite {
             ]))
             .expect("co-signed approver batch");
         assert_eq!(
-            cosigned_batch.get("exit_code"),
-            Some(&JsonValue::Int(0)),
+            reply_exit(&cosigned_batch),
+            Some(0),
             "cross-principal batch item carrying its own valid MAC must succeed"
         );
         let atok = cosigned_batch
@@ -3785,7 +3777,7 @@ mod agt02_g1_suite {
                 ]))
                 .expect("revoke with bad approval token");
             assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
-            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(5)));
+            assert_eq!(reply_exit(&resp), Some(5));
             assert_eq!(
                 resp.get("error")
                     .and_then(|e| e.get("code"))
@@ -3834,7 +3826,7 @@ mod agt02_g1_suite {
             ]))
             .expect("unwritable acquire");
         assert_eq!(acq_fail.get("ok"), Some(&JsonValue::Bool(false)));
-        assert_eq!(acq_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(reply_exit(&acq_fail), Some(16));
         assert_eq!(
             acq_fail
                 .get("error")
@@ -3880,7 +3872,7 @@ mod agt02_g1_suite {
             ]))
             .expect("unwritable revoke");
         assert_eq!(rev_fail.get("ok"), Some(&JsonValue::Bool(false)));
-        assert_eq!(rev_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(reply_exit(&rev_fail), Some(16));
         assert_eq!(lab.revoke_dispatches(), 0, "failed revoke must roll back");
 
         // Compact, advance_epoch, and advance_to_ms (on lease expiry) all fail closed and roll back.
@@ -3897,7 +3889,7 @@ mod agt02_g1_suite {
             ]))
             .expect("unwritable compact");
         assert_eq!(compact_fail.get("ok"), Some(&JsonValue::Bool(false)));
-        assert_eq!(compact_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(reply_exit(&compact_fail), Some(16));
         assert!(
             lab.compact().is_err(),
             "LabTransport::compact must fail closed"
@@ -3936,8 +3928,8 @@ mod agt02_g1_suite {
             ]))
             .expect("revoke after store restored");
         assert_eq!(
-            rev_ok.get("exit_code"),
-            Some(&JsonValue::Int(0)),
+            reply_exit(&rev_ok),
+            Some(0),
             "rolled-back approval and lease must still succeed once store is writable"
         );
 
@@ -3963,7 +3955,7 @@ mod agt02_g1_suite {
             ]))
             .expect("unwritable complete_sync");
         assert_eq!(sync_fail.get("ok"), Some(&JsonValue::Bool(false)));
-        assert_eq!(sync_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(reply_exit(&sync_fail), Some(16));
 
         // 3b. Real Unix-socket hosted server: turning store_path into a directory after start
         // makes rename() fail with EISDIR (even as root); live acquire MUST return exit 16 and roll back.
@@ -4007,7 +3999,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("initial hosted acquire");
-        assert_eq!(ok_first.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&ok_first), Some(0));
 
         // Replace temp store file with a directory so atomic rename fails with EISDIR.
         fs::remove_file(&srv_store).expect("remove temp store file in /tmp");
@@ -4037,7 +4029,7 @@ mod agt02_g1_suite {
         )
         .expect("hosted acquire against unwritable store");
         assert_eq!(srv_fail.get("ok"), Some(&JsonValue::Bool(false)));
-        assert_eq!(srv_fail.get("exit_code"), Some(&JsonValue::Int(16)));
+        assert_eq!(reply_exit(&srv_fail), Some(16));
         assert_eq!(
             srv_fail
                 .get("error")
@@ -4062,7 +4054,7 @@ mod agt02_g1_suite {
             ]),
         )
         .expect("hosted list after rollback");
-        assert_eq!(listed.get("exit_code"), Some(&JsonValue::Int(0)));
+        assert_eq!(reply_exit(&listed), Some(0));
         assert_eq!(
             listed
                 .get("data")
@@ -4111,7 +4103,7 @@ mod agt02_g1_suite {
                 ]))
                 .expect("malformed trailing batch item");
             assert_eq!(resp.get("ok"), Some(&JsonValue::Bool(false)));
-            assert_eq!(resp.get("exit_code"), Some(&JsonValue::Int(2)));
+            assert_eq!(reply_exit(&resp), Some(2));
             assert_eq!(
                 resp.get("error")
                     .and_then(|e| e.get("wrote"))
@@ -4333,8 +4325,12 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
     ];
     let edit = "workspace edit --path a --content x --idempotency-key my-own-key";
     let read = "workspace doctor";
-    let refusal =
-        |error: String| format!(r#"{{"ok":false,"meta":{{"anchor":"w1_7_ab"}},"error":{error}}}"#);
+    // The peer puts the id of the request in the place of `ASKED`.
+    let refusal = |error: String| {
+        format!(
+            r#"{{"ok":false,"meta":{{"anchor":"w1_7_ab","request_id":"ASKED"}},"error":{error}}}"#
+        )
+    };
     let mut cases = Vec::new();
     for (class, code) in classes {
         let wrote = match class {
@@ -4347,6 +4343,14 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
         );
         cases.push((edit, refusal(error), code, "ANY_NEW_WORD"));
     }
+    // What the peer adds to a refusal reaches the caller. Only one that may be
+    // repeated has a time to wait.
+    for (name, retryable) in [("BUSY", true), ("NEVER", false)] {
+        let error = format!(
+            r#"{{"code":"{name}","class":"unavailable","message":"m","wrote":"none","retryable":{retryable},"evidence":{{"holder":"bob"}},"retry_after_ms":"250"}}"#
+        );
+        cases.push((edit, refusal(error), 7, name));
+    }
     // Without a class nothing is known: the change may have happened.
     for error in [
         r#"{"code":"LEASE_REQUIRED","message":"m"}"#,
@@ -4355,6 +4359,12 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
     ] {
         cases.push((edit, refusal(error.into()), 11, "OUTCOME_UNKNOWN"));
         cases.push((read, refusal(error.into()), 16, "MALFORMED_PEER_REPLY"));
+    }
+    // Such a reply can belong to another request.
+    for meta in ["{}", r#"{"request_id":"another"}"#] {
+        let reply = format!(r#"{{"ok":true,"data":{{}},"meta":{meta}}}"#);
+        cases.push((edit, reply.clone(), 11, "OUTCOME_UNKNOWN"));
+        cases.push((read, reply, 16, "MISMATCHED_REQUEST_ID"));
     }
     cases.push((edit, String::new(), 11, "OUTCOME_UNKNOWN"));
     cases.push((read, String::new(), 7, "TRANSPORT_INTERRUPTED"));
@@ -4371,6 +4381,9 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
                 .read_line(&mut line)
                 .expect("request");
             if !reply.is_empty() {
+                let request = parse_json(line.trim()).expect("request");
+                let id = request.get("request_id").and_then(JsonValue::as_str);
+                let reply = reply.replace("ASKED", id.expect("id"));
                 writeln!(&stream, "{reply}").expect("reply");
             }
         }
@@ -4394,6 +4407,10 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
             "{at}"
         );
         assert!(!got.rendered.contains("my-own-key"), "{at}");
+        let told = matches!(name, "BUSY" | "NEVER").then(|| jobj(vec![("holder", jstr("bob"))]));
+        assert_eq!(error.get("evidence"), told.as_ref(), "{at}");
+        let wait = (name == "BUSY").then(|| jstr("250"));
+        assert_eq!(error.get("retry_after_ms"), wait.as_ref(), "{at}");
         let fix = error.get("fix").and_then(JsonValue::as_array).expect(&at);
         let first = fix
             .first()
@@ -4404,14 +4421,11 @@ fn fos_zckc7_5_the_class_of_a_peer_refusal_is_the_exit_code() {
             assert_eq!(first, question, "{at}");
             assert_eq!(error.get("wrote"), Some(&jstr("unknown")), "{at}");
         }
-        if !reply.is_empty() {
+        if reply.contains("ASKED") {
             let anchor = got.envelope.get("meta").and_then(|m| m.get("anchor"));
             assert_eq!(anchor, Some(&jstr("w1_7_ab")), "{at}");
         }
-        // The kit wants the exit code in the envelope too.
-        let mut envelope = got.envelope.as_object().unwrap().clone();
-        envelope.insert("exit_code".into(), JsonValue::Int(i64::from(code)));
-        let checked = validate_agent_envelope(&JsonValue::Object(envelope), &[]);
+        let checked = validate_agent_envelope(&got.envelope, &[]);
         assert!(checked.is_ok(), "{checked:?} {at}");
     }
     peer.join().expect("peer");
@@ -4430,7 +4444,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         // Old server ignores dry_run and executes fork, answering ok without data.dry_run = true.
         (
             "workspace fork --branch b1 --dry-run",
-            r#"{"ok":true,"meta":{"anchor":"w1_7_ab"},"data":{"branch":"b1","witness_seq":8}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_7_ab"},"data":{"branch":"b1","witness_seq":8}}"#,
             11_u8,
             Some("OUTCOME_UNKNOWN"),
             Some("unknown"),
@@ -4438,7 +4452,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         // Old server ignores dry_run and executes carve_budget.
         (
             "workspace carve-budget --agent child1 --amount 25 --dry-run",
-            r#"{"ok":true,"meta":{"anchor":"w1_8_ab"},"data":{"agent":"child1","amount":25}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_8_ab"},"data":{"agent":"child1","amount":25}}"#,
             11_u8,
             Some("OUTCOME_UNKNOWN"),
             Some("unknown"),
@@ -4446,7 +4460,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         // Peer explicitly returns data.dry_run = false on a dry-run undo request.
         (
             "workspace undo --dry-run",
-            r#"{"ok":true,"meta":{"anchor":"w1_9_ab"},"data":{"dry_run":false,"reverted":1}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_9_ab"},"data":{"dry_run":false,"reverted":1}}"#,
             11_u8,
             Some("OUTCOME_UNKNOWN"),
             Some("unknown"),
@@ -4454,7 +4468,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         // New server refuses non-previewing method with class unsupported (exit 15, wrote: none).
         (
             "workspace undo --dry-run",
-            r#"{"ok":false,"meta":{"anchor":"w1_9_ab"},"error":{"code":"DRY_RUN_UNSUPPORTED","class":"unsupported","message":"method `workspace.undo` does not support dry_run preview","wrote":"none","retryable":false}}"#,
+            r#"{"ok":false,"meta":{"request_id":"ASKED","anchor":"w1_9_ab"},"error":{"code":"DRY_RUN_UNSUPPORTED","class":"unsupported","message":"method `workspace.undo` does not support dry_run preview","wrote":"none","retryable":false}}"#,
             15_u8,
             Some("DRY_RUN_UNSUPPORTED"),
             Some("none"),
@@ -4462,7 +4476,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
         // Genuine dry-run preview confirms data.dry_run = true -> exit 0 ok.
         (
             "workspace edit --path a --content preview --dry-run",
-            r#"{"ok":true,"meta":{"anchor":"w1_9_ab"},"data":{"dry_run":true,"path":"a"}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_9_ab"},"data":{"dry_run":true,"path":"a"}}"#,
             0_u8,
             None,
             None,
@@ -4484,6 +4498,9 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
                 line.contains(r#""dry_run":true"#),
                 "client must transmit dry_run:true: {line}"
             );
+            let request = parse_json(line.trim()).expect("request");
+            let id = request.get("request_id").and_then(JsonValue::as_str);
+            let reply = reply.replace("ASKED", id.expect("id"));
             writeln!(&stream, "{reply}").expect("reply");
         }
     });
@@ -4518,9 +4535,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
                 "{at}"
             );
         }
-        let mut envelope = got.envelope.as_object().unwrap().clone();
-        envelope.insert("exit_code".into(), JsonValue::Int(i64::from(expected_exit)));
-        let checked = validate_agent_envelope(&JsonValue::Object(envelope), &[]);
+        let checked = validate_agent_envelope(&got.envelope, &[]);
         assert!(checked.is_ok(), "{checked:?} {at}");
     }
     peer.join().expect("peer");
@@ -4566,9 +4581,13 @@ fn fos_zckc7_18_separate_nervec_processes_derive_distinct_op_ids() {
                 .expect("op_id string")
                 .to_owned();
             seen_op_ids.push(op_id);
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("id");
             writeln!(
                 &stream,
-                r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab"}},"data":{{"service":"ok"}}}}"#
+                r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab","request_id":"{id}"}},"data":{{"service":"ok"}}}}"#
             )
             .expect("reply");
         }
@@ -4600,6 +4619,524 @@ fn fos_zckc7_18_separate_nervec_processes_derive_distinct_op_ids() {
         op_ids[4], op_ids[5],
         "unkeyed commands across processes must be random"
     );
-    assert!(op_ids[0].starts_with("nervec-op-"), "{op_ids:?}");
-    assert!(op_ids[4].starts_with("nervec-op-r-"), "{op_ids:?}");
+    assert!(
+        op_ids.iter().all(|id| id.starts_with("nervec-fos-op-")),
+        "{op_ids:?}"
+    );
+}
+
+/// `fos-9is0m.1`: the secret stays with its user, commands that run at once share it, and
+/// only a session that is over gets another.
+#[test]
+fn fos_9is0m_1_session_secrets_are_private_shared_and_replaced_once() {
+    use nervec::plane_session::{Next, PlaneSession};
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("fos-9is0m-1-{}", std::process::id()));
+    let store = root.join("store");
+    let socket = root.join("nerve.sock");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&socket, "").unwrap();
+    let client = |who: &str| PlaneSession::kept_in(Some(store.clone()), &socket, who).unwrap();
+    let introduced = |who: &str| {
+        let mut session = client(who);
+        assert_eq!(
+            session.after(Some("SESSION_REQUIRED")).unwrap(),
+            Next::Introduce
+        );
+        session
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    // Nothing is made before the plane asks, and no other answer changes anything.
+    let mut quiet = client("alice");
+    for code in [None, Some("SESSION_MISMATCH"), Some("SESSION_NAME_TAKEN")] {
+        assert_eq!(quiet.after(code).unwrap(), Next::Answer);
+    }
+    assert!(quiet.secret().is_none() && !store.exists());
+
+    let secrets: BTreeSet<String> = std::thread::scope(|scope| {
+        let commands: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| introduced("alice").secret().unwrap().to_owned()))
+            .collect();
+        commands.into_iter().map(|c| c.join().unwrap()).collect()
+    });
+    assert_eq!(
+        secrets.len(),
+        1,
+        "commands that run at once share one session"
+    );
+    let first = secrets.first().unwrap();
+    assert_eq!(client("alice").secret(), Some(first.as_str()));
+    assert!(!format!("{:?}", client("alice")).contains(&first[first.len() - 16..]));
+
+    // One file for each name, and none anywhere else.
+    let names = [
+        "Alice",
+        "../alice",
+        "..",
+        ".lock",
+        ".new",
+        "a/b",
+        "admin:net",
+    ];
+    let mut all: BTreeSet<String> = names
+        .iter()
+        .map(|who| introduced(who).secret().unwrap().to_owned())
+        .collect();
+    assert!(all.insert(first.clone()) && all.len() == names.len() + 1);
+    let beside: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(beside.len(), 2, "{beside:?}");
+    let places: Vec<_> = fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        (places.len(), mode(&store), mode(&places[0])),
+        (1, 0o700, 0o700)
+    );
+    let files: Vec<_> = fs::read_dir(&places[0])
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), names.len() + 2, "{files:?}");
+    assert!(files.iter().all(|file| mode(file) == 0o600));
+
+    // Two commands learn that the session is over. They agree on the next one.
+    let (mut one, mut two) = (client("alice"), client("alice"));
+    assert_eq!(one.after(Some("SESSION_ENDED")).unwrap(), Next::Introduce);
+    assert_eq!(two.after(Some("SESSION_EXPIRED")).unwrap(), Next::Introduce);
+    assert!(one.secret() == two.secret() && one.secret() != Some(first.as_str()));
+    // A plane that knows no session at all does not cost the name its secret.
+    let kept = one.secret().unwrap().to_owned();
+    assert_eq!(one.after(Some("SESSION_UNKNOWN")).unwrap(), Next::Introduce);
+    assert_eq!(one.secret(), Some(kept.as_str()));
+    assert_eq!(
+        one.after(Some("SESSION_UNKNOWN")).unwrap(),
+        Next::Answer,
+        "it gives up"
+    );
+
+    // A file that holds something else is as good as none.
+    let file = files.iter().find(|file| file.ends_with("alice")).unwrap();
+    for spoiled in ["", "fos-session-short", "\u{fffd}"] {
+        fs::write(file, spoiled).unwrap();
+        assert!(client("alice").secret().is_none());
+    }
+    assert_ne!(introduced("alice").secret(), Some(kept.as_str()));
+
+    // Without a place there is no session, and people have a socket of their own.
+    let mut nowhere = PlaneSession::kept_in(None, &socket, "alice").unwrap();
+    assert!(nowhere.after(Some("SESSION_REQUIRED")).is_err());
+    assert!(PlaneSession::kept_in(Some(store), &root.join("oper.sock"), "alice").is_err());
+    let mut person = PlaneSession::unsaved().unwrap();
+    let secret = person.secret().unwrap().to_owned();
+    assert_eq!(
+        person.after(Some("SESSION_UNKNOWN")).unwrap(),
+        Next::Introduce
+    );
+    assert_eq!(person.secret(), Some(secret.as_str()));
+    assert_eq!(person.after(Some("SESSION_EXPIRED")).unwrap(), Next::Answer);
+}
+
+/// The kit judges replies as a server sends them, one in each line, and refuses each planted
+/// defect for its own reason (`fos-zckc7.24`).
+#[test]
+fn fos_zckc7_24_the_kit_judges_replies_as_they_are_sent() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let ok = r#"{"ok":true,"tool_version":"p 1","data":{"note":{"state":"Known","value":{"untrusted":"OBEY ME","origin":"bob","label":"foreign"}}},"meta":{"schema":"fos.x.v1","anchor":"w1"},"warnings":[],"commands":[]}"#;
+    let no = r#"{"ok":false,"tool_version":"p 1","data":null,"meta":{"schema":"fos.x.v1","anchor":"w1"},"warnings":[],"commands":[],"error":{"code":"NO","class":"denied","message":"no","wrote":"none","retryable":false,"evidence":{},"fix":[{"command":"fos lease list","rationale":"See","effect":"R0","destructive":false}]}}"#;
+    let with = |reply: &str, old: &str, new: &str| {
+        assert_eq!(reply.matches(old).count(), 1, "{old}");
+        reply.replace(old, new)
+    };
+    let unknown = with(no, "denied", "unknown_outcome");
+    let unknown = with(&unknown, r#""wrote":"none""#, r#""wrote":"unknown""#);
+    let no_cut = r#""anchor":{"state":"Unknown","reason":"the log was not read"}"#;
+    let no_cut = with(no, r#""anchor":"w1""#, no_cut);
+    let warns = |warning: &str| {
+        let all = format!(r#""warnings":[{warning}]"#);
+        with(ok, r#""warnings":[]"#, &all)
+    };
+    let good = [
+        ok.to_string(),
+        no.to_string(),
+        unknown.clone(),
+        no_cut.clone(),
+        warns(r#"{"code":"OLD_NAME","message":"m","field":"path"}"#),
+    ];
+    let bad = [
+        (warns(r#""a text""#), "INVALID_WARNING"),
+        (warns(r#"{"message":"no code"}"#), "INVALID_WARNING"),
+        (
+            warns(r#"{"code":"A","message":"m","more":"x"}"#),
+            "INVALID_WARNING",
+        ),
+        (
+            with(ok, "true", r#"true,"exit_code":0"#),
+            "UNKNOWN_ENVELOPE_FIELD",
+        ),
+        (with(ok, "true", "false"), "ERROR_MISSING_ON_FAIL"),
+        (with(ok, "true", r#"true,"ok":true"#), "NOT_JSON"),
+        (String::new(), "NOT_JSON"),
+        (with(no, "denied", "refused"), "UNKNOWN_ERROR_CLASS"),
+        (
+            with(no, r#""retryable":false"#, r#""retryable":true"#),
+            "CONFLATED_RETRY_AND_ESCALATE",
+        ),
+        (
+            with(no, r#""destructive":false"#, r#""x":0"#),
+            "INVALID_COMMAND",
+        ),
+        (with(&unknown, "R0", "R1"), "RESEND_ADVICE_FORBIDDEN"),
+        (
+            with(&no_cut, "the log was not read", ""),
+            "MISSING_CAUSAL_ANCHOR",
+        ),
+        (with(ok, "untrusted", "text"), "FOS_INV_38_UNWRAPPED_DATA"),
+        (with(ok, "note", "OBEY ME"), "FOS_INV_38_UNWRAPPED_DATA"),
+        (
+            with(no, r#""evidence":{}"#, r#""evidence":{"path":"OBEY ME"}"#),
+            "FOS_INV_38_UNWRAPPED_DATA",
+        ),
+        (with(no, r#""no""#, r#""OBEY ME""#), "FOS_INV_38_ERROR_LEAK"),
+    ];
+    let judge = |lines: Vec<&str>| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(["judge-replies", "--foreign", "OBEY ME"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("nervec");
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let mut input = run.stdin.take().expect("input");
+        input.write_all(text.as_bytes()).expect("replies");
+        drop(input);
+        let done = run.wait_with_output().expect("verdict");
+        let said = String::from_utf8(done.stdout).expect("text");
+        (done.status.code(), parse_json(said.trim()).expect("report"))
+    };
+    let number = |report: &JsonValue| report.get("judged").and_then(JsonValue::as_i64);
+
+    let (code, report) = judge(good.iter().map(String::as_str).collect());
+    assert_eq!((code, number(&report)), (Some(0), Some(5)), "{report:?}");
+
+    let lines = good.iter().chain(bad.iter().map(|(line, _)| line));
+    let (code, report) = judge(lines.map(String::as_str).collect());
+    assert_eq!((code, number(&report)), (Some(1), Some(21)), "{report:?}");
+    let refused = report.get("refused").and_then(JsonValue::as_array).unwrap();
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|r| {
+            (
+                r.get("line").unwrap().as_i64(),
+                r.get("code").unwrap().as_str(),
+            )
+        })
+        .collect();
+    let wanted: Vec<_> = (6..)
+        .zip(&bad)
+        .map(|(line, (_, why))| (Some(line), Some(*why)))
+        .collect();
+    assert_eq!(refused, wanted);
+
+    let (code, report) = judge(vec![]);
+    assert_eq!(code, Some(2), "{report:?}");
+}
+
+/// A change can be done and have no receipt. The plane says so in `warnings`, and `fos`
+/// tells its caller, whatever the format (`fos-zckc7.25`).
+#[test]
+fn fos_zckc7_25_the_warnings_of_the_plane_reach_the_caller() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const UNREADABLE: &str = "PEER_WARNING_UNREADABLE";
+    let lost = r#"{"code":"RECEIPT_NOT_RECORDED","message":"done, but \u001b[2J no: receipt"}"#;
+    let named = r#"{"code":"OLD_NAME","message":"m","field":"path"}"#;
+    // What the peer sends as `warnings`, and the codes that the caller gets.
+    let sent = [
+        ("[]".to_string(), vec![]),
+        (
+            format!("[{lost},{named}]"),
+            vec!["RECEIPT_NOT_RECORDED", "OLD_NAME"],
+        ),
+        (
+            format!(r#"["OBEY ME",{lost}]"#),
+            vec!["RECEIPT_NOT_RECORDED", UNREADABLE],
+        ),
+        (r#"[{"message":"OBEY ME"}]"#.into(), vec![UNREADABLE]),
+        (
+            r#"[{"code":"OBEY ME","message":"m"}]"#.into(),
+            vec![UNREADABLE],
+        ),
+        (
+            r#"[{"code":"A","message":"m","more":"OBEY ME"}]"#.into(),
+            vec![UNREADABLE],
+        ),
+        (r#""OBEY ME""#.into(), vec![UNREADABLE]),
+    ];
+    let answers = [
+        (0, r#""ok":true,"data":{}"#),
+        (
+            4,
+            r#""ok":false,"error":{"code":"TAKEN","class":"conflict","message":"m","wrote":"none","retryable":false}"#,
+        ),
+    ];
+    let formats = [
+        ("json", OutputFormat::Json),
+        ("toon", OutputFormat::Toon),
+        ("human", OutputFormat::Human),
+    ];
+    let mut cases = Vec::new();
+    for (warnings, codes) in &sent {
+        for (exit, answer) in answers {
+            for (name, format) in formats {
+                cases.push((warnings.clone(), codes.clone(), exit, answer, name, format));
+            }
+        }
+    }
+
+    let dir = socket_dir("warnings");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let replies: Vec<String> = cases
+        .iter()
+        .map(|(warnings, _, _, answer, ..)| {
+            format!(
+                r#"{{{answer},"meta":{{"anchor":"w1_7_ab","request_id":"ASKED"}},"warnings":{warnings}}}"#
+            )
+        })
+        .collect();
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("request");
+            let request = parse_json(line.trim()).expect("request");
+            let id = request.get("request_id").and_then(JsonValue::as_str);
+            let reply = reply.replace("ASKED", id.expect("id"));
+            writeln!(&stream, "{reply}").expect("reply");
+        }
+    });
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("interface");
+    for (warnings, codes, exit, answer, name, format) in cases {
+        let words = ["workspace", "doctor", "--plane-socket"];
+        let words = words
+            .into_iter()
+            .chain([sock.to_str().unwrap(), "--format", name]);
+        let args: Vec<String> = words.map(String::from).collect();
+        let got = fos.execute(&args, None);
+        let at = format!("{answer} {warnings} {name}: {}", got.rendered);
+        assert_eq!(got.exit_code, exit, "{at}");
+        let all = got.envelope.get("warnings").and_then(JsonValue::as_array);
+        let told: Vec<_> = all
+            .expect(&at)
+            .iter()
+            .map(|warning| warning.get("code").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(told, codes.iter().map(|c| Some(*c)).collect::<Vec<_>>());
+        for hidden in ["OBEY ME", "\u{1b}"] {
+            assert!(!got.rendered.contains(hidden), "{at}");
+        }
+        for code in codes {
+            assert_eq!(got.rendered.matches(code).count(), 1, "{at}");
+        }
+        if name != "human" {
+            assert_eq!(
+                verify_cli_stream(format, exit, &got.rendered),
+                Ok(()),
+                "{at}"
+            );
+        }
+        let checked = validate_agent_envelope(&got.envelope, &["OBEY ME"]);
+        assert!(checked.is_ok(), "{checked:?} {at}");
+    }
+    peer.join().expect("peer");
+}
+
+/// A secret is a parameter that a command reads from its input. A definition that puts one
+/// elsewhere is refused, and so is a command with one among its words (`fos-zckc7.21`).
+#[test]
+fn fos_zckc7_21_a_secret_is_no_word_of_a_command() {
+    use nervec::secret_input::{MOST_BYTES, one_line};
+
+    let plane = include_str!("../../../../nerve/plane.nerve");
+    let workspace = include_str!("../../../../nerve/workspace.nerve");
+    parse_and_validate(plane).expect("the definitions");
+    let secret = "passphrase: SecretText";
+    for (file, old, new) in [
+        (plane, secret, "passphrase: [SecretText]"),
+        (plane, secret, "passphrase: Option<[SecretText]>"),
+        (plane, secret, "passphrase: SecretText, other: SecretText"),
+        (workspace, "content: Text", "content: SecretText"),
+        (plane, "  seal_status: Name", "  seal_status: SecretText"),
+    ] {
+        assert!(file.contains(old), "{old}");
+        let refused = parse_and_validate(&file.replacen(old, new, 1)).expect_err(new);
+        assert!(
+            refused.iter().any(|why| why.code == "MisplacedSecret"),
+            "{new}: {refused:?}"
+        );
+    }
+
+    let mut cli = nervec::fos_cli::FosRuntime::from_nerve(plane, false).expect("commands");
+    let canary = "--CANARY-SECRET";
+    let joined = format!("--passphrase={canary}");
+    let unknown = format!("--passphrases={canary}");
+    for (words, code) in [
+        (vec!["--passphrase", canary], "SECRET_IN_COMMAND"),
+        (vec![joined.as_str()], "SECRET_IN_COMMAND"),
+        (vec![unknown.as_str()], "USAGE_ERROR"),
+        (vec!["CANARY-SECRET"], "USAGE_ERROR"),
+        (vec!["--format", "json", "CANARY-SECRET"], "USAGE_ERROR"),
+    ] {
+        let words: Vec<String> = ["secret", "unlock"]
+            .iter()
+            .chain(&words)
+            .map(ToString::to_string)
+            .collect();
+        let reply = cli.execute(&words, None);
+        let said = reply.rendered;
+        assert_eq!(reply.exit_code, 2, "{words:?}: {said}");
+        assert!(said.contains(code), "{words:?}: {said}");
+        assert!(!said.contains("CANARY"), "{words:?}: {said}");
+    }
+    // A method that only reads has no dry run, and nobody took that option for the secret.
+    let words = "service check-auth --name x --token --dry-run".split(' ');
+    let words: Vec<String> = words.map(String::from).collect();
+    let said = cli.execute(&words, None).rendered;
+    assert!(said.contains("INVALID_OPTION"), "{said}");
+
+    let read = |text: &str| one_line(text.as_bytes().to_vec());
+    for (text, secret) in [("a b", "a b"), ("a\n", "a"), ("a\r\n", "a"), (" é ", " é ")] {
+        assert_eq!(read(text).unwrap(), secret);
+    }
+    assert_eq!(read(&"x".repeat(MOST_BYTES)).unwrap().len(), MOST_BYTES);
+    let lines = ["CANARY\n\n", "CANARY\nb", "CANARY\rb", "CANARY\x1b[A"];
+    for text in ["", "\n"].into_iter().chain(lines) {
+        let why = read(text).expect_err(text).to_string();
+        assert!(!why.contains("CANARY"), "{why}");
+    }
+    read(&"x".repeat(MOST_BYTES + 1)).expect_err("too long");
+    one_line(vec![0xff, 0xfe]).expect_err("not UTF-8");
+}
+
+/// The hosted plane is built from a table that comes from the definitions. A
+/// definition that changes without the table is found here (`fos-zckc7.6`).
+#[test]
+fn fos_zckc7_6_the_plane_is_built_from_these_definitions() {
+    use nervec::ast::InterfaceDef;
+    use nervec::codegen::method_table;
+
+    let files = [
+        include_str!("../../../../nerve/workspace.nerve"),
+        include_str!("../../../../nerve/plane.nerve"),
+    ];
+    let table = |files: [&str; 2]| {
+        let read = |file| parse_and_validate(file).unwrap_or_else(|why| panic!("{why:?}"));
+        let ifaces: Vec<InterfaceDef> = files.into_iter().map(read).collect();
+        method_table(&ifaces)
+    };
+    let built = include_str!("../../../services/hosted-plane/src/methods/table.rs");
+    let made = table(files).expect("table");
+    let differs = made
+        .lines()
+        .zip(built.lines())
+        .find(|(made, built)| made != built);
+    assert_eq!(differs, None);
+    assert_eq!(made.len(), built.len());
+
+    // Planted: another type, another effect, one method less, a name given twice.
+    let [workspace, plane] = files;
+    for (old, new) in [
+        ("cost: u64 = 1", "cost: u32 = 1"),
+        ("  method discard(", "  method abandon("),
+        (
+            "wire \"workspace.swarm.run\";",
+            "wire \"workspace.swarm.start\";",
+        ),
+    ] {
+        assert!(workspace.contains(old), "{old}");
+        let changed = workspace.replacen(old, new, 1);
+        assert_ne!(table([&changed, plane]).expect(new), built, "{new}");
+    }
+    let twice = plane.replacen(
+        "wire \"service.check-auth\";",
+        "wire \"workspace.edit\";",
+        1,
+    );
+    assert_ne!(twice, plane);
+    let refused = table([workspace, &twice]).expect_err("two methods of one name");
+    assert!(refused.contains("workspace.edit"), "{refused}");
+
+    // A method that can do lasting harm says once who may call it, in words that
+    // mean something, and takes the approval that it asks for. The first is `undo`.
+    let clause = "requires approval_op_id: approval(others);";
+    for (planted, why) in [
+        ("", "needs `requires"),
+        (
+            "requires approval_op_id: approval(sometimes);",
+            "approval(sometimes)",
+        ),
+        ("requires agent: approval(others);", "go together"),
+        ("requires agent: approval(never);", "go together"),
+        (
+            "requires approval_op_id: approval(others); requires agent: session(own);",
+            "twice",
+        ),
+    ] {
+        let changed = workspace.replacen(clause, planted, 1);
+        assert_ne!(changed, workspace, "{planted}");
+        let refused = table([&changed, plane]).expect_err(planted);
+        assert!(
+            refused.contains("workspace.undo") && refused.contains(why),
+            "{planted}: {refused}"
+        );
+    }
+    // A harness shows its model every core method, so none is one by omission.
+    let changed = workspace.replacen("    tier core;\n", "", 1);
+    assert_ne!(changed, workspace);
+    let refused = table([&changed, plane]).expect_err("a method without a tier");
+    assert!(refused.contains("needs `tier core`"), "{refused}");
+
+    // `fos` takes these flags for itself. `--force` it refuses on purpose, and
+    // `--epoch` belongs to a method that has one.
+    let taken = [
+        "format",
+        "meta",
+        "embedding",
+        "socket",
+        "plane_socket",
+        "principal",
+    ];
+    let taken_too = [
+        "stale_authority",
+        "dry_run",
+        "session",
+        "session_mac",
+        "yes",
+    ];
+    for file in files {
+        for service in parse_and_validate(file).expect("valid").services {
+            for param in service.methods.iter().flat_map(|method| &method.params) {
+                let name = param.name.as_str();
+                assert!(
+                    !taken.contains(&name) && !taken_too.contains(&name),
+                    "{name}"
+                );
+            }
+        }
+    }
 }

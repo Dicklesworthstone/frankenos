@@ -1,6 +1,6 @@
 # `fos-sh` Contract (`RUN.01` G3 / `fos-2bgmd`)
 
-Safe `#![forbid(unsafe_code)]` standalone zero-dependency POSIX-subset interactive/script shell with region-funded job pipelines, `.nerve`-generated completion, and secret-redacted history ([shell spec](../../../docs/spec/shell.md)).
+Safe `#![forbid(unsafe_code)]` POSIX-subset interactive/script shell with region-funded job pipelines, `.nerve`-generated completion, and secret-redacted history ([shell spec](../../../docs/spec/shell.md)).
 
 ## Contract metadata
 
@@ -9,7 +9,7 @@ Safe `#![forbid(unsafe_code)]` standalone zero-dependency POSIX-subset interacti
 - **Layer:** tools
 - **Principal:** Caller-owned user CLI executable and library (runs with the invoking user/agent principal's explicit grants and budgets; holds no ambient daemon privilege).
 - **Provided Interfaces:** Lexer/parser, pipeline job-region planner/executor, `.nerve` completion engine, redacted history log, and `fos-sh` CLI (`src/lib.rs`, `src/main.rs`, `src/parser.rs`, `src/exec.rs`, `src/complete.rs`, `src/history.rs`).
-- **Consumed Interfaces:** none (standalone `std`-only crate, zero external crates).
+- **Consumed Interfaces:** `nervec` (`plane_session`: the files with the secrets of sessions with a hosted plane, `fos-9is0m.1`), a tool crate of this repository. No external crates.
 - **Grants:** Caller-owned process stdio, working directory, explicit command execution within caller environment, and optional caller-specified history path (reason: interactive/script command execution and completion without ambient escalation).
 - **Effects:** R0 (parsing, `.nerve` completion lookup, history search), R1 (bounded in-process pipeline staging and job-region state), R2 (invoking caller-requested child processes within the job's process group/region).
 - **Payer:** Invoking user/agent session region budget.

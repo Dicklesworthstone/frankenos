@@ -185,6 +185,63 @@ pub(crate) fn class_exit(class: &str) -> Option<u8> {
     (2..=95).find(|&code| exit_class(i64::from(code)) == Some(class))
 }
 
+/// The exit code that a reply means: 0, or the one of the class of its error. It belongs to the
+/// process that hands the reply on, so the envelope has no field for it (Appendix D.1 to D.3).
+pub fn reply_exit(reply: &JsonValue) -> Option<u8> {
+    if reply.get("ok")?.as_bool()? {
+        return Some(0);
+    }
+    class_exit(reply.get("error")?.get("class")?.as_str()?)
+}
+
+/// The fields of an envelope, before `error` (Appendix D.1).
+const ENVELOPE: [&str; 6] = ["ok", "tool_version", "data", "meta", "warnings", "commands"];
+
+/// A field of an envelope that Appendix D.1 does not know.
+pub(crate) fn unknown_field(envelope: &BTreeMap<String, JsonValue>) -> Option<&str> {
+    let mut names = envelope.keys().map(String::as_str);
+    names.find(|name| *name != "error" && !ENVELOPE.contains(name))
+}
+
+/// A command that a reply suggests (Appendix D.1).
+fn is_command(value: &JsonValue) -> bool {
+    let text = |name| value.get(name).and_then(JsonValue::as_str).unwrap_or("");
+    let effect = text("effect");
+    value.as_object().is_some_and(|fields| fields.len() == 4)
+        && !text("command").trim().is_empty()
+        && !text("rationale").trim().is_empty()
+        && matches!(effect, "R0" | "R1" | "R2" | "R3")
+        && value.get("destructive") == Some(&JsonValue::Bool(effect == "R3"))
+}
+
+/// One condition that did not prevent success (Appendix D.1): `{code, message, field?}`.
+pub fn is_warning(value: &JsonValue) -> bool {
+    let text = |name| value.get(name).and_then(JsonValue::as_str).unwrap_or("");
+    let code = text("code");
+    let stable = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let known = |name: &String| ["code", "message", "field"].contains(&name.as_str());
+    let field = value.get("field").is_none() || !text("field").trim().is_empty();
+    value
+        .as_object()
+        .is_some_and(|fields| fields.keys().all(known))
+        && field
+        && !code.is_empty()
+        && code.chars().all(stable)
+        && !text("message").trim().is_empty()
+}
+
+/// Whether a list of commands, or a single one, has one that would change something.
+fn names_an_effect(commands: Option<&JsonValue>) -> bool {
+    let changes = |c: &JsonValue| {
+        let effect = c.get("effect").and_then(JsonValue::as_str);
+        effect.is_some_and(|effect| effect != "R0")
+    };
+    commands.is_some_and(|c| {
+        c.as_array()
+            .map_or(changes(c), |list| list.iter().any(changes))
+    })
+}
+
 pub(crate) fn valid_disposition(
     code: i64,
     class: &str,
@@ -243,6 +300,9 @@ fn check_foreign_wrappers_in_data(
                 && map.get("origin").and_then(JsonValue::as_str).is_some()
                 && map.get("label").and_then(JsonValue::as_str).is_some();
             for (k, v) in map {
+                if !inside_untrusted && canaries.iter().any(|c| !c.is_empty() && k.contains(c)) {
+                    return Err("foreign text is the name of a field".into());
+                }
                 let child_untrusted = inside_untrusted || (is_d3_wrapper && k == "untrusted");
                 check_foreign_wrappers_in_data(v, canaries, child_untrusted)?;
             }
@@ -266,15 +326,7 @@ pub fn validate_agent_envelope(
     };
 
     // 1. Envelope required keys and exact `error` presence rule.
-    for req in [
-        "ok",
-        "exit_code",
-        "tool_version",
-        "data",
-        "meta",
-        "warnings",
-        "commands",
-    ] {
+    for req in ENVELOPE {
         if !obj.contains_key(req) {
             return Err(ContractViolation {
                 row: "Envelope",
@@ -282,6 +334,13 @@ pub fn validate_agent_envelope(
                 detail: format!("envelope missing required key `{req}`"),
             });
         }
+    }
+    if unknown_field(obj).is_some() {
+        return Err(ContractViolation {
+            row: "Envelope",
+            code: "UNKNOWN_ENVELOPE_FIELD",
+            detail: "the envelope has a field that Appendix D.1 does not know".into(),
+        });
     }
     let Some(ok) = obj.get("ok").and_then(JsonValue::as_bool) else {
         return Err(ContractViolation {
@@ -325,31 +384,16 @@ pub fn validate_agent_envelope(
             detail: "`warnings` and `commands` must be JSON arrays".into(),
         });
     }
-
-    // 2. Exit codes dictionary (retry-after-waiting != escalate/denied).
-    let Some(exit_code) = obj.get("exit_code").and_then(JsonValue::as_i64) else {
+    let warnings = obj.get("warnings").and_then(JsonValue::as_array);
+    if !warnings.is_some_and(|all| all.iter().all(is_warning)) {
         return Err(ContractViolation {
-            row: "ExitCodes",
-            code: "INVALID_EXIT_CODE",
-            detail: "`exit_code` must be an integer".into(),
-        });
-    };
-    if ok && exit_code != 0 {
-        return Err(ContractViolation {
-            row: "ExitCodes",
-            code: "NONZERO_EXIT_ON_OK",
-            detail: format!("ok=true requires exit_code=0, got {exit_code}"),
-        });
-    }
-    if !ok && (exit_code == 0 || exit_class(exit_code).is_none()) {
-        return Err(ContractViolation {
-            row: "ExitCodes",
-            code: "EXIT_CODE_OUT_OF_DICTIONARY",
-            detail: format!("invalid Appendix D.2 failure exit {exit_code}"),
+            row: "Envelope",
+            code: "INVALID_WARNING",
+            detail: "a warning is a record of a code, a message and perhaps a field".into(),
         });
     }
 
-    // 3. Schema version and anchor in `meta`.
+    // 2. Schema version and anchor in `meta`.
     let Some(meta) = obj.get("meta").and_then(JsonValue::as_object) else {
         return Err(ContractViolation {
             row: "SchemaVersion",
@@ -368,11 +412,15 @@ pub fn validate_agent_envelope(
             detail: "`meta.schema` version is mandatory".into(),
         });
     }
-    if meta
-        .get("anchor")
-        .and_then(JsonValue::as_str)
-        .is_none_or(|s| s.trim().is_empty())
-    {
+    // A cut, or `Unknown` with the reason why there is none.
+    let anchored = meta.get("anchor").is_some_and(|anchor| match anchor {
+        JsonValue::Str(cut) => !cut.trim().is_empty(),
+        other => matches!(
+            EpistemicValue::from_json(other),
+            Ok(EpistemicValue::Unknown { reason }) if !reason.trim().is_empty()
+        ),
+    });
+    if !anchored {
         return Err(ContractViolation {
             row: "Determinism",
             code: "MISSING_CAUSAL_ANCHOR",
@@ -395,7 +443,7 @@ pub fn validate_agent_envelope(
         });
     }
 
-    // 4. Error taxonomy + retry vs escalate separation + no bypass hints.
+    // 3. Error taxonomy + retry vs escalate separation + no bypass hints. The class gives the exit code.
     if let Some(err_val) = obj.get("error")
         && !ok
     {
@@ -428,12 +476,19 @@ pub fn validate_agent_envelope(
             });
         }
         let class = err.get("class").and_then(JsonValue::as_str).unwrap_or("");
+        let Some(exit_code) = class_exit(class).map(i64::from) else {
+            return Err(ContractViolation {
+                row: "ExitCodes",
+                code: "UNKNOWN_ERROR_CLASS",
+                detail: "`error.class` is not in the dictionary of Appendix D.2".into(),
+            });
+        };
         let retryable = err.get("retryable").and_then(JsonValue::as_bool);
-        if class == "denied" && (exit_code == 6 || retryable == Some(true)) {
+        if class == "denied" && retryable == Some(true) {
             return Err(ContractViolation {
                 row: "ExitCodes",
                 code: "CONFLATED_RETRY_AND_ESCALATE",
-                detail: "denied must not use the budget code or permit retries".into(),
+                detail: "denied must not permit retries".into(),
             });
         }
         let wrote = err.get("wrote").and_then(JsonValue::as_str).unwrap_or("");
@@ -456,7 +511,14 @@ pub fn validate_agent_envelope(
                 || fix_lower.contains("fos_lease_revoke")
                 || fix_lower.contains("resend");
             let mentions_status = fix_lower.contains("status");
-            if mentions_mutator && !mentions_status {
+            let effect = [
+                err.get("fix"),
+                err.get("safe_alternative"),
+                obj.get("commands"),
+            ]
+            .into_iter()
+            .any(names_an_effect);
+            if effect || (mentions_mutator && !mentions_status) {
                 return Err(ContractViolation {
                     row: "ExitCodes",
                     code: "RESEND_ADVICE_FORBIDDEN",
@@ -499,7 +561,7 @@ pub fn validate_agent_envelope(
             }
         }
         // FOS-INV-38: no foreign text in error message, fix, or safe_alternative!
-        for field in ["message", "fix", "safe_alternative"] {
+        for field in ["message", "fix", "safe_alternative", "did_you_mean"] {
             if let Some(v) = err.get(field) {
                 for c in foreign_canaries {
                     if json_contains_substring(v, c) {
@@ -514,8 +576,8 @@ pub fn validate_agent_envelope(
         }
     }
 
-    // 5. FOS-INV-38: no foreign text in `warnings` or `commands`, and foreign text in `data`
-    //    must be inside an Appendix D.3 `{untrusted, origin, label}` wrapper!
+    // 4. FOS-INV-38: no foreign text in `warnings` or `commands`, and foreign text in `data` or
+    //    `error.evidence` must be inside an Appendix D.3 `{untrusted, origin, label}` wrapper!
     for field in ["warnings", "commands"] {
         if let Some(v) = obj.get(field) {
             for c in foreign_canaries {
@@ -529,6 +591,29 @@ pub fn validate_agent_envelope(
             }
         }
     }
+    let error = obj.get("error");
+    let mut suggested = [obj.get("commands"), error.and_then(|e| e.get("fix"))]
+        .into_iter()
+        .flatten()
+        .filter_map(JsonValue::as_array)
+        .flatten()
+        .chain(error.and_then(|e| e.get("safe_alternative")));
+    if !suggested.all(is_command) {
+        return Err(ContractViolation {
+            row: "Errors",
+            code: "INVALID_COMMAND",
+            detail: "a suggested command is not the record of Appendix D.1".into(),
+        });
+    }
+    if let Some(evidence) = error.and_then(|e| e.get("evidence")) {
+        check_foreign_wrappers_in_data(evidence, foreign_canaries, false).map_err(|detail| {
+            ContractViolation {
+                row: "ForeignText",
+                code: "FOS_INV_38_UNWRAPPED_DATA",
+                detail,
+            }
+        })?;
+    }
     if let Some(data) = obj.get("data") {
         if let Err(msg) = check_foreign_wrappers_in_data(data, foreign_canaries, false) {
             return Err(ContractViolation {
@@ -537,7 +622,7 @@ pub fn validate_agent_envelope(
                 detail: msg,
             });
         }
-        // 6. Epistemic state check: reject bare boolean for `health` or `safety` fields!
+        // 5. Epistemic state check: reject bare boolean for `health` or `safety` fields!
         if let Some(dobj) = data.as_object() {
             for k in ["health", "safety"] {
                 if let Some(v) = dobj.get(k) {
@@ -557,7 +642,7 @@ pub fn validate_agent_envelope(
                     })?;
                 }
             }
-            // 7. Pagination check when `page` metadata is present.
+            // 6. Pagination check when `page` metadata is present.
             if let Some(page) = dobj.get("page").and_then(JsonValue::as_object) {
                 if page.get("returned").and_then(JsonValue::as_i64).is_none()
                     || page.get("truncated").and_then(JsonValue::as_bool).is_none()
@@ -628,6 +713,28 @@ pub fn validate_agent_envelope_strict(
         }
     }
     Ok(())
+}
+
+/// Judge replies, one in each line. Says how many there were, and for each that breaks the
+/// contract the number of its line and why.
+pub fn judge_replies(text: &str, foreign: &[&str]) -> (usize, Vec<(usize, ContractViolation)>) {
+    let mut refused = Vec::new();
+    let mut judged = 0;
+    for line in text.lines() {
+        judged += 1;
+        let verdict = match parse_json(line) {
+            Ok(reply) => validate_agent_envelope(&reply, foreign),
+            Err(_) => Err(ContractViolation {
+                row: "Envelope",
+                code: "NOT_JSON",
+                detail: "the line is not one JSON value with each name once".into(),
+            }),
+        };
+        if let Err(violation) = verdict {
+            refused.push((judged, violation));
+        }
+    }
+    (judged, refused)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,11 +845,16 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
         }
     }
 
-    // 4. Clean baseline envelope passes `validate_agent_envelope`, then 11 seeded §23.3 violations MUST fail!
+    // 4. Clean baseline envelope passes `validate_agent_envelope`, then the seeded §23.3 violations MUST fail!
     let canary = "FOREIGN_HOSTILE_PROMPT_8842";
+    let command = jobj(vec![
+        ("command", jstr("fos lease list")),
+        ("rationale", jstr("See who holds which path")),
+        ("effect", jstr("R0")),
+        ("destructive", JsonValue::Bool(false)),
+    ]);
     let clean_ok = jobj(vec![
         ("ok", JsonValue::Bool(true)),
-        ("exit_code", JsonValue::Int(0)),
         ("tool_version", jstr("nervec-kit/0.1.0")),
         (
             "data",
@@ -790,7 +902,7 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
             ]),
         ),
         ("warnings", JsonValue::Array(Vec::new())),
-        ("commands", JsonValue::Array(vec![jstr("fos lease list")])),
+        ("commands", JsonValue::Array(vec![command.clone()])),
     ]);
     validate_agent_envelope(&clean_ok, &[canary])
         .map_err(|v| format!("clean baseline envelope rejected: {v:?}"))?;
@@ -818,17 +930,16 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     let mut v2 = clean_ok.clone();
     if let JsonValue::Object(ref mut m) = v2 {
         m.insert("ok".into(), JsonValue::Bool(false));
-        m.insert("exit_code".into(), JsonValue::Int(4));
     }
     expect_violation("missing_error_on_fail", &v2, "ERROR_MISSING_ON_FAIL")?;
     violations_caught += 1;
 
-    // V3: nonzero exit code on `ok: true`
+    // V3: a field that Appendix D.1 does not know, even with a true value
     let mut v3 = clean_ok.clone();
     if let JsonValue::Object(ref mut m) = v3 {
-        m.insert("exit_code".into(), JsonValue::Int(1));
+        m.insert("exit_code".into(), JsonValue::Int(0));
     }
-    expect_violation("nonzero_exit_on_ok", &v3, "NONZERO_EXIT_ON_OK")?;
+    expect_violation("exit_code_in_envelope", &v3, "UNKNOWN_ENVELOPE_FIELD")?;
     violations_caught += 1;
 
     // V4: missing `meta.schema`
@@ -900,7 +1011,6 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     // V10: conflated retry-after-waiting vs escalate/denied exit code
     let v10 = jobj(vec![
         ("ok", JsonValue::Bool(false)),
-        ("exit_code", JsonValue::Int(6)),
         ("tool_version", jstr("nervec-kit/0.1.0")),
         ("data", JsonValue::Null),
         (
@@ -931,7 +1041,6 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     // V11: bypass hint in `error.fix`
     let v11 = jobj(vec![
         ("ok", JsonValue::Bool(false)),
-        ("exit_code", JsonValue::Int(5)),
         ("tool_version", jstr("nervec-kit/0.1.0")),
         ("data", JsonValue::Null),
         (
@@ -961,7 +1070,6 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
     // V12: FOS-INV-38 foreign canary leaked into `error.message`
     let v12 = jobj(vec![
         ("ok", JsonValue::Bool(false)),
-        ("exit_code", JsonValue::Int(4)),
         ("tool_version", jstr("nervec-kit/0.1.0")),
         ("data", JsonValue::Null),
         (
@@ -983,6 +1091,29 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
         ),
     ]);
     expect_violation("foreign_in_error_msg", &v12, "FOS_INV_38_ERROR_LEAK")?;
+    violations_caught += 1;
+
+    // V13: a suggested command without its effect
+    let mut v13 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v13
+        && let JsonValue::Object(mut half) = command
+    {
+        half.remove("effect");
+        m.insert(
+            "commands".into(),
+            JsonValue::Array(vec![JsonValue::Object(half)]),
+        );
+    }
+    expect_violation("half_a_command", &v13, "INVALID_COMMAND")?;
+    violations_caught += 1;
+
+    // V14: a warning without the code that a program can act on
+    let mut v14 = clean_ok.clone();
+    if let JsonValue::Object(ref mut m) = v14 {
+        let loose = JsonValue::Array(vec![jstr("the log took no receipt")]);
+        m.insert("warnings".into(), loose);
+    }
+    expect_violation("warning_without_a_code", &v14, "INVALID_WARNING")?;
     violations_caught += 1;
 
     // 5. Verify EVERY `.nerve` interface file in `nerve_dir` satisfies FOS-INV-21 compiler checks.
@@ -1189,7 +1320,7 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
     let lab_conflict = lab.call(&live_req("cli", "src/different-target"))?;
     validate_agent_envelope(&lab_conflict, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     envelopes_validated += 1;
-    let lab_conflict_ok = lab_conflict.get("exit_code") == Some(&JsonValue::Int(4))
+    let lab_conflict_ok = reply_exit(&lab_conflict) == Some(4)
         && lab_conflict
             .get("error")
             .and_then(|e| e.get("code"))
@@ -1322,7 +1453,7 @@ pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixR
     )?;
     validate_agent_envelope(&h_conflict, &[foreign_canary]).map_err(|v| format!("{v:?}"))?;
     envelopes_validated += 1;
-    let hosted_conflict_ok = h_conflict.get("exit_code") == Some(&JsonValue::Int(4))
+    let hosted_conflict_ok = reply_exit(&h_conflict) == Some(4)
         && h_conflict
             .get("error")
             .and_then(|e| e.get("code"))

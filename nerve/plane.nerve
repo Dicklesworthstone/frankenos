@@ -1,0 +1,1077 @@
+interface fos.plane@1;
+
+// What the hosted plane serves besides fos.workspace@3 (fos-zckc7.6). hosted-plane is built
+// from the table that `nervec method-table` makes of both files, so it can serve nothing else.
+// A repeated call of a method with `idempotency key` may get the stored receipt. Its data then
+// also has `replayed`, `receipt`, `op_id`, `execution_count`, `effect_repeated` and
+// `request_compared`.
+
+/// `alias` is what the principal calls itself. The secret of the session is never in a reply.
+record SessionReport {
+  session_id: Name,
+  principal: PrincipalRef,
+  alias: Text,
+  zone_id: Name,
+  expires_ms: u64,
+  replayed: bool,
+  witness_seq: u64,
+}
+
+record SessionEndReceipt {
+  session_id: Name,
+  witness_seq: u64,
+}
+
+record ReplayedEvent {
+  seq: u64,
+  op_id: Name,
+  kind: Name,
+  record_hash: Hash,
+  protected_payload: WithheldPayload,
+}
+
+record WithheldPayload {
+  state: Name,
+  digest: Hash,
+}
+
+record SessionReplayReport {
+  principal: PrincipalRef,
+  event_count: u64,
+  events: [ReplayedEvent],
+  redacted: bool,
+}
+
+record RootReceipt {
+  root_name: Text,
+  domain: Text,
+  digest: Hash,
+  generation: u64,
+  witness_seq: u64,
+}
+
+record LeaseReceipt {
+  lease_id: LeaseId,
+  path: RelPath,
+  holder: PrincipalRef,
+  fence_token: u64,
+  expires_at_ms: u64,
+  advisory_only: bool,
+}
+
+record WorkspaceLeaseReceipt {
+  lease_id: LeaseId,
+  path: RelPath,
+  holder: PrincipalRef,
+  fence_token: u64,
+  expires_at_ms: u64,
+  advisory_only: bool,
+  atlas_cut_digest: Hash,
+  /// The caller had this lease already. Only `acquire` says so.
+  reentrant: Option<bool>,
+  /// Absent when nothing was written, because the lease was still good for long enough.
+  witness_seq: Option<u64>,
+}
+
+record LeaseReleaseReceipt {
+  lease_id: LeaseId,
+  path: RelPath,
+  released: bool,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record HeldLease {
+  lease_id: LeaseId,
+  path: Epistemic<Untrusted<Text>>,
+  holder: PrincipalRef,
+  reason: Epistemic<Untrusted<Text>>,
+  fence_token: u64,
+  acquired_seq: u64,
+  expires_at_ms: u64,
+}
+
+record LeaseListReport {
+  count: u64,
+  leases: [HeldLease],
+}
+
+record EpochReceipt {
+  previous_epoch: u64,
+  idempotency_epoch: u64,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record CompactionReceipt {
+  compacted_keys: u64,
+  compacted_through_seq: u64,
+  retained_unresolved: u64,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record MailReceipt {
+  message_id: Name,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  idempotency_key: Text,
+  body_digest: Hash,
+  acked: bool,
+  delivered_count: u64,
+  replayed: bool,
+}
+
+record AtlasRoot {
+  root_name: Text,
+  domain: Text,
+  owner: PrincipalRef,
+  digest: Hash,
+  generation: u64,
+}
+
+record AtlasLease {
+  lease_id: LeaseId,
+  path: Epistemic<Untrusted<Text>>,
+  holder: PrincipalRef,
+  fence_token: u64,
+  expires_at_ms: u64,
+  conflicts: u64,
+}
+
+record AtlasMail {
+  message_id: Name,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  subject: Epistemic<Untrusted<Text>>,
+  idempotency_key: Epistemic<Untrusted<Text>>,
+  body_digest: Hash,
+  acked: bool,
+  delivered_count: u64,
+}
+
+record AtlasOperation {
+  op_id: Name,
+  principal: PrincipalRef,
+  method: Name,
+  state: Name,
+  execution_count: u64,
+  intent_seq: u64,
+  commit_seq: Option<u64>,
+}
+
+record AtlasSession {
+  session_id: Name,
+  principal: PrincipalRef,
+  alias: Epistemic<Untrusted<Text>>,
+  posture: Name,
+  zone_id: Name,
+  event_seqs: [u64],
+}
+
+record AtlasReport {
+  applied_seq: u64,
+  witness_head_hash: Hash,
+  cut_digest: Hash,
+  sessions: [AtlasSession],
+  leases: [AtlasLease],
+  mail: [AtlasMail],
+  operations: [AtlasOperation],
+  depot_roots: [AtlasRoot],
+}
+
+record AtlasRebuildReport {
+  applied_seq: u64,
+  cut_digest: Hash,
+  matched_live_cut: bool,
+  isolated_only: bool,
+}
+
+/// An operation that the log does not have gets only the first four fields. `receipt` is what
+/// the log keeps of the change, with its wide integers in the form of a reply of `method`.
+record OperationReport {
+  op_id: Name,
+  status: Name,
+  execution_count: u64,
+  effect_repeated: bool,
+  principal: Option<PrincipalRef>,
+  method: Option<Name>,
+  intent_seq: Option<u64>,
+  commit_seq: Option<u64>,
+  receipt: Option<WitnessPayload>,
+}
+
+record ServiceRow {
+  name: Name,
+  state: Name,
+  alive: bool,
+  pid: Option<u32>,
+  region_id: u64,
+  generation: u32,
+  restarts: u32,
+  token_active: bool,
+}
+
+record ServiceListReport {
+  count: u64,
+  services: [ServiceRow],
+  revoked_total: u64,
+}
+
+record ServiceStatusReport {
+  name: Name,
+  state: Name,
+  alive: bool,
+  pid: Option<u32>,
+  region_id: u64,
+  generation: u32,
+  restarts: u32,
+  revoked_total: u64,
+}
+
+record ServiceTokenReport {
+  name: Name,
+  pid: Option<u32>,
+  token: Text,
+}
+
+record ServicePingReport {
+  name: Name,
+  pid: u32,
+  pong: bool,
+  region_id: u64,
+  generation: u32,
+  token_digest: Hash,
+}
+
+record ServiceAuthReport {
+  name: Name,
+  authorized: bool,
+  pid: Option<u32>,
+  region_id: u64,
+  generation: u32,
+}
+
+record ServiceStopReceipt {
+  name: Name,
+  action: Name,
+  reaped: bool,
+  old_pid: Option<u32>,
+  retired_region: u64,
+  /// The first reply names the token. The stored receipt only says that it was revoked.
+  retired_token: Option<Text>,
+  retired_token_revoked: Option<bool>,
+  state: Option<Name>,
+  witness_seq: Option<u64>,
+}
+
+record SettingChange {
+  from: Option<Scalar>,
+  to: Scalar,
+}
+
+record ChangedFile {
+  path: Epistemic<Untrusted<Text>>,
+  before: Option<Hash>,
+  after: Option<Hash>,
+}
+
+record OverriddenLease {
+  lease_id: LeaseId,
+  leased_path: RelPath,
+  holder: PrincipalRef,
+  fence_token: u64,
+}
+
+/// What the server worked out about a request. A promotion has the fields about files, a change of
+/// settings `changes`, a rollback also `authority_head`, and a stop of a service names its process.
+record EffectDetails {
+  agent: Option<PrincipalRef>,
+  force: Option<bool>,
+  files_changed: Option<u64>,
+  files_not_named: Option<u64>,
+  files: Option<[ChangedFile]>,
+  files_digest: Option<Hash>,
+  overridden_leases: Option<[OverriddenLease]>,
+  authority_head: Option<Hash>,
+  changes: Option<Map<SettingChange>>,
+  region_id: Option<u64>,
+  generation: Option<u32>,
+}
+
+record RequestedEffect {
+  method: Name,
+  target: Text,
+  details: EffectDetails,
+}
+
+/// The call that used an approval up, and what the log says about its effect.
+record ApprovalUse {
+  op_id: Name,
+  principal: PrincipalRef,
+  method: Name,
+  target: Text,
+  witness_seq: u64,
+  outcome: Name,
+}
+
+record ApprovalReport {
+  operation_id: Name,
+  proposer_id: PrincipalRef,
+  canonical_digest: Hash,
+  effect: RequestedEffect,
+  effect_identity: Name,
+  compensation_summary: Epistemic<Untrusted<Text>>,
+  admitted_count: u64,
+  ready_for_execution: bool,
+  consumed: bool,
+  spent: Option<ApprovalUse>,
+  expires_at_ms: u64,
+}
+
+record VaultReport {
+  unlocked: bool,
+  operator_id: PrincipalRef,
+  seal_status: Name,
+}
+
+record SecretReceipt {
+  secret_id: Name,
+  version: u64,
+  revoked: bool,
+}
+
+record SecretRow {
+  secret_id: Name,
+  version: u64,
+  revoked: bool,
+  fingerprint_prefix: Name,
+}
+
+record SecretListReport {
+  count: u64,
+  secrets: [SecretRow],
+}
+
+record SecretRefReceipt {
+  ref_id: Name,
+  secret_id: Name,
+  client_id: PrincipalRef,
+  allowed_destination: Name,
+  session_id: Name,
+  remaining_uses: u64,
+}
+
+record SettingRow {
+  key: Name,
+  kind: Name,
+  value: Scalar,
+  owner: PrincipalRef,
+  guarded: bool,
+  requires_restart: bool,
+  early_boot_shared: bool,
+}
+
+record TrialReport {
+  trial_id: Name,
+  trial_revision: u64,
+  lkg_revision: u64,
+  deadline_tick: u64,
+  outcome: Name,
+}
+
+record ConfigReport {
+  revision: u64,
+  authority_head: Hash,
+  views_digest: Hash,
+  history_len: u64,
+  spent_authority_units: u64,
+  active_trial: Option<TrialReport>,
+  entries: [SettingRow],
+  /// Settings whose values the log does not have, only their digests.
+  values_not_recorded: [Text],
+}
+
+record TrialReceipt {
+  trial_id: Name,
+  outcome: Name,
+  trial_revision: u64,
+  trial_head: Hash,
+  lkg_revision: u64,
+  lkg_head: Hash,
+  deadline_tick: u64,
+}
+
+record TrialOutcome {
+  outcome: Name,
+  revision: u64,
+  authority_head: Hash,
+  views_digest: Hash,
+  history_len: u64,
+}
+
+/// The type of a reply that never comes: the method exists to refuse, and says why.
+record Never {
+}
+
+record AuditRecordReceipt {
+  seq: u64,
+  principal: PrincipalRef,
+  delegated_from: Option<PrincipalRef>,
+  handle_id: Name,
+  kind: Name,
+  subtree: Text,
+  sink: Name,
+  leaf_digest: Hash,
+  merkle_root: Hash,
+}
+
+record AuditCoverage {
+  reads: bool,
+  network_sends: bool,
+  changes_past_this_server: bool,
+  changes_through_this_server_under: [Text],
+}
+
+record AuditGap {
+  principal: Option<PrincipalRef>,
+  subtree: Epistemic<Untrusted<Text>>,
+  why: Text,
+}
+
+record AuditCheckpointReport {
+  start_seq: u64,
+  end_seq: u64,
+  merkle_root: Hash,
+  checkpoint_digest: Hash,
+  scope_counts: Map<u64>,
+  retired_handles: [Name],
+  covers: AuditCoverage,
+  gaps: [AuditGap],
+}
+
+record CrashReport {
+  crash_id: Name,
+  component: Name,
+  kind: Name,
+  /// How the component ended: by a signal, or by itself with a code.
+  signal: Option<u32>,
+  exit_code: Option<u32>,
+  trap_or_signal: Text,
+  region_id: Option<u64>,
+  backtrace_state: Name,
+  nested_fault_metadata_only: bool,
+  record_digest: Hash,
+  viewer_clearance: Name,
+  witness_seq: Option<u64>,
+  /// Only for the clearance `private_secret`, after the vault was opened.
+  private_payload: Option<Text>,
+}
+
+record CrashHarvestReceipt {
+  crash_id: Name,
+  active_slot: Name,
+  harvested_count: u64,
+  external_egress_bytes: u64,
+}
+
+record CrashVaultReport {
+  vault_unlocked: bool,
+  external_egress_bytes: u64,
+}
+
+record GraphNodeReceipt {
+  id: Name,
+  scope: Name,
+  label: Text,
+  cut_generation: u64,
+}
+
+record GraphEdgeReceipt {
+  from: Name,
+  to: Name,
+  kind: Name,
+  scope: Name,
+  cut_generation: u64,
+}
+
+record EnrollmentReceipt {
+  enrollment_id: Name,
+  auth_epoch: u64,
+  witness_anchor: Hash,
+}
+
+record ApprovalRightReport {
+  key_id: Name,
+  approval_permitted: bool,
+  auth_epoch: u64,
+}
+
+record DelegationReceipt {
+  key_id: Name,
+  agent_principal: PrincipalRef,
+  auth_epoch: u64,
+  witness_anchor: Hash,
+}
+
+record KeyRevocationReceipt {
+  key_id: Name,
+  revoked: bool,
+  auth_epoch: u64,
+  stale_atlas_still_active: bool,
+  witness_anchor: Hash,
+}
+
+record KeySessionReport {
+  session_id: Name,
+  principal_id: PrincipalRef,
+  key_id: Name,
+  kind: Name,
+  delegator_chain: [PrincipalRef],
+  auth_epoch: u64,
+  witness_anchor: Hash,
+}
+
+record AnchorReceipt {
+  anchor_id: Name,
+  table: Name,
+  cut_seq: u64,
+  cut_hash: Hash,
+  result_hash: Hash,
+  anchor_digest: Hash,
+}
+
+record AnchorVerifyReport {
+  anchor_id: Name,
+  verified: bool,
+  cut_seq: u64,
+  cut_hash: Hash,
+  result_hash: Hash,
+}
+
+record ExposureReport {
+  total_grant: u64,
+  spent: u64,
+  carved_total: u64,
+  unsettled_exposure_total: u64,
+  cleanup_reserve: u64,
+  final_turn_reserve: u64,
+  available: u64,
+  conserved: bool,
+  live_capture_seq: u64,
+}
+
+record ExposureReserveReceipt {
+  res_id: Name,
+  max_exposure: u64,
+  unsettled_exposure_total: u64,
+  available: u64,
+  live_capture_seq: u64,
+}
+
+record ExposureCancelReceipt {
+  res_id: Name,
+  state: Name,
+  unsettled_exposure_total: u64,
+  available: u64,
+  live_capture_seq: u64,
+}
+
+service Session {
+  /// Introduce a session. Its secret stands beside the arguments, and the log keeps only a digest.
+  method register(alias: Option<Text>) -> SessionReport {
+    effect R1;
+    dry_run;
+    errors PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// End a session of the caller, or for a person at the operator's socket any session.
+  method end(name: Option<PrincipalRef>) -> SessionEndReceipt {
+    effect R1;
+    dry_run;
+    errors NotFound, PermissionDenied;
+    tier extended;
+  }
+
+  /// The caller's own events, without their contents. Those of anyone else are refused.
+  method replay(name: Option<PrincipalRef>) -> SessionReplayReport {
+    effect R0;
+    errors PermissionDenied;
+    tier extended;
+  }
+}
+
+service Depot {
+  /// Store a text and move a named root to it.
+  method publish(domain: Name = "hosted_mvp", root_name: Name, content: Text) -> RootReceipt {
+    effect R1;
+    idempotency key;
+    dry_run;
+    errors InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+}
+
+service Lease {
+  /// An advisory lease on a path, in the same table as `workspace.lease.acquire`.
+  method acquire(path: RelPath, ttl_ms: Option<u64>) -> LeaseReceipt {
+    effect R1;
+    idempotency key;
+    dry_run;
+    errors InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+}
+
+service WorkspaceLease {
+  /// Take or extend a lease on a path of the bound workspace.
+  method acquire(path: RelPath, reason: Text = "", ttl_ms: Option<u64>) -> WorkspaceLeaseReceipt {
+    effect R1;
+    dry_run;
+    errors InvalidArgument;
+    tier core;
+    wire "workspace.lease.acquire";
+  }
+
+  /// Extend a lease that the caller still holds. Refused after it has ended.
+  method renew(path: RelPath, reason: Text = "", ttl_ms: Option<u64>) -> WorkspaceLeaseReceipt {
+    effect R1;
+    dry_run;
+    errors InvalidArgument, PermissionDenied;
+    tier core;
+    wire "workspace.lease.renew";
+  }
+
+  /// Give back the lease on a path, so that others can change it.
+  method release(path: RelPath) -> LeaseReleaseReceipt {
+    effect R1;
+    dry_run;
+    errors InvalidArgument, PermissionDenied;
+    tier core;
+    wire "workspace.lease.release";
+  }
+
+  /// The live leases of the workspace, with holder, reason and end.
+  method list() -> LeaseListReport {
+    effect R0;
+    tier core;
+    wire "workspace.lease.list";
+  }
+}
+
+service WorkspaceKeys {
+  /// End the epoch of the idempotency keys in use. Keys of an earlier epoch are refused from then on.
+  method advance_epoch(epoch: u64, approval_op_id: Option<Name>) -> EpochReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors InvalidArgument, StaleFence;
+    tier extended;
+    wire "workspace.epoch.advance";
+  }
+
+  /// Forget the keys of finished edits up to a record. Unresolved ones stay.
+  method compact(compact_through_seq: u64, approval_op_id: Option<Name>) -> CompactionReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors InvalidArgument;
+    tier extended;
+    wire "workspace.idem.compact";
+  }
+}
+
+service Mail {
+  /// Send a message to another principal. The same key and the same message arrive once.
+  method send(
+    recipient: PrincipalRef,
+    idempotency_key: Text,
+    subject: Text = "",
+    body: Text = ""
+  ) -> MailReceipt {
+    effect R2;
+    requires recipient: session(send);
+    idempotency key;
+    dry_run;
+    errors InvalidArgument, IdempotencyConflict;
+    tier core;
+  }
+}
+
+service Atlas {
+  /// The whole view that is derived from the log.
+  method query() -> AtlasReport {
+    effect R0;
+    tier extended;
+  }
+
+  /// Build the view again from the first record and compare it with the one in use.
+  method rebuild() -> AtlasRebuildReport {
+    effect R1;
+    dry_run;
+    tier extended;
+  }
+}
+
+service Op {
+  /// What the log says about an operation. Ask after a lost reply, before sending anything again.
+  method reconcile(op_id: Name) -> OperationReport {
+    effect R0;
+    errors InvalidArgument;
+    tier core;
+  }
+}
+
+service Service {
+  /// The supervised services and the state of each.
+  method list() -> ServiceListReport {
+    effect R0;
+    tier extended;
+  }
+
+  /// One supervised service: its process, generation and restarts.
+  method status(name: Name) -> ServiceStatusReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
+    tier extended;
+  }
+
+  /// The token that the running process accepts. Whoever has it speaks for the service.
+  method token(name: Name, approval_op_id: Option<Name>) -> ServiceTokenReport {
+    effect R1;
+    requires approval_op_id: approval(others);
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// Stop a service and revoke its token.
+  method stop(name: Name, approval_op_id: Option<Name>) -> ServiceStopReceipt {
+    effect R2;
+    requires approval_op_id: approval(others);
+    idempotency key;
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Ask the running process of a service for an answer.
+  method ping(name: Name) -> ServicePingReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
+    tier extended;
+  }
+
+  /// Whether a token is the live one of a service.
+  method check_auth(name: Name, token: SecretText) -> ServiceAuthReport {
+    effect R0;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+    wire "service.check-auth";
+  }
+}
+
+service Approval {
+  /// A request that waits for a person, and what the server says it would do.
+  method status(operation_id: Name) -> ApprovalReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
+    tier core;
+  }
+}
+
+service Secret {
+  /// Open the vault for this server until it stops.
+  method unlock(passphrase: SecretText, approval_op_id: Option<Name>) -> VaultReport {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// Put a new secret into the open vault. No method gives its value back.
+  method add(secret_id: Name, value: SecretText, approval_op_id: Option<Name>) -> SecretReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// Names, versions and the first digits of fingerprints. Never a value.
+  method list() -> SecretListReport {
+    effect R0;
+    errors PermissionDenied;
+    tier extended;
+  }
+
+  /// Let one client use a secret at one destination, without seeing it.
+  method issue_ref(
+    ref_id: Name,
+    client_id: PrincipalRef,
+    secret_id: Name,
+    allowed_destination: Name,
+    adapter: Name = "https",
+    ops: Option<[Name]>,
+    remaining_uses: Option<u64>,
+    approval_op_id: Option<Name>
+  ) -> SecretRefReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+    wire "secret.issue-ref";
+  }
+
+  /// Always refused: a secret never leaves the vault. It is here so that asking gets the reason.
+  method export_raw(secret_id: Option<Name>) -> Never {
+    effect R3;
+    requires secret_id: approval(never);
+    dry_run;
+    errors PermissionDenied;
+    tier extended;
+    wire "secret.export-raw";
+  }
+}
+
+service Config {
+  /// The settings in effect, or one of them, with the revision they come from.
+  method get(key: Option<Name>) -> ConfigReport {
+    effect R0;
+    errors NotFound;
+    tier extended;
+  }
+
+  /// Use changes until the deadline. Without a good report about health the old settings come back.
+  method trial_start(
+    trial_id: Name,
+    expected_head: Hash,
+    changes: Map<Scalar>,
+    coerce_strings: bool = false,
+    deadline_tick: u64 = 100,
+    approval_op_id: Option<Name>
+  ) -> TrialReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors PermissionDenied, InvalidArgument, IdempotencyConflict;
+    tier extended;
+    wire "config.trial.start";
+  }
+
+  /// Decide a trial: keep the changes after a good report about health, undo them at the deadline without one.
+  method trial_eval(now_tick: u64, health_credited: bool = false, approval_op_id: Option<Name>) -> TrialOutcome {
+    effect R2;
+    requires approval_op_id: approval(others);
+    dry_run;
+    errors NotFound, InvalidArgument;
+    tier extended;
+    wire "config.trial.eval";
+  }
+
+  /// Always refused: the files under /etc are made from the settings and never read back.
+  method import_view(view: Option<Name>, contents: Option<Text>) -> Never {
+    effect R2;
+    requires view: approval(never);
+    dry_run;
+    errors PermissionDenied;
+    tier extended;
+    wire "config.import-view";
+  }
+}
+
+service Audit {
+  /// Report an event of the caller's own handles that the server could not see.
+  method record(
+    delegated_from: Option<PrincipalRef>,
+    handle_id: Name,
+    subtree: Text,
+    kind: Name,
+    sink: Option<Name>
+  ) -> AuditRecordReceipt {
+    effect R1;
+    dry_run;
+    errors PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// What the log accounts for: events for each scope, retired handles, and the gaps.
+  method checkpoint() -> AuditCheckpointReport {
+    effect R0;
+    tier extended;
+  }
+}
+
+service Crash {
+  /// One crash. Fields above the clearance are withheld.
+  method view(crash_id: Name, clearance: Name = "public", approval_op_id: Option<Name>) -> CrashReport {
+    effect R0;
+    requires approval_op_id: approval(others);
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// Take a sealed crash record out of the slot that did not start.
+  method harvest(active_slot: Name, replay_last: bool = false) -> CrashHarvestReceipt {
+    effect R1;
+    dry_run;
+    errors NotFound, InvalidArgument;
+    tier extended;
+  }
+
+  /// Open the vault of the crash records, or close it with `lock`.
+  method unlock_vault(vault_key: Option<SecretText>, lock: bool = false, approval_op_id: Option<Name>) -> CrashVaultReport {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors PermissionDenied, InvalidArgument;
+    tier extended;
+    wire "crash.unlock-vault";
+  }
+
+  /// One crash that was harvested after a restart, with its sealed core if the key opens it.
+  method open_harvest(crash_id: Name, clearance: Name = "public", key: Option<SecretText>, approval_op_id: Option<Name>) -> CrashReport {
+    effect R1;
+    requires approval_op_id: approval(others);
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+    wire "crash.open-harvest";
+  }
+}
+
+service Graph {
+  /// Add a node to the knowledge graph, in the scope whose readers may see it.
+  method add_node(id: Name, kind: Option<Name>, scope: Name, label: Text = "") -> GraphNodeReceipt {
+    effect R1;
+    dry_run;
+    errors InvalidArgument;
+    tier extended;
+    wire "graph.add-node";
+  }
+
+  /// Connect two nodes of the knowledge graph.
+  method add_edge(from: Name, to: Name, kind: Name, scope: Name) -> GraphEdgeReceipt {
+    effect R1;
+    dry_run;
+    errors NotFound, InvalidArgument;
+    tier extended;
+    wire "graph.add-edge";
+  }
+}
+
+service Identity {
+  /// The first authority of a host: three different keys, once. `control.admin` (plan 22.5).
+  method enroll(
+    enrollment_id: Name,
+    login_key_id: Name,
+    login_fp: Name,
+    approval_key_id: Name,
+    approval_fp: Name,
+    recovery_key_id: Name,
+    recovery_fp: Name,
+    host_id: Option<Name>,
+    host_challenge: Option<Name>,
+    measured_image_digest: Option<Hash>,
+    approval_op_id: Option<Name>
+  ) -> EnrollmentReceipt {
+    effect R3;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors PermissionDenied, InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Always refused: nobody logs in with a password. It is here so that asking gets the reason.
+  method password_login(username: Option<Name>, password: Option<SecretText>) -> Never {
+    effect R1;
+    dry_run;
+    errors PermissionDenied;
+    tier extended;
+    wire "identity.password-login";
+  }
+
+  /// Whether this key may approve requests. Only the approval key of a person may. This gives no right to any key.
+  method may_approve(key_id: Name) -> ApprovalRightReport {
+    effect R0;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+    wire "identity.may-approve";
+  }
+
+  /// Give an agent a key of its own that depends on a person's key.
+  method delegate(
+    delegator_key_id: Name,
+    new_key_id: Name,
+    agent_principal: PrincipalRef,
+    pubkey_fp: Name,
+    approval_op_id: Option<Name>
+  ) -> DelegationReceipt {
+    effect R2;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// End a key and all that depend on it. `control.admin` (plan 22.5).
+  method revoke(key_id: Name, approval_op_id: Option<Name>) -> KeyRevocationReceipt {
+    effect R3;
+    requires approval_op_id: approval(always);
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+
+  /// Start a session for an enrolled key, from the network (`remote`) or at the machine (`local-console`).
+  method auth(key_id: Name, transport: Name = "remote", epoch: Option<u64>) -> KeySessionReport {
+    effect R1;
+    dry_run;
+    errors NotFound, PermissionDenied, InvalidArgument;
+    tier extended;
+  }
+}
+
+service Anchor {
+  /// Remember the state of a table at a record, for a later comparison.
+  method capture(anchor_id: Name, table: Name = "atlas", cut_seq: Option<u64>) -> AnchorReceipt {
+    effect R1;
+    dry_run;
+    errors InvalidArgument;
+    tier extended;
+  }
+
+  /// Compare an anchor with the log as it is now. `Unknown` if the log no longer reaches back that far.
+  method verify(anchor_id: Name) -> AnchorVerifyReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
+    tier extended;
+  }
+}
+
+service Exposure {
+  /// The budget for outside effects: granted, reserved, spent and not settled.
+  method status() -> ExposureReport {
+    effect R0;
+    tier extended;
+  }
+
+  /// Set aside the most that an external call may cost, before it is made.
+  method reserve(res_id: Name, max_exposure: u64) -> ExposureReserveReceipt {
+    effect R1;
+    dry_run;
+    errors BudgetExhausted, InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Cancel a reservation. What it may already have cost stays counted until it is reconciled.
+  method cancel(res_id: Name) -> ExposureCancelReceipt {
+    effect R1;
+    dry_run;
+    errors NotFound, InvalidArgument;
+    tier extended;
+  }
+}

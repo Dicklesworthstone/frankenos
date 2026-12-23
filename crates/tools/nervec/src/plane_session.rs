@@ -1,0 +1,200 @@
+//! The secret by which a hosted plane knows a caller (`fos-9is0m.1`).
+//!
+//! The client makes the secret and introduces it with `session.register`. Each `fos`
+//! command is a process of its own, so the secret stays in a file that only this user
+//! can read, one for each socket and principal. `nervec` and `fos-sh` both use this
+//! file. It knows nothing about the wire: the caller sends, and `after` says what the
+//! code of a refusal means for the session.
+
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+/// Beside `nerve.sock`. People approve there what others ask for.
+pub const OPERATOR_SOCK: &str = "oper.sock";
+const SECRET: &str = "fos-session-";
+const DIGITS: usize = 64;
+
+/// What to do after a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The reply is the answer.
+    Answer,
+    /// Introduce `secret` with `session.register` and send the request again. The
+    /// plane did not look at it.
+    Introduce,
+}
+
+/// One caller at one socket.
+#[derive(Clone)]
+pub struct PlaneSession {
+    /// Nowhere for a person who approves something. That secret ends with the process.
+    file: Option<PathBuf>,
+    secret: Option<String>,
+    tries: u8,
+}
+
+impl PlaneSession {
+    /// With the secret of an earlier command, if there is one. Another kind of server
+    /// at this socket never asks for one, so nothing is made before the plane asks.
+    pub fn of(socket: &Path, principal: &str) -> io::Result<Self> {
+        Self::kept_in(store(), socket, principal)
+    }
+
+    /// The same with the secrets in this directory.
+    pub fn kept_in(store: Option<PathBuf>, socket: &Path, principal: &str) -> io::Result<Self> {
+        if socket.file_name().is_some_and(|name| name == OPERATOR_SOCK) {
+            return Err(io::Error::other(
+                "a person approves with `fos approval vote` at a terminal",
+            ));
+        }
+        let file = match store {
+            Some(store) => {
+                let socket = fs::canonicalize(socket)?;
+                let socket = file_name(&socket.to_string_lossy());
+                Some(store.join(socket).join(file_name(principal)))
+            }
+            None => None,
+        };
+        let secret = match &file {
+            Some(file) => read(file)?,
+            None => None,
+        };
+        Ok(Self {
+            file,
+            secret,
+            tries: 0,
+        })
+    }
+
+    /// A caller whose secret is written nowhere.
+    pub fn unsaved() -> io::Result<Self> {
+        Ok(Self {
+            file: None,
+            secret: Some(new_secret()?),
+            tries: 0,
+        })
+    }
+
+    pub fn secret(&self) -> Option<&str> {
+        self.secret.as_deref()
+    }
+
+    /// What the code of a refusal, or no refusal, means.
+    pub fn after(&mut self, code: Option<&str>) -> io::Result<Next> {
+        let used_up = match code {
+            Some("SESSION_REQUIRED" | "SESSION_UNKNOWN") => false,
+            Some("SESSION_EXPIRED" | "SESSION_ENDED") => true,
+            _ => return Ok(Next::Answer),
+        };
+        if self.tries == 2 || (used_up && self.file.is_none() && self.secret.is_some()) {
+            return Ok(Next::Answer);
+        }
+        self.tries += 1;
+        match &self.file {
+            Some(file) => {
+                let old = self.secret.as_deref().filter(|_| used_up);
+                self.secret = Some(keep(file, old)?);
+            }
+            None if self.secret.is_some() => {}
+            None => {
+                return Err(io::Error::other(
+                    "there is no place to keep the secret of this session. Set `FOS_SESSION_DIR` or `HOME`",
+                ));
+            }
+        }
+        Ok(Next::Introduce)
+    }
+}
+
+/// Without the secret.
+impl fmt::Debug for PlaneSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let known = self.secret.is_some();
+        write!(
+            f,
+            "PlaneSession {{ file: {:?}, known: {known} }}",
+            self.file
+        )
+    }
+}
+
+fn new_secret() -> io::Result<String> {
+    let mut random = [0_u8; DIGITS / 2];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let digits: Vec<String> = random.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{SECRET}{}", digits.concat()))
+}
+
+/// For the names of operations. A process id comes back, in a container each time, and
+/// the plane would take the new operation for the old one (`fos-zckc7.18`).
+pub fn unique() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
+fn store() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).filter(|dir| !dir.is_empty());
+    if let Some(dir) = var("FOS_SESSION_DIR") {
+        return Some(dir.into());
+    }
+    let state = var("XDG_STATE_HOME").map(PathBuf::from);
+    let state = state.or_else(|| Some(PathBuf::from(var("HOME")?).join(".local/state")));
+    Some(state?.join("frankenos/sessions"))
+}
+
+/// One name for each text, also where `A` and `a` are the same file.
+fn file_name(text: &str) -> String {
+    let mut name = String::new();
+    for (at, b) in text.bytes().enumerate() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => name.push(b.into()),
+            b'.' if at > 0 => name.push('.'),
+            _ => name.push_str(&format!("%{b:02x}")),
+        }
+    }
+    name
+}
+
+/// The secret in a file. A file that holds something else is as good as none.
+fn read(file: &Path) -> io::Result<Option<String>> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let secret = text.trim_end();
+    let digits = secret.strip_prefix(SECRET).unwrap_or("");
+    let whole = digits.len() == DIGITS && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    Ok(whole.then(|| secret.to_owned()))
+}
+
+/// The secret in this file, or a new one if there is none or only this `old` one.
+/// Commands that run at the same time get the same.
+fn keep(file: &Path, old: Option<&str>) -> io::Result<String> {
+    let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let private = |name: &str| {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        options.mode(0o600);
+        options.open(dir.join(name))
+    };
+    // A principal has no name that starts so, because its dot would be written `%2e`.
+    let lock = private(".lock")?;
+    lock.lock()?;
+    if let Some(secret) = read(file)?.filter(|secret| Some(&**secret) != old) {
+        return Ok(secret);
+    }
+    let secret = new_secret()?;
+    let mut new = private(".new")?;
+    new.set_len(0)?;
+    writeln!(new, "{secret}")?;
+    // Without its secret, a name stays taken until the session ends.
+    new.sync_all()?;
+    fs::rename(dir.join(".new"), file)?;
+    Ok(secret)
+}

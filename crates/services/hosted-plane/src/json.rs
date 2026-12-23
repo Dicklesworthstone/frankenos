@@ -11,9 +11,18 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// Only a number that is too large for `Int`, so that a number has one form.
+    /// `JsonValue::from` makes it.
+    Wide(u64),
     Str(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl From<u64> for JsonValue {
+    fn from(n: u64) -> Self {
+        i64::try_from(n).map_or(Self::Wide(n), Self::Int)
+    }
 }
 
 impl JsonValue {
@@ -52,7 +61,8 @@ impl JsonValue {
 
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Int(n) if *n >= 0 => Some(*n as u64),
+            Self::Int(n) => u64::try_from(*n).ok(),
+            Self::Wide(n) => Some(*n),
             _ => None,
         }
     }
@@ -109,6 +119,10 @@ impl JsonValue {
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
             Self::Int(n) => {
+                #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
+                let _ = write!(out, "{n}");
+            }
+            Self::Wide(n) => {
                 #[expect(clippy::let_underscore_must_use, reason = "a String takes every text")]
                 let _ = write!(out, "{n}");
             }
@@ -253,10 +267,10 @@ impl<'a> Parser<'a> {
         if s == "-0" {
             return Err(format!("negative zero forbidden at {start}"));
         }
-        let n = s
-            .parse::<i64>()
-            .map_err(|e| format!("integer overflow at {start}: {e}"))?;
-        Ok(JsonValue::Int(n))
+        let small = s.parse().map(JsonValue::Int);
+        small
+            .or_else(|_| s.parse::<u64>().map(JsonValue::from))
+            .map_err(|e| format!("integer overflow at {start}: {e}"))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -419,5 +433,15 @@ mod tests {
         assert!(parse_json("-0").is_err());
         assert_eq!(parse_json("0").unwrap(), JsonValue::Int(0));
         assert_eq!(parse_json("-42").unwrap(), JsonValue::Int(-42));
+        for n in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let read = parse_json(&n.to_string()).unwrap();
+            assert_eq!(read, JsonValue::from(n));
+            assert_eq!(read.as_u64(), Some(n));
+            assert_eq!(read.to_canonical_string(), n.to_string());
+        }
+        assert_eq!(parse_json("-1").unwrap().as_u64(), None);
+        for too_far in ["18446744073709551616", "-9223372036854775809"] {
+            assert!(parse_json(too_far).is_err(), "{too_far}");
+        }
     }
 }

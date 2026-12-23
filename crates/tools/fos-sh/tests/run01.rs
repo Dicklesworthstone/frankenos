@@ -468,6 +468,14 @@ fn run01_nerve_completion_quotes_whitespace_and_blocks_substitutions() {
     assert!(stored_pos.contains("fos crash seal-core cr-1 [REDACTED]"));
     assert!(stored_pos.contains("PASSPHRASE=[REDACTED]"));
     assert!(stored_pos.contains("--passphrase [REDACTED]"));
+    // A secret that comes through a pipe (fos-zckc7.21).
+    let mut piped = LineEditor::new(
+        "echo pw_piped more | fos secret unlock; printf '%s' v_piped | cat | fos secret rotate db --expected-version 3; echo t_piped | fos service check-auth web; echo shown | wc -c; echo also || fos secret unlock",
+    );
+    assert_eq!(
+        piped.commit_history(&[]),
+        "echo [REDACTED] | fos secret unlock; printf [REDACTED] | cat | fos secret rotate db --expected-version 3; echo [REDACTED] | fos service check-auth web; echo shown | wc -c; echo also || fos secret unlock"
+    );
     assert!(verify_completion_no_substitution(r#"FOO="$(echo PWNED)" echo ok"#).is_err());
     assert!(verify_completion_no_substitution(r#"echo ok > "$(echo PWNED)""#).is_err());
 }
@@ -646,7 +654,7 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
                   OLD=$(fos service token example)\n\
                   echo OLD_TOKEN=$OLD\n\
                   fos service restart example\n\
-                  fos service check-auth example $OLD || echo DEAD_AUTH_CONFIRMED\n\
+                  echo $OLD | fos service check-auth example || echo DEAD_AUTH_CONFIRMED\n\
                   fos zone create dev --image debian:stable\n\
                   fos zone create rozone --image alpine:3.20 --ro\n\
                   fos zone exec dev -- sh -c 'echo zone_hello > /home/agent/in_zone.txt'\n\
@@ -692,8 +700,7 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
         "fos service restart output mismatch: {stdout1}"
     );
     assert!(
-        stdout1.contains("REVOKED_AUTHORITY example svc:example:r3:g1:live")
-            && stdout1.contains("DEAD_AUTH_CONFIRMED"),
+        stdout1.contains("REVOKED_AUTHORITY example\n") && stdout1.contains("DEAD_AUTH_CONFIRMED"),
         "old service authority must be dead immediately: {stdout1}"
     );
     assert!(
@@ -789,16 +796,16 @@ fn verify_interactive_repl_ext4_and_service_demo(fos_sh_bin: &str) {
                   [ -f /home/agent/test.txt ] && echo FILE_SURVIVED_REBOOT\n\
                   fos zone exec dev -- /bin/busybox cat /home/agent/in_zone.txt\n\
                   ZTOK=$(fos zone token dev)\n\
-                  fos zone check-auth dev $ZTOK && echo ZONE_AUTH_LIVE\n\
+                  echo $ZTOK | fos zone check-auth dev && echo ZONE_AUTH_LIVE\n\
                   fos zone destroy dev\n\
-                  fos zone check-auth dev $ZTOK || echo ZONE_AUTH_DEAD\n\
+                  echo $ZTOK | fos zone check-auth dev || echo ZONE_AUTH_DEAD\n\
                   fos zone exec dev -- /bin/busybox ls /home/agent || echo CLOSED_ZONE_EXEC_REFUSED\n\
-                  fos service check-auth example svc:example:r3:g1:live || echo GEN1_STILL_DEAD\n\
-                  fos service check-auth example svc:example:r4:g2:live && echo GEN2_LIVE\n\
+                  echo svc:example:r3:g1:live | fos service check-auth example || echo GEN1_STILL_DEAD\n\
+                  echo svc:example:r4:g2:live | fos service check-auth example && echo GEN2_LIVE\n\
                   fos service fault example\n\
-                  fos service check-auth example svc:example:r4:g2:live || echo GEN2_DEAD_AFTER_FAULT\n\
+                  echo svc:example:r4:g2:live | fos service check-auth example || echo GEN2_DEAD_AFTER_FAULT\n\
                   fos service restart example\n\
-                  fos service check-auth example svc:example:r5:g3:live && echo GEN3_RECOVERED\n\
+                  echo svc:example:r5:g3:live | fos service check-auth example && echo GEN3_RECOVERED\n\
                   cp /home/agent/test.txt /home/agent/copy.txt\n\
                   mv /home/agent/copy.txt /etc/copied.txt\n\
                   head -n 1 /etc/copied.txt\n\

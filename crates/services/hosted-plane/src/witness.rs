@@ -1227,6 +1227,42 @@ fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
     }
 }
 
+/// Where the first record of an operation keeps the digest of its request. A few
+/// logs have a `request_digest` that was made in another way (`3bde97ac`).
+const REQUEST_DIGEST: &str = "request_digest_v1";
+/// Some requests consist of operations with names of their own. The first one says
+/// which request it belongs to (`fos-3uuir`).
+const REQUEST: &str = "of_request";
+/// The event that keeps the answer to a request whose own records do not have it
+/// (`fos-3uuir`).
+pub(crate) const REQUEST_DONE: &str = "request.done";
+
+/// A request that is being served, and the digest of all that it asks for.
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
+    pub(crate) op_id: String,
+    pub(crate) principal: String,
+    pub(crate) method: String,
+    pub(crate) digest: String,
+}
+
+/// The request that this record names, if it is the first of one.
+pub(crate) fn request_in(rec: &WitnessRecord) -> Option<Request> {
+    let request = rec.payload.get(REQUEST)?;
+    let text = |key| request.get(key)?.as_str().map(str::to_owned);
+    Some(Request {
+        op_id: text("op_id")?,
+        principal: text("principal")?,
+        method: text("method")?,
+        digest: text("digest")?,
+    })
+}
+
+pub(crate) fn is_request_done(kind: WitnessKind, payload: &JsonValue) -> bool {
+    let event = payload.get("event").and_then(JsonValue::as_str);
+    kind == WitnessKind::SessionEvent && event == Some(REQUEST_DONE)
+}
+
 fn is_operation(kind: WitnessKind) -> bool {
     matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
 }
@@ -1236,6 +1272,16 @@ fn operations_of(records: &[WitnessRecord]) -> BTreeMap<String, usize> {
     for (place, rec) in records.iter().enumerate() {
         if is_operation(rec.kind) {
             places.entry(rec.op_id.clone()).or_insert(place);
+        }
+    }
+    places
+}
+
+fn requests_of(records: &[WitnessRecord]) -> BTreeMap<String, usize> {
+    let mut places = BTreeMap::new();
+    for (place, rec) in records.iter().enumerate() {
+        if let Some(request) = request_in(rec) {
+            places.entry(request.op_id).or_insert(place);
         }
     }
     places
@@ -1378,6 +1424,9 @@ pub struct HostedWitness {
     records: Vec<WitnessRecord>,
     // Where in `records` each operation begins.
     operations: BTreeMap<String, usize>,
+    // And each request whose operations have names of their own.
+    requests: BTreeMap<String, usize>,
+    serving: Option<Request>,
     // Bytes that `records` occupy in the log.
     log_bytes: u64,
     // Why the end of the log is not certain. Until it is, no record is added.
@@ -1451,6 +1500,8 @@ impl HostedWitness {
                 head_seq,
                 head_hash,
                 operations: operations_of(&records),
+                requests: requests_of(&records),
+                serving: None,
                 records,
                 log_bytes: whole.len() as u64,
                 unsettled: Some("not settled yet".into()),
@@ -1635,6 +1686,8 @@ impl HostedWitness {
             head_seq,
             head_hash,
             operations: operations_of(&records),
+            requests: requests_of(&records),
+            serving: None,
             records,
             log_bytes,
             unsettled: None,
@@ -1825,7 +1878,10 @@ impl HostedWitness {
     ) -> bool {
         let method = payload.get("method").and_then(JsonValue::as_str);
         let method = method.unwrap_or("unnamed").to_owned();
+        // A refusal does nothing, so the request can still begin.
+        let serving = self.serving.take();
         let taken = self.append(op_id, principal, WitnessKind::OpCommit, payload);
+        self.serving = serving;
         if taken.is_err() {
             *self.lost.entry(method).or_default() += 1;
         }
@@ -1853,7 +1909,10 @@ impl HostedWitness {
             ("lost_refusals", JsonValue::Object(counts.collect())),
         ]);
         let op_id = format!("op-log-gap-{}", self.head_seq.saturating_add(1));
+        // This belongs to the server, and not to the request that comes next.
+        let serving = self.serving.take();
         let admitted = self.append(&op_id, "hosted-plane", WitnessKind::OpCommit, payload);
+        self.serving = serving;
         admitted.map(drop).map_err(|e| {
             self.lost = lost;
             PlaneError::ChangesRefused(format!(
@@ -1973,6 +2032,61 @@ impl HostedWitness {
         Ok(records)
     }
 
+    /// Until this gets `None`, the first operation that begins says which request it
+    /// belongs to (`fos-zckc7.18`, `fos-3uuir`).
+    pub(crate) fn serve(&mut self, request: Option<Request>) {
+        self.serving = request;
+    }
+
+    /// The digest of the request with this name. Older logs have none.
+    pub(crate) fn request_of(&self, op_id: &str) -> Option<String> {
+        if let Some((request, _)) = self.begun(op_id) {
+            return Some(request.digest);
+        }
+        let first = &self.records[*self.operations.get(op_id)?];
+        let digest = first.payload.get(REQUEST_DIGEST)?.as_str()?;
+        Some(digest.to_owned())
+    }
+
+    /// The names of the requests whose operations have names of their own.
+    pub(crate) fn requests(&self) -> impl Iterator<Item = &String> {
+        self.requests.keys()
+    }
+
+    /// A request whose operations have names of their own, and where it begins.
+    pub(crate) fn begun(&self, op_id: &str) -> Option<(Request, u64)> {
+        let first = &self.records[*self.requests.get(op_id)?];
+        Some((request_in(first)?, first.seq))
+    }
+
+    fn with_request(&self, op_id: &str, kind: WitnessKind, mut payload: JsonValue) -> JsonValue {
+        // The end of an operation from before belongs to another request.
+        let begins = is_operation(kind) && !self.operations.contains_key(op_id);
+        let done = is_request_done(kind, &payload);
+        let serving = self.serving.as_ref().filter(|_| begins || done);
+        let new = |request: &&Request| {
+            let known = [&self.operations, &self.requests];
+            known.iter().all(|map| !map.contains_key(&request.op_id))
+        };
+        if let Some(request) = serving.filter(new)
+            && let JsonValue::Object(fields) = &mut payload
+        {
+            let digest = JsonValue::str_val(&request.digest);
+            if begins && request.op_id == op_id {
+                fields.insert(REQUEST_DIGEST.into(), digest);
+            } else {
+                let named = vec![
+                    ("op_id", JsonValue::str_val(&request.op_id)),
+                    ("principal", JsonValue::str_val(&request.principal)),
+                    ("method", JsonValue::str_val(&request.method)),
+                    ("digest", digest),
+                ];
+                fields.insert(REQUEST.into(), JsonValue::obj(named));
+            }
+        }
+        payload
+    }
+
     pub fn append(
         &mut self,
         op_id: &str,
@@ -1980,6 +2094,7 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: JsonValue,
     ) -> Result<WitnessRecord, PlaneError> {
+        let payload = self.with_request(op_id, kind, payload);
         if self.mmr_enabled {
             return self
                 .append_sync_with_mmr(op_id, principal, kind, payload)
@@ -2041,12 +2156,19 @@ impl HostedWitness {
         self.head_seq = seq;
         self.head_hash = rec.record_hash.clone();
         self.log_bytes += line.len() as u64;
-        if is_operation(kind) {
-            let place = self.records.len();
+        self.keep(rec.clone());
+        Ok(rec)
+    }
+
+    fn keep(&mut self, rec: WitnessRecord) {
+        let place = self.records.len();
+        if is_operation(rec.kind) {
             self.operations.entry(rec.op_id.clone()).or_insert(place);
         }
-        self.records.push(rec.clone());
-        Ok(rec)
+        if let Some(request) = request_in(&rec) {
+            self.requests.entry(request.op_id).or_insert(place);
+        }
+        self.records.push(rec);
     }
 
     /// An operation has one principal and one method. A log that says otherwise
@@ -2059,18 +2181,26 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: &JsonValue,
     ) -> Result<(), PlaneError> {
-        let first = self.operations.get(op_id).map(|at| &self.records[*at]);
-        match first.filter(|_| is_operation(kind)) {
-            Some(first)
-                if first.principal != principal
-                    || first.payload.get("method") != payload.get("method") =>
-            {
-                Err(PlaneError::OperationTaken(format!(
-                    "op_id `{op_id}` already bound to a different principal or method"
-                )))
-            }
-            _ => Ok(()),
+        if !is_operation(kind) && !is_request_done(kind, payload) {
+            return Ok(());
         }
+        let method = payload.get("method").and_then(JsonValue::as_str);
+        let first = self.operations.get(op_id).map(|at| &self.records[*at]);
+        let other = first.is_some_and(|first| {
+            let known = first.payload.get("method").and_then(JsonValue::as_str);
+            first.principal != principal || known != method
+        });
+        // The name of a request is taken as well, once one of its operations began.
+        let request = self.begun(op_id);
+        let another = request.is_some_and(|(request, _)| {
+            request.principal != principal || Some(request.method.as_str()) != method
+        });
+        if other || another {
+            return Err(PlaneError::OperationTaken(format!(
+                "op_id `{op_id}` already bound to a different principal or method"
+            )));
+        }
+        Ok(())
     }
 
     /// Append one Sync record with `STA.01` G1 BLAKE3 MMR two-barrier durability:
@@ -2225,7 +2355,9 @@ impl HostedWitness {
         self.head_seq = next_seq;
         self.head_hash = prev_hash;
         self.log_bytes += wire_bytes.len() as u64;
-        self.records.extend(new_records.iter().cloned());
+        for rec in &new_records {
+            self.keep(rec.clone());
+        }
         self.mmr_frontier = Some(next_frontier);
         self.commit_slot_gen = next_gen;
         Ok((new_records, slot))
@@ -2472,6 +2604,11 @@ pub(crate) mod settle_tests {
     pub(crate) fn fail_after(passes: usize, plan: &[DiskStep]) {
         PASSES.set(passes);
         PLAN.set(plan.to_vec());
+    }
+
+    /// Whether all planned steps have failed.
+    pub(crate) fn all_failed() -> bool {
+        PLAN.with_borrow(Vec::is_empty)
     }
 
     pub(crate) fn disk(step: DiskStep) -> io::Result<()> {

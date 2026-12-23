@@ -1,168 +1,526 @@
-interface fos.workspace@2;
+interface fos.workspace@3;
+
+// What an agent works with in a workspace of the hosted plane. The rest is in plane.nerve.
+// A repeated call of a method with `idempotency key` may get the stored receipt. Its data then
+// also has `replayed`, `receipt`, `op_id`, `execution_count`, `effect_repeated` and
+// `request_compared`.
+
+record Budget {
+  total_grant: u64,
+  spent: u64,
+  carved: u64,
+  cleanup_reserve: u64,
+  final_turn_reserve: u64,
+  available: u64,
+  conserved: bool,
+}
+
+record ChildBudget {
+  agent: PrincipalRef,
+  budget: Budget,
+}
+
+record LeaseSummary {
+  lease_id: LeaseId,
+  path: Epistemic<Untrusted<Text>>,
+  holder: PrincipalRef,
+  fence_token: u64,
+}
+
+record BranchSummary {
+  branch: Name,
+  agent: PrincipalRef,
+  status: Name,
+  base_tree_digest: Hash,
+  edit_count: u64,
+  budget_spent: u64,
+}
+
+record ConfinementReport {
+  os: Name,
+  embedding: Name,
+  achieved_level: Name,
+  kernel_fencing: bool,
+  process_thread: bool,
+  filesystem: bool,
+  network: bool,
+  syscall_filter: bool,
+  broker_active: bool,
+  clock_monotonic: bool,
+  hidden_features: [Text],
+}
 
 /// Live workspace situation anchored in Witness, rebuilt Atlas, and conserved budgets (§31.6, Appendix D).
 record SituationReport {
+  workspace_root: Text,
+  workspace_tree_digest: Hash,
+  workspace_file_count: u64,
+  matches_initial_tree: bool,
   witness_head_seq: u64,
+  witness_head_hash: Hash,
   atlas_applied_seq: u64,
   atlas_cut_digest: Hash,
-  workspace_tree_digest: Hash,
   registered_agents: u64,
-  active_lease_count: u64,
-  branch_count: u64,
-  budget_available: u64,
-  budget_total: u64,
+  active_leases: [LeaseSummary],
+  lease_conflicts: u64,
+  branches: [BranchSummary],
+  active_edits: u64,
+  committed_edits_total: u64,
+  undone_edits: u64,
+  root_budget: Budget,
+  child_budgets: [ChildBudget],
+  refused_exfil_count: u64,
+  confinement: ConfinementReport,
+}
+
+/// The payload depends on the kind of the record.
+record WitnessRow {
+  seq: u64,
+  op_id: Name,
+  principal: PrincipalRef,
+  kind: Name,
+  payload: WitnessPayload,
+  prev_hash: Hash,
+  record_hash: Hash,
+}
+
+record AtlasRoot {
+  root_name: Text,
+  domain: Text,
+  owner: PrincipalRef,
+  digest: Hash,
+  generation: u64,
+}
+
+record AtlasLease {
+  lease_id: LeaseId,
+  path: Epistemic<Untrusted<Text>>,
+  holder: PrincipalRef,
+  fence_token: u64,
+  expires_at_ms: u64,
+  conflicts: u64,
+}
+
+record AtlasMail {
+  message_id: Name,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  subject: Epistemic<Untrusted<Text>>,
+  idempotency_key: Epistemic<Untrusted<Text>>,
+  body_digest: Hash,
+  acked: bool,
+  delivered_count: u64,
+}
+
+record AtlasOperation {
+  op_id: Name,
+  principal: PrincipalRef,
+  method: Name,
+  state: Name,
+  execution_count: u64,
+  intent_seq: u64,
+  commit_seq: Option<u64>,
+}
+
+record AtlasSession {
+  session_id: Name,
+  principal: PrincipalRef,
+  alias: Epistemic<Untrusted<Text>>,
+  posture: Name,
+  zone_id: Name,
+  event_seqs: [u64],
+}
+
+record AtlasView {
+  applied_seq: u64,
+  witness_head_hash: Hash,
+  cut_digest: Hash,
+  sessions: [AtlasSession],
+  leases: [AtlasLease],
+  mail: [AtlasMail],
+  operations: [AtlasOperation],
+  depot_roots: [AtlasRoot],
 }
 
 record AtlasQueryReport {
   rebuilt_from_empty_view: bool,
-  atlas_cut_digest: Hash,
   matched_records: u64,
+  records: [WitnessRow],
+  atlas: AtlasView,
 }
 
 record BudgetCarveReceipt {
-  agent: Epistemic<PrincipalRef>,
-  amount: u64,
-  cleanup_reserve: u64,
-  final_turn_reserve: u64,
+  agent: PrincipalRef,
+  child_budget: Budget,
+  root_available_after: u64,
+  atlas_cut_digest: Hash,
   witness_seq: u64,
 }
 
+/// Also what `edit_status` answers: the decision about the first request with this key.
 record EditReceipt {
-  path: Epistemic<Untrusted<Text>>,
-  holder: Epistemic<PrincipalRef>,
-  cost: u64,
-  post_digest: Hash,
-  witness_seq: u64,
-  /// Present on live workspace edits. Isolated fork edits have no retry decision.
-  op_id: Option<Text>,
-  charged: Option<u64>,
-  replayed: Option<bool>,
-  budget_available_after: Option<u64>,
-}
-
-record EditStatus {
-  op_id: Text,
-  agent: Epistemic<PrincipalRef>,
-  path: Epistemic<Untrusted<Text>>,
+  op_id: Name,
+  agent: PrincipalRef,
+  session: Option<Name>,
+  path: RelPath,
   cost: u64,
   charged: u64,
   replayed: bool,
   budget_available_after: u64,
+  bytes_written: u64,
+  pre_existed: bool,
+  pre_digest: Option<Hash>,
   post_digest: Hash,
+  idempotency_epoch: u64,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record ForkEditReceipt {
+  branch: Name,
+  agent: PrincipalRef,
+  path: RelPath,
+  charged: u64,
+  budget_available_after: u64,
+  post_digest: Hash,
+  branch_tree_digest: Hash,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+/// A lease of another agent that the caller overrode with `force`.
+record OverriddenLease {
+  lease_id: LeaseId,
+  leased_path: RelPath,
+  holder: PrincipalRef,
+  fence_token: u64,
+}
+
+record RestoredFile {
+  undo_op_id: Name,
+  undone_edit_op_id: Name,
+  path: RelPath,
+  restored_existed: bool,
   witness_seq: u64,
 }
 
 record UndoReceipt {
   undone_count: u64,
+  restored: [RestoredFile],
+  overridden_leases: [OverriddenLease],
   workspace_tree_digest: Hash,
+  workspace_file_count: u64,
   matches_initial_tree: bool,
+  atlas_cut_digest: Hash,
   witness_head_seq: u64,
 }
 
 record SwarmRunReceipt {
-  swarm_run_id: Epistemic<Untrusted<Text>>,
-  actor: Epistemic<PrincipalRef>,
-  op_id: Text,
+  swarm_run_id: Name,
+  actor: PrincipalRef,
+  op_id: Name,
   replayed: bool,
   agent_count: u32,
   per_agent_budget: u64,
   lease_conflict_verified: bool,
   fence_token_1: u64,
   fence_token_2: u64,
-  files_written: [Epistemic<Untrusted<Text>>],
+  files_written: [RelPath],
   undone: bool,
   before_witness_seq: u64,
   witness_head_seq: u64,
 }
 
 record ForkReceipt {
-  branch: Epistemic<Untrusted<Text>>,
-  actor: Epistemic<PrincipalRef>,
+  branch: Name,
+  agent: PrincipalRef,
+  status: Name,
+  fork_root: Text,
+  file_count: u64,
   base_tree_digest: Hash,
+  atlas_cut_digest: Hash,
   witness_seq: u64,
+}
+
+record PromoteReceipt {
+  branch: Name,
+  status: Name,
+  files_changed: u64,
+  applied_paths: [Epistemic<Untrusted<Text>>],
+  overridden_leases: [OverriddenLease],
+  promoted_tree_digest: Hash,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record DiscardReceipt {
+  branch: Name,
+  status: Name,
+  atlas_cut_digest: Hash,
+  witness_seq: u64,
+}
+
+record AddedFile {
+  path: Epistemic<Untrusted<Text>>,
+  digest: Hash,
+  bytes: u64,
+  lines_added: u64,
+}
+
+record ModifiedFile {
+  path: Epistemic<Untrusted<Text>>,
+  primary_digest: Hash,
+  branch_digest: Hash,
+  lines_added: u64,
+  lines_removed: u64,
+}
+
+record BranchComparison {
+  branch: Name,
+  agent: PrincipalRef,
+  status: Name,
+  base_tree_digest: Hash,
+  branch_tree_digest: Hash,
+  branch_file_count: u64,
+  stale_against_primary: bool,
+  edit_count: u64,
+  budget_spent: u64,
+  total_lines_added: u64,
+  total_lines_removed: u64,
+  added: [AddedFile],
+  modified: [ModifiedFile],
+  removed: [Epistemic<Untrusted<Text>>],
+}
+
+record OverlappingPath {
+  path: Epistemic<Untrusted<Text>>,
+  branches: [Name],
 }
 
 record CompareReport {
   primary_tree_digest: Hash,
+  primary_file_count: u64,
   compared_count: u64,
-  overlap_count: u64,
+  branches: [BranchComparison],
+  overlapping_paths: [OverlappingPath],
+}
+
+/// An uncompressed tar file in the workspace, and its SHA-256 in hexadecimal digits.
+record OciLayer {
+  path: RelPath,
+  sha256: Name,
 }
 
 record OciImportReceipt {
-  image: Epistemic<Untrusted<Text>>,
+  image: Text,
+  domain: Text,
   digest: Hash,
   generation: u64,
   layer_count: u64,
   entry_count: u64,
+  file_count: u64,
+  dir_count: u64,
+  elf_entries: [Text],
   witness_seq: u64,
+}
+
+record OciImage {
+  image: Text,
+  domain: Text,
+  owner: PrincipalRef,
+  digest: Hash,
+  generation: u64,
+  layer_count: u64,
 }
 
 record OciListReport {
   domain: Text,
   count: u64,
+  images: [OciImage],
 }
 
 record OciMaterializeReceipt {
-  image: Epistemic<Untrusted<Text>>,
-  zone: Epistemic<Untrusted<Text>>,
+  image: Text,
+  domain: Text,
+  zone: Name,
+  zone_root: Text,
+  zone_rel: Text,
   entry_count: u64,
   file_count: u64,
   dir_count: u64,
+  elf_paths: [Text],
   tree_digest: Hash,
-  witness_seq: u64,
+  witness_seq: Option<u64>,
 }
 
-record ServiceReceipt {
-  name: Text,
-  state: Text,
+/// The first reply has the token of the process. The stored receipt has only its digest.
+record ServiceStartReceipt {
+  name: Name,
+  state: Name,
+  pid: u32,
   region_id: u64,
   generation: u32,
   restarts: u32,
-  pid: u32,
-  witness_seq: u64,
+  ping_ok: bool,
+  svc_sock: Option<Text>,
+  active_token: Option<Text>,
+  token_digest: Option<Hash>,
+  witness_seq: Option<u64>,
+}
+
+record ServiceRestartReceipt {
+  name: Name,
+  reaped_old: bool,
+  old_pid: Option<u32>,
+  old_region: u64,
+  new_pid: u32,
+  new_region: u64,
+  generation: u32,
+  restarts: u32,
+  ping_ok: bool,
+  retired_token: Option<Text>,
+  active_token: Option<Text>,
+  token_digest: Option<Hash>,
+  witness_seq: Option<u64>,
+}
+
+record ServiceFaultReceipt {
+  name: Name,
+  action: Name,
+  reaped: bool,
+  old_pid: Option<u32>,
+  retired_region: u64,
+  retired_token: Option<Text>,
+  retired_token_revoked: Option<bool>,
+  state: Option<Name>,
+  witness_seq: Option<u64>,
+}
+
+record SettingChange {
+  from: Option<Scalar>,
+  to: Scalar,
+}
+
+record ChangedFile {
+  path: Epistemic<Untrusted<Text>>,
+  before: Option<Hash>,
+  after: Option<Hash>,
+}
+
+/// What the server worked out about a request. A promotion has the fields about files, a change of
+/// settings `changes`, a rollback also `authority_head`, and a stop of a service names its process.
+record EffectDetails {
+  agent: Option<PrincipalRef>,
+  force: Option<bool>,
+  files_changed: Option<u64>,
+  files_not_named: Option<u64>,
+  files: Option<[ChangedFile]>,
+  files_digest: Option<Hash>,
+  overridden_leases: Option<[OverriddenLease]>,
+  authority_head: Option<Hash>,
+  changes: Option<Map<SettingChange>>,
+  region_id: Option<u64>,
+  generation: Option<u32>,
+}
+
+record RequestedEffect {
+  method: Name,
+  target: Text,
+  details: EffectDetails,
 }
 
 record ApprovalChallengeReceipt {
-  operation_id: Epistemic<Untrusted<Text>>,
-  proposer_id: Epistemic<PrincipalRef>,
+  operation_id: Name,
+  proposer_id: PrincipalRef,
+  effect: RequestedEffect,
+  effect_identity: Name,
+  target_summary: Text,
+  compensation_summary: Text,
+  presence_nonce: Text,
   canonical_digest: Hash,
+  issued_at_ms: u64,
   expires_at_ms: u64,
-  witness_seq: u64,
+  witness_seq: Option<u64>,
 }
 
 record ApprovalVoteReceipt {
-  operation_id: Epistemic<Untrusted<Text>>,
-  reviewer_id: Epistemic<PrincipalRef>,
+  operation_id: Name,
+  reviewer_id: PrincipalRef,
+  approved: bool,
   admitted_count: u64,
-  ready_for_execution: bool,
-  witness_seq: u64,
+  /// These two are of now. A repeated vote gets the stored receipt: ask `approval status`.
+  ready_for_execution: Option<bool>,
+  consumed: Option<bool>,
+  witness_seq: Option<u64>,
 }
 
 record SecretSignReceipt {
-  secret_id: Text,
+  secret_id: Name,
   secret_version: u64,
+  destination: Name,
+  session_id: Name,
   signature_hex: Hash,
-  posture: Text,
+  posture: Name,
 }
 
-record SecretVersionReceipt {
-  secret_id: Text,
+record SecretRotateReceipt {
+  secret_id: Name,
   version: u64,
+  rotated: bool,
+}
+
+record SecretRevokeReceipt {
+  secret_id: Name,
   revoked: bool,
 }
 
-record DoctorReport {
-  overall_status: Text,
-  observed_reads: u64,
-  observed_writes: u64,
-  tree_unchanged: bool,
-  services_ready: u64,
+record Finding {
+  check_id: Name,
+  invariant: Text,
+  severity: Name,
+  status: Name,
+  detail: Text,
+  repair_action: Option<Name>,
+  missing_prerequisites: [Text],
 }
 
-record ConfinementReport {
-  os: Text,
-  achieved_level: Text,
-  kernel_fencing: bool,
+record LogRefusal {
+  store: Name,
+  reason: Text,
+}
+
+record LostRefusals {
+  store: Name,
+  by_method: Map<u64>,
+}
+
+record CutLine {
+  event: Name,
+  log: Name,
+  offset: u64,
+  bytes: u64,
+  blake3: Hash,
+  copied: bool,
+}
+
+record LogHealth {
+  not_writable: [LogRefusal],
+  lost_refusals: [LostRefusals],
+  cut_lines: [CutLine],
+}
+
+record DoctorReport {
+  overall_status: Name,
+  findings: [Finding],
+  logs: LogHealth,
+  observed_reads: u64,
+  observed_writes: u64,
+  pre_tree_digest: Hash,
+  post_tree_digest: Hash,
+  tree_unchanged: bool,
+  services_total: u64,
+  services_ready: u64,
+  revoked_service_tokens: u64,
 }
 
 record ConfigRevisionReceipt {
@@ -170,42 +528,98 @@ record ConfigRevisionReceipt {
   prev_head: Hash,
   new_head: Hash,
   views_digest: Hash,
+  kind: Name,
+  principal: PrincipalRef,
+}
+
+record ConfigRollbackReceipt {
+  revision: u64,
+  restored_from: u64,
+  prev_head: Hash,
+  new_head: Hash,
+  views_digest: Hash,
+  history_len: u64,
 }
 
 record ConfigViewsReport {
   revision: u64,
   authority_head: Hash,
   views_digest: Hash,
+  hosts: Text,
+  passwd: Text,
+  resolv_conf: Text,
+  /// The zone that got these files.
+  synced_zone: Option<Text>,
+}
+
+/// What the certificate can speak about at all.
+record AuditCoverage {
+  reads: bool,
+  network_sends: bool,
+  changes_past_this_server: bool,
+  changes_through_this_server_under: [Text],
 }
 
 record AuditCertReport {
-  root_principal: Epistemic<PrincipalRef>,
+  root_principal: PrincipalRef,
+  protected_subtree: Option<Text>,
   start_seq: u64,
   end_seq: u64,
   merkle_root: Hash,
   receipt_count: u64,
-  verdict: Text,
+  retired_handles_included: Option<[Name]>,
+  covers: AuditCoverage,
+  verdict: Name,
+  reason: Text,
+}
+
+record CrashRow {
+  crash_id: Name,
+  component: Name,
+  kind: Name,
+  /// How the component ended: by a signal, or by itself with a code.
+  signal: Option<u32>,
+  exit_code: Option<u32>,
+  trap_or_signal: Text,
+  region_id: Option<u64>,
+  backtrace_state: Name,
+  nested_fault_metadata_only: bool,
+  record_digest: Hash,
+  viewer_clearance: Name,
 }
 
 record CrashSummaryReport {
   count: u64,
+  crashes: [CrashRow],
   harvested_count: u64,
+  harvested_ids: [Name],
+  pending_partition: bool,
   vault_unlocked: bool,
   external_egress_bytes: u64,
 }
 
 record CrashSealReceipt {
-  crash_id: Text,
+  crash_id: Name,
+  partition_path: Text,
   record_digest: Hash,
-  mac_hex: Hash,
+  mac_hex: Name,
   ciphertext_bytes: u64,
   plaintext_absent_in_blob: bool,
+  nested_fault_metadata_only: bool,
   external_egress_bytes: u64,
 }
 
+record GraphEdge {
+  from: Name,
+  to: Name,
+  kind: Name,
+}
+
 record GraphQueryReport {
-  root: Text,
+  root: Name,
   cut_generation: u64,
+  reachable_nodes: [Name],
+  reachable_edges: [GraphEdge],
   visible_nodes_scanned: u64,
   visible_edges_scanned: u64,
   fuel_units: u64,
@@ -213,20 +627,43 @@ record GraphQueryReport {
   reference_equivalent: bool,
 }
 
-error CrashRefused: policy {
-  crash_id: Epistemic<Untrusted<Text>>,
+record DeclaredModel {
+  epistemic_tag: Name,
+  model: Text,
+  verified_fact: bool,
+}
+
+record BrokerModel {
+  epistemic_tag: Name,
+  model: Text,
+}
+
+record LocalArtifact {
+  epistemic_tag: Name,
+  sha256: Name,
+}
+
+/// What the agent says that it is, and what others know about that.
+record ModelIdentity {
+  declared: DeclaredModel,
+  requested_at_broker: Option<BrokerModel>,
+  local_artifact: Option<LocalArtifact>,
 }
 
 record IdentitySessionReport {
-  session_id: Text,
-  principal_id: Epistemic<PrincipalRef>,
-  key_id: Text,
+  session_id: Name,
+  principal_id: PrincipalRef,
+  kind: Name,
+  key_id: Name,
+  delegator_chain: [PrincipalRef],
+  model_identity: ModelIdentity,
   auth_epoch: u64,
   witness_anchor: Hash,
 }
 
 record AnchorAsOfReport {
-  outcome: Text,
+  outcome: Name,
+  table: Name,
   cut_seq: u64,
   head_seq: u64,
   cut_hash: Hash,
@@ -238,15 +675,17 @@ record ExportClosureReport {
   head_hash: Hash,
   atlas_digest: Hash,
   closure_digest: Hash,
+  bundle_bytes: u64,
   deterministic_bytes: bool,
   offline_verified: bool,
   fresh_restore_matches: bool,
 }
 
 record ExposureReconcileReceipt {
-  res_id: Text,
+  res_id: Name,
   actual_spent: u64,
   refunded: u64,
+  spent: u64,
   available: u64,
   conserved: bool,
   live_capture_seq: u64,
@@ -256,8 +695,14 @@ record SituationCapsuleReport {
   witness_seq: u64,
   witness_hash: Hash,
   live_capture_seq: u64,
+  live_budget_spent: u64,
+  fields: Map<Epistemic<Text>>,
   receipt_digest: Hash,
   receipt_verified: bool,
+}
+
+error CrashRefused: policy {
+  crash_id: Epistemic<Untrusted<Text>>,
 }
 
 error IdentityRefused: policy {
@@ -315,13 +760,13 @@ service Workspace {
   /// Query Witness records and derived Atlas state with optional filters or empty-view rebuild.
   method atlas(
     workspace: DirHandle,
-    kind: Option<Text>,
+    kind: Option<Name>,
     agent: Option<PrincipalRef>,
     path: Option<RelPath>,
     reset_view: bool = false
   ) -> AtlasQueryReport {
     effect R0;
-    tier core;
+    tier extended;
   }
 
   /// Carve a bounded child budget with protected cleanup and final-turn reserves.
@@ -337,7 +782,8 @@ service Workspace {
     idempotency key;
     dry_run;
     errors BudgetExhausted, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "workspace.budget.carve";
+    tier extended;
   }
 
   /// Perform a leased, budgeted, content-snapshotted, Witness-intent-first file edit.
@@ -345,7 +791,9 @@ service Workspace {
     workspace: DirHandle,
     path: RelPath,
     content: Text,
-    cost: u64 = 1
+    cost: u64 = 1,
+    key_session: Option<Name>,
+    key_epoch: Option<u64>
   ) -> EditReceipt {
     effect R1;
     requires workspace: dir(write);
@@ -356,9 +804,15 @@ service Workspace {
   }
 
   /// Read the original decision under the caller's current lease without issuing an edit.
-  method edit_status(workspace: DirHandle, idempotency_key: Text) -> EditStatus {
+  method edit_status(
+    workspace: DirHandle,
+    idempotency_key: Text,
+    key_session: Option<Name>,
+    key_epoch: Option<u64>
+  ) -> EditReceipt {
     effect R0;
     errors PermissionDenied, InvalidArgument, OutcomeUnknown;
+    wire "workspace.edit.status";
     tier core;
   }
 
@@ -368,9 +822,11 @@ service Workspace {
     workspace: DirHandle,
     agent: Option<PrincipalRef>,
     to_seq: Option<u64>,
-    force: bool = false
+    force: bool = false,
+    approval_op_id: Option<Name>
   ) -> UndoReceipt {
     effect R2;
+    requires approval_op_id: approval(others);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
@@ -381,7 +837,7 @@ service Workspace {
   /// Execute a bounded 2..=12 agent isolated swarm with real lease contention and handoff.
   method swarm_run(
     workspace: DirHandle,
-    run_id: Text,
+    run_id: Name,
     agents: u32 = 4,
     per_agent_budget: u64 = 10,
     undo: bool = false
@@ -391,18 +847,20 @@ service Workspace {
     idempotency key;
     dry_run;
     errors BudgetExhausted, LeaseConflict, InvalidArgument, IdempotencyConflict, OutcomeUnknown;
-    tier core;
+    wire "workspace.swarm.run";
+    tier extended;
   }
 
   /// Recover the caller's durable live swarm receipt without dispatching any work.
-  method swarm_status(workspace: DirHandle, run_id: Text) -> SwarmRunReceipt {
+  method swarm_status(workspace: DirHandle, run_id: Name) -> SwarmRunReceipt {
     effect R0;
     errors InvalidArgument, OutcomeUnknown;
-    tier core;
+    wire "workspace.swarm.status";
+    tier extended;
   }
 
   /// Fork an isolated candidate branch snapshot from the verified primary workspace tree.
-  method fork(workspace: DirHandle, branch: Text) -> ForkReceipt {
+  method fork(workspace: DirHandle, branch: Name) -> ForkReceipt {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
@@ -414,39 +872,48 @@ service Workspace {
   /// Edit a file inside an isolated candidate fork branch without mutating primary workspace.
   method fork_edit(
     workspace: DirHandle,
-    branch: Text,
+    branch: Name,
     path: RelPath,
     content: Text,
     cost: u64 = 1
-  ) -> EditReceipt {
+  ) -> ForkEditReceipt {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors NotFound, BudgetExhausted, SecretRefused, InvalidArgument, IdempotencyConflict;
+    wire "workspace.fork.edit";
     tier core;
   }
 
   /// Compare candidate fork branches against the primary tree and detect overlapping paths.
-  method compare(workspace: DirHandle, branch: Option<Text>) -> CompareReport {
+  /// Without `branches`, all that are open.
+  method compare(workspace: DirHandle, branches: Option<[Name]>) -> CompareReport {
     effect R0;
     tier core;
   }
 
   /// Atomically promote a winning candidate fork into the primary workspace with undo safety.
   /// Leases of other agents count as for `undo`.
-  method promote(workspace: DirHandle, branch: Text, force: bool = false) -> ForkReceipt {
+  method promote(
+    workspace: DirHandle,
+    branch: Name,
+    force: bool = false,
+    approval_op_id: Option<Name>
+  ) -> PromoteReceipt {
     effect R2;
+    requires approval_op_id: approval(others);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
-    errors NotFound, WorkspaceConflict, LeaseConflict, SecretRefused, IdempotencyConflict;
+    errors NotFound, WorkspaceConflict, LeaseConflict, SecretRefused, ApprovalRefused, IdempotencyConflict;
     tier core;
   }
 
   /// Discard a candidate fork branch cleanly and record its retirement in Witness.
-  method discard(workspace: DirHandle, branch: Text) -> ForkReceipt {
+  method discard(workspace: DirHandle, branch: Name, approval_op_id: Option<Name>) -> DiscardReceipt {
     effect R2;
+    requires approval_op_id: approval(others);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
@@ -457,29 +924,32 @@ service Workspace {
   /// Import SHA-256-pinned uncompressed OCI USTAR layers into Depot and publish an image root.
   method oci_import(
     workspace: DirHandle,
-    image: Text,
-    layer_path: RelPath,
-    layer_sha256: Hash
+    image: Name,
+    domain: Option<Name>,
+    layers: [OciLayer]
   ) -> OciImportReceipt {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors InvalidLayer, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "oci.import";
+    tier extended;
   }
 
   /// List published OCI image roots in Depot for a sharing domain.
-  method oci_list(workspace: DirHandle, domain: Option<Text>) -> OciListReport {
+  method oci_list(workspace: DirHandle, domain: Option<Name>) -> OciListReport {
     effect R0;
-    tier core;
+    wire "oci.list";
+    tier extended;
   }
 
   /// Re-verify a published OCI image from Depot and materialize it into a confined zone tree.
   method oci_materialize(
     workspace: DirHandle,
-    image: Text,
-    zone: Text,
+    image: Name,
+    domain: Option<Name>,
+    zone: Name,
     overwrite: bool = false
   ) -> OciMaterializeReceipt {
     effect R1;
@@ -487,151 +957,194 @@ service Workspace {
     idempotency key;
     dry_run;
     errors NotFound, InvalidLayer, WorkspaceConflict, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "oci.materialize";
+    tier extended;
   }
 
   /// Start a supervised OS child service process in a fresh region with minted authority.
-  method service_start(workspace: DirHandle, name: Text) -> ServiceReceipt {
+  method service_start(workspace: DirHandle, name: Name) -> ServiceStartReceipt {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors WorkspaceConflict, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "service.start";
+    tier extended;
   }
 
   /// Non-overlapping kill, reap, authority revocation, and replacement of a supervised service.
-  method service_restart(workspace: DirHandle, name: Text) -> ServiceReceipt {
+  method service_restart(workspace: DirHandle, name: Name, approval_op_id: Option<Name>) -> ServiceRestartReceipt {
     effect R2;
+    requires approval_op_id: approval(others);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors NotFound, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "service.restart";
+    tier extended;
   }
 
   /// Deliberately fault a supervised service, reaping its OS process and revoking its authority.
-  method service_fault(workspace: DirHandle, name: Text) -> ServiceReceipt {
+  method service_fault(
+    workspace: DirHandle,
+    name: Name,
+    approval_op_id: Option<Name>
+  ) -> ServiceFaultReceipt {
     effect R2;
+    requires approval_op_id: approval(others);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors NotFound, ApprovalRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "service.fault";
+    tier extended;
   }
 
   /// Issue a canonical Warden R2/R3 approval challenge for one request. `effect_args` is the text of
   /// a JSON object with its arguments. The server works out and states what the request would do now.
   method approval_challenge(
     workspace: DirHandle,
-    operation_id: Text,
-    effect_method: Text,
+    operation_id: Name,
+    effect_method: Name,
     effect_args: Text,
     compensation_summary: Text,
-    presence_nonce: Text
+    presence_nonce: Name,
+    ttl_ms: Option<u64>
   ) -> ApprovalChallengeReceipt {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors InvalidArgument, IdempotencyConflict;
+    wire "approval.challenge";
     tier core;
   }
 
-  /// Cast a presence-signed independent review vote for an R2/R3 approval challenge.
+  /// The answer of a person to an R2/R3 approval challenge. The socket of the agents refuses it:
+  /// `fos approval vote` shows the request at a terminal, asks there and uses the socket for people.
   method approval_vote(
     workspace: DirHandle,
-    operation_id: Text,
+    operation_id: Name,
     signed_challenge_digest: Hash,
     presented_compensation_summary: Text,
-    presence_nonce: Text,
+    presence_nonce: Name,
     approved: bool = true
   ) -> ApprovalVoteReceipt {
     effect R2;
+    requires operation_id: approval(vote);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors ApprovalRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "approval.vote";
+    tier extended;
   }
 
-  /// Sign a payload digest inside broker custody without ever disclosing raw secret bytes.
+  /// Sign a payload digest inside broker custody without ever disclosing raw secret bytes. Only the
+  /// session that the reference was issued to can do it. Each call uses the reference up by one, also
+  /// a repeated one: the log keeps no signature to answer with.
   method secret_sign(
     workspace: DirHandle,
-    ref_id: Text,
-    destination: Text,
-    session_binding: Text,
+    ref_id: Name,
+    destination: Name,
     payload_digest: Hash
   ) -> SecretSignReceipt {
     effect R1;
     requires workspace: dir(write);
-    idempotency key;
     dry_run;
-    errors VaultRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    errors VaultRefused, InvalidArgument;
+    wire "secret.sign";
+    tier extended;
   }
 
-  /// Live-rotate a stored secret version without restarting supervised services or zones.
-  method secret_rotate(workspace: DirHandle, secret_id: Text) -> SecretVersionReceipt {
+  /// Live-rotate a stored secret version without restarting supervised services or zones. It replaces
+  /// only the expected version, so a repeated call changes nothing. A key would need a digest of the
+  /// value in the log, and anybody who reads the log could test guesses at the value on it.
+  method secret_rotate(
+    workspace: DirHandle,
+    secret_id: Name,
+    value: SecretText,
+    expected_version: u64,
+    approval_op_id: Option<Name>
+  ) -> SecretRotateReceipt {
     effect R2;
+    requires approval_op_id: approval(always);
     requires workspace: dir(write);
-    idempotency key;
     dry_run;
-    errors VaultRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    errors VaultRefused, InvalidArgument;
+    wire "secret.rotate";
+    tier extended;
   }
 
   /// Live-revoke a stored secret so subsequent broker operations fail closed immediately.
-  method secret_revoke(workspace: DirHandle, secret_id: Text) -> SecretVersionReceipt {
+  method secret_revoke(workspace: DirHandle, secret_id: Name, approval_op_id: Option<Name>) -> SecretRevokeReceipt {
     effect R2;
+    requires approval_op_id: approval(always);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors VaultRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "secret.revoke";
+    tier extended;
   }
 
   /// Run demonstrably read-only zero-write health diagnostics across Witness, Atlas, and Depot.
   method doctor(workspace: DirHandle) -> DoctorReport {
     effect R0;
+    wire "plane.doctor";
     tier core;
   }
 
   /// Probe host confinement capabilities and report honest achieved Hosted mediation posture.
   method confinement(workspace: DirHandle) -> ConfinementReport {
     effect R0;
-    tier core;
+    wire "plane.confinement";
+    tier extended;
   }
 
   /// Commit a schema-validated, exact-predecessor authority-head CAS configuration batch.
   method config_commit(
     workspace: DirHandle,
     expected_head: Hash,
-    key: Text,
-    value: Text
+    changes: Map<Scalar>,
+    coerce_strings: bool = false,
+    approval_op_id: Option<Name>
   ) -> ConfigRevisionReceipt {
     effect R2;
+    requires approval_op_id: approval(always);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors ConfigRefused, ApprovalRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "config.commit";
+    tier extended;
   }
 
   /// Append a rollback configuration revision restoring effective settings to a prior revision.
-  method config_rollback(workspace: DirHandle, target_revision: u64) -> ConfigRevisionReceipt {
+  method config_rollback(
+    workspace: DirHandle,
+    target_revision: u64,
+    approval_op_id: Option<Name>
+  ) -> ConfigRollbackReceipt {
     effect R2;
+    requires approval_op_id: approval(always);
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors ConfigRefused, ApprovalRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "config.rollback";
+    tier extended;
   }
 
-  /// Render one-way read-only Linux-zone configuration views derived from the authority head.
-  method config_views(workspace: DirHandle, zone: Option<Text>) -> ConfigViewsReport {
-    effect R0;
-    tier core;
+  /// Render one-way read-only Linux-zone configuration views derived from the authority head. With
+  /// `zone`, also write them into that zone.
+  method config_views(workspace: DirHandle, zone: Option<Name>) -> ConfigViewsReport {
+    effect R1;
+    requires workspace: dir(write);
+    dry_run;
+    errors NotFound, InvalidArgument;
+    wire "config.views";
+    tier extended;
   }
 
   /// Certificate about the network sends of a principal and its delegates. The hosted plane sees only
@@ -639,10 +1152,11 @@ service Workspace {
   method audit_use_cert(
     workspace: DirHandle,
     root_principal: PrincipalRef,
-    allowed_sink: Option<Text>
+    allowed_sinks: Option<[Name]>
   ) -> AuditCertReport {
     effect R0;
-    tier core;
+    wire "audit.cert.use";
+    tier extended;
   }
 
   /// Certificate that a principal and its delegates changed nothing under a subtree through this server.
@@ -653,58 +1167,66 @@ service Workspace {
     protected_subtree: Text
   ) -> AuditCertReport {
     effect R0;
-    tier core;
+    wire "audit.cert.non-use";
+    tier extended;
   }
 
   /// List local clearance-scoped crash summaries with guaranteed zero external egress.
   method crash_list(workspace: DirHandle) -> CrashSummaryReport {
     effect R0;
-    tier core;
+    wire "crash.list";
+    tier extended;
   }
 
-  /// Seal an observed local worker record. The caller cannot submit crash fields.
+  /// Seal an observed local worker record. The caller cannot submit crash fields. A repeated call is
+  /// refused with a conflict, because there is room for one sealed record until its harvest.
   method crash_seal_core(
     workspace: DirHandle,
-    crash_id: Text,
-    vault_key: Text
+    crash_id: Name,
+    vault_key: SecretText
   ) -> CrashSealReceipt {
     effect R1;
     requires workspace: dir(write);
-    idempotency key;
     dry_run;
-    errors CrashRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    errors CrashRefused, InvalidArgument;
+    wire "crash.seal-core";
+    tier extended;
   }
 
   /// Query the scope-partitioned system graph with exact authorized-reference equivalence.
-  method graph_query(workspace: DirHandle, root: Text, scope: Text) -> GraphQueryReport {
+  method graph_query(workspace: DirHandle, root: Name, scopes: [Name]) -> GraphQueryReport {
     effect R0;
-    tier core;
+    wire "graph.query";
+    tier extended;
   }
 
   /// Bind a delegated agent session with mandatory epistemic tagging on declared model identity.
   method identity_bind_agent(
     workspace: DirHandle,
-    delegated_key_id: Text,
+    delegated_key_id: Name,
     manifest_digest: Hash,
-    declared_model: Text
+    declared_model: Name,
+    broker_model: Option<Name>,
+    local_sha256: Option<Name>
   ) -> IdentitySessionReport {
     effect R1;
     requires workspace: dir(write);
     idempotency key;
     dry_run;
     errors IdentityRefused, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "identity.bind-agent";
+    tier extended;
   }
 
   /// Evaluate an authenticated as-of Witness/Atlas query at an exact historical sequence cut.
   method anchor_as_of(
     workspace: DirHandle,
     cut_seq: u64,
-    table: Option<Text>
+    table: Option<Name>
   ) -> AnchorAsOfReport {
     effect R0;
-    tier core;
+    wire "anchor.as-of";
+    tier extended;
   }
 
   /// Deterministically export a verified checkpoint closure and verify fresh offline restore.
@@ -714,13 +1236,14 @@ service Workspace {
     granted_units: u64 = 500
   ) -> ExportClosureReport {
     effect R0;
-    tier core;
+    wire "anchor.export-verify";
+    tier extended;
   }
 
   /// Reconcile an external exposure reservation conservatively under exact budget conservation.
   method exposure_reconcile(
     workspace: DirHandle,
-    res_id: Text,
+    res_id: Name,
     actual_usage: Option<u64>
   ) -> ExposureReconcileReceipt {
     effect R1;
@@ -728,16 +1251,20 @@ service Workspace {
     idempotency key;
     dry_run;
     errors BudgetExhausted, InvalidArgument, IdempotencyConflict;
-    tier core;
+    wire "exposure.reconcile";
+    tier extended;
   }
 
   /// Assemble a clearance-scoped situation capsule over one Witness cut and fresh live capture.
   method capsule_assemble(
     workspace: DirHandle,
-    clearance: Text,
-    expected_capture_seq: Option<u64>
+    clearance: Name = "public",
+    expected_capture_seq: Option<u64>,
+    approval_op_id: Option<Name>
   ) -> SituationCapsuleReport {
     effect R0;
-    tier core;
+    requires approval_op_id: approval(others);
+    wire "capsule.assemble";
+    tier extended;
   }
 }

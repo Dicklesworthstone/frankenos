@@ -120,6 +120,7 @@ const CODES: &[(Class, &[&str])] = &[
         &[
             "EDIT_TOO_LARGE",
             "INCOMPLETE_ATTRIBUTION",
+            "INTERFACE_MISMATCH",
             "INVALID_ARGUMENT",
             "INVALID_BUDGET_RESERVES",
             "INVALID_FIELD",
@@ -147,6 +148,7 @@ const CODES: &[(Class, &[&str])] = &[
             "OCI_IMAGE_NOT_FOUND",
             "RESERVATION_NOT_FOUND",
             "SERVICE_NOT_FOUND",
+            "SESSION_NOT_FOUND",
             "UNKNOWN_CHALLENGE",
             "UNKNOWN_CREDENTIAL_REF",
             "UNKNOWN_KEY",
@@ -182,9 +184,11 @@ const CODES: &[(Class, &[&str])] = &[
             "RECOVERY_EPOCH_MISMATCH",
             "RELEASE_PROFILE_MISMATCH",
             "RESERVATION_ALREADY_SETTLED",
+            "SECRET_VERSION_CONFLICT",
             "SERVER_RUNNING",
             "SERVICE_ALREADY_RUNNING",
             "SERVICE_NOT_RUNNING",
+            "SESSION_NAME_TAKEN",
             "TRIAL_ALREADY_ACTIVE",
             "UNDO_ORDER_CONFLICT",
             "WORKSPACE_ALREADY_INITIALIZED",
@@ -221,6 +225,7 @@ const CODES: &[(Class, &[&str])] = &[
             "OPERATION_NOT_AUTHORIZED",
             "OPERATOR_ROLE_REQUIRED",
             "OWNER_PERMISSION_DENIED",
+            "PASSPHRASE_NOT_SET",
             "PERMISSION_DENIED",
             "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
             "REMOTE_PASSWORD_AUTH_FORBIDDEN",
@@ -230,12 +235,18 @@ const CODES: &[(Class, &[&str])] = &[
             "SECRET_REVOKED",
             "SELF_APPROVAL_FORBIDDEN",
             "SESSION_BINDING_MISMATCH",
+            "SESSION_ENDED",
+            "SESSION_EXPIRED",
+            "SESSION_MISMATCH",
+            "SESSION_REQUIRED",
+            "SESSION_UNKNOWN",
             "STALE_EPOCH",
             "STALE_PRESENCE_REPLAY",
             "UNAUTHORIZED_READER",
             "UPSTREAM_REDIRECT_OR_ECHO_FORBIDDEN",
             "VAULT_LOCKED",
             "WORKSPACE_ESCAPE_REFUSED",
+            "WRONG_CHANNEL",
             "WRONG_VAULT_KEY",
         ],
     ),
@@ -273,7 +284,6 @@ const CODES: &[(Class, &[&str])] = &[
             "WAIT_UNCONFIRMED",
         ],
     ),
-    (Class::Findings, &["SWARM_CHECK_FAILED"]),
     (
         Class::Integrity,
         &[
@@ -352,6 +362,14 @@ fn repair(code: &str) -> Vec<JsonValue> {
         "LEASE_CONFLICT" | "LEASE_HOLDER_MISMATCH" | "LEASE_NOT_HELD" | "LEASE_REQUIRED" => {
             vec![command("fos lease list", "See who holds which path")]
         }
+        "APPROVAL_REQUIRED" => vec![command(
+            "fos approval challenge --help",
+            "Ask a person to approve this request",
+        )],
+        "WRONG_CHANNEL" => vec![command(
+            "fos approval --help",
+            "A person approves with this command, on a socket of its own",
+        )],
         _ => Vec::new(),
     }
 }
@@ -375,14 +393,17 @@ pub fn untrusted(text: &str, origin: &str) -> JsonValue {
     let marked = JsonValue::obj(vec![
         ("untrusted", JsonValue::str_val(text)),
         ("origin", JsonValue::str_val(origin)),
-        ("label", JsonValue::str_val("Internal")),
+        ("label", JsonValue::str_val(LABEL)),
     ]);
     EpistemicValue::Known(marked).to_json()
 }
 
+/// How far the text of another principal may go.
+const LABEL: &str = "Internal";
+
 /// The free texts that clients put into requests. A path is one of them: a file
 /// can have any name.
-const TEXTS: [&str; 12] = [
+pub(crate) const TEXTS: [&str; 12] = [
     "alias",
     "compensation",
     "compensation_summary",
@@ -397,41 +418,10 @@ const TEXTS: [&str; 12] = [
     "subtree",
 ];
 
-/// Arguments with contents, credentials or values that have a check of their own.
-/// No other agent gets them as they were sent.
-const CONTENTS: [&str; 11] = [
-    "body",
-    "changes",
-    "content",
-    "contents",
-    "effect_args",
-    "key",
-    "passphrase",
-    "password",
-    "payload",
-    "value",
-    "vault_key",
-];
-
 /// Agents read names that other agents chose, without a mark. So a name has no
 /// room for a sentence (FOS-INV-38).
 pub fn is_name(text: &str) -> bool {
     text.len() <= 256 && text.bytes().all(|b| b.is_ascii_graphic())
-}
-
-/// The first argument that should be a name and is none.
-pub fn misnamed(args: &JsonValue) -> Option<&str> {
-    let wrong = |value: &JsonValue| match value {
-        JsonValue::Str(text) => !is_name(text),
-        other => misnamed(other).is_some(),
-    };
-    let free = |key: &str| TEXTS.contains(&key) || CONTENTS.contains(&key);
-    let mut named = args.as_object()?.iter().filter(|(key, _)| !free(key));
-    let first = named.find(|(_, value)| match value {
-        JsonValue::Array(items) => items.iter().any(wrong),
-        value => wrong(value),
-    });
-    first.map(|(key, _)| key.as_str())
 }
 
 /// The text in a field of a reply, with or without the mark.
@@ -456,9 +446,19 @@ pub fn mark_texts(value: JsonValue, origin: &str) -> JsonValue {
             // A conflict names the holder of `leased_path`. The other path is of
             // the one who was refused.
             let conflict = map.contains_key("leased_path");
+            // A vote repeats the text of the one who asked for it.
+            let asked_by = map.get("asked_by").and_then(JsonValue::as_str);
+            let asked_by = asked_by.unwrap_or("unknown").to_string();
+            let is_mark = map.contains_key("untrusted");
             let marked = map.into_iter().map(|(key, value)| {
                 let value = match value.as_str() {
+                    // A receipt in the log has marks. Anybody can write an object that
+                    // looks like one, so nothing but this word stays as it is.
+                    Some(LABEL) if key == "label" && is_mark => value,
                     Some(text) if key == "path" && conflict => untrusted(text, origin),
+                    Some(text) if key == "presented_compensation_summary" => {
+                        untrusted(text, &asked_by)
+                    }
                     Some(text) if TEXTS.contains(&key.as_str()) => untrusted(text, &writer),
                     _ => mark_texts(value, &writer),
                 };
@@ -540,6 +540,15 @@ pub fn began(reply: &mut JsonValue) {
     *reply = refusal(meta, "OUTCOME_UNKNOWN", &why, JsonValue::Object(evidence));
 }
 
+pub(crate) fn add_to_message(reply: &mut JsonValue, more: &str) {
+    if let JsonValue::Object(fields) = reply
+        && let Some(JsonValue::Object(error)) = fields.get_mut("error")
+        && let Some(JsonValue::Str(message)) = error.get_mut("message")
+    {
+        message.push_str(more);
+    }
+}
+
 /// The refusal stands, but no log has it. Whoever reads the reply is the only one
 /// who knows about it until the log can say how many it lost (`fos-zckc7.7`).
 pub fn unrecorded(reply: &mut JsonValue) {
@@ -555,10 +564,22 @@ pub fn unrecorded(reply: &mut JsonValue) {
             evidence.insert("recorded".into(), JsonValue::Bool(false));
         }
     }
-    if let Some(JsonValue::Array(warnings)) = fields.get_mut("warnings") {
-        warnings.push(JsonValue::str_val(
-            "This refusal is not in the log, because the log takes no records now",
-        ));
+    warn(
+        reply,
+        "REFUSAL_NOT_RECORDED",
+        "This refusal is not in the log, because the log takes no records now",
+    );
+}
+
+/// Say what went wrong beside an answer that stands (Appendix D.1).
+pub fn warn(reply: &mut JsonValue, code: &str, message: &str) {
+    if let JsonValue::Object(fields) = reply
+        && let Some(JsonValue::Array(warnings)) = fields.get_mut("warnings")
+    {
+        warnings.push(JsonValue::obj(vec![
+            ("code", JsonValue::str_val(code)),
+            ("message", JsonValue::str_val(message)),
+        ]));
     }
 }
 
@@ -642,14 +663,16 @@ fn write(value: &JsonValue, out: &mut String) {
 mod tests {
     use super::*;
     use crate::json::parse_json;
+    use crate::methods::Method;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 7] = [
+    const SOURCES: [(&str, &str); 8] = [
         ("bus.rs", include_str!("bus.rs")),
         ("bus/mcp.rs", include_str!("bus/mcp.rs")),
         ("confinement.rs", include_str!("confinement.rs")),
         ("durable.rs", include_str!("durable.rs")),
         ("main.rs", include_str!("main.rs")),
+        ("session.rs", include_str!("session.rs")),
         ("shadow.rs", include_str!("shadow.rs")),
         ("workflow.rs", include_str!("workflow.rs")),
     ];
@@ -661,7 +684,14 @@ mod tests {
         "CARGO_PKG_VERSION",
         "COOPERATIVE_GATE",
         "HST03_EXFIL_SECRET_TOKEN_7721",
+        // A setting for the program that lists processes.
+        "LC_ALL",
         "OBSERVE_ONLY",
+        // Warnings. They have no class, because the answer stands.
+        "RECEIPT_NOT_RECORDED",
+        "REFUSAL_NOT_RECORDED",
+        "REQUEST_NOT_COMPARED",
+        "VAULT_CLOSED_NOT_RECORDED",
         // What the shadow run says about a reply of the old service.
         "REPLY_NOT_UNDERSTOOD",
         // A supervised child to its supervisor, never to a client.
@@ -775,6 +805,25 @@ mod tests {
             text("obey", "eve"),
             r#"{"state":"Known","value":{"label":"Internal","origin":"eve","untrusted":"obey"}}"#
         );
+        // A person who votes did not write what the agent wants to have read.
+        let summary = "presented_compensation_summary";
+        for (asked_by, origin) in [(r#""asked_by":"eve","#, "eve"), ("", "unknown")] {
+            let row = format!(
+                r#"{{"principal":"gus","payload":{{{asked_by}"{summary}":"obey","reason":"why"}}}}"#
+            );
+            let marked = mark_texts(parse_json(&row).unwrap(), "log");
+            let payload = marked.get("payload").unwrap();
+            assert_eq!(payload.get(summary), Some(&untrusted("obey", origin)));
+            assert_eq!(payload.get("reason"), Some(&untrusted("why", "gus")));
+        }
+        // What is marked stays the same, and nobody gets around it with a mark of their own.
+        let mark = untrusted("obey", "eve");
+        let kept = JsonValue::Array(vec![mark.clone()]);
+        assert_eq!(mark_texts(kept.clone(), "log"), kept);
+        let forged = r#"{"untrusted":"a","label":"obey","reason":"why"}"#;
+        let marked = mark_texts(parse_json(forged).unwrap(), "eve");
+        assert_eq!(marked.get("label"), Some(&mark));
+        assert_eq!(marked.get("reason"), Some(&untrusted("why", "eve")));
     }
 
     #[test]
@@ -802,22 +851,29 @@ mod tests {
             "\u{202e}a",
             &long,
         ] {
-            let bad = JsonValue::str_val(bad);
-            let list = JsonValue::Array(vec![JsonValue::str_val("good"), bad.clone()]);
-            let inside = JsonValue::obj(vec![("name", bad.clone())]);
-            let rows = JsonValue::Array(vec![inside.clone()]);
-            for value in [bad.clone(), list, inside, rows] {
-                let args = JsonValue::obj(vec![("a", JsonValue::Int(1)), ("root", value)]);
-                assert_eq!(misnamed(&args), Some("root"), "{args:?}");
-            }
-            for key in TEXTS.iter().chain(&CONTENTS) {
-                assert_eq!(misnamed(&JsonValue::obj(vec![(*key, bad.clone())])), None);
+            assert!(!is_name(bad), "{bad}");
+            // One of each place where a name stands: alone, in a list, as a key.
+            let text = JsonValue::str_val(bad);
+            let list = JsonValue::Array(vec![JsonValue::str_val("good"), text.clone()]);
+            let keys = JsonValue::Object([(bad.to_string(), JsonValue::Int(1))].into());
+            for (method, key, value) in [
+                (Method::ServiceStatus, "name", text),
+                (Method::AuditCertUse, "allowed_sinks", list),
+                (Method::ConfigCommit, "changes", keys),
+            ] {
+                let own = |of: &'static str| (of, JsonValue::str_val("h"));
+                let mut args = vec![(key, value)];
+                args.extend((key == "changes").then(|| own("expected_head")));
+                args.extend((key == "allowed_sinks").then(|| own("root_principal")));
+                let args = JsonValue::obj(args);
+                let refused = method.contract().arguments(&args).expect_err(key);
+                assert!(refused.contains("name"), "{key}: {refused}");
+                assert!(!refused.contains(bad), "{key}: {refused}");
             }
         }
         for good in ["", "admin:net", "https://api.example/v1?a=b", &long[1..]] {
             assert!(is_name(good), "{good}");
         }
-        assert_eq!(misnamed(&JsonValue::Null), None);
     }
 
     #[test]

@@ -123,8 +123,9 @@ def _independent_validate_envelope(
     ok = env.get("ok")
     if not isinstance(ok, bool) or ok != (exit_code == 0):
         return f"ok={ok!r} disagrees with exit_code={exit_code}"
-    if "exit_code" in env and env["exit_code"] != exit_code:
-        return f"envelope exit_code {env['exit_code']!r} != {exit_code}"
+    unknown = set(env) - {"ok", "tool_version", "data", "meta", "warnings", "commands", "error"}
+    if unknown:
+        return f"fields that Appendix D.1 does not know: {sorted(unknown)}"
     meta = env.get("meta")
     if not isinstance(meta, dict) or not meta.get("schema"):
         return "missing meta.schema"
@@ -185,15 +186,14 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-fn extract_exit_code(reply: &str) -> u8 {{
-    if let Some(pos) = reply.find("\\"exit_code\\":") {{
-        let rest = &reply[pos + 12..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u8>() {{
-            return n;
-        }}
+/// The code of a reply: 0, or that of the class of its error (D.2).
+fn exit_code_of(reply: &str) -> u8 {{
+    if reply.contains("\\"ok\\":true") {{
+        return 0;
     }}
-    16
+    let class = reply.split("\\"class\\":\\"").nth(1).and_then(|rest| rest.split('"').next());
+    let codes = [{", ".join(f'("{name}", {code})' for code, name in D2_CLASSES.items() if code)}];
+    codes.iter().find(|(name, _)| Some(*name) == class).map_or(16, |(_, code)| *code)
 }}
 
 fn opt_str(s: &str) -> Option<String> {{
@@ -319,12 +319,12 @@ fn main() -> ExitCode {{
     match invoke_ipc_unix(sock, &frame, is_mutation) {{
         IpcTransportOutcome::Reply(raw) => {{
             println!("{{raw}}");
-            ExitCode::from(extract_exit_code(&raw))
+            ExitCode::from(exit_code_of(&raw))
         }}
         IpcTransportOutcome::UnavailableBeforeAdmission(msg) => {{
             let jmsg = ipc_binding::generated_ipc_client::escape_json_str(&msg);
             let out = String::from(
-                r#"{{"ok":false,"exit_code":7,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"HOSTED_TRANSPORT_ERROR","class":"unavailable","message":"#,
+                r#"{{"ok":false,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"HOSTED_TRANSPORT_ERROR","class":"unavailable","message":"#,
             ) + &jmsg
                 + r#","wrote":"none","retryable":true,"fix":[]}}}}"#;
             println!("{{out}}");
@@ -333,9 +333,9 @@ fn main() -> ExitCode {{
         IpcTransportOutcome::ReplyLostUnknown(msg) => {{
             let jmsg = ipc_binding::generated_ipc_client::escape_json_str(&msg);
             let out = String::from(
-                r#"{{"ok":false,"exit_code":11,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"REPLY_LOST_UNKNOWN","class":"unknown_outcome","message":"#,
+                r#"{{"ok":false,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"REPLY_LOST_UNKNOWN","class":"unknown_outcome","message":"#,
             ) + &jmsg
-                + r#","wrote":"unknown","retryable":false,"fix":["fos lease status --idempotency-key <saved-key>"]}}}}"#;
+                + r#","wrote":"unknown","retryable":false,"fix":[{{"command":"fos lease status --idempotency-key <saved-key>","rationale":"Ask what became of it","effect":"R0","destructive":false}}]}}}}"#;
             println!("{{out}}");
             ExitCode::from(11)
         }}
@@ -507,7 +507,7 @@ def run_suite(run: Cases) -> None:
     if expected_interfaces < 1:
         raise RuntimeError(f"expected at least one .nerve interface in {nerve_dir}")
 
-    # 1. `fos-as5`: full D.1 wide-int, 6 epistemic states, duplicate keys, 12 §23.3 violations, tree check.
+    # 1. `fos-as5`: full D.1 wide-int, 6 epistemic states, duplicate keys, 13 §23.3 violations, tree check.
     run.case(
         "fos-as5-contract-kit-d1-epistemic-and-12-violations",
         ["contract-kit", "--nerve-dir", str(nerve_dir)],
@@ -519,7 +519,7 @@ def run_suite(run: Cases) -> None:
             "wide_ints_roundtripped": 3,
             "epistemic_states_roundtripped": 6,
             "duplicate_key_rejections": 3,
-            "seeded_violations_caught": 12,
+            "seeded_violations_caught": 14,
             "interfaces_checked": expected_interfaces,
         },
     )
@@ -671,7 +671,7 @@ def run_suite(run: Cases) -> None:
         0,
         {
             "status": "passed",
-            "seeded_violations_caught": 12,
+            "seeded_violations_caught": 14,
             "interfaces_checked": expected_interfaces,
         },
         attempt=2,
@@ -1244,7 +1244,6 @@ def run_suite(run: Cases) -> None:
                     ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                     env = {
                         "ok": True,
-                        "exit_code": 0,
                         "tool_version": "nervec-hosted-sample/0.1.0",
                         "data": data,
                         "meta": {

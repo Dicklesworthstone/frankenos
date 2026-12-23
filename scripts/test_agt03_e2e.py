@@ -132,7 +132,7 @@ INDEPENDENT_WORKSPACE_METHODS: tuple[tuple[str, str], ...] = (
     ("confinement", "R0"),
     ("config_commit", "R2"),
     ("config_rollback", "R2"),
-    ("config_views", "R0"),
+    ("config_views", "R1"),
     ("audit_use_cert", "R0"),
     ("audit_non_use_cert", "R0"),
     ("crash_list", "R0"),
@@ -151,7 +151,7 @@ INDEPENDENT_WORKSPACE_DUE: tuple[tuple[str, str, str, str, bool, bool, bool, boo
     *(
         (
             f"fos workspace {name.replace('_', '-')}",
-            "fos.workspace@2",
+            "fos.workspace@3",
             name,
             eff,
             True,
@@ -470,7 +470,7 @@ def main() -> int:
     binary_sha256 = hashlib.sha256(bin_path.read_bytes()).hexdigest()
     interface_digests: dict[str, str] = {
         "fos.lease@1": hashlib.sha256(LEASE_NERVE.read_bytes()).hexdigest(),
-        "fos.workspace@2": hashlib.sha256(WORKSPACE_NERVE.read_bytes()).hexdigest(),
+        "fos.workspace@3": hashlib.sha256(WORKSPACE_NERVE.read_bytes()).hexdigest(),
     }
     coverage_by_version_audience: dict[str, dict[str, Any]] = {}
 
@@ -562,7 +562,7 @@ def main() -> int:
     rc, out, _, ms, lk = run_bin(bin_path, ["fos", "--nerve", str(LEASE_NERVE), "capabilitie", "--format", "json"], canary=canary)
     try:
         p = json.loads(out)
-        ok = rc == 0 and p["ok"] is True and any("intent_corrected" in w for w in p["warnings"])
+        ok = rc == 0 and p["ok"] is True and [(w["code"], w["field"]) for w in p["warnings"]] == [("INTENT_CORRECTED", "command")]
         detail = "ok" if ok else f"typo warning missing: rc={rc} warnings={p.get('warnings')}"
     except Exception as exc:
         ok, detail = False, f"parse error: {exc}"
@@ -918,8 +918,7 @@ def main() -> int:
             reply = json.loads(output)
         except json.JSONDecodeError as exc:
             raise ValueError(f"malformed CLI output at offset {exc.pos}") from exc
-        # D.2 exposes the CLI status via the process. Only the peer's wire
-        # envelope carries an exit_code field.
+        # D.2 exposes the CLI status via the process.
         if (errors or code != expected or reply["ok"] is not (expected == 0)
                 or (expected and reply["error"]["class"] != classes[expected])
                 or (not expected and "error" in reply)):
@@ -1057,7 +1056,7 @@ def main() -> int:
             digest = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             meta = {"schema": "fos.lease.show.v1", "request_id": "req-001", "anchor": "hosted-live-cut-1",
                     "embedding": "Hosted", "surface": "cli", "principal": principal, "data_hash": digest, "replayed": False}
-            envelope = {"ok": True, "exit_code": 0, "tool_version": "nervec-hosted-sample/0.1.0",
+            envelope = {"ok": True, "tool_version": "nervec-hosted-sample/0.1.0",
                         "data": data, "meta": meta, "warnings": [], "commands": []}
             result = pool.submit(invoke, "lease", "show", "lease-0007", "--socket", endpoint, expected=expected)
             try:
@@ -1187,7 +1186,7 @@ def main() -> int:
                         raw.sendall((json.dumps(forged) + "\n").encode())
                         with raw.makefile("rb") as reader:
                             denied = json.loads(reader.readline(1 << 20))
-                        if denied["exit_code"] != 5 or denied["data"] is not None or denied["error"]["wrote"] != "none":
+                        if denied["error"]["class"] != "denied" or denied["data"] is not None or denied["error"]["wrote"] != "none":
                             raise ValueError("unexpected access through the fixture endpoint")
                 leases = observed_call(["list", "--holder", principal], "list", {"holder": principal}, [])["data"]["leases"]
                 shown = observed_call(["show", active["id"], "--fields", "reason,path"], "show",
@@ -1460,7 +1459,7 @@ def main() -> int:
         # Real surviving-descendant detection & process-group cleanup control!
         pid_file = scratch / "grandchild.pid"
         spawner_py = (
-            f"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); "
+            f"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
             f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
         )
         parent = subprocess.Popen([sys.executable, "-c", spawner_py], start_new_session=True)
@@ -1482,12 +1481,16 @@ def main() -> int:
                 os.killpg(pgid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            time.sleep(0.05)
-        try:
-            os.kill(gc_pid, 0)
+        # Its parent is gone, so the system collects it, which takes a while on a busy host.
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
             f29.append("grandchild-survived-pgid-kill")
-        except ProcessLookupError:
-            pass
     except Exception as exc:
         f29.append(str(exc))
     record(
@@ -1525,7 +1528,7 @@ def main() -> int:
                     data = {"items": []}
                     ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                     env = {
-                        "ok": True, "exit_code": 0, "tool_version": "nervec-hosted-sample/0.1.0",
+                        "ok": True, "tool_version": "nervec-hosted-sample/0.1.0",
                         "data": data, "warnings": [], "commands": [],
                         "meta": {
                             "schema": f"fos.lease.{req_obj['method']}.v1", "request_id": "req-000001",
@@ -1612,7 +1615,7 @@ def main() -> int:
     )
 
     # 32. `fos-qrl56`: Independent due-path walk, shorthand + documented error-suggestion checks,
-    #     full vs narrow audiences across `fos.lease@1` and `fos.workspace@2`, reviewed TOON/JSON/Human
+    #     full vs narrow audiences across `fos.lease@1` and `fos.workspace@3`, reviewed TOON/JSON/Human
     #     goldens with non-TTY stdin, and per-(version, audience) coverage counts!
     t32 = time.monotonic()
     f32: list[Any] = []
@@ -1732,7 +1735,6 @@ def main() -> int:
                             meta_obj["live_binding"] = True
                         env = {
                             "ok": True,
-                            "exit_code": 0,
                             "tool_version": "nervec-hosted-sample/0.1.0",
                             "data": data,
                             "warnings": [],
@@ -1882,7 +1884,7 @@ def main() -> int:
             if not cov["ok"]:
                 f32.append((f"lease-cov-{aud}", cov["first_divergence"]))
 
-        # 32b. `fos.workspace@2` full & narrow audiences against INDEPENDENT_WORKSPACE_DUE (41 paths)
+        # 32b. `fos.workspace@3` full & narrow audiences against INDEPENDENT_WORKSPACE_DUE (41 paths)
         for aud, extra_flags in (("full", []), ("narrow", ["--narrow-clearance"])):
             rc_w, out_w, err_w, _, lk_w = run_bin(
                 bin_path, ["fos", "--nerve", str(WORKSPACE_NERVE), *extra_flags, "capabilities", "--format", "json"],
@@ -1911,14 +1913,14 @@ def main() -> int:
                         reply = {
                             "ok": True,
                             "meta": {"request_id": req_obj["request_id"]},
-                            "data": {"witness_seq": 1, "witness_head_seq": 1},
+                            "data": {"witness_seq": "1", "witness_head_seq": "1"},
                         }
                         conn.sendall((json.dumps(reply) + "\n").encode())
                         return req_obj
 
                 for path_lbl, argv, exp_m, exp_wargs, exp_eff in (
                     ("fos workspace situation", ["workspace", "situation", "--plane-socket", ws_sock], "workspace.situation", {}, 0),
-                    ("fos workspace edit", ["workspace", "edit", "--path", "a.rs", "--content", "ok", "--cost", "2", "--idempotency-key", "k-ws-1", "--plane-socket", ws_sock], "workspace.edit", {"path": "a.rs", "content": "ok", "cost": 2, "idempotency_key": "k-ws-1"}, 1),
+                    ("fos workspace edit", ["workspace", "edit", "--path", "a.rs", "--content", "ok", "--cost", "2", "--idempotency-key", "k-ws-1", "--plane-socket", ws_sock], "workspace.edit", {"path": "a.rs", "content": "ok", "cost": "2", "idempotency_key": "k-ws-1"}, 1),
                     ("fos workspace edit-status", ["workspace", "edit-status", "--idempotency-key", "k-ws-1", "--plane-socket", ws_sock], "workspace.edit.status", {"idempotency_key": "k-ws-1"}, 0),
                 ):
                     fut = w_pool.submit(w_serve_once)
@@ -1932,7 +1934,7 @@ def main() -> int:
                     obs_m = obs_req.get("method")
                     obs_eff = 1 if obs_m == "workspace.edit" and not obs_req.get("args", {}).get("dry_run") else 0
                     step_rec = {
-                        "version": "fos.workspace@2",
+                        "version": "fos.workspace@3",
                         "caller_class": aud,
                         "target": path_lbl,
                         "embedding": p_d.get("meta", {}).get("embedding", "unknown"),
@@ -1978,7 +1980,7 @@ def main() -> int:
                 deferred_count=44,
                 unsupported_count=0,
             )
-            coverage_by_version_audience[f"fos.workspace@2/{aud}"] = cov_w
+            coverage_by_version_audience[f"fos.workspace@3/{aud}"] = cov_w
             if not cov_w["ok"]:
                 f32.append((f"workspace-cov-{aud}", cov_w["first_divergence"]))
 
@@ -2130,7 +2132,7 @@ service Probe {
                 caps2 = json.loads(o_c2)["data"] if rc_c2 == 0 else {"methods": [], "noun_catalog_count": 0}
                 steps2: list[dict[str, Any]] = []
                 for lbl, argv, exp_m, exp_args, exp_eff in (
-                    ("fos probe ping", ["probe", "ping", "--target", "node-a", "--depth", "7", "--socket", p_sock], "probe.ping", {"target": "node-a", "depth": 7}, 0),
+                    ("fos probe ping", ["probe", "ping", "--target", "node-a", "--depth", "7", "--socket", p_sock], "probe.ping", {"target": "node-a", "depth": "7"}, 0),
                     ("fos probe tag", ["probe", "tag", "--target", "node-a", "--label", "blue", "--idempotency-key", f"k-p2-{aud}", "--socket", p_sock], "probe.tag", {"target": "node-a", "label": "blue", "idempotency_key": f"k-p2-{aud}"}, 1),
                 ):
                     fut = p_pool.submit(p_serve_once)

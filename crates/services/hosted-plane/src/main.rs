@@ -16,25 +16,20 @@ use hosted_plane::graph::run_sta09_integrated;
 use hosted_plane::identity::run_sec08_integrated;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::migration::run_hst04_integrated;
-use hosted_plane::reply;
+use hosted_plane::reply::{self, Class};
 use hosted_plane::secrets::run_sec05_integrated;
 use hosted_plane::shadow::{Verdict, shadow_compare, shadow_record};
-use hosted_plane::witness::{DEFAULT_HOSTED_STREAM_ID, ProfileJail, bench_hosted_witness_sync};
-use hosted_plane::workflow::{
-    EditKeyScope, WorkflowError, WorkspaceProfile, workspace_atlas_query, workspace_budget_carve,
-    workspace_compare, workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
-    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
-    workspace_init, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
-    workspace_lease_renew, workspace_promote, workspace_situation, workspace_swarm_run,
-    workspace_undo,
+use hosted_plane::witness::{
+    DEFAULT_HOSTED_STREAM_ID, PlaneError, ProfileJail, bench_hosted_witness_sync,
 };
-use hosted_plane::{run_hst02_integrated, run_hst02_negative_control};
+use hosted_plane::workflow::{WorkflowError, workspace_init};
+use hosted_plane::{run_hst02_integrated, run_hst02_negative_control, schema_name};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +38,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!(
-            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-budget-carve|workspace-lease|workspace-edit|workspace-edit-status|workspace-undo|workspace-situation|workspace-atlas|workspace-swarm|workspace-fork|workspace-fork-edit|workspace-compare|workspace-promote|workspace-discard|workspace-serve|mcp-stdio|shadow-record|shadow-compare> --profile <dir> ..."
+            "usage: hosted-plane <hst02|hst03|hst04|sta07|sta10-sta11|agt08-agt09|sec05|sec06|rel05|sec08|rel06|sec11|sta09|witness-bench|negative-control|workspace-init|workspace-serve|mcp-stdio|shadow-record|shadow-compare> --profile <dir> ..."
         );
         return ExitCode::from(2);
     };
@@ -54,7 +49,15 @@ fn main() -> ExitCode {
                 eprintln!("usage: hosted-plane mcp-stdio --profile <running workspace profile>");
                 return ExitCode::from(2);
             }
-            match hosted_plane::bus::serve_stdio(std::path::Path::new(&rest[1])) {
+            // `fos mcp serve --actor` sets both.
+            let named = |name| env::var(name).ok().filter(|value| !value.is_empty());
+            let (who, secret) = (named("FOS_MCP_PRINCIPAL"), named("FOS_MCP_SESSION"));
+            if who.is_some() != secret.is_some() {
+                eprintln!("FOS_MCP_PRINCIPAL and FOS_MCP_SESSION go together");
+                return ExitCode::from(2);
+            }
+            let session = who.as_deref().zip(secret.as_deref());
+            match hosted_plane::bus::serve_stdio(std::path::Path::new(&rest[1]), session) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => {
                     eprintln!(
@@ -114,16 +117,9 @@ fn main() -> ExitCode {
             match res {
                 Ok(report) => {
                     println!("{}", report.to_canonical_string());
-                    if report.get("all_passed").and_then(|v| v.as_bool()) == Some(true) {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    }
+                    judged(&report, "all_passed", Class::Findings)
                 }
-                Err(e) => {
-                    eprintln!("{cmd} failed: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => failed(cmd, e),
             }
         }
         "witness-bench" => {
@@ -190,10 +186,7 @@ fn main() -> ExitCode {
             };
             let jail = match ProfileJail::open(&dir) {
                 Ok(j) => j,
-                Err(e) => {
-                    eprintln!("witness-bench profile error: {e}");
-                    return ExitCode::from(1);
-                }
+                Err(e) => return failed("witness-bench", e),
             };
             match bench_hosted_witness_sync(
                 &jail,
@@ -206,10 +199,7 @@ fn main() -> ExitCode {
                     println!("{}", report.to_json().to_canonical_string());
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("witness-bench failed: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => failed("witness-bench", e),
             }
         }
         "negative-control" => {
@@ -237,16 +227,9 @@ fn main() -> ExitCode {
             match run_hst02_negative_control(&dir, &f) {
                 Ok(report) => {
                     println!("{}", report.to_canonical_string());
-                    if report.get("detected").and_then(|v| v.as_bool()) == Some(true) {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(1)
-                    }
+                    judged(&report, "detected", Class::Findings)
                 }
-                Err(e) => {
-                    eprintln!("negative-control failed: {e}");
-                    ExitCode::from(1)
-                }
+                Err(e) => failed("negative-control", e),
             }
         }
         "workspace-init" => {
@@ -310,878 +293,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             emit_workflow_result(
-                "fos.workspace.init.v1",
+                "workspace.init",
                 workspace_init(&p, &w, budget, cleanup_reserve, final_turn_reserve),
-            )
-        }
-        "workspace-budget-carve" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut agent: Option<String> = None;
-            let mut amount: Option<u64> = None;
-            let mut cleanup_reserve: u64 = 0;
-            let mut final_turn_reserve: u64 = 0;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = rest.get(i).cloned();
-                    }
-                    "--amount" => {
-                        i += 1;
-                        match parse_u64_arg("--amount", rest.get(i)) {
-                            Ok(v) => amount = Some(v),
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--cleanup-reserve" => {
-                        i += 1;
-                        match parse_u64_arg("--cleanup-reserve", rest.get(i)) {
-                            Ok(v) => cleanup_reserve = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--final-turn-reserve" => {
-                        i += 1;
-                        match parse_u64_arg("--final-turn-reserve", rest.get(i)) {
-                            Ok(v) => final_turn_reserve = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-budget-carve flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(a), Some(amt)) = (profile, workspace, agent, amount) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-budget-carve --profile <dir> --workspace <dir> --agent <name> --amount <n> [--cleanup-reserve <n>] [--final-turn-reserve <n>]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.budget.carve.v1",
-                workspace_budget_carve(&p, &w, &a, amt, cleanup_reserve, final_turn_reserve),
-            )
-        }
-        "workspace-lease" => {
-            let Some((sub, sub_rest)) = rest.split_first() else {
-                eprintln!(
-                    "usage: hosted-plane workspace-lease <acquire|renew|release|list> --profile <dir> ..."
-                );
-                return ExitCode::from(2);
-            };
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut agent: Option<String> = None;
-            let mut path: Option<String> = None;
-            let mut ttl_ms: Option<u64> = None;
-            let mut reason = String::new();
-            let mut i = 0;
-            while i < sub_rest.len() {
-                match sub_rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = sub_rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = sub_rest.get(i).map(PathBuf::from);
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = sub_rest.get(i).cloned();
-                    }
-                    "--path" => {
-                        i += 1;
-                        path = sub_rest.get(i).cloned();
-                    }
-                    "--reason" => {
-                        i += 1;
-                        if let Some(v) = sub_rest.get(i) {
-                            reason = v.clone();
-                        }
-                    }
-                    "--ttl-ms" => {
-                        i += 1;
-                        ttl_ms = sub_rest.get(i).and_then(|v| v.parse().ok());
-                        if ttl_ms.is_none() {
-                            eprintln!("--ttl-ms needs a whole number of milliseconds");
-                            return ExitCode::from(2);
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-lease flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            match sub.as_str() {
-                "acquire" | "renew" => {
-                    let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
-                    else {
-                        eprintln!(
-                            "usage: hosted-plane workspace-lease {sub} --profile <dir> --workspace <dir> --agent <name> --path <rel> [--ttl-ms <n>] [--reason <str>]"
-                        );
-                        return ExitCode::from(2);
-                    };
-                    emit_workflow_result(
-                        &format!("fos.workspace.lease.{sub}.v1"),
-                        if sub == "renew" {
-                            workspace_lease_renew(&p, &w, &a, &rel, ttl_ms)
-                        } else {
-                            workspace_lease_acquire(&p, &w, &a, &rel, &reason, ttl_ms)
-                        },
-                    )
-                }
-                "release" => {
-                    let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path)
-                    else {
-                        eprintln!(
-                            "usage: hosted-plane workspace-lease release --profile <dir> --workspace <dir> --agent <name> --path <rel>"
-                        );
-                        return ExitCode::from(2);
-                    };
-                    emit_workflow_result(
-                        "fos.workspace.lease.release.v1",
-                        workspace_lease_release(&p, &w, &a, &rel),
-                    )
-                }
-                "list" => {
-                    let Some(p) = profile else {
-                        eprintln!("usage: hosted-plane workspace-lease list --profile <dir>");
-                        return ExitCode::from(2);
-                    };
-                    emit_workflow_result("fos.workspace.lease.list.v1", workspace_lease_list(&p))
-                }
-                other => {
-                    eprintln!("unknown workspace-lease action `{other}`");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        "workspace-edit" | "workspace-edit-status" => {
-            let status_only = cmd == "workspace-edit-status";
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut agent: Option<String> = None;
-            let mut path: Option<String> = None;
-            let mut content: Option<String> = None;
-            let mut content_file: Option<PathBuf> = None;
-            let mut cost: u64 = 1;
-            let mut idempotency_key: Option<String> = None;
-            let mut session: Option<String> = None;
-            let mut epoch: u64 = 0;
-            let mut dry_run = false;
-            let mut seen = std::collections::BTreeSet::new();
-            let mut i = 0;
-            while i < rest.len() {
-                let flag = rest[i].as_str();
-                if !seen.insert(flag) {
-                    eprintln!("expected each edit option exactly once with a value");
-                    return ExitCode::from(2);
-                }
-                if flag == "--dry-run" {
-                    if status_only {
-                        eprintln!("workspace-edit-status accepts no mutation arguments");
-                        return ExitCode::from(2);
-                    }
-                    dry_run = true;
-                    i += 1;
-                    continue;
-                }
-                let Some(next_val) = rest.get(i + 1) else {
-                    eprintln!("expected each edit option exactly once with a value");
-                    return ExitCode::from(2);
-                };
-                if flag != "--content" && next_val.starts_with("--") {
-                    eprintln!("option `{flag}` requires a value, not option `{next_val}`");
-                    return ExitCode::from(2);
-                }
-                if status_only
-                    && !matches!(
-                        flag,
-                        "--profile"
-                            | "--workspace"
-                            | "--agent"
-                            | "--idempotency-key"
-                            | "--session"
-                            | "--epoch"
-                    )
-                {
-                    eprintln!("workspace-edit-status accepts no mutation arguments");
-                    return ExitCode::from(2);
-                }
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = rest.get(i).cloned();
-                    }
-                    "--path" => {
-                        i += 1;
-                        path = rest.get(i).cloned();
-                    }
-                    "--content" => {
-                        i += 1;
-                        content = rest.get(i).cloned();
-                    }
-                    "--content-file" => {
-                        i += 1;
-                        content_file = rest.get(i).map(PathBuf::from);
-                    }
-                    "--cost" => {
-                        i += 1;
-                        match parse_u64_arg("--cost", rest.get(i)) {
-                            Ok(v) => cost = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--idempotency-key" => {
-                        i += 1;
-                        idempotency_key = rest.get(i).cloned();
-                    }
-                    "--session" => {
-                        i += 1;
-                        session = rest.get(i).cloned();
-                    }
-                    "--epoch" => {
-                        i += 1;
-                        match parse_u64_arg("--epoch", rest.get(i)) {
-                            Ok(v) => epoch = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-edit flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            if status_only {
-                let (Some(p), Some(w), Some(a), Some(key)) =
-                    (profile, workspace, agent, idempotency_key)
-                else {
-                    eprintln!(
-                        "usage: hosted-plane workspace-edit-status --profile <dir> --workspace <dir> --agent <name> --idempotency-key <key> [--session <id>] [--epoch <n>]"
-                    );
-                    return ExitCode::from(2);
-                };
-                return emit_workflow_result(
-                    "fos.workspace.edit.status.v1",
-                    workspace_edit_status_scoped(&p, &w, &a, &key, session.as_deref(), epoch),
-                );
-            }
-            let (Some(p), Some(w), Some(a), Some(rel)) = (profile, workspace, agent, path) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-edit --profile <dir> --workspace <dir> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>] [--idempotency-key <k>] [--session <id>] [--epoch <n>] [--dry-run]"
-                );
-                return ExitCode::from(2);
-            };
-            let bytes = match (content, content_file) {
-                (Some(s), None) => s.into_bytes(),
-                (None, Some(src)) => match fs::read(&src) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("failed to read --content-file {}: {e}", src.display());
-                        return ExitCode::from(2);
-                    }
-                },
-                _ => {
-                    eprintln!("provide exactly one of --content or --content-file");
-                    return ExitCode::from(2);
-                }
-            };
-            emit_workflow_result(
-                "fos.workspace.edit.v1",
-                workspace_edit_scoped(
-                    WorkspaceProfile::offline(&p),
-                    &w,
-                    &a,
-                    &rel,
-                    &bytes,
-                    cost,
-                    idempotency_key.as_deref(),
-                    EditKeyScope {
-                        session: session.as_deref(),
-                        epoch,
-                        dry_run,
-                    },
-                ),
-            )
-        }
-        "workspace-epoch-advance" | "workspace-idem-compact" => {
-            let is_epoch = cmd == "workspace-epoch-advance";
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut actor = String::from("operator");
-            let mut value: Option<u64> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--actor" => {
-                        i += 1;
-                        if let Some(v) = rest.get(i) {
-                            actor = v.clone();
-                        }
-                    }
-                    "--epoch" if is_epoch => {
-                        i += 1;
-                        match parse_u64_arg("--epoch", rest.get(i)) {
-                            Ok(v) => value = Some(v),
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--through-seq" if !is_epoch => {
-                        i += 1;
-                        match parse_u64_arg("--through-seq", rest.get(i)) {
-                            Ok(v) => value = Some(v),
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown {cmd} flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(v)) = (profile, workspace, value) else {
-                eprintln!(
-                    "usage: hosted-plane {cmd} --profile <dir> --workspace <dir> [--actor <name>] {}",
-                    if is_epoch {
-                        "--epoch <n>"
-                    } else {
-                        "--through-seq <n>"
-                    }
-                );
-                return ExitCode::from(2);
-            };
-            if is_epoch {
-                emit_workflow_result(
-                    "fos.workspace.epoch.advance.v1",
-                    workspace_epoch_advance(&p, &w, &actor, v),
-                )
-            } else {
-                emit_workflow_result(
-                    "fos.workspace.idem.compact.v1",
-                    workspace_idem_compact(&p, &w, &actor, v),
-                )
-            }
-        }
-        "workspace-undo" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut actor = String::from("operator");
-            let mut filter_agent: Option<String> = None;
-            let mut to_seq: Option<u64> = None;
-            let mut force = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--actor" => {
-                        i += 1;
-                        if let Some(v) = rest.get(i) {
-                            actor = v.clone();
-                        }
-                    }
-                    "--agent" => {
-                        i += 1;
-                        filter_agent = rest.get(i).cloned();
-                    }
-                    "--to-seq" => {
-                        i += 1;
-                        match parse_u64_arg("--to-seq", rest.get(i)) {
-                            Ok(v) => to_seq = Some(v),
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--force" => {
-                        force = true;
-                    }
-                    other => {
-                        eprintln!("unknown workspace-undo flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w)) = (profile, workspace) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-undo --profile <dir> --workspace <dir> [--actor <name>] [--agent <name>] [--to-seq <n>] [--force]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.undo.v1",
-                workspace_undo(&p, &w, &actor, filter_agent.as_deref(), to_seq, force),
-            )
-        }
-        "workspace-situation" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    other => {
-                        eprintln!("unknown workspace-situation flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w)) = (profile, workspace) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-situation --profile <dir> --workspace <dir>"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result("fos.workspace.situation.v1", workspace_situation(&p, &w))
-        }
-        "workspace-atlas" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut kind: Option<String> = None;
-            let mut agent: Option<String> = None;
-            let mut path: Option<String> = None;
-            let mut reset_view = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--kind" => {
-                        i += 1;
-                        kind = rest.get(i).cloned();
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = rest.get(i).cloned();
-                    }
-                    "--path" => {
-                        i += 1;
-                        path = rest.get(i).cloned();
-                    }
-                    "--reset-view" => {
-                        reset_view = true;
-                    }
-                    other => {
-                        eprintln!("unknown workspace-atlas flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let Some(p) = profile else {
-                eprintln!(
-                    "usage: hosted-plane workspace-atlas --profile <dir> [--kind <k>] [--agent <name>] [--path <substr>] [--reset-view]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.atlas.v1",
-                workspace_atlas_query(
-                    &p,
-                    kind.as_deref(),
-                    agent.as_deref(),
-                    path.as_deref(),
-                    reset_view,
-                ),
-            )
-        }
-        "workspace-swarm" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut agents: usize = 3;
-            let mut budget: u64 = 1000;
-            let mut keep_edits = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--agents" => {
-                        i += 1;
-                        match parse_u64_arg("--agents", rest.get(i)) {
-                            Ok(v) => agents = v as usize,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--budget" => {
-                        i += 1;
-                        match parse_u64_arg("--budget", rest.get(i)) {
-                            Ok(v) => budget = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    "--keep-edits" => {
-                        keep_edits = true;
-                    }
-                    other => {
-                        eprintln!("unknown workspace-swarm flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w)) = (profile, workspace) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-swarm --profile <dir> --workspace <dir> [--agents <n>] [--budget <n>] [--keep-edits]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.swarm.run.v1",
-                workspace_swarm_run(&p, &w, agents, budget, !keep_edits),
-            )
-        }
-        "workspace-fork" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut branch: Option<String> = None;
-            let mut agent: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--branch" => {
-                        i += 1;
-                        branch = rest.get(i).cloned();
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = rest.get(i).cloned();
-                    }
-                    other => {
-                        eprintln!("unknown workspace-fork flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(b), Some(a)) = (profile, workspace, branch, agent) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-fork --profile <dir> --workspace <dir> --branch <name> --agent <name>"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result("fos.workspace.fork.v1", workspace_fork(&p, &w, &b, &a))
-        }
-        "workspace-fork-edit" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut branch: Option<String> = None;
-            let mut agent: Option<String> = None;
-            let mut path: Option<String> = None;
-            let mut content: Option<String> = None;
-            let mut content_file: Option<PathBuf> = None;
-            let mut cost: u64 = 1;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--branch" => {
-                        i += 1;
-                        branch = rest.get(i).cloned();
-                    }
-                    "--agent" => {
-                        i += 1;
-                        agent = rest.get(i).cloned();
-                    }
-                    "--path" => {
-                        i += 1;
-                        path = rest.get(i).cloned();
-                    }
-                    "--content" => {
-                        i += 1;
-                        content = rest.get(i).cloned();
-                    }
-                    "--content-file" => {
-                        i += 1;
-                        content_file = rest.get(i).map(PathBuf::from);
-                    }
-                    "--cost" => {
-                        i += 1;
-                        match parse_u64_arg("--cost", rest.get(i)) {
-                            Ok(v) => cost = v,
-                            Err(msg) => {
-                                eprintln!("{msg}");
-                                return ExitCode::from(2);
-                            }
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-fork-edit flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(b), Some(a), Some(rel)) =
-                (profile, workspace, branch, agent, path)
-            else {
-                eprintln!(
-                    "usage: hosted-plane workspace-fork-edit --profile <dir> --workspace <dir> --branch <name> --agent <name> --path <rel> (--content <str> | --content-file <file>) [--cost <n>]"
-                );
-                return ExitCode::from(2);
-            };
-            let bytes = match (content, content_file) {
-                (Some(s), None) => s.into_bytes(),
-                (None, Some(src)) => match fs::read(&src) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        eprintln!("failed to read --content-file {}: {e}", src.display());
-                        return ExitCode::from(2);
-                    }
-                },
-                _ => {
-                    eprintln!("provide exactly one of --content or --content-file");
-                    return ExitCode::from(2);
-                }
-            };
-            emit_workflow_result(
-                "fos.workspace.fork.edit.v1",
-                workspace_fork_edit(
-                    WorkspaceProfile::offline(&p),
-                    &w,
-                    &b,
-                    &a,
-                    &rel,
-                    &bytes,
-                    cost,
-                ),
-            )
-        }
-        "workspace-compare" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut branches: Option<Vec<String>> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--branches" => {
-                        i += 1;
-                        if let Some(raw) = rest.get(i) {
-                            let list: Vec<String> = raw
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(String::from)
-                                .collect();
-                            branches = Some(list);
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-compare flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w)) = (profile, workspace) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-compare --profile <dir> --workspace <dir> [--branches <b1,b2,...>]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.compare.v1",
-                workspace_compare(&p, &w, branches.as_deref()),
-            )
-        }
-        "workspace-promote" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut branch: Option<String> = None;
-            let mut actor = String::from("operator");
-            let mut force = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--branch" => {
-                        i += 1;
-                        branch = rest.get(i).cloned();
-                    }
-                    "--actor" => {
-                        i += 1;
-                        if let Some(v) = rest.get(i) {
-                            actor = v.clone();
-                        }
-                    }
-                    "--force" => {
-                        force = true;
-                    }
-                    other => {
-                        eprintln!("unknown workspace-promote flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(b)) = (profile, workspace, branch) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-promote --profile <dir> --workspace <dir> --branch <name> [--actor <name>] [--force]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.promote.v1",
-                workspace_promote(WorkspaceProfile::offline(&p), &w, &b, &actor, force, None),
-            )
-        }
-        "workspace-discard" => {
-            let mut profile: Option<PathBuf> = None;
-            let mut workspace: Option<PathBuf> = None;
-            let mut branch: Option<String> = None;
-            let mut actor = String::from("operator");
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--profile" => {
-                        i += 1;
-                        profile = rest.get(i).map(PathBuf::from);
-                    }
-                    "--workspace" => {
-                        i += 1;
-                        workspace = rest.get(i).map(PathBuf::from);
-                    }
-                    "--branch" => {
-                        i += 1;
-                        branch = rest.get(i).cloned();
-                    }
-                    "--actor" => {
-                        i += 1;
-                        if let Some(v) = rest.get(i) {
-                            actor = v.clone();
-                        }
-                    }
-                    other => {
-                        eprintln!("unknown workspace-discard flag `{other}`");
-                        return ExitCode::from(2);
-                    }
-                }
-                i += 1;
-            }
-            let (Some(p), Some(w), Some(b)) = (profile, workspace, branch) else {
-                eprintln!(
-                    "usage: hosted-plane workspace-discard --profile <dir> --workspace <dir> --branch <name> [--actor <name>]"
-                );
-                return ExitCode::from(2);
-            };
-            emit_workflow_result(
-                "fos.workspace.discard.v1",
-                workspace_discard(&p, &w, &b, &actor),
             )
         }
         "workspace-serve" => {
@@ -1233,11 +346,14 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             };
-            let server = match HostedServer::serve_workspace(&p, &w) {
+            let passphrase = std::env::var("FOS_VAULT_PASSPHRASE").ok();
+            let passphrase = passphrase.as_deref().filter(|text| !text.is_empty());
+            let server = match HostedServer::serve_workspace(&p, &w, passphrase) {
                 Ok(s) => s,
                 Err(err) => {
-                    println!("{}", err.to_envelope().to_canonical_string());
-                    return ExitCode::from(1);
+                    let refusal = err.to_envelope();
+                    println!("{}", reply::to_wire(&refusal));
+                    return ExitCode::from(reply::exit_code(&refusal));
                 }
             };
             let ready = JsonValue::obj(vec![
@@ -1250,6 +366,10 @@ fn main() -> ExitCode {
                 (
                     "mcp_sock",
                     JsonValue::str_val(server.mcp_socket().to_string_lossy().as_ref()),
+                ),
+                (
+                    "operator_sock",
+                    JsonValue::str_val(server.operator_socket().to_string_lossy().as_ref()),
                 ),
                 (
                     "workspace_root",
@@ -1278,11 +398,7 @@ fn main() -> ExitCode {
                 ("clean_teardown", JsonValue::Bool(clean)),
             ]);
             println!("{}", done.to_canonical_string());
-            if clean {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            }
+            judged(&done, "clean_teardown", Class::Internal)
         }
         "service-worker" => {
             let mut name: Option<String> = None;
@@ -1335,21 +451,17 @@ fn main() -> ExitCode {
             };
             let Ok(token) = env::var("FOS_SERVICE_TOKEN") else {
                 eprintln!("service-worker requires FOS_SERVICE_TOKEN");
-                return ExitCode::from(1);
+                return ExitCode::from(2);
             };
             if token.is_empty() {
                 eprintln!("service-worker requires non-empty FOS_SERVICE_TOKEN");
-                return ExitCode::from(1);
+                return ExitCode::from(2);
             }
             let token_digest = blake3_hex(token.as_bytes());
             match fs::symlink_metadata(&sock_path) {
                 Ok(meta) if meta.file_type().is_socket() => {
                     if let Err(e) = fs::remove_file(&sock_path) {
-                        eprintln!(
-                            "service-worker remove stale socket {}: {e}",
-                            sock_path.display()
-                        );
-                        return ExitCode::from(1);
+                        return worker_io("remove stale socket", &sock_path, &e);
                     }
                 }
                 Ok(_) => {
@@ -1357,24 +469,17 @@ fn main() -> ExitCode {
                         "service-worker refused to overwrite non-socket path {}",
                         sock_path.display()
                     );
-                    return ExitCode::from(1);
+                    return ExitCode::from(Class::Conflict.exit_code());
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    eprintln!("service-worker stat {}: {e}", sock_path.display());
-                    return ExitCode::from(1);
-                }
+                Err(e) => return worker_io("stat", &sock_path, &e),
             }
             let listener = match UnixListener::bind(&sock_path) {
                 Ok(l) => l,
-                Err(e) => {
-                    eprintln!("service-worker bind {}: {e}", sock_path.display());
-                    return ExitCode::from(1);
-                }
+                Err(e) => return worker_io("bind", &sock_path, &e),
             };
             if let Err(e) = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)) {
-                eprintln!("service-worker protect {}: {e}", sock_path.display());
-                return ExitCode::from(1);
+                return worker_io("protect", &sock_path, &e);
             }
             // The server holds the other end of this pipe and never writes to it.
             // When the server is gone, however it ended, the read ends, and so
@@ -1545,10 +650,31 @@ fn parse_u64_arg(flag: &str, raw: Option<&String>) -> Result<u64, String> {
         .map_err(|_| format!("invalid unsigned integer `{s}` for {flag}"))
 }
 
-fn emit_workflow_result(schema: &str, res: Result<JsonValue, WorkflowError>) -> ExitCode {
+/// Exit 0 when the report says yes, and the code of `class` when it does not.
+fn judged(report: &JsonValue, field: &str, class: Class) -> ExitCode {
+    match report.get(field).and_then(JsonValue::as_bool) {
+        Some(true) => ExitCode::SUCCESS,
+        _ => ExitCode::from(class.exit_code()),
+    }
+}
+
+/// The exit code of the dictionary for an error that ended a command.
+fn failed(cmd: &str, error: PlaneError) -> ExitCode {
+    let refusal = WorkflowError::from_plane(error);
+    eprintln!("{cmd} failed: {}: {}", refusal.code, refusal.message);
+    ExitCode::from(reply::class_of(refusal.code).exit_code())
+}
+
+fn worker_io(doing: &str, sock: &Path, error: &io::Error) -> ExitCode {
+    let what = format!("{doing} {}: {error}", sock.display());
+    failed("service-worker", PlaneError::Io(what))
+}
+
+fn emit_workflow_result(method: &str, res: Result<JsonValue, WorkflowError>) -> ExitCode {
     let env = match res {
         Ok(mut env) => {
-            reply::set_meta(&mut env, "schema", JsonValue::str_val(schema));
+            let schema = JsonValue::str_val(schema_name(method));
+            reply::set_meta(&mut env, "schema", schema);
             env
         }
         Err(err) => err.to_envelope(),

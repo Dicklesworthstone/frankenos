@@ -271,7 +271,7 @@ impl ConfigTransactor {
         if rec.kind == WitnessKind::OpCommit {
             let field = |key: &str| rec.payload.get(key);
             match field("method").and_then(JsonValue::as_str) {
-                Some("config.commit") => drop(self.apply_batch(rec)?),
+                Some("config.commit" | "config.rollback") => drop(self.apply_batch(rec)?),
                 Some("config.trial_confirmed") => self.apply_confirmation(rec)?,
                 Some("config.authority_spend") => {
                     let units = field("units").and_then(JsonValue::as_u64);
@@ -394,9 +394,17 @@ impl ConfigTransactor {
         Err(damaged(rec, "it confirms no running trial"))
     }
 
-    fn pending_trial(&self) -> Option<&GuardedTrial> {
+    pub(crate) fn pending_trial(&self) -> Option<&GuardedTrial> {
         let trial = self.active_trial.as_ref();
         trial.filter(|t| t.outcome == TrialOutcome::Pending)
+    }
+
+    /// Who started the trial that runs now.
+    pub(crate) fn trial_owner(&self) -> Option<&str> {
+        let revision = self.pending_trial()?.trial_revision;
+        let mut history = self.history.iter();
+        let started = history.find(|rev| rev.revision == revision)?;
+        Some(&started.principal)
     }
 
     /// The keys whose value the log does not say.
@@ -660,8 +668,14 @@ impl ConfigTransactor {
         let prev_head = &self.authority_head;
         let new_head = batch_head(prev_head, next_rev, principal, kind, changes);
         let values = changes.iter().map(|(k, v)| (k.clone(), v.to_json()));
+        // The log takes a request and its answer only under one method. In older logs
+        // a rollback has the first of these.
+        let method = match kind {
+            BatchKind::Rollback => ("method", JsonValue::str_val("config.rollback")),
+            _ => ("method", JsonValue::str_val("config.commit")),
+        };
         let mut fields = vec![
-            ("method", JsonValue::str_val("config.commit")),
+            method,
             ("batch_kind", JsonValue::str_val(kind.as_str())),
             ("revision", JsonValue::Int(next_rev_i64)),
             ("prev_head", JsonValue::str_val(prev_head)),

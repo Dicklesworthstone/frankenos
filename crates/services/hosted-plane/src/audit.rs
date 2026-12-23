@@ -386,13 +386,18 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
             vec![named("/services", "service").or_else(|| named("/services", "name"))?]
         }
         // Until `fos-zckc7.15` the record did not say which settings changed.
-        "config.commit" => match field(rec, "changes") {
+        "config.commit" | "config.rollback" => match field(rec, "changes") {
             Some(changes) => {
                 let keys = changes.as_object()?.keys();
                 keys.map(|key| format!("/config/{}", part(key))).collect()
             }
             None => vec!["/config".into()],
         },
+        // The record of the new root says that it changed.
+        "depot.publish" | "oci.import" if rec.kind == WitnessKind::OpIntent => {
+            let domain = named("/depot", "domain")?;
+            vec![named(&domain, "root_name")?]
+        }
         // The record of the mail itself says that there is mail.
         "mail.send" if rec.kind == WitnessKind::OpIntent => vec![named("/mail", "recipient")?],
         // The rest changes what the server knows, and none of the places. What a
@@ -411,6 +416,9 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | "budget.carve"
         | "config.authority_spend"
         | "config.trial_confirmed"
+        | "crash.vault_closed"
+        | "crash.vault_opened"
+        | "depot.publish"
         | "edit.refused"
         | "exposure.cancel"
         | "exposure.reconcile"
@@ -421,6 +429,9 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | "lease.renew"
         | "log.cut"
         | "log.gap"
+        | "oci.import"
+        | "request.done"
+        | "session.end"
         | "workspace.epoch.advance"
         | "workspace.idem.compact"
         | "workspace.init" => return Some(Said::Nothing),
@@ -1516,6 +1527,7 @@ mod tests {
             (OpCommit, "oci.materialize", "/workspace/zones/zone"),
             (OpCommit, "config.views", "/workspace/zones/zone/etc"),
             (OpCommit, "config.commit", "/config/a.b"),
+            (OpCommit, "config.rollback", "/config/a.b"),
             (OpCommit, "service.start", "/services/name"),
             (OpCommit, "service.stop", "/services/name"),
             (DepotPublish, "", "/depot/domain/root_name"),
@@ -1528,7 +1540,8 @@ mod tests {
             let mut bare = record(1, kind, what);
             let method = ("method", JsonValue::str_val(what));
             bare.payload = JsonValue::obj(vec![method]);
-            let expected = (what == "config.commit").then(|| vec!["/config".to_owned()]);
+            let settings = matches!(what, "config.commit" | "config.rollback");
+            let expected = settings.then(|| vec!["/config".to_owned()]);
             assert_eq!(said(&bare), expected.map(Said::Changed), "{what}");
         }
         let begins = Said::Begins(vec!["/workspace/dir/file".into()]);
@@ -1566,8 +1579,9 @@ mod tests {
             for (head, kind) in heads {
                 for rest in source[..end].split(head).skip(1) {
                     let name = rest.split('"').next().unwrap();
-                    // Requests to another program, which are not in the log.
-                    if !name.starts_with("tools/") {
+                    // Requests to another program or to the server are not in the
+                    // log. A session has a record of a kind of its own there.
+                    if !name.starts_with("tools/") && name != "session.register" {
                         found.insert(name);
                         assert!(said(&record(1, kind, name)).is_some(), "{name}");
                     }

@@ -153,6 +153,7 @@ pub struct CredentialRef {
     pub adapter: String,
     pub allowed_destination: String,
     pub allowed_ops: BTreeSet<CustodyOp>,
+    /// The number of the only session that can use it.
     pub bound_session_id: String,
     pub remaining_uses: u32,
 }
@@ -161,6 +162,8 @@ pub struct CredentialRef {
 pub struct BrokerSignRequest {
     pub ref_id: String,
     pub client_id: String,
+    /// The session that sent the request, as the server knows it. An argument of the
+    /// caller must never end up here (`fos-zckc7.19`).
     pub session_binding: String,
     pub destination: String,
     pub payload_digest: String,
@@ -199,6 +202,7 @@ pub enum SecretError {
     OperatorRoleRequired,
     BrokerRoleRequired,
     InvalidOperatorPassphrase,
+    PassphraseNotSet,
     ReleaseProfileMismatch { expected: String, observed: String },
     HostConfigDigestMismatch { expected: String, observed: String },
     UnsignedReleaseRefused,
@@ -206,6 +210,7 @@ pub enum SecretError {
     RawBytesForbiddenOutsideCustody,
     UnknownSecret(String),
     SecretRevoked(String),
+    VersionConflict { expected: u64, current: u64 },
     UnknownCredentialRef(String),
     ClientIdentityMismatch,
     OperationNotAuthorized(CustodyOp),
@@ -225,13 +230,21 @@ impl fmt::Display for SecretError {
             Self::SessionBindingMismatch { .. } => {
                 write!(f, "session binding mismatch for credential reference")
             }
+            Self::VersionConflict { expected, current } => write!(
+                f,
+                "the secret has version {current} and not {expected}. Nothing was replaced"
+            ),
+            Self::PassphraseNotSet => f.write_str(
+                "nobody gave this server a passphrase for its vault. Start it with one in FOS_VAULT_PASSPHRASE",
+            ),
             other => write!(f, "{other:?}"),
         }
     }
 }
 
 pub struct SecretsVault {
-    operator_passphrase_digest: String,
+    /// Without one the vault stays locked.
+    operator_passphrase_digest: Option<String>,
     seal_policy: SimulatedSealPolicy,
     observed_boot: ObservedBootProfile,
     unlocked_by: Option<String>,
@@ -249,7 +262,7 @@ pub struct SecretsVault {
 impl SecretsVault {
     pub fn open(
         witness: HostedWitness,
-        operator_passphrase: &str,
+        operator_passphrase: Option<&str>,
         seal_policy: SimulatedSealPolicy,
         initial_boot: ObservedBootProfile,
     ) -> Self {
@@ -259,7 +272,7 @@ impl SecretsVault {
             .apply_all(witness.records())
             .map(|()| custody_cache);
         Self {
-            operator_passphrase_digest: blake3_hex(operator_passphrase.as_bytes()),
+            operator_passphrase_digest: operator_passphrase.map(|p| blake3_hex(p.as_bytes())),
             seal_policy,
             observed_boot: initial_boot,
             unlocked_by: None,
@@ -398,10 +411,10 @@ impl SecretsVault {
             return Err(SecretError::OperatorRoleRequired);
         };
         Self::validate_actor(operator_id)?;
-        if !ct_eq_str(
-            &blake3_hex(passphrase.as_bytes()),
-            &self.operator_passphrase_digest,
-        ) {
+        let Some(expected) = &self.operator_passphrase_digest else {
+            return Err(SecretError::PassphraseNotSet);
+        };
+        if !ct_eq_str(&blake3_hex(passphrase.as_bytes()), expected) {
             return Err(SecretError::InvalidOperatorPassphrase);
         }
         match self.evaluate_seal() {
@@ -448,6 +461,11 @@ impl SecretsVault {
                 Err(err)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.require_unlocked_and_unsealed().is_ok()
     }
 
     fn require_unlocked_and_unsealed(&self) -> Result<(), SecretError> {
@@ -525,6 +543,7 @@ impl SecretsVault {
         role: &VaultRole,
         secret_id: &str,
         new_raw_bytes: Vec<u8>,
+        expected_version: u64,
     ) -> Result<u64, SecretError> {
         let VaultRole::OperatorUnlock { operator_id } = role else {
             return Err(SecretError::OperatorRoleRequired);
@@ -538,6 +557,12 @@ impl SecretsVault {
                 .ok_or_else(|| SecretError::UnknownSecret(secret_id.to_string()))?;
             if entry.revoked {
                 return Err(SecretError::SecretRevoked(secret_id.to_string()));
+            }
+            if entry.version != expected_version {
+                return Err(SecretError::VersionConflict {
+                    expected: expected_version,
+                    current: entry.version,
+                });
             }
             entry
                 .version
@@ -1598,7 +1623,12 @@ pub fn run_sec05_integrated(
     let canary_secret = "SEC05_CREDENTIAL_CANARY_7741_DO_NOT_LEAK";
     let rotated_secret = "SEC05_ROTATED_CANARY_8852_DO_NOT_LEAK";
 
-    let mut vault = SecretsVault::open(witness, "operator-unlock-pass-1", policy, boot_v2.clone());
+    let mut vault = SecretsVault::open(
+        witness,
+        Some("operator-unlock-pass-1"),
+        policy,
+        boot_v2.clone(),
+    );
     vault
         .unlock_vault(&op_role, "operator-unlock-pass-1")
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
@@ -1703,7 +1733,12 @@ pub fn run_sec05_integrated(
         Err(SecretError::SessionBindingMismatch { .. })
     );
     let new_ver = vault
-        .rotate_secret(&op_role, "gh-push-key", rotated_secret.as_bytes().to_vec())
+        .rotate_secret(
+            &op_role,
+            "gh-push-key",
+            rotated_secret.as_bytes().to_vec(),
+            1,
+        )
         .map_err(|e| PlaneError::InvalidInput(e.to_string()))?;
     let sign_after_rot = vault
         .broker_sign(

@@ -10,5 +10,7 @@ pub mod fos_cli;
 pub mod hosted;
 pub mod json;
 pub mod parser;
+pub mod plane_session;
+pub mod secret_input;
 pub mod sha256;
 pub mod validator;

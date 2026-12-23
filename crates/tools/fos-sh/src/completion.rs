@@ -551,6 +551,23 @@ fn redact_cmd_substs_in_token(tok: &str, depth: usize) -> String {
     out
 }
 
+/// Whether this command reads a secret from its input.
+fn takes_secret(head: &[String]) -> bool {
+    let [first, second, third] = head else {
+        return false;
+    };
+    matches!(
+        (first.as_str(), second.as_str(), third.as_str()),
+        ("fos", "secret", "unlock" | "add" | "rotate")
+            | (
+                "fos",
+                "crash",
+                "unlock-vault" | "seal-core" | "open-harvest"
+            )
+            | ("fos", "service" | "zone", "check-auth")
+    )
+}
+
 fn redact_history_tokens(line: &str, depth: usize) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -562,6 +579,10 @@ fn redact_history_tokens(line: &str, depth: usize) -> String {
     let mut skip_redir_target = false;
     let mut saw_auth_header = false;
     let mut redact_nested_script_next = false;
+    // Where `out` has the words of an `echo` or a `printf`: of the running one from here on,
+    // and of those before it in this pipeline.
+    let mut says_from = None;
+    let mut said: Vec<(usize, usize)> = Vec::new();
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace()
             || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')' | b'\n')
@@ -574,6 +595,13 @@ fn redact_history_tokens(line: &str, depth: usize) -> String {
                 skip_redir_target = false;
                 saw_auth_header = false;
                 redact_nested_script_next = false;
+                let two = |at: Option<usize>| at.and_then(|at| bytes.get(at)) == Some(&b'|');
+                let pipe = bytes[i] == b'|' && !two(i.checked_sub(1)) && !two(Some(i + 1));
+                match says_from.take() {
+                    Some(from) if pipe => said.push((from, out.len())),
+                    _ if !pipe => said.clear(),
+                    _ => {}
+                }
             }
             out.push(bytes[i] as char);
             i += 1;
@@ -673,7 +701,7 @@ fn redact_history_tokens(line: &str, depth: usize) -> String {
                 || unquoted.starts_with("--role=")
             {
                 // Flag without separate value token; does not advance command head or positional index.
-            } else if matches!(unquoted, "--actor" | "--role") {
+            } else if matches!(unquoted, "--actor" | "--role" | "--expected-version") {
                 skip_flag_value = true;
             } else if cmd_head.len() < 3 {
                 if cmd_head
@@ -684,6 +712,14 @@ fn redact_history_tokens(line: &str, depth: usize) -> String {
                     redact_nested_script_next = true;
                 }
                 cmd_head.push(unquoted.to_string());
+                if cmd_head.len() == 1 && matches!(unquoted, "echo" | "printf") {
+                    says_from = Some(out.len() + tok.len());
+                }
+                if takes_secret(&cmd_head) {
+                    for (from, to) in said.drain(..).rev() {
+                        out.replace_range(from..to, " [REDACTED] ");
+                    }
+                }
             } else {
                 let secret_pos = match (
                     cmd_head[0].as_str(),

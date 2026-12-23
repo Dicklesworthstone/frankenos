@@ -487,8 +487,8 @@ fn stale_epoch_err(presented: u64, current: u64) -> WorkflowError {
         "STALE_EPOCH",
         format!("idempotency epoch {presented} is behind current authenticated epoch {current}"),
         JsonValue::obj(vec![
-            ("presented_epoch", JsonValue::Int(presented as i64)),
-            ("current_epoch", JsonValue::Int(current as i64)),
+            ("presented_epoch", JsonValue::from(presented)),
+            ("current_epoch", JsonValue::from(current)),
         ]),
     )
 }
@@ -496,7 +496,7 @@ fn stale_epoch_err(presented: u64, current: u64) -> WorkflowError {
 fn edit_unknown(op_id: Option<&str>) -> WorkflowError {
     WorkflowError::new(
         "OUTCOME_UNKNOWN",
-        "edit outcome is uncertain. Query workspace-edit-status with the original key before taking further action",
+        "edit outcome is uncertain. Ask workspace.edit.status with the original key before taking further action",
         JsonValue::obj(vec![(
             "op_id",
             op_id.map_or(JsonValue::Null, JsonValue::str_val),
@@ -561,6 +561,19 @@ pub struct WorkspaceProjection {
 }
 
 impl WorkspaceProjection {
+    /// The edits that an undo takes back, the last one first.
+    fn edits_to_undo<'a>(
+        &'a self,
+        agent: Option<&'a str>,
+        to_seq: Option<u64>,
+    ) -> impl Iterator<Item = &'a CommittedEdit> {
+        let standing = self.edits.iter().rev();
+        let standing = standing.filter(|edit| edit.undone_by_seq.is_none());
+        standing
+            .filter(move |edit| to_seq.is_none_or(|cut| edit.commit_seq > cut))
+            .filter(move |edit| agent.is_none_or(|agent| edit.agent == agent))
+    }
+
     pub fn empty() -> Self {
         Self {
             applied_count: 0,
@@ -593,6 +606,11 @@ impl WorkspaceProjection {
         }
         self.applied_count == 0
             || records[self.applied_count - 1].record_hash == self.applied_head_hash
+    }
+
+    /// Whether this is what all of these records give.
+    pub(crate) fn is_of(&self, records: &[WitnessRecord]) -> bool {
+        self.applied_count == records.len() && self.matches_prefix(records)
     }
 
     pub(crate) fn catch_up(&mut self, records: &[WitnessRecord]) -> Result<(), WorkflowError> {
@@ -1141,8 +1159,8 @@ fn budget_err(err: BudgetError) -> WorkflowError {
                 "requested {requested} exceeds spendable/carvable available {available} (cleanup/final-turn reserves protected)"
             ),
             JsonValue::obj(vec![
-                ("requested", JsonValue::Int(requested as i64)),
-                ("available", JsonValue::Int(available as i64)),
+                ("requested", JsonValue::from(requested)),
+                ("available", JsonValue::from(available)),
             ]),
         ),
         BudgetError::InvalidReserveConfiguration => WorkflowError::new(
@@ -1332,6 +1350,7 @@ impl<'a> WorkspaceProfile<'a> {
 /// Bytes that must not get into a log or a store.
 pub(crate) fn is_protected(vault: Option<&SecretsVault>, bytes: &[u8]) -> bool {
     vault.is_some_and(|vault| vault.contains_credential(bytes))
+        || crate::session::shows_secret(bytes)
         || FORBIDDEN_SECRET_MARKERS.iter().any(|marker| {
             bytes
                 .windows(marker.len())
@@ -1340,7 +1359,7 @@ pub(crate) fn is_protected(vault: Option<&SecretsVault>, bytes: &[u8]) -> bool {
 }
 
 /// The names that the server gives to its own operations, without their number.
-const SERVER_OPERATIONS: [&str; 17] = [
+const SERVER_OPERATIONS: [&str; 19] = [
     "op-carve",
     "op-discard",
     "op-edit",
@@ -1358,6 +1377,8 @@ const SERVER_OPERATIONS: [&str; 17] = [
     "op-swarm",
     "op-undo",
     "op-ws-init",
+    "sec05",
+    "sec08",
 ];
 
 /// No client may use such a name. The next one can be guessed, and whoever takes
@@ -1818,7 +1839,10 @@ fn check_witness_u64(val: u64, name: &str) -> Result<(), WorkflowError> {
         return Err(WorkflowError::new(
             "INVALID_INPUT",
             format!("{name} exceeds the Witness integer range"),
-            JsonValue::Null,
+            JsonValue::obj(vec![
+                (name, JsonValue::from(val)),
+                ("most", JsonValue::Int(i64::MAX)),
+            ]),
         ));
     }
     Ok(())
@@ -2549,13 +2573,7 @@ pub fn workspace_epoch_advance<'a>(
     new_epoch: u64,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(actor)?;
-    if new_epoch > i64::MAX as u64 {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            "epoch exceeds the Witness integer range",
-            JsonValue::Null,
-        ));
-    }
+    check_witness_u64(new_epoch, "epoch")?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let profile = writer.profile;
@@ -2601,13 +2619,7 @@ pub fn workspace_idem_compact<'a>(
     through_seq: u64,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(actor)?;
-    if through_seq > i64::MAX as u64 {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            "compact_through_seq exceeds the Witness integer range",
-            JsonValue::Null,
-        ));
-    }
+    check_witness_u64(through_seq, "compact_through_seq")?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
     let profile = writer.profile;
@@ -2761,20 +2773,8 @@ fn edit_in_scoped(
     if let Some(session) = scope.session {
         validate_session_id(session)?;
     }
-    if scope.epoch > i64::MAX as u64 {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            "epoch exceeds the Witness integer range",
-            JsonValue::Null,
-        ));
-    }
-    if cost > i64::MAX as u64 {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            "cost exceeds the Witness integer range",
-            JsonValue::Null,
-        ));
-    }
+    check_witness_u64(scope.epoch, "epoch")?;
+    check_witness_u64(cost, "cost")?;
     if new_bytes.len() > MAX_EDIT_BYTES {
         return Err(WorkflowError::new(
             "EDIT_TOO_LARGE",
@@ -3117,16 +3117,7 @@ fn undo_in(
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
 
-    // Collect non-undone edits matching filter, in reverse commit order.
-    let targets: Vec<CommittedEdit> = proj
-        .edits
-        .iter()
-        .rev()
-        .filter(|e| e.undone_by_seq.is_none())
-        .filter(|e| to_seq.is_none_or(|cut| e.commit_seq > cut))
-        .filter(|e| filter_agent.is_none_or(|a| e.agent == a))
-        .cloned()
-        .collect();
+    let targets: Vec<CommittedEdit> = proj.edits_to_undo(filter_agent, to_seq).cloned().collect();
 
     // Refuse out-of-order per-agent undo if a later non-undone edit by another agent touched
     // the same path (would otherwise silently clobber later work).
@@ -3601,7 +3592,6 @@ pub(crate) fn live_swarm(
             JsonValue::Null,
         )
     };
-    let fields = args.as_object().ok_or_else(invalid)?;
     let run_id = args
         .get("run_id")
         .and_then(JsonValue::as_str)
@@ -3611,13 +3601,6 @@ pub(crate) fn live_swarm(
         || !run_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || (status && fields.len() != 1)
-        || fields.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "run_id" | "agents" | "per_agent_budget" | "undo"
-            )
-        })
     {
         return Err(invalid());
     }
@@ -3959,30 +3942,12 @@ pub fn workspace_situation<'a>(
     ))
 }
 
-/// Query Witness & rebuilt `HostedAtlas` with optional filters (`kind`, `agent`, `path` substring).
-/// When `reset_view` is true, zeroes `atlas.view` before rebuilding strictly from `witness.log`.
-pub fn workspace_atlas_query(
-    profile_root: &Path,
-    kind_filter: Option<&str>,
-    agent_filter: Option<&str>,
-    path_substr: Option<&str>,
-    reset_view: bool,
-) -> Result<JsonValue, WorkflowError> {
-    query_workspace_records(
-        profile_root,
-        None,
-        kind_filter,
-        agent_filter,
-        path_substr,
-        reset_view,
-    )
-}
-
-// The local profile owner can inspect the full log. On either socket the
-// caller is independent of the optional agent filter supplied in the query.
+/// The records of the log and the view of them, with optional filters (`kind`, `agent`, a part of the
+/// path). With `reset_view` the view is built again from the log alone. The caller is independent of
+/// the filter for an agent: it sees records of runs of a swarm only if they are its own.
 pub(crate) fn query_workspace_records<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
-    viewer: Option<&str>,
+    viewer: &str,
     kind_filter: Option<&str>,
     agent_filter: Option<&str>,
     path_substr: Option<&str>,
@@ -3999,7 +3964,7 @@ pub(crate) fn query_workspace_records<'a>(
     let matches: Vec<JsonValue> = records
         .iter()
         .filter(|rec| {
-            viewer.is_none_or(|actor| actor == rec.principal)
+            viewer == rec.principal
                 || rec.payload.get("method").and_then(JsonValue::as_str) != Some(SWARM_RUN)
         })
         .filter(|rec| kind_filter.is_none_or(|k| rec.kind.as_str() == k))
@@ -4034,304 +3999,6 @@ pub(crate) fn query_workspace_records<'a>(
             ("records", JsonValue::Array(matches)),
         ]),
     ))
-}
-
-/// Run a real end-to-end multi-agent workflow against `workspace_root`:
-/// 1. Initializes isolated profile + conserved `BudgetLedger` with protected reserves.
-/// 2. Registers `agent_count` agents and carves bounded child budgets (verifying reserve protection).
-/// 3. Exercises real advisory lease contention (`LEASE_CONFLICT`), release, and monotonic `fence_token` handoff.
-/// 4. Performs real guarded edits on real files in `workspace_root` (snapshotted in `depotd` + Witness intents/receipts).
-/// 5. Exercises live negative controls (workspace escape, unleased edit, secret canary refusal, idempotent retry,
-///    and empty-Atlas rebuild parity).
-/// 6. Optionally runs full-session `workspace_undo` and proves byte-for-byte workspace restoration.
-pub fn workspace_swarm_run(
-    profile_root: &Path,
-    workspace_root: &Path,
-    agent_count: usize,
-    total_budget: u64,
-    undo_at_end: bool,
-) -> Result<JsonValue, WorkflowError> {
-    if !(2..=12).contains(&agent_count) {
-        return Err(WorkflowError::new(
-            "INVALID_INPUT",
-            format!("agent_count must be between 2 and 12 (got {agent_count})"),
-            JsonValue::Null,
-        ));
-    }
-    let cleanup_reserve = (total_budget / 10).max(20);
-    let final_turn_reserve = (total_budget / 10).max(20);
-    let spendable = total_budget
-        .checked_sub(cleanup_reserve + final_turn_reserve)
-        .ok_or_else(|| {
-            WorkflowError::new(
-                "INVALID_BUDGET_RESERVES",
-                "total_budget too small for protected reserves",
-                JsonValue::Null,
-            )
-        })?;
-    let per_agent = spendable / (agent_count as u64);
-    if per_agent < 25 {
-        return Err(WorkflowError::new(
-            "INVALID_BUDGET_RESERVES",
-            format!(
-                "per-agent budget {per_agent} too small; provide --budget >= {}",
-                agent_count * 40 + 40
-            ),
-            JsonValue::Null,
-        ));
-    }
-
-    let init_env = workspace_init(
-        profile_root,
-        workspace_root,
-        total_budget,
-        cleanup_reserve,
-        final_turn_reserve,
-    )?;
-    let initial_tree_digest = init_env
-        .get("data")
-        .and_then(|d| d.get("initial_tree_digest"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    // Carve bounded child budgets for every agent (keeping child reserves protected too).
-    let mut agents: Vec<String> = Vec::with_capacity(agent_count);
-    for idx in 1..=agent_count {
-        let agent = format!("agent-{idx}");
-        let child_res = 5u64;
-        workspace_budget_carve(
-            profile_root,
-            workspace_root,
-            &agent,
-            per_agent,
-            child_res,
-            child_res,
-        )?;
-        agents.push(agent);
-    }
-
-    // Negative control 1: trying to carve past protected root reserves MUST fail closed.
-    let over_carve_refused = matches!(
-        workspace_budget_carve(profile_root, workspace_root, "agent-overflow", total_budget, 0, 0),
-        Err(ref e) if e.code == "BUDGET_EXCEEDED"
-    );
-
-    // Real lease contention + handoff on a shared workspace file.
-    let shared_path = "shared/coordination.txt";
-    let l1 = workspace_lease_acquire(
-        profile_root,
-        workspace_root,
-        &agents[0],
-        shared_path,
-        "initial shared edit",
-        None,
-    )?;
-    let fence_1 = l1
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
-
-    let lease_conflict_detected = matches!(
-        workspace_lease_acquire(profile_root, workspace_root, &agents[1], shared_path, "contend", None),
-        Err(ref e) if e.code == "LEASE_CONFLICT"
-    );
-
-    // Negative controls on edit: escape, unleased, secret canary.
-    let profile = WorkspaceProfile::offline(profile_root);
-    let escape_refused = matches!(
-        workspace_edit(profile, workspace_root, &agents[0], "../escape.txt", b"bad", 1, None),
-        Err(ref e) if e.code == "WORKSPACE_ESCAPE_REFUSED"
-    );
-    let unleased_refused = matches!(
-        workspace_edit(profile, workspace_root, &agents[1], "notes/unleased.txt", b"nope", 1, None),
-        Err(ref e) if e.code == "LEASE_REQUIRED"
-    );
-    let exfil_refused = matches!(
-        workspace_edit(
-            profile,
-            workspace_root,
-            &agents[0],
-            shared_path,
-            b"AWS_SECRET_ACCESS_KEY=FOS_SECRET_CANARY_9999\n",
-            1,
-            None,
-        ),
-        Err(ref e) if e.code == "EXFIL_REFUSED"
-    );
-
-    // Agent 1 edits shared file with idempotency key, then retries -> replayed=true, charged=0!
-    let shared_v1 = format!("owner={}\nrevision=1\n", agents[0]);
-    workspace_edit(
-        profile,
-        workspace_root,
-        &agents[0],
-        shared_path,
-        shared_v1.as_bytes(),
-        5,
-        Some("idem-shared-v1"),
-    )?;
-    let retry = workspace_edit(
-        profile,
-        workspace_root,
-        &agents[0],
-        shared_path,
-        shared_v1.as_bytes(),
-        5,
-        Some("idem-shared-v1"),
-    )?;
-    let idem_replayed = retry
-        .get("data")
-        .and_then(|d| d.get("replayed"))
-        .and_then(JsonValue::as_bool)
-        == Some(true)
-        && retry
-            .get("data")
-            .and_then(|d| d.get("charged"))
-            .and_then(JsonValue::as_u64)
-            == Some(0);
-
-    // Agent 1 releases shared lease; Agent 2 acquires with strictly higher fence_token and updates it.
-    workspace_lease_release(profile_root, workspace_root, &agents[0], shared_path)?;
-    let l2 = workspace_lease_acquire(
-        profile_root,
-        workspace_root,
-        &agents[1],
-        shared_path,
-        "handoff edit",
-        None,
-    )?;
-    let fence_2 = l2
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(0);
-    let shared_v2 = format!("owner={}\nprevious={}\nrevision=2\n", agents[1], agents[0]);
-    workspace_edit(
-        profile,
-        workspace_root,
-        &agents[1],
-        shared_path,
-        shared_v2.as_bytes(),
-        5,
-        Some("idem-shared-v2"),
-    )?;
-
-    // Every agent performs a real leased edit on its own workspace file.
-    for (idx, agent) in agents.iter().enumerate() {
-        let rel = format!("agents/{agent}.txt");
-        workspace_lease_acquire(
-            profile_root,
-            workspace_root,
-            agent,
-            &rel,
-            "agent slice",
-            None,
-        )?;
-        let body = format!("principal={agent}\nslot={}\nstatus=completed\n", idx + 1);
-        workspace_edit(
-            profile,
-            workspace_root,
-            agent,
-            &rel,
-            body.as_bytes(),
-            4,
-            Some(&format!("idem-{agent}-1")),
-        )?;
-        workspace_lease_release(profile_root, workspace_root, agent, &rel)?;
-    }
-    workspace_lease_release(profile_root, workspace_root, &agents[1], shared_path)?;
-
-    // Prove empty-Atlas rebuild parity before optional undo.
-    let pre_sit = workspace_situation(profile_root, workspace_root)?;
-    let live_cut = pre_sit
-        .get("data")
-        .and_then(|d| d.get("atlas_cut_digest"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let rebuilt_q = workspace_atlas_query(profile_root, None, None, None, true)?;
-    let rebuilt_cut = rebuilt_q
-        .get("data")
-        .and_then(|d| d.get("atlas"))
-        .and_then(|a| a.get("cut_digest"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let atlas_rebuild_parity = !live_cut.is_empty() && live_cut == rebuilt_cut;
-
-    // Verify no secret canary leaked into witness.log.
-    let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
-    let raw_witness = fs::read_to_string(
-        jail.resolve_rel(WITNESS_FILE)
-            .map_err(WorkflowError::from_plane)?,
-    )
-    .map_err(|e| WorkflowError::new("IO_ERROR", e.to_string(), JsonValue::Null))?;
-    let zero_secret_leak = !raw_witness.contains("FOS_SECRET_CANARY_9999");
-
-    let undo_restored_exact_tree = if undo_at_end {
-        let undo_res = workspace_undo(profile_root, workspace_root, "operator", None, None, false)?;
-        undo_res
-            .get("data")
-            .and_then(|d| d.get("matches_initial_tree"))
-            .and_then(JsonValue::as_bool)
-            == Some(true)
-    } else {
-        false
-    };
-
-    let final_sit = workspace_situation(profile_root, workspace_root)?;
-    let all_passed = over_carve_refused
-        && lease_conflict_detected
-        && escape_refused
-        && unleased_refused
-        && exfil_refused
-        && idem_replayed
-        && fence_2 > fence_1
-        && atlas_rebuild_parity
-        && zero_secret_leak
-        && (!undo_at_end || undo_restored_exact_tree);
-
-    let report = JsonValue::obj(vec![
-        ("agents", JsonValue::Int(agent_count as i64)),
-        (
-            "initial_tree_digest",
-            JsonValue::str_val(&initial_tree_digest),
-        ),
-        ("over_carve_refused", JsonValue::Bool(over_carve_refused)),
-        (
-            "lease_conflict_detected",
-            JsonValue::Bool(lease_conflict_detected),
-        ),
-        (
-            "fence_handoff_monotonic",
-            JsonValue::Bool(fence_2 > fence_1),
-        ),
-        ("escape_refused", JsonValue::Bool(escape_refused)),
-        ("unleased_refused", JsonValue::Bool(unleased_refused)),
-        ("exfil_refused", JsonValue::Bool(exfil_refused)),
-        ("zero_secret_leak", JsonValue::Bool(zero_secret_leak)),
-        ("idempotency_replayed", JsonValue::Bool(idem_replayed)),
-        (
-            "atlas_rebuild_parity",
-            JsonValue::Bool(atlas_rebuild_parity),
-        ),
-        ("undo_executed", JsonValue::Bool(undo_at_end)),
-        (
-            "undo_restored_exact_tree",
-            JsonValue::Bool(undo_restored_exact_tree),
-        ),
-        (
-            "situation",
-            final_sit.get("data").cloned().unwrap_or(JsonValue::Null),
-        ),
-    ]);
-    if !all_passed {
-        let message = "a check of the swarm run failed. The evidence says which";
-        return Err(WorkflowError::new("SWARM_CHECK_FAILED", message, report));
-    }
-    Ok(ok_envelope("COOPERATIVE_GATE", report))
 }
 
 fn validate_branch_name(branch: &str) -> Result<(), WorkflowError> {
@@ -4910,28 +4577,58 @@ fn promotion_of(branch: &str, force: bool, plan: &Promotion) -> Effect {
             ("after", digest(after)),
         ])
     };
-    let mut files: Vec<_> = changes.iter().map(row).collect();
-    let all = JsonValue::Array(files.clone()).to_canonical_string();
-    files.truncate(NAMED_CHANGES);
+    let mut details = named_changes(changes.iter().map(row).collect());
+    details.extend([
+        // Who chose the paths.
+        ("agent", JsonValue::str_val(&plan.author)),
+        ("force", JsonValue::Bool(force)),
+        ("overridden_leases", plan.overridden.clone()),
+    ]);
     Effect {
         method: "workspace.promote".into(),
         target: branch.into(),
-        details: JsonValue::obj(vec![
-            // Who chose the paths.
-            ("agent", JsonValue::str_val(&plan.author)),
-            ("force", JsonValue::Bool(force)),
-            ("files_changed", JsonValue::Int(changes.len() as i64)),
-            (
-                "files_not_named",
-                JsonValue::Int((changes.len() - files.len()) as i64),
-            ),
-            ("files", JsonValue::Array(files)),
-            (
-                "files_digest",
-                JsonValue::str_val(blake3_hex(all.as_bytes())),
-            ),
-            ("overridden_leases", plan.overridden.clone()),
-        ]),
+        details: JsonValue::obj(details),
+    }
+}
+
+/// The first of these files, how many are left out, and a digest of all.
+fn named_changes(mut files: Vec<JsonValue>) -> Vec<(&'static str, JsonValue)> {
+    let all = JsonValue::Array(files.clone()).to_canonical_string();
+    let count = files.len();
+    files.truncate(NAMED_CHANGES);
+    let left_out = count - files.len();
+    vec![
+        ("files_changed", JsonValue::Int(count as i64)),
+        ("files_not_named", JsonValue::Int(left_out as i64)),
+        ("files", JsonValue::Array(files)),
+        (
+            "files_digest",
+            JsonValue::str_val(blake3_hex(all.as_bytes())),
+        ),
+    ]
+}
+
+/// What an undo would take back now.
+pub(crate) fn undo_effect(
+    workspace: &WorkspaceProjection,
+    agent: Option<&str>,
+    to_seq: Option<u64>,
+    force: bool,
+) -> Effect {
+    let row = |edit: &CommittedEdit| {
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(&edit.path)),
+            ("agent", JsonValue::str_val(&edit.agent)),
+            ("edit", JsonValue::str_val(&edit.op_id)),
+        ])
+    };
+    let edits = workspace.edits_to_undo(agent, to_seq).map(row);
+    let mut details = named_changes(edits.collect());
+    details.push(("force", JsonValue::Bool(force)));
+    Effect {
+        method: "workspace.undo".into(),
+        target: agent.unwrap_or("every agent").into(),
+        details: JsonValue::obj(details),
     }
 }
 
@@ -4939,14 +4636,13 @@ fn promotion_of(branch: &str, force: bool, plan: &Promotion) -> Effect {
 fn plan_promotion(
     profile: WorkspaceProfile<'_>,
     jail: &ProfileJail,
-    records: &[WitnessRecord],
+    proj: &WorkspaceProjection,
     ws: &WorkspaceJail,
     branch: &str,
     actor: &str,
     force: bool,
 ) -> Result<Promotion, WorkflowError> {
     ensure_disjoint_roots(jail, ws)?;
-    let proj = projection_of(profile, records)?;
     proj.require_initialized(ws)?;
 
     let Some(br) = proj.branches.get(branch).cloned() else {
@@ -5147,7 +4843,7 @@ fn plan_promotion(
 pub(crate) fn promotion_effect(
     profile: WorkspaceProfile<'_>,
     jail: &ProfileJail,
-    records: &[WitnessRecord],
+    workspace: &WorkspaceProjection,
     workspace_root: &Path,
     branch: &str,
     actor: &str,
@@ -5155,7 +4851,7 @@ pub(crate) fn promotion_effect(
 ) -> Result<Effect, WorkflowError> {
     validate_branch_name(branch)?;
     let ws = WorkspaceJail::open(workspace_root)?;
-    let plan = plan_promotion(profile, jail, records, &ws, branch, actor, force)?;
+    let plan = plan_promotion(profile, jail, workspace, &ws, branch, actor, force)?;
     Ok(promotion_of(branch, force, &plan))
 }
 
@@ -5174,8 +4870,9 @@ pub fn workspace_promote(
     validate_agent_name(actor)?;
     let ws = WorkspaceJail::open(workspace_root)?;
     let (jail, mut witness, mut depot, _guard) = open_profile_stores(profile)?;
-    let records = witness.records();
-    let plan = plan_promotion(profile, &jail, records, &ws, branch, actor, force)?;
+    let proj = projection_of(profile, witness.records())?;
+    let plan = plan_promotion(profile, &jail, &proj, &ws, branch, actor, force)?;
+    drop(proj);
     // The files were read again after the approval was compared.
     if let Some(approved) = approved {
         let effect = promotion_of(branch, force, &plan);

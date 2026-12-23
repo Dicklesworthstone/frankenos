@@ -1,12 +1,19 @@
-//! UCR-16. Hosted profile transport. Session state belongs to the accepted
-//! stream, never to a request id, client name, or path supplied by a peer.
+//! The gateway for agents that speak the Model Context Protocol (plan §23.5).
+//!
+//! A channel that presents a session has the methods of `nerve/` as its tools,
+//! and each call goes the way of a request on `nerve.sock`. A channel without
+//! one reads the situation of the workspace and nothing else.
 use super::{
-    Arc, AtomicBool, AtomicU64, BTreeMap, BufRead, BufReader, DispatchOutcome, HostedServer,
-    HostedState, JoinHandle, JsonValue as J, MAX_FRAME_BYTES, MediationPosture, Mutex, Ordering,
-    PlaneError, Read, UnixListener, UnixStream, Write, parse_json, thread,
+    Arc, AtomicBool, AtomicU64, BTreeMap, BufRead, BufReader, Caller, DispatchOutcome, HostedState,
+    JoinHandle, JsonValue as J, MAX_FRAME_BYTES, MAX_REPLY_FRAME_BYTES, MediationPosture, Mutex,
+    Ordering, Peer, PlaneError, Read, UnixListener, UnixStream, Write, now_ms, parse_json, thread,
 };
+use crate::methods::{Contract, Method};
+use fos_kernel_crypto::sha256::sha256;
+use std::fs::File;
 use std::io;
 use std::net::Shutdown;
+use std::path::Path;
 use std::time::Duration;
 
 const LEGACY: &str = "2024-11-05";
@@ -14,30 +21,75 @@ const MODERN: &str = "2026-07-28";
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const MAX_CONNECTIONS: usize = 16;
 const SITUATION: &str = "fos_workspace_situation";
+/// In `_meta` of the handshake: the `principal` and the `secret` of a session.
+const SESSION_KEY: &str = "fos/session";
+/// In `_meta` of a call: the name of the operation, and in `_meta` of its result.
+pub(super) const OP_ID_KEY: &str = "fos/op_id";
+/// A harness shows every listed tool to its model. The other methods are behind
+/// these two (plan §23.5).
+const SEARCH: &str = "fos_catalogue_search";
+const INVOKE: &str = "fos_catalogue_invoke";
+/// The most methods that one search shows.
+const SHOWN: usize = 20;
 
-// Permission to use an operator workflow is installed through &HostedServer,
-// for a single pending handshake and exact request. No wire method installs
-// or selects a grant. Channel numbers are never reused within a server.
-#[derive(Default)]
-pub(super) struct Channels {
-    next: u64,
-    pending: BTreeMap<u64, Option<Grant>>,
+/// Who calls on a channel. The server looks at the secret again for each request,
+/// so a channel ends with its session.
+#[derive(Clone)]
+struct Who {
+    principal: String,
+    secret: String,
+    participating: bool,
 }
 
-struct Grant {
-    request: J,
-    principal: String,
-    participating: bool,
-    op_id: String,
+impl Who {
+    /// The session that a handshake presents, if it presents one.
+    fn presented(meta: &J) -> Result<Option<Self>, String> {
+        let Some(session) = meta.get(SESSION_KEY) else {
+            return Ok(None);
+        };
+        let known = only(session, &["principal", "secret", "participating"]);
+        match (string(session, "principal"), string(session, "secret")) {
+            (Some(principal), Some(secret)) if known => Ok(Some(Self {
+                principal: principal.into(),
+                secret: secret.into(),
+                participating: session.get("participating") != Some(&J::Bool(false)),
+            })),
+            _ => Err(format!(
+                "INVALID_ARGUMENT: `{SESSION_KEY}` has a `principal` and a `secret`"
+            )),
+        }
+    }
+
+    fn check(&self, host: &HostedState, peer: Peer) -> Result<(), String> {
+        let (secret, name) = (Some(self.secret.as_str()), self.principal.as_str());
+        let caller = host.sessions.caller(secret, name, false, peer, now_ms());
+        let refused = |e: super::WorkflowError| format!("{}: {}", e.code, e.message);
+        caller.map(|_| ()).map_err(refused)
+    }
+
+    /// The name of an operation whose caller gave it none. The same call with the
+    /// same key is the same operation, here and with `nervec fos` (`fos-zckc7.18`).
+    fn operation(&self, method: &str, args: &J) -> io::Result<String> {
+        let digits =
+            |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        if let Some(key) = string(args, "idempotency_key") {
+            let own = format!("fos-operation-v1\n{}\n{method}\n{key}", self.principal);
+            let named = digits(&sha256(own.as_bytes()));
+            return Ok(format!("nervec-fos-op-{}", &named[..32]));
+        }
+        let mut random = [0_u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        Ok(format!("mcp-op-{}", digits(&random)))
+    }
 }
 
 #[derive(Default)]
 enum Session {
     #[default]
     New,
-    Initializing(u64),
-    Ready(Option<Grant>),
-    Modern,
+    Initializing(Option<Who>),
+    Ready(Option<Who>),
+    Modern(Option<Who>),
 }
 
 fn string<'a>(value: &'a J, key: &str) -> Option<&'a str> {
@@ -78,12 +130,10 @@ pub(super) fn situation_tool() -> Result<J, PlaneError> {
     ]))
 }
 
-fn frame(reader: &mut impl BufRead) -> io::Result<String> {
+fn frame(reader: &mut impl BufRead, most: usize) -> io::Result<String> {
     let mut line = String::new();
-    let n = reader
-        .take((MAX_FRAME_BYTES + 1) as u64)
-        .read_line(&mut line)?;
-    if n > MAX_FRAME_BYTES || !line.ends_with('\n') {
+    let n = reader.take((most + 1) as u64).read_line(&mut line)?;
+    if n > most || !line.ends_with('\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "incomplete or oversized MCP frame",
@@ -92,10 +142,10 @@ fn frame(reader: &mut impl BufRead) -> io::Result<String> {
     Ok(line)
 }
 
-fn send(writer: &mut impl Write, message: &J) -> io::Result<()> {
+fn send(writer: &mut impl Write, message: &J, most: usize) -> io::Result<()> {
     let mut wire = super::reply::to_wire(message);
     wire.push('\n');
-    if wire.len() > MAX_FRAME_BYTES {
+    if wire.len() > most {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "oversized MCP frame",
@@ -164,16 +214,17 @@ fn serve(
     {
         return;
     }
+    let from = Peer::of(&stream);
     let mut peer = BufReader::new(stream);
     let mut session = Session::New;
-    while let Ok(line) = frame(&mut peer) {
+    while let Ok(line) = frame(&mut peer, MAX_FRAME_BYTES) {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         let outcome = match parse_json(&line) {
             Ok(request) => {
                 let Ok(mut host) = state.lock() else { break };
-                dispatch(&mut host, &mut session, tool, &request)
+                dispatch(&mut host, &mut session, from, tool, &request)
             }
             Err(_) => Some(error(&J::Null, -32700, "invalid JSON")),
         };
@@ -184,16 +235,23 @@ fn serve(
                 // Increment before writing the reply so clients observing the reply
                 // are guaranteed to see the updated `handled_requests()` count.
                 handled.fetch_add(1, Ordering::SeqCst);
-                if send(peer.get_mut(), &reply).is_err() {
+                let sent = match send(peer.get_mut(), &reply, MAX_REPLY_FRAME_BYTES) {
+                    // Nothing of it was sent. The call itself was carried out.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        let id = reply.get("id").unwrap_or(&J::Null);
+                        let why = "the result is too large to send. Ask for less";
+                        let DispatchOutcome::Reply(short) = error(id, -32603, why) else {
+                            break;
+                        };
+                        send(peer.get_mut(), &short, MAX_REPLY_FRAME_BYTES)
+                    }
+                    sent => sent,
+                };
+                if sent.is_err() {
                     break;
                 }
             }
         }
-    }
-    if let Session::Initializing(number) = session
-        && let Ok(mut host) = state.lock()
-    {
-        host.mcp_channels.pending.remove(&number);
     }
 }
 
@@ -226,6 +284,7 @@ fn success(id: &J, modern: bool, fields: Vec<(&str, J)>) -> DispatchOutcome {
 fn dispatch(
     host: &mut HostedState,
     session: &mut Session,
+    from: Peer,
     tool: &J,
     request: &J,
 ) -> Option<DispatchOutcome> {
@@ -247,10 +306,9 @@ fn dispatch(
             && valid_params
             && meta.get(VERSION_KEY).is_none()
             && only(params, &["_meta"])
-            && let Session::Initializing(number) = session
+            && let Session::Initializing(who) = session
         {
-            let grant = host.mcp_channels.pending.remove(number).flatten();
-            *session = Session::Ready(grant);
+            *session = Session::Ready(who.take());
         }
         return None;
     };
@@ -259,12 +317,17 @@ fn dispatch(
     }
     let bad = || error(id, -32602, "invalid MCP parameters");
     let version = string(meta, VERSION_KEY);
-    let modern = matches!(session, Session::Modern);
+    let modern = matches!(session, Session::Modern(_));
     if !valid_params {
         return Some(bad());
     }
     let invalid_state = || error(id, -32600, "wrong MCP session state or protocol version");
     let capabilities = || J::obj(vec![("tools", J::obj(vec![]))]);
+    let introduced = |host: &HostedState| -> Result<Option<Who>, String> {
+        let who = Who::presented(meta)?;
+        who.as_ref().map_or(Ok(()), |who| who.check(host, from))?;
+        Ok(who)
+    };
     if method == Some("initialize") && matches!(session, Session::New) {
         if !only(
             params,
@@ -278,13 +341,10 @@ fn dispatch(
         {
             return Some(bad());
         }
-        let channels = &mut host.mcp_channels;
-        let Some(number) = channels.next.checked_add(1) else {
-            return Some(error(id, -32603, "no channel numbers available"));
+        *session = match introduced(host) {
+            Ok(who) => Session::Initializing(who),
+            Err(why) => return Some(error(id, -32600, &why)),
         };
-        channels.next = number;
-        channels.pending.insert(number, None);
-        *session = Session::Initializing(number);
         return Some(success(
             id,
             false,
@@ -298,18 +358,17 @@ fn dispatch(
                         ("version", J::str_val(env!("CARGO_PKG_VERSION"))),
                     ]),
                 ),
-                (
-                    "_meta",
-                    J::obj(vec![("fos/channel", J::str_val(number.to_string()))]),
-                ),
             ],
         ));
     }
-    if method == Some("server/discover") && matches!(session, Session::New | Session::Modern) {
+    if method == Some("server/discover") && matches!(session, Session::New | Session::Modern(_)) {
         if version != Some(MODERN) || !only(params, &["_meta"]) {
             return Some(bad());
         }
-        *session = Session::Modern;
+        *session = match introduced(host) {
+            Ok(who) => Session::Modern(who),
+            Err(why) => return Some(error(id, -32600, &why)),
+        };
         return Some(success(
             id,
             true,
@@ -321,8 +380,11 @@ fn dispatch(
             ],
         ));
     }
-    if !matches!(session, Session::Ready(_) | Session::Modern)
-        || method == Some("initialize")
+    let who = match session {
+        Session::Ready(who) | Session::Modern(who) => who.clone(),
+        Session::New | Session::Initializing(_) => return Some(invalid_state()),
+    };
+    if method == Some("initialize")
         || method == Some("server/discover")
         || version != modern.then_some(MODERN)
     {
@@ -333,13 +395,6 @@ fn dispatch(
             return Some(bad());
         }
         return Some(success(id, modern, vec![]));
-    }
-    let grant = match session {
-        Session::Ready(owner) => owner.take(),
-        _ => None,
-    };
-    if grant.as_ref().is_some_and(|g| g.request != *request) {
-        return Some(invalid_state());
     }
     let reply_id = host.faults.mismatch_next_mcp_req_id.take().map(J::str_val);
     let reply_id = reply_id.as_ref().unwrap_or(id);
@@ -352,18 +407,18 @@ fn dispatch(
         if !only(params, &["_meta"]) {
             return Some(bad());
         }
-        let tools = if grant.is_some() {
-            host.operator_tools()
-        } else if can_read {
-            vec![tool.clone()]
-        } else {
-            vec![]
+        let tools = match &who {
+            Some(who) => {
+                if let Err(why) = who.check(host, from) {
+                    return Some(error(id, -32600, &why));
+                }
+                let listed = host.offered().filter(|method| method.core);
+                listed.map(Contract::tool).chain(catalogue()).collect()
+            }
+            None if can_read => vec![tool.clone()],
+            None => vec![],
         };
         let mut fields = vec![("tools", J::Array(tools))];
-        if let Some(owner) = &grant {
-            let posture = MediationPosture::from_participating(owner.participating);
-            fields.push(("meta", HostedState::meta_json(&key, posture, "mcp")));
-        }
         if modern {
             fields.extend([("ttlMs", J::Int(0)), ("cacheScope", J::str_val("private"))]);
         }
@@ -379,16 +434,48 @@ fn dispatch(
     if !only(params, &["name", "arguments", "_meta"]) || args.as_object().is_none() {
         return Some(bad());
     }
-    let outcome = if let Some(owner) = &grant {
-        host.dispatch_method(
-            "mcp",
-            &key,
-            &owner.principal,
-            owner.participating,
-            &owner.op_id,
-            name,
-            args,
-        )
+    let mut more = None;
+    let outcome = if let Some(who) = &who {
+        if name == SEARCH {
+            let query = args.get("query").map_or(Some(""), J::as_str);
+            let offset = args.get("offset").map_or(Some(0), J::as_u64);
+            let (Some(query), Some(offset)) = (query, offset) else {
+                return Some(bad());
+            };
+            if !only(args, &["query", "offset"]) {
+                return Some(bad());
+            }
+            if let Err(why) = who.check(host, from) {
+                return Some(error(id, -32600, &why));
+            }
+            let posture = MediationPosture::from_participating(who.participating);
+            let found = found(host, query, offset);
+            let env = HostedState::ok_envelope(&key, posture, "mcp", found);
+            return Some(success(reply_id, modern, result_of(env, None)));
+        }
+        let Some((method, args)) = called(name, args, &empty) else {
+            return Some(bad());
+        };
+        let op_id = match meta.get(OP_ID_KEY) {
+            None => who.operation(method, args),
+            Some(J::Str(named)) => Ok(named.clone()),
+            Some(_) => return Some(bad()),
+        };
+        let Ok(op_id) = op_id else {
+            let why = "this operation could not get a name. Nothing was done";
+            return Some(error(id, -32603, why));
+        };
+        let request = J::obj(vec![
+            ("request_id", J::str_val(&key)),
+            ("principal", J::str_val(&who.principal)),
+            ("session", J::str_val(&who.secret)),
+            ("tool_participating", J::Bool(who.participating)),
+            ("op_id", J::str_val(&op_id)),
+            ("method", J::str_val(method)),
+            ("args", args.clone()),
+        ]);
+        more = Some(J::obj(vec![(OP_ID_KEY, J::str_val(op_id))]));
+        host.answer("mcp", &request, false, from)
     } else if can_read && name == SITUATION {
         if string(args, "workspace") != Some("bound")
             || !only(args, &["workspace", "fields"])
@@ -398,38 +485,115 @@ fn dispatch(
         }
         situation(host, &key, string(args, "fields"))
     } else {
-        refused(
-            &key,
-            "PERMISSION_DENIED",
-            "tool unavailable on this channel",
-        )
+        let why = "this channel presents no session, so it has the tool `fos_workspace_situation` and no other. `fos mcp serve --actor NAME` gives a harness the tools of an agent";
+        refused(&key, "PERMISSION_DENIED", why)
     };
     let DispatchOutcome::Reply(env) = outcome else {
         return Some(outcome);
     };
-    let mut fields = vec![(
-        "isError",
-        J::Bool(env.get("ok").and_then(J::as_bool) != Some(true)),
-    )];
-    if grant.is_some() {
-        fields.push(("envelope", env));
-    } else {
-        let text = J::obj(vec![
-            ("type", J::str_val("text")),
-            ("text", J::str_val(super::reply::to_wire(&env))),
+    Some(success(reply_id, modern, result_of(env, more)))
+}
+
+/// The method and the arguments of a call. The tool `INVOKE` has both in its own
+/// arguments.
+fn called<'a>(name: &'a str, args: &'a J, none: &'a J) -> Option<(&'a str, &'a J)> {
+    let (name, args) = match name {
+        INVOKE if only(args, &["name", "arguments"]) => {
+            (string(args, "name")?, args.get("arguments").unwrap_or(none))
+        }
+        INVOKE => return None,
+        name => (name, args),
+    };
+    let method = Method::of_tool(name).map(|method| method.contract().name);
+    Some((method.unwrap_or(name), args))
+}
+
+/// An envelope as the result of a tool: for a program, and for a model that only
+/// reads text.
+fn result_of(env: J, meta: Option<J>) -> Vec<(&'static str, J)> {
+    let failed = env.get("ok").and_then(J::as_bool) != Some(true);
+    let text = J::obj(vec![
+        ("type", J::str_val("text")),
+        ("text", J::str_val(super::reply::to_wire(&env))),
+    ]);
+    let mut fields = vec![
+        ("isError", J::Bool(failed)),
+        ("content", J::Array(vec![text])),
+        ("structuredContent", env),
+    ];
+    fields.extend(meta.map(|meta| ("_meta", meta)));
+    fields
+}
+
+/// The two tools that lead to the methods that are not listed.
+fn catalogue() -> [J; 2] {
+    let tool = |name, about, fields: &[(&str, &str)], needed: &[&str], reads| {
+        let fields = fields.iter().map(|(field, kind)| {
+            let schema = J::obj(vec![("type", J::str_val(*kind))]);
+            ((*field).to_string(), schema)
+        });
+        let needed = needed.iter().map(|field| J::str_val(*field));
+        let input = J::obj(vec![
+            ("type", J::str_val("object")),
+            ("properties", J::Object(fields.collect())),
+            ("required", J::Array(needed.collect())),
+            ("additionalProperties", J::Bool(false)),
         ]);
-        fields.extend([
-            ("content", J::Array(vec![text])),
-            ("structuredContent", env),
-        ]);
-    }
-    Some(success(reply_id, modern, fields))
+        J::obj(vec![
+            ("name", J::str_val(name)),
+            ("description", J::str_val(about)),
+            ("inputSchema", input),
+            (
+                "annotations",
+                J::obj(vec![("readOnlyHint", J::Bool(reads))]),
+            ),
+        ])
+    };
+    let find = "Find methods that are not listed as tools. Each word of `query` has to be in the name or the description, and no words find all. A reply has 20 at most: send its `next_offset` as `offset` for the next ones.";
+    let invoke = "Call a method that the search found, by its name and with its arguments.";
+    [
+        tool(
+            SEARCH,
+            find,
+            &[("query", "string"), ("offset", "integer")],
+            &[],
+            true,
+        ),
+        tool(
+            INVOKE,
+            invoke,
+            &[("name", "string"), ("arguments", "object")],
+            &["name"],
+            false,
+        ),
+    ]
+}
+
+/// The methods whose name or description has all these words, listed ones too,
+/// after the first `offset` of them.
+fn found(host: &HostedState, query: &str, offset: u64) -> J {
+    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let fits = |method: &&'static Contract| {
+        let text = format!("{} {} {}", method.name, method.tool_name(), method.about);
+        let text = text.to_lowercase();
+        words.iter().all(|word| text.contains(word))
+    };
+    let all: Vec<_> = host.offered().filter(fits).collect();
+    let offset = usize::try_from(offset).unwrap_or(all.len());
+    let shown = all.iter().skip(offset).take(SHOWN);
+    let next = offset.saturating_add(SHOWN);
+    let next = (next < all.len()).then_some(J::Int(next as i64));
+    J::obj(vec![
+        ("tools", J::Array(shown.map(|m| m.tool()).collect())),
+        ("total", J::Int(all.len() as i64)),
+        ("next_offset", next.unwrap_or(J::Null)),
+    ])
 }
 
 fn observer_reply(key: &str, mut envelope: J) -> DispatchOutcome {
     super::reply::set_meta(&mut envelope, "request_id", J::str_val(key));
     if envelope.get("ok").and_then(J::as_bool) == Some(true) {
-        let schema = J::str_val("fos.workspace.situation.v2");
+        let schema = J::str_val(crate::methods::schema_name("workspace.situation"));
         super::reply::set_meta(&mut envelope, "schema", schema);
     }
     let live_only = super::EpistemicValue::Unknown {
@@ -497,10 +661,14 @@ fn report(data: &J) -> Option<J> {
 }
 
 fn situation(host: &mut HostedState, key: &str, fields: Option<&str>) -> DispatchOutcome {
+    let observer = Caller {
+        principal: "hosted.observer".into(),
+        ..Caller::default()
+    };
     let outcome = host.dispatch_method(
         "mcp",
         key,
-        "hosted.observer",
+        &observer,
         false,
         key,
         "workspace.situation",
@@ -569,80 +737,193 @@ fn jsonrpc_error_code(response: &J) -> Option<i64> {
     response.get("error")?.get("code")?.as_i64()
 }
 
-/// One child, one existing profile stream. This adapter has no server
-/// handle and cannot elevate a stdio client to the operator surface.
-pub fn serve_stdio(profile: &std::path::Path) -> Result<(), PlaneError> {
-    let jail = super::ProfileJail::open_existing(profile)?;
-    let stream = UnixStream::connect(jail.resolve_rel(super::MCP_SOCK)?).map_err(interrupted)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(interrupted)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(interrupted)?;
-    let mut peer = BufReader::new(stream);
+/// The name and the secret of a session, as a handshake presents them.
+fn session_of(principal: &str, secret: &str, participating: bool) -> J {
+    J::obj(vec![
+        ("principal", J::str_val(principal)),
+        ("secret", J::str_val(secret)),
+        ("participating", J::Bool(participating)),
+    ])
+}
+
+/// Put a value into the `_meta` of a request.
+fn in_meta(request: &mut J, key: &str, value: J) {
+    let empty = || J::obj(vec![]);
+    if let J::Object(fields) = request
+        && let J::Object(params) = fields.entry("params".into()).or_insert_with(empty)
+        && let J::Object(meta) = params.entry("_meta".into()).or_insert_with(empty)
+    {
+        meta.insert(key.into(), value);
+    }
+}
+
+/// Connect a harness on standard input and output to the server of a profile. With
+/// the name and the secret of a session, the harness has the tools of that agent.
+/// It never sees the secret.
+///
+/// Each request has a channel of its own, which repeats how the harness opened its
+/// session: a harness can be silent for hours, and the server has room for few
+/// channels at once.
+pub fn serve_stdio(profile: &Path, session: Option<(&str, &str)>) -> Result<(), PlaneError> {
+    let who = session.map(|(principal, secret)| Who {
+        principal: principal.into(),
+        secret: secret.into(),
+        participating: true,
+    });
+    let socket = super::ProfileJail::open_existing(profile)?.resolve_rel(super::MCP_SOCK)?;
+    opened(&socket, &[])?;
+    let mut opening: Vec<J> = Vec::new();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     while !input.fill_buf().map_err(interrupted)?.is_empty() {
-        let line = frame(&mut input).map_err(interrupted)?;
-        let response = match parse_json(&line) {
-            Err(_) => {
-                // Forward the bounded raw line so mcp.sock produces the
-                // authoritative -32700 parse error without desynchronizing
-                // or terminating the stdio session.
-                peer.get_mut()
-                    .write_all(line.as_bytes())
-                    .and_then(|()| peer.get_mut().flush())
-                    .map_err(interrupted)?;
-                let response =
-                    parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
-                if response.get("id") != Some(&J::Null)
-                    || jsonrpc_error_code(&response) != Some(-32700)
-                {
-                    return Err(interrupted("MCP parse-error reply mismatch"));
-                }
-                response
+        let line = frame(&mut input, MAX_FRAME_BYTES).map_err(interrupted)?;
+        let mut request = parse_json(&line).ok();
+        if let Some(said) = request.as_ref().filter(|said| is_valid_notification(said)) {
+            // The server listens to no other one, and answers none.
+            if string(said, "method") == Some("notifications/initialized")
+                && !opening.is_empty()
+                && opening.last() != Some(said)
+            {
+                opening.push(said.clone());
             }
-            Ok(request) => {
-                send(peer.get_mut(), &request).map_err(interrupted)?;
-                if is_valid_notification(&request) {
-                    continue;
-                }
-                let response =
-                    parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
-                if expects_null_error_id(&request) {
-                    if response.get("id") != Some(&J::Null)
-                        || jsonrpc_error_code(&response) != Some(-32600)
-                    {
-                        return Err(interrupted("MCP invalid-request reply mismatch"));
-                    }
-                } else if response.get("id") != request.get("id") {
+            continue;
+        }
+        let opens = request
+            .as_ref()
+            .and_then(|request| string(request, "method"))
+            .is_some_and(|method| matches!(method, "initialize" | "server/discover"));
+        let mut operation = None;
+        if let (Some(who), Some(request)) = (&who, &mut request) {
+            if opens {
+                let session = session_of(&who.principal, &who.secret, who.participating);
+                in_meta(request, SESSION_KEY, session);
+            } else {
+                operation = name_operation(who, request);
+            }
+        }
+        let null = request.as_ref().is_none_or(expects_null_error_id);
+        let id = request.as_ref().and_then(|request| request.get("id"));
+        let id = id.filter(|_| !null).unwrap_or(&J::Null);
+        let refused = match asked(&socket, &opening, &line, request.as_ref()) {
+            Ok(response) => {
+                let code = if request.is_some() { -32600 } else { -32700 };
+                if response.get("id") != Some(id)
+                    || (null && jsonrpc_error_code(&response) != Some(code))
+                {
                     return Err(interrupted("MCP response id mismatch"));
                 }
-                response
+                send(&mut output, &response, MAX_REPLY_FRAME_BYTES).map_err(interrupted)?;
+                if opens && opening.is_empty() && response.get("result").is_some() {
+                    opening.extend(request);
+                }
+                continue;
             }
+            Err(PlaneError::InvalidInput(why)) => format!("{why}. This request was not sent"),
+            Err(e) => match operation {
+                Some(named) => format!(
+                    "the reply was lost ({e}), and operation `{named}` may have been carried out. Ask `fos_op_reconcile` with this `op_id` before you repeat it"
+                ),
+                None => format!("the reply was lost ({e})"),
+            },
         };
-        send(&mut output, &response).map_err(interrupted)?;
+        let DispatchOutcome::Reply(refused) = error(id, -32603, &refused) else {
+            continue;
+        };
+        send(&mut output, &refused, MAX_REPLY_FRAME_BYTES).map_err(interrupted)?;
     }
     Ok(())
 }
 
-pub(super) fn operator_request(
-    server: &HostedServer,
-    request: &J,
-    principal: &str,
-    participating: bool,
-    op_id: &str,
-) -> Result<J, PlaneError> {
-    let stream = UnixStream::connect(server.mcp_socket()).map_err(interrupted)?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(interrupted)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(interrupted)?;
+/// Name the operation of a call here, so that the harness can ask about it when the
+/// reply is lost. A call that the server has to refuse anyway gets no name.
+fn name_operation(who: &Who, request: &mut J) -> Option<String> {
+    let empty = J::obj(vec![]);
+    if string(request, "method") != Some("tools/call") {
+        return None;
+    }
+    let params = request.get("params")?;
+    if let Some(named) = params.get("_meta").and_then(|meta| meta.get(OP_ID_KEY)) {
+        return named.as_str().map(str::to_owned);
+    }
+    let args = params.get("arguments").unwrap_or(&empty);
+    let (method, args) = called(string(params, "name")?, args, &empty)?;
+    let named = who.operation(method, args).ok()?;
+    in_meta(request, OP_ID_KEY, J::str_val(&named));
+    Some(named)
+}
+
+/// The reply to one message of a harness, on a channel of its own. `InvalidInput`
+/// says why the message was not sent.
+fn asked(socket: &Path, opening: &[J], line: &str, request: Option<&J>) -> Result<J, PlaneError> {
+    let mut tries = 0;
+    let mut peer = loop {
+        match opened(socket, opening) {
+            // The server closes a channel that it has no room for.
+            Err(PlaneError::TransportInterrupted(_)) if tries < 50 => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(PlaneError::TransportInterrupted(why)) => {
+                let why = format!("no channel to the server of this profile: {why}");
+                return Err(PlaneError::InvalidInput(why));
+            }
+            channel => break channel?,
+        }
+    };
+    // What is no JSON goes there as it is: the server says so.
+    let sent = match request {
+        Some(request) => send(peer.get_mut(), request, MAX_FRAME_BYTES),
+        None => peer.get_mut().write_all(line.as_bytes()),
+    };
+    match sent {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            Err(PlaneError::InvalidInput("the request is too large".into()))
+        }
+        sent => {
+            sent.map_err(interrupted)?;
+            reply_from(&mut peer)
+        }
+    }
+}
+
+/// A new channel on which the server accepted these messages. `InvalidInput` has
+/// the words with which it refused one.
+fn opened(socket: &Path, opening: &[J]) -> Result<BufReader<UnixStream>, PlaneError> {
+    let stream = UnixStream::connect(socket).map_err(interrupted)?;
+    let limit = Some(Duration::from_secs(30));
+    stream.set_read_timeout(limit).map_err(interrupted)?;
+    stream.set_write_timeout(limit).map_err(interrupted)?;
     let mut peer = BufReader::new(stream);
-    let init = J::obj(vec![
+    for message in opening {
+        send(peer.get_mut(), message, MAX_FRAME_BYTES).map_err(interrupted)?;
+        if message.get("id").is_none() {
+            continue;
+        }
+        let reply = reply_from(&mut peer)?;
+        if let Some(refused) = reply.get("error") {
+            let why = string(refused, "message").unwrap_or("the handshake was refused");
+            return Err(PlaneError::InvalidInput(why.into()));
+        }
+        if reply.get("id") != message.get("id") {
+            return Err(interrupted("the reply to the MCP handshake is another one"));
+        }
+    }
+    Ok(peer)
+}
+
+fn reply_from(peer: &mut BufReader<UnixStream>) -> Result<J, PlaneError> {
+    let line = frame(peer, MAX_REPLY_FRAME_BYTES).map_err(interrupted)?;
+    parse_json(&line).map_err(interrupted)
+}
+
+/// Send one request on a new channel that presents this session. `InvalidInput`
+/// has the words with which the server refused the session.
+pub(super) fn request_as(
+    socket: &Path,
+    (principal, secret, participating): (&str, &str, bool),
+    request: &J,
+) -> Result<J, PlaneError> {
+    let mut init = J::obj(vec![
         ("jsonrpc", J::str_val("2.0")),
         ("id", J::Int(0)),
         ("method", J::str_val("initialize")),
@@ -654,50 +935,20 @@ pub(super) fn operator_request(
                 (
                     "clientInfo",
                     J::obj(vec![
-                        ("name", J::str_val("hst02")),
+                        ("name", J::str_val("hosted-plane")),
                         ("version", J::str_val(env!("CARGO_PKG_VERSION"))),
                     ]),
                 ),
             ]),
         ),
     ]);
-    send(peer.get_mut(), &init).map_err(interrupted)?;
-    let reply = parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)?;
-    let invalid = || interrupted("MCP handshake did not bind this channel");
-    let result = reply.get("result").ok_or_else(invalid)?;
-    if reply.get("id") != Some(&J::Int(0)) || string(result, "protocolVersion") != Some(LEGACY) {
-        return Err(invalid());
-    }
-    let number = result
-        .get("_meta")
-        .and_then(|m| string(m, "fos/channel"))
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
-    {
-        let mut host = server.state.lock().map_err(|_| invalid())?;
-        let slot = host
-            .mcp_channels
-            .pending
-            .get_mut(&number)
-            .ok_or_else(invalid)?;
-        if slot.is_some() {
-            return Err(invalid());
-        }
-        *slot = Some(Grant {
-            request: request.clone(),
-            principal: principal.to_owned(),
-            participating,
-            op_id: op_id.to_owned(),
-        });
-    }
-    send(
-        peer.get_mut(),
-        &J::obj(vec![
-            ("jsonrpc", J::str_val("2.0")),
-            ("method", J::str_val("notifications/initialized")),
-        ]),
-    )
-    .map_err(interrupted)?;
-    send(peer.get_mut(), request).map_err(interrupted)?;
-    parse_json(&frame(&mut peer).map_err(interrupted)?).map_err(interrupted)
+    let session = session_of(principal, secret, participating);
+    in_meta(&mut init, SESSION_KEY, session);
+    let ready = J::obj(vec![
+        ("jsonrpc", J::str_val("2.0")),
+        ("method", J::str_val("notifications/initialized")),
+    ]);
+    let mut peer = opened(socket, &[init, ready])?;
+    send(peer.get_mut(), request, MAX_FRAME_BYTES).map_err(interrupted)?;
+    reply_from(&mut peer)
 }

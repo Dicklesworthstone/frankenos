@@ -93,10 +93,7 @@ fn method_schema_json(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> Js
         ),
         ("service", jstr(svc_name)),
         ("method", jstr(&m.name)),
-        (
-            "schema_id",
-            jstr(&format!("{}.{}.v{}", iface.name, m.name, iface.major)),
-        ),
+        ("schema_id", jstr(&m.schema_name(svc_name, iface.major))),
         ("effect", jstr(eff)),
         (
             "destructive",
@@ -118,16 +115,21 @@ fn rust_type_for(ty: &TypeExpr) -> String {
             "u8" | "u16" | "u32" | "u64" | "u128" | "i32" | "i64" | "i128" | "bool" => {
                 n.to_string()
             }
-            "Text" | "Hash" | "RelPath" | "Duration" | "Timestamp" | "FieldSet"
-            | "PrincipalRef" | "ObjectAlias" | "LeaseId" | "DirHandle" | "LeaseAdminHandle" => {
-                "String".to_string()
-            }
+            "Text" | "SecretText" | "Hash" | "RelPath" | "Duration" | "Timestamp" | "FieldSet"
+            | "PrincipalRef" | "ObjectAlias" | "LeaseId" | "DirHandle" | "LeaseAdminHandle"
+            | "Name" => "String".to_string(),
+            // The JSON text of the value.
+            "Scalar" | "WitnessPayload" => "String".to_string(),
             other => other.to_string(),
         },
         TypeExpr::Option(inner) => format!("Option<{}>", rust_type_for(inner)),
         TypeExpr::Page(inner) | TypeExpr::List(inner) => format!("Vec<{}>", rust_type_for(inner)),
         TypeExpr::Epistemic(inner) => format!("Epistemic<{}>", rust_type_for(inner)),
         TypeExpr::Untrusted(inner) => format!("Untrusted<{}>", rust_type_for(inner)),
+        TypeExpr::Map(inner) => format!(
+            "std::collections::BTreeMap<String, {}>",
+            rust_type_for(inner)
+        ),
     }
 }
 
@@ -149,6 +151,7 @@ fn type_contains_untrusted_inner<'a>(
         TypeExpr::Option(inner)
         | TypeExpr::Page(inner)
         | TypeExpr::List(inner)
+        | TypeExpr::Map(inner)
         | TypeExpr::Epistemic(inner) => type_contains_untrusted_inner(inner, records, visited),
         TypeExpr::Named(n) => {
             if !visited.insert(n.as_str()) {
@@ -173,6 +176,197 @@ fn to_pascal_case(name: &str) -> String {
         }
     }
     out
+}
+
+/// The Rust table of every method of these interfaces. The hosted plane is built from it, so it
+/// serves these methods and no other (`fos-zckc7.6`).
+pub fn method_table(ifaces: &[InterfaceDef]) -> Result<String, String> {
+    let mut rows = BTreeMap::new();
+    let mut records = BTreeMap::new();
+    for iface in ifaces {
+        let mut types = TableTypes {
+            iface,
+            records,
+            open: Vec::new(),
+        };
+        for svc in &iface.services {
+            for m in &svc.methods {
+                let name = m.wire_name(&svc.name);
+                let variant = to_pascal_case(&name.replace(['.', '-'], "_"));
+                let params = m.params.iter().map(|p| {
+                    let default = p.default_value.as_deref();
+                    types.field(&p.name, &p.ty, default, false)
+                });
+                let params = params.collect::<Result<Vec<_>, _>>();
+                let params = params.map_err(|why| format!("`{name}`: {why}"))?;
+                let data = types.kind(&m.ret, true);
+                let data = data.map_err(|why| format!("`{name}`: {why}"))?;
+                let effect = m.effect.map_or("UNSET", |e| e.as_str());
+                let authority = table_authority(m).map_err(|why| format!("`{name}`: {why}"))?;
+                let core = match m.tier.as_deref() {
+                    Some("core") => true,
+                    Some("extended") => false,
+                    _ => return Err(format!("`{name}` needs `tier core` or `tier extended`")),
+                };
+                let row = format!(
+                    "    Contract {{ method: Method::{variant}, name: {name:?}, interface: \"{}@{}\", effect: Effect::{effect}, authority: Authority::{authority}, core: {core}, keyed: {}, dry_run: {}, about: {:?}, params: &[{}], data: {data} }},\n",
+                    iface.name,
+                    iface.major,
+                    m.idempotency_key,
+                    m.dry_run,
+                    m.doc.join(" "),
+                    params.join(", "),
+                );
+                if rows.insert(name.clone(), (variant, row)).is_some() {
+                    return Err(format!("`{name}` is defined twice"));
+                }
+            }
+        }
+        records = types.records;
+    }
+    let count = rows.len();
+    let records: String = records
+        .into_iter()
+        .map(|(name, fields)| format!("const {name}: {fields}\n"))
+        .collect();
+    let variants: String = rows
+        .values()
+        .map(|(variant, _)| format!("    {variant},\n"))
+        .collect();
+    let rows: String = rows.into_values().map(|(_, row)| row).collect();
+    Ok(format!(
+        "// `nervec method-table nerve/workspace.nerve nerve/plane.nerve` wrote this file. Do not edit it.\n\
+         use super::{{Authority, Contract, Effect, Param, Type}};\n\n\
+         {records}\n\
+         #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+         pub(crate) enum Method {{\n{variants}}}\n\n\
+         pub(crate) const CONTRACTS: [Contract; {count}] = [\n{rows}];\n"
+    ))
+}
+
+/// Who may make a call (plan §22.5). A method that can do lasting harm has to say so.
+fn table_authority(m: &MethodDef) -> Result<&'static str, String> {
+    const APPROVAL: &str = "approval_op_id";
+    let clauses = m
+        .requires
+        .iter()
+        .filter(|r| r.kind == "approval" || r.kind == "session");
+    let clauses: Vec<_> = clauses.collect();
+    let takes_one = m.params.iter().any(|p| p.name == APPROVAL);
+    let authority = match clauses.as_slice() {
+        [] if matches!(m.effect, Some(EffectClass::R0 | EffectClass::R1)) => "Session",
+        [] => {
+            return Err("an R2 or R3 method needs `requires …: approval(…)` or `session(…)`".into());
+        }
+        [only] => match (only.kind.as_str(), only.right.as_str()) {
+            ("session", _) => "Session",
+            (_, "always") => "Always",
+            (_, "others") => "Others",
+            (_, "vote") => "Vote",
+            (_, "never") => "Never",
+            (_, right) => return Err(format!("nothing says what `approval({right})` means")),
+        },
+        _ => return Err("it names its authority twice".into()),
+    };
+    let asks = matches!(authority, "Always" | "Others");
+    if asks != takes_one || asks && clauses[0].param != APPROVAL {
+        let why = "and `requires approval_op_id: approval(always)` or `(others)` go together";
+        return Err(format!("the parameter `{APPROVAL}` {why}"));
+    }
+    Ok(authority)
+}
+
+/// What the rows of the table need of the definitions. A record is written once and
+/// named by each type that has it.
+struct TableTypes<'a> {
+    iface: &'a InterfaceDef,
+    records: BTreeMap<String, String>,
+    open: Vec<&'a str>,
+}
+
+impl<'a> TableTypes<'a> {
+    fn field(
+        &mut self,
+        name: &str,
+        ty: &'a TypeExpr,
+        default: Option<&str>,
+        reply: bool,
+    ) -> Result<String, String> {
+        let kind = self.kind(ty, reply)?;
+        let required = !ty.is_optional() && default.is_none() && kind != "Type::Handle";
+        Ok(format!(
+            "Param {{ name: {name:?}, ty: {kind}, required: {required}, default: {default:?} }}"
+        ))
+    }
+
+    /// A type of the table. Some are only for a reply.
+    fn kind(&mut self, ty: &'a TypeExpr, reply: bool) -> Result<String, String> {
+        let of = if reply { "a reply" } else { "a parameter" };
+        let plain = match ty {
+            TypeExpr::Option(inner) => return self.kind(inner, reply),
+            TypeExpr::List(inner) => {
+                return Ok(format!("Type::List(&{})", self.kind(inner, reply)?));
+            }
+            TypeExpr::Map(inner) => {
+                return Ok(format!("Type::Map(&{})", self.kind(inner, reply)?));
+            }
+            TypeExpr::Epistemic(inner) if reply => {
+                return Ok(format!("Type::Epistemic(&{})", self.kind(inner, reply)?));
+            }
+            // The mark goes around a text and nothing else.
+            TypeExpr::Untrusted(inner) if reply && inner.canonical_name() == "Text" => "Text",
+            TypeExpr::Named(n) => match n.as_str() {
+                "bool" => "Bool",
+                "u32" => "U32",
+                "u64" => "U64",
+                "Text" => "Text",
+                "SecretText" => "Secret",
+                "Name" | "PrincipalRef" | "LeaseId" | "FieldSet" => "Name",
+                "Hash" => "Hash",
+                "RelPath" => "RelPath",
+                "DirHandle" => "Handle",
+                "Scalar" => "Scalar",
+                "WitnessPayload" if reply => "Payload",
+                other => return self.record(other, reply),
+            },
+            other => {
+                let other = other.canonical_name();
+                return Err(format!("{of} cannot be `{other}`"));
+            }
+        };
+        Ok(format!("Type::{plain}"))
+    }
+
+    fn record(&mut self, name: &str, reply: bool) -> Result<String, String> {
+        let iface = self.iface;
+        let Some(record) = iface.records.iter().find(|r| r.name == name) else {
+            let of = if reply { "a reply" } else { "a parameter" };
+            return Err(format!("{of} cannot be `{name}` yet"));
+        };
+        if self.open.contains(&record.name.as_str()) {
+            return Err(format!("the record `{name}` contains itself"));
+        }
+        self.open.push(&record.name);
+        let fields = record.fields.iter();
+        let fields = fields.map(|f| self.field(&f.name, &f.ty, None, reply));
+        let fields = fields.collect::<Result<Vec<_>, _>>();
+        self.open.pop();
+        // Two interfaces can each have a record of this name.
+        let mut constant = iface.name.rsplit('.').next().unwrap_or("").to_uppercase();
+        for c in name.chars() {
+            constant.extend(c.is_ascii_uppercase().then_some('_'));
+            constant.push(c.to_ascii_uppercase());
+        }
+        let fields = format!("&[Param] = &[{}];", fields?.join(", "));
+        let first = self
+            .records
+            .entry(constant.clone())
+            .or_insert(fields.clone());
+        if *first != fields {
+            return Err(format!("two records are `{constant}` in the table"));
+        }
+        Ok(format!("Type::Record({constant})"))
+    }
 }
 
 fn ipc_field_serializer(expr: &str, ty: &TypeExpr) -> String {
@@ -496,6 +690,9 @@ fn generate_mcp_tools(iface: &InterfaceDef) -> String {
                     _ => "string",
                 };
                 field_schema.insert("type".to_string(), jstr(json_ty));
+                if p.ty.is_secret() {
+                    field_schema.insert("writeOnly".to_string(), JsonValue::Bool(true));
+                }
                 if matches!(wire, "u64-decimal-string" | "u128-decimal-string") {
                     field_schema.insert("pattern".to_string(), jstr("^(0|[1-9][0-9]*)$"));
                 } else if matches!(wire, "i64-decimal-string" | "i128-decimal-string") {
@@ -1201,6 +1398,18 @@ fn check_wire_value(
             JsonValue::Array(_) => Ok(()),
             _ => Err(format!(
                 "argument `{name}` expected JSON array, got {val:?}"
+            )),
+        },
+        "object" => match val {
+            JsonValue::Object(_) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected JSON object, got {val:?}"
+            )),
+        },
+        "scalar" => match val {
+            JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Str(_) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected boolean, integer or string, got {val:?}"
             )),
         },
         "record-or-enum" | "epistemic-tagged-record" | "page" => match val {

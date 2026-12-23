@@ -3,10 +3,16 @@
 //! deduplication, post-intent recovery, and seeded negative-control tests.
 #![forbid(unsafe_code)]
 
+mod person;
+
 use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::bus::{FosUnixClient, HostedServer, McpUnixClient};
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use hosted_plane::workflow::{
+    WorkflowError, WorkspaceProfile, workspace_budget_carve, workspace_edit, workspace_fork,
+    workspace_lease_acquire, workspace_lease_release, workspace_undo,
+};
 use hosted_plane::{PROTECTED_SENTINEL, run_hst02_integrated, run_hst02_negative_control};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -16,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Opens the vault of every server of these tests that has one.
+const PASSPHRASE: &str = "passphrase-of-the-tests";
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
 fn temp_profile_dir(tag: &str) -> PathBuf {
@@ -157,7 +165,8 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
         .and_then(|d| d.get("applied_seq"))
         .and_then(JsonValue::as_u64)
         .expect("live applied_seq");
-    assert_eq!(live_seq, 2);
+    // The session, and the publication with its intent and its receipt.
+    assert_eq!(live_seq, 4);
 
     // 3. Start with an EMPTY Atlas view and populated isolated Witness log -> recover exact cut!
     let clean = server.shutdown().expect("clean shutdown");
@@ -225,6 +234,7 @@ fn fos_m58s_mismatched_request_id_rejected_on_both_unix_clients() {
     let mut mcp = McpUnixClient::new(&server);
 
     // Register sibling pending call on fos client; spoof sibling ID on active call!
+    fos.introduce("alpha").expect("introduce");
     fos.pending_mut()
         .register("fos-pending-B", "atlas.query")
         .expect("register B");
@@ -371,7 +381,7 @@ fn fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction() {
         .expect("reg b");
     let reg_b_env = reg_b
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .expect("env");
     assert_eq!(
         reg_b_env
@@ -453,7 +463,7 @@ fn fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction() {
         .expect("conflict reply");
     let conflict_env = conflict
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .expect("conflict env");
     assert_eq!(
         conflict_env
@@ -500,7 +510,7 @@ fn fos_p7br_lost_mail_ack_lease_conflict_honest_posture_and_redaction() {
             true,
             "op-replay-1",
             "session.replay",
-            JsonValue::obj(vec![("principal", JsonValue::str_val("agent-alpha"))]),
+            JsonValue::obj(vec![("name", JsonValue::str_val("agent-alpha"))]),
         )
         .expect("replay");
     assert!(!replay.to_canonical_string().contains(PROTECTED_SENTINEL));
@@ -562,7 +572,7 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
         .expect("reconcile A");
     let rec_a_data = rec_a
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .and_then(|e| e.get("data"))
         .expect("data A");
     assert_eq!(
@@ -610,7 +620,7 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
         .expect("reconcile B");
     let rec_b_data = rec_b
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .and_then(|e| e.get("data"))
         .expect("data B");
     assert_eq!(
@@ -647,12 +657,13 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    // The definition of a lease has no such field, so the client leaves the text.
     assert_eq!(
         replay_b
             .get("data")
             .and_then(|d| d.get("execution_count"))
-            .and_then(JsonValue::as_u64),
-        Some(1)
+            .and_then(JsonValue::as_str),
+        Some("1")
     );
 
     // Regression: another principal or different method reusing `op-cut-commit` MUST fail closed
@@ -710,6 +721,23 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
     verify_durable_swarm_retries();
 }
 
+/// Who introduced themselves after this state of the log. It got nothing else.
+fn only_sessions_since(profile: &Path, before: &[u8]) -> Vec<String> {
+    let jail = ProfileJail::open(profile).unwrap();
+    let records = HostedWitness::verify_and_read_all(&jail, "witness.log").unwrap();
+    assert!(
+        fs::read(profile.join("witness.log"))
+            .unwrap()
+            .starts_with(before)
+    );
+    let known = before.iter().filter(|b| **b == b'\n').count();
+    let new = records[known..].iter().map(|r| {
+        assert_eq!(r.kind, WitnessKind::SessionRegister, "{r:?}");
+        r.principal.clone()
+    });
+    new.collect()
+}
+
 fn verify_durable_swarm_retries() {
     use hosted_plane::workflow::{workspace_budget_carve, workspace_init};
 
@@ -754,24 +782,18 @@ fn verify_durable_swarm_retries() {
     let lookup = mcp
         .call_tool("alice", true, "lost", status, key.clone())
         .unwrap();
-    let reply = lookup.get("result").unwrap().get("envelope").unwrap();
+    let reply = lookup
+        .get("result")
+        .unwrap()
+        .get("structuredContent")
+        .unwrap();
     assert_eq!(reply.get("ok"), Some(&JsonValue::Bool(true)), "{reply:?}");
     let saved = reply.get("data").unwrap();
     assert_eq!(saved.get("op_id"), data.get("op_id"));
     assert_eq!(saved.get("replayed"), Some(&JsonValue::Bool(true)));
     assert_eq!(data.get("replayed"), Some(&JsonValue::Bool(false)));
-    let tools = mcp.tools_list(true).unwrap();
-    assert!(
-        tools
-            .get("result")
-            .unwrap()
-            .get("tools")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t.get("name").and_then(JsonValue::as_str) == Some(status))
-    );
+    let tools = every_tool(&server);
+    assert!(tools.iter().any(|(name, _)| name == status));
     fs::write(&shared, b"later change").unwrap();
     let replay = fos.call("alice", true, "retry", run, args.clone()).unwrap();
     assert_eq!(replay.get("data"), Some(saved));
@@ -868,7 +890,8 @@ fn verify_durable_swarm_retries() {
         assert_eq!(code(&reply), JsonValue::str_val(expected), "{reply:?}");
     }
     assert!(server.shutdown().unwrap());
-    assert_eq!(fs::read(&journal).unwrap(), bytes);
+    // `reader` is who looked at the catalogue.
+    assert_eq!(only_sessions_since(&profile, &bytes), ["reader", "bob"]);
     assert_eq!(
         fs::read(ws.join("swarm/blocked")).unwrap(),
         b"not a directory"
@@ -876,9 +899,11 @@ fn verify_durable_swarm_retries() {
 
     // Replay real durable prefixes, including a charged edit and a completed
     // undo without a final receipt. No Atlas file or Depot accompanies them.
-    let records =
+    let mut records =
         HostedWitness::verify_and_read_all(&ProfileJail::open(&profile).unwrap(), "witness.log")
             .unwrap();
+    // As the log was before the refused calls brought a session of their own.
+    records.truncate(bytes.iter().filter(|b| **b == b'\n').count());
     let first = data.get("before_witness_seq").unwrap().as_u64().unwrap() as usize;
     let edit = records
         .iter()
@@ -889,14 +914,24 @@ fn verify_durable_swarm_retries() {
         .unwrap();
     assert_eq!(records[first].kind, WitnessKind::OpIntent);
     assert_eq!(records[first].op_id, records.last().unwrap().op_id);
+    let as_alice = |server: &HostedServer, op: &str, method: &str, request: JsonValue| {
+        let reply = McpUnixClient::new(server).call_tool("alice", true, op, method, request);
+        let reply = reply.unwrap();
+        let envelope = reply.get("result").and_then(|r| r.get("structuredContent"));
+        envelope.unwrap().clone()
+    };
+    // Her client knows her session by the path of the socket. So each copy of the
+    // profile stands where the first one stood, and then makes room for the next.
+    let keep = |name: &str| fs::rename(&profile, root.0.join(name)).unwrap();
+    keep("first");
     for count in [
         first + 1,
         edit.seq as usize,
         records.len() - 1,
         records.len(),
     ] {
-        let cold = root.0.join(format!("cold-{count}"));
-        fs::create_dir(&cold).unwrap();
+        let cold = &profile;
+        fs::create_dir(cold).unwrap();
         let prefix: Vec<u8> = bytes
             .split_inclusive(|b| *b == b'\n')
             .take(count)
@@ -904,26 +939,18 @@ fn verify_durable_swarm_retries() {
             .copied()
             .collect();
         fs::write(cold.join("witness.log"), &prefix).unwrap();
-        let server = launch(&cold);
-        let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+        let server = launch(cold);
         for (method, request) in [(status, key.clone()), (run, args.clone())] {
-            let reply = client
-                .call("alice", true, "recover", method, request)
-                .unwrap();
+            let reply = as_alice(&server, "recover", method, request);
             if count == records.len() {
                 assert_eq!(reply.get("data"), Some(saved));
             } else {
                 assert_eq!(code(&reply), JsonValue::str_val("OUTCOME_UNKNOWN"));
                 let error = reply.get("error").unwrap();
                 let evidence = error.get("evidence").unwrap();
-                assert_eq!(
-                    evidence.get("intent_seq"),
-                    Some(&JsonValue::Int(first as i64 + 1))
-                );
-                assert_eq!(
-                    evidence.get("witness_head_seq"),
-                    Some(&JsonValue::Int(count as i64))
-                );
+                let text = |n: usize| JsonValue::str_val(n.to_string());
+                assert_eq!(evidence.get("intent_seq"), Some(&text(first + 1)));
+                assert_eq!(evidence.get("witness_head_seq"), Some(&text(count)));
                 assert_eq!(error.get("retryable"), Some(&JsonValue::Bool(false)));
             }
         }
@@ -933,7 +960,7 @@ fn verify_durable_swarm_retries() {
         if count == records.len() - 1 {
             // A valid hash chain with the wrong handoff is still not proof.
             let mut log =
-                HostedWitness::open(&ProfileJail::open(&cold).unwrap(), "witness.log").unwrap();
+                HostedWitness::open(&ProfileJail::open(cold).unwrap(), "witness.log").unwrap();
             let mut payload = records.last().unwrap().payload.clone();
             let JsonValue::Object(fields) = &mut payload else {
                 panic!()
@@ -950,18 +977,17 @@ fn verify_durable_swarm_retries() {
             )
             .unwrap();
             let altered = fs::read(cold.join("witness.log")).unwrap();
-            let server = launch(&cold);
-            let mut client = FosUnixClient::new(server.nerve_socket().to_path_buf());
+            let server = launch(cold);
             for (method, request) in [(status, &key), (run, &args), ("op.reconcile", &reconcile)] {
-                let reply = client
-                    .call("alice", true, "bad", method, request.clone())
-                    .unwrap();
+                let reply = as_alice(&server, "bad", method, request.clone());
                 assert_eq!(code(&reply), JsonValue::str_val("OUTCOME_UNKNOWN"));
             }
             assert!(server.shutdown().unwrap());
             assert_eq!(fs::read(cold.join("witness.log")).unwrap(), altered);
             assert_eq!(fs::read(&shared).unwrap(), b"later change");
-
+        }
+        keep(&format!("cold-{count}"));
+        if count == records.len() - 1 {
             // A tampered inner carve amount, edit principal, or undo target that
             // still passes projection replay with a hash-valid final receipt must
             // fail closed as OUTCOME_UNKNOWN.
@@ -1011,8 +1037,8 @@ fn verify_durable_swarm_retries() {
                     }),
                 ),
             ] {
-                let bad_dir = root.0.join(format!("tamper-{label}"));
-                let bad_jail = ProfileJail::open(&bad_dir).unwrap();
+                let bad_dir = &profile;
+                let bad_jail = ProfileJail::open(bad_dir).unwrap();
                 let mut bad_log = HostedWitness::open(&bad_jail, "witness.log").unwrap();
                 for orig in &records {
                     let mut rec = orig.clone();
@@ -1022,14 +1048,11 @@ fn verify_durable_swarm_retries() {
                         .unwrap();
                 }
                 let bad_bytes = fs::read(bad_dir.join("witness.log")).unwrap();
-                let srv = launch(&bad_dir);
-                let mut cli = FosUnixClient::new(srv.nerve_socket().to_path_buf());
+                let srv = launch(bad_dir);
                 for (method, request) in
                     [(status, &key), (run, &args), ("op.reconcile", &reconcile)]
                 {
-                    let reply = cli
-                        .call("alice", true, label, method, request.clone())
-                        .unwrap();
+                    let reply = as_alice(&srv, label, method, request.clone());
                     assert_eq!(
                         code(&reply),
                         JsonValue::str_val("OUTCOME_UNKNOWN"),
@@ -1038,6 +1061,7 @@ fn verify_durable_swarm_retries() {
                 }
                 assert!(srv.shutdown().unwrap());
                 assert_eq!(fs::read(bad_dir.join("witness.log")).unwrap(), bad_bytes);
+                keep(&format!("tamper-{label}"));
             }
         }
     }
@@ -1054,22 +1078,11 @@ fn verify_durable_swarm_retries() {
         anc_ws.clone(),
     )
     .unwrap();
-    let mut anc_cli = FosUnixClient::new(anc_srv.nerve_socket().to_path_buf());
-    let blocked_root = anc_cli
-        .call(
-            "alice",
-            true,
-            "anc-file",
-            run,
-            parse_json(r#"{"run_id":"f1","agents":2}"#).unwrap(),
-        )
-        .unwrap();
+    let blocked_args = parse_json(r#"{"run_id":"f1","agents":2}"#).unwrap();
+    let blocked_root = as_alice(&anc_srv, "anc-file", run, blocked_args);
     assert_eq!(code(&blocked_root), JsonValue::str_val("LEASE_CONFLICT"));
-    assert_eq!(
-        fs::read(anc_profile.join("witness.log")).unwrap(),
-        anc_before
-    );
     assert!(anc_srv.shutdown().unwrap());
+    assert_eq!(only_sessions_since(&anc_profile, &anc_before), ["alice"]);
 
     #[cfg(unix)]
     {
@@ -1087,25 +1100,14 @@ fn verify_durable_swarm_retries() {
             sym_ws.clone(),
         )
         .unwrap();
-        let mut sym_cli = FosUnixClient::new(sym_srv.nerve_socket().to_path_buf());
-        let sym_refused = sym_cli
-            .call(
-                "alice",
-                true,
-                "anc-sym",
-                run,
-                parse_json(r#"{"run_id":"linked","agents":2}"#).unwrap(),
-            )
-            .unwrap();
+        let linked_args = parse_json(r#"{"run_id":"linked","agents":2}"#).unwrap();
+        let sym_refused = as_alice(&sym_srv, "anc-sym", run, linked_args);
         assert_eq!(
             code(&sym_refused),
             JsonValue::str_val("WORKSPACE_ESCAPE_REFUSED")
         );
-        assert_eq!(
-            fs::read(sym_profile.join("witness.log")).unwrap(),
-            sym_before
-        );
         assert!(sym_srv.shutdown().unwrap());
+        assert_eq!(only_sessions_since(&sym_profile, &sym_before), ["alice"]);
     }
 }
 
@@ -1129,22 +1131,13 @@ fn verify_durable_edit_retries() {
     for path in ["first", "second"] {
         workspace_lease_acquire(&profile, &ws, "alice", path, "retry test", None).unwrap();
     }
-    let edit = |path: &str, cost: &str, content: &str, key: &str| {
-        let out = Command::new(hosted_plane_bin())
-            .args(["workspace-edit", "--profile"])
-            .arg(&profile)
-            .arg("--workspace")
-            .arg(&ws)
-            .args(["--agent", "alice", "--path", path, "--cost", cost])
-            .args(["--content", content, "--idempotency-key", key])
-            .output()
-            .unwrap();
-        let reply = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
-        (out.status.code().unwrap(), reply)
+    // Each call opens the profile anew, so nothing is known from the last one.
+    let edit = |path: &str, cost, content: &str, key: &str| {
+        let on = WorkspaceProfile::offline(&profile);
+        workspace_edit(on, &ws, "alice", path, content.as_bytes(), cost, Some(key))
+            .map(|reply| reply.get("data").unwrap().clone())
     };
-    let (rc, original) = edit("first", "2", "B", "one");
-    assert_eq!(rc, 0);
-    let data = original.get("data").unwrap();
+    let data = edit("first", 2, "B", "one").unwrap();
     assert_eq!(
         data.get("budget_available_after")
             .and_then(JsonValue::as_u64),
@@ -1153,46 +1146,21 @@ fn verify_durable_edit_retries() {
     let journal = profile.join("witness.log");
     let cut = fs::read(&journal).unwrap();
     let status = |dir: &Path, key: &str| {
-        let out = Command::new(hosted_plane_bin())
-            .args(["workspace-edit-status", "--profile"])
-            .arg(dir)
-            .arg("--workspace")
-            .arg(&ws)
-            .args(["--agent", "alice", "--idempotency-key", key])
-            .output()
-            .unwrap();
-        let reply = parse_json(std::str::from_utf8(&out.stdout).unwrap().trim()).unwrap();
-        (out.status.code().unwrap(), reply)
+        workspace_edit_status(dir, &ws, "alice", key)
+            .map(|reply| reply.get("data").unwrap().clone())
     };
-    // Recover by key without giving the new process the original operation ID.
-    let (rc, recovered) = status(&profile, "one");
-    assert_eq!(rc, 0);
-    assert_eq!(
-        recovered.get("data").unwrap().get("op_id"),
-        data.get("op_id")
-    );
-    assert_eq!(status(&profile, "missing").0, 11);
-    let (rc, repeated) = edit("./first", "2", "B", "one");
-    assert_eq!(rc, 0);
-    let replay = repeated.get("data").unwrap();
+    // Recover by key, without the id of the operation.
+    let recovered = status(&profile, "one").unwrap();
+    assert_eq!(recovered.get("op_id"), data.get("op_id"));
+    let missing = status(&profile, "missing").unwrap_err();
+    assert_eq!(missing.code, "OUTCOME_UNKNOWN");
+    let replay = edit("./first", 2, "B", "one").unwrap();
     assert_eq!(replay.get("op_id"), data.get("op_id"));
     assert_eq!(replay.get("charged"), Some(&JsonValue::Int(0)));
     assert_eq!(replay.get("replayed"), Some(&JsonValue::Bool(true)));
-    for (path, cost, content) in [
-        ("second", "2", "B"),
-        ("first", "3", "B"),
-        ("first", "2", "C"),
-    ] {
-        let (rc, refused) = edit(path, cost, content, "one");
-        assert_eq!(rc, 4, "changed arguments on {path} with cost {cost}");
-        assert_eq!(
-            refused
-                .get("error")
-                .unwrap()
-                .get("code")
-                .and_then(JsonValue::as_str),
-            Some("IDEMPOTENCY_CONFLICT")
-        );
+    for (path, cost, content) in [("second", 2, "B"), ("first", 3, "B"), ("first", 2, "C")] {
+        let refused = edit(path, cost, content, "one").unwrap_err();
+        assert_eq!(refused.code, "IDEMPOTENCY_CONFLICT", "{path} for {cost}");
         assert_eq!(fs::read(&journal).unwrap(), cut);
         assert_eq!(fs::read(ws.join("first")).unwrap(), b"B");
         assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
@@ -1214,7 +1182,7 @@ fn verify_durable_edit_retries() {
         Some(&JsonValue::Int(2))
     );
     let missing = root.0.join("missing");
-    assert_eq!(status(&missing, "one").0, 11);
+    assert_eq!(status(&missing, "one").unwrap_err().code, "OUTCOME_UNKNOWN");
     assert!(!missing.exists());
     // A nonexistent live host path or dangling symlink must fail closed with
     // LIVE_PATH_FORBIDDEN rather than OUTCOME_UNKNOWN.
@@ -1267,29 +1235,8 @@ fn verify_durable_edit_retries() {
         );
         assert!(srv.shutdown().unwrap());
     }
-
-    // Reject flag-like values passed to hosted-plane workspace-edit metadata options.
-    let flag_val_rc = Command::new(hosted_plane_bin())
-        .args(["workspace-edit", "--profile"])
-        .arg(&profile)
-        .arg("--workspace")
-        .arg(&ws)
-        .args([
-            "--agent",
-            "alice",
-            "--path",
-            "first",
-            "--content",
-            "B",
-            "--idempotency-key",
-            "--cost",
-        ])
-        .output()
-        .unwrap()
-        .status
-        .code();
-    assert_eq!(flag_val_rc, Some(2));
-    assert_eq!(fs::read(&journal).unwrap(), cut);
+    assert_eq!(only_sessions_since(&profile, &cut), ["bob", "alice"]);
+    let cut = fs::read(&journal).unwrap();
 
     // Replay the actual durable prefix through the last intent in a fresh
     // profile. The target already contains B, which cannot prove commitment.
@@ -1306,16 +1253,9 @@ fn verify_durable_edit_retries() {
         assert_eq!(&replayed, rec);
     }
     let partial_cut = fs::read(partial.join("witness.log")).unwrap();
-    let (rc, unknown) = status(&partial, "one");
-    assert_eq!(rc, 11);
-    let error = unknown.get("error").unwrap();
-    assert_eq!(error.get("retryable"), Some(&JsonValue::Bool(false)));
-    assert_eq!(
-        error.get("wrote").and_then(JsonValue::as_str),
-        Some("unknown")
-    );
-    let evidence = error.get("evidence").unwrap();
-    assert_eq!(evidence.get("op_id"), data.get("op_id"));
+    let unknown = status(&partial, "one").unwrap_err();
+    assert_eq!(unknown.code, "OUTCOME_UNKNOWN");
+    assert_eq!(unknown.details.get("op_id"), data.get("op_id"));
     assert!(!partial.join("atlas.view").exists());
     assert!(!partial.join("depot").exists());
     let pending = WorkspaceProjection::replay(prefix).unwrap();
@@ -1334,23 +1274,16 @@ fn verify_durable_edit_retries() {
     assert_eq!(retry.unwrap_err().code, "OUTCOME_UNKNOWN");
     assert_eq!(fs::read(partial.join("witness.log")).unwrap(), partial_cut);
 
-    // Hold the same exclusion primitive as a live writer. A new process
-    // must not enter the read/modify/append sequence on stale state.
+    // Hold the same exclusion primitive as a live writer. Nobody else may enter
+    // the read/modify/append sequence on stale state.
     let held = fs::File::open(&profile).unwrap();
     held.try_lock().unwrap();
-    let (rc, busy) = edit("second", "2", "B", "two");
-    assert_ne!(rc, 0);
-    assert_eq!(
-        busy.get("error")
-            .unwrap()
-            .get("code")
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_BUSY")
-    );
+    let busy = edit("second", 2, "B", "two").unwrap_err();
+    assert_eq!(busy.code, "WORKSPACE_BUSY");
     assert_eq!(fs::read(&journal).unwrap(), cut);
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
     drop(held);
-    assert_eq!(edit("second", "2", "B", "two").0, 0);
+    edit("second", 2, "B", "two").unwrap();
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"B");
 
     // Re-encode both real edits with the pre-v1 receipt layout and the old
@@ -1371,52 +1304,25 @@ fn verify_durable_edit_retries() {
         old.append(&rec.op_id, &rec.principal, rec.kind, payload)
             .unwrap();
         if rec.seq == op.commit_seq.unwrap() {
-            assert_eq!(status(&legacy, "one").0, 0);
+            assert!(status(&legacy, "one").is_ok());
         }
     }
-    assert_eq!(status(&legacy, "one").0, 11);
+    assert_eq!(status(&legacy, "one").unwrap_err().code, "OUTCOME_UNKNOWN");
     let historical = WorkspaceProjection::replay(old.records()).unwrap();
     assert_eq!(historical.edits.len(), 2);
     assert_eq!(historical.child_budgets["alice"].spent(), 4);
     assert_eq!(historical.child_budgets["alice"].available(), 86);
 
     // Discard the entire reply, including the operation ID. Recover by key
-    // and repeat with an explicit default cost from another process.
-    let lost_reply = || {
-        let mut cmd = Command::new(hosted_plane_bin());
-        cmd.args(["workspace-edit", "--profile"])
-            .arg(&profile)
-            .arg("--workspace")
-            .arg(&ws)
-            .args(["--agent", "alice", "--path", "second", "--content", "C"])
-            .args(["--idempotency-key", "lost"])
-            .stdout(std::process::Stdio::null());
-        cmd
-    };
-    let before = fs::read(&journal).unwrap();
-    for args in [
-        ["--path", "first"],
-        ["--cost", "-1"],
-        ["--idempotency-key", "other"],
-    ] {
-        assert_eq!(
-            lost_reply().args(args).output().unwrap().status.code(),
-            Some(2)
-        );
-        assert_eq!(fs::read(&journal).unwrap(), before);
-    }
-    assert!(lost_reply().status().unwrap().success());
+    // and repeat.
+    let _ = edit("second", 1, "C", "lost");
     let post_commit = fs::read(&journal).unwrap();
-    let (rc, found) = status(&profile, "lost");
-    assert_eq!(rc, 0);
-    let recovered = found.get("data").unwrap();
+    let recovered = status(&profile, "lost").unwrap();
     assert_eq!(
         recovered.get("budget_available_after"),
         Some(&JsonValue::Int(85))
     );
-    let (rc, exact) = edit("second", "1", "C", "lost");
-    assert_eq!(rc, 0);
-    assert_eq!(exact.get("data"), Some(recovered));
+    assert_eq!(edit("second", 1, "C", "lost").unwrap(), recovered);
     assert_eq!(fs::read(&journal).unwrap(), post_commit);
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"C");
     // alice keeps both leases for the retry below, so this takes force (`fos-zckc7.12`).
@@ -1427,12 +1333,8 @@ fn verify_durable_edit_retries() {
     let undone = workspace_undo(&profile, &ws, "operator", None, None, true).unwrap();
     let overridden = undone.get("data").unwrap().get("overridden_leases");
     assert_eq!(overridden.unwrap().as_array().unwrap().len(), 2);
-    let (rc, after_undo) = edit("first", "2", "B", "one");
-    assert_eq!(rc, 0);
-    assert_eq!(
-        after_undo.get("data").unwrap().get("op_id"),
-        data.get("op_id")
-    );
+    let after_undo = edit("first", 2, "B", "one").unwrap();
+    assert_eq!(after_undo.get("op_id"), data.get("op_id"));
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"A");
     assert_eq!(fs::read(ws.join("second")).unwrap(), b"P");
     workspace_lease_release(&profile, &ws, "alice", "first").unwrap();
@@ -1526,7 +1428,7 @@ fn verify_durable_edit_retries() {
                 .and_then(JsonValue::as_str),
             Some("INVALID_ARGUMENT")
         );
-        let bad_vote = cli
+        let bad_vote = FosUnixClient::new(srv.operator_socket().to_path_buf())
             .call(
                 "reviewer",
                 true,
@@ -1597,8 +1499,8 @@ fn verify_durable_edit_retries() {
     )
     .unwrap();
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
-    let (rc, refused) = edit("first", "2", "B", "one");
-    assert_eq!((rc, verdict(&refused)), (5, "LEASE_REQUIRED"));
+    let refused = edit("first", 2, "B", "one").unwrap_err();
+    assert_eq!(refused.code, "LEASE_REQUIRED");
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"C");
     verify_zckc7_1_epoch_session_dry_run_and_compaction();
     verify_bus_hardening_n34();
@@ -1665,7 +1567,8 @@ fn verify_bus_hardening_n34() {
 
     // H1: Conflicting op_id across methods/principals (including approval.vote / service.stop)
     // must fail closed with OP_ID_CONFLICT WITHOUT corrupting witness.log!
-    let conflict_vote = cli
+    let mut people = FosUnixClient::new(srv.operator_socket().to_path_buf());
+    let conflict_vote = people
         .call(
             "bob",
             true,
@@ -1731,22 +1634,27 @@ fn verify_bus_hardening_n34() {
         .unwrap();
     assert_eq!(err_code(&mail_conflict).as_deref(), Some("IDEM_CONFLICT"));
 
-    // H2: session.replay refuses client-supplied cleared=true for both own and foreign principals.
-    let bad_replay = cli
-        .call(
-            "bob",
-            true,
+    // H2: session.replay refuses the events of others, and nobody can claim to be cleared for them.
+    for (op, key, value, code) in [
+        (
             "op-n34-replay",
-            "session.replay",
-            JsonValue::obj(vec![
-                ("principal", JsonValue::str_val("alice")),
-                ("cleared", JsonValue::Bool(true)),
-            ]),
-        )
-        .unwrap();
-    assert_eq!(err_code(&bad_replay).as_deref(), Some("PERMISSION_DENIED"));
+            "name",
+            JsonValue::str_val("alice"),
+            "PERMISSION_DENIED",
+        ),
+        (
+            "op-n34-cleared",
+            "cleared",
+            JsonValue::Bool(true),
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let claim = JsonValue::obj(vec![(key, value)]);
+        let bad_replay = cli.call("bob", true, op, "session.replay", claim).unwrap();
+        assert_eq!(err_code(&bad_replay).as_deref(), Some(code), "{key}");
+    }
 
-    // H3: approval.challenge / approval.vote / audit.record reject spoofed principals & client clocks.
+    // H3: approval.challenge / approval.vote / audit.record take no principal & no clock from the client.
     let bad_proposer = cli
         .call(
             "mallory",
@@ -1757,16 +1665,16 @@ fn verify_bus_hardening_n34() {
                 ("operation_id", JsonValue::str_val("ap-1")),
                 ("proposer_id", JsonValue::str_val("alice")),
                 ("effect_method", JsonValue::str_val("config.rollback")),
-                ("effect_args", JsonValue::str_val("{\"target_revision\":0}")),
+                (
+                    "effect_args",
+                    JsonValue::str_val(r#"{"target_revision":"0"}"#),
+                ),
                 ("compensation_summary", JsonValue::str_val("comp")),
                 ("presence_nonce", JsonValue::str_val("nonce")),
             ]),
         )
         .unwrap();
-    assert_eq!(
-        err_code(&bad_proposer).as_deref(),
-        Some("PERMISSION_DENIED")
-    );
+    assert_eq!(err_code(&bad_proposer).as_deref(), Some("INVALID_ARGUMENT"));
     let bad_clock = cli
         .call(
             "alice",
@@ -1776,7 +1684,10 @@ fn verify_bus_hardening_n34() {
             JsonValue::obj(vec![
                 ("operation_id", JsonValue::str_val("ap-2")),
                 ("effect_method", JsonValue::str_val("config.rollback")),
-                ("effect_args", JsonValue::str_val("{\"target_revision\":0}")),
+                (
+                    "effect_args",
+                    JsonValue::str_val(r#"{"target_revision":"0"}"#),
+                ),
                 ("compensation_summary", JsonValue::str_val("comp")),
                 ("presence_nonce", JsonValue::str_val("nonce")),
                 ("issued_at_ms", JsonValue::Int(12345)),
@@ -1784,7 +1695,7 @@ fn verify_bus_hardening_n34() {
         )
         .unwrap();
     assert_eq!(err_code(&bad_clock).as_deref(), Some("INVALID_ARGUMENT"));
-    let bad_reviewer = cli
+    let bad_reviewer = people
         .call(
             "mallory",
             true,
@@ -1799,10 +1710,7 @@ fn verify_bus_hardening_n34() {
             ]),
         )
         .unwrap();
-    assert_eq!(
-        err_code(&bad_reviewer).as_deref(),
-        Some("PERMISSION_DENIED")
-    );
+    assert_eq!(err_code(&bad_reviewer).as_deref(), Some("INVALID_ARGUMENT"));
     let bad_audit = cli
         .call(
             "mallory",
@@ -1817,7 +1725,7 @@ fn verify_bus_hardening_n34() {
             ]),
         )
         .unwrap();
-    assert_eq!(err_code(&bad_audit).as_deref(), Some("PERMISSION_DENIED"));
+    assert_eq!(err_code(&bad_audit).as_deref(), Some("INVALID_ARGUMENT"));
 
     // H5 & H9: oci.import rejects `+`-prefixed hex, host absolute paths, profile-jail paths
     // (without existence oracle), and non-regular directory paths.
@@ -1900,28 +1808,25 @@ fn verify_bus_hardening_n34() {
 
     // H4: crash.unlock-vault with an arbitrary key cannot unlock unharvested private_secret crash.view
     // without authenticated operator SecretsVault unlock.
-    let ul = cli
-        .call(
-            "operator",
-            true,
-            "op-n34-crash-ul",
-            "crash.unlock-vault",
-            JsonValue::obj(vec![("vault_key", JsonValue::str_val("bogus-key"))]),
-        )
-        .unwrap();
+    let mut approved = |op: &str, method: &str, args: JsonValue| {
+        person::approved(&profile, op, method, args, |op, method, args| {
+            cli.call("operator", true, op, method, args).unwrap()
+        })
+    };
+    let ul = approved(
+        "op-n34-crash-ul",
+        "crash.unlock-vault",
+        JsonValue::obj(vec![("vault_key", JsonValue::str_val("bogus-key"))]),
+    );
     assert_eq!(ul.get("ok").and_then(JsonValue::as_bool), Some(true));
-    let priv_denied = cli
-        .call(
-            "operator",
-            true,
-            "op-n34-crash-priv",
-            "crash.view",
-            JsonValue::obj(vec![
-                ("crash_id", JsonValue::str_val("nonexistent")),
-                ("clearance", JsonValue::str_val("private_secret")),
-            ]),
-        )
-        .unwrap();
+    let priv_denied = approved(
+        "op-n34-crash-priv",
+        "crash.view",
+        JsonValue::obj(vec![
+            ("crash_id", JsonValue::str_val("nonexistent")),
+            ("clearance", JsonValue::str_val("private_secret")),
+        ]),
+    );
     assert_eq!(err_code(&priv_denied).as_deref(), Some("VAULT_LOCKED"));
 
     drop(_slowloris);
@@ -2148,39 +2053,22 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
         "STALE_EPOCH"
     );
 
-    // Stale-epoch new write -> STALE_EPOCH (CLI exit 5); future epoch -> INVALID_INPUT.
-    let stale_out = Command::new(hosted_plane_bin())
-        .args(["workspace-edit", "--profile"])
-        .arg(&profile)
-        .arg("--workspace")
-        .arg(&ws)
-        .args([
-            "--agent",
-            "alice",
-            "--path",
-            "first",
-            "--content",
-            "STALE",
-            "--cost",
-            "1",
-            "--idempotency-key",
-            "k-stale-new",
-            "--session",
-            "sess-a",
-            "--epoch",
-            "0",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(stale_out.status.code(), Some(5));
-    assert_eq!(
-        parse_json(&String::from_utf8(stale_out.stdout).unwrap())
-            .unwrap()
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("STALE_EPOCH")
+    // Stale-epoch new write -> STALE_EPOCH; future epoch -> INVALID_INPUT.
+    let stale = workspace_edit_scoped(
+        WorkspaceProfile::offline(&profile),
+        &ws,
+        "alice",
+        "first",
+        b"STALE",
+        1,
+        Some("k-stale-new"),
+        EditKeyScope {
+            session: Some("sess-a"),
+            epoch: 0,
+            dry_run: false,
+        },
     );
+    assert_eq!(stale.unwrap_err().code, "STALE_EPOCH");
     assert_eq!(fs::read(ws.join("first")).unwrap(), b"B_SESS_A");
 
     let future_err = workspace_edit_scoped(
@@ -2366,15 +2254,13 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
     let srv = HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
         .unwrap();
     let mut fos = FosUnixClient::new(srv.nerve_socket().to_path_buf());
-    let sock_adv = fos
-        .call(
-            "operator",
-            true,
-            "op-sock-ep2",
-            "workspace.epoch.advance",
-            JsonValue::obj(vec![("epoch", JsonValue::Int(2))]),
-        )
-        .unwrap();
+    let sock_adv = person::approved(
+        &profile,
+        "op-sock-ep2",
+        "workspace.epoch.advance",
+        JsonValue::obj(vec![("epoch", JsonValue::Int(2))]),
+        |op, method, args| fos.call("operator", true, op, method, args).unwrap(),
+    );
     assert_eq!(sock_adv.get("ok"), Some(&JsonValue::Bool(true)));
     let sock_dry = fos
         .call(
@@ -2387,8 +2273,8 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
                 ("content", JsonValue::str_val("DRY_SOCKET")),
                 ("cost", JsonValue::Int(2)),
                 ("idempotency_key", JsonValue::str_val("k-sock-e2")),
-                ("session", JsonValue::str_val("sess-live")),
-                ("epoch", JsonValue::Int(2)),
+                ("key_session", JsonValue::str_val("sess-live")),
+                ("key_epoch", JsonValue::Int(2)),
                 ("dry_run", JsonValue::Bool(true)),
             ]),
         )
@@ -2408,8 +2294,8 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
                 ("content", JsonValue::str_val("STALE_SOCK")),
                 ("cost", JsonValue::Int(1)),
                 ("idempotency_key", JsonValue::str_val("k-sock-stale")),
-                ("session", JsonValue::str_val("sess-live")),
-                ("epoch", JsonValue::Int(1)),
+                ("key_session", JsonValue::str_val("sess-live")),
+                ("key_epoch", JsonValue::Int(1)),
             ]),
         )
         .unwrap();
@@ -2437,9 +2323,14 @@ fn fos_7gco_integrated_two_clean_attempts_and_negative_controls() {
         r2.get("all_passed").and_then(JsonValue::as_bool),
         Some(true)
     );
-    // Determinism across clean fixtures: identical cut_digest & fixture_digest!
-    assert_eq!(r1.get("cut_digest"), r2.get("cut_digest"));
-    assert_eq!(r1.get("fixture_digest"), r2.get("fixture_digest"));
+    // Two clean runs write the same records. Only the secret, the end and the processes
+    // of a session are new each time, and with them the chain (`fos-9is0m.1`).
+    for digest in ["log_digest", "fixture_digest"] {
+        let text = r1.get(digest).and_then(JsonValue::as_str);
+        assert!(text.is_some_and(|d| d.starts_with("blake3:")), "{digest}");
+        assert_eq!(r1.get(digest), r2.get(digest), "{digest}");
+    }
+    assert_ne!(r1.get("cut_digest"), r2.get("cut_digest"));
 
     for fault in [
         "live-path",
@@ -2485,12 +2376,15 @@ fn fos_7gco_python_e2e_harness_passes() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    verify_operational_workspace_cli_workflow(&bin);
+    verify_operational_workspace_workflow();
+    verify_workspace_fork_compare_promote();
+    verify_service_worker_keeps_a_file();
+    verify_live_unix_socket_workspace_mcp_and_fos();
     verify_fos_plane_e2e_harness(&bin, &repo_root);
 }
 
 /// Cross-surface live E2E verification for `fos-zckc7.2`: drives `scripts/test_fos_plane_e2e.py`
-/// in unit (seeded mutant), direct-only, missing-shell (exit 2 three-state), and full multi-binary
+/// in unit (seeded mutant), without-shell, missing-shell (exit 2 three-state), and full multi-binary
 /// (`hosted-plane` + `fos-sh` + `nervec`) modes against the exact compiled binaries.
 fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     let script = repo_root.join("scripts/test_fos_plane_e2e.py");
@@ -2553,47 +2447,47 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     let fos_sh_bin = resolve_sibling("FOS_SH_BIN", "crates/tools/fos-sh/Cargo.toml", "fos-sh");
     let nervec_bin = resolve_sibling("FOS_NERVEC_BIN", "crates/tools/nervec/Cargo.toml", "nervec");
 
-    // 2. Direct-only mode (no shell required): direct + live_socket + nervec_fos + mcp pass, cli did-not-run.
-    let direct_out = Command::new("python3")
+    // 2. Without the shell: live_socket + nervec_fos + mcp pass, cli did-not-run.
+    let bare_out = Command::new("python3")
         .arg("-IB")
         .arg(&script)
         .args(["--hosted-plane", plane_bin, "--nervec"])
         .arg(&nervec_bin)
-        .arg("--direct-only")
+        .arg("--without-shell")
         .output()
-        .expect("run test_fos_plane_e2e.py --direct-only");
-    let direct_stdout = String::from_utf8_lossy(&direct_out.stdout);
-    let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+        .expect("run test_fos_plane_e2e.py --without-shell");
+    let bare_stdout = String::from_utf8_lossy(&bare_out.stdout);
+    let bare_stderr = String::from_utf8_lossy(&bare_out.stderr);
     assert!(
-        direct_out.status.success(),
-        "test_fos_plane_e2e.py --direct-only failed ({:?}):\nstdout:\n{direct_stdout}\nstderr:\n{direct_stderr}",
-        direct_out.status.code()
+        bare_out.status.success(),
+        "test_fos_plane_e2e.py --without-shell failed ({:?}):\nstdout:\n{bare_stdout}\nstderr:\n{bare_stderr}",
+        bare_out.status.code()
     );
-    let direct_doc = parse_json(direct_stdout.trim()).expect("parse --direct-only JSON");
+    let bare_doc = parse_json(bare_stdout.trim()).expect("parse --without-shell JSON");
     assert_eq!(
-        direct_doc.get("status").and_then(JsonValue::as_str),
+        bare_doc.get("status").and_then(JsonValue::as_str),
         Some("passed")
     );
-    let direct_surfaces = direct_doc.get("surfaces").expect("direct surfaces");
-    for key in ["direct", "live_socket", "nervec_fos", "mcp"] {
+    let bare_surfaces = bare_doc.get("surfaces").expect("surfaces");
+    for key in ["live_socket", "nervec_fos", "mcp"] {
         assert_eq!(
-            direct_surfaces
+            bare_surfaces
                 .get(key)
                 .and_then(|s| s.get("status"))
                 .and_then(JsonValue::as_str),
             Some("passed"),
-            "direct-only surface `{key}` did not pass: {direct_stdout}"
+            "surface `{key}` did not pass: {bare_stdout}"
         );
     }
     assert_eq!(
-        direct_surfaces
+        bare_surfaces
             .get("cli")
             .and_then(|s| s.get("status"))
             .and_then(JsonValue::as_str),
         Some("did-not-run")
     );
 
-    // 3. Missing-shell three-state control: runs direct + live_socket + nervec_fos + mcp, exits 2!
+    // 3. Missing-shell three-state control: runs live_socket + nervec_fos + mcp, exits 2!
     let missing_sh = build_root.0.join("nonexistent-fos-sh");
     let miss_out = Command::new("python3")
         .arg("-IB")
@@ -2625,7 +2519,7 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
         "missing-shell control had unexpected errors: {miss_stdout}"
     );
     let miss_surfaces = miss_doc.get("surfaces").expect("missing-shell surfaces");
-    for key in ["direct", "live_socket", "nervec_fos", "mcp"] {
+    for key in ["live_socket", "nervec_fos", "mcp"] {
         assert_eq!(
             miss_surfaces
                 .get(key)
@@ -2674,7 +2568,7 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
         "full E2E reported errors: {full_stdout}"
     );
     let full_surfaces = full_doc.get("surfaces").expect("full surfaces");
-    for key in ["direct", "live_socket", "cli", "nervec_fos", "mcp"] {
+    for key in ["live_socket", "cli", "nervec_fos", "mcp"] {
         assert_eq!(
             full_surfaces
                 .get(key)
@@ -2701,7 +2595,7 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
         .and_then(JsonValue::as_i64)
         .filter(|&n| n > 0)
         .expect("positive cli witness_seq");
-    for key in ["direct", "live_socket", "nervec_fos"] {
+    for key in ["live_socket", "nervec_fos"] {
         assert_eq!(
             cross
                 .get(key)
@@ -2737,7 +2631,11 @@ fn verify_fos_plane_e2e_harness(plane_bin: &str, repo_root: &std::path::Path) {
     );
     // 5. Run live `fos-sh --plane-self-test --hosted-plane <plane>` exercising T1..T53 including `fos mcp serve`.
     let pst = Command::new(&fos_sh_bin)
-        .args(["--plane-self-test", "--hosted-plane", plane_bin])
+        .args(["--plane-self-test", "--hosted-plane", plane_bin, "--person"])
+        .arg(format!(
+            "python3 '{}' --approve",
+            repo_root.join("scripts/test_hst02_e2e.py").display()
+        ))
         .output()
         .expect("run fos-sh --plane-self-test");
     let pst_stdout = String::from_utf8_lossy(&pst.stdout);
@@ -2782,1428 +2680,413 @@ fn run_cli_json(bin: &str, args: &[&str]) -> (bool, JsonValue) {
     (out.status.success(), parsed)
 }
 
-/// Real operational hosted agent workspace CLI end-to-end verification (Priority 7):
-/// exercises `workspace-init`, `workspace-budget-carve`, `workspace-lease`, `workspace-edit`,
-/// `workspace-situation`, `workspace-atlas`, `workspace-undo`, `workspace-swarm`, and all
-/// fail-closed negative controls against real files on disk.
-fn verify_operational_workspace_cli_workflow(bin: &str) {
+/// A server on a workspace, and requests to it in few words.
+struct Served {
+    profile: PathBuf,
+    fos: FosUnixClient,
+    server: HostedServer,
+    asked: u32,
+}
+
+impl Served {
+    fn new(profile: &Path, ws: &Path) -> Self {
+        let server = HostedServer::serve_workspace(profile, ws, None).expect("a server");
+        Self {
+            profile: profile.to_owned(),
+            fos: FosUnixClient::new(server.nerve_socket().to_path_buf()),
+            server,
+            asked: 0,
+        }
+    }
+
+    /// The reply to `who`. If the request needs an approval, a person gives it.
+    fn ask(&mut self, who: &str, method: &str, args: JsonValue) -> JsonValue {
+        self.asked += 1;
+        let op = format!("ask-{}", self.asked);
+        let fos = &mut self.fos;
+        let send = |op: &str, method: &str, args| fos.call(who, true, op, method, args).unwrap();
+        person::approved(&self.profile, &op, method, args, send)
+    }
+
+    fn done(&mut self, who: &str, method: &str, args: JsonValue) -> JsonValue {
+        let reply = self.ask(who, method, args);
+        assert_eq!(verdict(&reply), "ok", "{who} {method}: {reply:?}");
+        reply.get("data").unwrap().clone()
+    }
+
+    fn refused(&mut self, code: &str, who: &str, method: &str, args: JsonValue) -> JsonValue {
+        let reply = self.ask(who, method, args);
+        assert_eq!(verdict(&reply), code, "{who} {method}: {reply:?}");
+        reply.get("error").unwrap().clone()
+    }
+}
+
+/// The same arguments and a number.
+fn with(mut args: JsonValue, name: &str, value: i64) -> JsonValue {
+    if let JsonValue::Object(fields) = &mut args {
+        fields.insert(name.into(), JsonValue::Int(value));
+    }
+    args
+}
+
+/// What is at this place, such as `budget.available`.
+fn at<'a>(of: &'a JsonValue, place: &str) -> &'a JsonValue {
+    place.split('.').fold(of, |of, key| {
+        of.get(key)
+            .unwrap_or_else(|| panic!("no {place} in {of:?}"))
+    })
+}
+
+fn no_args() -> JsonValue {
+    JsonValue::obj(vec![])
+}
+
+/// A session of work in one workspace: budgets, leases, edits, an undo of all, and
+/// what a damaged log or Depot does to them.
+fn verify_operational_workspace_workflow() {
     let root = CleanupDir(temp_profile_dir("ops-ws"));
-    let profile = root.0.join("profile");
-    let workspace = root.0.join("workspace");
-    fs::create_dir_all(workspace.join("src")).expect("create workspace src");
-    let orig_app = b"pub fn greeting() -> &'static str { \"hello-v0\" }\n";
-    let orig_readme = b"# Real User Project\n";
-    fs::write(workspace.join("src/app.rs"), orig_app).expect("write src/app.rs");
-    fs::write(workspace.join("README.md"), orig_readme).expect("write README.md");
+    let (profile, ws) = (root.0.join("profile"), root.0.join("workspace"));
+    let (app, note) = ("src/app.rs", "docs/agent-note.md");
+    let (alpha, beta) = ("agent-alpha", "agent-beta");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let original = "pub fn greeting() -> &'static str { \"hello-v0\" }\n";
+    fs::write(ws.join(app), original).unwrap();
+    fs::write(ws.join("README.md"), "# Real User Project\n").unwrap();
+    let read = |path: &str| fs::read_to_string(ws.join(path)).unwrap();
+    let on = |path: &str| text_args(&[("path", path)]);
+    let edit = |path: &str, content: &str, cost| {
+        with(
+            text_args(&[("path", path), ("content", content)]),
+            "cost",
+            cost,
+        )
+    };
 
-    let p = profile.to_str().expect("profile utf8");
-    let w = workspace.to_str().expect("workspace utf8");
+    // A profile inside its own workspace is refused.
+    let nested = ws.join(".nested-profile");
+    let overlap = hosted_plane::workflow::workspace_init(&nested, &ws, 1000, 100, 100);
+    assert_eq!(overlap.unwrap_err().code, "PROFILE_WORKSPACE_OVERLAP");
+    let _ = fs::remove_dir_all(&nested);
 
-    // 1. Overlapping profile inside workspace MUST fail closed.
-    let nested_profile = workspace.join(".nested-profile");
-    let np = nested_profile.to_str().expect("nested utf8");
-    let (ok, env) = run_cli_json(bin, &["workspace-init", "--profile", np, "--workspace", w]);
-    assert!(!ok);
-    assert_eq!(
-        env.get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("PROFILE_WORKSPACE_OVERLAP")
-    );
-    let _ = fs::remove_dir_all(&nested_profile);
+    let init = [
+        "workspace-init",
+        "--profile",
+        profile.to_str().unwrap(),
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--budget",
+        "200",
+        "--cleanup-reserve",
+        "40",
+        "--final-turn-reserve",
+        "40",
+    ];
+    let (ok, init) = run_cli_json(&hosted_plane_bin(), &init);
+    assert!(ok, "{init:?}");
+    assert_eq!(at(&init, "meta.embedding"), &JsonValue::str_val("Hosted"));
+    assert_eq!(at(&init, "meta.kernel_fencing"), &JsonValue::Bool(false));
+    assert_eq!(at(&init, "data.budget.available"), &JsonValue::Int(120));
+    let mut plane = Served::new(&profile, &ws);
 
-    // 2. Initialize disjoint profile + conserved BudgetLedger.
-    let (ok, init) = run_cli_json(
-        bin,
-        &[
-            "workspace-init",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--budget",
-            "200",
-            "--cleanup-reserve",
-            "40",
-            "--final-turn-reserve",
-            "40",
-        ],
-    );
-    assert!(ok, "workspace-init failed: {}", init.to_canonical_string());
-    assert_eq!(
-        init.get("meta")
-            .and_then(|m| m.get("embedding"))
-            .and_then(JsonValue::as_str),
-        Some("Hosted")
-    );
-    assert_eq!(
-        init.get("meta")
-            .and_then(|m| m.get("kernel_fencing"))
-            .and_then(JsonValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        init.get("data")
-            .and_then(|d| d.get("budget"))
-            .and_then(|b| b.get("available"))
-            .and_then(JsonValue::as_u64),
-        Some(120)
-    );
-
-    // 3. Carve bounded child budgets; carving past protected reserves MUST fail closed.
-    for agent in ["agent-alpha", "agent-beta"] {
-        let (ok, carve) = run_cli_json(
-            bin,
-            &[
-                "workspace-budget-carve",
-                "--profile",
-                p,
-                "--workspace",
-                w,
-                "--agent",
-                agent,
-                "--amount",
-                "60",
-                "--cleanup-reserve",
-                "10",
-                "--final-turn-reserve",
-                "10",
-            ],
-        );
-        assert!(ok, "carve {agent} failed: {}", carve.to_canonical_string());
+    // The reserves of a budget cannot be given away.
+    let carve = |agent, amount, reserve| {
+        let args = with(text_args(&[("agent", agent)]), "amount", amount);
+        let args = with(args, "cleanup_reserve", reserve);
+        with(args, "final_turn_reserve", reserve)
+    };
+    for agent in [alpha, beta] {
+        plane.done("operator", "workspace.budget.carve", carve(agent, 60, 10));
     }
-    let (ok, over_carve) = run_cli_json(
-        bin,
-        &[
-            "workspace-budget-carve",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-gamma",
-            "--amount",
-            "10",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        over_carve
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("BUDGET_EXCEEDED")
+    let more = carve("agent-gamma", 10, 0);
+    plane.refused(
+        "BUDGET_EXCEEDED",
+        "operator",
+        "workspace.budget.carve",
+        more,
     );
 
-    // 4. Lease acquire, contention conflict, and holder-mismatch release refusal.
-    let (ok, l1) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--reason",
-            "update greeting",
-        ],
-    );
-    assert!(ok, "lease acquire failed: {}", l1.to_canonical_string());
-    let fence1 = l1
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .expect("fence1");
-
-    let (ok, conflict) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/app.rs",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        conflict
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("LEASE_CONFLICT")
-    );
-    assert_eq!(
-        conflict
-            .get("error")
-            .and_then(|e| e.get("evidence"))
-            .and_then(|e| e.get("holder"))
-            .and_then(JsonValue::as_str),
-        Some("agent-alpha")
+    // One holder for a path, and only the holder releases it.
+    let why = text_args(&[("path", app), ("reason", "update greeting")]);
+    let first = plane.done(alpha, "workspace.lease.acquire", why);
+    let taken = plane.refused("LEASE_CONFLICT", beta, "workspace.lease.acquire", on(app));
+    assert_eq!(at(&taken, "evidence.holder"), &JsonValue::str_val(alpha));
+    plane.refused(
+        "LEASE_HOLDER_MISMATCH",
+        beta,
+        "workspace.lease.release",
+        on(app),
     );
 
-    let (ok, bad_rel) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "release",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/app.rs",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_rel
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("LEASE_HOLDER_MISMATCH")
-    );
-
-    // 5. Edit guardrails: parent escape, symlink escape, unleased, secret exfil, over-budget.
-    let (ok, esc) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "../outside.txt",
-            "--content",
-            "bad",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        esc.get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-
-    let sym_escape = workspace.join("etc-link");
-    std::os::unix::fs::symlink("/etc/hosts", &sym_escape).expect("create symlink escape");
-    let (ok, sym_res) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "etc-link",
-            "--content",
-            "bad",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        sym_res
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-    let _ = fs::remove_file(&sym_escape);
-
-    let (ok, unleased) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "docs/unleased.md",
-            "--content",
-            "nope",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        unleased
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("LEASE_REQUIRED")
-    );
-
-    let secret_payload = format!("AWS_SECRET_ACCESS_KEY={PROTECTED_SENTINEL}\n");
-    let (ok, exfil) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--content",
-            &secret_payload,
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        exfil
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("EXFIL_REFUSED")
-    );
-    assert_eq!(
-        fs::read(workspace.join("src/app.rs")).expect("read"),
-        orig_app
-    );
-    let raw_witness = fs::read_to_string(profile.join("witness.log")).expect("read witness");
-    assert!(!raw_witness.contains(PROTECTED_SENTINEL));
-
-    // Over child spendable budget (40 available; reserves 10+10 protected).
-    let (ok, over_spend) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--content",
-            "too expensive",
-            "--cost",
-            "45",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        over_spend
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("BUDGET_EXCEEDED")
-    );
-
-    // 6. Real guarded edit #1 + idempotent retry + idempotency conflict.
-    let v1_app = "pub fn greeting() -> &'static str { \"hello-alpha-v1\" }\n";
-    let (ok, e1) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--content",
-            v1_app,
-            "--cost",
-            "15",
-            "--idempotency-key",
-            "idem-app-1",
-        ],
-    );
-    assert!(ok, "edit 1 failed: {}", e1.to_canonical_string());
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/app.rs")).expect("read v1"),
-        v1_app
-    );
-    assert_eq!(
-        e1.get("data")
-            .and_then(|d| d.get("budget_available_after"))
-            .and_then(JsonValue::as_u64),
-        Some(25)
-    );
-
-    let (ok, e1_retry) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--content",
-            v1_app,
-            "--cost",
-            "15",
-            "--idempotency-key",
-            "idem-app-1",
-        ],
-    );
-    assert!(ok);
-    assert_eq!(
-        e1_retry
-            .get("data")
-            .and_then(|d| d.get("replayed"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        e1_retry
-            .get("data")
-            .and_then(|d| d.get("charged"))
-            .and_then(JsonValue::as_u64),
-        Some(0)
-    );
-
-    let (ok, e1_conflict) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-            "--content",
-            "different body\n",
-            "--cost",
-            "15",
-            "--idempotency-key",
-            "idem-app-1",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        e1_conflict
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("IDEMPOTENCY_CONFLICT")
-    );
-
-    // 7. Release lease, hand off to agent-beta (higher fence_token), edit existing + create new file.
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "release",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/app.rs",
-        ],
-    );
-    assert!(ok);
-    let (ok, l2) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/app.rs",
-        ],
-    );
-    assert!(ok);
-    let fence2 = l2
-        .get("data")
-        .and_then(|d| d.get("fence_token"))
-        .and_then(JsonValue::as_u64)
-        .expect("fence2");
-    assert!(fence2 > fence1);
-
-    let v2_app = "pub fn greeting() -> &'static str { \"hello-beta-v2\" }\n";
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/app.rs",
-            "--content",
-            v2_app,
-            "--cost",
-            "10",
-        ],
-    );
-    assert!(ok);
-
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "docs/agent-note.md",
-        ],
-    );
-    assert!(ok);
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-beta",
-            "--path",
-            "docs/agent-note.md",
-            "--content",
-            "# Created by agent-beta\n",
-            "--cost",
-            "10",
-        ],
-    );
-    assert!(ok);
-    assert!(workspace.join("docs/agent-note.md").exists());
-
-    // 8. Out-of-order per-agent undo MUST fail closed (`UNDO_ORDER_CONFLICT`).
-    let (ok, bad_order) = run_cli_json(
-        bin,
-        &[
-            "workspace-undo",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_order
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("UNDO_ORDER_CONFLICT")
-    );
-
-    // 9. Out-of-band external edit MUST block non-forced undo (`EXTERNAL_MODIFICATION_CONFLICT`).
-    fs::write(workspace.join("src/app.rs"), "human out-of-band edit\n").expect("human edit");
-    let (ok, ext_conflict) =
-        run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(!ok);
-    assert_eq!(
-        ext_conflict
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("EXTERNAL_MODIFICATION_CONFLICT")
-    );
-    // Restore expected v2 bytes so clean verified undo can proceed.
-    fs::write(workspace.join("src/app.rs"), v2_app).expect("restore v2");
-
-    // 10. Situation + empty-Atlas rebuild parity (`FOS-INV-15`).
-    let (ok, sit) = run_cli_json(
-        bin,
-        &["workspace-situation", "--profile", p, "--workspace", w],
-    );
-    assert!(ok);
-    let live_cut = sit
-        .get("data")
-        .and_then(|d| d.get("atlas_cut_digest"))
-        .and_then(JsonValue::as_str)
-        .expect("live_cut")
-        .to_string();
-    assert_eq!(
-        sit.get("data")
-            .and_then(|d| d.get("active_edits"))
-            .and_then(JsonValue::as_u64),
-        Some(3)
-    );
-    assert_eq!(
-        sit.get("data")
-            .and_then(|d| d.get("refused_exfil_count"))
-            .and_then(JsonValue::as_u64),
-        Some(1)
-    );
-
-    let (ok, atlas_q) = run_cli_json(
-        bin,
-        &[
-            "workspace-atlas",
-            "--profile",
-            p,
-            "--path",
-            "src/app.rs",
-            "--reset-view",
-        ],
-    );
-    assert!(ok);
-    assert_eq!(
-        atlas_q
-            .get("data")
-            .and_then(|d| d.get("atlas"))
-            .and_then(|a| a.get("cut_digest"))
-            .and_then(JsonValue::as_str),
-        Some(live_cut.as_str())
-    );
-    assert!(
-        atlas_q
-            .get("data")
-            .and_then(|d| d.get("matched_records"))
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0)
-            >= 4
-    );
-
-    // 11. Full-session undo restores exact byte-for-byte original workspace tree, once
-    // agent-beta has released its files (`fos-zckc7.12`).
-    let (ok, leased) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(!ok, "undo under a lease: {}", leased.to_canonical_string());
-    for path in ["src/app.rs", "docs/agent-note.md"] {
-        let release = [
-            "workspace-lease",
-            "release",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-        ];
-        let of = ["--agent", "agent-beta", "--path", path];
-        let (ok, _) = run_cli_json(bin, &[&release[..], &of].concat());
-        assert!(ok, "release {path}");
-    }
-    let (ok, undone) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(ok, "undo failed: {}", undone.to_canonical_string());
-    assert_eq!(
-        undone
-            .get("data")
-            .and_then(|d| d.get("undone_count"))
-            .and_then(JsonValue::as_u64),
-        Some(3)
-    );
-    assert_eq!(
-        undone
-            .get("data")
-            .and_then(|d| d.get("matches_initial_tree"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        fs::read(workspace.join("src/app.rs")).expect("restored app"),
-        orig_app
-    );
-    assert!(!workspace.join("docs/agent-note.md").exists());
-    assert!(!workspace.join("docs").exists());
-
-    // 12. Witness chain tamper MUST fail closed on situation.
-    let wpath = profile.join("witness.log");
-    let raw = fs::read_to_string(&wpath).expect("read witness");
-    fs::write(&wpath, raw.replacen("agent-alpha", "agent-omega", 1)).expect("tamper witness");
-    let (ok, tampered) = run_cli_json(
-        bin,
-        &["workspace-situation", "--profile", p, "--workspace", w],
-    );
-    assert!(!ok);
-    assert_eq!(
-        tampered
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WITNESS_CHAIN_TAMPERED")
-    );
-
-    // 13. Real multi-agent `workspace-swarm` CLI end-to-end against a pre-populated workspace.
-    let swarm_profile = root.0.join("swarm-profile");
-    let swarm_ws = root.0.join("swarm-workspace");
-    fs::create_dir_all(&swarm_ws).expect("create swarm ws");
-    fs::write(swarm_ws.join("keep.txt"), b"must survive swarm undo\n").expect("write keep.txt");
-    let (ok, swarm) = run_cli_json(
-        bin,
-        &[
-            "workspace-swarm",
-            "--profile",
-            swarm_profile.to_str().expect("sp"),
-            "--workspace",
-            swarm_ws.to_str().expect("sw"),
-            "--agents",
-            "4",
-            "--budget",
-            "400",
-        ],
-    );
-    assert!(
-        ok,
-        "workspace-swarm failed: {}",
-        swarm.to_canonical_string()
-    );
-    for check in [
-        "over_carve_refused",
-        "lease_conflict_detected",
-        "fence_handoff_monotonic",
-        "escape_refused",
-        "unleased_refused",
-        "exfil_refused",
-        "zero_secret_leak",
-        "idempotency_replayed",
-        "atlas_rebuild_parity",
-        "undo_executed",
+    // Edits that must not happen: outside the workspace, without a lease, with a
+    // secret, and for more than the budget of 40 has.
+    std::os::unix::fs::symlink("/etc/hosts", ws.join("etc-link")).unwrap();
+    let secret = format!("AWS_SECRET_ACCESS_KEY={PROTECTED_SENTINEL}\n");
+    for (code, who, args) in [
+        (
+            "WORKSPACE_ESCAPE_REFUSED",
+            alpha,
+            edit("../outside.txt", "bad", 1),
+        ),
+        (
+            "WORKSPACE_ESCAPE_REFUSED",
+            alpha,
+            edit("etc-link", "bad", 1),
+        ),
+        ("LEASE_REQUIRED", beta, edit("docs/unleased.md", "bad", 1)),
+        ("EXFIL_REFUSED", alpha, edit(app, &secret, 1)),
+        ("BUDGET_EXCEEDED", alpha, edit(app, "too expensive", 45)),
     ] {
-        let passed = swarm.get("data").and_then(|d| d.get(check));
-        assert_eq!(passed, Some(&JsonValue::Bool(true)), "{check}");
+        plane.refused(code, who, "workspace.edit", args);
     }
-    assert_eq!(
-        swarm
-            .get("data")
-            .and_then(|d| d.get("undo_restored_exact_tree"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        fs::read(swarm_ws.join("keep.txt")).expect("keep.txt"),
-        b"must survive swarm undo\n"
-    );
+    fs::remove_file(ws.join("etc-link")).unwrap();
+    assert_eq!(read(app), original);
+    let log = fs::read_to_string(profile.join("witness.log")).unwrap();
+    assert!(!log.contains(PROTECTED_SENTINEL));
 
-    // 14. Depot snapshot tamper MUST fail closed BEFORE undo writes corrupt bytes to disk!
-    let t_prof = root.0.join("tamper-depot-profile");
-    let t_ws = root.0.join("tamper-depot-ws");
-    fs::create_dir_all(&t_ws).expect("create t_ws");
-    fs::write(t_ws.join("target.txt"), b"original-clean-bytes\n").expect("write target");
-    let tp = t_prof.to_str().expect("tp");
-    let tw = t_ws.to_str().expect("tw");
-    let (ok, _) = run_cli_json(bin, &["workspace-init", "--profile", tp, "--workspace", tw]);
-    assert!(ok);
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            tp,
-            "--workspace",
-            tw,
-            "--agent",
-            "agent-1",
-            "--path",
-            "target.txt",
-        ],
+    // A repeated edit is the same edit. Another one under its key is refused.
+    let v1 = "pub fn greeting() -> &'static str { \"hello-alpha-v1\" }\n";
+    let keyed = |content| {
+        let args = [
+            ("path", app),
+            ("content", content),
+            ("idempotency_key", "idem-app-1"),
+        ];
+        with(text_args(&args), "cost", 15)
+    };
+    let done = plane.done(alpha, "workspace.edit", keyed(v1));
+    assert_eq!(read(app), v1);
+    assert_eq!(at(&done, "budget_available_after"), &JsonValue::Int(25));
+    let again = plane.done(alpha, "workspace.edit", keyed(v1));
+    assert_eq!(at(&again, "replayed"), &JsonValue::Bool(true));
+    assert_eq!(at(&again, "charged"), &JsonValue::Int(0));
+    let other = keyed("different body\n");
+    plane.refused("IDEMPOTENCY_CONFLICT", alpha, "workspace.edit", other);
+
+    // The next holder has a higher fence. It edits this file and creates one.
+    plane.done(alpha, "workspace.lease.release", on(app));
+    let second = plane.done(beta, "workspace.lease.acquire", on(app));
+    let fence = |lease: &JsonValue| at(lease, "fence_token").as_u64().unwrap();
+    assert!(fence(&second) > fence(&first));
+    let v2 = "pub fn greeting() -> &'static str { \"hello-beta-v2\" }\n";
+    plane.done(beta, "workspace.edit", edit(app, v2, 10));
+    plane.done(beta, "workspace.lease.acquire", on(note));
+    let text = "# Created by agent-beta\n";
+    plane.done(beta, "workspace.edit", edit(note, text, 10));
+    assert_eq!(read(note), text);
+
+    // An undo out of order is refused, and one of a file that somebody else changed.
+    let of_alpha = text_args(&[("agent", alpha)]);
+    plane.refused("UNDO_ORDER_CONFLICT", alpha, "workspace.undo", of_alpha);
+    fs::write(ws.join(app), "human out-of-band edit\n").unwrap();
+    plane.refused(
+        "EXTERNAL_MODIFICATION_CONFLICT",
+        "operator",
+        "workspace.undo",
+        no_args(),
     );
-    assert!(ok);
-    let (ok, edit_resp) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            tp,
-            "--workspace",
-            tw,
-            "--agent",
-            "agent-1",
-            "--path",
-            "target.txt",
-            "--content",
-            "mutated-bytes\n",
-        ],
-    );
-    assert!(ok);
-    let pre_digest = edit_resp
-        .get("data")
-        .and_then(|d| d.get("pre_digest"))
-        .and_then(JsonValue::as_str)
-        .expect("pre_digest");
-    let hex = pre_digest.strip_prefix("blake3:").expect("blake3 prefix");
-    let blob_path = t_prof
+    assert_eq!(read(app), "human out-of-band edit\n");
+    fs::write(ws.join(app), v2).unwrap();
+
+    // The view that is built again from the log is the same (`FOS-INV-15`).
+    let now = plane.done("operator", "workspace.situation", no_args());
+    assert_eq!(at(&now, "active_edits"), &JsonValue::Int(3));
+    assert_eq!(at(&now, "refused_exfil_count"), &JsonValue::Int(1));
+    let mut anew = on(app);
+    if let JsonValue::Object(fields) = &mut anew {
+        fields.insert("reset_view".into(), JsonValue::Bool(true));
+    }
+    let anew = plane.done("operator", "workspace.atlas", anew);
+    assert_eq!(at(&anew, "atlas.cut_digest"), at(&now, "atlas_cut_digest"));
+    assert!(at(&anew, "matched_records").as_u64().unwrap() >= 4);
+
+    // An undo of everything waits for the leases (`fos-zckc7.12`). It leaves the
+    // tree as it was, byte for byte.
+    plane.refused("LEASE_CONFLICT", "operator", "workspace.undo", no_args());
+    for path in [app, note] {
+        plane.done(beta, "workspace.lease.release", on(path));
+    }
+    let undone = plane.done("operator", "workspace.undo", no_args());
+    assert_eq!(at(&undone, "undone_count"), &JsonValue::Int(3));
+    assert_eq!(at(&undone, "matches_initial_tree"), &JsonValue::Bool(true));
+    assert_eq!(read(app), original);
+    assert_eq!(read("README.md"), "# Real User Project\n");
+    assert!(!ws.join("docs").exists());
+
+    // A snapshot in Depot that somebody changed is never written back.
+    plane.done(beta, "workspace.lease.acquire", on(app));
+    let done = plane.done(beta, "workspace.edit", edit(app, "mutated\n", 1));
+    let digest = at(&done, "pre_digest").as_str().unwrap();
+    let hex = digest.strip_prefix("blake3:").unwrap();
+    let blob = profile
         .join("depot/domains/workspace_snapshots/objects")
         .join(&hex[..2])
         .join(hex);
-    let mut blob = fs::read(&blob_path).expect("read exact pre-edit snapshot blob");
-    blob[0] ^= 0xFF;
-    fs::write(&blob_path, &blob).expect("corrupt snapshot blob");
-    let (ok, bad_undo) = run_cli_json(bin, &["workspace-undo", "--profile", tp, "--workspace", tw]);
-    assert!(!ok);
-    assert_eq!(
-        bad_undo
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("DEPOT_INTEGRITY_ERROR")
+    let mut bytes = fs::read(&blob).unwrap();
+    bytes[0] ^= 0xFF;
+    fs::write(&blob, &bytes).unwrap();
+    plane.done(beta, "workspace.lease.release", on(app));
+    plane.refused(
+        "DEPOT_INTEGRITY_ERROR",
+        "operator",
+        "workspace.undo",
+        no_args(),
     );
-    // Target file MUST remain intact (`mutated-bytes\n`), NOT overwritten with corrupted blob!
-    assert_eq!(
-        fs::read_to_string(t_ws.join("target.txt")).expect("target intact"),
-        "mutated-bytes\n"
-    );
+    assert_eq!(read(app), "mutated\n");
 
-    verify_workspace_fork_compare_promote_cli(bin);
-    verify_live_unix_socket_workspace_mcp_and_fos();
+    // No server starts on a log that somebody changed.
+    assert!(plane.server.shutdown().unwrap());
+    let log = fs::read_to_string(profile.join("witness.log")).unwrap();
+    let forged = log.replacen("agent-alpha", "agent-omega", 1);
+    assert_ne!(log, forged);
+    fs::write(profile.join("witness.log"), forged).unwrap();
+    let refused = HostedServer::serve_workspace(&profile, &ws, None).err();
+    assert_eq!(refused.unwrap().code, "WITNESS_CHAIN_TAMPERED");
 }
 
-/// Verify real candidate branch fork, isolated edits, side-by-side comparison,
-/// conflict-checked atomic promotion, losing branch discard, and full depot-backed
-/// promotion undo through the compiled `hosted-plane` CLI binary.
-fn verify_workspace_fork_compare_promote_cli(bin: &str) {
+/// Two branches of a workspace: edits in them, a comparison, the promotion of one,
+/// the end of the other, and an undo of the promotion.
+fn verify_workspace_fork_compare_promote() {
     let root = CleanupDir(temp_profile_dir("ops-fork"));
-    let profile = root.0.join("profile");
-    let workspace = root.0.join("workspace");
-    fs::create_dir_all(workspace.join("src")).expect("create src");
-    let orig_lib = "pub fn mode() -> &'static str {\n    \"baseline\"\n}\n";
-    fs::write(workspace.join("src/lib.rs"), orig_lib).expect("write src/lib.rs");
-    fs::write(workspace.join("README.md"), "# Fork Demo\n").expect("write README.md");
-
-    let p = profile.to_str().expect("p");
-    let w = workspace.to_str().expect("w");
-
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-init",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--budget",
-            "300",
-            "--cleanup-reserve",
-            "30",
-            "--final-turn-reserve",
-            "30",
-        ],
-    );
-    assert!(ok);
-
-    // Fork two competing alternative branches.
-    let (ok, f1) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-        ],
-    );
-    assert!(ok, "fork branch-fast failed: {}", f1.to_canonical_string());
-    let (ok, f2) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-safe",
-            "--agent",
-            "agent-beta",
-        ],
-    );
-    assert!(ok, "fork branch-safe failed: {}", f2.to_canonical_string());
-
-    // Negative controls inside fork: escape, existing directory target, regular-file ancestor,
-    // oversized cost, and secret canary MUST fail closed before mutating Witness or disk.
-    let (ok, bad_dir) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src",
-            "--content",
-            "not-a-dir",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_dir
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-    let (ok, bad_file_anc) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "README.md/sub.txt",
-            "--content",
-            "under-file",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_file_anc
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-
-    // Regression: workspace-edit --dry-run and live edit on directory / regular-file ancestor
-    // MUST fail closed with WORKSPACE_ESCAPE_REFUSED before burning budget or writing OpIntent;
-    // malformed reserve flags and non-socket service-worker --sock MUST also fail closed.
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "acquire",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "README.md/sub.txt",
-        ],
-    );
-    assert!(ok);
-    let (ok, dry_file_anc) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "README.md/sub.txt",
-            "--content",
-            "under-file",
-            "--dry-run",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        dry_file_anc
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-    let (ok, live_file_anc) = run_cli_json(
-        bin,
-        &[
-            "workspace-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "README.md/sub.txt",
-            "--content",
-            "under-file",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        live_file_anc
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-lease",
-            "release",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "README.md/sub.txt",
-        ],
-    );
-    assert!(ok);
-    let bad_carve_out = Command::new(bin)
-        .args([
-            "workspace-budget-carve",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--agent",
-            "agent-bad-res",
-            "--amount",
-            "10",
-            "--cleanup-reserve",
-            "not-a-number",
-        ])
-        .output()
-        .expect("run bad workspace-budget-carve");
-    assert_eq!(bad_carve_out.status.code(), Some(2));
-    let victim_file = root.0.join("not-a-socket.txt");
-    fs::write(&victim_file, b"keep-me").expect("write victim file");
-    // Its input has ended, so the worker has no server either. When it noticed that
-    // first, it removed the file: in 24 of 40 runs (`fos-zckc7.14`).
-    for _ in 0..25 {
-        let bad_sock_out = Command::new(bin)
-            .env("FOS_SERVICE_TOKEN", "tok-1")
-            .args([
-                "service-worker",
-                "--name",
-                "test-svc",
-                "--sock",
-                victim_file.to_str().expect("victim"),
-                "--region",
-                "1",
-                "--gen",
-                "1",
-            ])
-            .output()
-            .expect("run service-worker against regular file");
-        assert_eq!(bad_sock_out.status.code(), Some(1), "{bad_sock_out:?}");
-        assert_eq!(
-            fs::read(&victim_file).expect("victim file preserved"),
-            b"keep-me"
-        );
+    let (profile, ws) = (root.0.join("profile"), root.0.join("workspace"));
+    let (alpha, beta) = ("agent-alpha", "agent-beta");
+    let (fast, safe) = ("branch-fast", "branch-safe");
+    let lib = "src/lib.rs";
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let original = "pub fn mode() -> &'static str {\n    \"baseline\"\n}\n";
+    fs::write(ws.join(lib), original).unwrap();
+    fs::write(ws.join("README.md"), "# Fork Demo\n").unwrap();
+    let read = |path: &str| fs::read_to_string(ws.join(path)).unwrap();
+    hosted_plane::workflow::workspace_init(&profile, &ws, 300, 30, 30).unwrap();
+    let mut plane = Served::new(&profile, &ws);
+    let of = |branch: &str| text_args(&[("branch", branch)]);
+    let edit = |branch: &str, path: &str, content: &str, cost| {
+        let args = [("branch", branch), ("path", path), ("content", content)];
+        with(text_args(&args), "cost", cost)
+    };
+    for (who, branch) in [(alpha, fast), (beta, safe)] {
+        plane.done(who, "workspace.fork", of(branch));
     }
-    let (ok, bad_cost) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/lib.rs",
-            "--content",
-            "overflow-cost",
-            "--cost",
-            "9223372036854775808",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_cost
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("INVALID_INPUT")
-    );
-    let (ok, bad_esc) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "../outside.rs",
-            "--content",
-            "bad",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_esc
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("WORKSPACE_ESCAPE_REFUSED")
-    );
-    let secret_body = format!("-----BEGIN PRIVATE KEY-----\n{PROTECTED_SENTINEL}\n");
-    let (ok, bad_exfil) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-safe",
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/lib.rs",
-            "--content",
-            &secret_body,
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        bad_exfil
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("EXFIL_REFUSED")
+
+    // Edits that must not happen: on a directory, below a file, for a cost that no
+    // log can hold, outside the branch, and with a secret.
+    let secret = format!("-----BEGIN PRIVATE KEY-----\n{PROTECTED_SENTINEL}\n");
+    for (code, who, args) in [
+        ("WORKSPACE_ESCAPE_REFUSED", alpha, edit(fast, "src", "x", 1)),
+        (
+            "WORKSPACE_ESCAPE_REFUSED",
+            alpha,
+            edit(fast, "README.md/sub.txt", "x", 1),
+        ),
+        ("INVALID_ARGUMENT", alpha, edit(fast, lib, "x", -1)),
+        (
+            "WORKSPACE_ESCAPE_REFUSED",
+            alpha,
+            edit(fast, "../outside.rs", "x", 1),
+        ),
+        ("EXFIL_REFUSED", beta, edit(safe, lib, &secret, 1)),
+    ] {
+        plane.refused(code, who, "workspace.fork.edit", args);
+    }
+    // The same below a file of the workspace itself, also as a dry run.
+    let below = text_args(&[("path", "README.md/sub.txt")]);
+    plane.done(alpha, "workspace.lease.acquire", below.clone());
+    for dry_run in [true, false] {
+        let mut args = text_args(&[("path", "README.md/sub.txt"), ("content", "x")]);
+        if let JsonValue::Object(fields) = &mut args {
+            fields.insert("dry_run".into(), JsonValue::Bool(dry_run));
+        }
+        plane.refused("WORKSPACE_ESCAPE_REFUSED", alpha, "workspace.edit", args);
+    }
+    plane.done(alpha, "workspace.lease.release", below);
+    let words = [("agent", "agent-bad-res"), ("cleanup_reserve", "ten")];
+    let words = with(text_args(&words), "amount", 10);
+    plane.refused(
+        "INVALID_ARGUMENT",
+        "operator",
+        "workspace.budget.carve",
+        words,
     );
 
-    // Apply divergent edits in both forks; primary workspace MUST remain untouched!
+    // The workspace does not see what happens in its branches.
     let fast_lib = "pub fn mode() -> &'static str {\n    \"fast-unchecked\"\n}\n";
     let safe_lib = "pub fn mode() -> &'static str {\n    \"safe-verified\"\n}\n";
-    let safe_guard = "pub const GUARD_ENABLED: bool = true;\n";
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--agent",
-            "agent-alpha",
-            "--path",
-            "src/lib.rs",
-            "--content",
-            fast_lib,
-            "--cost",
-            "10",
-        ],
-    );
-    assert!(ok);
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-safe",
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/lib.rs",
-            "--content",
-            safe_lib,
-            "--cost",
-            "12",
-        ],
-    );
-    assert!(ok);
-    let (ok, _) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-safe",
-            "--agent",
-            "agent-beta",
-            "--path",
-            "src/guard.rs",
-            "--content",
-            safe_guard,
-            "--cost",
-            "8",
-        ],
-    );
-    assert!(ok);
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/lib.rs")).expect("primary untouched"),
-        orig_lib
-    );
-    assert!(!workspace.join("src/guard.rs").exists());
+    let guard = "pub const GUARD_ENABLED: bool = true;\n";
+    for (who, args) in [
+        (alpha, edit(fast, lib, fast_lib, 10)),
+        (beta, edit(safe, lib, safe_lib, 12)),
+        (beta, edit(safe, "src/guard.rs", guard, 8)),
+    ] {
+        plane.done(who, "workspace.fork.edit", args);
+    }
+    assert_eq!(read(lib), original);
+    assert!(!ws.join("src/guard.rs").exists());
 
-    // Compare both candidate branches side-by-side.
-    let (ok, cmp) = run_cli_json(
-        bin,
-        &[
-            "workspace-compare",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branches",
-            "branch-fast,branch-safe",
-        ],
-    );
-    assert!(ok, "compare failed: {}", cmp.to_canonical_string());
-    assert_eq!(
-        cmp.get("data")
-            .and_then(|d| d.get("compared_count"))
-            .and_then(JsonValue::as_u64),
-        Some(2)
-    );
-    let overlaps = cmp
-        .get("data")
-        .and_then(|d| d.get("overlapping_paths"))
-        .and_then(JsonValue::as_array)
-        .expect("overlapping_paths");
-    assert_eq!(overlaps.len(), 1);
-    assert_eq!(
-        hosted_plane::reply::text_in(&overlaps[0], "path"),
-        Some("src/lib.rs")
-    );
+    let both = [fast, safe].map(JsonValue::str_val).to_vec();
+    let both = JsonValue::obj(vec![("branches", JsonValue::Array(both))]);
+    let compared = plane.done("operator", "workspace.compare", both);
+    assert_eq!(at(&compared, "compared_count"), &JsonValue::Int(2));
+    let shared = at(&compared, "overlapping_paths").as_array().unwrap();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(hosted_plane::reply::text_in(&shared[0], "path"), Some(lib));
 
-    // Promote winning `branch-safe` atomically into primary workspace.
-    let (ok, promo) = run_cli_json(
-        bin,
-        &[
-            "workspace-promote",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-safe",
-            "--actor",
-            "operator",
-        ],
-    );
-    assert!(ok, "promote failed: {}", promo.to_canonical_string());
+    // After one branch was promoted, the other has an old base.
+    let promoted = plane.done("operator", "workspace.promote", of(safe));
+    assert_eq!(at(&promoted, "files_changed"), &JsonValue::Int(2));
     assert_eq!(
-        promo
-            .get("data")
-            .and_then(|d| d.get("files_changed"))
-            .and_then(JsonValue::as_u64),
-        Some(2)
+        (read(lib), read("src/guard.rs")),
+        (safe_lib.into(), guard.into())
     );
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/lib.rs")).expect("promoted lib"),
-        safe_lib
+    plane.refused(
+        "PROMOTE_BASE_CONFLICT",
+        "operator",
+        "workspace.promote",
+        of(fast),
     );
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/guard.rs")).expect("promoted guard"),
-        safe_guard
-    );
+    assert_eq!(read(lib), safe_lib);
+    plane.done("operator", "workspace.discard", of(fast));
+    assert!(!profile.join("forks").join(fast).exists());
 
-    // Attempting to promote stale `branch-fast` AFTER `branch-safe` won MUST fail closed!
-    let (ok, stale_promo) = run_cli_json(
-        bin,
-        &[
-            "workspace-promote",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--actor",
-            "operator",
-        ],
-    );
-    assert!(!ok);
-    assert_eq!(
-        stale_promo
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("PROMOTE_BASE_CONFLICT")
-    );
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/lib.rs")).expect("still safe"),
-        safe_lib
-    );
+    let undone = plane.done("operator", "workspace.undo", no_args());
+    assert_eq!(at(&undone, "matches_initial_tree"), &JsonValue::Bool(true));
+    assert_eq!(read(lib), original);
+    assert!(!ws.join("src/guard.rs").exists());
 
-    // Discard losing branch cleanly.
-    let (ok, disc) = run_cli_json(
-        bin,
-        &[
-            "workspace-discard",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-fast",
-            "--actor",
-            "operator",
-        ],
-    );
-    assert!(ok, "discard failed: {}", disc.to_canonical_string());
-    assert!(!profile.join("forks/branch-fast").exists());
+    // A promotion can put a directory in the place of a file, and an undo of it
+    // brings the file back.
+    let turned = "branch-file-to-dir";
+    plane.done("agent-gamma", "workspace.fork", of(turned));
+    let readme = profile.join("forks").join(turned).join("README.md");
+    fs::remove_file(&readme).unwrap();
+    fs::create_dir_all(&readme).unwrap();
+    let index = edit(turned, "README.md/index.md", "# Directory Index\n", 2);
+    plane.done("agent-gamma", "workspace.fork.edit", index);
+    plane.done("operator", "workspace.promote", of(turned));
+    assert_eq!(read("README.md/index.md"), "# Directory Index\n");
+    let undone = plane.done("operator", "workspace.undo", no_args());
+    assert_eq!(at(&undone, "matches_initial_tree"), &JsonValue::Bool(true));
+    assert_eq!(read("README.md"), "# Fork Demo\n");
+    assert!(plane.server.shutdown().unwrap());
+}
 
-    // Undo the entire promotion via `depotd` + `HostedWitness` -> byte-for-byte original tree!
-    let (ok, undo_promo) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(
-        ok,
-        "undo promo failed: {}",
-        undo_promo.to_canonical_string()
-    );
-    assert_eq!(
-        undo_promo
-            .get("data")
-            .and_then(|d| d.get("matches_initial_tree"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        fs::read_to_string(workspace.join("src/lib.rs")).expect("reverted lib"),
-        orig_lib
-    );
-    assert!(!workspace.join("src/guard.rs").exists());
-
-    // Promote a file->dir replacement (`README.md` file -> `README.md/index.md`) and verify
-    // `workspace-undo` symmetrically restores the original `README.md` file byte-for-byte.
-    let (ok, f_trans) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-file-to-dir",
-            "--agent",
-            "agent-gamma",
-        ],
-    );
-    assert!(
-        ok,
-        "fork transition branch failed: {}",
-        f_trans.to_canonical_string()
-    );
-    let fork_readme = profile.join("forks/branch-file-to-dir/README.md");
-    fs::remove_file(&fork_readme).expect("remove fork README.md");
-    fs::create_dir_all(&fork_readme).expect("create fork README.md dir");
-    let (ok, f_edit) = run_cli_json(
-        bin,
-        &[
-            "workspace-fork-edit",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-file-to-dir",
-            "--agent",
-            "agent-gamma",
-            "--path",
-            "README.md/index.md",
-            "--content",
-            "# Directory Index\n",
-            "--cost",
-            "2",
-        ],
-    );
-    assert!(
-        ok,
-        "fork edit README.md/index.md failed: {}",
-        f_edit.to_canonical_string()
-    );
-    let (ok, promo_trans) = run_cli_json(
-        bin,
-        &[
-            "workspace-promote",
-            "--profile",
-            p,
-            "--workspace",
-            w,
-            "--branch",
-            "branch-file-to-dir",
-            "--actor",
-            "operator",
-        ],
-    );
-    assert!(
-        ok,
-        "file->dir promote failed: {}",
-        promo_trans.to_canonical_string()
-    );
-    assert_eq!(
-        fs::read_to_string(workspace.join("README.md/index.md")).expect("promoted nested index"),
-        "# Directory Index\n"
-    );
-    let (ok, undo_trans) = run_cli_json(bin, &["workspace-undo", "--profile", p, "--workspace", w]);
-    assert!(
-        ok,
-        "undo file->dir promote failed: {}",
-        undo_trans.to_canonical_string()
-    );
-    assert_eq!(
-        undo_trans
-            .get("data")
-            .and_then(|d| d.get("matches_initial_tree"))
-            .and_then(JsonValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        fs::read_to_string(workspace.join("README.md")).expect("restored README.md file"),
-        "# Fork Demo\n"
-    );
+/// A worker of a service never removes a file that is not its socket. Its input has
+/// ended, so it has no server either. When it noticed that first, it removed the
+/// file: in 24 of 40 runs (`fos-zckc7.14`).
+fn verify_service_worker_keeps_a_file() {
+    let root = CleanupDir(temp_profile_dir("not-a-socket"));
+    fs::create_dir_all(&root.0).unwrap();
+    let file = root.0.join("not-a-socket.txt");
+    fs::write(&file, b"keep-me").unwrap();
+    for _ in 0..25 {
+        let run = Command::new(hosted_plane_bin())
+            .env("FOS_SERVICE_TOKEN", "tok-1")
+            .args(["service-worker", "--name", "test-svc", "--sock"])
+            .arg(&file)
+            .args(["--region", "1", "--gen", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(4), "{run:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"keep-me");
+    }
 }
 
 #[test]
@@ -4218,10 +3101,7 @@ fn workspace_checks_live_broker_material_before_publication() {
     let target = ws.join("config");
     fs::write(&target, "initial").unwrap();
     workspace_init(&profile, &ws, 200, 20, 20).unwrap();
-    let start = || {
-        HostedServer::start_with_workspace(ProfileJail::open(&profile).unwrap(), ws.clone())
-            .unwrap()
-    };
+    let start = || HostedServer::serve_workspace(&profile, &ws, Some(PASSPHRASE)).unwrap();
     let server = start();
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
     let mut random = [0u8; 32];
@@ -4251,20 +3131,22 @@ fn workspace_checks_live_broker_material_before_publication() {
     let mut seq = 0;
     let mut call = |method: &str, args: &[(&str, &str)], expected: Option<&str>| {
         seq += 1;
-        let args = JsonValue::obj(
-            args.iter()
-                .map(|&(k, v)| (k, JsonValue::str_val(v)))
-                .collect(),
-        );
+        let value = |key: &str, text: &str| match key {
+            "expected_version" => JsonValue::Int(text.parse().unwrap()),
+            _ => JsonValue::str_val(text),
+        };
+        let args = JsonValue::obj(args.iter().map(|&(k, v)| (k, value(k, v))).collect());
         let actor = if method.starts_with("secret.") {
             "operator"
         } else {
             "alice"
         };
-        let reply = fos
-            .call(actor, true, &format!("guard-{seq}"), method, args)
-            .unwrap();
-        assert!(clean(&reply.to_canonical_string()));
+        let send = |op: &str, method: &str, args: JsonValue| {
+            let reply = fos.call(actor, true, op, method, args).unwrap();
+            assert!(clean(&reply.to_canonical_string()));
+            reply
+        };
+        let reply = person::approved(&profile, &format!("guard-{seq}"), method, args, send);
         assert_eq!(
             reply.get("ok").and_then(JsonValue::as_bool),
             Some(expected.is_none()),
@@ -4281,11 +3163,7 @@ fn workspace_checks_live_broker_material_before_publication() {
         reply
     };
     call("workspace.lease.acquire", &[("path", "config")], None);
-    call(
-        "secret.unlock",
-        &[("passphrase", "frankenos-operator-unlock")],
-        None,
-    );
+    call("secret.unlock", &[("passphrase", PASSPHRASE)], None);
     call("secret.add", &[("secret_id", "key"), ("value", &old)], None);
     call(
         "secret.issue-ref",
@@ -4294,7 +3172,6 @@ fn workspace_checks_live_broker_material_before_publication() {
             ("ref_id", "ref"),
             ("client_id", "alice"),
             ("allowed_destination", "https://api.example"),
-            ("bound_session_id", "session"),
         ],
         None,
     );
@@ -4317,7 +3194,11 @@ fn workspace_checks_live_broker_material_before_publication() {
     );
     call(
         "secret.rotate",
-        &[("secret_id", "key"), ("value", &new)],
+        &[
+            ("secret_id", "key"),
+            ("value", &new),
+            ("expected_version", "1"),
+        ],
         None,
     );
     call("workspace.fork", &[("branch", "test")], None);
@@ -4689,28 +3570,19 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
     let mut mcp = McpUnixClient::new(&server);
 
-    // MCP tools/list advertises both core + all 10 workspace tools (>= 18).
+    // A session has the core methods as tools, and two more that lead to the rest.
     let list = mcp.tools_list(true).expect("tools/list");
-    assert_eq!(
-        list.get("result")
-            .unwrap()
-            .get("meta")
-            .unwrap()
-            .get("posture")
-            .unwrap()
-            .as_str(),
-        Some("COOPERATIVE_GATE")
-    );
     let tools = list
         .get("result")
         .and_then(|r| r.get("tools"))
         .and_then(JsonValue::as_array)
         .expect("tools array");
-    assert!(
-        tools.len() >= 18,
-        "expected >=18 tools, got {}",
-        tools.len()
-    );
+    let named = |name: &str| {
+        let mut names = tools.iter().map(|tool| tool.get("name").unwrap().as_str());
+        names.any(|listed| listed == Some(name))
+    };
+    assert!(named("fos_workspace_edit") && named("fos_catalogue_search"));
+    assert!(!named("fos_config_commit") && !named("fos_approval_vote"));
 
     // Acquire lease over nerve.sock, contend over mcp.sock -> LEASE_CONFLICT!
     let acq = fos
@@ -4738,7 +3610,7 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
         .expect("contend via mcp");
     let contend_code = contend
         .get("result")
-        .and_then(|r| r.get("envelope"))
+        .and_then(|r| r.get("structuredContent"))
         .and_then(|e| e.get("error"))
         .and_then(|e| e.get("code"))
         .and_then(JsonValue::as_str);
@@ -4783,7 +3655,7 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     let found = lookup
         .get("result")
         .unwrap()
-        .get("envelope")
+        .get("structuredContent")
         .unwrap()
         .get("data")
         .unwrap();
@@ -4838,7 +3710,11 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
                 ]),
             )
             .expect("retry over MCP");
-        let env = response.get("result").unwrap().get("envelope").unwrap();
+        let env = response
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap();
         if cost == 5 {
             let data = env.get("data").unwrap();
             assert_eq!(data.get("op_id"), edit.get("data").unwrap().get("op_id"));
@@ -4868,7 +3744,7 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     assert_eq!(
         fork_rpc
             .get("result")
-            .and_then(|r| r.get("envelope"))
+            .and_then(|r| r.get("structuredContent"))
             .and_then(|e| e.get("ok"))
             .and_then(JsonValue::as_bool),
         Some(true)
@@ -4891,7 +3767,7 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     assert_eq!(
         fedit_rpc
             .get("result")
-            .and_then(|r| r.get("envelope"))
+            .and_then(|r| r.get("structuredContent"))
             .and_then(|e| e.get("ok"))
             .and_then(JsonValue::as_bool),
         Some(true)
@@ -4924,7 +3800,10 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     ] {
         let now = fs::read_to_string(workspace.join("config.txt")).unwrap();
         assert_eq!(now, "version=1\n", "{op}");
-        let reply = fos.call(who, true, op, method, text_args(args)).unwrap();
+        let send = |op: &str, method: &str, args: JsonValue| {
+            fos.call(who, true, op, method, args).unwrap()
+        };
+        let reply = person::approved(&profile, op, method, text_args(args), send);
         assert_eq!(verdict(&reply), expected, "{op}");
     }
     assert_eq!(
@@ -4952,23 +3831,20 @@ fn verify_live_unix_socket_workspace_mcp_and_fos() {
     );
 
     // Undo everything over mcp.sock -> exact original bytes restored on disk!
-    let undo_rpc = mcp
-        .call_tool(
-            "operator",
-            true,
-            "op-sock-undo",
-            "workspace.undo",
-            JsonValue::obj(vec![]),
-        )
-        .expect("undo via mcp");
+    let all = JsonValue::obj(vec![]);
+    let send = |op: &str, method: &str, args: JsonValue| {
+        let reply = mcp.call_tool("operator", true, op, method, args).unwrap();
+        let envelope = reply.get("result").and_then(|r| r.get("structuredContent"));
+        envelope.expect("a tool's result is an envelope").clone()
+    };
+    let undone = person::approved(&profile, "op-sock-undo", "workspace.undo", all, send);
     assert_eq!(
-        undo_rpc
-            .get("result")
-            .and_then(|r| r.get("envelope"))
-            .and_then(|e| e.get("data"))
+        undone
+            .get("data")
             .and_then(|d| d.get("matches_initial_tree"))
             .and_then(JsonValue::as_bool),
-        Some(true)
+        Some(true),
+        "{undone:?}"
     );
     assert_eq!(
         fs::read_to_string(workspace.join("config.txt")).expect("restored orig"),
@@ -5004,19 +3880,24 @@ impl Shared {
     }
 
     fn serve(&self) -> HostedServer {
-        HostedServer::start_with_workspace(self.jail(), self.ws.clone())
+        HostedServer::serve_workspace(&self.profile, &self.ws, Some(PASSPHRASE))
             .expect("the server starts on this profile")
     }
 
-    /// Run one command in its own process.
-    fn cli(&self, command: &[&str], flags: &[&str]) -> JsonValue {
-        let bound = [
-            "--profile",
-            self.profile.to_str().unwrap(),
-            "--workspace",
-            self.ws.to_str().unwrap(),
-        ];
-        run_cli_json(&hosted_plane_bin(), &[command, &bound[..], flags].concat()).1
+    /// Bob takes a lease as another writer does, without the server.
+    fn lease_beside(&self, path: &str) -> JsonValue {
+        workspace_lease_acquire(&self.profile, &self.ws, "bob", path, "", None).expect("a lease")
+    }
+
+    /// Bob edits a file without the server.
+    fn edit_beside(
+        &self,
+        path: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Result<JsonValue, WorkflowError> {
+        let on = WorkspaceProfile::offline(&self.profile);
+        workspace_edit(on, &self.ws, "bob", path, text.as_bytes(), 1, key)
     }
 
     /// Every file of the profile and the workspace.
@@ -5067,7 +3948,7 @@ fn text_args(fields: &[(&str, &str)]) -> JsonValue {
 /// The reported case. Every step said yes, the log then held 1 to 9 followed by
 /// 6, 7, 8, and no server could open the profile again.
 #[test]
-fn fos_zckc7_10_one_shot_beside_a_server_keeps_one_log() {
+fn fos_zckc7_10_another_writer_beside_a_server_keeps_one_log() {
     let shared = Shared::new("turns");
     let server = shared.serve();
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
@@ -5076,9 +3957,7 @@ fn fos_zckc7_10_one_shot_beside_a_server_keeps_one_log() {
         fos.call("alice", true, op, "lease.acquire", args).unwrap()
     };
     assert_eq!(verdict(&lease("srv-1", "a")), "ok");
-    let flags = ["--agent", "bob", "--path", "b"];
-    let other = shared.cli(&["workspace-lease", "acquire"], &flags);
-    assert_eq!(verdict(&other), "ok");
+    shared.lease_beside("b");
     assert_eq!(verdict(&lease("srv-2", "c")), "ok");
 
     let records = shared.records();
@@ -5095,6 +3974,161 @@ fn fos_zckc7_10_one_shot_beside_a_server_keeps_one_log() {
     assert_eq!(shared.records().len(), records.len());
 }
 
+/// The least that a tool's schema lets a caller send.
+fn least_args(schema: &JsonValue) -> JsonValue {
+    let properties = schema.get("properties").unwrap();
+    let required = schema.get("required").and_then(JsonValue::as_array);
+    let fields = required.unwrap().iter().map(|name| {
+        let name = name.as_str().unwrap();
+        let of = |key| properties.get(name)?.get(key)?.as_str();
+        let value = match of("type") {
+            _ if of("pattern").is_some_and(|p| p.starts_with("^(0|")) => JsonValue::str_val("1"),
+            Some("integer") => JsonValue::Int(1),
+            Some("boolean") => JsonValue::Bool(true),
+            Some("array") => JsonValue::Array(vec![]),
+            Some("object") => JsonValue::obj(vec![]),
+            _ => JsonValue::str_val("x"),
+        };
+        (name, value)
+    });
+    JsonValue::obj(fields.collect())
+}
+
+/// The methods in the catalogue of the gateway, with the schema of each.
+fn every_tool(server: &HostedServer) -> Vec<(String, JsonValue)> {
+    let mut mcp = McpUnixClient::new(server);
+    let mut found = Vec::new();
+    let mut offset = Some(0);
+    while let Some(from) = offset {
+        let page = JsonValue::obj(vec![("offset", JsonValue::Int(from))]);
+        let op = format!("page-{from}");
+        let page = mcp.call_tool("reader", true, &op, "fos_catalogue_search", page);
+        let page = page.unwrap();
+        let data = page
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|env| env.get("data"))
+            .unwrap_or_else(|| panic!("no page of the catalogue: {page:?}"));
+        for tool in data.get("tools").unwrap().as_array().unwrap() {
+            let own = tool.get("_meta").and_then(|meta| meta.get("fos/method"));
+            let schema = tool.get("inputSchema").unwrap().clone();
+            found.push((own.unwrap().as_str().unwrap().to_owned(), schema));
+        }
+        offset = data.get("next_offset").unwrap().as_i64();
+    }
+    found
+}
+
+/// The reply to a call can be lost after the call was carried out. The gateway
+/// goes on, names the operation, and its harness can ask what became of it. It
+/// also goes on when the server is away for a while.
+#[test]
+fn fos_zckc7_6_a_harness_learns_what_became_of_a_lost_call() {
+    use hosted_plane::session::new_secret;
+
+    fn line(id: &str, method: &str, params: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"{method}","params":{params}}}"#)
+    }
+    let shared = Shared::new("lost-tool");
+    let server = shared.serve();
+    let secret = new_secret().unwrap();
+    let known = JsonValue::obj(vec![
+        ("request_id", JsonValue::str_val("introduce")),
+        ("surface", JsonValue::str_val("fos")),
+        ("principal", JsonValue::str_val("ann")),
+        ("tool_participating", JsonValue::Bool(true)),
+        ("session", JsonValue::str_val(&secret)),
+        ("method", JsonValue::str_val("session.register")),
+    ]);
+    let mut nerve = BufReader::new(UnixStream::connect(server.nerve_socket()).unwrap());
+    writeln!(nerve.get_mut(), "{}", known.to_canonical_string()).unwrap();
+    let mut reply = String::new();
+    nerve.read_line(&mut reply).unwrap();
+    assert_eq!(verdict(&parse_json(reply.trim_end()).unwrap()), "ok");
+
+    let mut gateway = Command::new(hosted_plane_bin())
+        .args(["mcp-stdio", "--profile"])
+        .arg(&shared.profile)
+        .env("FOS_MCP_PRINCIPAL", "ann")
+        .env("FOS_MCP_SESSION", &secret)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut harness = gateway.stdin.take().unwrap();
+    let mut replies = BufReader::new(gateway.stdout.take().unwrap());
+    let mut ask = |line: &str| {
+        writeln!(harness, "{line}").unwrap();
+        let mut reply = String::new();
+        replies.read_line(&mut reply).unwrap();
+        assert!(!reply.contains(&secret), "a harness sees no secret");
+        parse_json(reply.trim_end()).unwrap()
+    };
+    let message = |reply: &JsonValue| {
+        let error = reply.get("error").unwrap_or_else(|| panic!("{reply:?}"));
+        error.get("message").unwrap().as_str().unwrap().to_owned()
+    };
+    let envelope = |reply: &JsonValue| {
+        let result = reply.get("result").unwrap_or_else(|| panic!("{reply:?}"));
+        result.get("structuredContent").unwrap().clone()
+    };
+
+    let init = r#"{"protocolVersion":"2024-11-05","clientInfo":{"name":"t","version":"1"},"capabilities":{}}"#;
+    assert!(ask(&line("1", "initialize", init)).get("result").is_some());
+    // The first line gets no reply, the second one does.
+    let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let pinged = ask(&format!("{ready}\n{}", line("2", "ping", "{}")));
+    assert!(pinged.get("result").is_some(), "{pinged:?}");
+
+    // `nervec fos` gives this call the same name.
+    let digest = fos_kernel_crypto::sha256::sha256(b"fos-operation-v1\nann\nlease.acquire\nonce");
+    let digits: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let op = format!("nervec-fos-op-{}", &digits[..32]);
+    let lease = r#"{"name":"fos_catalogue_invoke","arguments":{"name":"fos_lease_acquire","arguments":{"path":"a","idempotency_key":"once"}}}"#;
+    let cut = Some(op.clone());
+    server
+        .state()
+        .lock()
+        .unwrap()
+        .faults_mut()
+        .interrupt_after_commit_op = cut;
+    let lost = message(&ask(&line("3", "tools/call", lease)));
+    assert!(
+        lost.contains(&op) && lost.contains("fos_op_reconcile"),
+        "{lost}"
+    );
+    let look = format!(r#"{{"name":"fos_op_reconcile","arguments":{{"op_id":"{op}"}}}}"#);
+    let found = envelope(&ask(&line("4", "tools/call", &look)));
+    let found = found.get("data").unwrap();
+    assert_eq!(found.get("status").unwrap().as_str(), Some("Committed"));
+    let again = envelope(&ask(&line("5", "tools/call", lease)));
+    assert_eq!(verdict(&again), "ok");
+    let done = shared.records();
+    let done = done
+        .iter()
+        .filter(|r| r.kind == WitnessKind::OpCommit && r.op_id == op);
+    assert_eq!(done.count(), 1, "the repetition did it again");
+
+    assert!(server.shutdown().unwrap());
+    let away = message(&ask(&line("6", "ping", "{}")));
+    assert!(away.contains("was not sent"), "{away}");
+    let server = shared.serve();
+    assert!(ask(&line("7", "ping", "{}")).get("result").is_some());
+
+    // Without a name there is no secret, and the other way round.
+    let half = Command::new(hosted_plane_bin())
+        .args(["mcp-stdio", "--profile"])
+        .arg(&shared.profile)
+        .env("FOS_MCP_PRINCIPAL", "ann")
+        .env_remove("FOS_MCP_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(half.status.code(), Some(2));
+    drop(harness);
+    assert!(gateway.wait().unwrap().success());
+    assert!(server.shutdown().unwrap());
+}
+
 /// Every method the server offers, with the profile free and in use, and with a
 /// log that grew, shrank or changed at its end since the last request.
 #[test]
@@ -5103,36 +4137,64 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
 
     let shared = Shared::new("each");
     let server = shared.serve();
-    let listed = McpUnixClient::new(&server).tools_list(true).unwrap();
-    let methods: Vec<String> = listed
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(JsonValue::as_array)
-        .unwrap()
-        .iter()
-        .map(|tool| tool.get("name").unwrap().as_str().unwrap().to_owned())
+    let listed = every_tool(&server);
+    let mut methods: Vec<(String, JsonValue)> = listed
+        .into_iter()
+        .map(|(name, schema)| match name.as_str() {
+            // Without a name it ends the session that asks for all the others.
+            "session.end" => (name, text_args(&[("name", "nobody")])),
+            _ => (name, least_args(&schema)),
+        })
         .collect();
-    for known in ["op.reconcile", "workspace.edit", "workspace.situation"] {
-        assert!(methods.iter().any(|m| m == known), "{known} is not listed");
+    for known in [
+        "op.reconcile",
+        "session.end",
+        "workspace.edit",
+        "workspace.situation",
+    ] {
+        let mut names = methods.iter().map(|(name, _)| name);
+        assert!(names.any(|name| name == known), "{known} is not listed");
+    }
+    // These have no tool: a person votes, and nobody may do the others.
+    let vote = [
+        "operation_id",
+        "presence_nonce",
+        "signed_challenge_digest",
+        "presented_compensation_summary",
+    ];
+    let vote = vote.map(|name| (name, JsonValue::str_val("x")));
+    methods.push(("approval.vote".into(), JsonValue::obj(vote.to_vec())));
+    for name in ["config.import-view", "secret.export-raw"] {
+        assert!(methods.iter().all(|(listed, _)| listed != name));
+        methods.push((name.into(), JsonValue::obj(vec![])));
     }
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
+    let mut people = FosUnixClient::new(server.operator_socket().to_path_buf());
     let mut seq = 0;
-    let mut ask = |method: &str| {
+    let mut ask = |method: &str, args: &JsonValue| {
         seq += 1;
         let op = format!("each-{seq}");
-        fos.call("operator", true, &op, method, text_args(&[]))
+        let client = if method == "approval.vote" {
+            &mut people
+        } else {
+            &mut fos
+        };
+        client
+            .call("operator", true, &op, method, args.clone())
             .unwrap()
     };
 
-    for (turn, method) in methods.iter().enumerate() {
-        assert_ne!(verdict(&ask(method)), "WORKSPACE_BUSY", "{method}, free");
+    for (turn, (method, args)) in methods.iter().enumerate() {
+        let free = ask(method, args);
+        assert_ne!(verdict(&free), "WORKSPACE_BUSY", "{method}, free");
         // A library call has stores of its own, as a separate process has.
         if turn % 2 == 0 {
             workspace_lease_acquire(&shared.profile, &shared.ws, "bob", "b", "turn", None).unwrap();
         } else {
             workspace_lease_release(&shared.profile, &shared.ws, "bob", "b").unwrap();
         }
-        assert_ne!(verdict(&ask(method)), "WORKSPACE_BUSY", "{method}, grown");
+        let grown = ask(method, args);
+        assert_ne!(verdict(&grown), "WORKSPACE_BUSY", "{method}, grown");
         let known = server.state().lock().unwrap().witness().records().len();
         assert_eq!(known, shared.records().len(), "{method} used an old log");
     }
@@ -5140,8 +4202,8 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
     let before = shared.files();
     let held = fs::File::open(&shared.profile).unwrap();
     held.try_lock().unwrap();
-    for method in &methods {
-        let reply = ask(method);
+    for (method, args) in &methods {
+        let reply = ask(method, args);
         assert_eq!(verdict(&reply), "WORKSPACE_BUSY", "{method}, taken");
         let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
         assert_eq!(evidence.get("dispatched"), Some(&JsonValue::Bool(false)));
@@ -5157,8 +4219,8 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
     changed[(last + whole.len()) / 2] ^= 1;
     for (damage, bytes) in [("shorter", &whole[..last]), ("changed", &changed[..])] {
         fs::write(&log, bytes).unwrap();
-        for method in &methods {
-            let reply = ask(method);
+        for (method, args) in &methods {
+            let reply = ask(method, args);
             assert_eq!(
                 verdict(&reply),
                 "WITNESS_CHAIN_TAMPERED",
@@ -5168,13 +4230,13 @@ fn fos_zckc7_10_every_method_checks_the_lock_and_the_log() {
         assert!(fs::read(&log).unwrap() == bytes, "{damage} log was touched");
     }
     fs::write(&log, &whole).unwrap();
-    assert_eq!(verdict(&ask("atlas.query")), "ok");
+    assert_eq!(verdict(&ask("atlas.query", &text_args(&[]))), "ok");
     assert!(server.shutdown().unwrap());
 }
 
-/// What a one-shot command did counts for the next request over the socket.
+/// What another writer did counts for the next request over the socket.
 #[test]
-fn fos_zckc7_10_requests_see_what_other_processes_wrote() {
+fn fos_zckc7_10_requests_see_what_others_wrote() {
     use depotd::{Depot, ObjectKind};
 
     let shared = Shared::new("seen");
@@ -5185,12 +4247,8 @@ fn fos_zckc7_10_requests_see_what_other_processes_wrote() {
     };
     assert_eq!(verdict(&ask("bob", "first", "atlas.query", &[])), "ok");
 
-    let own = ["--agent", "bob", "--path", "a"];
-    let lease = shared.cli(&["workspace-lease", "acquire"], &own);
-    assert_eq!(verdict(&lease), "ok");
-    let content = ["--content", "changed", "--idempotency-key", "once"];
-    let edit = shared.cli(&["workspace-edit"], &[&own[..], &content].concat());
-    assert_eq!(verdict(&edit), "ok");
+    shared.lease_beside("a");
+    let edit = shared.edit_beside("a", "changed", Some("once")).unwrap();
     let op = edit.get("data").unwrap().get("op_id").unwrap();
     let op = op.as_str().unwrap();
     let written = shared.records().len();
@@ -5199,7 +4257,7 @@ fn fos_zckc7_10_requests_see_what_other_processes_wrote() {
     let settled = settled.get("data").unwrap();
     assert_eq!(settled.get("op_id").and_then(JsonValue::as_str), Some(op));
     assert_eq!(settled.get("execution_count"), Some(&JsonValue::Int(1)));
-    // No caller can take a name that a command gave its operation.
+    // No caller can take a name that another writer gave its operation.
     let reused = ask("bob", op, "session.register", &[]);
     assert_eq!(verdict(&reused), "INVALID_ARGUMENT");
     let same = [
@@ -5262,7 +4320,10 @@ fn fos_zckc7_10_one_server_serves_a_profile() {
 
     let first = shared.serve();
     is_refused();
-    let reply = shared.cli(&["workspace-serve"], &["--timeout-secs", "1"]);
+    let (profile, ws) = (shared.profile.to_str(), shared.ws.to_str());
+    let serve = ["workspace-serve", "--timeout-secs", "1", "--profile"];
+    let bound = [profile.unwrap(), "--workspace", ws.unwrap()];
+    let reply = run_cli_json(&hosted_plane_bin(), &[&serve[..], &bound].concat()).1;
     assert_eq!(verdict(&reply), "SERVER_RUNNING");
     answers(&first);
     assert!(first.shutdown().unwrap());
@@ -5306,30 +4367,34 @@ fn fos_zckc7_10_one_server_serves_a_profile() {
     assert!(late.shutdown().unwrap());
 }
 
-/// One-shot commands take turns with every kind of work the server does.
+/// Another writer takes turns with every kind of work the server does.
 #[test]
 fn fos_zckc7_10_the_log_matches_every_reply() {
     let shared = Shared::new("mixed");
     let server = shared.serve();
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
     let mut ask = |op: &str, method: &str, args: JsonValue| {
-        let reply = fos.call("alice", true, op, method, args).unwrap();
+        // A name has one session, so each of these gets another name.
+        let who = if method == "session.register" {
+            op
+        } else {
+            "alice"
+        };
+        let reply = fos.call(who, true, op, method, args).unwrap();
         (op.to_owned(), reply)
     };
-    let mut from_commands = Vec::new();
+    let mut from_beside = Vec::new();
     let mut from_requests = Vec::new();
     for round in ["r1", "r2", "r3"] {
-        let mut run = |command: &[&str], flags: &[&str]| {
-            let reply = shared.cli(command, flags);
-            assert_eq!(verdict(&reply), "ok", "{command:?} {flags:?}: {reply:?}");
+        let mut wrote = |reply: JsonValue| {
             let data = reply.get("data").unwrap();
             // An undo can write several records and names the last one.
             let seq = data.get("witness_seq").or(data.get("witness_head_seq"));
-            from_commands.push(seq.unwrap().as_u64().unwrap());
+            from_beside.push(seq.unwrap().as_u64().unwrap());
         };
-        let bob = ["--agent", "bob", "--path", "b"];
+        let (profile, ws) = (&shared.profile, &shared.ws);
         let path = format!("{round}.txt");
-        run(&["workspace-lease", "acquire"], &bob);
+        wrote(shared.lease_beside("b"));
         from_requests.push((
             WitnessKind::LeaseAcquire,
             ask(
@@ -5338,10 +4403,7 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
                 text_args(&[("path", &path)]),
             ),
         ));
-        run(
-            &["workspace-edit"],
-            &[&bob[..], &["--content", round]].concat(),
-        );
+        wrote(shared.edit_beside("b", round, None).unwrap());
         from_requests.push((
             WitnessKind::MailDeliver,
             ask(
@@ -5355,10 +4417,7 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
                 ]),
             ),
         ));
-        run(
-            &["workspace-budget-carve"],
-            &["--agent", round, "--amount", "20"],
-        );
+        wrote(workspace_budget_carve(profile, ws, round, 20, 2, 1).unwrap());
         from_requests.push((
             WitnessKind::SessionRegister,
             ask(
@@ -5367,15 +4426,12 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
                 text_args(&[("alias", round)]),
             ),
         ));
-        run(
-            &["workspace-undo"],
-            &["--actor", "bob", "--agent", "bob", "--force"],
-        );
+        wrote(workspace_undo(profile, ws, "bob", Some("bob"), None, true).unwrap());
         // Passwords never log in from a socket. The attempt itself is recorded.
         let login = text_args(&[("username", "alice")]);
         let (_, login) = ask(&format!("{round}-login"), "identity.password-login", login);
         assert!(!["ok", "WORKSPACE_BUSY"].contains(&verdict(&login)));
-        run(&["workspace-fork"], &["--branch", round, "--agent", "bob"]);
+        wrote(workspace_fork(profile, ws, round, "bob").unwrap());
         let swarm = JsonValue::obj(vec![
             ("run_id", JsonValue::str_val(round)),
             ("agents", JsonValue::Int(2)),
@@ -5385,12 +4441,12 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
         let op = swarm.get("data").unwrap().get("op_id").unwrap();
         let op = op.as_str().unwrap().to_owned();
         from_requests.push((WitnessKind::OpIntent, (op, swarm)));
-        run(&["workspace-lease", "release"], &bob);
+        wrote(workspace_lease_release(profile, ws, "bob", "b").unwrap());
     }
 
     let records = shared.records();
-    for (at, seq) in from_commands.iter().enumerate() {
-        assert!(!from_commands[..at].contains(seq), "{seq} was given twice");
+    for (at, seq) in from_beside.iter().enumerate() {
+        assert!(!from_beside[..at].contains(seq), "{seq} was given twice");
         let record = &records[*seq as usize - 1];
         assert_ne!(record.principal, "alice", "{seq} belongs to the server");
     }
@@ -5407,18 +4463,18 @@ fn fos_zckc7_10_the_log_matches_every_reply() {
     let server = shared.serve();
     let mut fos = FosUnixClient::new(server.nerve_socket().to_path_buf());
     let value = format!("value-{}", std::process::id());
-    let unlock = [("passphrase", "frankenos-operator-unlock")];
+    let unlock = [("passphrase", PASSPHRASE)];
     let add = [("secret_id", "key"), ("value", &value[..])];
     for (method, fields) in [("secret.unlock", &unlock[..]), ("secret.add", &add[..])] {
-        let reply = fos.call("operator", true, method, method, text_args(fields));
-        assert_eq!(verdict(&reply.unwrap()), "ok", "{method}");
+        let send = |op: &str, method: &str, args: JsonValue| {
+            fos.call("operator", true, op, method, args).unwrap()
+        };
+        let reply = person::approved(&shared.profile, method, method, text_args(fields), send);
+        assert_eq!(verdict(&reply), "ok", "{method}");
     }
-    let bob = ["--agent", "bob", "--path", "b"];
-    let lease = shared.cli(&["workspace-lease", "acquire"], &bob);
-    assert_eq!(verdict(&lease), "ok");
-    let text = [&bob[..], &["--content", "new"]].concat();
-    let refused = shared.cli(&["workspace-edit"], &text);
-    assert_eq!(verdict(&refused), "CUSTODY_UNAVAILABLE");
+    shared.lease_beside("b");
+    let refused = shared.edit_beside("b", "new", None).unwrap_err();
+    assert_eq!(refused.code, "CUSTODY_UNAVAILABLE");
     assert_eq!(fs::read(shared.ws.join("b")).unwrap(), b"initial");
     let edit = text_args(&[("path", "b"), ("content", "new")]);
     let edit = fos.call("bob", true, "live", "workspace.edit", edit);

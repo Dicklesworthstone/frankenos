@@ -1016,7 +1016,7 @@ impl IdentityAuthority {
 
     /// §22.10: Login key may NEVER grant itself approval authority, and a revoked
     /// approval key MUST be refused authoritatively!
-    pub fn attempt_grant_approval_with_key(&mut self, key_id: &str) -> Result<(), IdentityError> {
+    pub fn may_approve(&mut self, key_id: &str) -> Result<(), IdentityError> {
         self.require_healthy()?;
         let key = self
             .keys
@@ -1469,7 +1469,7 @@ pub fn run_sec08_integrated(
         Err(IdentityError::EnrollmentAlreadyConsumed(_))
     );
     let self_approval_refused = matches!(
-        auth.attempt_grant_approval_with_key("key-human-login"),
+        auth.may_approve("key-human-login"),
         Err(IdentityError::SelfApprovalForbidden)
     );
     let remote_pw_refused = matches!(
@@ -1745,7 +1745,7 @@ pub fn run_sec08_integrated(
         ),
         Err(IdentityError::AuthorityUnavailable(_))
     ) && matches!(
-        reopened.attempt_grant_approval_with_key("key-human-approval"),
+        reopened.may_approve("key-human-approval"),
         Err(IdentityError::AuthorityUnavailable(_))
     );
     let fos_84jd_ok = witness_verified

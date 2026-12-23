@@ -297,6 +297,14 @@ fn check_service(old_s: &ServiceDef, new_s: &ServiceDef, findings: &mut Vec<Brea
 
 fn check_method(svc: &str, om: &MethodDef, nm: &MethodDef, findings: &mut Vec<BreakingChange>) {
     let mpath = format!("{svc}.{}", om.name);
+    let (old_wire, new_wire) = (om.wire_name(svc), nm.wire_name(svc));
+    if old_wire != new_wire {
+        findings.push(BreakingChange {
+            code: "ChangedWireName",
+            subject: mpath.clone(),
+            message: format!("method `{mpath}` moved from `{old_wire}` to `{new_wire}`"),
+        });
+    }
     if om.effect != nm.effect {
         findings.push(BreakingChange {
             code: "ChangedEffectClass",

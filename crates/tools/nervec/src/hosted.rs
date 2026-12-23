@@ -4,6 +4,7 @@
 //! Every observation is typed `Hosted` and never claims native kernel enforcement.
 
 use crate::codegen::duration_ms;
+use crate::contract_kit::{class_exit, reply_exit};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1126,7 +1127,6 @@ impl LeaseState {
         }
         jobj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("exit_code", JsonValue::Int(0)),
             ("tool_version", jstr("nervec-hosted-sample/0.1.0")),
             ("data", data),
             ("meta", jobj(meta)),
@@ -1148,6 +1148,12 @@ impl LeaseState {
         wrote: &str,
         retryable: bool,
     ) -> JsonValue {
+        // The reply names the class only, and that has to mean the code the caller had in mind.
+        assert_eq!(
+            class_exit(class).map(i64::from),
+            Some(exit_code),
+            "{code} has another class"
+        );
         let req_id = self.alloc_request_id();
         let anchor = if self.embedding == "Hosted" {
             "hosted-live-cut-1"
@@ -1172,7 +1178,6 @@ impl LeaseState {
         ]);
         jobj(vec![
             ("ok", JsonValue::Bool(false)),
-            ("exit_code", JsonValue::Int(exit_code)),
             ("tool_version", jstr("nervec-hosted-sample/0.1.0")),
             ("data", JsonValue::Null),
             ("meta", meta),
@@ -3027,10 +3032,7 @@ impl LeaseState {
                 self.handle_request(&JsonValue::Object(op_map))
             };
             let ok = sub_reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
-            let exit = sub_reply
-                .get("exit_code")
-                .and_then(JsonValue::as_i64)
-                .unwrap_or(16);
+            let exit = reply_exit(&sub_reply).unwrap_or(16);
             if ok {
                 succeeded += 1;
                 if matches!(
@@ -3084,12 +3086,8 @@ impl LeaseState {
             );
         }
         if failed > 0 {
-            let all_denied = results
-                .iter()
-                .all(|r| r.get("exit_code") == Some(&JsonValue::Int(5)));
-            let all_internal = results
-                .iter()
-                .all(|r| r.get("exit_code") == Some(&JsonValue::Int(16)));
+            let all_denied = results.iter().all(|r| reply_exit(r) == Some(5));
+            let all_internal = results.iter().all(|r| reply_exit(r) == Some(16));
             let (exit_code, class, code, msg) = if all_denied {
                 (
                     5,
@@ -3985,7 +3983,7 @@ pub fn run_hosted_sample_transcript(
         ]);
         let resp = rpc(&mut exchanges, sock_path, &req)?;
         if resp.get("ok") != Some(&JsonValue::Bool(false))
-            || resp.get("exit_code") != Some(&JsonValue::Int(5))
+            || reply_exit(&resp) != Some(5)
             || resp
                 .get("error")
                 .and_then(|e| e.get("class"))
@@ -4288,7 +4286,7 @@ pub fn run_hosted_sample_transcript(
         ]),
     )?;
     if premature_reacquire.get("ok") != Some(&JsonValue::Bool(false))
-        || premature_reacquire.get("exit_code") != Some(&JsonValue::Int(12))
+        || reply_exit(&premature_reacquire) != Some(12)
         || premature_reacquire
             .get("error")
             .and_then(|e| e.get("code"))
@@ -4988,9 +4986,9 @@ pub fn check_vector_pair_parity(
         }
     }
     if lab_resp.get("ok") != hosted_resp.get("ok")
-        || lab_resp.get("exit_code") != hosted_resp.get("exit_code")
+        || reply_exit(lab_resp) != reply_exit(hosted_resp)
     {
-        return Err(format!("step {step}: ok/exit_code diverged"));
+        return Err(format!("step {step}: ok/exit code diverged"));
     }
     if lab_resp.get("data") != hosted_resp.get("data") {
         return Err(format!("step {step}: canonical data diverged"));

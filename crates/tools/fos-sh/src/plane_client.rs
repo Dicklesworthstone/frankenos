@@ -6,15 +6,14 @@
 //! 1 MiB reply), and fail-closed error reporting (Doctrine C8, C10).
 #![forbid(unsafe_code)]
 
+use nervec::plane_session::{Next, OPERATOR_SOCK, PlaneSession, unique};
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-
-static NEXT_PLANE_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
@@ -58,9 +57,20 @@ impl JsonVal {
         }
     }
 
+    /// A `u64` argument. A number of JSON is exact only up to 2^53 for many readers,
+    /// so the contract sends these as decimal text (plan, Appendix D).
+    pub fn wide(n: u64) -> Self {
+        Self::Str(n.to_string())
+    }
+
+    /// A number in a reply, narrow or wide.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(n) => Some(*n),
+            Self::Str(text) => {
+                let n: i64 = text.parse().ok()?;
+                (n >= 0 && n.to_string() == *text).then_some(n)
+            }
             _ => None,
         }
     }
@@ -539,6 +549,37 @@ pub fn recovery_query(principal: &str, method: &str, op_id: &str) -> Option<Stri
     })
 }
 
+/// The commands that get an approval for a request that was refused without one.
+pub fn how_to_ask(raw_envelope: &str, principal: &str, op_id: &str) -> Option<String> {
+    let reply = parse_json(raw_envelope).ok()?;
+    let effect = reply.get("error")?.get("evidence")?;
+    let method = effect.get("effect_method")?.as_str()?;
+    let args = effect.get("effect_args")?.as_str()?;
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
+    let (args, who) = (quoted(args), quoted(principal));
+    Some(format!(
+        "\n1. ask: fos approval challenge ask-{op_id} {method} {args} 'how to undo it' {op_id} --actor {who} --ttl 600000\
+         \n2. a person, at another terminal: fos approval vote ask-{op_id} --reviewer <name>\
+         \n3. the same command again, with --require-approval ask-{op_id}"
+    ))
+}
+
+/// What the plane warns of, a line each. A change can be done and have no receipt.
+pub fn warnings_in(raw_envelope: &str) -> Vec<String> {
+    let reply = parse_json(raw_envelope).ok();
+    let Some(JsonVal::Arr(warnings)) = reply.as_ref().and_then(|r| r.get("warnings")) else {
+        return Vec::new();
+    };
+    let line = |warning: &JsonVal| {
+        let text = |name| warning.get(name).and_then(JsonVal::as_str);
+        match (text("code"), text("message")) {
+            (Some(code), Some(message)) => format!("warning: {code}: {message}"),
+            _ => "warning: the plane sent one without a code and a message".to_string(),
+        }
+    };
+    warnings.iter().map(line).collect()
+}
+
 /// A refusal that the shell itself gives, in the envelope of Appendix D.1.
 pub fn refusal(
     code: &str,
@@ -643,7 +684,7 @@ fn valid_swarm_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: b
         replayed
     } else {
         args.get("agents") == Some(&JsonVal::Int(agents))
-            && args.get("per_agent_budget") == Some(&JsonVal::Int(budget))
+            && args.get("per_agent_budget").and_then(JsonVal::as_i64) == Some(budget)
             && args.get("undo") == Some(&JsonVal::Bool(undo))
     };
     let min_steps = 5 * agents + 9 + if undo { 2 * (agents + 2) } else { 0 };
@@ -741,17 +782,27 @@ pub struct PlaneClient {
     next_req: Arc<AtomicU64>,
     next_op: Arc<AtomicU64>,
     last_op: String,
+    /// Of a person who approves something. An agent's is in a file.
+    own_session: Option<PlaneSession>,
 }
 
 impl PlaneClient {
     pub fn new(sock_path: PathBuf) -> Self {
         Self {
             sock_path,
-            client_tag: NEXT_PLANE_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            client_tag: unique(),
             next_req: Arc::new(AtomicU64::new(1)),
             next_op: Arc::new(AtomicU64::new(1)),
             last_op: String::new(),
+            own_session: None,
         }
+    }
+
+    /// For a person at a terminal, at the socket beside this one.
+    pub fn for_a_person(&self) -> io::Result<Self> {
+        let mut client = Self::new(self.sock_path.with_file_name(OPERATOR_SOCK));
+        client.own_session = Some(PlaneSession::unsaved()?);
+        Ok(client)
     }
 
     pub fn sock_path(&self) -> &Path {
@@ -763,28 +814,81 @@ impl PlaneClient {
         &self.last_op
     }
 
+    /// The secret of a session of `principal` that the server knows, for a program
+    /// that speaks to the server itself.
+    pub fn secret_for(&mut self, principal: &str) -> Result<String, PlaneError> {
+        self.call(principal, "service.list", JsonVal::obj(vec![]))?;
+        let session = PlaneSession::of(&self.sock_path, principal);
+        let session = session.map_err(|e| PlaneError::BeforeDispatch(e.to_string()))?;
+        let secret = session.secret().map(str::to_string);
+        secret.ok_or_else(|| PlaneError::BeforeDispatch("the session was not kept".into()))
+    }
+
     pub fn call(
         &mut self,
         principal: &str,
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
-        let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
         let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
         self.last_op.clone_from(&op_id);
 
-        let req = JsonVal::obj(vec![
+        let unsent = |what: &str, e: &dyn fmt::Display| {
+            PlaneError::BeforeDispatch(format!("{what} {}: {e}", self.sock_path.display()))
+        };
+        let mut session = match &self.own_session {
+            Some(own) => own.clone(),
+            None => {
+                PlaneSession::of(&self.sock_path, principal).map_err(|e| unsent("connect", &e))?
+            }
+        };
+        loop {
+            let secret = session.secret();
+            let reply = self.exchange(principal, secret, &op_id, method, args.clone());
+            let code = match &reply {
+                Err(PlaneError::Remote { code, .. }) => Some(code.as_str()),
+                _ => None,
+            };
+            let next = session.after(code);
+            if next.map_err(|e| unsent("a session with", &e))? == Next::Answer {
+                return reply;
+            }
+            let own_op = format!("fos-sh-session-{:016x}", unique());
+            let (secret, args) = (session.secret(), JsonVal::obj(vec![]));
+            let known = self.exchange(principal, secret, &own_op, "session.register", args);
+            match known {
+                Ok(_) => {}
+                Err(refused @ PlaneError::Remote { .. }) => return Err(refused),
+                // Only the introduction was sent, not the request.
+                Err(lost) => return Err(unsent("a session with", &lost)),
+            }
+        }
+    }
+
+    fn exchange(
+        &self,
+        principal: &str,
+        secret: Option<&str>,
+        op_id: &str,
+        method: &str,
+        args: JsonVal,
+    ) -> Result<PlaneReply, PlaneError> {
+        let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let req_id = format!("fos-sh-req-{pid}-{}-{req_seq}", self.client_tag);
+        let mut req = vec![
             ("request_id", JsonVal::s(&req_id)),
             ("surface", JsonVal::s("fos")),
             ("principal", JsonVal::s(principal)),
             ("tool_participating", JsonVal::Bool(true)),
-            ("op_id", JsonVal::s(&op_id)),
+            ("op_id", JsonVal::s(op_id)),
             ("method", JsonVal::s(method)),
             ("args", args),
-        ]);
+        ];
+        req.extend(secret.map(|secret| ("session", JsonVal::s(secret))));
+        let req = JsonVal::obj(req);
 
         let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
@@ -933,7 +1037,8 @@ mod tests {
     use std::thread;
 
     /// What a `fos` command does when the plane answers its request with `reply`.
-    /// `{}` stands for the id of the request. None closes the connection.
+    /// `{}` stands for the id of the request, and `{args}` for its arguments as a
+    /// text. None closes the connection.
     fn answered(command: &str, reply: Option<&str>) -> (i32, String, String) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -950,8 +1055,11 @@ mod tests {
             request.read_line(&mut line).unwrap();
             let request = parse_json(line.trim()).unwrap();
             let id = request.get("request_id").and_then(JsonVal::as_str).unwrap();
+            let args = request.get("args").unwrap().to_json_string();
+            let args = JsonVal::s(&args).to_json_string();
             if let Some(reply) = reply {
-                let line = format!("{}\n", reply.replace("{}", id));
+                let reply = reply.replace("{}", id).replace("\"{args}\"", &args);
+                let line = format!("{reply}\n");
                 conn.write_all(line.as_bytes()).unwrap();
             }
         });
@@ -981,6 +1089,60 @@ mod tests {
         assert_eq!(code, 16);
         let bare = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"ANY"}}"#;
         assert_eq!(answered("fos service list", Some(bare)).0, 7);
+    }
+
+    /// The arguments that the plane gets from this command.
+    fn sent(command: &str) -> JsonVal {
+        let echo = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"ANY","class":"denied","message":"{args}"}}"#;
+        let (code, out, err) = answered(command, Some(echo));
+        assert_eq!((code, out.as_str()), (5, ""), "{command}: {err}");
+        let args = err.strip_prefix("ANY: ").unwrap().trim();
+        parse_json(args).unwrap()
+    }
+
+    #[test]
+    fn fos_zckc7_6_a_refusal_says_how_to_get_an_approval() {
+        let refused = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"APPROVAL_REQUIRED","class":"challenge","message":"no","evidence":{"effect_method":"service.stop","effect_args":"{\"name\":\"it's; $(b)\"}"}}}"#;
+        let (code, out, err) = answered("fos service stop svc", Some(refused));
+        assert_eq!((code, out.as_str()), (91, ""));
+        let lines: Vec<_> = err.lines().collect();
+        let [first, ask, vote, again] = lines[..] else {
+            panic!("{err}")
+        };
+        assert_eq!(first, "APPROVAL_REQUIRED: no");
+        let name = again.rsplit(' ').next().unwrap();
+        assert!(name.starts_with("ask-fos-sh-op-"), "{again}");
+        assert!(vote.ends_with(&format!("fos approval vote {name} --reviewer <name>")));
+        // The command to ask with is one request, whatever the arguments hold.
+        let asked = sent(ask.strip_prefix("1. ask: ").unwrap());
+        let text = |key: &str| asked.get(key).and_then(JsonVal::as_str);
+        assert_eq!(text("operation_id"), Some(name));
+        assert_eq!(text("effect_method"), Some("service.stop"));
+        assert_eq!(text("effect_args"), Some(r#"{"name":"it's; $(b)"}"#));
+    }
+
+    #[test]
+    fn fos_zckc7_6_every_command_can_name_an_approval() {
+        for command in [
+            "fos promote b",
+            "fos undo",
+            "fos config rollback 0",
+            "fos secret revoke s",
+        ] {
+            let named = |args: &JsonVal| args.get("approval_op_id").cloned();
+            assert_eq!(named(&sent(command)), None, "{command}");
+            let args = sent(&format!("{command} --require-approval ap"));
+            assert_eq!(named(&args), Some(JsonVal::s("ap")), "{command}");
+        }
+        let run = |command: &str| {
+            let done = crate::exec::ShellState::new().eval_script(command).unwrap();
+            (done.exit_code, done.stderr)
+        };
+        let (code, err) = run("fos undo --require-approval");
+        assert_eq!(code, 2, "{err}");
+        // This one is an argument of a program in a zone.
+        let (_, err) = run("fos zone exec none -- echo --require-approval");
+        assert!(!err.contains("--require-approval requires"), "{err}");
     }
 
     #[test]
@@ -1045,6 +1207,19 @@ mod tests {
     }
 
     #[test]
+    fn fos_zckc7_25_a_warning_of_the_plane_is_a_line() {
+        let said = |warnings: &str| warnings_in(&format!(r#"{{"ok":true,"warnings":{warnings}}}"#));
+        let unreadable = "warning: the plane sent one without a code and a message";
+        assert_eq!(
+            said(r#"[{"code":"A","message":"one"},"two",{"message":"three"}]"#),
+            ["warning: A: one", unreadable, unreadable]
+        );
+        for none in ["[]", "null", "{}"] {
+            assert!(said(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
     fn plane_client_enforces_request_id_correlation_and_error_envelopes() {
         // An exported build's TMPDIR can be longer than sockaddr_un.sun_path.
         // Create an exclusive private directory even on a shared worker.
@@ -1085,7 +1260,7 @@ mod tests {
                 );
                 let resp = match idx {
                     0 | 9 | 10 => format!(
-                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}\n"
+                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":\"7\"}}}}\n"
                     ),
                     1 => "{\"ok\":true,\"meta\":{\"request_id\":\"WRONG-ID\",\"posture\":\"COOPERATIVE_GATE\"},\"data\":{}}\n".to_string(),
                     2 => format!(
@@ -1097,15 +1272,15 @@ mod tests {
                     ),
                     // Wrong principal in edit receipt must be rejected.
                     4 => format!(
-                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"mallory\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"mallory\",\"path\":\"src/app.rs\",\"witness_seq\":\"5\",\"cost\":\"2\",\"charged\":\"2\",\"budget_available_after\":\"88\",\"replayed\":false}}}}\n"
                     ),
                     // Wrong cost in edit receipt must be rejected.
                     5 => format!(
-                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":3,\"charged\":3,\"budget_available_after\":87,\"replayed\":false}}}}\n"
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":\"5\",\"cost\":\"3\",\"charged\":\"3\",\"budget_available_after\":\"87\",\"replayed\":false}}}}\n"
                     ),
                     // Matching normalized path + full metadata succeeds.
                     6 => format!(
-                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":88,\"replayed\":false}}}}\n"
+                        "{{\"ok\":true,\"meta\":{full_meta},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"alice\",\"path\":\"src/app.rs\",\"witness_seq\":\"5\",\"cost\":\"2\",\"charged\":\"2\",\"budget_available_after\":\"88\",\"replayed\":false}}}}\n"
                     ),
                     // Missing `data` payload on ok=true MUST fail closed as MalformedReply!
                     7 => format!(
@@ -1113,7 +1288,7 @@ mod tests {
                     ),
                     // Truncated reply missing trailing newline MUST fail closed as Transport error!
                     _ => format!(
-                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":7}}}}"
+                        "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\",\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{\"witness_head_seq\":\"7\"}}}}"
                     ),
                 };
                 conn.write_all(resp.as_bytes()).unwrap();
@@ -1151,7 +1326,7 @@ mod tests {
             JsonVal::obj(vec![
                 ("path", JsonVal::s("./src/app.rs")),
                 ("content", JsonVal::s("B")),
-                ("cost", JsonVal::Int(2)),
+                ("cost", JsonVal::wide(2)),
             ])
         };
         assert!(matches!(

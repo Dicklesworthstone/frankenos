@@ -1,11 +1,12 @@
 //! Derived Atlas view rebuilt strictly from the verified Witness prefix
 //! (`FOS-INV-15`, `FOS-INV-32`, `fos-b327`, `fos-go0s`).
 
+use crate::approvals::{receipt_of_request, receipt_of_vote};
 use crate::durable;
 use crate::json::JsonValue;
 use crate::witness::{
     DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
-    disk,
+    disk, is_request_done, request_in,
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
@@ -326,7 +327,22 @@ pub struct OpProjection {
     pub commit_seq: Option<u64>,
     pub execution_count: u64,
     pub receipt: Option<JsonValue>,
-    pub request_digest: Option<String>,
+}
+
+impl OpProjection {
+    /// An operation whose end nobody knows yet.
+    pub(crate) fn begun(op_id: &str, principal: &str, method: String, seq: u64) -> Self {
+        Self {
+            op_id: op_id.to_owned(),
+            principal: principal.to_owned(),
+            method,
+            state: OpLifecycle::IntentOnly,
+            intent_seq: seq,
+            commit_seq: None,
+            execution_count: 0,
+            receipt: None,
+        }
+    }
 }
 
 /// Strictly derived read catalogue rebuilt from `witness.log`.
@@ -447,6 +463,14 @@ impl HostedAtlas {
             | WitnessKind::MailIntent
             | WitnessKind::SessionEvent => {
                 self.leases.apply(rec)?;
+                if is_request_done(rec.kind, &rec.payload) {
+                    let method = req_str(&rec.payload, "method")?;
+                    let op = self.request(&rec.op_id, &rec.principal, method, rec.seq)?;
+                    op.state = OpLifecycle::Committed;
+                    op.commit_seq = Some(rec.seq);
+                    op.execution_count = 1;
+                    op.receipt = rec.payload.get("receipt").cloned();
+                }
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::MailDeliver => {
@@ -486,35 +510,31 @@ impl HostedAtlas {
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::OpIntent => {
+                self.begin_request(rec)?;
                 let method = req_str(&rec.payload, "method")?;
-                let request_digest = rec
-                    .payload
-                    .get("request_digest")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned);
+                let receipt = receipt_of_request(rec);
                 self.operations
                     .entry(rec.op_id.clone())
                     .or_insert_with(|| OpProjection {
                         op_id: rec.op_id.clone(),
                         principal: rec.principal.clone(),
                         method,
-                        state: OpLifecycle::IntentOnly,
+                        state: match receipt {
+                            Some(_) => OpLifecycle::Committed,
+                            None => OpLifecycle::IntentOnly,
+                        },
                         intent_seq: rec.seq,
-                        commit_seq: None,
-                        execution_count: 0,
-                        receipt: None,
-                        request_digest,
+                        commit_seq: receipt.as_ref().map(|_| rec.seq),
+                        execution_count: u64::from(receipt.is_some()),
+                        receipt,
                     });
                 self.record_session_seq(&rec.principal, rec.seq);
             }
             WitnessKind::OpCommit => {
+                self.begin_request(rec)?;
                 let method = req_str(&rec.payload, "method")?;
                 let receipt = rec.payload.get("receipt").cloned();
-                let request_digest = rec
-                    .payload
-                    .get("request_digest")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned);
+                let receipt = receipt.or_else(|| receipt_of_vote(rec));
                 if let Some(existing) = self.operations.get(&rec.op_id)
                     && (existing.principal != rec.principal || existing.method != method)
                 {
@@ -523,23 +543,9 @@ impl HostedAtlas {
                         rec.op_id
                     )));
                 }
-                let entry =
-                    self.operations
-                        .entry(rec.op_id.clone())
-                        .or_insert_with(|| OpProjection {
-                            op_id: rec.op_id.clone(),
-                            principal: rec.principal.clone(),
-                            method,
-                            state: OpLifecycle::IntentOnly,
-                            intent_seq: rec.seq,
-                            commit_seq: None,
-                            execution_count: 0,
-                            receipt: None,
-                            request_digest: request_digest.clone(),
-                        });
-                if entry.request_digest.is_none() {
-                    entry.request_digest = request_digest;
-                }
+                let entry = self.operations.entry(rec.op_id.clone()).or_insert_with(|| {
+                    OpProjection::begun(&rec.op_id, &rec.principal, method, rec.seq)
+                });
                 entry.state = OpLifecycle::Committed;
                 entry.commit_seq = Some(rec.seq);
                 entry.execution_count = entry.execution_count.saturating_add(1);
@@ -550,6 +556,32 @@ impl HostedAtlas {
         self.applied_seq = rec.seq;
         self.witness_head_hash = rec.record_hash.clone();
         Ok(())
+    }
+
+    /// A request whose operations have names of their own is open from the first of
+    /// them until its receipt (`fos-3uuir`).
+    fn begin_request(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if let Some(begun) = request_in(rec) {
+            self.request(&begun.op_id, &begun.principal, begun.method, rec.seq)?;
+        }
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        method: String,
+        seq: u64,
+    ) -> Result<&mut OpProjection, PlaneError> {
+        let op = self.operations.entry(op_id.to_owned());
+        let op = op.or_insert_with(|| OpProjection::begun(op_id, principal, method.clone(), seq));
+        if op.principal != principal || op.method != method {
+            return Err(PlaneError::ChainTampered(format!(
+                "request `{op_id}` at seq {seq} has the name of another operation"
+            )));
+        }
+        Ok(op)
     }
 
     fn record_session_seq(&mut self, principal: &str, seq: u64) {

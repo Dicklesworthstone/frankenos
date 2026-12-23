@@ -18,8 +18,9 @@ checks.
 - `ApprovalChallenge`: binds `(operation_id, proposer_id, effect_identity, target_summary,
   compensation_summary, presence_nonce, expires_at_ms)` into a BLAKE3 `canonical_digest`. The
   record in the log holds the effect as well.
-- `ReviewerIdentity` / `ApprovalVote`: carries reviewer `principal_id`, `controller_chain`,
-  `spawner_id`, presented compensation summary, and signed challenge digest.
+- `ReviewerIdentity` / `ApprovalVote`: the reviewer's `principal_id`, the presented compensation
+  summary and the signed challenge digest, and also `controller_chain` and `spawner_id`. The server
+  reads the last two from the reviewer's session. A request that states them is refused.
 - `ApprovalBroker`: tracks active challenges, spent presence nonces, admitted votes, used
   approvals, and registered neutral spawners. In the hosted plane it is a view of the Witness log.
 - `Spend`: the request that used an approval up, with its method, its target and the number of its
@@ -38,6 +39,25 @@ ready again. It is written only if the effect was refused and the log shows that
 - Reviewer independence (`fos-x5o8`): proposer self-review and reviewers controlled or directly
   spawned by the proposer are refused; an independent reviewer sharing only a registered neutral
   spawner is admitted.
+- Where a vote comes from (`fos-9is0m.1`): people vote on a socket of their own, `oper.sock`, and
+  `nerve.sock` refuses votes under every name. A vote is refused if the reviewer has the proposer's
+  name, or if a session of the proposer started the reviewer's. It is also refused if both come from
+  one process or one terminal: the log keeps with each session the process that introduced it, all
+  processes above it that run on a terminal, and those terminals. The system gives the terminal of a
+  closed window to a later one, so a terminal counts while one of these processes still runs. If the
+  system cannot say this for one of the two, the vote is refused as well. Whoever started an agent
+  may approve what it asks for.
+- Who counts as a person (`fos-9is0m.1`): a command on a terminal, if no process above it is on
+  another terminal and no agent works on this one. An agent works on a terminal if it introduced a
+  session from there and starts its commands elsewhere. Everybody else is refused, whoever asked for
+  the approval. The same rule holds for ending the session of somebody else on `oper.sock`, because
+  its name is free afterwards. Both rules count a session until 24 hours after its end time, when no
+  approval that it asked for can still be open. Introducing a session on `oper.sock` is open to
+  every process: such a session can read a pending request and hold its name for ten minutes.
+- What that does not prove: every process of one user can open both sockets and read that user's
+  files. An agent that wants to deceive can detach a process from its own terminal, open another one
+  and vote from there. The check stops mistakes and ordinary agents. The posture therefore stays
+  `COOPERATIVE_GATE`, and only the native system can give more.
 - Restarts (`fos-zckc7.3`): a challenge, a vote and a use count once the log holds them, and never
   before. A new server reads the same approvals from the log. It judges every vote again, so a
   record that this broker would not have written stops the start and never becomes an approval.
@@ -46,7 +66,11 @@ ready again. It is written only if the effect was refused and the log shows that
   between, the approval stays used and its outcome is `UNKNOWN`. The effect is not repeated. A
   service that does not stop when asked leaves the approval used as well.
 - The log holds the whole challenge, with its nonce. `session.replay` answers with digests only, but
-  anyone who can read the profile's files can read a pending challenge.
+  `workspace.atlas` shows the receipt with the nonce, and so do the files of the profile. A nonce
+  ties a vote to one request. It proves nothing about who votes.
+- The record of a vote names who asked for it in `asked_by`. The summary in it is a text of that
+  agent, so no view gives the reviewer as its author. Older records do not have the field, and there
+  the author is `unknown`.
 - One request, one state (`fos-9is0m.2`): the proposer names a method and its arguments, and the
   server works out the effect by a dry run. The server works it out again when the approval is used.
   Another effect is refused before anything is recorded, and the approval stays unused. The details
@@ -57,13 +81,34 @@ ready again. It is written only if the effect was refused and the log shows that
     compared once more when the promotion has read the files.
   - `config.commit`: the head of the settings, and each changed key with its value before and after.
   - `config.rollback`: the revision, the head of the settings, and each key that would change.
-  - `service.stop` and `service.fault`: the region and the generation of the running instance.
+  - `service.stop`, `service.fault`, `service.restart` and `service.token`: the region and the
+    generation of the running instance.
+  - `secret.issue-ref`: its arguments, who sends them, and the session that the client has now
+    (`fos-zckc7.19`). Another agent that gets the client's name later gets no reference.
+  - Other methods: their arguments and who sends them. A secret is replaced by `not shown`, so the
+    approval does not bind its value.
 - A caller cannot state the identity or the summary of an effect. A challenge in a log from before
   `fos-9is0m.2` has only such words. The log opens, and that approval cannot be used.
-- The one who uses an approval need not be the one who asked for it. The effect is the same, and the
-  log names both.
-- An approval is asked for by choice: a request that names no approval is not refused for that.
-  Which requests need one is a decision of the policy, which the hosted plane does not have yet.
+- Only the one who asked for an approval can use it (plan §22.5). Whoever approved it was told that
+  name. For anybody else it is refused with `APPROVAL_EFFECT_MISMATCH`, and stays unused.
+- Who needs one (`fos-zckc7.6`, plan §22.5): each method that is R2 or R3 says so in its definition
+  in `nerve/`, and `nervec` refuses a definition that does not. The server checks this in one place,
+  before the method runs. A request without the approval it needs gets `APPROVAL_REQUIRED`. Nothing
+  has happened then, and the reply has the method and the arguments to ask with.
+  - `approval(always)`: every call needs one. These are the changes to identities, settings and
+    secrets, `crash.unlock-vault`, `workspace.epoch.advance` and `workspace.idem.compact`. Locking
+    the crash vault needs none, because it only protects.
+  - `approval(others)`: a call on what the caller owns needs none. An agent may promote, discard and
+    undo its own work, stop a service or judge a trial that it started, and read the live token of
+    such a service. With `force` it needs an approval, because `force` overrides others. Reports
+    with a `clearance` above `public` need one as well: a caller cannot clear itself.
+  - `approval(vote)`: the vote itself. `approval(never)`: the method refuses everybody.
+  - `session(…)`: the session is enough. `mail.send` is R2 and has this clause.
+- `hosted-plane workspace-init` and `workspace-serve` need no approval: they start a profile and its
+  server. No other command of `hosted-plane` changes a workspace. Whoever can write the files of a
+  profile can still change them without the server; that is the posture, not a permission.
+- An approval comes back after a refusal only if no log grew. It stays used up when the logs cannot
+  tell: for the three service calls, `secret.unlock`, `crash.unlock-vault` and `crash.open-harvest`.
 - Structural safety (`C1`): `#![forbid(unsafe_code)]` and zero canary leakage in receipts or
   diagnostics.
 
@@ -73,20 +118,30 @@ ready again. It is written only if the effect was refused and the log shows that
   the issued challenge.
 - `ApprovalError::StalePresenceReplay`: presence nonce unknown, mismatched, or already spent.
 - `ApprovalError::DependentReviewerRefused`: reviewer is the proposer or controlled/spawned by
-  the proposer.
+  the proposer, or comes from the same process or terminal, or no person was asked. The reply says
+  what to do: approve in another terminal.
+- `APPROVAL_REQUIRED`: the request needs an approval and names none, or names one that nobody has
+  voted for yet. `fos` prints the three commands that lead to one.
+- `WRONG_CHANNEL`: a vote on the socket of the agents, or another call on the socket of the people.
+- `TERMINAL_REQUIRED` and `NOT_DECIDED`, from the shell: nobody could be asked, or the answer was
+  neither `approve` nor `deny`. The request stays open.
 - `ApprovalError::ChallengeExpired` / `UnknownChallenge`.
 - `APPROVAL_ALREADY_CONSUMED`: the reply and `approval.status` say which request used the approval
   and whether the log shows its effect (`COMMITTED`) or not (`UNKNOWN`).
 - `APPROVAL_EFFECT_MISMATCH`: the approval is for another request, or its target changed since the
   vote. The reply has the method, the target and the identity of both effects, and no value that
-  either would write.
+  either would write. If somebody else asked for the approval, the reply names them in `asked_by`.
 
 ## Nerve interface
 
-`fos approval challenge` and `fos approval vote` map onto `ApprovalBroker`. A challenge takes
+`fos approval challenge` and `fos approval vote` map onto `ApprovalBroker`. `fos approval vote
+<operation> --reviewer <name>` shows the request on the terminal of whoever runs it and asks. It
+writes control and direction characters of foreign texts as escapes. A challenge takes
 `effect_method` and `effect_args`, the arguments of that method as the text of a JSON object.
-`approval.status` states the effect, so a reviewer need not trust the words of the proposer. It does
-not give the nonce. Hosted verification is driven by `hosted-plane sec06 --profile <dir>` and `scripts/test_sec06_e2e.py`. The served calls
+`approval.status` states the effect, so a reviewer need not trust the words of the proposer. It
+gives the nonce on `oper.sock` only. Every `fos` command takes `--require-approval <operation>`, and
+every method that can ask takes `approval_op_id`. A dry run says in `needs_approval` whether the call
+would be refused without one. Hosted verification is driven by `hosted-plane sec06 --profile <dir>` and `scripts/test_sec06_e2e.py`. The served calls
 `approval.challenge`, `approval.vote` and `approval.status` are tested across kills of the server by
 `scripts/test_hst02_e2e.py`.
 

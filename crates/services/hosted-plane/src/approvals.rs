@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::json::JsonValue;
+use crate::reply;
 use crate::witness::{PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +148,46 @@ impl ApprovalChallenge {
     }
 }
 
+/// The answer to a vote. A repetition gets it too, because the person may never
+/// have seen the first one. What became of the approval is in `approval.status`.
+pub fn receipt_of_vote(rec: &WitnessRecord) -> Option<JsonValue> {
+    let method = rec.payload.get("method").and_then(JsonValue::as_str);
+    if rec.kind != WitnessKind::OpCommit || method != Some(VOTE) {
+        return None;
+    }
+    let mut receipt = vec![("witness_seq", JsonValue::Int(rec.seq as i64))];
+    for key in ["operation_id", "reviewer_id", "approved", "admitted_count"] {
+        receipt.push((key, rec.payload.get(key)?.clone()));
+    }
+    Some(JsonValue::obj(receipt))
+}
+
+/// The answer to a request for an approval. Its record is all that it does, so a
+/// repetition gets this too (`fos-zckc7.18`). Older records lack parts of it.
+pub fn receipt_of_request(rec: &WitnessRecord) -> Option<JsonValue> {
+    let method = rec.payload.get("method").and_then(JsonValue::as_str);
+    if rec.kind != WitnessKind::OpIntent || method != Some(CHALLENGE) {
+        return None;
+    }
+    let mut receipt = vec![("witness_seq", JsonValue::Int(rec.seq as i64))];
+    for key in [
+        "operation_id",
+        "proposer_id",
+        "effect_identity",
+        "target_summary",
+        "compensation_summary",
+        "presence_nonce",
+        "issued_at_ms",
+        "expires_at_ms",
+        "canonical_digest",
+    ] {
+        receipt.push((key, rec.payload.get(key)?.clone()));
+    }
+    let effect = rec.payload.get("effect")?.clone();
+    receipt.push(("effect", reply::mark_texts(effect, &rec.principal)));
+    Some(JsonValue::obj(receipt))
+}
+
 const CHALLENGE: &str = "approval.challenge";
 const VOTE: &str = "approval.vote";
 const SPEND: &str = "approval.spend";
@@ -194,11 +235,13 @@ pub struct ApprovalVote {
 }
 
 impl ApprovalVote {
-    /// The record of this vote in the Witness log, with the count it led to.
-    pub fn to_record(&self, admitted_count: usize) -> JsonValue {
+    /// The record of this vote in the Witness log, with the count it led to. It names
+    /// who asked, because the summary is a text of theirs and not of the reviewer.
+    pub fn to_record(&self, asked_by: &str, admitted_count: usize) -> JsonValue {
         let chain = self.reviewer.controller_chain.iter();
         JsonValue::obj(vec![
             ("method", JsonValue::str_val(VOTE)),
+            ("asked_by", JsonValue::str_val(asked_by)),
             ("operation_id", JsonValue::str_val(&self.operation_id)),
             (
                 "reviewer_id",
@@ -410,6 +453,10 @@ impl ApprovalBroker {
                     || vote.reviewer.principal_id != rec.principal
                 {
                     return Err(damaged("the vote does not lead to its count".into()));
+                }
+                let asked_by = self.challenge(&vote.operation_id).map(|ch| &ch.proposer_id);
+                if field("asked_by").is_some() && text("asked_by").ok().as_ref() != asked_by {
+                    return Err(damaged("the vote names somebody else who asked".into()));
                 }
             }
             (WitnessKind::SessionEvent, Some(SPEND)) => {

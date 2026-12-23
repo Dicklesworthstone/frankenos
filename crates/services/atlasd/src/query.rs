@@ -317,7 +317,8 @@ mod tests {
     const ENDLESS: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n)";
 
     fn store() -> Store {
-        copy(&generated(5, 60).records, 60)
+        // Its last step may add two records.
+        copy(&generated(5, 60).records[..60], 60)
     }
 
     fn asked(store: &mut Store, sql: &str) -> Vec<Row> {

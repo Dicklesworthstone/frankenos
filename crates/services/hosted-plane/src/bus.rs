@@ -14,7 +14,9 @@ use crate::anchors::{
 use crate::approvals::{
     ApprovalBroker, ApprovalChallenge, ApprovalError, ApprovalVote, Effect, ReviewerIdentity, Spend,
 };
-use crate::atlas::{HostedAtlas, OpLifecycle, OpProjection, lease_end, workspace_path};
+use crate::atlas::{
+    HostedAtlas, OpLifecycle, OpProjection, SessionProjection, lease_end, workspace_path,
+};
 use crate::audit::{
     AuditCheckpoint, AuditEffectKind, AuditVerifier, AuditWitness, CertificateVerdict,
     WitnessAuditVerifier, normalize_absolute_subtree,
@@ -33,26 +35,30 @@ use crate::identity::{
     StaleAtlasIdentityCache, assert_no_untagged_declared_model,
 };
 use crate::json::{JsonValue, parse_json};
+use crate::methods::{Authority, CONTRACTS, Contract, Method, Way, schema_name};
 use crate::reply;
 use crate::secrets::{
     BrokerSignRequest, CredentialRef, CustodyOp, ObservedBootProfile, SecretError, SecretsVault,
     SimulatedSealPolicy, VaultRole,
 };
+use crate::session::{self, Caller, Introduced, MAX_APPROVAL_TTL_MS, Peer, Sessions};
 use crate::witness::{
-    CutLine, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord, keep_cut, now_ms,
+    CutLine, HostedWitness, PlaneError, ProfileJail, REQUEST_DONE, Request, WitnessKind,
+    WitnessRecord, keep_cut, now_ms,
 };
 use crate::workflow::{
-    EditKeyScope, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock, WorkspaceProfile,
-    WorkspaceProjection, depot_not_writable, is_protected, is_server_operation, lease_conflict,
-    live_swarm, lock_server, lock_stores, open_depot, promotion_effect, query_workspace_records,
-    record_cut, swarm_receipt, wait_for_stores, workspace_budget_carve, workspace_compare,
-    workspace_discard, workspace_edit_scoped, workspace_edit_status_scoped,
-    workspace_epoch_advance, workspace_fork, workspace_fork_edit, workspace_idem_compact,
-    workspace_lease_acquire, workspace_lease_list, workspace_lease_release, workspace_lease_renew,
-    workspace_promote, workspace_situation, workspace_undo,
+    EditKeyScope, ForkBranchRecord, LiveStores, WorkflowError, WorkspaceJail, WorkspaceLock,
+    WorkspaceProfile, WorkspaceProjection, depot_not_writable, is_protected, is_server_operation,
+    lease_conflict, live_swarm, lock_server, lock_stores, open_depot, promotion_effect,
+    query_workspace_records, record_cut, swarm_receipt, undo_effect, wait_for_stores,
+    workspace_budget_carve, workspace_compare, workspace_discard, workspace_edit_scoped,
+    workspace_edit_status_scoped, workspace_epoch_advance, workspace_fork, workspace_fork_edit,
+    workspace_idem_compact, workspace_lease_acquire, workspace_lease_list, workspace_lease_release,
+    workspace_lease_renew, workspace_promote, workspace_situation, workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,10 +77,9 @@ pub use mcp::serve_stdio;
 const MAX_FRAME_BYTES: usize = 65_536;
 const MAX_REPLY_FRAME_BYTES: usize = 1_048_576;
 const MAX_OCI_LAYERS: usize = 64;
-const MAX_APPROVAL_TTL_MS: u64 = 86_400_000;
 const MAX_NERVE_CONNECTIONS: usize = 16;
 const SERVICE_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
-// How long start-up waits for a one-shot command to finish with the stores.
+// How long start-up waits for another writer to finish with the stores.
 const STORES_WAIT: Duration = Duration::from_secs(10);
 const DEFAULT_OCI_DOMAIN: &str = "oci";
 const WITNESS_FILE: &str = "witness.log";
@@ -83,6 +88,43 @@ const ATLAS_FILE: &str = "atlas.view";
 static NEXT_BUS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const NERVE_SOCK: &str = "nerve.sock";
 const MCP_SOCK: &str = "mcp.sock";
+/// For people who approve what others ask for (`fos-9is0m.1`).
+const OPERATOR_SOCK: &str = "oper.sock";
+/// All that the operator's socket serves.
+const FOR_OPERATORS: [Method; 4] = [
+    Method::ApprovalStatus,
+    Method::ApprovalVote,
+    Method::SessionEnd,
+    Method::SessionRegister,
+];
+
+/// All that a request asks for. An approval is what lets it, so the same request
+/// can come with one and without. Everyone can read the log and try out which short
+/// secret has a digest, so secrets are not part of it.
+fn request_digest(contract: &Contract, args: &JsonValue) -> String {
+    let mut args = contract.without_secrets(args.clone());
+    if let JsonValue::Object(fields) = &mut args {
+        fields.remove("approval_op_id");
+        let text = |key: &str| fields.get(key).and_then(JsonValue::as_str);
+        // A request for approval has the arguments of another one in it.
+        if let Some(effect) = text("effect_method").and_then(Method::named)
+            && let Some(Ok(asked)) = text("effect_args").map(parse_json)
+        {
+            let asked = effect.contract().without_secrets(asked);
+            fields.insert("effect_args".into(), asked);
+        }
+    }
+    let (method, args) = (contract.name, args.to_canonical_string());
+    blake3_hex(format!("fos-request-v1\0{method}\0{args}").as_bytes())
+}
+
+/// The depot refuses these names too, but only after the operation has begun.
+fn root_name_fault(name: &str) -> Option<&'static str> {
+    let mut bytes = name.bytes();
+    let unfit = bytes.any(|b| matches!(b, b'\t' | b'\n' | b'\r' | b'|' | b',' | 0));
+    (name.is_empty() || name.len() > 128 || unfit)
+        .then_some("name the root in 1 to 128 bytes, without `|`, `,` and line breaks")
+}
 
 pub fn host_os_name() -> &'static str {
     if cfg!(target_os = "linux") {
@@ -136,6 +178,8 @@ pub struct FaultHooks {
 /// `FOS-INV-04` non-overlapping kill/reap/revoke/restart).
 struct LiveService {
     name: String,
+    /// The principal that may stop it without asking anyone.
+    started_by: String,
     state: String,
     region_id: u64,
     generation: u32,
@@ -146,10 +190,10 @@ struct LiveService {
     child: Option<Child>,
 }
 
-/// An approval that a request used up, and where the log says so.
+/// An approval that a request used up, and where the logs ended then.
 struct SpentApproval {
     id: String,
-    seq: u64,
+    ends: [u64; 3],
     effect: Effect,
 }
 
@@ -255,6 +299,8 @@ pub struct HostedState {
     next_service_region_id: u64,
     /// What the log says about approvals. Only its records change it.
     approvals: ApprovalBroker,
+    /// Also only what the log says.
+    sessions: Sessions,
     vault: SecretsVault,
     /// Also only what the log says.
     config: ConfigTransactor,
@@ -267,7 +313,6 @@ pub struct HostedState {
     identity: IdentityAuthority,
     stale_identity_cache: StaleAtlasIdentityCache,
     retention_floor_seq: u64,
-    mcp_channels: mcp::Channels,
     // Held while a server uses this state, so that no second one starts.
     serving: Option<WorkspaceLock>,
     // Why Depot is open for reading only, until a change can open it again.
@@ -276,9 +321,6 @@ pub struct HostedState {
     view_unsaved: Option<String>,
     // The unfinished lines that were cut from the logs.
     cuts: Vec<CutLine>,
-    // Canonical (method, args) digest for the in-flight operation (`fos-zckc7.18`),
-    // omitted for `secret.*` and `session.*` so no secret material enters the log.
-    pending_request_digest: Option<(String, String)>,
 }
 
 impl Drop for HostedState {
@@ -298,19 +340,21 @@ fn config_from(records: &[WitnessRecord]) -> Result<ConfigTransactor, PlaneError
 
 impl HostedState {
     pub fn open(jail: ProfileJail) -> Result<Self, PlaneError> {
-        Self::open_internal(jail, None)
+        Self::open_internal(jail, None, None)
     }
 
     pub fn open_with_workspace(
         jail: ProfileJail,
         workspace_root: PathBuf,
     ) -> Result<Self, PlaneError> {
-        Self::open_internal(jail, Some(workspace_root))
+        Self::open_internal(jail, Some(workspace_root), None)
     }
 
+    /// `passphrase` opens the vault. Without one the vault stays locked.
     fn open_internal(
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
+        passphrase: Option<&str>,
     ) -> Result<Self, PlaneError> {
         let mut cuts = Vec::new();
         let mut open_log = |name: &str| -> Result<HostedWitness, PlaneError> {
@@ -329,8 +373,7 @@ impl HostedState {
         let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
         let workspace = WorkspaceProjection::replay(witness.records()).ok();
         let approvals = ApprovalBroker::from_records(witness.records())?;
-        let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
-            .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
+        let sessions = Sessions::from_records(witness.records())?;
         let seal_policy = SimulatedSealPolicy {
             expected_release_profile: "frankenos-hosted-v1".to_string(),
             min_rollback_floor: 1,
@@ -342,7 +385,7 @@ impl HostedState {
             host_config_digest: seal_policy.host_config_digest.clone(),
             release_signed: true,
         };
-        let vault = SecretsVault::open(vault_witness, &passphrase, seal_policy, boot_profile);
+        let vault = SecretsVault::open(vault_witness, passphrase, seal_policy, boot_profile);
         let config = config_from(witness.records())?;
         let recorded = Recorded::from_records(witness.records())?;
         let audit = AuditWitness::from_records(witness.records());
@@ -372,6 +415,7 @@ impl HostedState {
             revoked_service_tokens: BTreeSet::new(),
             next_service_region_id,
             approvals,
+            sessions,
             vault,
             config,
             recorded,
@@ -383,12 +427,10 @@ impl HostedState {
             identity,
             stale_identity_cache: StaleAtlasIdentityCache::default(),
             retention_floor_seq: 1,
-            mcp_channels: mcp::Channels::default(),
             serving: None,
             depot_refused,
             view_unsaved: None,
             cuts,
-            pending_request_digest: None,
         };
         state.advance_counters();
         // A full disk can refuse the save. The view in memory is complete.
@@ -466,6 +508,9 @@ impl HostedState {
         for rec in new(self.approvals.applied_seq()) {
             self.approvals.apply(rec)?;
         }
+        for rec in new(self.sessions.applied_seq()) {
+            self.sessions.apply(rec)?;
+        }
         for rec in new(self.config.applied_seq()) {
             self.config.apply(rec)?;
         }
@@ -486,6 +531,7 @@ impl HostedState {
             keep_cut(&mut self.cuts, cut);
         }
         let approvals = ApprovalBroker::from_records(witness.records())?;
+        self.sessions = Sessions::from_records(witness.records())?;
         let config = config_from(witness.records())?;
         let recorded = Recorded::from_records(witness.records())?;
         self.atlas = HostedAtlas::rebuild_from_records(witness.records())?;
@@ -596,7 +642,9 @@ impl HostedState {
         args: &JsonValue,
     ) -> JsonValue {
         self.faults.lease_clock_ms = Some(at_ms);
-        match self.dispatch_method("fos", op_id, principal, true, op_id, method, args) {
+        let caller = Caller::local(principal);
+        let args = as_sent(method, args.clone());
+        match self.dispatch_method("fos", op_id, &caller, true, op_id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
             DispatchOutcome::DropConnection => Self::err_envelope(
                 op_id,
@@ -677,7 +725,7 @@ impl HostedState {
     fn sign_off(&self, reply: &mut JsonValue, principal: &str, op_id: &str, method: &str) {
         let ok = reply.get("ok").and_then(JsonValue::as_bool) == Some(true);
         if ok {
-            let schema = JsonValue::str_val(format!("fos.{method}.v1"));
+            let schema = JsonValue::str_val(schema_name(method));
             reply::set_meta(reply, "schema", schema);
         }
         let head = self.witness.head_hash();
@@ -704,33 +752,69 @@ impl HostedState {
 
     /// The operation of this principal that a caller names by its key or by the
     /// reference that a reply gave.
-    fn operation_named(&self, principal: &str, name: &str) -> Option<&OpProjection> {
-        let own = |op: &&OpProjection| op.principal == principal;
-        let by_key = self.atlas.operations.get(name).filter(own);
-        by_key.or_else(|| {
-            let mut all = self.atlas.operations.values().filter(own);
-            all.find(|op| {
-                name.starts_with("op_") && reply::operation_ref(principal, &op.op_id) == name
-            })
+    fn operation_named(&self, principal: &str, name: &str) -> Option<OpProjection> {
+        let own = |op_id: &str| self.operation(op_id).filter(|op| op.principal == principal);
+        own(name).or_else(|| {
+            let shown = self.atlas.operations.keys();
+            let mut all = shown.chain(self.logs().into_iter().flat_map(HostedWitness::requests));
+            let named = |op_id: &&String| reply::operation_ref(principal, op_id) == name;
+            own(all.find(|op_id| name.starts_with("op_") && named(op_id))?)
         })
     }
 
-    fn request_digest_for(method: &str, args: &JsonValue) -> Option<String> {
-        // Never stamp a request digest for secret/session calls (may contain secrets)
-        // or approval records (which enforce an exact frozen field schema and carry
-        // single-use presence nonces).
-        if method.starts_with("secret.")
-            || method.starts_with("session.")
-            || method.starts_with("approval.")
+    /// An operation, or a request that consists of some. What the vault or the
+    /// identities have begun is in a log of their own until its receipt is here.
+    fn operation(&self, op_id: &str) -> Option<OpProjection> {
+        let mut shown = self.atlas.operations.get(op_id).cloned();
+        // The receipt of a message is older than its acknowledgement.
+        if let Some(op) = shown.as_mut().filter(|op| op.method == "mail.send")
+            && let Some(JsonValue::Object(receipt)) = &mut op.receipt
         {
-            return None;
+            let id = receipt.get("message_id").and_then(JsonValue::as_str);
+            let mail = id.and_then(|id| self.atlas.mail.get(id));
+            let acked = mail.is_some_and(|mail| mail.acked);
+            receipt.insert("acked".into(), JsonValue::Bool(acked));
         }
-        let canonical = JsonValue::obj(vec![
+        shown.or_else(|| {
+            let mut logs = self.logs().into_iter();
+            let (request, seq) = logs.find_map(|log| log.begun(op_id))?;
+            let who = &request.principal;
+            Some(OpProjection::begun(op_id, who, request.method, seq))
+        })
+    }
+
+    /// What the three logs record from now on belongs to this request.
+    fn mark(&mut self, request: Option<&Request>) {
+        let (vault, identity) = (self.vault.witness_mut(), self.identity.witness_mut());
+        for log in [&mut self.witness, vault, identity] {
+            log.serve(request.cloned());
+        }
+    }
+
+    /// Most changes have records that do not say what the caller was told. Without
+    /// that, nobody could answer a repetition (`fos-3uuir`).
+    fn keep_receipt(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        method: &str,
+        reply: &JsonValue,
+    ) -> Result<(), PlaneError> {
+        let done = reply.get("ok") == Some(&JsonValue::Bool(true));
+        let Some(receipt) = reply.get("data").filter(|_| done) else {
+            return Ok(());
+        };
+        if self.operation(op_id).is_some_and(|op| op.receipt.is_some()) {
+            return Ok(());
+        }
+        let done = JsonValue::obj(vec![
+            ("event", JsonValue::str_val(REQUEST_DONE)),
             ("method", JsonValue::str_val(method)),
-            ("args", args.clone()),
-        ])
-        .to_canonical_string();
-        Some(blake3_hex(canonical.as_bytes()))
+            ("receipt", receipt.clone()),
+        ]);
+        let kind = WitnessKind::SessionEvent;
+        self.record_and_apply(op_id, principal, kind, done)?;
+        Ok(())
     }
 
     fn record_and_apply(
@@ -738,19 +822,59 @@ impl HostedState {
         op_id: &str,
         principal: &str,
         kind: WitnessKind,
-        mut payload: JsonValue,
+        payload: JsonValue,
     ) -> Result<u64, PlaneError> {
         self.record_cuts()?;
-        if matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
-            && let Some((cur_op, digest)) = &self.pending_request_digest
-            && cur_op == op_id
-            && let JsonValue::Object(map) = &mut payload
-            && !map.contains_key("request_digest")
-        {
-            map.insert("request_digest".into(), JsonValue::str_val(digest));
-        }
         self.witness.append(op_id, principal, kind, payload)?;
         self.show_recorded()
+    }
+
+    /// The bytes are in the depot and no name leads to them yet. Record which name
+    /// is about to, or give the bytes up (`FOS-INV-16`).
+    fn begin_publication(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        method: &str,
+        domain: &str,
+        root_name: &str,
+        pub_id: &str,
+    ) -> Result<(), PlaneError> {
+        let intent = JsonValue::obj(vec![
+            ("method", JsonValue::str_val(method)),
+            ("domain", JsonValue::str_val(domain)),
+            ("root_name", JsonValue::str_val(root_name)),
+        ]);
+        let begun = self.record_and_apply(op_id, principal, WitnessKind::OpIntent, intent);
+        if begun.is_err() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the reply gives the first failure, and an open publication only keeps its objects"
+            )]
+            let _ = self.depot.cancel_publish(pub_id);
+        }
+        begun.map(|_| ())
+    }
+
+    /// Record the new root, and the receipt that answers a repetition.
+    fn end_publication(
+        &mut self,
+        op_id: &str,
+        principal: &str,
+        method: &str,
+        published: Vec<(&str, JsonValue)>,
+        mut receipt: Vec<(&str, JsonValue)>,
+    ) -> Result<JsonValue, PlaneError> {
+        let published = JsonValue::obj(published);
+        let seq = self.record_and_apply(op_id, principal, WitnessKind::DepotPublish, published)?;
+        receipt.push(("witness_seq", JsonValue::Int(seq as i64)));
+        let receipt = JsonValue::obj(receipt);
+        let end = JsonValue::obj(vec![
+            ("method", JsonValue::str_val(method)),
+            ("receipt", receipt.clone()),
+        ]);
+        self.record_and_apply(op_id, principal, WitnessKind::OpCommit, end)?;
+        Ok(receipt)
     }
 
     /// Take in what was just recorded.
@@ -838,6 +962,32 @@ impl HostedState {
         (code, failure.message, failure.details)
     }
 
+    /// The arguments as this method defines them, or a refusal.
+    fn arguments(&self, method: Method, given: &JsonValue) -> Result<JsonValue, WorkflowError> {
+        let refused = |code, why: String| WorkflowError::new(code, why, JsonValue::Null);
+        let mut given = given.clone();
+        if let JsonValue::Object(given) = &mut given {
+            // Any method may come with this claim. It is judged by now.
+            given.remove("claim_posture");
+        }
+        let args = method.contract().arguments(&given);
+        let mut args = args.map_err(|why| refused("INVALID_ARGUMENT", why))?;
+        if let JsonValue::Object(args) = &mut args
+            && let Some(named) = args.remove("workspace")
+        {
+            let Some(bound) = &self.workspace_root else {
+                let why = "hosted server has no bound workspace_root";
+                return Err(refused("WORKSPACE_NOT_BOUND", why.into()));
+            };
+            let named = named.as_str().unwrap_or_default();
+            if named != "bound" && Path::new(named) != bound.as_path() {
+                let why = "this plane serves another workspace. `bound` names the one it serves";
+                return Err(refused("WORKSPACE_MISMATCH", why.into()));
+            }
+        }
+        Ok(args)
+    }
+
     fn validate_posture_claim(args: &JsonValue) -> Result<(), PlaneError> {
         if let Some(claim) = args.get("claim_posture").and_then(JsonValue::as_str)
             && claim != "COOPERATIVE_GATE"
@@ -850,36 +1000,29 @@ impl HostedState {
         Ok(())
     }
 
-    /// One request at a time for the whole profile, also against one-shot
-    /// commands in other processes (`fos-zckc7.10`).
+    /// One request at a time for the whole profile, also against writers in
+    /// other processes (`fos-zckc7.10`).
     #[allow(clippy::too_many_arguments)]
     fn dispatch_method(
         &mut self,
         surface: &str,
         request_id: &str,
-        principal: &str,
+        caller: &Caller,
         participating: bool,
         op_id: &str,
         method: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
         let posture = MediationPosture::from_participating(participating);
+        let refuse = |code: &'static str, why: &str| {
+            let refusal = WorkflowError::new(code, why, JsonValue::Null);
+            Self::refusal(request_id, posture, surface, &refusal)
+        };
         let frame = [("principal", principal), ("op_id", op_id)];
-        let frame = frame.into_iter().find(|(_, name)| !reply::is_name(name));
-        if let Some(key) = frame.map(|(key, _)| key).or(reply::misnamed(args)) {
-            let key = Some(key).filter(|key| reply::is_name(key));
-            let why = format!(
-                "{} is a name: at most 256 visible ASCII characters and no spaces",
-                key.map_or("an argument".into(), |key| format!("`{key}`"))
-            );
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                &why,
-                JsonValue::Null,
-            ));
+        if let Some((key, _)) = frame.into_iter().find(|(_, name)| !reply::is_name(name)) {
+            let why = "is a name: at most 256 visible ASCII characters and no spaces";
+            return refuse("INVALID_ARGUMENT", &format!("`{key}` {why}"));
         }
         if let Err(PlaneError::UnsupportedPostureClaim(msg)) = Self::validate_posture_claim(args) {
             return DispatchOutcome::Reply(Self::err_envelope(
@@ -891,60 +1034,50 @@ impl HostedState {
                 JsonValue::obj(vec![("kernel_fencing", JsonValue::Bool(false))]),
             ));
         }
-
-        // Refuse `dry_run: true` before acquiring locks, refreshing stores, or touching
-        // any log/workspace state unless the method genuinely previews (`fos-1hy83`).
+        let Some(method) = Method::named(method) else {
+            let asked = Some(method).filter(|name| reply::is_name(name));
+            let asked = asked.map_or("this method".into(), |name| format!("`{name}`"));
+            return refuse(
+                "UNKNOWN_METHOD",
+                &format!("no interface here defines {asked}"),
+            );
+        };
+        // An edit has a preview, and so has a change that a person approves. Any other
+        // method would ignore the field and make the change (`fos-1hy83`).
+        let contract = method.contract();
+        let previews =
+            method == Method::WorkspaceEdit || (contract.dry_run && contract.authority.asks());
         match args.get("dry_run") {
-            None | Some(JsonValue::Bool(false)) => {}
-            Some(JsonValue::Bool(true)) => {
-                if Self::is_served_method(method) && !Self::supports_dry_run(method) {
-                    let mut reply = Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "DRY_RUN_UNSUPPORTED",
-                        &format!("method `{method}` does not support dry_run preview"),
-                        JsonValue::obj(vec![
-                            ("method", JsonValue::str_val(method)),
-                            ("dry_run_supported", JsonValue::Bool(false)),
-                        ]),
-                    );
-                    self.sign_off(&mut reply, principal, op_id, method);
-                    return DispatchOutcome::Reply(reply);
-                }
+            Some(JsonValue::Bool(true)) if !previews => {
+                let name = contract.name;
+                let why =
+                    "has no preview here, so nothing was done. Send it without `dry_run` to do it";
+                return refuse("DRY_RUN_UNSUPPORTED", &format!("`{name}` {why}"));
             }
-            Some(_) => {
-                let mut reply = Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    "`dry_run` must be a boolean",
-                    JsonValue::Null,
-                );
-                self.sign_off(&mut reply, principal, op_id, method);
-                return DispatchOutcome::Reply(reply);
-            }
+            None | Some(JsonValue::Bool(_)) => {}
+            Some(_) => return refuse("INVALID_ARGUMENT", "`dry_run` is `true` or `false`"),
         }
+        let args = match self.arguments(method, args) {
+            Ok(args) => args,
+            Err(refusal) => return Self::refusal(request_id, posture, surface, &refusal),
+        };
+        let args = &args;
 
         let ready = lock_stores(&self.jail).and_then(|lock| self.refresh().map(|()| lock));
         match ready {
             Ok(lock) => {
                 let before = self.witness.head_seq();
                 let lost = self.lost_refusals();
-                self.pending_request_digest =
-                    Self::request_digest_for(method, args).map(|d| (op_id.to_string(), d));
                 let mut outcome = self.dispatch_locked(
                     &lock,
                     surface,
                     request_id,
-                    principal,
+                    caller,
                     participating,
                     op_id,
                     method,
                     args,
                 );
-                self.pending_request_digest = None;
                 if let DispatchOutcome::Reply(reply) = &mut outcome {
                     let refused = reply.get("ok") != Some(&JsonValue::Bool(true));
                     let open = self.unfinished_since(before).filter(|_| refused);
@@ -957,7 +1090,7 @@ impl HostedState {
                         reply::unrecorded(reply);
                     }
                     let op_id = open.unwrap_or(op_id);
-                    self.sign_off(reply, principal, op_id, method);
+                    self.sign_off(reply, principal, op_id, method.contract().name);
                 }
                 outcome
             }
@@ -981,12 +1114,13 @@ impl HostedState {
         lock: &WorkspaceLock,
         surface: &str,
         request_id: &str,
-        principal: &str,
+        caller: &Caller,
         participating: bool,
         op_id: &str,
-        method: &str,
+        method: Method,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
         let posture = MediationPosture::from_participating(participating);
         if is_server_operation(op_id) {
             return DispatchOutcome::Reply(Self::err_envelope(
@@ -999,26 +1133,39 @@ impl HostedState {
             ));
         }
 
+        let name = method.contract().name;
+        let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
+        if dry_run && method != Method::WorkspaceEdit {
+            return match self.effect_of(method, principal, args) {
+                Ok(effect) => DispatchOutcome::Reply(Self::ok_envelope(
+                    request_id,
+                    posture,
+                    surface,
+                    JsonValue::obj(vec![
+                        ("dry_run", JsonValue::Bool(true)),
+                        ("effect", effect.to_json()),
+                        (
+                            "needs_approval",
+                            JsonValue::Bool(self.needs_approval(method, principal, args)),
+                        ),
+                    ]),
+                )),
+                Err(e) => Self::refusal(request_id, posture, surface, &e),
+            };
+        }
+
         // Guard against blindly repeating or conflicting an operation that already has
-        // an existing Witness intent/commit record (`FOS-INV-16`, `fos-zckc7.18`).
-        let incoming_digest = Self::request_digest_for(method, args);
-        if matches!(
-            method,
-            "session.register"
-                | "depot.publish"
-                | "lease.acquire"
-                | "mail.send"
-                | "oci.import"
-                | "oci.materialize"
-                | "service.start"
-                | "service.stop"
-                | "service.fault"
-                | "service.restart"
-                | "approval.challenge"
-                | "approval.vote"
-        ) && let Some(existing) = self.atlas.operations.get(op_id).cloned()
+        // an existing Witness intent/commit record (`FOS-INV-16`).
+        let request = method.contract().repeats().then(|| Request {
+            op_id: op_id.to_owned(),
+            principal: principal.to_owned(),
+            method: name.to_owned(),
+            digest: request_digest(method.contract(), args),
+        });
+        if let Some(request) = &request
+            && let Some(existing) = self.operation(op_id)
         {
-            if existing.principal != principal || existing.method != method {
+            if existing.principal != principal || existing.method != name {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
@@ -1031,25 +1178,26 @@ impl HostedState {
                     ]),
                 ));
             }
-            if let (Some(saved), Some(incoming)) = (
-                existing.request_digest.as_deref(),
-                incoming_digest.as_deref(),
-            ) && saved != incoming
-            {
+            let mut logs = self.logs().into_iter();
+            let first = logs.find_map(|log| log.request_of(op_id));
+            let compared = first.is_some();
+            if first.is_some_and(|digest| digest != request.digest) {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id,
                     posture,
                     surface,
                     "IDEMPOTENCY_CONFLICT",
-                    "op_id already bound to different request arguments",
+                    "op_id already names a request with other arguments. Nothing was done for this one",
                     JsonValue::obj(vec![
                         ("op_id", JsonValue::str_val(op_id)),
                         ("effect_repeated", JsonValue::Bool(false)),
                     ]),
                 ));
             }
-            match existing.state {
-                OpLifecycle::IntentOnly => {
+            let done = existing.state == OpLifecycle::Committed;
+            match existing.receipt.filter(|_| done) {
+                // What the caller was told is not known, even if the change is.
+                None => {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -1058,14 +1206,13 @@ impl HostedState {
                         "operation already has a durable Witness intent; reconcile by op_id before retrying",
                         JsonValue::obj(vec![
                             ("op_id", JsonValue::str_val(op_id)),
+                            ("status", JsonValue::str_val(existing.state.as_str())),
                             ("intent_seq", JsonValue::Int(existing.intent_seq as i64)),
                             ("effect_repeated", JsonValue::Bool(false)),
                         ]),
                     ));
                 }
-                OpLifecycle::Committed => {
-                    let compared = existing.request_digest.is_some() && incoming_digest.is_some();
-                    let receipt = existing.receipt.unwrap_or(JsonValue::Null);
+                Some(receipt) => {
                     let mut out = match &receipt {
                         JsonValue::Object(m) => m.clone(),
                         _ => BTreeMap::new(),
@@ -1073,21 +1220,19 @@ impl HostedState {
                     out.insert("op_id".into(), JsonValue::str_val(op_id));
                     out.insert("replayed".into(), JsonValue::Bool(true));
                     out.insert("effect_repeated".into(), JsonValue::Bool(false));
-                    out.insert("arguments_compared".into(), JsonValue::Bool(compared));
+                    // A log from before `fos-zckc7.18` does not say what was asked.
+                    out.insert("request_compared".into(), JsonValue::Bool(compared));
                     out.insert(
                         "execution_count".into(),
                         JsonValue::Int(existing.execution_count as i64),
                     );
                     out.insert("receipt".into(), receipt);
-                    let mut reply =
-                        Self::ok_envelope(request_id, posture, surface, JsonValue::Object(out));
-                    if !compared
-                        && let JsonValue::Object(env) = &mut reply
-                        && let Some(JsonValue::Array(warns)) = env.get_mut("warnings")
-                    {
-                        warns.push(JsonValue::str_val(
-                            "earlier operation record has no request digest; arguments were not compared",
-                        ));
+                    let out = JsonValue::Object(out);
+                    let mut reply = Self::ok_envelope(request_id, posture, surface, out);
+                    if !compared {
+                        let what = "The log does not say what this operation was asked for, so \
+                                    its arguments were not compared with yours";
+                        reply::warn(&mut reply, "REQUEST_NOT_COMPARED", what);
                     }
                     return DispatchOutcome::Reply(reply);
                 }
@@ -1095,8 +1240,8 @@ impl HostedState {
         }
         if matches!(
             method,
-            "config.commit" | "config.rollback" | "config.trial.eval"
-        ) && self.atlas.operations.contains_key(op_id)
+            Method::ConfigTrialEval | Method::SessionEnd | Method::SessionRegister
+        ) && self.operation(op_id).is_some()
         {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
@@ -1111,42 +1256,66 @@ impl HostedState {
             ));
         }
 
+        let spent = match self.authorize(op_id, caller, method, args) {
+            Ok(spent) => spent,
+            Err(e) => return Self::refusal(request_id, posture, surface, &e),
+        };
+        let approved = spent.as_ref().map(|spent| spent.effect.clone());
+        self.mark(request.as_ref());
+        let ends = self.log_ends();
+        let mut outcome = self.serve(
+            lock,
+            surface,
+            request_id,
+            caller,
+            participating,
+            op_id,
+            method,
+            args,
+            approved.as_ref(),
+        );
+        // A request that changed nothing has no record, and can be made again.
+        if request.is_some()
+            && self.log_ends() != ends
+            && let DispatchOutcome::Reply(reply) = &mut outcome
+            && let Err(e) = self.keep_receipt(op_id, principal, name, reply)
+        {
+            let what = format!(
+                "This was done, but the log did not take the receipt for it. If you send it again, it is refused as unresolved: {e}"
+            );
+            reply::warn(reply, "RECEIPT_NOT_RECORDED", &what);
+        }
+        self.mark(None);
+        if let (Some(spent), DispatchOutcome::Reply(reply)) = (spent, &mut outcome) {
+            self.settle_approval(op_id, principal, method, &spent, reply);
+        }
+        outcome
+    }
+
+    /// Do what this call asks for. `authorize` has let it through.
+    #[allow(clippy::too_many_arguments)]
+    fn serve(
+        &mut self,
+        lock: &WorkspaceLock,
+        surface: &str,
+        request_id: &str,
+        caller: &Caller,
+        participating: bool,
+        op_id: &str,
+        method: Method,
+        args: &JsonValue,
+        approved: Option<&Effect>,
+    ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
+        let posture = MediationPosture::from_participating(participating);
         match method {
-            "session.register" => {
-                let alias = args
-                    .get("alias")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or(principal)
-                    .to_string();
-                let session_id = format!("sess_{}", self.next_session_seq);
-                let zone_id = format!("hosted_zone_{}", self.next_session_seq);
-                self.next_session_seq = self.next_session_seq.saturating_add(1);
-                let payload = JsonValue::obj(vec![
-                    ("session_id", JsonValue::str_val(&session_id)),
-                    ("alias", JsonValue::str_val(&alias)),
-                    ("zone_id", JsonValue::str_val(&zone_id)),
-                    ("posture", JsonValue::str_val(posture.as_str())),
-                ]);
-                match self.record_and_apply(op_id, principal, WitnessKind::SessionRegister, payload)
-                {
-                    Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        JsonValue::obj(vec![
-                            ("session_id", JsonValue::str_val(&session_id)),
-                            ("principal", JsonValue::str_val(principal)),
-                            ("alias", JsonValue::str_val(&alias)),
-                            ("zone_id", JsonValue::str_val(&zone_id)),
-                            ("witness_seq", JsonValue::Int(seq as i64)),
-                        ]),
-                    )),
-                    Err(e) => {
-                        DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e))
-                    }
-                }
+            Method::SessionRegister => {
+                self.handle_session_register(request_id, posture, surface, op_id, caller, args)
             }
-            "depot.publish" => {
+            Method::SessionEnd => {
+                self.handle_session_end(request_id, posture, surface, op_id, caller, args)
+            }
+            Method::DepotPublish => {
                 let domain = args
                     .get("domain")
                     .and_then(JsonValue::as_str)
@@ -1159,6 +1328,16 @@ impl HostedState {
                     .get("content")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("frankenos-hosted-artifact");
+                if let Some(why) = root_name_fault(root_name) {
+                    return DispatchOutcome::Reply(Self::err_envelope(
+                        request_id,
+                        posture,
+                        surface,
+                        "INVALID_ARGUMENT",
+                        why,
+                        JsonValue::Null,
+                    ));
+                }
                 if let Err(e) = self.prepare_depot_change() {
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
@@ -1185,6 +1364,14 @@ impl HostedState {
                         ));
                     }
                 };
+                let name = method.contract().name;
+                if let Err(e) =
+                    self.begin_publication(op_id, principal, name, domain, root_name, &put.pub_id)
+                {
+                    return DispatchOutcome::Reply(Self::record_error(
+                        request_id, posture, surface, &e,
+                    ));
+                }
                 let root = match self.depot.publish_root(
                     root_name,
                     &put.pub_id,
@@ -1209,31 +1396,22 @@ impl HostedState {
                         ));
                     }
                 };
-                let payload = JsonValue::obj(vec![
+                let published = vec![
                     ("domain", JsonValue::str_val(&root.domain)),
                     ("root_name", JsonValue::str_val(&root.root_name)),
                     ("digest", JsonValue::str_val(&root.digest)),
                     ("generation", JsonValue::Int(root.generation as i64)),
-                ]);
-                match self.record_and_apply(op_id, principal, WitnessKind::DepotPublish, payload) {
-                    Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        JsonValue::obj(vec![
-                            ("domain", JsonValue::str_val(&root.domain)),
-                            ("root_name", JsonValue::str_val(&root.root_name)),
-                            ("digest", JsonValue::str_val(&root.digest)),
-                            ("generation", JsonValue::Int(root.generation as i64)),
-                            ("witness_seq", JsonValue::Int(seq as i64)),
-                        ]),
+                ];
+                match self.end_publication(op_id, principal, name, published.clone(), published) {
+                    Ok(receipt) => DispatchOutcome::Reply(Self::ok_envelope(
+                        request_id, posture, surface, receipt,
                     )),
                     Err(e) => {
                         DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e))
                     }
                 }
             }
-            "lease.acquire" => {
+            Method::LeaseAcquire => {
                 let path = args.get("path").and_then(JsonValue::as_str);
                 let path = match path.ok_or("missing lease path").and_then(workspace_path) {
                     Ok(path) => path,
@@ -1380,7 +1558,7 @@ impl HostedState {
                 }
                 DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
             }
-            "mail.send" => {
+            Method::MailSend => {
                 let recipient = match args.get("recipient").and_then(JsonValue::as_str) {
                     Some(r) if !r.is_empty() => r.to_string(),
                     _ => {
@@ -1576,13 +1754,13 @@ impl HostedState {
                     ]),
                 ))
             }
-            "atlas.query" => DispatchOutcome::Reply(Self::ok_envelope(
+            Method::AtlasQuery => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
                 reply::mark_texts(self.atlas.to_query_json(), "hosted-plane"),
             )),
-            "atlas.rebuild" => {
+            Method::AtlasRebuild => {
                 if let Err(e) = HostedAtlas::reset_view_file(&self.jail, ATLAS_FILE) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -1627,36 +1805,9 @@ impl HostedState {
                     )),
                 }
             }
-            "session.replay" => {
-                let target_principal = args
-                    .get("principal")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or(principal);
-                let cleared = match Self::parse_opt_bool(args, "cleared") {
-                    Ok(opt) => opt.unwrap_or(false),
-                    Err(msg) => {
-                        return DispatchOutcome::Reply(Self::err_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            "INVALID_ARGUMENT",
-                            &msg,
-                            JsonValue::Null,
-                        ));
-                    }
-                };
-                // Audit clearance can NEVER be self-asserted via wire arguments.
-                if cleared {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "PERMISSION_DENIED",
-                        "audit clearance cannot be self-asserted on the wire",
-                        JsonValue::obj(vec![("projection", JsonValue::str_val("Withheld"))]),
-                    ));
-                }
-                if target_principal != principal {
+            Method::SessionReplay => {
+                let asked = args.get("name").and_then(JsonValue::as_str);
+                if asked.is_some_and(|name| name != principal) {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
                         posture,
@@ -1670,7 +1821,7 @@ impl HostedState {
                     .witness
                     .records()
                     .iter()
-                    .filter(|r| r.principal == target_principal)
+                    .filter(|r| r.principal == principal)
                     .map(|r| {
                         let protected_payload = JsonValue::obj(vec![
                             ("state", JsonValue::str_val("Withheld")),
@@ -1690,14 +1841,14 @@ impl HostedState {
                     posture,
                     surface,
                     JsonValue::obj(vec![
-                        ("principal", JsonValue::str_val(target_principal)),
+                        ("principal", JsonValue::str_val(principal)),
                         ("event_count", JsonValue::Int(events.len() as i64)),
                         ("events", JsonValue::Array(events)),
                         ("redacted", JsonValue::Bool(true)),
                     ]),
                 ))
             }
-            "op.reconcile" => {
+            Method::OpReconcile => {
                 let target_op = match args.get("op_id").and_then(JsonValue::as_str) {
                     Some(id) if !id.is_empty() => id,
                     _ => {
@@ -1730,15 +1881,9 @@ impl HostedState {
                                 });
                             let now = self.faults.lease_clock_ms.unwrap_or_else(now_ms);
                             let lease_ok = target_path.is_some_and(|path| {
-                                if let Some(proj) = self.workspace.as_ref()
-                                    && proj.matches_prefix(self.witness.records())
-                                {
+                                self.workspace_now().is_ok_and(|proj| {
                                     proj.active_leases.is_holder(principal, path, now)
-                                } else {
-                                    WorkspaceProjection::replay(self.witness.records()).is_ok_and(
-                                        |proj| proj.active_leases.is_holder(principal, path, now),
-                                    )
-                                }
+                                })
                             });
                             if !lease_ok {
                                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -1814,159 +1959,171 @@ impl HostedState {
                     )),
                 }
             }
-            "oci.import" => {
+            Method::OciImport => {
                 self.handle_oci_import(request_id, posture, surface, op_id, principal, args)
             }
-            "oci.list" => self.handle_oci_list(request_id, posture, surface, args),
-            "oci.materialize" => {
+            Method::OciList => self.handle_oci_list(request_id, posture, surface, args),
+            Method::OciMaterialize => {
                 self.handle_oci_materialize(request_id, posture, surface, op_id, principal, args)
             }
-            "service.list" => self.handle_service_list(request_id, posture, surface),
-            "service.status" => self.handle_service_status(request_id, posture, surface, args),
-            "service.token" => self.handle_service_token(request_id, posture, surface, args),
-            "service.start" => {
+            Method::ServiceList => self.handle_service_list(request_id, posture, surface),
+            Method::ServiceStatus => self.handle_service_status(request_id, posture, surface, args),
+            Method::ServiceToken => self.handle_service_token(request_id, posture, surface, args),
+            Method::ServiceStart => {
                 self.handle_service_start(request_id, posture, surface, op_id, principal, args)
             }
-            "service.stop" | "service.fault" => self.handle_service_retire(
+            Method::ServiceStop | Method::ServiceFault => self.handle_service_retire(
                 request_id,
                 posture,
                 surface,
                 op_id,
                 principal,
-                method == "service.fault",
+                method == Method::ServiceFault,
                 args,
             ),
-            "service.restart" => {
+            Method::ServiceRestart => {
                 self.handle_service_restart(request_id, posture, surface, op_id, principal, args)
             }
-            "service.ping" => self.handle_service_ping(request_id, posture, surface, args),
-            "service.check-auth" => {
+            Method::ServicePing => self.handle_service_ping(request_id, posture, surface, args),
+            Method::ServiceCheckAuth => {
                 self.handle_service_check_auth(request_id, posture, surface, args)
             }
-            "approval.challenge" => {
+            Method::ApprovalChallenge => {
                 self.handle_approval_challenge(request_id, posture, surface, op_id, principal, args)
             }
-            "approval.vote" => {
-                self.handle_approval_vote(request_id, posture, surface, op_id, principal, args)
+            Method::ApprovalVote => {
+                self.handle_approval_vote(request_id, posture, surface, op_id, caller, args)
             }
-            "approval.status" => self.handle_approval_status(request_id, posture, surface, args),
-            "secret.unlock" => {
+            Method::ApprovalStatus => {
+                self.handle_approval_status(request_id, posture, surface, caller, args)
+            }
+            Method::SecretUnlock => {
                 self.handle_secret_unlock(request_id, posture, surface, principal, args)
             }
-            "secret.add" => self.handle_secret_add(request_id, posture, surface, principal, args),
-            "secret.list" => self.handle_secret_list(request_id, posture, surface, principal, args),
-            "secret.issue-ref" => {
+            Method::SecretAdd => {
+                self.handle_secret_add(request_id, posture, surface, principal, args)
+            }
+            Method::SecretList => self.handle_secret_list(request_id, posture, surface, principal),
+            Method::SecretIssueRef => {
                 self.handle_secret_issue_ref(request_id, posture, surface, principal, args)
             }
-            "secret.sign" => self.handle_secret_sign(request_id, posture, surface, principal, args),
-            "secret.rotate" => {
+            Method::SecretSign => {
+                self.handle_secret_sign(request_id, posture, surface, caller, args)
+            }
+            Method::SecretRotate => {
                 self.handle_secret_rotate(request_id, posture, surface, principal, args)
             }
-            "secret.revoke" => {
+            Method::SecretRevoke => {
                 self.handle_secret_revoke(request_id, posture, surface, principal, args)
             }
-            "secret.export-raw" => {
+            Method::SecretExportRaw => {
                 self.handle_secret_export_raw(request_id, posture, surface, principal, args)
             }
-            "plane.doctor" => self.handle_plane_doctor(request_id, posture, surface),
-            "plane.confinement" => {
-                self.handle_plane_confinement(request_id, posture, surface, args)
-            }
-            "config.get" => self.handle_config_get(request_id, posture, surface, args),
-            "config.commit" => {
+            Method::PlaneDoctor => self.handle_plane_doctor(request_id, posture, surface),
+            Method::PlaneConfinement => self.handle_plane_confinement(request_id, posture, surface),
+            Method::ConfigGet => self.handle_config_get(request_id, posture, surface, args),
+            Method::ConfigCommit => {
                 self.handle_config_commit(request_id, posture, surface, op_id, principal, args)
             }
-            "config.rollback" => {
+            Method::ConfigRollback => {
                 self.handle_config_rollback(request_id, posture, surface, op_id, principal, args)
             }
-            "config.trial.start" => {
+            Method::ConfigTrialStart => {
                 self.handle_config_trial_start(request_id, posture, surface, principal, args)
             }
-            "config.trial.eval" => {
+            Method::ConfigTrialEval => {
                 self.handle_config_trial_eval(request_id, posture, surface, op_id, principal, args)
             }
-            "config.views" => {
+            Method::ConfigViews => {
                 self.handle_config_views(request_id, posture, surface, op_id, principal, args)
             }
-            "config.import-view" => {
+            Method::ConfigImportView => {
                 self.handle_config_import_view(request_id, posture, surface, args)
             }
-            "audit.record" => {
+            Method::AuditRecord => {
                 self.handle_audit_record(request_id, posture, surface, op_id, principal, args)
             }
-            "audit.checkpoint" => self.handle_audit_checkpoint(request_id, posture, surface),
-            "audit.cert.use" => self.handle_audit_cert_use(request_id, posture, surface, args),
-            "audit.cert.non-use" => {
+            Method::AuditCheckpoint => self.handle_audit_checkpoint(request_id, posture, surface),
+            Method::AuditCertUse => self.handle_audit_cert_use(request_id, posture, surface, args),
+            Method::AuditCertNonUse => {
                 self.handle_audit_cert_non_use(request_id, posture, surface, args)
             }
-            "crash.list" => self.handle_crash_list(request_id, posture, surface),
-            "crash.view" => self.handle_crash_view(request_id, posture, surface, principal, args),
-            "crash.seal-core" => self.handle_crash_seal_core(request_id, posture, surface, args),
-            "crash.harvest" => self.handle_crash_harvest(request_id, posture, surface, args),
-            "crash.unlock-vault" => {
-                self.handle_crash_unlock_vault(request_id, posture, surface, args)
+            Method::CrashList => self.handle_crash_list(request_id, posture, surface),
+            Method::CrashView => {
+                self.handle_crash_view(request_id, posture, surface, principal, args)
             }
-            "crash.open-harvest" => {
+            Method::CrashSealCore => {
+                self.handle_crash_seal_core(request_id, posture, surface, args)
+            }
+            Method::CrashHarvest => self.handle_crash_harvest(request_id, posture, surface, args),
+            Method::CrashUnlockVault => {
+                self.handle_crash_unlock_vault(request_id, posture, surface, op_id, principal, args)
+            }
+            Method::CrashOpenHarvest => {
                 self.handle_crash_open_harvest(request_id, posture, surface, args)
             }
-            "graph.add-node" => self.handle_graph_add_node(request_id, posture, surface, args),
-            "graph.add-edge" => self.handle_graph_add_edge(request_id, posture, surface, args),
-            "graph.query" => self.handle_graph_query(request_id, posture, surface, args),
-            "identity.enroll" => self.handle_identity_enroll(request_id, posture, surface, args),
-            "identity.password-login" => {
+            Method::GraphAddNode => self.handle_graph_add_node(request_id, posture, surface, args),
+            Method::GraphAddEdge => self.handle_graph_add_edge(request_id, posture, surface, args),
+            Method::GraphQuery => self.handle_graph_query(request_id, posture, surface, args),
+            Method::IdentityEnroll => {
+                self.handle_identity_enroll(request_id, posture, surface, args)
+            }
+            Method::IdentityPasswordLogin => {
                 self.handle_identity_password_login(request_id, posture, surface, args)
             }
-            "identity.grant-approval" => {
-                self.handle_identity_grant_approval(request_id, posture, surface, args)
+            Method::IdentityMayApprove => {
+                self.handle_identity_may_approve(request_id, posture, surface, args)
             }
-            "identity.delegate" => {
+            Method::IdentityDelegate => {
                 self.handle_identity_delegate(request_id, posture, surface, args)
             }
-            "identity.revoke" => {
+            Method::IdentityRevoke => {
                 self.handle_identity_revoke(request_id, posture, surface, principal, args)
             }
-            "identity.auth" => self.handle_identity_auth(request_id, posture, surface, args),
-            "identity.bind-agent" => {
+            Method::IdentityAuth => self.handle_identity_auth(request_id, posture, surface, args),
+            Method::IdentityBindAgent => {
                 self.handle_identity_bind_agent(request_id, posture, surface, args)
             }
-            "anchor.as-of" => self.handle_anchor_as_of(request_id, posture, surface, args),
-            "anchor.capture" => {
+            Method::AnchorAsOf => self.handle_anchor_as_of(request_id, posture, surface, args),
+            Method::AnchorCapture => {
                 self.handle_anchor_capture(request_id, posture, surface, op_id, principal, args)
             }
-            "anchor.verify" => self.handle_anchor_verify(request_id, posture, surface, args),
-            "anchor.export-verify" => {
+            Method::AnchorVerify => self.handle_anchor_verify(request_id, posture, surface, args),
+            Method::AnchorExportVerify => {
                 self.handle_anchor_export_verify(request_id, posture, surface, args)
             }
-            "exposure.status" => self.handle_exposure_status(request_id, posture, surface),
-            "exposure.reserve" => {
+            Method::ExposureStatus => self.handle_exposure_status(request_id, posture, surface),
+            Method::ExposureReserve => {
                 self.handle_exposure_reserve(request_id, posture, surface, op_id, principal, args)
             }
-            "exposure.cancel" => {
+            Method::ExposureCancel => {
                 self.handle_exposure_cancel(request_id, posture, surface, op_id, principal, args)
             }
-            "exposure.reconcile" => {
+            Method::ExposureReconcile => {
                 self.handle_exposure_reconcile(request_id, posture, surface, op_id, principal, args)
             }
-            "capsule.assemble" => self.handle_capsule_assemble(request_id, posture, surface, args),
-            "workspace.situation"
-            | "workspace.atlas"
-            | "workspace.budget.carve"
-            | "workspace.lease.acquire"
-            | "workspace.lease.renew"
-            | "workspace.lease.release"
-            | "workspace.lease.list"
-            | "workspace.edit"
-            | "workspace.edit.status"
-            | "workspace.epoch.advance"
-            | "workspace.idem.compact"
-            | "workspace.undo"
-            | "workspace.swarm.run"
-            | "workspace.swarm.status"
-            | "workspace.fork"
-            | "workspace.fork.edit"
-            | "workspace.compare"
-            | "workspace.promote"
-            | "workspace.discard" => {
+            Method::CapsuleAssemble => {
+                self.handle_capsule_assemble(request_id, posture, surface, args)
+            }
+            Method::WorkspaceSituation
+            | Method::WorkspaceAtlas
+            | Method::WorkspaceBudgetCarve
+            | Method::WorkspaceLeaseAcquire
+            | Method::WorkspaceLeaseRenew
+            | Method::WorkspaceLeaseRelease
+            | Method::WorkspaceLeaseList
+            | Method::WorkspaceEdit
+            | Method::WorkspaceEditStatus
+            | Method::WorkspaceEpochAdvance
+            | Method::WorkspaceIdemCompact
+            | Method::WorkspaceUndo
+            | Method::WorkspaceSwarmRun
+            | Method::WorkspaceSwarmStatus
+            | Method::WorkspaceFork
+            | Method::WorkspaceForkEdit
+            | Method::WorkspaceCompare
+            | Method::WorkspacePromote
+            | Method::WorkspaceDiscard => {
                 let Some(ws_root) = self.workspace_root.clone() else {
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id,
@@ -1995,15 +2152,15 @@ impl HostedState {
                     now_ms: self.faults.lease_clock_ms,
                 };
                 let res: Result<JsonValue, WorkflowError> = match method {
-                    "workspace.situation" => workspace_situation(profile, &ws_root),
-                    "workspace.atlas" => {
+                    Method::WorkspaceSituation => workspace_situation(profile, &ws_root),
+                    Method::WorkspaceAtlas => {
                         let kind = args.get("kind").and_then(JsonValue::as_str);
                         let agent = args.get("agent").and_then(JsonValue::as_str);
                         let path = args.get("path").and_then(JsonValue::as_str);
                         match Self::parse_opt_bool(args, "reset_view") {
                             Ok(opt) => query_workspace_records(
                                 profile,
-                                Some(principal),
+                                principal,
                                 kind,
                                 agent,
                                 path,
@@ -2014,7 +2171,7 @@ impl HostedState {
                             }
                         }
                     }
-                    "workspace.budget.carve" => {
+                    Method::WorkspaceBudgetCarve => {
                         let agent = args
                             .get("agent")
                             .and_then(JsonValue::as_str)
@@ -2042,14 +2199,14 @@ impl HostedState {
                             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
                         }
                     }
-                    "workspace.lease.acquire" | "workspace.lease.renew" => {
+                    Method::WorkspaceLeaseAcquire | Method::WorkspaceLeaseRenew => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
                         match Self::parse_opt_u64(args, "ttl_ms") {
                             Err(why) => {
                                 Err(WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
                             }
-                            Ok(ttl) if method == "workspace.lease.renew" => {
+                            Ok(ttl) if method == Method::WorkspaceLeaseRenew => {
                                 workspace_lease_renew(profile, &ws_root, principal, path, ttl)
                             }
                             Ok(ttl) => workspace_lease_acquire(
@@ -2057,100 +2214,51 @@ impl HostedState {
                             ),
                         }
                     }
-                    "workspace.lease.release" => {
+                    Method::WorkspaceLeaseRelease => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         workspace_lease_release(profile, &ws_root, principal, path)
                     }
-                    "workspace.lease.list" => workspace_lease_list(profile),
-                    "workspace.edit" | "workspace.edit.status" => {
-                        let invalid = || {
-                            DispatchOutcome::Reply(Self::err_envelope(
+                    Method::WorkspaceLeaseList => workspace_lease_list(profile),
+                    Method::WorkspaceEdit | Method::WorkspaceEditStatus => {
+                        let text = |key| args.get(key).and_then(JsonValue::as_str);
+                        let number = |key| args.get(key).and_then(JsonValue::as_u64);
+                        let key = text("idempotency_key");
+                        if key == Some("") {
+                            return DispatchOutcome::Reply(Self::err_envelope(
                                 request_id,
                                 posture,
                                 surface,
                                 "INVALID_ARGUMENT",
-                                "edit requires a path and text, optional nonnegative cost, nonempty key, session, epoch, and dry_run. Status accepts only the saved key plus optional session and epoch",
+                                "an empty `idempotency_key` names no edit",
                                 JsonValue::Null,
-                            ))
-                        };
-                        let Some(fields) = args.as_object() else {
-                            return invalid();
-                        };
-                        let key = match fields.get("idempotency_key") {
-                            None => None,
-                            Some(JsonValue::Str(k)) if !k.is_empty() => Some(k.as_str()),
-                            _ => return invalid(),
-                        };
-                        let session = match fields.get("session") {
-                            None | Some(JsonValue::Null) => None,
-                            Some(JsonValue::Str(s)) if !s.is_empty() => Some(s.as_str()),
-                            _ => return invalid(),
-                        };
-                        let epoch = match fields.get("epoch") {
-                            None => 0,
-                            Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
-                            _ => return invalid(),
-                        };
-                        if method == "workspace.edit.status" {
-                            if fields.keys().any(|k| {
-                                !matches!(k.as_str(), "idempotency_key" | "session" | "epoch")
-                            }) {
-                                return invalid();
-                            }
-                            let Some(key) = key else {
-                                return invalid();
-                            };
+                            ));
+                        }
+                        let session = text("key_session");
+                        let epoch = number("key_epoch").unwrap_or(0);
+                        if method == Method::WorkspaceEditStatus {
+                            let key = key.unwrap_or_default();
                             workspace_edit_status_scoped(
                                 profile, &ws_root, principal, key, session, epoch,
                             )
                         } else {
-                            if fields.keys().any(|k| {
-                                !matches!(
-                                    k.as_str(),
-                                    "path"
-                                        | "content"
-                                        | "cost"
-                                        | "idempotency_key"
-                                        | "session"
-                                        | "epoch"
-                                        | "dry_run"
-                                        | "claim_posture"
-                                )
-                            }) {
-                                return invalid();
-                            }
-                            let (Some(JsonValue::Str(path)), Some(JsonValue::Str(content))) =
-                                (fields.get("path"), fields.get("content"))
-                            else {
-                                return invalid();
-                            };
-                            let cost = match fields.get("cost") {
-                                None => 1,
-                                Some(JsonValue::Int(n)) if *n >= 0 => *n as u64,
-                                _ => return invalid(),
-                            };
-                            let dry_run = match fields.get("dry_run") {
-                                None => false,
-                                Some(JsonValue::Bool(b)) => *b,
-                                _ => return invalid(),
+                            let scope = EditKeyScope {
+                                session,
+                                epoch,
+                                dry_run: args.get("dry_run") == Some(&JsonValue::Bool(true)),
                             };
                             workspace_edit_scoped(
                                 profile,
                                 &ws_root,
                                 principal,
-                                path,
-                                content.as_bytes(),
-                                cost,
+                                text("path").unwrap_or_default(),
+                                text("content").unwrap_or_default().as_bytes(),
+                                number("cost").unwrap_or_default(),
                                 key,
-                                EditKeyScope {
-                                    session,
-                                    epoch,
-                                    dry_run,
-                                },
+                                scope,
                             )
                         }
                     }
-                    "workspace.epoch.advance" => {
+                    Method::WorkspaceEpochAdvance => {
                         let Some(new_epoch) = args.get("epoch").and_then(JsonValue::as_u64) else {
                             return DispatchOutcome::Reply(Self::err_envelope(
                                 request_id,
@@ -2163,7 +2271,7 @@ impl HostedState {
                         };
                         workspace_epoch_advance(profile, &ws_root, principal, new_epoch)
                     }
-                    "workspace.idem.compact" => {
+                    Method::WorkspaceIdemCompact => {
                         let Some(through_seq) =
                             args.get("compact_through_seq").and_then(JsonValue::as_u64)
                         else {
@@ -2178,7 +2286,7 @@ impl HostedState {
                         };
                         workspace_idem_compact(profile, &ws_root, principal, through_seq)
                     }
-                    "workspace.undo" => {
+                    Method::WorkspaceUndo => {
                         let filter_agent = args.get("agent").and_then(JsonValue::as_str);
                         let to_seq = match args.get("to_seq") {
                             None | Some(JsonValue::Null) => Ok(None),
@@ -2205,18 +2313,18 @@ impl HostedState {
                             (Err(e), _) | (_, Err(e)) => Err(e),
                         }
                     }
-                    "workspace.swarm.run" | "workspace.swarm.status" => live_swarm(
+                    Method::WorkspaceSwarmRun | Method::WorkspaceSwarmStatus => live_swarm(
                         profile,
                         &ws_root,
                         principal,
                         args,
-                        method == "workspace.swarm.status",
+                        method == Method::WorkspaceSwarmStatus,
                     ),
-                    "workspace.fork" => {
+                    Method::WorkspaceFork => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         workspace_fork(profile, &ws_root, branch, principal)
                     }
-                    "workspace.fork.edit" => {
+                    Method::WorkspaceForkEdit => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let content = args
@@ -2246,7 +2354,7 @@ impl HostedState {
                             Err(e) => Err(e),
                         }
                     }
-                    "workspace.compare" => {
+                    Method::WorkspaceCompare => {
                         match Self::parse_opt_string_vec(args, "branches", true) {
                             Ok(branches) => {
                                 workspace_compare(profile, &ws_root, branches.as_deref())
@@ -2256,7 +2364,7 @@ impl HostedState {
                             }
                         }
                     }
-                    "workspace.promote" => {
+                    Method::WorkspacePromote => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         let force = match Self::parse_opt_bool(args, "force") {
                             Ok(opt) => opt.unwrap_or(false),
@@ -2270,12 +2378,6 @@ impl HostedState {
                                     JsonValue::Null,
                                 ));
                             }
-                        };
-                        let spent = match self.spend_approval(
-                            request_id, posture, surface, op_id, principal, args, method,
-                        ) {
-                            Ok(spent) => spent,
-                            Err(refusal) => return refusal,
                         };
                         let (log, depot, view, ws_proj) = (
                             &mut self.witness,
@@ -2291,16 +2393,9 @@ impl HostedState {
                             live: Some(&live),
                             now_ms: self.faults.lease_clock_ms,
                         };
-                        let approved = spent.as_ref().map(|spent| &spent.effect);
-                        let promo = workspace_promote(
-                            profile, &ws_root, branch, principal, force, approved,
-                        );
-                        promo.map_err(|mut e| {
-                            e.message += &self.return_approval(op_id, principal, spent);
-                            e
-                        })
+                        workspace_promote(profile, &ws_root, branch, principal, force, approved)
                     }
-                    "workspace.discard" => {
+                    Method::WorkspaceDiscard => {
                         let branch = args.get("branch").and_then(JsonValue::as_str).unwrap_or("");
                         workspace_discard(profile, &ws_root, branch, principal)
                     }
@@ -2309,17 +2404,17 @@ impl HostedState {
                 // The call wrote to the log, but not to everything derived from it.
                 if let Err(e) = self.refresh() {
                     let (code, why) = match method {
-                        "workspace.situation"
-                        | "workspace.atlas"
-                        | "workspace.lease.list"
-                        | "workspace.compare"
-                        | "workspace.edit.status"
-                        | "workspace.swarm.status" => ("WITNESS_RELOAD_ERROR", e.to_string()),
-                        "workspace.swarm.run" => (
+                        Method::WorkspaceSituation
+                        | Method::WorkspaceAtlas
+                        | Method::WorkspaceLeaseList
+                        | Method::WorkspaceCompare
+                        | Method::WorkspaceEditStatus
+                        | Method::WorkspaceSwarmStatus => ("WITNESS_RELOAD_ERROR", e.to_string()),
+                        Method::WorkspaceSwarmRun => (
                             "OUTCOME_UNKNOWN",
                             "could not refresh swarm state. Query workspace.swarm.status with the saved run ID".into(),
                         ),
-                        "workspace.edit" => (
+                        Method::WorkspaceEdit => (
                             "OUTCOME_UNKNOWN",
                             "could not refresh the edit result. Query workspace.edit.status with the saved key".into(),
                         ),
@@ -2354,14 +2449,6 @@ impl HostedState {
                     )),
                 }
             }
-            other => DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "UNKNOWN_METHOD",
-                &format!("unknown hosted method `{other}`"),
-                JsonValue::Null,
-            )),
         }
     }
 
@@ -2388,6 +2475,16 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        if let Some(why) = root_name_fault(image) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                why,
+                JsonValue::Null,
+            ));
+        }
         let domain = args
             .get("domain")
             .and_then(JsonValue::as_str)
@@ -2689,6 +2786,12 @@ impl HostedState {
                 ));
             }
         };
+        const METHOD: &str = "oci.import";
+        if let Err(e) =
+            self.begin_publication(op_id, principal, METHOD, domain, image, &offer.pub_id)
+        {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
+        }
 
         let root = match self.depot.publish_root(
             image,
@@ -2745,7 +2848,7 @@ impl HostedState {
             }
         }
 
-        let payload = JsonValue::obj(vec![
+        let published = vec![
             ("domain", JsonValue::str_val(&root.domain)),
             ("root_name", JsonValue::str_val(&root.root_name)),
             ("kind", JsonValue::str_val("oci_image")),
@@ -2753,25 +2856,22 @@ impl HostedState {
             ("generation", JsonValue::Int(root.generation as i64)),
             ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
             ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
-        ]);
-        match self.record_and_apply(op_id, principal, WitnessKind::DepotPublish, payload) {
-            Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
-                request_id,
-                posture,
-                surface,
-                JsonValue::obj(vec![
-                    ("image", JsonValue::str_val(&root.root_name)),
-                    ("domain", JsonValue::str_val(&root.domain)),
-                    ("digest", JsonValue::str_val(&root.digest)),
-                    ("generation", JsonValue::Int(root.generation as i64)),
-                    ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
-                    ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
-                    ("file_count", JsonValue::Int(file_count as i64)),
-                    ("dir_count", JsonValue::Int(dir_count as i64)),
-                    ("elf_entries", JsonValue::Array(elf_entries)),
-                    ("witness_seq", JsonValue::Int(seq as i64)),
-                ]),
-            )),
+        ];
+        let receipt = vec![
+            ("image", JsonValue::str_val(&root.root_name)),
+            ("domain", JsonValue::str_val(&root.domain)),
+            ("digest", JsonValue::str_val(&root.digest)),
+            ("generation", JsonValue::Int(root.generation as i64)),
+            ("layer_count", JsonValue::Int(layer_refs.len() as i64)),
+            ("entry_count", JsonValue::Int(verified.entries.len() as i64)),
+            ("file_count", JsonValue::Int(file_count as i64)),
+            ("dir_count", JsonValue::Int(dir_count as i64)),
+            ("elf_entries", JsonValue::Array(elf_entries)),
+        ];
+        match self.end_publication(op_id, principal, METHOD, published, receipt) {
+            Ok(receipt) => {
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
+            }
             Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
         }
     }
@@ -3371,7 +3471,8 @@ impl HostedState {
             .and_then(|svc| svc.child.as_mut())
         {
             let pid = child.id();
-            let status = match child.kill().and_then(|()| child.wait()) {
+            let end = |child: &mut Child| child.kill().and_then(|()| child.wait());
+            let status = match with_open_input(child, end) {
                 Ok(status) => status,
                 Err(err) => {
                     self.wait_unconfirmed(name);
@@ -3472,6 +3573,8 @@ impl HostedState {
             durable::discard(&svc_sock);
         }
         let mut child = Command::new(&exe)
+            // No service needs the words that open the vault.
+            .env_remove("FOS_VAULT_PASSPHRASE")
             .args(["service-worker", "--name", name, "--sock"])
             .arg(&svc_sock)
             .args([
@@ -3799,6 +3902,7 @@ impl HostedState {
             name.to_string(),
             LiveService {
                 name: name.to_string(),
+                started_by: principal.to_string(),
                 state: "ready".into(),
                 region_id,
                 generation,
@@ -3898,15 +4002,19 @@ impl HostedState {
             ));
         }
         let action = if is_fault { "fault" } else { "stop" };
-        // It stays used up if the service does not stop, because the attempt has
-        // already changed the service.
-        let method = format!("service.{action}");
-        if let Err(refusal) = self.spend_approval(
-            request_id, posture, surface, op_id, principal, args, &method,
-        ) {
-            return refusal;
-        }
         let next_state = if is_fault { "closed" } else { "stopped" };
+        // The log says who ends the process before it ends (DEC-66). A cut or a full disk
+        // in between leaves an operation without an end, and not a process that is gone.
+        let service = &self.services[name];
+        let intent = JsonValue::obj(vec![
+            ("method", JsonValue::str_val(format!("service.{action}"))),
+            ("service", JsonValue::str_val(name)),
+            ("region_id", JsonValue::Int(service.region_id as i64)),
+            ("generation", JsonValue::Int(i64::from(service.generation))),
+        ]);
+        if let Err(e) = self.record_and_apply(op_id, principal, WitnessKind::OpIntent, intent) {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
+        }
         let RetiredService {
             pid: old_pid,
             region: old_region,
@@ -4006,6 +4114,9 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        let before = self.services.get(name);
+        let started_by = before.map_or(principal, |service| &service.started_by);
+        let started_by = started_by.to_string();
         let new_region = self.next_service_region_id;
         self.next_service_region_id = self.next_service_region_id.saturating_add(1);
         if let Err(e) = self.record_and_apply(
@@ -4079,6 +4190,7 @@ impl HostedState {
             name.to_string(),
             LiveService {
                 name: name.to_string(),
+                started_by,
                 state: "ready".into(),
                 region_id: new_region,
                 generation,
@@ -4311,7 +4423,7 @@ impl HostedState {
     /// would be refused now is refused here (`fos-9is0m.2`).
     fn effect_of(
         &self,
-        method: &str,
+        method: Method,
         principal: &str,
         args: &JsonValue,
     ) -> Result<Effect, WorkflowError> {
@@ -4322,8 +4434,26 @@ impl HostedState {
             WorkflowError::new(code, message, details)
         };
         let text = |key| args.get(key).and_then(JsonValue::as_str);
+        let contract = method.contract();
+        if !contract.authority.asks() {
+            let asking = CONTRACTS.iter().filter(|c| c.authority.asks());
+            let asking: Vec<_> = asking.map(|c| c.name).collect();
+            let why = format!(
+                "`{}` takes no approval. These do: {}",
+                contract.name,
+                asking.join(", ")
+            );
+            return Err(refused("INVALID_ARGUMENT", why));
+        }
         let (target, details) = match method {
-            "workspace.promote" => {
+            // Nobody is asked about a request that cannot work.
+            Method::CrashUnlockVault
+                if args.get("lock") != Some(&JsonValue::Bool(true))
+                    && text("vault_key").is_none_or(str::is_empty) =>
+            {
+                return Err(invalid("missing `vault_key`"));
+            }
+            Method::WorkspacePromote => {
                 let force = Self::parse_opt_bool(args, "force").map_err(|why| invalid(&why))?;
                 let Some(root) = &self.workspace_root else {
                     let why = "hosted server has no bound workspace_root";
@@ -4334,14 +4464,37 @@ impl HostedState {
                     now_ms: self.faults.lease_clock_ms,
                     ..WorkspaceProfile::offline(self.jail.root())
                 };
-                let records = self.witness.records();
+                let workspace = self.workspace_now()?;
                 let branch = text("branch").unwrap_or("");
                 let force = force.unwrap_or(false);
                 return promotion_effect(
-                    profile, &self.jail, records, root, branch, principal, force,
+                    profile, &self.jail, &workspace, root, branch, principal, force,
                 );
             }
-            "service.stop" | "service.fault" => {
+            Method::WorkspaceDiscard => {
+                let name = text("branch").unwrap_or("");
+                let Some(branch) = self.branch(name) else {
+                    let why = format!("fork branch `{name}` does not exist");
+                    return Err(refused("BRANCH_NOT_FOUND", why));
+                };
+                let details = vec![
+                    ("agent", JsonValue::str_val(&branch.agent)),
+                    ("fork_seq", JsonValue::Int(branch.fork_seq as i64)),
+                    ("edits", JsonValue::Int(branch.edit_count as i64)),
+                    ("state", JsonValue::str_val(branch.status.as_str())),
+                ];
+                (name.to_string(), JsonValue::obj(details))
+            }
+            Method::WorkspaceUndo => {
+                let to_seq = args.get("to_seq").and_then(JsonValue::as_u64);
+                let force = args.get("force") == Some(&JsonValue::Bool(true));
+                let workspace = self.workspace_now()?;
+                return Ok(undo_effect(&workspace, text("agent"), to_seq, force));
+            }
+            Method::ServiceStop
+            | Method::ServiceFault
+            | Method::ServiceRestart
+            | Method::ServiceToken => {
                 let name = text("name").filter(|name| Self::validate_service_name(name));
                 let name = name.ok_or_else(|| invalid("missing or invalid service `name`"))?;
                 let Some(service) = self.services.get(name) else {
@@ -4354,17 +4507,35 @@ impl HostedState {
                 let instance = vec![("region_id", region), ("generation", generation)];
                 (name.to_string(), JsonValue::obj(instance))
             }
-            "config.commit" => {
+            Method::ConfigCommit | Method::ConfigTrialStart => {
                 let head = text("expected_head").filter(|head| !head.is_empty());
                 let head = head.ok_or_else(|| invalid("missing non-empty `expected_head`"))?;
                 let changes = self.parse_config_changes(args);
                 let changes = changes.map_err(|(code, why)| refused(code, why))?;
                 let allowed = self.config.check_commit(principal, head, &changes);
                 allowed.map_err(config_refused)?;
-                let changes = vec![("changes", self.config_changes_json(&changes))];
-                (head.to_string(), JsonValue::obj(changes))
+                let mut details = vec![("changes", self.config_changes_json(&changes))];
+                let mut target = head;
+                if let Some(trial) = text("trial_id") {
+                    let deadline = args.get("deadline_tick").cloned();
+                    details.push(("deadline_tick", deadline.unwrap_or(JsonValue::Null)));
+                    details.push(("expected_head", JsonValue::str_val(head)));
+                    target = trial;
+                }
+                (target.to_string(), JsonValue::obj(details))
             }
-            "config.rollback" => {
+            Method::ConfigTrialEval => {
+                let trial = self.config.pending_trial();
+                let trial = trial.ok_or_else(|| config_refused(ConfigError::NoActiveTrial))?;
+                let given = |key| args.get(key).cloned().unwrap_or(JsonValue::Null);
+                let details = vec![
+                    ("trial_head", JsonValue::str_val(&trial.trial_head)),
+                    ("now_tick", given("now_tick")),
+                    ("health_credited", given("health_credited")),
+                ];
+                (trial.trial_id.clone(), JsonValue::obj(details))
+            }
+            Method::ConfigRollback => {
                 let revision = args.get("target_revision").and_then(JsonValue::as_u64);
                 let revision = revision
                     .ok_or_else(|| invalid("missing unsigned integer `target_revision`"))?;
@@ -4376,20 +4547,129 @@ impl HostedState {
                 let details = vec![("authority_head", head), ("changes", changes)];
                 (format!("revision {revision}"), JsonValue::obj(details))
             }
-            _ => {
-                return Err(refused(
-                    "INVALID_ARGUMENT",
-                    format!(
-                        "`{method}` takes no approval. workspace.promote, service.stop, service.fault, config.commit and config.rollback do"
-                    ),
-                ));
+            Method::SecretIssueRef => {
+                // The name of the client can be another agent's by the time of the call.
+                let session = self.client_session(args)?;
+                let mut details = contract.shown(args, ("by", principal));
+                if let JsonValue::Object(fields) = &mut details {
+                    fields.insert("session_id".into(), JsonValue::str_val(session));
+                }
+                (contract.subject(args), details)
             }
+            // The arguments decide the outcome, together with who sends them.
+            _ => (
+                contract.subject(args),
+                contract.shown(args, ("by", principal)),
+            ),
         };
         Ok(Effect {
-            method: method.into(),
+            method: contract.name.into(),
             target,
             details,
         })
+    }
+
+    /// The session that the client of a credential reference has now. Agents can read
+    /// the reference in the log, so it works for this session and no other
+    /// (`fos-zckc7.19`).
+    fn client_session(&self, args: &JsonValue) -> Result<String, WorkflowError> {
+        let client = args.get("client_id").and_then(JsonValue::as_str);
+        let client = client.unwrap_or("");
+        let held = self.sessions.held_by(client, false, now_ms());
+        held.map(|(id, _)| id.to_owned()).ok_or_else(|| {
+            let why = format!(
+                "`{client}` has no session now, and a reference works for one session only. A client gets its session with its first request"
+            );
+            WorkflowError::new("SESSION_NOT_FOUND", why, JsonValue::Null)
+        })
+    }
+
+    /// The workspace that the log gives now. The server keeps it, so usually no
+    /// record is read again (`fos-zckc7.13`).
+    fn workspace_now(&self) -> Result<Cow<'_, WorkspaceProjection>, WorkflowError> {
+        let records = self.witness.records();
+        match &self.workspace {
+            Some(kept) if kept.is_of(records) => Ok(Cow::Borrowed(kept)),
+            _ => WorkspaceProjection::replay(records).map(Cow::Owned),
+        }
+    }
+
+    fn branch(&self, name: &str) -> Option<ForkBranchRecord> {
+        let workspace = self.workspace_now().ok()?;
+        workspace.branches.get(name).cloned()
+    }
+
+    /// Whether a person has to approve this call (plan §22.5). What an agent does
+    /// with its own branch, service or trial needs nobody else.
+    fn needs_approval(&self, method: Method, principal: &str, args: &JsonValue) -> bool {
+        let text = |key| args.get(key).and_then(JsonValue::as_str);
+        let set = |key| args.get(key) == Some(&JsonValue::Bool(true));
+        match method.contract().authority {
+            // The method itself answers a vote, or says why nobody may call it.
+            Authority::Session | Authority::Vote | Authority::Never => return false,
+            // To lock something only protects it.
+            Authority::Always => return method != Method::CrashUnlockVault || !set("lock"),
+            Authority::Others => {}
+        }
+        let by_caller = |who: Option<&str>| who == Some(principal) && !set("force");
+        let own = match method {
+            Method::WorkspacePromote | Method::WorkspaceDiscard => {
+                let branch = text("branch").and_then(|name| self.branch(name));
+                by_caller(branch.as_ref().map(|branch| branch.agent.as_str()))
+            }
+            Method::WorkspaceUndo => by_caller(text("agent")),
+            Method::ServiceStop
+            | Method::ServiceFault
+            | Method::ServiceRestart
+            | Method::ServiceToken => {
+                let service = text("name").and_then(|name| self.services.get(name));
+                by_caller(service.map(|service| service.started_by.as_str()))
+            }
+            Method::ConfigTrialEval => by_caller(self.config.trial_owner()),
+            // A caller cannot give itself a clearance.
+            Method::CapsuleAssemble | Method::CrashOpenHarvest | Method::CrashView => {
+                text("clearance").is_none_or(|clearance| clearance == "public")
+            }
+            _ => false,
+        };
+        !own
+    }
+
+    /// Let this call through, and use up the approval that it names. Whoever owns
+    /// this process needs none.
+    fn authorize(
+        &mut self,
+        op_id: &str,
+        caller: &Caller,
+        method: Method,
+        args: &JsonValue,
+    ) -> Result<Option<SpentApproval>, WorkflowError> {
+        let principal = caller.principal.as_str();
+        let named = args.get("approval_op_id").and_then(JsonValue::as_str);
+        if let Some(id) = named {
+            return self
+                .spend_approval(op_id, principal, args, method, id)
+                .map(Some);
+        }
+        if caller.is_local() || !self.needs_approval(method, principal, args) {
+            return Ok(None);
+        }
+        let effect = self.effect_of(method, principal, args)?;
+        let name = &effect.method;
+        let why = format!(
+            "`{name}` needs the approval of a person here. Nothing was done. Ask with approval.challenge and these `effect_method` and `effect_args`. The person answers at a terminal with `fos approval vote OPERATION_ID`. Then send this again with that `operation_id` as `approval_op_id`"
+        );
+        let asked = JsonValue::Object(method.contract().to_ask(args));
+        let asked = method.contract().as_sent(asked);
+        let details = JsonValue::obj(vec![
+            ("requested", effect.name()),
+            ("effect_method", JsonValue::str_val(name)),
+            (
+                "effect_args",
+                JsonValue::str_val(asked.to_canonical_string()),
+            ),
+        ]);
+        Err(WorkflowError::new("APPROVAL_REQUIRED", why, details))
     }
 
     /// Settings with the value that each has now.
@@ -4405,42 +4685,24 @@ impl HostedState {
         JsonValue::Object(changes.iter().map(row).collect())
     }
 
-    /// Use up the approval that this request names, if it names one. It has to be
-    /// an approval of what the request would do now. The log says so before the
-    /// effect begins, so no cut can lead to a second effect.
-    #[allow(clippy::too_many_arguments)]
+    /// Use up this approval. It has to be one of what the request would do now. The
+    /// log says so before the effect begins, so no cut can lead to a second effect.
     fn spend_approval(
         &mut self,
-        request_id: &str,
-        posture: MediationPosture,
-        surface: &str,
         op_id: &str,
         principal: &str,
         args: &JsonValue,
-        method: &str,
-    ) -> Result<Option<SpentApproval>, DispatchOutcome> {
-        let approval_op = args.get("approval_op_id").and_then(JsonValue::as_str);
-        let Some(aid) = approval_op.filter(|s| !s.is_empty()) else {
-            return Ok(None);
-        };
-        let refuse = |code, why: &str, details| {
-            let refusal = Self::err_envelope(request_id, posture, surface, code, why, details);
-            Err(DispatchOutcome::Reply(refusal))
-        };
-        let approved = match self.check_approval_ready(aid) {
-            Ok(approved) => approved,
-            Err((code, msg)) => {
-                let details = JsonValue::obj(vec![
-                    ("approval_op_id", JsonValue::str_val(aid)),
-                    ("spent", self.spend_json(aid)),
-                ]);
-                return refuse(code, &msg, details);
-            }
-        };
-        let effect = match self.effect_of(method, principal, args) {
-            Ok(effect) => effect,
-            Err(e) => return refuse(e.code, &e.message, e.details),
-        };
+        method: Method,
+        aid: &str,
+    ) -> Result<SpentApproval, WorkflowError> {
+        let approved = self.check_approval_ready(aid).map_err(|(code, why)| {
+            let details = JsonValue::obj(vec![
+                ("approval_op_id", JsonValue::str_val(aid)),
+                ("spent", self.spend_json(aid)),
+            ]);
+            WorkflowError::new(code, why, details)
+        })?;
+        let effect = self.effect_of(method, principal, args)?;
         if effect != *approved {
             let details = JsonValue::obj(vec![
                 ("approval_op_id", JsonValue::str_val(aid)),
@@ -4450,43 +4712,80 @@ impl HostedState {
             let why = format!(
                 "approval `{aid}` is for another effect, or for another state of its target. It was not used. Ask for an approval of this request with approval.challenge"
             );
-            return refuse("APPROVAL_EFFECT_MISMATCH", &why, details);
+            return Err(WorkflowError::new("APPROVAL_EFFECT_MISMATCH", why, details));
         }
-        let record = Spend::to_record(aid, method, &effect.target);
+        // Whoever approved it was told who asked for it (plan §22.5).
+        let asked_by = self.approvals.challenge(aid);
+        let asked_by = asked_by.map_or("", |ch| ch.proposer_id.as_str());
+        if asked_by != principal {
+            let details = JsonValue::obj(vec![
+                ("approval_op_id", JsonValue::str_val(aid)),
+                ("asked_by", JsonValue::str_val(asked_by)),
+            ]);
+            let why = format!(
+                "`{asked_by}` asked for approval `{aid}`, and nobody else can use it. It was not used. Ask for one of your own with approval.challenge"
+            );
+            return Err(WorkflowError::new("APPROVAL_EFFECT_MISMATCH", why, details));
+        }
+        let record = Spend::to_record(aid, &effect.method, &effect.target);
         match self.record_and_apply(op_id, principal, WitnessKind::SessionEvent, record) {
             // The log has the record. Only the view of it is behind.
-            Ok(seq) | Err(PlaneError::RecordedOnly { seq, .. }) => Ok(Some(SpentApproval {
+            Ok(_) | Err(PlaneError::RecordedOnly { .. }) => Ok(SpentApproval {
                 id: aid.to_string(),
-                seq,
+                ends: self.log_ends(),
                 effect,
-            })),
-            Err(e) => Err(DispatchOutcome::Reply(Self::record_error(
-                request_id, posture, surface, &e,
-            ))),
+            }),
+            Err(e) => {
+                let (code, why, details) = Self::map_record_err(&e);
+                Err(WorkflowError::new(code, why, details))
+            }
         }
     }
 
-    /// The effect was refused. If the log shows that it never began, the approval
-    /// can be used again. Otherwise the answer is what to tell the caller.
-    fn return_approval(
+    fn logs(&self) -> [&HostedWitness; 3] {
+        [&self.witness, self.vault.witness(), self.identity.witness()]
+    }
+
+    fn log_ends(&self) -> [u64; 3] {
+        self.logs().map(HostedWitness::head_seq)
+    }
+
+    /// If the call was refused and the logs show that it did nothing, its approval
+    /// can be used again. Otherwise a refusal says that it stays used up.
+    fn settle_approval(
         &mut self,
         op_id: &str,
         principal: &str,
-        spent: Option<SpentApproval>,
-    ) -> String {
-        let Some(SpentApproval { id: aid, seq, .. }) = spent else {
-            return String::new();
+        method: Method,
+        spent: &SpentApproval,
+        reply: &mut JsonValue,
+    ) {
+        let Some(class) = reply::class_in(reply) else {
+            return;
         };
-        if self.refresh().is_ok() && self.witness.head_seq() == seq {
-            let record = Spend::return_record(&aid);
+        // No log shows these: a process that was stopped halfway, or a guess at a key.
+        let unseen = matches!(
+            method,
+            Method::ServiceStop
+                | Method::ServiceFault
+                | Method::ServiceRestart
+                | Method::SecretUnlock
+                | Method::CrashUnlockVault
+                | Method::CrashOpenHarvest
+        );
+        let nothing_done = !unseen && class != reply::Class::UnknownOutcome;
+        if nothing_done && self.refresh().is_ok() && self.log_ends() == spent.ends {
+            let record = Spend::return_record(&spent.id);
             let kind = WitnessKind::SessionEvent;
             if let Ok(_) | Err(PlaneError::RecordedOnly { .. }) =
                 self.record_and_apply(op_id, principal, kind, record)
             {
-                return String::new();
+                return;
             }
         }
-        format!(". Approval `{aid}` stays used up. Look at it with approval.status")
+        let id = &spent.id;
+        let more = format!(". Approval `{id}` stays used up. Look at it with approval.status");
+        reply::add_to_message(reply, &more);
     }
 
     /// Who used an approval up, and what the log says about the effect.
@@ -4574,6 +4873,7 @@ impl HostedState {
             SecretError::OperatorRoleRequired => "OPERATOR_ROLE_REQUIRED",
             SecretError::BrokerRoleRequired => "BROKER_ROLE_REQUIRED",
             SecretError::InvalidOperatorPassphrase => "INVALID_OPERATOR_PASSPHRASE",
+            SecretError::PassphraseNotSet => "PASSPHRASE_NOT_SET",
             SecretError::ReleaseProfileMismatch { .. } => "RELEASE_PROFILE_MISMATCH",
             SecretError::HostConfigDigestMismatch { .. } => "HOST_CONFIG_DIGEST_MISMATCH",
             SecretError::UnsignedReleaseRefused => "UNSIGNED_RELEASE_REFUSED",
@@ -4581,6 +4881,7 @@ impl HostedState {
             SecretError::RawBytesForbiddenOutsideCustody => "RAW_BYTES_FORBIDDEN_OUTSIDE_CUSTODY",
             SecretError::UnknownSecret(_) => "UNKNOWN_SECRET",
             SecretError::SecretRevoked(_) => "SECRET_REVOKED",
+            SecretError::VersionConflict { .. } => "SECRET_VERSION_CONFLICT",
             SecretError::UnknownCredentialRef(_) => "UNKNOWN_CREDENTIAL_REF",
             SecretError::ClientIdentityMismatch => "CLIENT_IDENTITY_MISMATCH",
             SecretError::OperationNotAuthorized(_) => "OPERATION_NOT_AUTHORIZED",
@@ -4660,30 +4961,13 @@ impl HostedState {
         blake3_hex(&seed)[..32].to_string()
     }
 
-    fn parse_vault_role(
-        args: &JsonValue,
-        principal: &str,
-        default_operator: bool,
-    ) -> Result<VaultRole, String> {
-        let role = match args.get("role") {
-            None | Some(JsonValue::Null) => {
-                if default_operator {
-                    "operator"
-                } else {
-                    "broker"
-                }
-            }
-            Some(JsonValue::Str(s)) => s.as_str(),
-            Some(_) => return Err("`role` must be `operator` or `broker`".to_string()),
-        };
-        match role {
-            "broker" => Ok(VaultRole::BrokerClient {
-                client_id: principal.to_string(),
-            }),
-            "operator" => Ok(VaultRole::OperatorUnlock {
-                operator_id: principal.to_string(),
-            }),
-            other => Err(format!("invalid `role` `{other}` (operator|broker)")),
+    fn vault_role(principal: &str, operator: bool) -> VaultRole {
+        if operator {
+            let operator_id = principal.to_string();
+            VaultRole::OperatorUnlock { operator_id }
+        } else {
+            let client_id = principal.to_string();
+            VaultRole::BrokerClient { client_id }
         }
     }
 
@@ -4711,20 +4995,6 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        for key in ["effect_identity", "target_summary"] {
-            if args.get(key).is_some_and(|value| *value != JsonValue::Null) {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &format!(
-                        "`{key}` is worked out by the server. Give the request to approve as `effect_method` and `effect_args`"
-                    ),
-                    JsonValue::Null,
-                ));
-            }
-        }
         let Some(effect_method) = args
             .get("effect_method")
             .and_then(JsonValue::as_str)
@@ -4791,32 +5061,6 @@ impl HostedState {
                 ]),
             ));
         }
-        if let Some(claimed) = args.get("proposer_id") {
-            match claimed.as_str().filter(|s| !s.is_empty()) {
-                Some(p) if p == principal => {}
-                Some(_) => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "PERMISSION_DENIED",
-                        "`proposer_id` must match authenticated caller `principal`",
-                        JsonValue::Null,
-                    ));
-                }
-                None if matches!(claimed, JsonValue::Null) => {}
-                None => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "INVALID_ARGUMENT",
-                        "invalid `proposer_id`",
-                        JsonValue::Null,
-                    ));
-                }
-            }
-        }
         let proposer_id = principal;
         let ttl_ms = match Self::parse_opt_u64(args, "ttl_ms") {
             Ok(Some(v)) if (1..=MAX_APPROVAL_TTL_MS).contains(&v) => v,
@@ -4842,17 +5086,20 @@ impl HostedState {
                 ));
             }
         };
-        if matches!(args.get("issued_at_ms"), Some(v) if !matches!(v, JsonValue::Null)) {
+        let Some(method) = Method::named(effect_method) else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
                 surface,
                 "INVALID_ARGUMENT",
-                "`issued_at_ms` is server-assigned and cannot be supplied by caller",
+                "`effect_method` is not the name of a method",
                 JsonValue::Null,
             ));
-        }
-        let effect = match self.effect_of(effect_method, proposer_id, &effect_args) {
+        };
+        let effect_args = method.contract().without_secrets(effect_args);
+        let effect = self.arguments(method, &effect_args);
+        let effect = effect.and_then(|args| self.effect_of(method, proposer_id, &args));
+        let effect = match effect {
             Ok(effect) => effect,
             Err(e) => return Self::refusal(request_id, posture, surface, &e),
         };
@@ -4874,24 +5121,136 @@ impl HostedState {
             ttl_ms,
         );
         match self.record_and_apply(op_id, proposer_id, WitnessKind::OpIntent, ch.to_record()) {
+            Ok(_) => {
+                let asked = self.atlas.operations.get(op_id);
+                let receipt = asked.and_then(|op| op.receipt.clone());
+                let receipt = receipt.unwrap_or(JsonValue::Null);
+                DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, receipt))
+            }
+            Err(e) => DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e)),
+        }
+    }
+
+    /// Take a new session into the log. The secret is not in it, and no reply
+    /// repeats the secret.
+    fn handle_session_register(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        caller: &Caller,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let alias = args.get("alias").and_then(JsonValue::as_str);
+        let alias = alias.unwrap_or(&caller.principal);
+        let new = self
+            .refuse_protected([alias])
+            .and_then(|()| self.sessions.introduced(caller, now_ms()));
+        let new = match new {
+            Ok(new) => new,
+            Err(e) => return Self::refusal(request_id, posture, surface, &e),
+        };
+        let known = match new {
+            Introduced::Known(id) => Some(id.to_owned()),
+            _ => None,
+        };
+        let replayed = known.is_some();
+        let session_id = known.unwrap_or_else(|| format!("sess_{}", self.next_session_seq));
+        if !replayed {
+            let zone_id = format!("hosted_zone_{}", self.next_session_seq);
+            let mut fields = session::record_of(&new, caller);
+            fields.extend([
+                ("session_id", JsonValue::str_val(&session_id)),
+                ("alias", JsonValue::str_val(alias)),
+                ("zone_id", JsonValue::str_val(zone_id)),
+                ("posture", JsonValue::str_val(posture.as_str())),
+            ]);
+            self.next_session_seq = self.next_session_seq.saturating_add(1);
+            let (kind, payload) = (WitnessKind::SessionRegister, JsonValue::obj(fields));
+            if let Err(e) = self.record_and_apply(op_id, &caller.principal, kind, payload) {
+                return DispatchOutcome::Reply(Self::record_error(
+                    request_id, posture, surface, &e,
+                ));
+            }
+        }
+        let shown = self.atlas.sessions.get(&session_id);
+        let text = |of: fn(&SessionProjection) -> &String| {
+            shown.map_or(JsonValue::Null, |s| JsonValue::str_val(of(s)))
+        };
+        let recorded = shown.and_then(|s| s.event_seqs.first());
+        let session = self.sessions.get(&session_id);
+        let expires = session.map_or(JsonValue::Null, |s| JsonValue::Int(s.expires_ms as i64));
+        DispatchOutcome::Reply(Self::ok_envelope(
+            request_id,
+            posture,
+            surface,
+            JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val(&session_id)),
+                ("principal", JsonValue::str_val(&caller.principal)),
+                ("alias", text(|s| &s.alias)),
+                ("zone_id", text(|s| &s.zone_id)),
+                (
+                    "witness_seq",
+                    recorded.map_or(JsonValue::Null, |seq| JsonValue::Int(*seq as i64)),
+                ),
+                // Null for a name without a secret, which is no session.
+                ("expires_ms", expires),
+                ("replayed", JsonValue::Bool(replayed)),
+            ]),
+        ))
+    }
+
+    /// A caller ends its own session or one that it started. A person ends any,
+    /// because a client can lose its secret, and its name with it.
+    fn handle_session_end(
+        &mut self,
+        request_id: &str,
+        posture: MediationPosture,
+        surface: &str,
+        op_id: &str,
+        caller: &Caller,
+        args: &JsonValue,
+    ) -> DispatchOutcome {
+        let refusal = |code: &'static str, why: &str| {
+            let refusal = WorkflowError::new(code, why, JsonValue::Null);
+            Self::refusal(request_id, posture, surface, &refusal)
+        };
+        let named = args.get("name").and_then(JsonValue::as_str);
+        let ended = match named {
+            None => caller.session.clone(),
+            Some(name) => {
+                let now = now_ms();
+                let agent = self.sessions.held_by(name, false, now);
+                let held = agent.or_else(|| self.sessions.held_by(name, true, now));
+                held.map(|(id, _)| id.to_owned())
+            }
+        };
+        let Some(ended) = ended else {
+            return refusal("SESSION_NOT_FOUND", "nobody of this name has a session");
+        };
+        let own = caller.session.as_deref();
+        if !own.is_some_and(|own| self.sessions.started(own, &ended)) {
+            if !caller.operator {
+                return refusal("PERMISSION_DENIED", "this session did not start that one");
+            }
+            // The name is free afterwards, so one agent could take the place of another.
+            if let Some(why) = self.sessions.nobody_asked(caller, now_ms()) {
+                return refusal("PERMISSION_DENIED", &why);
+            }
+        }
+        let payload = JsonValue::obj(vec![
+            ("event", JsonValue::str_val("session.end")),
+            ("session_id", JsonValue::str_val(&ended)),
+        ]);
+        let kind = WitnessKind::SessionEvent;
+        match self.record_and_apply(op_id, &caller.principal, kind, payload) {
             Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
                 JsonValue::obj(vec![
-                    ("operation_id", JsonValue::str_val(&ch.operation_id)),
-                    ("proposer_id", JsonValue::str_val(&ch.proposer_id)),
-                    ("effect", reply::mark_texts(effect_json, &ch.proposer_id)),
-                    ("effect_identity", JsonValue::str_val(&ch.effect_identity)),
-                    ("target_summary", JsonValue::str_val(&ch.target_summary)),
-                    (
-                        "compensation_summary",
-                        JsonValue::str_val(&ch.compensation_summary),
-                    ),
-                    ("presence_nonce", JsonValue::str_val(&ch.presence_nonce)),
-                    ("issued_at_ms", JsonValue::Int(ch.issued_at_ms as i64)),
-                    ("expires_at_ms", JsonValue::Int(ch.expires_at_ms as i64)),
-                    ("canonical_digest", JsonValue::str_val(&ch.canonical_digest)),
+                    ("session_id", JsonValue::str_val(&ended)),
                     ("witness_seq", JsonValue::Int(seq as i64)),
                 ]),
             )),
@@ -4899,16 +5258,16 @@ impl HostedState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_approval_vote(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
         op_id: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let principal = caller.principal.as_str();
         let Some(operation_id) = args
             .get("operation_id")
             .and_then(JsonValue::as_str)
@@ -4965,51 +5324,10 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if let Some(claimed) = args.get("reviewer_id") {
-            match claimed.as_str().filter(|s| !s.is_empty()) {
-                Some(r) if r == principal => {}
-                Some(_) => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "PERMISSION_DENIED",
-                        "`reviewer_id` must match authenticated caller `principal`",
-                        JsonValue::Null,
-                    ));
-                }
-                None if matches!(claimed, JsonValue::Null) => {}
-                None => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "INVALID_ARGUMENT",
-                        "invalid `reviewer_id`",
-                        JsonValue::Null,
-                    ));
-                }
-            }
-        }
         let reviewer_id = principal;
-        let controller_chain = match Self::parse_opt_string_vec(args, "controller_chain", true) {
-            Ok(opt) => opt.unwrap_or_default(),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
-        let spawner_id = args
-            .get("spawner_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("init.supervisor");
+        // Who started the reviewer is what the session says, not what a request says.
+        let spawner_id = caller.spawners.first();
+        let spawner_id = spawner_id.map_or("init.supervisor", String::as_str);
         let approved = match Self::parse_opt_bool(args, "approved") {
             Ok(opt) => opt.unwrap_or(true),
             Err(msg) => {
@@ -5023,16 +5341,6 @@ impl HostedState {
                 ));
             }
         };
-        if matches!(args.get("cast_at_ms"), Some(v) if !matches!(v, JsonValue::Null)) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                "`cast_at_ms` is server-assigned and cannot be supplied by caller",
-                JsonValue::Null,
-            ));
-        }
         let cast_at_ms = now_ms();
         let vote = ApprovalVote {
             operation_id: operation_id.to_string(),
@@ -5041,7 +5349,7 @@ impl HostedState {
             presence_nonce: presence_nonce.to_string(),
             reviewer: ReviewerIdentity {
                 principal_id: reviewer_id.to_string(),
-                controller_chain,
+                controller_chain: caller.spawners.clone(),
                 spawner_id: spawner_id.to_string(),
             },
             approved,
@@ -5065,8 +5373,23 @@ impl HostedState {
                 ));
             }
         };
+        let proposer = self.approvals.challenge(operation_id);
+        let proposer = proposer.map_or("", |ch| ch.proposer_id.as_str());
+        if let Some(why) = self.sessions.dependence(proposer, caller, now_ms()) {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "DEPENDENT_REVIEWER_REFUSED",
+                &why,
+                JsonValue::obj(vec![
+                    ("operation_id", JsonValue::str_val(operation_id)),
+                    ("reviewer_id", JsonValue::str_val(reviewer_id)),
+                ]),
+            ));
+        }
         let consumed = self.approvals.spend(operation_id).is_some();
-        let record = vote.to_record(admitted_count);
+        let record = vote.to_record(proposer, admitted_count);
         match self.record_and_apply(op_id, reviewer_id, WitnessKind::OpCommit, record) {
             Ok(seq) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -5094,6 +5417,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(operation_id) = args
@@ -5112,7 +5436,8 @@ impl HostedState {
         };
         let admitted_count = self.approvals.admitted_count_at(operation_id, now_ms());
         let consumed = self.approvals.spend(operation_id).is_some();
-        // Null means that the log holds no such request. The nonce is not told.
+        // Null means that the log holds no such request. Only who can vote is told
+        // the nonce.
         let expires_at_ms = self.approvals.expires_at_ms(operation_id);
         let challenge = self.approvals.challenge(operation_id);
         let term = |of: fn(&ApprovalChallenge) -> &String| {
@@ -5120,7 +5445,7 @@ impl HostedState {
         };
         let effect = challenge.and_then(|ch| ch.effect.as_ref());
         let proposer = challenge.map_or("hosted-plane", |ch| &ch.proposer_id);
-        let status = JsonValue::obj(vec![
+        let mut status = vec![
             ("operation_id", JsonValue::str_val(operation_id)),
             (
                 "expires_at_ms",
@@ -5138,12 +5463,15 @@ impl HostedState {
             ("effect_identity", term(|ch| &ch.effect_identity)),
             ("compensation_summary", term(|ch| &ch.compensation_summary)),
             ("canonical_digest", term(|ch| &ch.canonical_digest)),
-        ]);
+        ];
+        if caller.operator {
+            status.push(("presence_nonce", term(|ch| &ch.presence_nonce)));
+        }
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
             surface,
-            reply::mark_texts(status, proposer),
+            reply::mark_texts(JsonValue::obj(status), proposer),
         ))
     }
 
@@ -5169,19 +5497,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, true);
         match self.vault.unlock_vault(&role, passphrase) {
             Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -5243,19 +5559,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, true);
         match self
             .vault
             .add_secret(&role, secret_id, value.as_bytes().to_vec())
@@ -5290,21 +5594,8 @@ impl HostedState {
         posture: MediationPosture,
         surface: &str,
         principal: &str,
-        args: &JsonValue,
     ) -> DispatchOutcome {
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, true);
         match self.vault.list_metadata(&role) {
             Ok(items) => {
                 let rows: Vec<JsonValue> = items
@@ -5409,19 +5700,9 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(bound_session_id) = args
-            .get("bound_session_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                "missing non-empty `bound_session_id`",
-                JsonValue::Null,
-            ));
+        let session_id = match self.client_session(args) {
+            Ok(session_id) => session_id,
+            Err(e) => return Self::refusal(request_id, posture, surface, &e),
         };
         let adapter = args
             .get("adapter")
@@ -5506,19 +5787,7 @@ impl HostedState {
                 ));
             }
         }
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, true);
         let cred = CredentialRef {
             ref_id: ref_id.to_string(),
             client_id: client_id.to_string(),
@@ -5526,7 +5795,7 @@ impl HostedState {
             adapter: adapter.to_string(),
             allowed_destination: allowed_destination.to_string(),
             allowed_ops,
-            bound_session_id: bound_session_id.to_string(),
+            bound_session_id: session_id.clone(),
             remaining_uses,
         };
         match self.vault.issue_credential_ref(&role, cred) {
@@ -5542,7 +5811,7 @@ impl HostedState {
                         "allowed_destination",
                         JsonValue::str_val(allowed_destination),
                     ),
-                    ("bound_session_id", JsonValue::str_val(bound_session_id)),
+                    ("session_id", JsonValue::str_val(session_id)),
                     ("remaining_uses", JsonValue::Int(i64::from(remaining_uses))),
                 ]),
             )),
@@ -5565,7 +5834,7 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
-        principal: &str,
+        caller: &Caller,
         args: &JsonValue,
     ) -> DispatchOutcome {
         let Some(ref_id) = args
@@ -5596,20 +5865,6 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(session_binding) = args
-            .get("session_binding")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                "missing non-empty `session_binding`",
-                JsonValue::Null,
-            ));
-        };
         let Some(payload_digest) = args
             .get("payload_digest")
             .and_then(JsonValue::as_str)
@@ -5624,28 +5879,12 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let client_id = args
-            .get("client_id")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(principal);
-        let role = match Self::parse_vault_role(args, principal, false) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(&caller.principal, false);
         let req = BrokerSignRequest {
             ref_id: ref_id.to_string(),
-            client_id: client_id.to_string(),
-            session_binding: session_binding.to_string(),
+            client_id: caller.principal.clone(),
+            // A session has no empty number, so whoever has none signs nothing.
+            session_binding: caller.session.clone().unwrap_or_default(),
             destination: destination.to_string(),
             payload_digest: payload_digest.to_string(),
         };
@@ -5658,7 +5897,7 @@ impl HostedState {
                     ("secret_id", JsonValue::str_val(&rcpt.secret_id)),
                     ("secret_version", JsonValue::Int(rcpt.secret_version as i64)),
                     ("destination", JsonValue::str_val(&rcpt.destination)),
-                    ("session_binding", JsonValue::str_val(&rcpt.session_binding)),
+                    ("session_id", JsonValue::str_val(&rcpt.session_binding)),
                     ("signature_hex", JsonValue::str_val(&rcpt.signature_hex)),
                     ("posture", JsonValue::str_val(&rcpt.posture)),
                 ]),
@@ -5713,22 +5952,20 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
+        let Some(expected) = args.get("expected_version").and_then(JsonValue::as_u64) else {
+            return DispatchOutcome::Reply(Self::err_envelope(
+                request_id,
+                posture,
+                surface,
+                "INVALID_ARGUMENT",
+                "missing `expected_version`",
+                JsonValue::Null,
+            ));
         };
+        let role = Self::vault_role(principal, true);
         match self
             .vault
-            .rotate_secret(&role, secret_id, value.as_bytes().to_vec())
+            .rotate_secret(&role, secret_id, value.as_bytes().to_vec(), expected)
         {
             Ok(version) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -5776,19 +6013,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let role = match Self::parse_vault_role(args, principal, true) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, true);
         match self.vault.revoke_secret(&role, secret_id) {
             Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
@@ -5826,19 +6051,7 @@ impl HostedState {
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
-        let role = match Self::parse_vault_role(args, principal, false) {
-            Ok(r) => r,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
+        let role = Self::vault_role(principal, false);
         match self.vault.request_raw_bytes(&role, secret_id) {
             Ok(_) => unreachable!("SecretsVault::request_raw_bytes always fails closed"),
             Err(err) => {
@@ -6192,18 +6405,6 @@ impl HostedState {
                 ));
             }
         };
-        let spent = match self.spend_approval(
-            request_id,
-            posture,
-            surface,
-            op_id,
-            principal,
-            args,
-            "config.commit",
-        ) {
-            Ok(spent) => spent,
-            Err(refusal) => return refusal,
-        };
         let rev = match self.config.commit_batch(
             &mut self.witness,
             op_id,
@@ -6213,8 +6414,7 @@ impl HostedState {
         ) {
             Ok(r) => r,
             Err(err) => {
-                let (code, mut msg, det) = Self::map_config_err(err);
-                msg += &self.return_approval(op_id, principal, spent);
+                let (code, msg, det) = Self::map_config_err(err);
                 return DispatchOutcome::Reply(Self::err_envelope(
                     request_id, posture, surface, code, &msg, det,
                 ));
@@ -6261,13 +6461,6 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let method = "config.rollback";
-        let spent = match self
-            .spend_approval(request_id, posture, surface, op_id, principal, args, method)
-        {
-            Ok(spent) => spent,
-            Err(refusal) => return refusal,
-        };
         let rev =
             match self
                 .config
@@ -6275,8 +6468,7 @@ impl HostedState {
             {
                 Ok(r) => r,
                 Err(err) => {
-                    let (code, mut msg, det) = Self::map_config_err(err);
-                    msg += &self.return_approval(op_id, principal, spent);
+                    let (code, msg, det) = Self::map_config_err(err);
                     return DispatchOutcome::Reply(Self::err_envelope(
                         request_id, posture, surface, code, &msg, det,
                     ));
@@ -6768,28 +6960,8 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
-        args: &JsonValue,
     ) -> DispatchOutcome {
-        let mut overrides = ProbeOverrides::active_broker();
-        match Self::parse_opt_string_vec(args, "hidden_features", true) {
-            Ok(Some(feats)) => {
-                for feat in feats {
-                    overrides.hidden_features.insert(feat);
-                }
-            }
-            Ok(None) => {}
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        }
-        let report = probe_host_confinement(&overrides);
+        let report = probe_host_confinement(&ProbeOverrides::active_broker());
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -6835,32 +7007,6 @@ impl HostedState {
         caller: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
-        if let Some(claimed) = args.get("principal") {
-            match claimed.as_str().filter(|s| !s.is_empty()) {
-                Some(p) if p == caller => {}
-                Some(_) => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "PERMISSION_DENIED",
-                        "cannot record audit events for a different principal",
-                        JsonValue::Null,
-                    ));
-                }
-                None if matches!(claimed, JsonValue::Null) => {}
-                None => {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "INVALID_ARGUMENT",
-                        "invalid `principal`",
-                        JsonValue::Null,
-                    ));
-                }
-            }
-        }
         let delegated_from = args
             .get("delegated_from")
             .and_then(JsonValue::as_str)
@@ -7046,26 +7192,10 @@ impl HostedState {
                     ));
                 }
             };
-        let tamper_omit_one = match Self::parse_opt_bool(args, "tamper_omit_one") {
-            Ok(opt) => opt.unwrap_or(false),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
         let ckpt = self.audit.create_checkpoint();
-        let mut cert = self
+        let cert = self
             .audit
             .build_use_certificate(root_principal, allowed_sinks);
-        if tamper_omit_one && !cert.receipts.is_empty() {
-            cert.receipts.pop();
-        }
         let verdict = WitnessAuditVerifier.verify_use(&cert, &ckpt);
         let (v_str, reason) = match verdict {
             CertificateVerdict::Verified => ("Verified", JsonValue::Null),
@@ -7124,41 +7254,9 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let tamper_truncate_start = match Self::parse_opt_u64(args, "tamper_truncate_start") {
-            Ok(opt) => opt,
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
-        let tamper_omit_retired = match Self::parse_opt_bool(args, "tamper_omit_retired") {
-            Ok(opt) => opt.unwrap_or(false),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
         let ckpt = self.audit.create_checkpoint();
         let place = self.audited_place(protected_subtree);
-        let mut cert = self.audit.build_non_use_certificate(root_principal, &place);
-        if let Some(t) = tamper_truncate_start {
-            cert.observed_history_start = t;
-        }
-        if tamper_omit_retired {
-            cert.retired_handles_included.clear();
-        }
+        let cert = self.audit.build_non_use_certificate(root_principal, &place);
         let verdict = WitnessAuditVerifier.verify_non_use(&cert, &ckpt);
         let (v_str, reason) = match verdict {
             CertificateVerdict::Verified => ("Verified", JsonValue::Null),
@@ -7414,16 +7512,6 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if !matches!(args, JsonValue::Object(fields) if fields.len() == 2) {
-            return DispatchOutcome::Reply(Self::err_envelope(
-                request_id,
-                posture,
-                surface,
-                "INVALID_ARGUMENT",
-                "only crash_id and vault_key are accepted. Select a captured record from crash.list",
-                JsonValue::Null,
-            ));
-        }
         let Some(record) = self
             .crashes
             .local_records()
@@ -7617,8 +7705,11 @@ impl HostedState {
         request_id: &str,
         posture: MediationPosture,
         surface: &str,
+        op_id: &str,
+        principal: &str,
         args: &JsonValue,
     ) -> DispatchOutcome {
+        let kind = WitnessKind::SessionEvent;
         let lock_req = match args.get("lock") {
             None | Some(JsonValue::Null) => false,
             Some(v) => match v.as_bool() {
@@ -7636,8 +7727,11 @@ impl HostedState {
             },
         };
         if lock_req {
+            // This only takes rights away, so it does not wait for the log.
             self.crashes.lock_vault();
-            return DispatchOutcome::Reply(Self::ok_envelope(
+            let closed = JsonValue::obj(vec![("event", JsonValue::str_val("crash.vault_closed"))]);
+            let recorded = self.record_and_apply(op_id, principal, kind, closed);
+            let mut reply = Self::ok_envelope(
                 request_id,
                 posture,
                 surface,
@@ -7648,7 +7742,13 @@ impl HostedState {
                         JsonValue::Int(self.crashes.external_egress_bytes as i64),
                     ),
                 ]),
-            ));
+            );
+            if let Err(e) = recorded {
+                let what =
+                    format!("The vault is closed, but the log did not take a record of it: {e}");
+                reply::warn(&mut reply, "VAULT_CLOSED_NOT_RECORDED", &what);
+            }
+            return DispatchOutcome::Reply(reply);
         }
         let Some(key) = args
             .get("vault_key")
@@ -7664,6 +7764,11 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
+        // The log says who opens it before anybody can read what is in it (DEC-66).
+        let opened = JsonValue::obj(vec![("event", JsonValue::str_val("crash.vault_opened"))]);
+        if let Err(e) = self.record_and_apply(op_id, principal, kind, opened) {
+            return DispatchOutcome::Reply(Self::record_error(request_id, posture, surface, &e));
+        }
         self.crashes.unlock_vault(key);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
@@ -8143,7 +8248,7 @@ impl HostedState {
         }
     }
 
-    fn handle_identity_grant_approval(
+    fn handle_identity_may_approve(
         &mut self,
         request_id: &str,
         posture: MediationPosture,
@@ -8164,7 +8269,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        match self.identity.attempt_grant_approval_with_key(key_id) {
+        match self.identity.may_approve(key_id) {
             Ok(()) => DispatchOutcome::Reply(Self::ok_envelope(
                 request_id,
                 posture,
@@ -8669,7 +8774,7 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        let Some(mut anchor) = self.recorded.anchors.get(anchor_id).cloned() else {
+        let Some(anchor) = self.recorded.anchors.get(anchor_id).cloned() else {
             return DispatchOutcome::Reply(Self::err_envelope(
                 request_id,
                 posture,
@@ -8679,20 +8784,6 @@ impl HostedState {
                 JsonValue::Null,
             ));
         };
-        if let Some(bad_hash) = args
-            .get("tamper_cut_hash")
-            .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            anchor.cut_hash = bad_hash.to_string();
-            anchor.anchor_digest = blake3_hex(
-                format!(
-                    "FOS-ANCHOR-V1\0{}\0{}\0{}\0{}",
-                    anchor.cut_seq, anchor.cut_hash, anchor.table, anchor.result_hash
-                )
-                .as_bytes(),
-            );
-        }
         match verify_anchor(&self.witness, self.retention_floor_seq, &anchor) {
             Ok(AsOfOutcome::Verified {
                 cut_seq,
@@ -8774,19 +8865,6 @@ impl HostedState {
                 ));
             }
         };
-        let tamper_bundle = match Self::parse_opt_bool(args, "tamper_bundle") {
-            Ok(opt) => opt.unwrap_or(false),
-            Err(msg) => {
-                return DispatchOutcome::Reply(Self::err_envelope(
-                    request_id,
-                    posture,
-                    surface,
-                    "INVALID_ARGUMENT",
-                    &msg,
-                    JsonValue::Null,
-                ));
-            }
-        };
         let exp1 = match export_checkpoint_closure(&self.witness, prefix_seq, granted_units) {
             Ok(e) => e,
             Err(e) => {
@@ -8814,15 +8892,7 @@ impl HostedState {
             }
         };
         let deterministic_bytes = exp1.canonical_bytes == exp2.canonical_bytes;
-        let mut raw = exp1.canonical_bytes.clone();
-        if tamper_bundle {
-            if let Some(pos) = raw.windows(8).position(|w| w == b"\"schema\"") {
-                raw[pos + 1] = b'X';
-            } else if let Some(first) = raw.first_mut() {
-                *first ^= 0xFF;
-            }
-        }
-        let verified = match verify_export_closure(&raw) {
+        let verified = match verify_export_closure(&exp1.canonical_bytes) {
             Ok(v) => v,
             Err(PlaneError::ChainTampered(msg)) => {
                 return DispatchOutcome::Reply(Self::err_envelope(
@@ -8861,7 +8931,7 @@ impl HostedState {
         if restore_dir.exists() {
             durable::discard(&restore_dir);
         }
-        let restore_res = restore_into_fresh_profile(&raw, &restore_dir);
+        let restore_res = restore_into_fresh_profile(&exp1.canonical_bytes, &restore_dir);
         durable::discard(&restore_dir);
         let restored = match restore_res {
             Ok(r) => r,
@@ -8890,7 +8960,10 @@ impl HostedState {
                     "closure_digest",
                     JsonValue::str_val(&verified.closure_digest),
                 ),
-                ("bundle_bytes", JsonValue::Int(raw.len() as i64)),
+                (
+                    "bundle_bytes",
+                    JsonValue::Int(exp1.canonical_bytes.len() as i64),
+                ),
                 ("deterministic_bytes", JsonValue::Bool(deterministic_bytes)),
                 ("offline_verified", JsonValue::Bool(true)),
                 (
@@ -9346,7 +9419,7 @@ impl HostedState {
         }
     }
 
-    fn handle_fos_frame(&mut self, line: &str) -> DispatchOutcome {
+    fn handle_fos_frame(&mut self, line: &str, operator: bool, peer: Peer) -> DispatchOutcome {
         let req = match parse_json(line) {
             Ok(v) if matches!(v, JsonValue::Object(_)) => v,
             Ok(_) => {
@@ -9370,6 +9443,34 @@ impl HostedState {
                 ));
             }
         };
+        self.answer("fos", &req, operator, peer)
+    }
+
+    /// The reply to a request from a socket, as it goes out.
+    fn answer(
+        &mut self,
+        surface: &str,
+        req: &JsonValue,
+        operator: bool,
+        peer: Peer,
+    ) -> DispatchOutcome {
+        let method = req.get("method").and_then(JsonValue::as_str);
+        let method = method.and_then(Method::named);
+        match self.outcome(surface, req, operator, peer) {
+            DispatchOutcome::Reply(reply) => DispatchOutcome::Reply(Way::Out.reply(reply, method)),
+            dropped => dropped,
+        }
+    }
+
+    /// What a request from a socket does. Its session says who sent it, whatever
+    /// form it came in.
+    fn outcome(
+        &mut self,
+        surface: &str,
+        req: &JsonValue,
+        operator: bool,
+        peer: Peer,
+    ) -> DispatchOutcome {
         let Some(req_id) = req
             .get("request_id")
             .and_then(JsonValue::as_str)
@@ -9379,7 +9480,7 @@ impl HostedState {
             return DispatchOutcome::Reply(Self::err_envelope(
                 "invalid",
                 MediationPosture::ObserveOnly,
-                "fos",
+                surface,
                 "INVALID_ARGUMENT",
                 "missing non-empty `request_id`",
                 JsonValue::Null,
@@ -9392,7 +9493,7 @@ impl HostedState {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     &req_id,
                     MediationPosture::ObserveOnly,
-                    "fos",
+                    surface,
                     "INVALID_ARGUMENT",
                     "`tool_participating` must be a boolean",
                     JsonValue::Null,
@@ -9409,7 +9510,7 @@ impl HostedState {
             return DispatchOutcome::Reply(Self::err_envelope(
                 &req_id,
                 posture,
-                "fos",
+                surface,
                 "INVALID_ARGUMENT",
                 "missing non-empty `principal`",
                 JsonValue::Null,
@@ -9424,7 +9525,7 @@ impl HostedState {
             return DispatchOutcome::Reply(Self::err_envelope(
                 &req_id,
                 posture,
-                "fos",
+                surface,
                 "INVALID_ARGUMENT",
                 "missing non-empty `method`",
                 JsonValue::Null,
@@ -9437,7 +9538,7 @@ impl HostedState {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     &req_id,
                     posture,
-                    "fos",
+                    surface,
                     "INVALID_ARGUMENT",
                     "`op_id` must be a non-empty string",
                     JsonValue::Null,
@@ -9451,7 +9552,7 @@ impl HostedState {
                 return DispatchOutcome::Reply(Self::err_envelope(
                     &req_id,
                     posture,
-                    "fos",
+                    surface,
                     "INVALID_ARGUMENT",
                     "`args` must be a JSON object",
                     JsonValue::Null,
@@ -9459,15 +9560,48 @@ impl HostedState {
             }
         };
 
-        let reply_id = if let Some(spoofed) = self.faults.mismatch_next_fos_req_id.take() {
-            spoofed
+        let asked = Method::named(&method);
+        let served = if operator {
+            asked.is_some_and(|method| FOR_OPERATORS.contains(&method))
         } else {
-            req_id
+            asked != Some(Method::ApprovalVote)
         };
+        let caller = if !served {
+            Err(WorkflowError::new(
+                "WRONG_CHANNEL",
+                "approvals are given on the operator's socket, and nothing else is done there",
+                JsonValue::Null,
+            ))
+        } else if asked == Some(Method::SessionRegister) {
+            session::newcomer(req, &principal, operator, peer)
+        } else {
+            let secret = req.get("session").and_then(JsonValue::as_str);
+            let sessions = &self.sessions;
+            sessions.caller(secret, &principal, operator, peer, now_ms())
+        };
+        let caller = match caller {
+            Ok(caller) => caller,
+            Err(e) => return Self::refusal(&req_id, posture, surface, &e),
+        };
+        // A client that names the interface was made from it. Another version may
+        // mean something else by the same words.
+        let made_for = req.get("interface").filter(|v| **v != JsonValue::Null);
+        if let (Some(made_for), Some(asked)) = (made_for, asked)
+            && made_for.as_str() != Some(asked.contract().interface)
+        {
+            let here = asked.contract().interface;
+            let why = format!(
+                "`{method}` belongs to `{here}` here, and the request names another interface"
+            );
+            let refusal = WorkflowError::new("INTERFACE_MISMATCH", why, JsonValue::Null);
+            return Self::refusal(&req_id, posture, surface, &refusal);
+        }
+        let planted = (surface == "fos").then(|| self.faults.mismatch_next_fos_req_id.take());
+        let reply_id = planted.flatten().unwrap_or(req_id);
         self.dispatch_method(
-            "fos",
+            surface,
             &reply_id,
-            &principal,
+            &caller,
             participating,
             &op_id,
             &method,
@@ -9475,147 +9609,33 @@ impl HostedState {
         )
     }
 
-    const BASE_METHODS: &'static [&'static str] = &[
-        "session.register",
-        "depot.publish",
-        "oci.import",
-        "oci.list",
-        "service.list",
-        "service.status",
-        "service.token",
-        "service.start",
-        "service.stop",
-        "service.fault",
-        "service.restart",
-        "service.ping",
-        "service.check-auth",
-        "approval.challenge",
-        "approval.vote",
-        "approval.status",
-        "secret.unlock",
-        "secret.add",
-        "secret.list",
-        "secret.issue-ref",
-        "secret.sign",
-        "secret.rotate",
-        "secret.revoke",
-        "secret.export-raw",
-        "plane.doctor",
-        "plane.confinement",
-        "config.get",
-        "config.commit",
-        "config.rollback",
-        "config.trial.start",
-        "config.trial.eval",
-        "config.views",
-        "config.import-view",
-        "audit.record",
-        "audit.checkpoint",
-        "audit.cert.use",
-        "audit.cert.non-use",
-        "crash.list",
-        "crash.view",
-        "crash.seal-core",
-        "crash.harvest",
-        "crash.unlock-vault",
-        "crash.open-harvest",
-        "graph.add-node",
-        "graph.add-edge",
-        "graph.query",
-        "identity.enroll",
-        "identity.password-login",
-        "identity.grant-approval",
-        "identity.delegate",
-        "identity.revoke",
-        "identity.auth",
-        "identity.bind-agent",
-        "anchor.as-of",
-        "anchor.capture",
-        "anchor.verify",
-        "anchor.export-verify",
-        "exposure.status",
-        "exposure.reserve",
-        "exposure.cancel",
-        "exposure.reconcile",
-        "capsule.assemble",
-        "lease.acquire",
-        "mail.send",
-        "atlas.query",
-        "atlas.rebuild",
-        "session.replay",
-        "op.reconcile",
-    ];
-
-    const WORKSPACE_METHODS: &'static [&'static str] = &[
-        "oci.materialize",
-        "workspace.situation",
-        "workspace.atlas",
-        "workspace.budget.carve",
-        "workspace.lease.acquire",
-        "workspace.lease.renew",
-        "workspace.lease.release",
-        "workspace.lease.list",
-        "workspace.edit",
-        "workspace.edit.status",
-        "workspace.epoch.advance",
-        "workspace.idem.compact",
-        "workspace.undo",
-        "workspace.swarm.run",
-        "workspace.swarm.status",
-        "workspace.fork",
-        "workspace.fork.edit",
-        "workspace.compare",
-        "workspace.promote",
-        "workspace.discard",
-    ];
-
-    fn is_served_method(method: &str) -> bool {
-        Self::BASE_METHODS.contains(&method) || Self::WORKSPACE_METHODS.contains(&method)
-    }
-
-    fn supports_dry_run(method: &str) -> bool {
-        method == "workspace.edit"
-    }
-
-    // Existing HST.02 operator surface. Only the in-process server owner
-    // can grant this view. Ordinary socket peers use the Nerve catalogue.
-    fn operator_tools(&self) -> Vec<JsonValue> {
-        let mut tool_names: Vec<&str> = Self::BASE_METHODS.to_vec();
-        if self.workspace_root.is_some() {
-            tool_names.extend_from_slice(Self::WORKSPACE_METHODS);
-        }
-        tool_names
-            .iter()
-            .map(|name| {
-                JsonValue::obj(vec![
-                    ("name", JsonValue::str_val(*name)),
-                    ("surface", JsonValue::str_val("mcp")),
-                    (
-                        "inputSchema",
-                        JsonValue::obj(vec![("type", JsonValue::str_val("object"))]),
-                    ),
-                ])
-            })
-            .collect()
+    /// The methods that an agent can use on this plane.
+    fn offered(&self) -> impl Iterator<Item = &'static Contract> {
+        let bound = self.workspace_root.is_some();
+        let usable = |of: &&Contract| !matches!(of.authority, Authority::Vote | Authority::Never);
+        let served = CONTRACTS.iter().filter(usable);
+        served.filter(move |of| bound || !of.name.starts_with("workspace."))
     }
 }
 
-/// Real multi-surface Unix-domain-socket server (`nerve.sock` + `mcp.sock`)
-/// confined strictly inside `ProfileJail`.
+/// Real multi-surface Unix-domain-socket server (`nerve.sock`, `mcp.sock` and
+/// `oper.sock`) confined strictly inside `ProfileJail`.
 pub struct HostedServer {
     state: Arc<Mutex<HostedState>>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
     nerve_sock: PathBuf,
     mcp_sock: PathBuf,
+    operator_sock: PathBuf,
     nerve_thread: Option<JoinHandle<()>>,
     mcp_thread: Option<JoinHandle<()>>,
+    operator_thread: Option<JoinHandle<()>>,
 }
 
 impl HostedServer {
     pub fn start(jail: ProfileJail) -> Result<Self, PlaneError> {
         let (serving, stores) = Self::claim(&jail)?;
-        Self::start_internal(jail, None, serving, stores)
+        Self::start_internal(jail, None, None, serving, stores)
     }
 
     pub fn start_with_workspace(
@@ -9623,21 +9643,23 @@ impl HostedServer {
         workspace_root: PathBuf,
     ) -> Result<Self, PlaneError> {
         let (serving, stores) = Self::claim(&jail)?;
-        Self::start_internal(jail, Some(workspace_root), serving, stores)
+        Self::start_internal(jail, Some(workspace_root), None, serving, stores)
     }
 
     /// Start for an operator: only on a profile that belongs to this workspace,
-    /// checked before any socket exists.
+    /// checked before any socket exists. `passphrase` opens its vault.
     pub fn serve_workspace(
         profile_root: &Path,
         workspace_root: &Path,
+        passphrase: Option<&str>,
     ) -> Result<Self, WorkflowError> {
         WorkspaceJail::open(workspace_root)?;
         let jail = ProfileJail::open(profile_root).map_err(WorkflowError::from_plane)?;
         let (serving, stores) = Self::claim(&jail).map_err(WorkflowError::from_plane)?;
         let profile = WorkspaceProfile::offline(profile_root).holding(&stores);
         workspace_situation(profile, workspace_root)?;
-        Self::start_internal(jail, Some(workspace_root.to_path_buf()), serving, stores)
+        let workspace_root = Some(workspace_root.to_path_buf());
+        Self::start_internal(jail, workspace_root, passphrase, serving, stores)
             .map_err(WorkflowError::from_plane)
     }
 
@@ -9703,38 +9725,39 @@ impl HostedServer {
     fn start_internal(
         jail: ProfileJail,
         workspace_root: Option<PathBuf>,
+        passphrase: Option<&str>,
         serving: WorkspaceLock,
         stores: WorkspaceLock,
     ) -> Result<Self, PlaneError> {
         let tool = mcp::situation_tool()?;
-        // Both sockets come first, because a full disk can refuse them. Opening the
+        // The sockets come first, because a full disk can refuse them. Opening the
         // stores cuts unfinished lines, and only a running server can report that.
-        let unbind = |sock: &Path| {
-            durable::discard(sock);
+        let unbind = |socks: &[&Path]| {
+            for sock in socks {
+                durable::discard(sock);
+            }
         };
         let (nerve_listener, nerve_sock) = Self::bind_private_unix_socket(&jail, NERVE_SOCK)?;
-        let (mcp_listener, mcp_sock) =
-            Self::bind_private_unix_socket(&jail, MCP_SOCK).inspect_err(|_| unbind(&nerve_sock))?;
-        let opened = match workspace_root {
-            Some(ws) => HostedState::open_with_workspace(jail, ws),
-            None => HostedState::open(jail),
-        };
-        let mut state = opened.inspect_err(|_| {
-            unbind(&nerve_sock);
-            unbind(&mcp_sock);
-        })?;
+        let (mcp_listener, mcp_sock) = Self::bind_private_unix_socket(&jail, MCP_SOCK)
+            .inspect_err(|_| unbind(&[&nerve_sock]))?;
+        let (operator_listener, operator_sock) =
+            Self::bind_private_unix_socket(&jail, OPERATOR_SOCK)
+                .inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock]))?;
+        let opened = HostedState::open_internal(jail, workspace_root, passphrase);
+        let mut state =
+            opened.inspect_err(|_| unbind(&[&nerve_sock, &mcp_sock, &operator_sock]))?;
         drop(stores);
         state.serving = Some(serving);
         let state = Arc::new(Mutex::new(state));
         let stop = Arc::new(AtomicBool::new(false));
         let handled = Arc::new(AtomicU64::new(0));
 
-        let nerve_thread = spawn_listener(
-            nerve_listener,
-            Arc::clone(&state),
-            Arc::clone(&stop),
-            Arc::clone(&handled),
-        );
+        let listen = |listener, operator| {
+            let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
+            spawn_listener(listener, operator, state, stop, Arc::clone(&handled))
+        };
+        let nerve_thread = listen(nerve_listener, false);
+        let operator_thread = listen(operator_listener, true);
         let mcp_thread = mcp::listen(
             mcp_listener,
             Arc::clone(&state),
@@ -9749,8 +9772,10 @@ impl HostedServer {
             handled,
             nerve_sock,
             mcp_sock,
+            operator_sock,
             nerve_thread: Some(nerve_thread),
             mcp_thread: Some(mcp_thread),
+            operator_thread: Some(operator_thread),
         })
     }
 
@@ -9766,15 +9791,20 @@ impl HostedServer {
         &self.mcp_sock
     }
 
+    pub fn operator_socket(&self) -> &Path {
+        &self.operator_sock
+    }
+
     pub fn state(&self) -> &Arc<Mutex<HostedState>> {
         &self.state
     }
 
-    /// Cleanly stop both Unix listeners, join threads, unlink sockets, and verify teardown.
+    /// Cleanly stop the Unix listeners, join threads, unlink sockets, and verify teardown.
     pub fn shutdown(mut self) -> Result<bool, PlaneError> {
         self.stop.store(true, Ordering::SeqCst);
         end_listener(&self.nerve_sock, self.nerve_thread.take());
         end_listener(&self.mcp_sock, self.mcp_thread.take());
+        end_listener(&self.operator_sock, self.operator_thread.take());
         if let Ok(mut guard) = self.state.lock() {
             guard.reap_all_services();
             #[expect(
@@ -9786,23 +9816,24 @@ impl HostedServer {
                 guard.save_view()
             });
         }
-        if fs::symlink_metadata(&self.nerve_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
-            durable::remove(&self.nerve_sock)?;
-        }
-        if fs::symlink_metadata(&self.mcp_sock).is_ok_and(|meta| meta.file_type().is_socket()) {
-            durable::remove(&self.mcp_sock)?;
+        let socks = [&self.nerve_sock, &self.mcp_sock, &self.operator_sock];
+        for sock in socks {
+            if fs::symlink_metadata(sock).is_ok_and(|meta| meta.file_type().is_socket()) {
+                durable::remove(sock)?;
+            }
         }
         // The sockets are gone, so the next server may bind its own.
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .serving = None;
-        Ok(!self.nerve_sock.exists() && !self.mcp_sock.exists())
+        Ok(!socks.iter().any(|sock| sock.exists()))
     }
 }
 
 fn spawn_listener(
     listener: UnixListener,
+    operator: bool,
     state: Arc<Mutex<HostedState>>,
     stop: Arc<AtomicBool>,
     handled: Arc<AtomicU64>,
@@ -9823,7 +9854,7 @@ fn spawn_listener(
                 }
                 let (state, handled, stop) = (&state, &handled, &stop);
                 let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                    serve_nerve_connection(stream, state, handled, stop);
+                    serve_nerve_connection(stream, operator, state, handled, stop);
                 });
                 if let Ok(worker) = worker {
                     live.push(worker);
@@ -9835,6 +9866,7 @@ fn spawn_listener(
 
 fn serve_nerve_connection(
     mut stream: UnixStream,
+    operator: bool,
     state: &Mutex<HostedState>,
     handled: &AtomicU64,
     stop: &AtomicBool,
@@ -9890,11 +9922,12 @@ fn serve_nerve_connection(
     if trimmed.is_empty() {
         return;
     }
+    let peer = Peer::of(&stream);
     let outcome = {
         let Ok(mut guard) = state.lock() else {
             return;
         };
-        guard.handle_fos_frame(trimmed)
+        guard.handle_fos_frame(trimmed, operator, peer)
     };
     // Increment before writing the reply so any client observing the reply (or EOF on
     // DropConnection) is guaranteed to see the updated `handled_requests()` count.
@@ -9982,14 +10015,26 @@ impl PendingCallTable {
     }
 }
 
+/// End a child in this way while its input stays open. `wait` closes the input first,
+/// and a worker ends by itself when that happens. On a busy computer it was faster
+/// than the signal that the server had sent, and the crash got the wrong cause.
+fn with_open_input<T>(child: &mut Child, end: impl FnOnce(&mut Child) -> T) -> T {
+    let input = child.stdin.take();
+    let ended = end(child);
+    child.stdin = input;
+    ended
+}
+
 /// Stop a child and wait for its end.
 #[expect(
     clippy::let_underscore_must_use,
     reason = "only a child that has ended already cannot be stopped"
 )]
 fn end_child(child: &mut Child) -> Option<ExitStatus> {
-    let _ = child.kill();
-    child.wait().ok()
+    with_open_input(child, |child| {
+        let _ = child.kill();
+        child.wait().ok()
+    })
 }
 
 /// Wake the listener of this socket, which then sees that it has to stop, and
@@ -10040,7 +10085,20 @@ fn roundtrip_unix(sock_path: &Path, payload: &JsonValue) -> Result<JsonValue, Pl
     parse_json(line.trim()).map_err(|e| PlaneError::TransportInterrupted(format!("bad json: {e}")))
 }
 
-/// Real `fos` CLI Unix-socket client speaking Nerve envelopes over `nerve.sock`.
+/// The arguments of a call with their wide integers in the form for a request.
+fn as_sent(method: &str, args: JsonValue) -> JsonValue {
+    match Method::named(method) {
+        Some(method) => method.contract().as_sent(args),
+        None => args,
+    }
+}
+
+/// The secrets of the sessions of this process, by socket and principal.
+static SECRETS: Mutex<BTreeMap<(PathBuf, String), String>> = Mutex::new(BTreeMap::new());
+
+/// Real `fos` CLI Unix-socket client speaking Nerve envelopes over `nerve.sock`. It
+/// takes and gives numbers where a definition has them, and sends the wide ones as
+/// the text that they are on a socket (`fos-zckc7.22`).
 pub struct FosUnixClient {
     sock_path: PathBuf,
     next_id: u64,
@@ -10064,6 +10122,39 @@ impl FosUnixClient {
         &mut self.pending
     }
 
+    /// The secret of this principal. Until the server knows it, only
+    /// `session.register` can use it.
+    fn secret_of(&self, principal: &str) -> Result<String, PlaneError> {
+        let mut known = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (self.sock_path.clone(), principal.to_owned());
+        if let Some(secret) = known.get(&key) {
+            return Ok(secret.clone());
+        }
+        let secret = session::new_secret().map_err(|e| PlaneError::Io(e.to_string()))?;
+        known.insert(key, secret.clone());
+        Ok(secret)
+    }
+
+    /// Tell the server about this principal. The first request of a new one does
+    /// this by itself.
+    pub fn introduce(&self, principal: &str) -> Result<(), PlaneError> {
+        let frame = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("introduce")),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val(principal)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("session", JsonValue::str_val(self.secret_of(principal)?)),
+            ("method", JsonValue::str_val("session.register")),
+        ]);
+        let reply = roundtrip_unix(&self.sock_path, &frame)?;
+        let code = reply.get("error").and_then(|e| e.get("code"));
+        code.and_then(JsonValue::as_str).map_or(Ok(()), |code| {
+            Err(PlaneError::InvalidInput(format!(
+                "`{principal}` was not introduced: {code}"
+            )))
+        })
+    }
+
     pub fn call_with_id(
         &mut self,
         request_id: &str,
@@ -10073,17 +10164,28 @@ impl FosUnixClient {
         method: &str,
         args: JsonValue,
     ) -> Result<JsonValue, PlaneError> {
+        let secret = self.secret_of(principal)?;
         self.pending.register(request_id, method)?;
         let req = JsonValue::obj(vec![
             ("request_id", JsonValue::str_val(request_id)),
             ("surface", JsonValue::str_val("fos")),
             ("principal", JsonValue::str_val(principal)),
+            ("session", JsonValue::str_val(secret)),
             ("tool_participating", JsonValue::Bool(participating)),
             ("op_id", JsonValue::str_val(op_id)),
             ("method", JsonValue::str_val(method)),
-            ("args", args),
+            ("args", as_sent(method, args)),
         ]);
-        let reply = match roundtrip_unix(&self.sock_path, &req) {
+        // A request without a session was not looked at. So it can be sent again.
+        let answer = roundtrip_unix(&self.sock_path, &req).and_then(|reply| {
+            let code = reply.get("error").and_then(|e| e.get("code"));
+            if code.and_then(JsonValue::as_str) != Some("SESSION_UNKNOWN") {
+                return Ok(reply);
+            }
+            self.introduce(principal)?;
+            roundtrip_unix(&self.sock_path, &req)
+        });
+        let reply = match answer {
             Ok(r) => r,
             Err(e) => {
                 self.pending.abort(request_id);
@@ -10096,7 +10198,7 @@ impl FosUnixClient {
             .and_then(JsonValue::as_str)
             .unwrap_or("<missing>");
         self.pending.resolve(request_id, observed)?;
-        Ok(reply)
+        Ok(Way::Back.reply(reply, Method::named(method)))
     }
 
     pub fn call(
@@ -10113,21 +10215,41 @@ impl FosUnixClient {
     }
 }
 
-/// Real MCP JSON-RPC 2.0 Unix-socket client speaking over `mcp.sock`.
-pub struct McpUnixClient<'a> {
-    server: &'a HostedServer,
+/// Real MCP JSON-RPC 2.0 Unix-socket client speaking over `mcp.sock`. Each request
+/// has a channel of its own, which presents the session of its principal.
+pub struct McpUnixClient {
+    sock_path: PathBuf,
+    /// Knows the sessions of this process and introduces new ones.
+    sessions: FosUnixClient,
     next_id: u64,
     pending: PendingCallTable,
 }
 
-impl<'a> McpUnixClient<'a> {
-    /// The profile owner can bind HST.02 calls locally. Knowing the socket
-    /// pathname alone does not confer this authority.
-    pub fn new(server: &'a HostedServer) -> Self {
+impl McpUnixClient {
+    pub fn new(server: &HostedServer) -> Self {
         Self {
-            server,
+            sock_path: server.mcp_socket().to_path_buf(),
+            sessions: FosUnixClient::new(server.nerve_socket().to_path_buf()),
             next_id: 1,
             pending: PendingCallTable::new(),
+        }
+    }
+
+    fn request_as(
+        &self,
+        principal: &str,
+        participating: bool,
+        request: &JsonValue,
+    ) -> Result<JsonValue, PlaneError> {
+        let secret = self.sessions.secret_of(principal)?;
+        let who = (principal, secret.as_str(), participating);
+        match mcp::request_as(&self.sock_path, who, request) {
+            // The handshake was refused, so the request was not sent yet.
+            Err(PlaneError::InvalidInput(why)) if why.starts_with("SESSION_UNKNOWN") => {
+                self.sessions.introduce(principal)?;
+                mcp::request_as(&self.sock_path, who, request)
+            }
+            reply => reply,
         }
     }
 
@@ -10148,7 +10270,7 @@ impl<'a> McpUnixClient<'a> {
             ("id", JsonValue::str_val(&req_id)),
             ("method", JsonValue::str_val("tools/list")),
         ]);
-        let reply = match mcp::operator_request(self.server, &req, "profile", participating, "") {
+        let reply = match self.request_as("profile", participating, &req) {
             Ok(r) => r,
             Err(e) => {
                 self.pending.abort(&req_id);
@@ -10173,6 +10295,11 @@ impl<'a> McpUnixClient<'a> {
         arguments: JsonValue,
     ) -> Result<JsonValue, PlaneError> {
         self.pending.register(request_id, tool_name)?;
+        let method = Method::of_tool(tool_name).or_else(|| Method::named(tool_name));
+        let arguments = match method {
+            Some(method) => method.contract().as_sent(arguments),
+            None => arguments,
+        };
         let req = JsonValue::obj(vec![
             ("jsonrpc", JsonValue::str_val("2.0")),
             ("id", JsonValue::str_val(request_id)),
@@ -10182,11 +10309,14 @@ impl<'a> McpUnixClient<'a> {
                 JsonValue::obj(vec![
                     ("name", JsonValue::str_val(tool_name)),
                     ("arguments", arguments),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![(mcp::OP_ID_KEY, JsonValue::str_val(op_id))]),
+                    ),
                 ]),
             ),
         ]);
-        let reply = match mcp::operator_request(self.server, &req, principal, participating, op_id)
-        {
+        let mut reply = match self.request_as(principal, participating, &req) {
             Ok(r) => r,
             Err(e) => {
                 self.pending.abort(request_id);
@@ -10198,6 +10328,13 @@ impl<'a> McpUnixClient<'a> {
             .and_then(JsonValue::as_str)
             .unwrap_or("<missing>");
         self.pending.resolve(request_id, observed)?;
+        if let JsonValue::Object(fields) = &mut reply
+            && let Some(JsonValue::Object(result)) = fields.get_mut("result")
+            && let Some(envelope) = result.get_mut("structuredContent")
+        {
+            let sent = std::mem::replace(envelope, JsonValue::Null);
+            *envelope = Way::Back.reply(sent, method);
+        }
         Ok(reply)
     }
 
@@ -10339,11 +10476,12 @@ mod settle_tests {
     ];
 
     fn request(state: &mut HostedState, op_id: &str, method: &str) -> JsonValue {
-        let args = JsonValue::obj(vec![
+        let args = Method::named(method).unwrap().contract().of_these(vec![
             ("root_name", JsonValue::str_val(op_id)),
             ("content", JsonValue::str_val(op_id)),
         ]);
-        match state.dispatch_method("fos", "r", "a", true, op_id, method, &args) {
+        let (caller, args) = (Caller::local("a"), as_sent(method, args));
+        match state.dispatch_method("fos", "r", &caller, true, op_id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
             DispatchOutcome::DropConnection => panic!("no reply to {op_id}"),
         }
@@ -10513,10 +10651,11 @@ mod settle_tests {
             for name in ["path", "idempotency_key", "root_name", "content"] {
                 args.push((name, text.clone()));
             }
-            let args = JsonValue::obj(args);
+            let args = Method::named(method).unwrap().contract().of_these(args);
             let who = ["a", "b", "c"][(random >> 50) as usize % 3];
             let before = WHOLE_VIEWS.get();
-            let reply = state.dispatch_method("fos", "r", who, true, &op_id, method, &args);
+            let who = Caller::local(who);
+            let reply = state.dispatch_method("fos", "r", &who, true, &op_id, method, &args);
             let DispatchOutcome::Reply(reply) = reply else {
                 panic!("no reply to {op_id}");
             };
@@ -10657,7 +10796,7 @@ mod settle_tests {
             let DispatchOutcome::Reply(reply) = state.dispatch_method(
                 "fos",
                 "r-probe",
-                "probe",
+                &Caller::local("probe"),
                 true,
                 "op-probe-9999",
                 "lease.acquire",
@@ -10865,7 +11004,7 @@ mod lease_tests {
     const HALF_HOUR: u64 = 1_800_000;
 
     pub(super) struct Plane {
-        root: PathBuf,
+        pub(super) root: PathBuf,
         pub(super) ws: PathBuf,
         pub(super) state: HostedState,
         ops: u64,
@@ -10901,9 +11040,27 @@ mod lease_tests {
             method: &str,
             args: Vec<(&str, JsonValue)>,
         ) -> JsonValue {
+            self.call_as(&Caller::local(who), method, &JsonValue::obj(args))
+        }
+
+        /// The same call from an agent at a socket.
+        pub(super) fn agent(&mut self, who: &str, method: &str, args: &JsonValue) -> JsonValue {
+            let caller = Caller {
+                operator: false,
+                ..Caller::local(who)
+            };
+            self.call_as(&caller, method, args)
+        }
+
+        pub(super) fn call_as(
+            &mut self,
+            who: &Caller,
+            method: &str,
+            args: &JsonValue,
+        ) -> JsonValue {
             self.ops += 1;
-            let op_id = format!("{who}-{}", self.ops);
-            let (state, args) = (&mut self.state, JsonValue::obj(args));
+            let op_id = format!("{}-{}", who.principal, self.ops);
+            let (state, args) = (&mut self.state, as_sent(method, args.clone()));
             match state.dispatch_method("fos", "r", who, true, &op_id, method, &args) {
                 DispatchOutcome::Reply(reply) => reply,
                 DispatchOutcome::DropConnection => panic!("no reply to {op_id}"),
@@ -10915,7 +11072,8 @@ mod lease_tests {
             self.state = HostedState::open_with_workspace(jail, self.ws.clone()).unwrap();
         }
 
-        pub(super) fn remove(self) {
+        pub(super) fn remove(mut self) {
+            self.state.reap_all_services();
             drop(self.state);
             fs::remove_dir_all(&self.root).unwrap();
             fs::remove_dir_all(&self.ws).unwrap();
@@ -10946,7 +11104,10 @@ mod lease_tests {
         let run = || ("run_id", JsonValue::str_val("s"));
         let edit = || vec![path("a"), ("content", text("one")), key()];
         let calls = [
-            ("budget.carve", vec![("amount", JsonValue::Int(100))]),
+            (
+                "budget.carve",
+                vec![("agent", text("a")), ("amount", JsonValue::Int(100))],
+            ),
             ("lease.acquire", vec![path("a")]),
             ("lease.renew", vec![path("a")]),
             ("lease.list", vec![]),
@@ -11017,28 +11178,18 @@ mod lease_tests {
         let branch = |s: &str| ("branch", JsonValue::str_val(s));
         let key = |s: &str| ("idempotency_key", JsonValue::str_val(s));
         let run = || ("run_id", JsonValue::str_val("s"));
+        let preview = || ("dry_run", JsonValue::Bool(true));
 
-        let mut plane = Plane::new("inc");
-        let passphrase = std::env::var("FOS_VAULT_PASSPHRASE")
-            .unwrap_or_else(|_| "frankenos-operator-unlock".to_string());
-        let unlock = plane.call(
-            "operator",
-            "secret.unlock",
-            vec![("passphrase", text(&passphrase))],
-        );
-        assert_eq!(code(&unlock), "ok", "{unlock:?}");
-        let secret_val = "SUPER-SECRET-TOKEN-999";
-        let added = plane.call(
-            "operator",
-            "secret.add",
-            vec![("secret_id", text("api_key")), ("value", text(secret_val))],
-        );
-        assert_eq!(code(&added), "ok", "{added:?}");
+        let mut plane = super::approval_tests::with_key("inc");
+        let secret_val = "a-value-that-is-long";
         let secrets_log = plane.root.join("secrets-witness.log");
         assert!(fs::metadata(&secrets_log).unwrap().len() > 0);
 
         let calls = [
-            ("budget.carve", vec![("amount", JsonValue::Int(200))]),
+            (
+                "budget.carve",
+                vec![("agent", text("a")), ("amount", JsonValue::Int(200))],
+            ),
             ("lease.acquire", vec![path("a")]),
             ("lease.renew", vec![path("a")]),
             ("lease.list", vec![]),
@@ -11052,9 +11203,12 @@ mod lease_tests {
                 vec![branch("f"), path("b"), ("content", text("two"))],
             ),
             ("compare", vec![]),
+            ("promote", vec![branch("f"), preview()]),
             ("promote", vec![branch("f")]),
             ("fork", vec![branch("g")]),
+            ("discard", vec![branch("g"), preview()]),
             ("discard", vec![branch("g")]),
+            ("undo", vec![preview()]),
             ("undo", vec![]),
             ("lease.release", vec![path("a")]),
             ("epoch.advance", vec![("epoch", JsonValue::Int(1))]),
@@ -11141,7 +11295,7 @@ mod lease_tests {
             vec![
                 path("a"),
                 ("content", text(&format!("leak={secret_val}"))),
-                ("epoch", JsonValue::Int(1)),
+                ("key_epoch", JsonValue::Int(1)),
             ],
         );
         assert_eq!(code(&exfil), "EXFIL_REFUSED", "{exfil:?}");
@@ -11172,7 +11326,7 @@ mod lease_tests {
             vec![
                 path("a"),
                 ("content", text("clean-1")),
-                ("epoch", JsonValue::Int(1)),
+                ("key_epoch", JsonValue::Int(1)),
             ],
         );
         assert_eq!(
@@ -11189,7 +11343,7 @@ mod lease_tests {
             vec![
                 path("a"),
                 ("content", text("clean-2")),
-                ("epoch", JsonValue::Int(1)),
+                ("key_epoch", JsonValue::Int(1)),
             ],
         );
         assert_eq!(
@@ -11209,7 +11363,7 @@ mod lease_tests {
             vec![
                 path("a"),
                 ("content", text("clean-3")),
-                ("epoch", JsonValue::Int(1)),
+                ("key_epoch", JsonValue::Int(1)),
             ],
         );
         assert_eq!(
@@ -11227,7 +11381,7 @@ mod lease_tests {
             vec![
                 path("a"),
                 ("content", text("clean-4")),
-                ("epoch", JsonValue::Int(1)),
+                ("key_epoch", JsonValue::Int(1)),
             ],
         );
         assert_eq!(code(&clean), "ok", "{clean:?}");
@@ -11351,6 +11505,7 @@ mod lease_tests {
                     call => {
                         let method = CALLS[call % CALLS.len()];
                         let ttl = [None, Some(1_000), Some(4_000)][pick(6, 3)];
+                        let ttl = ttl.filter(|_| method != RELEASE);
                         let mut args = vec![("path", JsonValue::str_val(spelled))];
                         args.extend(ttl.map(|ttl| ("ttl_ms", JsonValue::Int(ttl))));
                         let reply = plane.call(who, method, args);
@@ -11769,7 +11924,8 @@ mod approval_tests {
         method: &str,
         effect: Args,
     ) -> JsonValue {
-        let effect = JsonValue::obj(effect).to_canonical_string();
+        let effect = as_sent(method, JsonValue::obj(effect)).to_canonical_string();
+        let who = asker(method);
         let args = vec![
             ("operation_id", JsonValue::str_val(id)),
             ("effect_method", JsonValue::str_val(method)),
@@ -11778,7 +11934,15 @@ mod approval_tests {
             ("presence_nonce", JsonValue::str_val(nonce)),
             ("ttl_ms", JsonValue::Int(ttl_ms)),
         ];
-        plane.call(OWNER, "approval.challenge", args)
+        plane.call(who, "approval.challenge", args)
+    }
+
+    /// Who asks for the approval of such a request, and sends it.
+    fn asker(method: &str) -> &'static str {
+        match method.starts_with("workspace.") {
+            true => "ann",
+            false => OWNER,
+        }
     }
 
     fn nameserver(head: &str, address: &str) -> Args {
@@ -11791,13 +11955,8 @@ mod approval_tests {
 
     /// Send a request that names this approval.
     fn send(plane: &mut Plane, method: &str, mut args: Args, id: &str) -> JsonValue {
-        let who = if method.starts_with("workspace.") {
-            "ann"
-        } else {
-            OWNER
-        };
         args.push(("approval_op_id", JsonValue::str_val(id)));
-        plane.call(who, method, args)
+        plane.call(asker(method), method, args)
     }
 
     fn vote(plane: &mut Plane, who: &str, challenge: &JsonValue, approved: bool) -> String {
@@ -11981,8 +12140,8 @@ mod approval_tests {
         assert_eq!(status(&mut plane, "ap"), "ready");
         assert_eq!(effects(&plane), 0);
 
-        data(&plane.call("ann", "workspace.fork", branch("")));
         let promote = || vec![("branch", JsonValue::str_val("b"))];
+        data(&plane.call("ann", "workspace.fork", promote()));
         let method = "workspace.promote";
         let challenge = data(&ask_for(&mut plane, "pr", "pr", HOUR_MS, method, promote()));
         assert_eq!(vote(&mut plane, "bob", &challenge, true), "ok");
@@ -12042,7 +12201,10 @@ mod approval_tests {
             let JsonValue::Object(fields) = &rec.payload else {
                 panic!("{rec:?}");
             };
-            for key in fields.keys().filter(|k| *k != "method" && *k != "event") {
+            // Requests of older logs have no digest (`fos-zckc7.18`), and votes in them
+            // do not say who asked.
+            let known = ["method", "event", "request_digest_v1", "asked_by"];
+            for key in fields.keys().filter(|k| !known.contains(&k.as_str())) {
                 damaged(at, key, None);
                 missing += 1;
             }
@@ -12060,6 +12222,7 @@ mod approval_tests {
         damaged(1, "approved", Some(JsonValue::Bool(false)));
         damaged(1, "reviewer_id", Some(JsonValue::str_val("eve")));
         damaged(1, "presence_nonce", Some(JsonValue::str_val("another")));
+        damaged(1, "asked_by", Some(JsonValue::str_val("eve")));
 
         // On disk the chain covers every byte.
         let log = plane.state.witness.log_path().to_owned();
@@ -12124,6 +12287,7 @@ mod approval_tests {
     fn service(plane: &mut Plane, region_id: u64) {
         let service = LiveService {
             name: "svc".into(),
+            started_by: OWNER.into(),
             state: "ready".into(),
             region_id,
             generation: 1,
@@ -12177,10 +12341,25 @@ mod approval_tests {
             assert_eq!(vote(&mut plane, "bob", &asked, true), "ok", "{id}");
             // The reviewer can ask the server what the approval is for.
             let args = vec![("operation_id", JsonValue::str_val(&id))];
-            let told = data(&plane.call("bob", "approval.status", args));
+            let told = data(&plane.call("bob", "approval.status", args.clone()));
             for key in ["effect", "effect_identity", "canonical_digest"] {
                 assert_eq!(told.get(key), asked.get(key), "{id} {key}");
             }
+            // What a vote needs is only for people (`fos-9is0m.1`).
+            assert_eq!(told.get("presence_nonce"), asked.get("presence_nonce"));
+            let agent = Caller {
+                operator: false,
+                ..Caller::local("bob")
+            };
+            let (op_id, args) = (format!("agent-{n}"), JsonValue::obj(args));
+            let state = &mut plane.state;
+            let DispatchOutcome::Reply(told) =
+                state.dispatch_method("fos", "r", &agent, true, &op_id, "approval.status", &args)
+            else {
+                panic!("no reply");
+            };
+            let told = data(&told);
+            assert_eq!(told.get("effect"), asked.get("effect"), "{id}");
             assert!(told.get("presence_nonce").is_none(), "{told:?}");
             identities.push(text(&asked, "effect_identity"));
         }
@@ -12210,6 +12389,15 @@ mod approval_tests {
             }
         }
         assert_eq!(refused, 8 * 7);
+        // For the same request, only the one who asked can use it.
+        for n in [0, 6] {
+            let (method, mut args) = requests[n].clone();
+            args.push(("approval_op_id", JsonValue::str_val(format!("a{n}"))));
+            let reply = plane.call("cat", method, args);
+            assert_eq!(code(&reply), MISMATCH, "a{n}: {reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence")).unwrap();
+            assert_eq!(text(evidence, "asked_by"), asker(method), "a{n}");
+        }
         assert_eq!(plane.state.witness.head_seq(), before);
 
         // The state changes after the vote.
@@ -12259,6 +12447,269 @@ mod approval_tests {
         for n in [1, 2, 3, 5, 6, 7] {
             assert_eq!(status(&mut plane, &format!("a{n}")), "ready", "a{n}");
         }
+        plane.remove();
+    }
+
+    /// The definitions say what a person has to approve. An agent that sends such a
+    /// call without an approval learns how to ask for one, and nothing has happened.
+    #[test]
+    fn fos_zckc7_6_no_effect_begins_without_its_approval() {
+        const SECRET: &str = "words-of-a-secret";
+        let word = |s: &str| JsonValue::str_val(s);
+        let mut plane = Plane::new("gate");
+        fork(&mut plane, "safe");
+        service(&mut plane, 10);
+        introduce(&mut plane, "eve", "d");
+        let trial = |plane: &Plane| {
+            let mut args = nameserver(&head(plane), "10.0.0.54");
+            args.extend([
+                ("trial_id", word("t")),
+                ("deadline_tick", JsonValue::Int(9)),
+            ]);
+            args
+        };
+        // The least that each method takes, about things that are not the caller's.
+        let least = |plane: &Plane, contract: &Contract| {
+            let needed = contract.params.iter().filter(|param| param.required);
+            let mut args: Args = needed.map(|param| (param.name, word("x"))).collect();
+            for (name, value) in &mut args {
+                *value = match *name {
+                    "branch" => word("safe"),
+                    "name" => word("svc"),
+                    "passphrase" | "value" => word(SECRET),
+                    // A reference is for a client that has a session.
+                    "client_id" => word("eve"),
+                    "epoch" | "compact_through_seq" | "now_tick" | "expected_version" => {
+                        JsonValue::Int(1)
+                    }
+                    "target_revision" => JsonValue::Int(0),
+                    _ => continue,
+                };
+            }
+            args.retain(|(name, _)| !["expected_head", "changes", "trial_id"].contains(name));
+            if contract.params.iter().any(|param| param.name == "changes") {
+                args.extend(trial(plane));
+            }
+            args.push(("clearance", word("private_secret")));
+            args.push(("vault_key", word(SECRET)));
+            contract.of_these(args)
+        };
+        for args in [vec![], vec![("vault_key", word(""))]] {
+            let reply = plane.agent("eve", "crash.unlock-vault", &JsonValue::obj(args));
+            assert_eq!(code(&reply), "INVALID_ARGUMENT", "{reply:?}");
+        }
+        let files = |plane: &Plane| {
+            let entries = fs::read_dir(&plane.ws).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let (evaluated, others): (Vec<_>, Vec<_>) = CONTRACTS
+            .iter()
+            .filter(|contract| contract.authority.asks())
+            .partition(|contract| contract.method == Method::ConfigTrialEval);
+        for contract in others.into_iter().chain(evaluated) {
+            let name = contract.name;
+            if contract.method == Method::ConfigTrialEval {
+                let args = trial(&plane);
+                data(&plane.call(OWNER, "config.trial.start", args));
+            }
+            // Only this name may change the setting.
+            let who = match name {
+                "config.commit" | "config.rollback" | "config.trial.start" => OWNER,
+                _ => "eve",
+            };
+            let args = least(&plane, contract);
+            let before = (plane.state.log_ends(), files(&plane));
+            let reply = plane.agent(who, name, &args);
+            assert_eq!(code(&reply), "APPROVAL_REQUIRED", "{name}: {reply:?}");
+            assert!(!format!("{reply:?}").contains(SECRET), "{name}: {reply:?}");
+            let evidence = reply.get("error").and_then(|e| e.get("evidence"));
+            let evidence = evidence.unwrap();
+            assert_eq!(text(evidence, "effect_method"), name);
+            if contract.dry_run {
+                let JsonValue::Object(mut args) = args else {
+                    panic!("{name}")
+                };
+                args.insert("dry_run".into(), JsonValue::Bool(true));
+                let told = data(&plane.agent(who, name, &JsonValue::Object(args)));
+                let needed = told.get("needs_approval");
+                assert_eq!(needed, Some(&JsonValue::Bool(true)), "{name}");
+            }
+            assert_eq!((plane.state.log_ends(), files(&plane)), before, "{name}");
+            assert_eq!(plane.state.services["svc"].state, "ready", "{name}");
+        }
+
+        // What belongs to the caller needs nobody else, unless it goes over others.
+        let token = Some("live-token".to_owned());
+        plane.state.services.get_mut("svc").unwrap().active_token = token;
+        let yes = || JsonValue::Bool(true);
+        let branch = || ("branch", word("safe"));
+        let ann = || ("agent", word("ann"));
+        for (who, method, args, needed) in [
+            (
+                "ann",
+                "workspace.promote",
+                vec![branch(), ("force", yes())],
+                true,
+            ),
+            ("ann", "workspace.promote", vec![branch()], false),
+            ("ann", "workspace.undo", vec![ann(), ("force", yes())], true),
+            ("bob", "workspace.undo", vec![ann()], true),
+            ("ann", "workspace.undo", vec![ann()], false),
+            ("ann", "capsule.assemble", vec![], false),
+            ("ann", "crash.unlock-vault", vec![("lock", yes())], false),
+            ("eve", "service.token", vec![("name", word("svc"))], true),
+            (OWNER, "service.token", vec![("name", word("svc"))], false),
+            (OWNER, "service.stop", vec![("name", word("svc"))], false),
+        ] {
+            let reply = plane.agent(who, method, &JsonValue::obj(args));
+            let expected = if needed { "APPROVAL_REQUIRED" } else { "ok" };
+            assert_eq!(code(&reply), expected, "{who} {method}: {reply:?}");
+            let told = format!("{reply:?}").contains("live-token");
+            // Whoever stops the service learns which token is worth nothing now.
+            let worthless = plane.state.revoked_service_tokens.contains("live-token");
+            assert_eq!(worthless, method == "service.stop", "{who} {method}");
+            let may_know = worthless || (who, method) == (OWNER, "service.token");
+            assert_eq!(told, may_know, "{who} {method}");
+        }
+        plane.remove();
+    }
+
+    /// Nobody can look up the passphrase of a server that was given none.
+    #[test]
+    fn fos_zckc7_6_a_vault_without_a_passphrase_stays_locked() {
+        let mut plane = Plane::new("nopass");
+        for guess in ["frankenos-operator-unlock", "x"] {
+            let given = vec![("passphrase", JsonValue::str_val(guess))];
+            let reply = plane.call(OWNER, "secret.unlock", given);
+            assert_eq!(code(&reply), "PASSPHRASE_NOT_SET", "{guess}: {reply:?}");
+        }
+        let key = ["secret_id", "value"].map(|name| (name, JsonValue::str_val("k")));
+        let reply = plane.call(OWNER, "secret.add", key.to_vec());
+        assert_ne!(code(&reply), "ok", "{reply:?}");
+        plane.remove();
+    }
+
+    fn words(given: &[(&'static str, &str)]) -> Args {
+        let given = given.iter();
+        given.map(|(k, v)| (*k, JsonValue::str_val(*v))).collect()
+    }
+
+    /// The server starts, and somebody opens its vault.
+    fn open_vault(plane: &mut Plane) {
+        let jail = ProfileJail::open(&plane.root).unwrap();
+        let state = HostedState::open_internal(jail, Some(plane.ws.clone()), Some("pass"));
+        plane.state = state.unwrap();
+        data(&plane.call(OWNER, "secret.unlock", words(&[("passphrase", "pass")])));
+    }
+
+    /// A plane with the secret `key`.
+    pub(super) fn with_key(name: &str) -> Plane {
+        let mut plane = Plane::new(name);
+        open_vault(&mut plane);
+        let key = words(&[("secret_id", "key"), ("value", "a-value-that-is-long")]);
+        data(&plane.call(OWNER, "secret.add", key));
+        plane
+    }
+
+    /// A new session of an agent, as the server knows it later.
+    pub(super) fn introduce(plane: &mut Plane, who: &str, digest: &str) -> Caller {
+        let caller = Caller {
+            operator: false,
+            introduces: Some((digest.into(), None)),
+            ..Caller::local(who)
+        };
+        let none = JsonValue::obj(vec![]);
+        let session = data(&plane.call_as(&caller, "session.register", &none));
+        Caller {
+            session: Some(text(&session, "session_id")),
+            introduces: None,
+            ..caller
+        }
+    }
+
+    fn end(plane: &mut Plane, who: &Caller) {
+        data(&plane.call_as(who, "session.end", &JsonValue::obj(vec![])));
+    }
+
+    /// Two signatures with `key` for `ann`.
+    fn issue(id: &str) -> Args {
+        let mut args = words(&[
+            ("ref_id", id),
+            ("client_id", "ann"),
+            ("secret_id", "key"),
+            ("allowed_destination", "https://api.example"),
+        ]);
+        args.push(("remaining_uses", JsonValue::Int(2)));
+        args
+    }
+
+    fn sign(plane: &mut Plane, who: &Caller, more: &[(&'static str, &str)]) -> String {
+        let mut args = words(&[
+            ("ref_id", "r"),
+            ("destination", "https://api.example"),
+            ("payload_digest", "blake3:00"),
+        ]);
+        args.extend(words(more));
+        code(&plane.call_as(who, "secret.sign", &JsonValue::obj(args))).to_owned()
+    }
+
+    /// Everyone can read a reference in the log, so its text proves nothing.
+    #[test]
+    fn fos_zckc7_19_a_reference_works_for_the_session_that_got_it() {
+        const MOVED: &str = "SESSION_BINDING_MISMATCH";
+        let mut plane = with_key("reference");
+        let early = plane.call(OWNER, "secret.issue-ref", issue("r"));
+        assert_eq!(code(&early), "SESSION_NOT_FOUND", "{early:?}");
+
+        let first = introduce(&mut plane, "ann", "d1");
+        let eve = introduce(&mut plane, "eve", "d2");
+        let issued = data(&plane.call(OWNER, "secret.issue-ref", issue("r")));
+        assert_eq!(Some(text(&issued, "session_id")), first.session);
+        assert_eq!(sign(&mut plane, &eve, &[]), "UNKNOWN_CREDENTIAL_REF");
+        assert_eq!(sign(&mut plane, &first, &[]), "ok");
+
+        end(&mut plane, &first);
+        let second = introduce(&mut plane, "ann", "d3");
+        assert_ne!(first.session, second.session);
+        assert_eq!(sign(&mut plane, &second, &[]), MOVED);
+        let number = first.session.clone().unwrap();
+        let claim = [("session_binding", number.as_str())];
+        assert_eq!(sign(&mut plane, &second, &claim), "INVALID_ARGUMENT");
+        let nobody = Caller {
+            session: None,
+            ..second
+        };
+        assert_eq!(sign(&mut plane, &nobody, &[]), MOVED);
+        // A socket refuses the ended session. Here it shows that no refusal was a use.
+        assert_eq!(sign(&mut plane, &first, &[]), "ok");
+        assert_eq!(sign(&mut plane, &first, &[]), "CREDENTIAL_REF_EXHAUSTED");
+
+        open_vault(&mut plane);
+        assert_eq!(sign(&mut plane, &first, &[]), "UNKNOWN_CREDENTIAL_REF");
+        plane.remove();
+    }
+
+    /// A person approves a reference for one agent, not for whoever has its name later.
+    #[test]
+    fn fos_zckc7_19_an_approval_names_the_session_that_gets_the_reference() {
+        let method = "secret.issue-ref";
+        let mut plane = with_key("reference-asked");
+        let early = ask_for(&mut plane, "early", "n0", HOUR_MS, method, issue("r"));
+        assert_eq!(code(&early), "SESSION_NOT_FOUND", "{early:?}");
+
+        let first = introduce(&mut plane, "ann", "d1");
+        for (id, nonce) in [("kept", "n1"), ("late", "n2")] {
+            let asked = ask_for(&mut plane, id, nonce, HOUR_MS, method, issue("r"));
+            assert_eq!(vote(&mut plane, "bob", &data(&asked), true), "ok");
+        }
+        data(&send(&mut plane, method, issue("r"), "kept"));
+        end(&mut plane, &first);
+        introduce(&mut plane, "ann", "d2");
+        let late = send(&mut plane, method, issue("r"), "late");
+        assert_eq!(code(&late), MISMATCH, "{late:?}");
+        assert_eq!(status(&mut plane, "late"), "ready");
         plane.remove();
     }
 
@@ -12318,9 +12769,10 @@ mod approval_tests {
         fork(&mut plane, "safe");
         let root = plane.state.jail.root().to_path_buf();
         let profile = WorkspaceProfile::offline(&root);
-        let (jail, records) = (&plane.state.jail, plane.state.witness.records());
-        let approved =
-            promotion_effect(profile, jail, records, &plane.ws, "safe", "ann", false).unwrap();
+        let approved = {
+            let (jail, now) = (&plane.state.jail, plane.state.workspace_now().unwrap());
+            promotion_effect(profile, jail, &now, &plane.ws, "safe", "ann", false).unwrap()
+        };
         put(&mut plane, "safe", "second");
         let late = workspace_promote(profile, &plane.ws, "safe", "ann", false, Some(&approved));
         assert_eq!(late.unwrap_err().code, MISMATCH);
@@ -12509,10 +12961,11 @@ mod approval_tests {
 /// (`fos-zckc7.15`). And no operation id stops the server (`fos-zckc7.16`).
 #[cfg(test)]
 mod recorded_tests {
+    use super::approval_tests::introduce;
     use super::lease_tests::{Plane, code, dice};
     use super::*;
     use crate::witness::DiskStep::{Cut, Sync, Write};
-    use crate::witness::settle_tests::{fail, fail_after};
+    use crate::witness::settle_tests::{all_failed, fail, fail_after};
 
     const NET: &str = "admin:net";
     const SYS: &str = "admin:sys";
@@ -12885,7 +13338,10 @@ mod recorded_tests {
             ("subject", text("s")),
             ("body", text("b")),
         ];
-        let calls: [(&str, Args); 6] = [
+        let svc = || vec![("name", text("svc"))];
+        let calls: [(&str, Args); 8] = [
+            ("service.stop", svc()),
+            ("service.fault", svc()),
             ("mail.send", mail),
             ("workspace.edit", file("two")),
             ("workspace.undo", vec![]),
@@ -12907,13 +13363,16 @@ mod recorded_tests {
                 change.extend(branch("old"));
                 change.retain(|(key, _)| *key != "idempotency_key");
                 data(&plane.call("ann", "workspace.fork.edit", change));
+                with_service(&mut plane);
 
                 let before = plane.state.witness.records().len();
                 fail_after(passes, &[Write]);
                 let reply = plane.call("ann", method, args.clone());
                 fail(&[]);
                 let at = format!("{method} after {passes}: {reply:?}");
+                let (runs, ends) = (svc_runs(&mut plane), method.starts_with("service."));
                 if code(&reply) == "ok" {
+                    assert_eq!(runs, !ends, "{at}");
                     assert!(unknown > 0, "no record failed after a beginning: {at}");
                     if method == "mail.send" {
                         // Only the acknowledgement is missing. The same request adds it.
@@ -12932,12 +13391,14 @@ mod recorded_tests {
                 let error = reply.get("error").unwrap();
                 let wrote = error.get("wrote").and_then(JsonValue::as_str);
                 let Some(open) = open else {
+                    assert!(runs, "{at}");
                     assert_eq!(wrote, Some("none"), "{at}");
                     assert_eq!(kind(WitnessKind::OpCommit).count(), 0, "{at}");
                     plane.remove();
                     continue;
                 };
                 unknown += 1;
+                assert_eq!(runs, !ends, "{at}");
                 assert_eq!(wrote, Some("unknown"), "{at}");
                 assert_eq!(
                     error.get("retryable"),
@@ -13010,7 +13471,10 @@ mod recorded_tests {
         };
         let warned = |reply: &JsonValue| {
             let warnings = reply.get("warnings").and_then(JsonValue::as_array);
-            !warnings.unwrap().is_empty()
+            let codes = warnings.unwrap().iter().map(|w| w.get("code").cloned());
+            let codes: Vec<_> = codes.collect();
+            assert!(codes.is_empty() || codes == [Some(text("REFUSAL_NOT_RECORDED"))]);
+            !codes.is_empty()
         };
         let promote = || vec![("branch", text("b")), ("approval_op_id", text("none"))];
         let mut plane = Plane::new("refusals");
@@ -13164,8 +13628,9 @@ mod recorded_tests {
     }
 
     fn send(plane: &mut Plane, who: &str, id: &str, method: &str, args: Args) -> JsonValue {
-        let (state, args) = (&mut plane.state, JsonValue::obj(args));
-        match state.dispatch_method("fos", "r", who, true, id, method, &args) {
+        let (state, args) = (&mut plane.state, as_sent(method, JsonValue::obj(args)));
+        let who = Caller::local(who);
+        match state.dispatch_method("fos", "r", &who, true, id, method, &args) {
             DispatchOutcome::Reply(reply) => reply,
             DispatchOutcome::DropConnection => panic!("no reply to {id}"),
         }
@@ -13193,11 +13658,11 @@ mod recorded_tests {
             "exposure.reconcile",
         ];
         let mut plane = Plane::new("ids");
-        let tools = plane.state.operator_tools();
-        let tools = tools.iter().filter_map(|tool| tool.get("name")?.as_str());
         // These start programs or look at the machine.
         let left_out = ["service.", "crash.", "oci.", "plane."];
-        let methods: Vec<&str> = tools
+        let methods: Vec<&str> = CONTRACTS
+            .iter()
+            .map(|of| of.name)
             .filter(|name| !left_out.iter().any(|of| name.starts_with(of)))
             .collect();
         assert!(BY_ID.iter().all(|name| methods.contains(name)));
@@ -13258,6 +13723,12 @@ mod recorded_tests {
                 args.push(("kind", text("read_subtree")));
                 args.push(("subtree", text("/elsewhere")));
             }
+            let contract = Method::named(method).unwrap().contract();
+            args.retain(|(key, _)| {
+                let mut params = contract.params.iter();
+                (contract.keyed && *key == "idempotency_key")
+                    || params.any(|param| param.name == *key)
+            });
             let at = format!("step {nth}: {who} {id} {method}");
             let reply = send(&mut plane, who, &id, method, args);
             assert!(!code(&reply).starts_with("WITNESS"), "{at}: {reply:?}");
@@ -13286,6 +13757,662 @@ mod recorded_tests {
         let unknown = gaps.iter().find(|gap| gap.principal.is_none());
         assert_eq!(unknown, None);
         plane.remove();
+    }
+
+    /// The id of a request that changed something never answers for another request.
+    #[test]
+    fn fos_zckc7_18_an_operation_id_names_one_request() {
+        let mut plane = Plane::new("one-request");
+        let lease = |path: &str| vec![("path", text(path))];
+        let publish = |content: &str| vec![("root_name", text("r")), ("content", text(content))];
+        let mail = |body: &str| {
+            let to = vec![("recipient", text("bob")), ("idempotency_key", text("k"))];
+            [to, vec![("body", text(body))]].concat()
+        };
+        let requests = [
+            ("lease.acquire", lease("a"), lease("b")),
+            ("depot.publish", publish("a"), publish("b")),
+            ("mail.send", mail("a"), mail("b")),
+        ];
+        // A log from before says nothing about the arguments. A digest that was made
+        // in another way says no more.
+        let log = &mut plane.state.witness;
+        for (op_id, digest) in [("old", None), ("other-way", Some("blake3:00"))] {
+            let receipt = ("receipt", JsonValue::obj(lease("old")));
+            let mut old = vec![("method", text("lease.acquire")), receipt];
+            old.extend(digest.map(|digest| ("request_digest", text(digest))));
+            log.append(op_id, "ann", WitnessKind::OpCommit, JsonValue::obj(old))
+                .unwrap();
+        }
+        // Nobody knows how this one ended, and that is no answer to another request.
+        let args = JsonValue::obj(lease("open"));
+        let digest = request_digest(Method::LeaseAcquire.contract(), &args);
+        log.serve(Some(Request {
+            op_id: "open".into(),
+            principal: "ann".into(),
+            method: "lease.acquire".into(),
+            digest,
+        }));
+        let open = JsonValue::obj(vec![("method", text("lease.acquire"))]);
+        log.append("open", "ann", WitnessKind::OpIntent, open)
+            .unwrap();
+        // The view learns of these two by reading the log.
+        plane.restart();
+        for (method, first, _) in &requests {
+            data(&send(&mut plane, "ann", method, method, first.clone()));
+        }
+
+        for restarted in [false, true] {
+            if restarted {
+                plane.restart();
+            }
+            let before = plane.state.witness.records().len();
+            for (method, first, other) in &requests {
+                let at = format!("{method}, restarted: {restarted}");
+                let again = send(&mut plane, "ann", method, method, first.clone());
+                assert_eq!(again.get("warnings"), Some(&JsonValue::Array(vec![])));
+                let again = data(&again);
+                for key in ["replayed", "request_compared"] {
+                    assert_eq!(again.get(key), Some(&JsonValue::Bool(true)), "{at}");
+                }
+                let refused = send(&mut plane, "ann", method, method, other.clone());
+                assert_eq!(code(&refused), "IDEMPOTENCY_CONFLICT", "{at}: {refused:?}");
+                assert_eq!(reply::exit_code(&refused), 4, "{at}");
+            }
+            for (op_id, path) in [("old", "old"), ("old", "new"), ("other-way", "new")] {
+                let again = send(&mut plane, "ann", op_id, "lease.acquire", lease(path));
+                let warned = format!("{:?}", again.get("warnings"));
+                assert!(warned.contains("REQUEST_NOT_COMPARED"), "{again:?}");
+                let again = data(&again);
+                let compared = again.get("request_compared");
+                assert_eq!(compared, Some(&JsonValue::Bool(false)), "{again:?}");
+            }
+            for (path, expected) in [
+                ("open", "UNRESOLVED_OP_REQUIRES_RECONCILE"),
+                ("other", "IDEMPOTENCY_CONFLICT"),
+            ] {
+                let reply = send(&mut plane, "ann", "open", "lease.acquire", lease(path));
+                assert_eq!(code(&reply), expected, "{reply:?}");
+            }
+            // No session can take the id either.
+            let reply = send(&mut plane, "eve", "old", "session.register", vec![]);
+            assert_eq!(code(&reply), "OP_ID_CONFLICT", "{reply:?}");
+            assert_eq!(plane.state.witness.records().len(), before);
+        }
+        // Everyone can read the log, so no digest depends on a secret.
+        let add = |value: &str| {
+            let args = JsonValue::obj(vec![("secret_id", text("k")), ("value", text(value))]);
+            request_digest(Method::SecretAdd.contract(), &args)
+        };
+        assert_eq!(add("one"), add("two"));
+        plane.remove();
+    }
+
+    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(cur).unwrap().map(Result::unwrap).collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(base, &path, out);
+                } else if ft.is_file() {
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// `fos-1hy83`: every method is asked with `dry_run: true`. An edit and a change
+    /// that a person approves have a preview. Every other method refuses, and no file
+    /// of the profile or the workspace changes.
+    #[test]
+    fn fos_1hy83_dry_run_refuses_every_method_without_preview_and_touches_nothing() {
+        let mut plane = Plane::new("dry-run-gate");
+        // Seed live lease, edit, and file state so undo/fork/carve/etc. have real targets.
+        data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
+        data(&plane.call(
+            "ann",
+            "workspace.edit",
+            vec![
+                ("path", text("a")),
+                ("content", text("before-dry-run")),
+                ("idempotency_key", text("seed-edit")),
+            ],
+        ));
+        assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"before-dry-run");
+
+        let profile_before = snapshot_tree(plane.state.jail.root());
+        let ws_before = snapshot_tree(&plane.ws);
+        let head_before = plane.state.witness.head_seq();
+
+        let mut previewed = Vec::new();
+        let mut refused_count = 0usize;
+        for contract in &CONTRACTS {
+            let method = contract.name;
+            let mut args = match method {
+                "workspace.edit" => vec![
+                    ("path", text("a")),
+                    ("content", text("preview-only")),
+                    ("idempotency_key", text("dry-edit-k1")),
+                ],
+                "workspace.budget.carve" => {
+                    vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))]
+                }
+                "workspace.fork" => vec![("branch", text("dry-branch"))],
+                "workspace.undo" => vec![("agent", text("ann"))],
+                "service.start" => vec![("name", text("svc-dry"))],
+                "config.commit" => vec![head(&plane), change(HOST, text("dry-host"))],
+                "session.register" => vec![("alias", text("dry-sess"))],
+                _ => vec![],
+            };
+            args.push(("dry_run", JsonValue::Bool(true)));
+            let reply = plane.call("ann", method, args);
+            if method == "workspace.edit" {
+                assert_eq!(code(&reply), "ok", "{method}: {reply:?}");
+                assert_eq!(
+                    reply.get("data").and_then(|d| d.get("dry_run")),
+                    Some(&JsonValue::Bool(true)),
+                    "{method}: {reply:?}"
+                );
+                previewed.push(method);
+            } else if contract.dry_run && contract.authority.asks() {
+                // Most of these calls lack an argument, and that is a refusal too.
+                let told = reply.get("data").and_then(|d| d.get("dry_run"));
+                let previews = told == Some(&JsonValue::Bool(true));
+                assert!(previews || code(&reply) != "ok", "{method}: {reply:?}");
+                assert_ne!(code(&reply), "DRY_RUN_UNSUPPORTED", "{method}");
+                previewed.push(method);
+            } else {
+                assert_eq!(code(&reply), "DRY_RUN_UNSUPPORTED", "{method}: {reply:?}");
+                assert_eq!(reply::exit_code(&reply), 15, "{method}: {reply:?}");
+                let err = reply.get("error").unwrap();
+                assert_eq!(
+                    err.get("class"),
+                    Some(&text("unsupported")),
+                    "{method}: {reply:?}"
+                );
+                assert_eq!(err.get("wrote"), Some(&text("none")), "{method}: {reply:?}");
+                refused_count += 1;
+            }
+        }
+        assert!(previewed.contains(&"workspace.edit"));
+        assert_eq!((previewed.len(), refused_count), (24, 65), "{previewed:?}");
+
+        // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
+        let bad_type = plane.call(
+            "ann",
+            "workspace.fork",
+            vec![("branch", text("b")), ("dry_run", text("true"))],
+        );
+        assert_eq!(code(&bad_type), "INVALID_ARGUMENT", "{bad_type:?}");
+        assert_eq!(reply::exit_code(&bad_type), 2);
+        assert_eq!(
+            bad_type.get("error").and_then(|e| e.get("wrote")),
+            Some(&text("none"))
+        );
+
+        // Unknown method with `dry_run: true` still reports UNKNOWN_METHOD (exit 2).
+        let unknown = plane.call(
+            "ann",
+            "no.such.method",
+            vec![("dry_run", JsonValue::Bool(true))],
+        );
+        assert_eq!(code(&unknown), "UNKNOWN_METHOD", "{unknown:?}");
+        assert_eq!(reply::exit_code(&unknown), 2);
+
+        // Every byte of both the profile store and workspace stayed completely untouched.
+        assert_eq!(plane.state.witness.head_seq(), head_before);
+        assert_eq!(snapshot_tree(plane.state.jail.root()), profile_before);
+        assert_eq!(snapshot_tree(&plane.ws), ws_before);
+
+        // Control: without `dry_run`, the exact same workspace calls perform their mutation.
+        data(&plane.call(
+            "ann",
+            "workspace.budget.carve",
+            vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))],
+        ));
+        data(&plane.call(
+            "ann",
+            "workspace.fork",
+            vec![("branch", text("live-branch"))],
+        ));
+        data(&plane.call("ann", "workspace.undo", vec![("agent", text("ann"))]));
+        assert!(plane.state.witness.head_seq() > head_before);
+        assert!(!plane.ws.join("a").exists());
+        plane.remove();
+    }
+
+    /// Who asks, what for, and the same call with another argument.
+    type Asked = (&'static str, &'static str, Args, Args);
+
+    fn asked_twice(plane: &Plane, nth: usize) -> Asked {
+        let branch = |name: &str| vec![("branch", text(name))];
+        let number = |key, n| (key, JsonValue::Int(n));
+        let carve = |n| vec![("agent", text("bob")), number("amount", n)];
+        let settle = |n| vec![("res_id", text("r")), number("actual_usage", n)];
+        let name = |name: &str| vec![head(plane), change(HOST, text(name))];
+        let (who, method, same, other) = match nth {
+            0 => ("bob", "budget.carve", carve(5), carve(6)),
+            1 => ("ann", "undo", vec![], vec![("agent", text("bob"))]),
+            2 => ("ann", "fork", branch("new"), branch("newer")),
+            3 => ("ann", "fork.edit", on_branch("four"), on_branch("five")),
+            4 => ("ann", "promote", branch("old"), branch("new")),
+            5 => ("ann", "discard", branch("old"), branch("new")),
+            6 => return (NET, "config.commit", name("one"), name("two")),
+            7 => return (NET, "exposure.reconcile", settle(1), settle(0)),
+            8 => {
+                let back = |to| vec![number("target_revision", to)];
+                return (NET, "config.rollback", back(0), back(1));
+            }
+            9 => {
+                let secret = |name: &str| vec![("secret_id", text(name))];
+                return ("op", "secret.revoke", secret("s"), secret("other"));
+            }
+            _ => return ("op", "identity.bind-agent", bind("m"), bind("other")),
+        };
+        let method = Method::named(&format!("workspace.{method}")).unwrap();
+        (who, method.contract().name, same, other)
+    }
+
+    fn on_branch(content: &str) -> Args {
+        vec![
+            ("branch", text("old")),
+            ("path", text("a")),
+            ("content", text(content)),
+        ]
+    }
+
+    fn bind(model: &str) -> Args {
+        vec![
+            ("delegated_key_id", text("k")),
+            ("manifest_digest", text(&blake3_hex(b"m"))),
+            ("declared_model", text(model)),
+        ]
+    }
+
+    const PEOPLE: [(&str, &str); 7] = [
+        ("enrollment_id", "e"),
+        ("login_key_id", "l"),
+        ("login_fp", "f1"),
+        ("approval_key_id", "a"),
+        ("approval_fp", "f2"),
+        ("recovery_key_id", "r"),
+        ("recovery_fp", "f3"),
+    ];
+
+    /// A setting, a secret in the open vault, and the key of an agent.
+    fn with_secret_and_key(plane: &mut Plane) {
+        let jail = ProfileJail::open(plane.state.jail.root()).unwrap();
+        let ws = Some(plane.ws.clone());
+        plane.state = HostedState::open_internal(jail, ws, Some("words")).unwrap();
+        let setting = vec![head(plane), change(HOST, text("zero"))];
+        data(&plane.call(NET, "config.commit", setting));
+        let secret = [("secret_id", "s"), ("value", "a-value-that-is-long-enough")];
+        let key = [
+            ("delegator_key_id", "l"),
+            ("new_key_id", "k"),
+            ("agent_principal", "ann"),
+            ("pubkey_fp", "f4"),
+        ];
+        for (method, args) in [
+            ("secret.unlock", &[("passphrase", "words")][..]),
+            ("secret.add", &secret),
+            ("identity.enroll", &PEOPLE),
+            ("identity.delegate", &key),
+        ] {
+            let args = args.iter().map(|(key, value)| (*key, text(value)));
+            data(&plane.call("op", method, args.collect()));
+        }
+    }
+
+    /// `svc`, a process that `ann` started.
+    fn with_service(plane: &mut Plane) {
+        let child = Command::new("sleep").arg("600").spawn().unwrap();
+        let service = LiveService {
+            name: "svc".into(),
+            started_by: "ann".into(),
+            state: "ready".into(),
+            region_id: 7,
+            generation: 1,
+            restarts: 0,
+            pid: Some(child.id()),
+            svc_sock: None,
+            active_token: None,
+            child: Some(child),
+        };
+        plane.state.services.insert("svc".into(), service);
+    }
+
+    fn svc_runs(plane: &mut Plane) -> bool {
+        let service = plane.state.services.get_mut("svc");
+        let child = service.and_then(|service| service.child.as_mut());
+        child.is_some_and(|child| child.try_wait().unwrap().is_none())
+    }
+
+    /// All files except the logs, and whether `svc` runs.
+    fn world(plane: &mut Plane) -> (BTreeMap<PathBuf, Vec<u8>>, bool) {
+        let mut files = BTreeMap::new();
+        let mut folders = vec![plane.root.clone(), plane.ws.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_none_or(|kind| kind != "log") {
+                    let content = fs::read(&path).unwrap();
+                    files.insert(path, content);
+                }
+            }
+        }
+        (files, svc_runs(plane))
+    }
+
+    /// A plane where this call does something, who makes it, and its arguments.
+    fn about_to(method: Method) -> (Plane, &'static str, Args) {
+        let number = |key, n| (key, JsonValue::Int(n));
+        let words = |given: &[(&'static str, &str)]| -> Args {
+            let given = given.iter();
+            given.map(|(key, value)| (*key, text(value))).collect()
+        };
+        let mut plane = Plane::new(&format!("first-{method:?}"));
+        if method == Method::IdentityEnroll {
+            return (plane, "op", words(&PEOPLE));
+        }
+        let amount = vec![("agent", text("ann")), number("amount", 90)];
+        let edit = [("path", "a"), ("content", "one"), ("idempotency_key", "k")];
+        for (method, args) in [
+            ("workspace.budget.carve", amount),
+            ("workspace.lease.acquire", words(&[("path", "a")])),
+            ("workspace.edit", words(&edit)),
+            ("workspace.fork", words(&[("branch", "old")])),
+            ("workspace.fork.edit", on_branch("three")),
+        ] {
+            data(&plane.call("ann", method, args));
+        }
+        with_secret_and_key(&mut plane);
+        let one = |plane: &Plane| vec![head(plane), change(HOST, text("one"))];
+        let trial = |plane: &Plane| {
+            let mut args = one(plane);
+            args.extend([("trial_id", text("t")), number("deadline_tick", 9)]);
+            args
+        };
+        let (who, args) = match method {
+            Method::ApprovalVote => {
+                let effect = JsonValue::obj(one(&plane)).to_canonical_string();
+                let mut asks = words(&[
+                    ("operation_id", "o"),
+                    ("effect_method", "config.commit"),
+                    ("effect_args", &effect),
+                    ("compensation_summary", "undo"),
+                    ("presence_nonce", "n"),
+                ]);
+                asks.push(number("ttl_ms", 3_600_000));
+                let asked = data(&plane.call(NET, "approval.challenge", asks));
+                let mut vote = words(&[
+                    ("operation_id", "o"),
+                    ("presented_compensation_summary", "undo"),
+                    ("presence_nonce", "n"),
+                ]);
+                let digest = asked.get("canonical_digest").unwrap().clone();
+                vote.push(("signed_challenge_digest", digest));
+                vote.push(("approved", JsonValue::Bool(true)));
+                ("bob", vote)
+            }
+            Method::ConfigCommit => (NET, one(&plane)),
+            Method::ConfigRollback => (NET, vec![number("target_revision", 0)]),
+            Method::ConfigTrialEval => {
+                let args = trial(&plane);
+                data(&plane.call(NET, "config.trial.start", args));
+                (NET, vec![number("now_tick", 10)])
+            }
+            Method::ConfigTrialStart => (NET, trial(&plane)),
+            Method::CrashUnlockVault => ("op", words(&[("vault_key", "a-key")])),
+            Method::IdentityDelegate => {
+                let key = [
+                    ("delegator_key_id", "l"),
+                    ("new_key_id", "k2"),
+                    ("agent_principal", "bob"),
+                    ("pubkey_fp", "f5"),
+                ];
+                ("op", words(&key))
+            }
+            Method::IdentityRevoke => ("op", words(&[("key_id", "k")])),
+            Method::MailSend => {
+                let mail = [
+                    ("recipient", "bob"),
+                    ("idempotency_key", "m"),
+                    ("body", "b"),
+                ];
+                ("ann", words(&mail))
+            }
+            Method::SecretAdd => {
+                let secret = [("secret_id", "t"), ("value", "another-value-that-is-long")];
+                ("op", words(&secret))
+            }
+            Method::SecretIssueRef => {
+                introduce(&mut plane, "ann", "d");
+                let reference = [
+                    ("ref_id", "r"),
+                    ("client_id", "ann"),
+                    ("secret_id", "s"),
+                    ("allowed_destination", "https://api.example"),
+                ];
+                ("op", words(&reference))
+            }
+            Method::SecretRevoke => ("op", words(&[("secret_id", "s")])),
+            Method::SecretRotate => {
+                let secret = [("secret_id", "s"), ("value", "a-new-value-that-is-long")];
+                let mut args = words(&secret);
+                args.push(number("expected_version", 1));
+                ("op", args)
+            }
+            Method::SecretUnlock => {
+                let jail = ProfileJail::open(plane.state.jail.root()).unwrap();
+                let ws = Some(plane.ws.clone());
+                plane.state = HostedState::open_internal(jail, ws, Some("words")).unwrap();
+                ("op", words(&[("passphrase", "words")]))
+            }
+            Method::ServiceFault | Method::ServiceRestart | Method::ServiceStop => {
+                ("ann", words(&[("name", "svc")]))
+            }
+            Method::WorkspaceDiscard | Method::WorkspacePromote => {
+                ("ann", words(&[("branch", "old")]))
+            }
+            Method::WorkspaceEpochAdvance => ("ann", vec![number("epoch", 2)]),
+            Method::WorkspaceIdemCompact => ("ann", vec![number("compact_through_seq", 1)]),
+            Method::WorkspaceUndo => ("ann", vec![]),
+            other => panic!("{other:?} has such an effect. Add a call of it here"),
+        };
+        with_service(&mut plane);
+        (plane, who, args)
+    }
+
+    /// The logs refuse every record. Then no method with an effect of class R2 or R3
+    /// changes a file, ends a process or opens a vault, because its record comes first
+    /// (DEC-66). Without the fault the same call works, so nothing else had refused it.
+    #[test]
+    fn fos_zckc7_20_no_effect_comes_before_its_record() {
+        use crate::methods::Effect::{R2, R3};
+        let far = CONTRACTS.iter().filter(|c| matches!(c.effect, R2 | R3));
+        let far: Vec<_> = far.filter(|c| c.authority != Authority::Never).collect();
+        assert!(far.len() > 20, "only {}", far.len());
+        let vaults = |plane: &Plane| {
+            let crashes = plane.state.crashes.vault_is_unlocked();
+            (plane.state.vault.is_open(), crashes)
+        };
+        for contract in far {
+            let name = contract.name;
+            let (mut plane, who, args) = about_to(contract.method);
+            let (before, open) = (world(&mut plane), vaults(&plane));
+            fail(&[Write; 64]);
+            let refused = plane.call(who, name, args.clone());
+            fail(&[]);
+            let at = format!("{name}: {refused:?}");
+            assert_ne!(code(&refused), "ok", "{at}");
+            let wrote = refused.get("error").and_then(|e| e.get("wrote"));
+            assert_eq!(wrote, Some(&text("none")), "{at}");
+            assert!(world(&mut plane) == before, "{at}");
+            let now = vaults(&plane);
+            assert!((open.0 || !now.0) && (open.1 || !now.1), "{at}: {now:?}");
+
+            let done = plane.call(who, name, args);
+            // No worker starts here, so a restart gets no further than the end of `svc`.
+            let expected = match contract.method {
+                Method::ServiceRestart => "OUTCOME_UNKNOWN",
+                _ => "ok",
+            };
+            assert_eq!(code(&done), expected, "{name}: {done:?}");
+            plane.remove();
+        }
+    }
+
+    /// Each sync of the restore drill fails in turn. The drill says so, or has restored
+    /// everything all the same. A longer log has no more syncs (`fos-zckc7.23`).
+    #[test]
+    fn fos_zckc7_23_a_restore_syncs_as_often_for_a_long_log() {
+        let mut plane = Plane::new("restore");
+        for n in 0..40 {
+            let name = text(&format!("a{n}"));
+            data(&plane.call("ann", "anchor.capture", vec![("anchor_id", name)]));
+        }
+        let end = plane.state.witness.head_seq();
+        assert!(end >= 40);
+        let mut syncs = 0;
+        loop {
+            fail_after(syncs, &[Sync]);
+            let drill = plane.call("ann", "anchor.export-verify", vec![]);
+            let failed = all_failed();
+            fail(&[]);
+            if code(&drill) == "ok" {
+                let drill = data(&drill);
+                assert_eq!(drill.get("prefix_seq"), Some(&JsonValue::Int(end as i64)));
+                assert_eq!(
+                    drill.get("fresh_restore_matches"),
+                    Some(&JsonValue::Bool(true))
+                );
+            } else {
+                assert_eq!(code(&drill), "RESTORE_ERROR", "{syncs}: {drill:?}");
+                assert!(failed);
+            }
+            if !failed {
+                break;
+            }
+            syncs += 1;
+        }
+        assert!((2..8).contains(&syncs), "{syncs} syncs for {end} records");
+        plane.remove();
+    }
+
+    /// The disk fails at each record of a request in turn. Once the log has anything
+    /// of the request, the same one never does it a second time (`fos-3uuir`).
+    #[test]
+    fn fos_3uuir_a_repeated_request_acts_once() {
+        let number = |key, n| (key, JsonValue::Int(n));
+        for nth in 0..11 {
+            let (mut unresolved, mut left) = (0, Vec::new());
+            for passes in 0.. {
+                let mut plane = Plane::new(&format!("once-{nth}-{passes}"));
+                let edit = vec![
+                    ("path", text("a")),
+                    ("content", text("one")),
+                    ("idempotency_key", text("k")),
+                ];
+                let amount = vec![("agent", text("ann")), number("amount", 90)];
+                let hold = vec![("res_id", text("r")), number("max_exposure", 1)];
+                for (who, method, args) in [
+                    ("ann", "workspace.budget.carve", amount),
+                    ("ann", "workspace.lease.acquire", vec![("path", text("a"))]),
+                    ("ann", "workspace.edit", edit),
+                    ("ann", "workspace.fork", vec![("branch", text("old"))]),
+                    ("ann", "workspace.fork.edit", on_branch("three")),
+                    (NET, "exposure.reserve", hold),
+                ] {
+                    data(&plane.call(who, method, args));
+                }
+                if nth > 7 {
+                    with_secret_and_key(&mut plane);
+                }
+
+                let (who, method, same, other) = asked_twice(&plane, nth);
+                let ends = plane.state.log_ends();
+                fail_after(passes, &[Write]);
+                let first = send(&mut plane, who, "once", method, same.clone());
+                fail(&[]);
+                let at = format!("{method} after {passes}: {first:?}");
+                if plane.state.operation("once").is_none() {
+                    // Nothing was done. A log says at most who asked and that it was refused.
+                    // Depot can have the bytes for a branch already. They changed no file and
+                    // cost nothing, so the budget after the repetition is the same.
+                    assert_ne!(code(&first), "ok", "{at}");
+                    for (log, end) in plane.state.logs().iter().zip(ends) {
+                        let new = &log.records()[end as usize..];
+                        let harmless = new.iter().all(|r| match r.kind {
+                            WitnessKind::SessionEvent => true,
+                            WitnessKind::DepotPublish => method == "workspace.fork.edit",
+                            WitnessKind::SessionRegister => r.op_id != "once",
+                            _ => false,
+                        });
+                        assert!(harmless, "{at}: {new:?}");
+                    }
+                    let done = data(&send(&mut plane, who, "once", method, same.clone()));
+                    let again = data(&send(&mut plane, who, "once", method, same));
+                    assert_eq!(again.get("receipt"), Some(&done), "{at}");
+                    left.push(done.get("budget_available_after").cloned());
+                    plane.remove();
+                    continue;
+                }
+                let kept = plane.state.operation("once").and_then(|op| op.receipt);
+                let warned = first.get("warnings").and_then(JsonValue::as_array);
+                let warned = warned.unwrap().iter().map(|w| w.get("code").cloned());
+                let warned: Vec<_> = warned.collect();
+                let no_receipt = [Some(text("RECEIPT_NOT_RECORDED"))];
+                assert!(warned.is_empty() || warned == no_receipt, "{at}: {first:?}");
+                let warned = !warned.is_empty();
+                assert_eq!(code(&first) == "ok" && !warned, kept.is_some(), "{at}");
+                for restarted in [false, true] {
+                    if restarted {
+                        plane.restart();
+                    }
+                    let before = plane.state.log_ends();
+                    let name = reply::operation_ref(who, "once");
+                    let named = plane.state.operation_named(who, &name);
+                    let named = named.map(|op| op.receipt.is_some());
+                    assert_eq!(named, Some(kept.is_some()), "{at}");
+                    let again = send(&mut plane, who, "once", method, same.clone());
+                    if kept.is_some() {
+                        let again = data(&again);
+                        assert_eq!(again.get("receipt"), Some(&data(&first)), "{at}");
+                        for key in ["replayed", "request_compared"] {
+                            assert_eq!(again.get(key), Some(&JsonValue::Bool(true)), "{at}");
+                        }
+                    } else {
+                        let expected = "UNRESOLVED_OP_REQUIRES_RECONCILE";
+                        assert_eq!(code(&again), expected, "{at}, then {again:?}");
+                    }
+                    let refused = send(&mut plane, who, "once", method, other.clone());
+                    assert_eq!(code(&refused), "IDEMPOTENCY_CONFLICT", "{at}: {refused:?}");
+                    let refused = send(&mut plane, "eve", "once", method, same.clone());
+                    assert_eq!(code(&refused), "OP_ID_CONFLICT", "{at}: {refused:?}");
+                    assert_eq!(plane.state.log_ends(), before, "{at}");
+                }
+                plane.remove();
+                if kept.is_some() {
+                    left.push(data(&first).get("budget_available_after").cloned());
+                    break;
+                }
+                unresolved += 1;
+            }
+            assert!(unresolved > 0, "call {nth} never lost its receipt");
+            // Only `fork.edit` tells what is left of the budget.
+            let same = left.windows(2).all(|two| two[0] == two[1]);
+            assert!(same && left[0].is_some() == (nth == 3), "{nth}: {left:?}");
+        }
     }
 
     /// The verdict on whether somebody left a place alone, and the reason.
@@ -13450,281 +14577,37 @@ mod recorded_tests {
         assert_eq!(why, format!("record_without_a_rule:witness_seq={new}"));
         plane.remove();
     }
-
-    fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-        fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-            let mut entries: Vec<_> = fs::read_dir(cur).unwrap().map(Result::unwrap).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let path = entry.path();
-                let rel = path.strip_prefix(base).unwrap().to_path_buf();
-                let ft = entry.file_type().unwrap();
-                if ft.is_dir() {
-                    walk(base, &path, out);
-                } else if ft.is_file() {
-                    out.insert(rel, fs::read(&path).unwrap());
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        walk(root, root, &mut out);
-        out
-    }
-
-    /// `fos-1hy83`: every served method is asked with `dry_run: true`; only
-    /// `workspace.edit` previews and answers ok, every other served method
-    /// refuses `DRY_RUN_UNSUPPORTED` (`unsupported`, exit 15, `wrote: none`),
-    /// and the profile logs and workspace stay byte-for-byte identical.
-    #[test]
-    fn fos_1hy83_dry_run_refuses_every_method_without_preview_and_touches_nothing() {
-        let mut plane = Plane::new("dry-run-gate");
-        // Seed live lease, edit, and file state so undo/fork/carve/etc. have real targets.
-        data(&plane.call("ann", "workspace.lease.acquire", vec![("path", text("a"))]));
-        data(&plane.call(
-            "ann",
-            "workspace.edit",
-            vec![
-                ("path", text("a")),
-                ("content", text("before-dry-run")),
-                ("idempotency_key", text("seed-edit")),
-            ],
-        ));
-        assert_eq!(fs::read(plane.ws.join("a")).unwrap(), b"before-dry-run");
-
-        let profile_before = snapshot_tree(plane.state.jail.root());
-        let ws_before = snapshot_tree(&plane.ws);
-        let head_before = plane.state.witness.head_seq();
-
-        let tools = plane.state.operator_tools();
-        let methods: Vec<String> = tools
-            .iter()
-            .filter_map(|t| t.get("name")?.as_str().map(str::to_owned))
-            .collect();
-        assert_eq!(
-            methods.len(),
-            HostedState::BASE_METHODS.len() + HostedState::WORKSPACE_METHODS.len()
-        );
-
-        let mut previewed = Vec::new();
-        let mut refused_count = 0usize;
-        for method in &methods {
-            let mut args = match method.as_str() {
-                "workspace.edit" => vec![
-                    ("path", text("a")),
-                    ("content", text("preview-only")),
-                    ("idempotency_key", text("dry-edit-k1")),
-                ],
-                "workspace.budget.carve" => {
-                    vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))]
-                }
-                "workspace.fork" => vec![("branch", text("dry-branch"))],
-                "workspace.undo" => vec![("agent", text("ann"))],
-                "service.start" => vec![("name", text("svc-dry"))],
-                "config.commit" => vec![head(&plane), change(HOST, text("dry-host"))],
-                "session.register" => vec![("alias", text("dry-sess"))],
-                _ => vec![],
-            };
-            args.push(("dry_run", JsonValue::Bool(true)));
-            let reply = plane.call("ann", method, args);
-            if method == "workspace.edit" {
-                assert_eq!(code(&reply), "ok", "{method}: {reply:?}");
-                assert_eq!(
-                    reply.get("data").and_then(|d| d.get("dry_run")),
-                    Some(&JsonValue::Bool(true)),
-                    "{method}: {reply:?}"
-                );
-                previewed.push(method.clone());
-            } else {
-                assert_eq!(code(&reply), "DRY_RUN_UNSUPPORTED", "{method}: {reply:?}");
-                assert_eq!(reply::exit_code(&reply), 15, "{method}: {reply:?}");
-                let err = reply.get("error").unwrap();
-                assert_eq!(
-                    err.get("class"),
-                    Some(&text("unsupported")),
-                    "{method}: {reply:?}"
-                );
-                assert_eq!(err.get("wrote"), Some(&text("none")), "{method}: {reply:?}");
-                refused_count += 1;
-            }
-        }
-        assert_eq!(previewed, vec!["workspace.edit".to_string()]);
-        assert_eq!(refused_count, methods.len() - 1);
-
-        // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
-        let bad_type = plane.call(
-            "ann",
-            "workspace.fork",
-            vec![("branch", text("b")), ("dry_run", text("true"))],
-        );
-        assert_eq!(code(&bad_type), "INVALID_ARGUMENT", "{bad_type:?}");
-        assert_eq!(reply::exit_code(&bad_type), 2);
-        assert_eq!(
-            bad_type.get("error").and_then(|e| e.get("wrote")),
-            Some(&text("none"))
-        );
-
-        // Unknown method with `dry_run: true` still reports UNKNOWN_METHOD (exit 2).
-        let unknown = plane.call(
-            "ann",
-            "no.such.method",
-            vec![("dry_run", JsonValue::Bool(true))],
-        );
-        assert_eq!(code(&unknown), "UNKNOWN_METHOD", "{unknown:?}");
-        assert_eq!(reply::exit_code(&unknown), 2);
-
-        // Every byte of both the profile store and workspace stayed completely untouched.
-        assert_eq!(plane.state.witness.head_seq(), head_before);
-        assert_eq!(snapshot_tree(plane.state.jail.root()), profile_before);
-        assert_eq!(snapshot_tree(&plane.ws), ws_before);
-
-        // Control: without `dry_run`, the exact same workspace calls perform their mutation.
-        data(&plane.call(
-            "ann",
-            "workspace.budget.carve",
-            vec![("agent", text("child-1")), ("amount", JsonValue::Int(50))],
-        ));
-        data(&plane.call(
-            "ann",
-            "workspace.fork",
-            vec![("branch", text("live-branch"))],
-        ));
-        data(&plane.call("ann", "workspace.undo", vec![("agent", text("ann"))]));
-        assert!(plane.state.witness.head_seq() > head_before);
-        assert!(!plane.ws.join("a").exists());
-        plane.remove();
-    }
-
-    /// `fos-zckc7.18`: an operation stores the canonical digest of `(method, args)`
-    /// on its first record (except `secret.*` / `session.*`). Repeating the same
-    /// `op_id` with different arguments fails closed with `IDEMPOTENCY_CONFLICT` and
-    /// runs nothing; older records without a digest still replay while stating
-    /// `arguments_compared: false`.
-    #[test]
-    fn fos_zckc7_18_request_digest_stops_reused_op_id_with_other_args() {
-        let mut plane = Plane::new("op-digest");
-        let first = send(
-            &mut plane,
-            "ann",
-            "op-lease-1",
-            "lease.acquire",
-            vec![("path", text("src/one.rs"))],
-        );
-        assert_eq!(code(&first), "ok", "{first:?}");
-
-        // Same op_id + same arguments replays cleanly with arguments_compared = true.
-        let same = send(
-            &mut plane,
-            "ann",
-            "op-lease-1",
-            "lease.acquire",
-            vec![("path", text("src/one.rs"))],
-        );
-        assert_eq!(code(&same), "ok", "{same:?}");
-        assert_eq!(
-            same.get("data").and_then(|d| d.get("replayed")),
-            Some(&JsonValue::Bool(true))
-        );
-        assert_eq!(
-            same.get("data").and_then(|d| d.get("arguments_compared")),
-            Some(&JsonValue::Bool(true))
-        );
-
-        // Same op_id + DIFFERENT arguments fails closed with IDEMPOTENCY_CONFLICT; nothing runs!
-        let head_before = plane.state.witness.head_seq();
-        let diff = send(
-            &mut plane,
-            "ann",
-            "op-lease-1",
-            "lease.acquire",
-            vec![("path", text("src/two.rs"))],
-        );
-        assert_eq!(code(&diff), "IDEMPOTENCY_CONFLICT", "{diff:?}");
-        assert_eq!(reply::exit_code(&diff), 4);
-        assert_eq!(plane.state.witness.head_seq(), head_before);
-        assert!(plane.state.atlas.leases.covering("src/two.rs", 0).is_none());
-
-        // Survives restart: Atlas rebuilds request_digest from Witness records.
-        plane.restart();
-        let diff_after_restart = send(
-            &mut plane,
-            "ann",
-            "op-lease-1",
-            "lease.acquire",
-            vec![("path", text("src/three.rs"))],
-        );
-        assert_eq!(
-            code(&diff_after_restart),
-            "IDEMPOTENCY_CONFLICT",
-            "{diff_after_restart:?}"
-        );
-
-        // Legacy log record with NO request_digest still replays and reports arguments_compared = false.
-        let legacy = JsonValue::obj(vec![
-            ("method", text("lease.acquire")),
-            (
-                "receipt",
-                JsonValue::obj(vec![("path", text("src/legacy.rs"))]),
-            ),
-        ]);
-        let appended =
-            plane
-                .state
-                .witness
-                .append("legacy-op", "ann", WitnessKind::OpCommit, legacy);
-        assert!(appended.is_ok());
-        plane.restart();
-        let legacy_replay = send(
-            &mut plane,
-            "ann",
-            "legacy-op",
-            "lease.acquire",
-            vec![("path", text("src/other.rs"))],
-        );
-        assert_eq!(code(&legacy_replay), "ok", "{legacy_replay:?}");
-        assert_eq!(
-            legacy_replay.get("data").and_then(|d| d.get("replayed")),
-            Some(&JsonValue::Bool(true))
-        );
-        assert_eq!(
-            legacy_replay
-                .get("data")
-                .and_then(|d| d.get("arguments_compared")),
-            Some(&JsonValue::Bool(false))
-        );
-        let warns = legacy_replay
-            .get("warnings")
-            .and_then(JsonValue::as_array)
-            .unwrap();
-        assert!(
-            warns
-                .iter()
-                .any(|w| w.as_str().is_some_and(|s| s.contains("not compared"))),
-            "{legacy_replay:?}"
-        );
-
-        // Secret and session methods NEVER receive a request_digest in the log.
-        assert!(HostedState::request_digest_for("secret.add", &JsonValue::Null).is_none());
-        assert!(HostedState::request_digest_for("session.register", &JsonValue::Null).is_none());
-        let sess = send(
-            &mut plane,
-            "ann",
-            "sess-op-1",
-            "session.register",
-            vec![("alias", text("ann-1"))],
-        );
-        assert_eq!(code(&sess), "ok", "{sess:?}");
-        for rec in plane.state.witness.records() {
-            if rec.op_id == "sess-op-1" {
-                assert!(rec.payload.get("request_digest").is_none(), "{rec:?}");
-            }
-        }
-        plane.remove();
-    }
 }
 
 #[cfg(test)]
 mod supervised_exit_tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    /// `cat` ends by itself when its input closes, as a worker does.
+    #[test]
+    fn fos_zckc7_14_the_input_stays_open_until_the_child_has_ended() {
+        let cat = || {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        // `wait` closes the input first.
+        assert_eq!(cat().wait().unwrap().code(), Some(0));
+
+        // The same with a signal that comes late, as on a busy computer.
+        let mut child = cat();
+        let status = with_open_input(&mut child, |child| {
+            drop(child.stdin.take());
+            thread::sleep(Duration::from_millis(500));
+            child.kill().unwrap();
+            child.wait().unwrap()
+        });
+        assert_eq!(status.signal(), Some(9), "{status:?}");
+        assert!(child.stdin.is_some());
+    }
 
     #[test]
     fn observe_real_worker_terminations() {
@@ -13763,6 +14646,7 @@ mod supervised_exit_tests {
                 name.clone(),
                 LiveService {
                     name: name.clone(),
+                    started_by: "a".into(),
                     state: "ready".into(),
                     region_id: 10 + index as u64,
                     generation: 2,

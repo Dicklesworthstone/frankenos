@@ -4,6 +4,7 @@
 //! export closures, and offline restore drills over `HostedWitness` + `HostedAtlas`.
 
 use crate::atlas::HostedAtlas;
+use crate::durable;
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{
     GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
@@ -667,19 +668,29 @@ pub fn restore_into_fresh_profile(
 ) -> Result<RestoredProfile, PlaneError> {
     let verified = verify_export_closure(raw_bytes)?;
     let jail = ProfileJail::open(fresh_profile_root)?;
-    let mut witness = HostedWitness::open(&jail, "witness.jsonl")?;
-    if witness.head_seq() != 0 {
+    if HostedWitness::open(&jail, "witness.jsonl")?.head_seq() != 0 {
         return Err(PlaneError::InvalidInput(
             "restore target profile must be completely empty".into(),
         ));
     }
+    // All in one step. With a sync for each record, a client stops waiting before
+    // a long log is restored (`fos-zckc7.23`). Opening it checks every line.
+    let mut lines = String::new();
     for rec in &verified.records {
-        let appended = witness.append(&rec.op_id, &rec.principal, rec.kind, rec.payload.clone())?;
-        if appended.record_hash != rec.record_hash {
-            return Err(PlaneError::ChainTampered(
-                "restored Witness record hash diverged from export".into(),
-            ));
-        }
+        lines.push_str(&rec.to_json().to_canonical_string());
+        lines.push('\n');
+    }
+    durable::replace(
+        &jail.resolve_rel("witness.jsonl")?,
+        lines.as_bytes(),
+        Some(0o600),
+    )?;
+    let witness = HostedWitness::open(&jail, "witness.jsonl")?;
+    witness.require_settled()?;
+    if witness.head_seq() != verified.prefix_seq || witness.head_hash() != verified.head_hash {
+        return Err(PlaneError::ChainTampered(
+            "restored Witness record hash diverged from export".into(),
+        ));
     }
     let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
     atlas.persist(&jail, "atlas.json")?;

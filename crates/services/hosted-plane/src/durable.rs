@@ -397,10 +397,13 @@ mod tests {
             ("lib", include_str!("lib.rs"), 0),
             // The socket of a worker, which ends with the worker.
             ("main", include_str!("main.rs"), 3),
+            ("methods", include_str!("methods.rs"), 0),
+            ("methods/table", include_str!("methods/table.rs"), 0),
             // Files for a scenario.
             ("migration", include_str!("migration.rs"), 2),
             ("reply", include_str!("reply.rs"), 0),
             ("secrets", include_str!("secrets.rs"), 0),
+            ("session", include_str!("session.rs"), 0),
             // The working directory of one comparison. It must not exist before.
             ("shadow", include_str!("shadow.rs"), 1),
             ("witness", include_str!("witness.rs"), 0),
