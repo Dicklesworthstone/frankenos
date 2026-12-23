@@ -634,7 +634,12 @@ fn check_subtree_handoff() {
         let mut lab = LabTransport::new();
         request(&mut lab, &acquire("src/net", "one"), 0, "initial");
         for path in ["src", "src/net", "src/net/sub"] {
-            request(&mut lab, &acquire(path, "blocked"), 4, "LEASE_HELD");
+            let held = request(&mut lab, &acquire(path, "blocked"), 4, "LEASE_HELD");
+            let evidence = held.get("error").and_then(|e| e.get("evidence")).unwrap();
+            assert_eq!(
+                evidence.to_canonical_string(),
+                r#"{"expires":{"state":"Known","value":"1970-01-01T00:30:00.000Z"},"holder":{"state":"Known","value":"worker"},"lease":"lease-0001"}"#
+            );
         }
         for path in [
             "/root", ".", "../src", "a/../b", "src//net", "src/.", "src/", "src/*", "src/[a]",
@@ -1056,7 +1061,7 @@ fn fos_jdt_hosted_sample_agrees_across_ipc_mcp_cli() {
     set_str(&mut lab_success, &["meta", "embedding"], "Simulated");
     let success = transcript[3].response.as_ref().unwrap();
     check_vector_pair_parity(1, &lab_success, success, "OPAQUE").unwrap();
-    for field in ["replayed", "live_binding"] {
+    for field in ["replayed", "live_binding", "dry_run"] {
         let mut changed = success.clone();
         if let JsonValue::Object(root) = &mut changed
             && let Some(JsonValue::Object(meta)) = root.get_mut("meta")

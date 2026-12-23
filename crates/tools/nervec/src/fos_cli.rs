@@ -225,6 +225,31 @@ fn valid_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
+/// Whether the refusal of a held lease says what `LeaseHeld` declares, and nothing else.
+fn names_the_holder(error: &JsonValue) -> bool {
+    let Some(evidence) = error.get("evidence") else {
+        return false;
+    };
+    let known = |field| {
+        let value = evidence.get(field)?;
+        let sound = value.as_object()?.len() == 2 && value.get("state")?.as_str()? == "Known";
+        value.get("value")?.as_str().filter(|_| sound)
+    };
+    let withheld = jobj(vec![
+        ("state", jstr("Withheld")),
+        ("how", jstr("requires lease(audit) clearance")),
+    ]);
+    evidence.as_object().is_some_and(|fields| fields.len() == 3)
+        && evidence
+            .get("lease")
+            .and_then(JsonValue::as_str)
+            .is_some_and(valid_identifier)
+        && (evidence.get("holder") == Some(&withheld)
+            || known("holder")
+                .is_some_and(|who| !who.is_empty() && !who.chars().any(char::is_control)))
+        && known("expires").is_some_and(valid_lease_timestamp)
+}
+
 impl LeaseRead {
     // Validate the returned selection independently of the peer's data hash.
     // In particular an unselected reason or a hidden payload on Withheld must
@@ -3115,6 +3140,7 @@ impl FosRuntime {
             _ if sample && !self.narrow_clearance => vec![jstr("lease(foreign_text)")],
             _ => vec![],
         };
+        let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
         let mut req_fields = vec![
             ("surface", jstr("cli")),
             ("method", jstr(method)),
@@ -3213,6 +3239,7 @@ impl FosRuntime {
         let digest = sha256_hex(data.to_canonical_string().as_bytes());
         if text("data_hash") != Some(&digest)
             || meta.get("replayed").and_then(JsonValue::as_bool) != Some(false)
+            || (meta.get("dry_run") == Some(&JsonValue::Bool(true))) != dry_run
         {
             return Err(lost());
         }
@@ -3679,6 +3706,10 @@ impl FosRuntime {
                 ),
                 _ => return lost(self),
             };
+            let held = name == "LEASE_HELD";
+            if held && !names_the_holder(error) {
+                return lost(self);
+            }
             let mut result = self.err_reply(
                 code,
                 name,
@@ -3700,6 +3731,9 @@ impl FosRuntime {
                 format,
                 meta_full,
             );
+            if held {
+                result = result.with_details(Some(error));
+            }
             result.dispatched = true;
             return result;
         }
@@ -3760,7 +3794,11 @@ impl FosRuntime {
         let Some(live) = meta.get("live_binding").and_then(JsonValue::as_bool) else {
             return lost(self);
         };
-        if (dry_run && live) || (!dry_run && !replayed && !live) {
+        // A service that acted on a dry run does not say that it changed nothing.
+        if (meta.get("dry_run") == Some(&JsonValue::Bool(true))) != dry_run
+            || (dry_run && live)
+            || (!dry_run && !replayed && !live)
+        {
             return lost(self);
         }
         let selection = LeaseRead {
@@ -3939,22 +3977,24 @@ impl FosRuntime {
                 ("reason", jstr(reason)),
                 ("dry_run", JsonValue::Bool(true)),
             ]);
-            let (data, _) =
+            let (mut data, _) =
                 match self.query_lease("revoke", args, socket, false, &auth, format, meta_full) {
                     Ok(response) => response,
                     Err(err) => return err,
                 };
             let text = |k| data.get(k).and_then(JsonValue::as_str);
-            if data.as_object().is_none_or(|obj| obj.len() != 5)
+            if data.as_object().is_none_or(|obj| obj.len() != 4)
                 || text("lease") != Some(id)
                 || text("previous") != Some(&token.to_string())
                 || text("handoff") != Some("SyncPending")
-                || data.get("dry_run").and_then(JsonValue::as_bool) != Some(true)
                 || text("advanced")
                     .and_then(|s| crate::json::parse_canonical_u64_str(s).ok())
                     .is_none_or(|a| a <= token)
             {
                 return self.unverified_read("revoke", format, meta_full);
+            }
+            if let JsonValue::Object(plan) = &mut data {
+                plan.insert("dry_run".to_string(), JsonValue::Bool(true));
             }
             let anchor = if socket.is_some() {
                 "hosted-live-cut-1".into()

@@ -1718,7 +1718,7 @@ def main() -> int:
                             else:
                                 data = {**row, "path": ft_path, "reason": ft_reason}
                         else:
-                            data = {"lease": "lease-0007", "previous": str(wide_fence), "advanced": str(wide_fence + 2), "handoff": "SyncPending", "dry_run": True}
+                            data = {"lease": "lease-0007", "previous": str(wide_fence), "advanced": str(wide_fence + 2), "handoff": "SyncPending"}
                         ddig = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                         meta_obj: dict[str, Any] = {
                             "schema": f"fos.lease.{expected_m}.v1",
@@ -1733,6 +1733,8 @@ def main() -> int:
                         }
                         if expected_m in ("acquire", "status"):
                             meta_obj["live_binding"] = True
+                        if req_obj["args"].get("dry_run") is True:
+                            meta_obj["dry_run"] = True
                         env = {
                             "ok": True,
                             "tool_version": "nervec-hosted-sample/0.1.0",

@@ -1090,6 +1090,24 @@ impl LeaseState {
         jobj(fields)
     }
 
+    /// What a method would answer. That nothing was changed is said in `meta` (Appendix D.2),
+    /// because `data` has the type that the contract declares.
+    fn preview_envelope(
+        &mut self,
+        surface: &str,
+        method: &str,
+        principal: &str,
+        data: JsonValue,
+    ) -> JsonValue {
+        let mut env = self.ok_envelope(surface, method, principal, data, false);
+        if let JsonValue::Object(root) = &mut env
+            && let Some(JsonValue::Object(meta)) = root.get_mut("meta")
+        {
+            meta.insert("dry_run".to_string(), JsonValue::Bool(true));
+        }
+        env
+    }
+
     fn ok_envelope(
         &mut self,
         surface: &str,
@@ -1902,7 +1920,25 @@ impl LeaseState {
         };
         if let Some(rec) = self.overlapping_lease(rel_path) {
             if !rec.fenced {
-                return self.err_envelope(
+                // What `LeaseHeld` declares. The path and the reason are the holder's own words.
+                let hide_holder =
+                    args.get("withhold_holder").and_then(JsonValue::as_bool) == Some(true);
+                let shown = Self::lease_to_json(rec, "", false, hide_holder);
+                let evidence = jobj(vec![
+                    ("lease", jstr(&rec.id)),
+                    (
+                        "holder",
+                        shown.get("holder").cloned().unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "expires",
+                        jobj(vec![
+                            ("state", jstr("Known")),
+                            ("value", jstr(&rec.expires)),
+                        ]),
+                    ),
+                ]);
+                let mut refusal = self.err_envelope(
                     surface,
                     "acquire",
                     principal,
@@ -1913,6 +1949,12 @@ impl LeaseState {
                     "none",
                     false,
                 );
+                if let JsonValue::Object(reply) = &mut refusal
+                    && let Some(JsonValue::Object(error)) = reply.get_mut("error")
+                {
+                    error.insert("evidence".into(), evidence);
+                }
+                return refusal;
             }
             // DEC-87 / Appendix D.10: a fenced lease whose handoff is SyncPending or Failed
             // must NOT grant a successor until handoff transitions to Ready.
@@ -1957,7 +1999,7 @@ impl LeaseState {
                 handoff: "Ready".to_string(),
             };
             let data = Self::lease_to_json(&preview, "path,reason", true, false);
-            return self.ok_envelope(surface, "acquire", principal, data, false);
+            return self.preview_envelope(surface, "acquire", principal, data);
         };
 
         let snapshot = self.clone();
@@ -2571,9 +2613,8 @@ impl LeaseState {
                 ("previous", jstr(&rec.token.to_string())),
                 ("advanced", jstr(&self.next_token.to_string())),
                 ("handoff", jstr("SyncPending")),
-                ("dry_run", JsonValue::Bool(true)),
             ]);
-            return self.ok_envelope(surface, "revoke", principal, preview, false);
+            return self.preview_envelope(surface, "revoke", principal, preview);
         };
 
         let snapshot = self.clone();
@@ -4227,8 +4268,8 @@ pub fn run_hosted_sample_transcript(
     )?;
     if revoke_dry.get("ok") != Some(&JsonValue::Bool(true))
         || revoke_dry
-            .get("data")
-            .and_then(|d| d.get("dry_run"))
+            .get("meta")
+            .and_then(|m| m.get("dry_run"))
             .and_then(JsonValue::as_bool)
             != Some(true)
     {
@@ -4978,6 +5019,7 @@ pub fn check_vector_pair_parity(
         "data_hash",
         "replayed",
         "live_binding",
+        "dry_run",
     ] {
         if lab_resp.get("meta").and_then(|m| m.get(field))
             != hosted_resp.get("meta").and_then(|m| m.get(field))

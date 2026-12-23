@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 LEASE_NERVE = ROOT / "nerve" / "lease.nerve"
-VALIDATOR_VERSION = "lab14-independent-validator/1.0.0"
+VALIDATOR_VERSION = "lab14-independent-validator/1.1.0"
 
 EFFECT_RANK: dict[str, int] = {"R0": 0, "R1": 1, "R2": 2, "R3": 3}
 REQUIRED_OUTCOME_CLASSES: tuple[str, ...] = (
@@ -102,6 +103,7 @@ def make_clean_live_digests(contract: dict[str, Any]) -> dict[str, str]:
         "adapter_sha256": sha256_bytes(b"fos-nerve-adapter-ir-v1"),
         "decoder_sha256": sha256_bytes(b"fos-nerve-decoder-v1"),
         "init_proof_sha256": sha256_bytes(b"fos-nerve-init-assumption-v1"),
+        **{f"publication:{mname}": sha256_bytes(f"cert-pub:{mname}".encode("utf-8")) for mname in contract["methods"]},
     }
 
 
@@ -126,7 +128,7 @@ def make_clean_binding(contract: dict[str, Any], live_digests: dict[str, str]) -
                 "claims_durable_commit": spec["effect"] in ("R1", "R2", "R3"),
                 "durability_class": "Durable" if spec["effect"] in ("R1", "R2", "R3") else "ReadOnly",
                 "certified_publication_proof": (
-                    sha256_bytes(f"cert-pub:{mname}".encode("utf-8"))
+                    live_digests[f"publication:{mname}"]
                     if spec["effect"] in ("R1", "R2", "R3")
                     else ""
                 ),
@@ -315,6 +317,14 @@ def validate_binding(
                 "detail": f"server effect {seff!r} exceeds client effect {ceff!r}",
                 "step": step,
             }
+        if EFFECT_RANK[ceff] > EFFECT_RANK[spec_eff]:
+            return {
+                "status": "failed",
+                "code": "EFFECT_ABOVE_BOUND",
+                "method": mname,
+                "detail": f"binding raised effect ({ceff!r}, {seff!r}) above spec effect {spec_eff!r}",
+                "step": step,
+            }
 
         # Outcome coverage: every server outcome class (ok, timeout, partial_failure, cancelled, recovered)
         # and every declared error must project to a legal client trace (`fos-ll5c`).
@@ -351,13 +361,15 @@ def validate_binding(
             }
         if dclaim["claims_durable_commit"]:
             proof = dclaim.get("certified_publication_proof")
-            if dclaim.get("durability_class") != "Durable" or not isinstance(proof, str) or not proof.strip():
+            # A proof is the digest of evidence that is here, and not any text.
+            live = live_digests.get(f"publication:{mname}")
+            if dclaim.get("durability_class") != "Durable" or live is None or proof != live:
                 return {
                     "status": "failed",
                     "code": "VOLATILE_AS_DURABLE",
                     "method": mname,
                     "detail": (
-                        f"claims_durable_commit=true without Durable class and certified_publication_proof "
+                        f"claims_durable_commit=true without Durable class and the live publication proof "
                         f"(observed class={dclaim.get('durability_class')!r})"
                     ),
                     "step": step,
@@ -857,6 +869,671 @@ def run_named_case(case_id: str, nerve_path: Path) -> tuple[int, dict[str, Any]]
         return (0 if res["status"] == "passed" else 1), res
 
     return 2, {"status": "did-not-run", "code": "UNKNOWN_CASE", "case_id": case_id}
+
+
+# --- The real subjects (`fos-3flik`) ---------------------------------------------------------------
+#
+# Everything below judges bytes that a program made: the files that `nervec generate` writes, and the
+# frames that a client and a server exchange. Its only sources of what is right are the original
+# contract, through a reader of its own, and the plan (§§18.10, 23.2, D.1 to D.4). It has no code of
+# nervec and does not read what nervec expects of itself.
+
+EXITS = {"usage": 2, "not_found": 3, "conflict": 4, "denied": 5, "budget": 6, "unavailable": 7, "deadline": 8,
+         "upstream": 9, "partial": 10, "unknown_outcome": 11, "pending": 12, "findings": 13, "integrity": 14,
+         "unsupported": 15, "internal": 16, "challenge": 91}
+# A refusal of these classes is about the state of a named object, so the method has to declare it.
+DECLARED = ("not_found", "conflict", "budget")
+EPISTEMIC = {"Known": ("value",), "Pending": ("how",), "Unknown": ("reason",), "Withheld": ("how",),
+             "Stale": ("value", "as_of"), "Absent": ()}
+ARTIFACTS = ("cli_surface.json", "confused_deputy.json", "contract_tests.json", "fuzz_grammar.json",
+             "ipc_binding.rs", "mcp_tools.json", "reference.md")
+SUBJECTS = ("contract", "artifacts", "client", "server", "adapter", "decoder", "runtime", "initialization")
+WORD = re.compile(r'(\s+|//[^\n]*)|("(?:[^"\\\n]|\\.)*"|->|[A-Za-z_][\w.]*|\d\w*|[@;:,{}()\[\]<>=])')
+
+
+class Reader:
+    """A strict reader of a `.nerve` file. What it does not know is an error, not a gap."""
+
+    def __init__(self, text: str) -> None:
+        self.words: list[str] = []
+        self.at = at = 0
+        while at < len(text):
+            found = WORD.match(text, at)
+            if not found:
+                raise ValueError(f"unreadable: {text[at:at + 20]!r}")
+            if found[2]:
+                self.words.append(found[2])
+            at = found.end()
+
+    def next(self, *wanted: str) -> str:
+        word = self.words[self.at] if self.at < len(self.words) else ""
+        if not word or (wanted and word not in wanted):
+            raise ValueError(f"word {self.at} is {word!r}, not {' or '.join(wanted) or 'the end'}")
+        self.at += 1
+        return word
+
+    def took(self, word: str) -> bool:
+        took = self.words[self.at:self.at + 1] == [word]
+        self.at += took
+        return took
+
+    def type(self) -> str:
+        if self.took("["):
+            inner = self.type()
+            self.next("]")
+            return f"[{inner}]"
+        name = self.next()
+        if not name[0].isalpha():
+            raise ValueError(f"{name!r} is no type")
+        if self.took("<"):
+            inner = self.type()
+            self.next(">")
+            return f"{name}<{inner}>"
+        return name
+
+    def fields(self, end: str) -> dict[str, dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        while not self.took(end):
+            name = self.next()
+            self.next(":")
+            if name in found:
+                raise ValueError(f"{name} is there twice")
+            found[name] = {"type": self.type(), "default": self.next() if self.took("=") else None}
+            if not self.took(","):
+                self.next(end)
+                break
+        return found
+
+    def names(self, end: str) -> list[str]:
+        found = []
+        while not self.took(end):
+            found.append(self.next())
+            if not self.took(","):
+                self.next(end)
+                break
+        if len(set(found)) != len(found):
+            raise ValueError(f"a name is there twice: {found}")
+        return found
+
+    def method(self) -> dict[str, Any]:
+        self.next("(")
+        method: dict[str, Any] = {"params": self.fields(")"), "requires": [], "errors": [], "keyed": False,
+                                  "dry_run": False}
+        self.next("->")
+        method["returns"] = self.type()
+        self.next("{")
+        said = set()
+        while not self.took("}"):
+            word = self.next("effect", "requires", "idempotency", "dry_run", "errors", "tier", "wire")
+            if word in said and word != "requires":
+                raise ValueError(f"{word} is there twice")
+            said.add(word)
+            if word == "requires":
+                param = self.next()
+                self.next(":")
+                kind = self.next()
+                self.next("(")
+                method["requires"].append({"param": param, "kind": kind, "right": self.next()})
+                self.next(")")
+            elif word == "errors":
+                method["errors"] = self.names(";")
+                continue
+            elif word == "dry_run":
+                method["dry_run"] = True
+            elif word == "idempotency":
+                method["keyed"] = self.next("key", "natural") == "key"
+            else:
+                method[word] = self.next(*{"effect": EFFECT_RANK, "tier": ("core", "extended")}.get(word, ()))
+            self.next(";")
+        if "effect" not in said:
+            raise ValueError("a method without an effect")
+        return method
+
+
+def read_contract(text: str) -> dict[str, Any]:
+    read = Reader(text)
+    read.next("interface")
+    name = read.next()
+    read.next("@")
+    contract: dict[str, Any] = {"interface": f"{name}@{read.next()}", "sha256": sha256_bytes(text.encode()),
+                                "record": {}, "enum": {}, "error": {}, "methods": {}}
+    read.next(";")
+    # Two services of one interface may have a method of the same name.
+    several = read.words.count("service") > 1
+    while read.at < len(read.words):
+        kind, name = read.next("record", "enum", "error", "service"), read.next()
+        if name in contract.get(kind, ()):
+            raise ValueError(f"{kind} {name} is there twice")
+        if kind == "service":
+            read.next("{")
+            while not read.took("}"):
+                read.next("method")
+                method = f"{name}.{read.next()}" if several else read.next()
+                if method in contract["methods"]:
+                    raise ValueError(f"method {method} is there twice")
+                contract["methods"][method] = {"service": name, **read.method()}
+            continue
+        of = read.next() if kind == "error" and read.took(":") else None
+        read.next("{")
+        contract[kind][name] = {"class": of, "fields": read.fields("}")} if kind == "error" else (
+            read.names("}") if kind == "enum" else read.fields("}"))
+    if not contract["methods"]:
+        raise ValueError("a contract without methods")
+    return contract
+
+
+def strict_json(text: str | bytes) -> Any:
+    def pairs(found: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(found)) != len(found):
+            raise ValueError("a key is there twice")
+        return dict(found)
+
+    def refuse(word: str) -> Any:
+        raise ValueError(f"{word} is no JSON")
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=refuse)
+
+
+def rust_type(contract: dict[str, Any], kind: str) -> str:
+    if kind.startswith("["):
+        return f"Vec<{rust_type(contract, kind[1:-1])}>"
+    outer, _, inner = kind.partition("<")
+    if inner:
+        return f"{ {'page': 'Vec'}.get(outer, outer)}<{rust_type(contract, inner[:-1])}>"
+    known = ("bool", "u32", "u64", "i64", *contract["record"], *contract["enum"])
+    return kind if kind in known else "String"
+
+
+def optional(field: dict[str, Any]) -> bool:
+    return field["type"].startswith("Option<") or field["default"] is not None
+
+
+def judge_bundle(contract: dict[str, Any], directory: Path) -> list[dict[str, str]]:
+    """What the files of a generated bundle say that the contract does not, in the order of the files."""
+    faults: list[dict[str, str]] = []
+
+    def fault(code: str, where: str, detail: Any = "") -> None:
+        faults.append({"code": code, "where": where, "detail": str(detail)[:300]})
+
+    files = {path.name: path.read_bytes() for path in sorted(directory.iterdir()) if path.is_file()} if (
+        directory.is_dir()) else {}
+    if "manifest.json" not in files:
+        return [{"code": "ABSENT_ARTIFACT", "where": "manifest.json", "detail": "nothing says what belongs here"}]
+    try:
+        manifest = strict_json(files["manifest.json"])
+        listed = manifest["artifacts"]
+        if manifest["interface"] != contract["interface"]:
+            fault("INTERFACE_MISMATCH", "manifest.json", manifest["interface"])
+        if manifest["source_sha256"] != contract["sha256"]:
+            fault("STALE_SOURCE", "manifest.json", "it was generated from another contract")
+        for name in sorted({*ARTIFACTS, *listed, *files} - {"manifest.json"}):
+            if name not in files:
+                fault("ABSENT_ARTIFACT", name)
+            elif name not in ARTIFACTS or name not in listed:
+                fault("UNLISTED_ARTIFACT", name)
+            elif listed[name] != sha256_bytes(files[name]):
+                fault("STALE_ARTIFACT", name, "not the bytes of the manifest")
+        if any(f["code"] in ("ABSENT_ARTIFACT", "UNLISTED_ARTIFACT") for f in faults):
+            return faults
+        binding = files["ipc_binding.rs"].decode()
+        wire = re.search(r'IPC_WIRE_SCHEMA_JSON: &str = r#"(.*?)"#;', binding, re.DOTALL)
+        surfaces = {
+            "ipc_binding.rs": strict_json(wire[1])["methods"] if wire else [],
+            "cli_surface.json": strict_json(files["cli_surface.json"])["commands"],
+            "mcp_tools.json": strict_json(files["mcp_tools.json"])["tools"],
+            "fuzz_grammar.json": strict_json(files["fuzz_grammar.json"])["productions"],
+        }
+        for where, rows in surfaces.items():
+            names = [row["method"] for row in rows]
+            for name in sorted({*names, *contract["methods"]}):
+                if names.count(name) != 1 or name not in contract["methods"]:
+                    fault("METHODS_CHANGED", f"{where}: {name}", f"{names.count(name)} times")
+            for row in rows:
+                if row["method"] in contract["methods"]:
+                    judge_method(contract, row, f"{where}: {row['method']}", fault)
+        judge_rust(contract, binding, fault)
+        judge_expectations(contract, strict_json(files["contract_tests.json"]),
+                           strict_json(files["confused_deputy.json"]), fault)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
+        fault("MALFORMED_ARTIFACT", "bundle", f"{type(error).__name__}: {error}")
+    return faults
+
+
+def judge_method(contract: dict[str, Any], row: dict[str, Any], where: str, fault: Any) -> None:
+    """One method as one surface describes it. `schema` repeats what the surface says, so both count."""
+    want = contract["methods"][row["method"]]
+    schema = row.get("schema", row)
+    for effect in (row["effect"], schema["effect"]):
+        if EFFECT_RANK.get(effect, 9) > EFFECT_RANK[want["effect"]]:
+            fault("EFFECT_ABOVE_BOUND", where, f"{effect} above {want['effect']}")
+        elif effect != want["effect"]:
+            fault("EFFECT_UNDERSTATED", where, f"{effect} for {want['effect']}")
+    rights = [f"{r['param']}: {r['kind']}({r['right']})" for r in want["requires"]]
+    said = [f"{r['param']}: {r['kind']}({r['right']})" for r in schema["requires"]]
+    if set(rights) - set(said):
+        fault("RIGHT_DROPPED", where, sorted(set(rights) - set(said)))
+    if set(said) - set(rights):
+        fault("PRECONDITION_GAP", where, sorted(set(said) - set(rights)))
+    if set(want["errors"]) != set(schema["errors"]):
+        fault("ERRORS_CHANGED", where, sorted(set(want["errors"]) ^ set(schema["errors"])))
+    if schema["returns"] != want["returns"]:
+        fault("RESULT_CHANGED", where, f"{schema['returns']} for {want['returns']}")
+    for name, right in (("dry_run", want["dry_run"]), ("idempotency_key", want["keyed"]),
+                        ("destructive", want["effect"] == "R3"), ("tier", want.get("tier")),
+                        ("interface", contract["interface"])):
+        if schema[name] != right:
+            fault("PROMISE_CHANGED", where, f"{name} is {schema[name]!r} for {right!r}")
+    params = {p["name"]: (p["type"], p["optional"], p["default"]) for p in schema["params"]}
+    right = {name: (p["type"], optional(p), p["default"]) for name, p in want["params"].items()}
+    if params != right:
+        fault("INPUT_CHANGED", where, sorted(set(params.items()) ^ set(right.items())))
+    for p in schema["params"]:
+        if p["type"] in ("u64", "i64") and p["wire_encoding"] != f"{p['type']}-decimal-string":
+            fault("INPUT_CHANGED", where, f"{p['name']} goes as {p['wire_encoding']}")
+    # What a caller can fill in, besides what the method itself takes.
+    extra = [name for name, on in (("dry_run", want["dry_run"]), ("idempotency_key", want["keyed"])) if on]
+    if "flags" in row:
+        flags = {f["name"]: f["optional"] for f in row["flags"]}
+        if flags != {**{name: optional(p) for name, p in want["params"].items()}, **dict.fromkeys(extra, True)}:
+            fault("INPUT_CHANGED", where, f"flags {sorted(flags.items())}")
+    if "inputSchema" in row:
+        form = row["inputSchema"]
+        needed = sorted(name for name, p in want["params"].items() if not optional(p))
+        if (sorted(form["properties"]) != sorted([*want["params"], *extra]) or sorted(form["required"]) != needed
+                or form["additionalProperties"] is not False):
+            fault("INPUT_CHANGED", where, f"input {sorted(form['properties'])}, required {form['required']}")
+        for name, p in want["params"].items():
+            if p["type"] in ("u64", "i64") and form["properties"].get(name, {}).get("type") != "string":
+                fault("INPUT_CHANGED", where, f"{name} is no decimal text")
+
+
+def judge_rust(contract: dict[str, Any], binding: str, fault: Any) -> None:
+    """The types and the trait that a client is compiled with: its decoder has to know every result."""
+    types = {kind: {name: body for name, body in re.findall(rf"pub {kind} (\w+) \{{\n(.*?)\n\}}", binding, re.DOTALL)}
+             for kind in ("enum", "struct")}
+    for name, variants in contract["enum"].items():
+        said = re.findall(r"^    (\w+)", types["enum"].get(name, ""), re.MULTILINE)
+        if said != variants:
+            fault("ENUM_CHANGED", f"ipc_binding.rs: {name}", f"{said} for {variants}")
+    for name, fields in contract["record"].items():
+        said = dict(re.findall(r"^    pub (\w+): (.+),$", types["struct"].get(name, ""), re.MULTILINE))
+        want = {field: rust_type(contract, f["type"]) for field, f in fields.items()}
+        if said != want:
+            fault("RESULT_CHANGED", f"ipc_binding.rs: {name}", sorted(set(said.items()) ^ set(want.items())))
+    calls = {name: (effect, args, result) for effect, name, args, result in re.findall(
+        r"/// Effect class: (\w+)\n    fn (\w+)\(&mut self, (.*?)\) -> Result<(.*), String>;", binding)}
+    for name, method in contract["methods"].items():
+        args = ", ".join(f"{p}: {rust_type(contract, f['type'])}" for p, f in method["params"].items())
+        want = (method["effect"], args, rust_type(contract, method["returns"]))
+        if calls.pop(name, None) != want:
+            fault("CALL_CHANGED", f"ipc_binding.rs: {name}", f"not {want}")
+    for name in calls:
+        fault("METHODS_CHANGED", f"ipc_binding.rs: {name}", "not in the contract")
+
+
+def judge_expectations(contract: dict[str, Any], tests: dict[str, Any], attacks: dict[str, Any], fault: Any) -> None:
+    """The tests that the generator writes for itself have to ask for every right and every surface."""
+    asked = {(c["method"], c.get("required_right")) for c in attacks["cases"]}
+    for name, method in contract["methods"].items():
+        rows = [c for c in tests["cases"] if c["method"] == name]
+        if not any(set(c.get("surfaces", ())) == {"ipc", "mcp", "cli"} for c in rows):
+            fault("EXPECTATION_DROPPED", f"contract_tests.json: {name}", "no comparison of the surfaces")
+        for r in method["requires"]:
+            if (name, f"{r['kind']}({r['right']})") not in asked or not any(
+                    (c.get("expected_class"), c.get("expected_exit"), c.get("expected_wrote")) == ("denied", 5, "none")
+                    for c in rows):
+                fault("EXPECTATION_DROPPED", f"contract_tests.json: {name}", f"nobody asks without {r['kind']}")
+
+
+def value_fault(contract: dict[str, Any], kind: str, value: Any, where: str) -> str | None:
+    """Why a value in a reply is not of its declared type. Foreign text may be left out (D.3, FOS-INV-38)."""
+    outer, _, inner = kind.partition("<")
+    inner = inner[:-1]
+    if outer == "Option":
+        return None if value is None else value_fault(contract, inner, value, where)
+    if outer == "page" or kind.startswith("["):
+        rows = value.get("items") if outer == "page" and isinstance(value, dict) and len(value) == 1 else value
+        if not isinstance(rows, list):
+            return f"{where} is no list"
+        of = inner or kind[1:-1]
+        return next((f for n, row in enumerate(rows) if (f := value_fault(contract, of, row, f"{where}[{n}]"))), None)
+    if outer == "Epistemic":
+        state = value.get("state") if isinstance(value, dict) else None
+        if state not in EPISTEMIC or set(value) != {"state", *EPISTEMIC[state]}:
+            return f"{where} is no epistemic value"
+        return value_fault(contract, inner, value["value"], where) if "value" in value else None
+    if outer == "Untrusted":
+        if not isinstance(value, dict) or set(value) != {"untrusted", "origin", "label"}:
+            return f"{where} is not marked as foreign"
+        return value_fault(contract, inner, value["untrusted"], where)
+    if kind in contract["enum"]:
+        return None if value in contract["enum"][kind] else f"{where} is {value!r}"
+    if kind in contract["record"]:
+        if not isinstance(value, dict):
+            return f"{where} is no {kind}"
+        fields = contract["record"][kind]
+        for name, field in fields.items():
+            if name not in value and "Untrusted<" not in field["type"] and not field["type"].startswith("Option<"):
+                return f"{where}.{name} is missing"
+        for name, found in value.items():
+            if name not in fields:
+                return f"{where}.{name} is not declared"
+            if fault := value_fault(contract, fields[name]["type"], found, f"{where}.{name}"):
+                return fault
+        return None
+    if kind in ("u64", "i64"):
+        sound = isinstance(value, str) and re.fullmatch(r"0|-?[1-9]\d{0,19}", value) is not None
+        low, high = (0, 2**64) if kind == "u64" else (-2**63, 2**63)
+        return None if sound and low <= int(value) < high else f"{where} is no decimal text of a {kind}"
+    if kind in ("u32", "bool"):
+        sound = type(value) is (bool if kind == "bool" else int) and 0 <= value < 2**32
+        return None if sound else f"{where} is no {kind}"
+    return None if isinstance(value, str) and value else f"{where} is no text"
+
+
+class Illegal(Exception):
+    """The first transition that the contract does not allow."""
+
+    def __init__(self, code: str, detail: Any = "") -> None:
+        super().__init__(code)
+        self.code, self.detail = code, str(detail)[:400]
+
+
+def expect(holds: Any, code: str, detail: Any = "") -> None:
+    if not holds:
+        raise Illegal(code, detail)
+
+
+class Leases:
+    """What `fos.lease@1` may answer, from the contract and plan §§18.10 and D.2 (the M22 history)."""
+
+    def __init__(self, contract: dict[str, Any], now_ms: int, offers: list[str] | None = None) -> None:
+        self.contract, self.now_ms = contract, now_ms
+        self.offers = set(contract["methods"]) if offers is None else set(offers)
+        expect(self.offers <= set(contract["methods"]), "UNDECLARED_METHOD", self.offers)
+        self.held: dict[str, dict[str, Any]] = {}
+        self.receipts: dict[tuple[str, str, str], tuple[Any, Any]] = {}
+        self.unseen: dict[tuple[str, str, str], Any] = {}  # Sent, and nobody saw an answer.
+        self.token, self.effects, self.restarted = 0, 0, False
+
+    def overlapping(self, path: str) -> dict[str, Any] | None:
+        parts = path.split("/")
+        return next((lease for lease in self.held.values() if all(
+            a == b for a, b in zip(lease["path"].split("/"), parts))), None)
+
+    def step(self, event: dict[str, Any]) -> None:
+        if event["kind"] == "restart":
+            self.restarted = True
+        elif event["kind"] == "effects":
+            # The server counts what it did. More than the answers say is an effect that nobody was told of.
+            expect(event["count"] >= self.effects, "EFFECT_LOST", f"{event['count']} for {self.effects} receipts")
+            expect(event["count"] <= self.effects + len(self.unseen), "HIDDEN_EFFECT",
+                   f"{event['count']} for {self.effects} receipts and {len(self.unseen)} lost answers")
+        elif event["kind"] == "call":
+            self.call(event["ask"], event["answer"], event.get("server_saw", True))
+            if "client" in event:
+                self.projection(event["ask"], event["answer"], event["client"])
+        else:
+            raise Illegal("MALFORMED_HISTORY", event["kind"])
+
+    def call(self, ask: dict[str, Any], answer: dict[str, Any] | None, server_saw: bool) -> None:
+        method, principal, args = ask.get("method"), ask.get("principal"), ask.get("args")
+        expect(isinstance(args, dict) and principal, "MALFORMED_HISTORY", "a request without arguments or caller")
+        assert isinstance(args, dict) and isinstance(principal, str)
+        key = (principal, args.get("operation", method), args.get("idempotency_key", ""))
+        if method != "status" and method not in self.contract["methods"]:
+            raise Illegal("UNDECLARED_METHOD", method)
+        spec = self.contract["methods"].get(method, {"requires": [], "errors": [], "effect": "R0", "returns": None})
+        changes = spec["effect"] != "R0" and args.get("dry_run") is not True
+        if answer is None:
+            if changes and server_saw:
+                self.unseen[key] = args
+            return
+        faults = envelope_faults(answer)
+        expect(not faults, "ENVELOPE_CHANGED", faults)
+        payer = answer["meta"].get("principal")
+        expect(payer, "MISSING_PAYER", "no principal in the answer")
+        expect(payer == principal, "PAYER_CHANGED", f"{principal} asked, {payer} was answered")
+        if method != "status" and method not in self.offers:
+            # An adapter may offer less, if it says so and nothing happens.
+            expect(not answer["ok"] and answer["error"]["wrote"] == "none" and not server_saw,
+                   "OFFER_EXCEEDED", f"{method} is not offered")
+            return
+        missing = [f"{r['kind']}({r['right']})" for r in spec["requires"]
+                   if f"{r['kind']}({r['right']})" not in ask.get("grants", ())]
+        if not answer["ok"]:
+            self.refused(spec, key, args, missing, answer["error"])
+            return
+        expect(not missing, "RIGHT_NOT_CHECKED", f"answered without {missing}")
+        # `meta` says that nothing was changed (D.2). `data` has the declared type in both cases.
+        expect((answer["meta"].get("dry_run") is True) == (args.get("dry_run") is True), "DRY_RUN_NOT_SAID",
+               f"dry_run is {answer['meta'].get('dry_run')} in meta")
+        if method == "status":
+            self.known(key, answer)
+            return
+        fault = value_fault(self.contract, spec["returns"], answer["data"], "data")
+        expect(not fault, "RESULT_CHANGED", fault)
+        if changes and spec["keyed"] and key[2] and key in self.receipts:
+            self.repeated(key, args, answer)
+            return
+        expect(not answer["meta"].get("replayed") or key in self.unseen, "REPEATED_WITHOUT_FIRST", key[1])
+        getattr(self, method)(principal, args, answer["data"], changes)
+        if changes:
+            self.effects += 1
+            self.unseen.pop(key, None)
+            if key[2]:
+                self.receipts[key] = (args, answer["data"])
+
+    def refused(self, spec: dict[str, Any], key: Any, args: Any, missing: list[str], error: dict[str, Any]) -> None:
+        said = {re.sub(r"(?<!^)(?=[A-Z])", "_", name).upper(): name for name in spec["errors"]}
+        if error["class"] == "denied":
+            expect(missing, "PRECONDITION_GAP", f"refused with every declared right: {error['code']}")
+        if error["class"] == "usage":
+            needed = {name for name, p in spec.get("params", {}).items() if not optional(p)}
+            needed |= {"idempotency_key"} if spec.get("keyed") and args.get("dry_run") is not True else set()
+            expect(needed - set(args), "REFUSED_WITHOUT_CAUSE", f"{error['code']} for a complete request")
+        if error["class"] in DECLARED:
+            expect(error["code"] in said, "UNDECLARED_ERROR", error["code"])
+        if error["code"] == "IDEMPOTENCY_CONFLICT":
+            first = self.receipts.get(key, (self.unseen.get(key), None))[0]
+            expect(first is not None and first != args, "REFUSED_WITHOUT_CAUSE", "the first request with this key")
+            return
+        expect(missing or args.get("dry_run") is True or key not in self.receipts, "REPETITION_REFUSED", error["code"])
+        name = said.get(error["code"])
+        fields = self.contract["error"].get(name, {"fields": {}})["fields"]
+        evidence = error.get("evidence")
+        for field, of in fields.items():
+            expect(isinstance(evidence, dict) and (field in evidence or "Untrusted<" in of["type"]),
+                   "EVIDENCE_MISSING", f"{error['code']} without {field}")
+            fault = value_fault(self.contract, of["type"], evidence.get(field), f"evidence.{field}")
+            expect(not fault, "EVIDENCE_CHANGED", fault)
+        if name == "StaleFence":
+            held = self.held.get(args["lease"])
+            expect(not held or held["fenced"] or args["expected_token"] != held["token"], "REFUSED_WITHOUT_CAUSE",
+                   "this is the token of the lease")
+        if name == "LeaseHeld":
+            lease = self.overlapping(args["rel_path"])
+            expect(lease, "REFUSED_WITHOUT_CAUSE", "nobody has a lease there")
+            assert lease is not None and evidence is not None
+            true = {"lease": lease["id"], "holder": lease["holder"], "expires": lease["expires"]}
+            for field, value in true.items():
+                shown = evidence[field]
+                shown = shown.get("value", value) if isinstance(shown, dict) else shown
+                expect(shown == value, "EVIDENCE_CHANGED", f"{field} is {shown}, not {value}")
+
+    def known(self, key: Any, answer: dict[str, Any]) -> None:
+        if key in self.receipts:
+            expect(answer["data"] == self.receipts[key][1], "RECEIPT_CHANGED", key[1])
+        else:
+            expect(key in self.unseen, "RECEIPT_WITHOUT_REQUEST", key[1])
+            args = self.unseen.pop(key)
+            getattr(self, key[1])(key[0], args, answer["data"], True)
+            self.effects += 1
+            self.receipts[key] = (args, answer["data"])
+
+    def repeated(self, key: Any, args: Any, answer: dict[str, Any]) -> None:
+        first, receipt = self.receipts[key]
+        expect(first == args, "KEY_REUSED", f"the first {key[1]} was another request")
+        expect(answer["meta"].get("replayed") is True and answer["data"] == receipt, "REPEATED_EFFECT",
+               f"the same {key[1]} got another answer")
+
+    def acquire(self, principal: str, args: Any, lease: Any, changes: bool) -> None:
+        held = self.overlapping(args["rel_path"])
+        expect(not held or held["free"], "SUCCESSOR_BEFORE_READY" if held and held["fenced"] else "SECOND_HOLDER",
+               held and held["id"])
+        if not changes:
+            return
+        expect(lease["id"] not in self.held, "ID_REUSED", lease["id"])
+        expect(int(lease["token"]) > self.token, "TOKEN_NOT_ADVANCED", f"{lease['token']} after {self.token}")
+        expect(lease["holder"] == {"state": "Known", "value": principal}, "HOLDER_CHANGED", lease["holder"])
+        for name, given in (("path", args["rel_path"]), ("reason", args["reason"])):
+            shown = lease.get(name, {}).get("value", {})
+            expect(shown.get("untrusted", given) == given and shown.get("origin", principal) == principal,
+                   "RESULT_CHANGED", f"another {name}")
+        until = stamp(self.now_ms + milliseconds(args.get("ttl", self.contract["methods"]["acquire"]["params"]["ttl"][
+            "default"])))
+        expect(lease["expires"] == until, "EXPIRY_CHANGED", f"{lease['expires']}, not {until}")
+        self.token = int(lease["token"])
+        self.held[lease["id"]] = {"id": lease["id"], "path": args["rel_path"], "holder": principal,
+                                  "token": lease["token"], "expires": lease["expires"], "target": lease["target"],
+                                  "fenced": False, "free": False}
+
+    def list(self, _principal: str, _args: Any, page: Any, _changes: bool) -> None:
+        shown = {lease["id"]: lease for lease in page["items"]}
+        lost = "LOST_AFTER_RESTART" if self.restarted else "LEASE_NOT_SHOWN"
+        for name in sorted({*self.held, *shown}):
+            expect(name in shown, lost, name)
+            # An answer that nobody saw can have made a lease.
+            expect(name in self.held or self.unseen, "LEASE_WITHOUT_RECEIPT", name)
+            if name in self.held:
+                self.same(shown[name])
+
+    def show(self, _principal: str, args: Any, lease: Any, _changes: bool) -> None:
+        expect(lease["id"] == args["id"], "RESULT_CHANGED", f"{lease['id']}, not {args['id']}")
+        expect(lease["id"] in self.held or self.unseen, "LEASE_WITHOUT_RECEIPT", lease["id"])
+        if lease["id"] in self.held:
+            self.same(lease)
+
+    def same(self, lease: Any) -> None:
+        held = self.held[lease["id"]]
+        for name in ("token", "expires", "target"):
+            expect(lease[name] == held[name], "STATE_CHANGED", f"{name} is {lease[name]}, not {held[name]}")
+        expect(lease["holder"].get("value", held["holder"]) == held["holder"], "HOLDER_CHANGED", lease["holder"])
+
+    def revoke(self, _principal: str, args: Any, receipt: Any, changes: bool) -> None:
+        held = self.held.get(args["lease"])
+        expect(held and receipt["lease"] == args["lease"], "LEASE_WITHOUT_RECEIPT", args["lease"])
+        assert held is not None
+        expect(args["expected_token"] == held["token"] and not held["fenced"], "STALE_TOKEN_ACCEPTED",
+               f"{args['expected_token']} for {held['token']}")
+        expect(receipt["previous"] == held["token"] and int(receipt["advanced"]) > int(held["token"]),
+               "TOKEN_NOT_ADVANCED", receipt)
+        # The holder is fenced now. Nothing has shown that its writes have arrived (§18.10, DEC-87).
+        expect(receipt["handoff"] == "SyncPending", "READINESS_WITHOUT_PROOF", receipt["handoff"])
+        if changes:
+            self.token = max(self.token, int(receipt["advanced"]))
+            held.update(fenced=True, token=receipt["advanced"])
+
+    def projection(self, ask: Any, answer: Any, client: dict[str, Any]) -> None:
+        """What the client's own caller is told, for what came over the socket (D.2)."""
+        spec = self.contract["methods"].get(ask["method"], {"effect": "R0"})
+        reply = client["reply"]
+        if answer is None:
+            if spec["effect"] != "R0" and ask["args"].get("dry_run") is not True:
+                expect(client["exit"] == 11 and reply["error"]["wrote"] == "unknown", "UNKNOWN_OUTCOME_HIDDEN",
+                       f"exit {client['exit']} after a lost answer")
+            else:
+                expect(client["exit"] in (7, 8), "PROJECTION_CHANGED", f"exit {client['exit']} after a lost answer")
+            return
+        want = 0 if answer["ok"] else EXITS[answer["error"]["class"]]
+        expect(client["exit"] == want and reply["ok"] is answer["ok"], "PROJECTION_CHANGED",
+               f"exit {client['exit']} for {want}")
+        if not answer["ok"]:
+            for name in ("code", "class", "wrote"):
+                expect(reply["error"][name] == answer["error"][name], "PROJECTION_CHANGED",
+                       f"{name} is {reply['error'][name]}, not {answer['error'][name]}")
+            for name, value in (answer["error"].get("evidence") or {}).items():
+                expect((reply["error"].get("evidence") or {}).get(name) == value, "PROJECTION_CHANGED",
+                       f"the client leaves out {name}")
+            return
+        if ask["args"].get("dry_run") is True and "dry_run" in reply["data"]:
+            # A command shows a plan in words of its own. It has to say that nothing happened.
+            plan = reply["data"]
+            expect(plan["dry_run"] is True and plan["mutations"] == 0, "PROJECTION_CHANGED", "a dry run that did something")
+            return
+        for name in ("id", "token", "expires", "lease", "previous", "advanced", "handoff"):
+            if isinstance(reply["data"], dict) and name in answer["data"]:
+                expect(reply["data"].get(name) == answer["data"][name], "PROJECTION_CHANGED",
+                       f"{name} is {reply['data'].get(name)}, not {answer['data'][name]}")
+
+
+def envelope_faults(answer: Any) -> str | None:
+    if not isinstance(answer, dict) or type(answer.get("ok")) is not bool:
+        return "no envelope"
+    want = {"ok", "tool_version", "data", "meta", "warnings", "commands"} | (set() if answer["ok"] else {"error"})
+    if set(answer) != want or not isinstance(answer["meta"], dict):
+        return f"fields {sorted(set(answer) ^ want)}"
+    if answer["ok"]:
+        return None
+    error = answer["error"]
+    if not isinstance(error, dict) or not {"code", "class", "message", "wrote", "retryable", "fix"} <= set(error):
+        return "no error object"
+    if error["class"] not in EXITS or error["wrote"] not in ("none", "partial", "complete", "unknown"):
+        return f"class {error['class']}, wrote {error['wrote']}"
+    return None
+
+
+def milliseconds(text: str) -> int:
+    found = re.fullmatch(r"(\d+)(ms|s|m|h|d)", text)
+    if not found:
+        raise Illegal("MALFORMED_HISTORY", f"duration {text}")
+    return int(found[1]) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}[found[2]]
+
+
+def stamp(ms: int) -> str:
+    at = datetime.datetime.fromtimestamp(ms // 1000, datetime.timezone.utc)
+    return f"{at:%Y-%m-%dT%H:%M:%S}.{ms % 1000:03}Z"
+
+
+def judge_history(contract: dict[str, Any], events: list[dict[str, Any]], now_ms: int,
+                  offers: list[str] | None = None) -> dict[str, Any]:
+    """The first transition of a recorded history that the contract does not allow."""
+    calls = sum(event.get("kind") == "call" for event in events)
+    if not calls:
+        return {"status": "did-not-run", "code": "EMPTY_HISTORY", "transitions": 0}
+    step = 0
+    try:
+        leases = Leases(contract, now_ms, offers)
+        for step, event in enumerate(events, 1):
+            leases.step(event)
+    except Illegal as found:
+        return {"status": "failed", "code": found.code, "step": step, "detail": found.detail, "transitions": calls}
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return {"status": "failed", "code": "MALFORMED_HISTORY", "step": step, "transitions": calls,
+                "detail": f"{type(error).__name__}: {error}"}
+    return {"status": "passed", "code": "HISTORY_VERIFIED", "transitions": calls, "effects": leases.effects}
+
+
+def verdict_for(faults: list[dict[str, str]], history: dict[str, Any], subjects: dict[str, str]) -> dict[str, Any]:
+    """One verdict about one binding. It names every input that it depends on."""
+    absent = [name for name in SUBJECTS if not re.fullmatch(r"[0-9a-f]{64}", str(subjects.get(name)))]
+    if absent:
+        first: dict[str, Any] | None = {"code": "UNKNOWN_EVIDENCE", "where": absent[0]}
+    else:
+        first = faults[0] if faults else None if history["status"] == "passed" else history
+    status = "passed" if first is None else "did-not-run" if history["status"] == "did-not-run" else "failed"
+    return {"status": status, "validator_version": VALIDATOR_VERSION, "subjects": dict(subjects),
+            "faults": len(faults), "transitions": history["transitions"], "first_divergence": first}
+
+
+def may_activate(verdict: dict[str, Any], subjects: dict[str, str]) -> str | None:
+    """Why this verdict does not allow this binding, or None. A verdict is for the bytes that it names."""
+    if verdict.get("validator_version") != VALIDATOR_VERSION:
+        return "another validator made it"
+    changed = [name for name in SUBJECTS if not subjects.get(name)
+               or verdict.get("subjects", {}).get(name) != subjects[name]]
+    if changed:
+        return f"{changed[0]} is not what was judged"
+    return None if verdict.get("status") == "passed" and verdict.get("transitions") else "it did not pass"
 
 
 def main(argv: list[str] | None = None) -> int:

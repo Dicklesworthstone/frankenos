@@ -283,6 +283,7 @@ ISOLATED = {
             "tests/agt01.rs": ("test", "agt01", "agt01"),
             "tests/agt01_e2e.rs": ("test", "agt01_e2e", "agt01_e2e"),
             "tests/agt14.rs": ("test", "agt14", "agt14"),
+            "tests/lab14_e2e.rs": ("test", "lab14_e2e", "lab14_e2e"),
         },
         cases={
             "agt01": [
@@ -309,6 +310,7 @@ ISOLATED = {
                 "fos_ipel_replay_preserves_unknown_until_receipt",
                 "fos_ipel_missing_intent_cannot_authorize_retry",
             ],
+            "lab14_e2e": ["fos_3flik_an_independent_judge_accepts_the_real_binding_and_no_planted_one"],
         },
     ),
     "fos-frame-sync": dict(
@@ -1460,7 +1462,7 @@ PYTHON_SUITES = {
     "lab01-seam": ("scripts/test_lab01_e2e.py", "Lab01UnitTests", 7, "--unit"),
     "lab09-g1-fuzz": ("scripts/test_lab09_g1_e2e.py", "Lab09G1UnitTests", 3, "--unit"),
     "lab13-oracle": ("scripts/test_lab13_e2e.py", "Lab13UnitTests", 7, "--unit"),
-    "lab14-contracts": ("scripts/test_lab14_e2e.py", "Lab14UnitTests", 3, "--unit"),
+    "lab14-contracts": ("scripts/test_lab14_e2e.py", "Lab14UnitTests", 7, "--unit"),
     "agt14-eval": ("scripts/test_agt14_e2e.py", "Agt14UnitTests", 10, "--unit"),
 }
 # All five G0 obligations in PENDING_G0_OBLIGATIONS are now bound to independent
