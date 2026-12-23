@@ -81,6 +81,8 @@ An unknown value refuses the whole file, as for every other key. Each step print
 | `neg-no-reset` | The harness refuses a guest that powers off where a reset was due |
 | `neg-failed` | A guest that fails before `ready` with `power=reset` does not reset and powers off |
 
+In every boot as many processors must start and do work as QEMU was given, by the guest's `FOS_TOPO:cpus`, `FOS_SMP:start`, `FOS_MM:smp` and `FOS_SCHED:smp` lines. The guest must acknowledge exactly the rest that `BOOT.CFG` on its disk asks for, once, after `ready` and before the rest is over. The harness replays two records that contradict this, a boot with one processor under `-smp 4` and another rest than the one asked for, and its judge must refuse both. The replays are `Static` evidence, not guest runs.
+
 The limit on processor time is a harness threshold that tells rest from spinning. It is no performance claim. A missing image, QEMU or firmware gives exit 2: nothing ran. So does a host that gives the spinning process less than a twentieth of a processor: that case did not run.
 
 ## Open questions
