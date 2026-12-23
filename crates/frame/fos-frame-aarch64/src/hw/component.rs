@@ -1,6 +1,6 @@
 //! FRM.16 on the boot processor. The isolated caller runs on SP_EL0 at EL1.
-//! An exception from that context selects a separate reserved SP_EL1 even
-//! when the interrupted stack pointer is already in its lower guard.
+//! SP_EL1 always names the boot caller. The exception vector installs its
+//! own landing page before touching memory, even on a stack guard fault.
 
 use super::{
     AlignedPage, BootCell, BootStacks, EARLY_TABLES, HandoffConfig, MarkerBuf, STACKS, active_root,
@@ -11,7 +11,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fos_frame_api::unwind::component::{
-    Bank, Boundary, Crossing, Cut, Fault, Layout, Machine, Observation, PAGE, Registers,
+    Bank, Boundary, Crossing, Cut, Failure, Fault, Layout, Machine, Observation, PAGE, Registers,
     STACK_BYTES, Tables, Transfer, exercise,
 };
 use fos_frame_api::unwind::{ComponentError, StackHandle};
@@ -23,8 +23,8 @@ static PRIVATE: BootCell<AlignedPage> = BootCell::new(AlignedPage([0; 4096]));
 static PHASE: BootCell<AtomicU64> = BootCell::new(AtomicU64::new(0));
 
 // SAFETY: The outer wrapper enters a guarded BootStacks stack by a balanced
-// call. The restricted interval is entirely in one RX page. x10..x13 and LR
-// are reserved for restoring core, never reloaded from the component stack.
+// call on SP_EL0. SP_EL1 only changes by one fixed frame. The restricted
+// interval fits one RX page. x7, x10..x12 and LR stay in registers throughout.
 // The handler returns only to the fixed continuation after restoring TTBR0
 // and invalidating both global translations and the reused ASID.
 #[allow(unsafe_code)]
@@ -36,16 +36,21 @@ mod stub {
         .global fos_component_on_core
     fos_component_on_core:
         stp x19, x30, [sp, #-16]!
-        mov x19, sp
-        mov sp, x1
-        blr x2
-        mov sp, x19
+        mrs x19, sp_el0
+        msr sp_el0, x1
+        msr spsel, #0
+        isb
+        bl {drive}
+        msr spsel, #1
+        isb
+        msr sp_el0, x19
         ldp x19, x30, [sp], #16
         ret
 
         .p2align 12
         .global fos_component_vectors
     fos_component_vectors:
+    .Lvectors:
         b .Lcomponent_fault
         .space 124
         .rept 15
@@ -53,25 +58,30 @@ mod stub {
         .space 124
         .endr
     .Lcomponent_invalid:
-        wfe
-        b .Lcomponent_invalid
+        dsb ish
+        msr ttbr0_el1, x12
+        isb
+        tlbi vmalle1is
+        dsb ish
+        isb
+        mov x14, xzr
+        mov x15, xzr
+        mov x16, xzr
+        mov x9, #0x3c5
+        orr x9, x9, #0x400000
+        b .Leret_core
         .global fos_component_enter
     fos_component_enter:
         mov x10, sp
         mrs x11, vbar_el1
         mrs x12, ttbr0_el1
-        mrs x13, sp_el0
         ldp x1, x2, [x0]
         ldp x3, x4, [x0, #16]
         ldp x5, x6, [x0, #32]
         ldr x7, [x0, #48]
         add x8, x4, #4096
-        adr x9, fos_component_vectors
+        adr x9, .Lvectors
         msr vbar_el1, x9
-        isb
-        msr sp_el0, x10
-        mov sp, x7
-        msr spsel, #0
         isb
         cmp x1, #10
         b.eq .Linterrupt_core
@@ -92,7 +102,11 @@ mod stub {
     fos_component_entry_brk:
         brk #1
     .Lswitch_stack:
-        sub sp, x4, #16
+        sub x9, x4, #16
+        msr spsel, #1
+        msr sp_el0, x9
+        msr spsel, #0
+        isb
         cmp x1, #9
         b.hs .Lresume
         mov x9, #2
@@ -109,9 +123,9 @@ mod stub {
         cmp x1, #6
         b.eq .Lguard
         cmp x1, #7
-        b.eq fos_component_private_abort
+        b.eq .Lprivate
         cmp x1, #8
-        b.eq fos_component_foreign_abort
+        b.eq .Lforeign
         ldr x2, [x8]
         mov x9, #3
         stlr x9, [x6]
@@ -145,18 +159,24 @@ mod stub {
         mov x16, #2
         b .Lrestore
     .Lguard:
-        sub sp, x4, #8192
-        sub sp, sp, #16
+        sub x9, x4, #8192
+        sub x9, x9, #16
+        msr spsel, #1
+        msr sp_el0, x9
+        msr spsel, #0
+        isb
         .global fos_component_guard_abort
     fos_component_guard_abort:
         ldr x9, [sp]
         b .Lescaped
         .global fos_component_private_abort
     fos_component_private_abort:
+    .Lprivate:
         ldr x9, [x5]
         b .Lescaped
         .global fos_component_foreign_abort
     fos_component_foreign_abort:
+    .Lforeign:
         ldr x9, [x5]
     .Lescaped:
         mov x16, #0
@@ -170,10 +190,13 @@ mod stub {
         tlbi vmalle1is
         dsb ish
         isb
-        b fos_component_continuation
+        b .Lcontinuation
     .Lcomponent_fault:
         mrs x14, ttbr0_el1
         mrs x15, sp_el0
+        msr sp_el0, x7
+        msr spsel, #0
+        isb
         stp x14, x15, [sp, #-16]!
         dsb ish
         msr ttbr0_el1, x12
@@ -190,14 +213,16 @@ mod stub {
         mov x16, #3
         mrs x9, spsr_el1
         orr x9, x9, #1
+    .Leret_core:
         msr spsr_el1, x9
-        adr x9, fos_component_continuation
+        adr x9, .Lcontinuation
         msr elr_el1, x9
         eret
         .global fos_component_continuation
     fos_component_continuation:
-        mov sp, x10
-        msr sp_el0, x13
+    .Lcontinuation:
+        msr sp_el0, x10
+        msr spsel, #0
         msr vbar_el1, x11
         isb
         str x2, [x0, #8]
@@ -213,15 +238,13 @@ mod stub {
     fos_component_end:
         brk #0
         "#,
-        options(raw)
+        drive = sym super::drive,
     );
 
+    // SAFETY: Signatures match the AAPCS64 stubs above. The other labels
+    // are compared by address only, never invoked as C functions.
     unsafe extern "C" {
-        pub(super) fn fos_component_on_core(
-            host: *mut (),
-            top: *mut u8,
-            drive: extern "C" fn(*mut ()),
-        );
+        pub(super) fn fos_component_on_core(host: *mut (), top: *mut u8);
         pub(super) fn fos_component_vectors();
         pub(super) fn fos_component_enter(registers: *mut Registers);
         pub(super) fn fos_component_end();
@@ -348,18 +371,32 @@ impl Machine for Arm {
         let bank = BANKS
             .get(stack.slot())
             .ok_or(ComponentError::InvalidStackHandle)?;
-        if active_root() != self.root
-            || !scrub(bank.get().cast(), core::mem::size_of::<Bank>())
-            || !scrub(LANDING.get().cast(), PAGE as usize)
-        {
+        if active_root() != self.root || !scrub(Storage::Bank(bank)) || !scrub(Storage::Landing) {
             return Err(ComponentError::ScrubFailed);
         }
         Ok(())
     }
 }
 
+enum Storage {
+    Bank(&'static BootCell<Bank>),
+    Landing,
+    Core,
+}
+
 #[allow(unsafe_code)]
-fn scrub(start: *mut u64, bytes: usize) -> bool {
+fn scrub(storage: Storage) -> bool {
+    let (start, bytes) = match storage {
+        Storage::Bank(bank) => (bank.get().cast::<u64>(), core::mem::size_of::<Bank>()),
+        Storage::Landing => (LANDING.get().cast::<u64>(), PAGE as usize),
+        Storage::Core => {
+            let Some(top) = BootStacks::top(STACKS.get(), 0) else {
+                return false;
+            };
+            let bytes = 4 * PAGE as usize;
+            (top.wrapping_sub(bytes).cast::<u64>(), bytes)
+        }
+    };
     // SAFETY: Inputs are limited to the detached bank, the retired exception
     // stack and the four usable pages of an inactive BootStacks stack. Each
     // is mapped writable and aligned in the active core view.
@@ -375,7 +412,7 @@ struct Trial<'a> {
     cpu: Arm,
     attempt: &'a str,
     observations: [Option<Observation>; Cut::ALL.len()],
-    success: bool,
+    outcome: Option<Result<(), Failure>>,
 }
 
 #[allow(unsafe_code)]
@@ -384,12 +421,11 @@ extern "C" fn drive(context: *mut ()) {
     // unchanged for this one synchronous call on the bounded kernel stack.
     let trial = unsafe { &mut *context.cast::<Trial<'_>>() };
     let mut outputs = trial.observations.iter_mut();
-    trial.success = exercise(&mut trial.cpu, trial.attempt, |sample| {
+    trial.outcome = Some(exercise(&mut trial.cpu, trial.attempt, |sample| {
         if let Some(slot) = outputs.next() {
             *slot = Some(sample);
         }
-    })
-    .is_ok();
+    }));
 }
 
 #[allow(unsafe_code)]
@@ -440,16 +476,42 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
             },
             attempt: cfg.attempt,
             observations: [None; Cut::ALL.len()],
-            success: false,
+            outcome: None,
         };
-        stub::fos_component_on_core(core::ptr::from_mut(&mut trial).cast(), top, drive);
-        let installed: u64;
-        asm!("mrs {}, vbar_el1", out(reg) installed, options(nostack, nomem, preserves_flags));
+        let (saved_sp, saved_bank): (u64, u64);
+        asm!(
+            "mov {}, sp",
+            "mrs {}, sp_el0",
+            out(reg) saved_sp, out(reg) saved_bank,
+            options(nostack, nomem, preserves_flags),
+        );
+        stub::fos_component_on_core(core::ptr::from_mut(&mut trial).cast(), top);
+        let (installed, restored_sp, restored_bank, restored_masks): (u64, u64, u64, u64);
+        asm!(
+            "mrs {}, vbar_el1",
+            "mov {}, sp",
+            "mrs {}, sp_el0",
+            "mrs {}, daif",
+            out(reg) installed, out(reg) restored_sp, out(reg) restored_bank, out(reg) restored_masks,
+            options(nostack, nomem, preserves_flags),
+        );
         if active_root() != root
             || installed != vector
-            || !scrub(top.sub(4 * PAGE as usize).cast(), 4 * PAGE as usize)
-            || !trial.success
+            || restored_sp != saved_sp
+            || restored_bank != saved_bank
+            || restored_masks != masks
+            || !scrub(Storage::Core)
         {
+            return Err("component_retirement");
+        }
+        if let Err(failure) = trial.outcome.ok_or("component_not_started")? {
+            let mut line = MarkerBuf::new();
+            let _ = writeln!(
+                line,
+                "FOS_COMPONENT:failure arch=aarch64 attempt={} {failure}",
+                cfg.attempt
+            );
+            pl011_write_str(line.as_str());
             return Err("component_retirement");
         }
         for sample in trial.observations {

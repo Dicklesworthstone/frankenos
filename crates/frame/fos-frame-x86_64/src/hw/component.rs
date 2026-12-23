@@ -4,16 +4,15 @@
 use super::{
     AlignedPage, BootCell, BootStacks, EARLY_TABLES, GdtPointer, HandoffConfig, IST_DB_STACK,
     IST_DF_STACK, MarkerBuf, NMI_AREAS, STACKS, USER_CPUS, active_root, com1_write_str,
-    install_idt, install_user_cpu,
 };
-use crate::idt::{Idt, IdtPointer, VECTOR_BP, VECTOR_PF};
+use crate::idt::{Idt, IdtPointer, VECTOR_BP, VECTOR_NMI, VECTOR_PF};
 use crate::paging::make_leaf_4k;
 use crate::user::{self, Tss};
 use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fos_frame_api::unwind::component::{
-    Bank, Boundary, Crossing, Cut, Fault, Layout, Machine, Observation, PAGE, Registers,
+    Bank, Boundary, Crossing, Cut, Failure, Fault, Layout, Machine, Observation, PAGE, Registers,
     STACK_BYTES, Tables, Transfer, exercise,
 };
 use fos_frame_api::unwind::{ComponentError, StackHandle};
@@ -40,6 +39,8 @@ static PHASE: BootCell<AtomicU64> = BootCell::new(AtomicU64::new(0));
 // the fixed instruction page runs with that root installed. The #BP and #PF
 // gates use a dedicated IST and restore CR3 before any core memory access.
 // They discard the exception frame, never using its PC or SP as a return target.
+// An unexpected NMI has a separate IST and a synthetic IRETQ frame to the
+// fixed core failure path. r10 and r11 are live for the entire LIDT interval.
 #[allow(unsafe_code)]
 mod stub {
     use super::{IdtPointer, Registers};
@@ -162,6 +163,24 @@ mod stub {
         mov cr3, r11
         jmp .Lreturn_core
 
+        .global fos_component_nmi
+    fos_component_nmi:
+        cld
+        clac
+        mov cr3, r11
+        push 0x10
+        push r10
+        push 2
+        push 8
+        lea rax, [rip + .Lunexpected]
+        push rax
+        iretq
+    .Lunexpected:
+        xor r15d, r15d
+        xor r14d, r14d
+        xor eax, eax
+        jmp .Lreturn_core
+
         .global fos_component_bp
     fos_component_bp:
         cld
@@ -218,6 +237,8 @@ mod stub {
         options(raw)
     );
 
+    // SAFETY: Only the two callable entries have arguments. The remaining
+    // symbols are addresses in the same assembly page, never Rust callees.
     unsafe extern "sysv64" {
         pub(super) fn fos_component_on_core(
             host: *mut (),
@@ -229,6 +250,7 @@ mod stub {
         pub(super) fn fos_component_continuation();
         pub(super) fn fos_component_bp();
         pub(super) fn fos_component_pf();
+        pub(super) fn fos_component_nmi();
         pub(super) fn fos_component_entry_bp();
         pub(super) fn fos_component_body_bp();
         pub(super) fn fos_component_pivot_bp();
@@ -344,18 +366,32 @@ impl Machine for X86 {
         let bank = BANKS
             .get(stack.slot())
             .ok_or(ComponentError::InvalidStackHandle)?;
-        if active_root() != self.root
-            || !scrub(bank.get().cast(), core::mem::size_of::<Bank>())
-            || !scrub(LANDING.get().cast(), PAGE as usize)
-        {
+        if active_root() != self.root || !scrub(Storage::Bank(bank)) || !scrub(Storage::Landing) {
             return Err(ComponentError::ScrubFailed);
         }
         Ok(())
     }
 }
 
+enum Storage {
+    Bank(&'static BootCell<Bank>),
+    Landing,
+    Core,
+}
+
 #[allow(unsafe_code)]
-fn scrub(start: *mut u64, bytes: usize) -> bool {
+fn scrub(storage: Storage) -> bool {
+    let (start, bytes) = match storage {
+        Storage::Bank(bank) => (bank.get().cast::<u64>(), core::mem::size_of::<Bank>()),
+        Storage::Landing => (LANDING.get().cast::<u64>(), PAGE as usize),
+        Storage::Core => {
+            let Some(top) = BootStacks::top(STACKS.get(), 0) else {
+                return false;
+            };
+            let bytes = 4 * PAGE as usize;
+            (top.wrapping_sub(bytes).cast::<u64>(), bytes)
+        }
+    };
     // SAFETY: All callers are in this BSP-only module. Only the detached
     // bank, retired IST or four usable pages of an inactive BootStacks stack
     // reach here. Each is aligned and writable in full through the core map.
@@ -378,7 +414,8 @@ fn original_ists() -> [u64; 2] {
 fn install() -> Result<IdtPointer, &'static str> {
     // SAFETY: Exclusive early BSP ownership before any secondary starts.
     // Dedicated pages contain only descriptors. Preserve the original kernel
-    // selectors and ISTs and add IST4. LTR sets busy in writable core memory.
+    // selectors and ISTs. IST4 and IST5 use disjoint halves of one page.
+    // Neither stub uses more than 80 bytes. LTR sets busy in core memory.
     // Only the fixed assembly stub may load this temporary IDT.
     unsafe {
         let cr4: u64;
@@ -399,12 +436,19 @@ fn install() -> Result<IdtPointer, &'static str> {
             user::KERNEL_CODE,
             4,
         )?;
+        idt.set_gate(
+            VECTOR_NMI,
+            stub::fos_component_nmi as *const () as u64,
+            user::KERNEL_CODE,
+            5,
+        )?;
         let descriptors = &mut *GDT.get();
         super::init_tss_ists(&mut descriptors.tss, original_ists());
         if !descriptors
             .tss
             .set_ist(super::NMI_IST, NMI_AREAS[0].landing())
             || !descriptors.tss.set_ist(4, LANDING.get() as u64 + PAGE)
+            || !descriptors.tss.set_ist(5, LANDING.get() as u64 + PAGE / 2)
         {
             return Err("component_ist");
         }
@@ -431,7 +475,7 @@ struct Trial<'a> {
     cpu: X86,
     attempt: &'a str,
     observations: [Option<Observation>; Cut::ALL.len()],
-    success: bool,
+    outcome: Option<Result<(), Failure>>,
 }
 
 #[allow(unsafe_code)]
@@ -440,12 +484,11 @@ extern "sysv64" fn drive(context: *mut ()) {
     // synchronously, on the checked kernel stack with the original CR3.
     let trial = unsafe { &mut *context.cast::<Trial<'_>>() };
     let mut outputs = trial.observations.iter_mut();
-    trial.success = exercise(&mut trial.cpu, trial.attempt, |sample| {
+    trial.outcome = Some(exercise(&mut trial.cpu, trial.attempt, |sample| {
         if let Some(slot) = outputs.next() {
             *slot = Some(sample);
         }
-    })
-    .is_ok();
+    }));
 }
 
 #[allow(unsafe_code)]
@@ -485,15 +528,37 @@ fn run(cfg: &HandoffConfig<'_>) -> Result<(), &'static str> {
             },
             attempt: cfg.attempt,
             observations: [None; Cut::ALL.len()],
-            success: false,
+            outcome: None,
         };
         stub::fos_component_on_core(core::ptr::from_mut(&mut trial).cast(), top, drive);
-        install_user_cpu(&USER_CPUS[0], original_ists(), &NMI_AREAS[0]);
-        install_idt()?;
-        if active_root() != root
-            || !scrub(top.sub(4 * PAGE as usize).cast(), 4 * PAGE as usize)
-            || !trial.success
-        {
+        // The stub restored IDTR before returning to Rust. Reload the same
+        // BSP task segment without reinitializing its stacks, syscall state
+        // or debug state. LTR requires the inactive TSS descriptor available.
+        let gdt = USER_CPUS[0].gdt.get();
+        let tss = usize::from(user::TSS_SELECTOR) / 8;
+        (*gdt)[tss] &= !(1 << 41);
+        let original = GdtPointer {
+            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
+            base: gdt as u64,
+        };
+        asm!(
+            "lgdt [{}]",
+            "ltr {:x}",
+            in(reg) &original,
+            in(reg) user::TSS_SELECTOR,
+            options(nostack),
+        );
+        if active_root() != root || !scrub(Storage::Core) {
+            return Err("component_retirement");
+        }
+        if let Err(failure) = trial.outcome.ok_or("component_not_started")? {
+            let mut line = MarkerBuf::new();
+            let _ = writeln!(
+                line,
+                "FOS_COMPONENT:failure arch=x86_64 attempt={} {failure}",
+                cfg.attempt
+            );
+            com1_write_str(line.as_str());
             return Err("component_retirement");
         }
         for sample in trial.observations {

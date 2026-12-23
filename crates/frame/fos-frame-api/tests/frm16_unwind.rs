@@ -305,8 +305,16 @@ fn fos_3ujm_interrupt_stack_pivot_at_every_ownership_change() {
             .expect("reuse after zero refs");
         assert!(reused.generation() > stack.generation());
         // Old handle stays permanently invalid even after slot reuse.
+        let live = pool.verify_resumable(reused);
+        let stale = pool.verify_resumable(stack);
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            let generation = reused.generation();
+            println!("row=g1-observation {run} active-{target_phase:?} {generation} 0 {live:?}");
+            println!("row=g1-observation {run} stale-{target_phase:?} {generation} 1 {stale:?}");
+        }
+        assert_eq!(live, Ok(()));
         assert_eq!(
-            pool.verify_resumable(stack),
+            stale,
             Err(ComponentError::RetiredStackCannotReturn)
         );
     }

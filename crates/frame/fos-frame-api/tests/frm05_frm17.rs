@@ -177,8 +177,16 @@ fn fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k() {
         assert_eq!(pt.census().quarantined_frames, 1);
 
         // Premature retirement with unacked remote CPU mask fails closed.
+        let early = pt.retire_token(&tok_g1, 0b10);
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            let (pending, observed) = match &early {
+                Err(MmuError::PendingRemoteAcks { remaining_mask }) => (*remaining_mask, "pending"),
+                _ => (0, "other"),
+            };
+            println!("row=g1-observation {run} retire-early-{page} 1 {pending} {observed}");
+        }
         assert_eq!(
-            pt.retire_token(&tok_g1, 0b10),
+            early,
             Err(MmuError::PendingRemoteAcks {
                 remaining_mask: 0b10
             })
@@ -186,7 +194,15 @@ fn fos_b8s5_typed_transitions_and_retirement_tokens_4k_and_16k() {
         assert_eq!(pt.census().quarantined_frames, 1);
 
         // Complete retirement of g1.
-        assert_eq!(pt.retire_token(&tok_g1, 0), Ok(pa0));
+        let after = pt.retire_token(&tok_g1, 0);
+        if let Ok(run) = std::env::var("FOS_G1_RUN") {
+            println!(
+                "row=g1-observation {run} retire-acked-{page} 1 {} reclaimed-{}",
+                pt.census().quarantined_frames,
+                after == Ok(pa0),
+            );
+        }
+        assert_eq!(after, Ok(pa0));
         assert_eq!(pt.census().quarantined_frames, 0);
 
         // Reusing tok_g1 on an empty slot fails closed.

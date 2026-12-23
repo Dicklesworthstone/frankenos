@@ -4,6 +4,8 @@
 //! and separate user-only bounded unwind-table parser & walker (zero kernel unwind deps).
 #![forbid(unsafe_code)]
 
+pub mod component;
+
 pub const MAX_COMPONENT_STACKS: usize = 16;
 pub const MAX_COMPONENT_DEPTH: usize = 8;
 pub const MAX_CORE_HOLDS: usize = 32;
@@ -241,7 +243,7 @@ impl ComponentStackPool {
             use core::sync::atomic::{AtomicU64, Ordering};
             static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
             self.identity = NEXT_POOL
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| ComponentError::GenerationExhausted)?;
         }
         self.instances[row] = Some(InstanceSlot {

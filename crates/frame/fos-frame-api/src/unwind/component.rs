@@ -378,6 +378,23 @@ pub struct Failure {
     pub fault: Fault,
 }
 
+impl core::fmt::Display for Failure {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let case = Cut::ALL.get(self.step).map_or("unknown", |cut| cut.name());
+        let issue = match self.fault {
+            Fault::State(_) => "state",
+            Fault::Mapping => "mapping",
+            Fault::Context => "context",
+            Fault::Exception => "exception",
+            Fault::Callback => "callback",
+            Fault::Return => "return",
+            Fault::Stop => "stop",
+            Fault::Release => "release",
+        };
+        write!(out, "step={} case={case} issue={issue} fail", self.step)
+    }
+}
+
 struct Caller<'a, M> {
     machine: &'a mut M,
     pool: ComponentStackPool,
