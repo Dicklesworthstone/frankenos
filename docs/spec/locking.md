@@ -52,6 +52,9 @@ Use stable object keys for identity, never host pointer order.
   free-frame bitmap and frame-state tables behind one dedicated leaf
   `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
   and publishes the locked cost via `IrqSpinLock::stats()`.
+  `IrqSpinLock` lends its state shared, so the state consists of atomics.
+  `IrqSpinMutex` is the same lock around plain data and lends it exclusively
+  (`fos-8jmrg`). Its guard stays on the CPU that took it.
   The cross-CPU monotonic clock check (`fos-i1e28`, [time-and-irq.md](time-and-irq.md))
   serializes clock read + watermark comparison behind one dedicated leaf
   `IrqSpinLock` (`CLOCK_AUDIT_LOCK_ID`, `LockClass::IrqShared`) with IRQs masked
@@ -129,6 +132,13 @@ and successful reclaim, a second queue, nested masks, interrupted release,
 NMI entry and a leaked guard. Replay the same CPU schedule and compare
 the entire turn sequence. Fail on the first unexpected result or depth.
 Evidence is Simulated. No real interrupt, page table or shootdown runs.
+
+Let several CPUs change plain data behind one `IrqSpinMutex`, some of them by
+trying, with waiters that keep the order of arrival and with waiters that race.
+Under Miri's weak-memory model the run is free of undefined behaviour. It must
+end in a data race when the lock is freed or taken with a relaxed operation,
+and in a race or a second exclusive borrow when it lets a second CPU in
+(`scripts/test_frm18_e2e.py --lane miri`).
 
 Queue priorities 1, 10 and 9 under a mask at interrupt depth eight. Unmask
 and try to drain. Require a depth refusal before any handler runs. After

@@ -90,16 +90,15 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      all previously accepted tickets and their order intact.
   3. Select the highest non-empty effective priority level
      `min(base_priority, budget_ceiling).max(pi_boost)`.
-  4. Within the level, pick the next eligible `SchedulingGroup` by deficit
-     round-robin using capped local demand `min(eligible_runnable, 1) * capacity`
-     normalized across eligible CPUs, preserving fractional credit (`fos-htx4`).
-     Keep fractional virtual time with the group. At a fixed share, splitting
-     a sample cannot change the group's virtual time or next selection.
-     When the share changes, convert the carry to the new denominator,
-     rounding down to its nearest representable fraction.
+  4. Within the level, pick the eligible `SchedulingGroup` whose clock on this
+     CPU is furthest back (`fos-htx4`, see **Group clocks** below).
   5. Within the group turn, serve `Cancel` (frozen sweep cohort ordered by
      severity then FIFO, bounded by `CANCEL_STREAK_LIMIT`), then `Timed`
      (earliest deadline first), then `Ready` (round-robin on `slice_remaining_ns`).
+     Count consecutive `Cancel` dispatches per group **and run queue**. An
+     ordinary thread that runs on one CPU does nothing for an ordinary thread
+     waiting on another, so it must not restart that queue's count. A stolen
+     thread counts for the queue it was taken from.
      Inside a one-slot group, a PI-boosted lock holder outranks non-boosted
      cancel threads so the holder clears its lock while the frozen cancel cohort
      still drains (`fos-2pri`, `fos-dej1`).
@@ -117,6 +116,30 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   7. Compute the tickless next deadline as the minimum of slice expiry, earliest
      timed deadline, earliest finalizer deadline and the local wheel's
      slack-coalesced shot. An idle CPU with an armed timer still has a deadline.
+* **Group clocks (§8.3, DEC-33, `fos-htx4`).** Divide a group's weight among the
+  CPUs by capped local demand `min(eligible_runnable, 1) * capacity`, normalized
+  over the CPUs that may run it, preserving fractional credit. A group has one
+  machine clock and one local clock per CPU. A dispatch compares their sum for
+  its own CPU. A charge writes only its own CPU's local clock, with the
+  nominal service over that CPU's part of the weight. Once per
+  `BALANCE_INTERVAL_NS` a pass divides the weight anew, adds the service of all
+  CPUs since the last pass to the machine clock, over the **whole** weight, and
+  restarts the local clocks.
+  Never add service over a divided weight to the machine clock. That counts
+  the width of a group twice: groups that run on different numbers of CPUs
+  settle away from their weighted share and drift from it without limit.
+  Keep fractional virtual time with the local clock between passes and with
+  the machine clock across them. At a fixed share, splitting a sample cannot
+  change the clock or the next selection. When the share changes, convert the
+  carry to the new denominator, rounding down.
+  A group that is confined to few CPUs falls behind the others, which is what
+  gives it those CPUs. Limit the credit it can take elsewhere later: at the
+  pass, order the groups with eligible work by their clocks and shorten each
+  distance between two neighbours to `room / weight` of the one behind, where
+  `room` is what all CPUs can serve in one interval and two slices. The order
+  never changes and no clock goes back. A group whose first thread wakes or
+  spawns at a priority starts no further back than the furthest back of the
+  groups that have work there.
 * **Region timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
   boundary each CPU owns a wheel and a port. Arm funds a binding for the
   timer's generation and region before publishing the handle. On a monotonic
@@ -200,6 +223,11 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   the slot. Apply `Throttled` only for an own-budget throttle. Park a
   failed operation, unfunded cleanup or spent server activation in
   `Blocked` until funded. Reject an unfunded spawn or wake.
+  `refill_thread` adds to an own budget. A throttled thread then becomes ready
+  through the wake inbox, with a fresh position in its lane, like any other
+  wake. If the post is refused the thread stays throttled and the grant is
+  not added, so the pacer can repeat the refill. Refuse a refill while an
+  exhaustion event of that thread is still undelivered.
 
 ## Invariants
 
@@ -214,13 +242,37 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   `Cancel` work runs before `Timed` and `Ready` up to `CANCEL_STREAK_LIMIT`,
   finalizer floor guarantees minimum progress under saturation, and contention
   ceiling `C_max` protects critical services.
+  The bound in group turns: let `C` be the largest number of cancel-lane threads
+  of one group and priority that waited in a run queue while one of them, `T`,
+  waited there. `T` runs within `2C + ceil(2C / CANCEL_STREAK_LIMIT)` dispatches
+  that take a thread of that group and priority out of that queue. At most
+  `C - 1` finish the sweep that `T` missed, at most `C - 1` go before it in its
+  own, and the streak rule adds one ordinary turn at once and one for each
+  full streak. Turns of a boosted holder of a one-slot group do not count
+  here. Nothing in G1 limits how long such a holder may keep its boost;
+  `NUC.04` bounds that debt.
 * `FOS-INV-34` (no server throttling on donated budget): a thread running under
   `BudgetMode::Donated` is never moved to `Throttled`; caller exhaustion cancels
   the call and records caller debt.
 
-Every transition is checked by `SchedulerOracle::verify` for single runnable
-instance per thread, slot exclusivity, single protected-ticket debit, empty lock
-hold lists at quiescent boundaries, and donated-budget non-throttling.
+* DEC-33 (group share): the reference is the weighted max-min share of the
+  capacity of those CPUs on which a group has eligible work at one priority.
+  While these sets stay the same, the service of a group over any window differs
+  from the reference by at most
+  `4 * cpus * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS)` nominal ns
+  `[TARGET]`. The lab checks this number; `PL-sched` decides whether it is good
+  enough on hardware (`OQ-58`).
+* `FOS-INV-07` (CPU budgets): every nominal ns that a CPU ran under a thread is
+  counted once. A thread's runtime is the work of its intervals, an own budget
+  is what is left plus what was charged, a group's service is the sum over its
+  threads, and a CPU's dispatched time is the time it was busy.
+
+`SchedulerOracle::verify` checks one state for a single runnable instance per
+thread, slot exclusivity, single protected-ticket debit, empty lock hold lists at
+quiescent boundaries, and donated-budget non-throttling. Order, starvation, share
+and conservation are properties of a history. `fos_fuzz::nuc03::Judge` checks
+them from its own records of the inputs and the returned actions. It reads no
+scheduler clock, streak, sweep or queue position.
 
 ## Failures
 
@@ -276,7 +328,13 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   and reject a seeded out-of-order dispatch.
 * `fos-htx4`: run skewed thread counts `(97, 1, 1, 1)` vs `(1, 1, 1, 1)` across
   four CPUs for two equal-weight groups; verify machine-wide share lag stays
-  within bound under capped-demand weight division.
+  within bound under capped-demand weight division. Repeat with pinned groups on
+  different numbers of CPUs, where local demand alone gives the wrong split.
+* `fos-8jmrg` campaign: seeded virtual CPUs run ticks, blocks, wakes, yields,
+  exits, spawns, cancellations, boosts and refills against one scheduler, in
+  phases of changing and of constant demand. Judge every step. Each of the four
+  history oracles must catch its own planted defect: the scheduler is given a
+  different deadline, lane, weight or grant than the judge.
 * `fos-lwt2`: saturate a CPU with simultaneous closes alongside critical service
   threads; verify finalizer floor, contention ceiling `C_max`, and single debit
   per protected ticket, catching a seeded double debit.

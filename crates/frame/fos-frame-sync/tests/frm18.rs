@@ -7,9 +7,73 @@ use std::sync::Arc;
 use std::thread;
 
 use fos_frame_sync::{
-    AcquireOutcome, AllocBudget, CountingYield, CpuLockState, EpochDomain, LockClass, MpscInbox,
-    NoopYield, PubCell, ReclaimQueue, SleepingLock, SyncError, WaitKind,
+    AcquireOutcome, AllocBudget, AlreadyMaskedIrq, CountingYield, CpuLockState, EpochDomain,
+    IrqSpinMutex, IrqSpinMutexGuard, LockClass, MpscInbox, NoopYield, PubCell, ReclaimQueue,
+    SleepingLock, SyncError, TURNS_PER_PLACE, WaitKind,
 };
+
+/// Plain data behind the owning lock. Under Miri a second one inside, or an
+/// order too weak to hand the data on, is a data race and ends the test.
+#[test]
+fn fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time() {
+    // Compiles only while a guard can neither move to another CPU nor be
+    // shared with one: a second implementation would make `_` ambiguous.
+    trait StaysHere<A> {
+        const YES: bool = true;
+    }
+    struct Moves;
+    struct Shared;
+    impl<T: ?Sized> StaysHere<()> for T {}
+    impl<T: ?Sized + Send> StaysHere<Moves> for T {}
+    impl<T: ?Sized + Sync> StaysHere<Shared> for T {}
+    type Guard = IrqSpinMutexGuard<'static, u64, AlreadyMaskedIrq>;
+    const { assert!(<Guard as StaysHere<_>>::YES) };
+
+    const CPUS: usize = 3;
+    const ROUNDS: usize = 24;
+    // By order of arrival, and by a race of everyone who waits.
+    for turns in [TURNS_PER_PLACE, 0] {
+        let mut shared = IrqSpinMutex::new(8, (Vec::new(), 0u64)).with_turns_per_place(turns);
+        assert_eq!(shared.raw().lock_id(), 8);
+        shared.get_mut().1 = 100;
+        thread::scope(|scope| {
+            for cpu in 0..CPUS {
+                let shared = &shared;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let mut data = if (cpu + round) % 3 == 0 {
+                            loop {
+                                if let Some(guard) = shared.try_lock(cpu, &AlreadyMaskedIrq) {
+                                    break guard;
+                                }
+                                thread::yield_now();
+                            }
+                        } else {
+                            shared.lock(cpu, &AlreadyMaskedIrq, &NoopYield)
+                        };
+                        assert_eq!(shared.raw().holder_cpu(), Some(cpu));
+                        assert!(shared.try_lock(cpu, &AlreadyMaskedIrq).is_none());
+                        assert_eq!(data.0.len() as u64 + 100, data.1);
+                        data.0.push((cpu, round));
+                        data.1 += 1;
+                    }
+                });
+            }
+        });
+        let stats = shared.raw().stats();
+        assert!(!shared.raw().is_locked());
+        assert_eq!(
+            (stats.acquires, stats.irq_violations),
+            ((CPUS * ROUNDS) as u64, 0)
+        );
+        let (history, count) = shared.into_inner();
+        assert_eq!(count, 100 + (CPUS * ROUNDS) as u64);
+        for cpu in 0..CPUS {
+            let own = history.iter().filter(|entry| entry.0 == cpu);
+            assert!(own.map(|entry| entry.1).eq(0..ROUNDS));
+        }
+    }
+}
 
 #[test]
 fn fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation() {

@@ -1,7 +1,7 @@
 //! FRM.18 (`fos-4moud`) — Kernel synchronization primitives (`fos-frame-sync`).
 //!
-//! Pure `no_std + alloc`, zero external crates (Doctrine C2), `#![forbid(unsafe_code)]`
-//! (Doctrine C1 — strictly safer than the C1 allowlist budget).
+//! Pure `no_std + alloc`, zero external crates (Doctrine C2). `unsafe` is denied
+//! but for the three ledgered sites of `IrqSpinMutex` (Doctrine C1).
 //!
 //! Provides:
 //!   1. `PubCell`: Release/Acquire atomic payload publication + explicit `Relaxed` mutant
@@ -14,15 +14,18 @@
 //!      the `docs/spec/locking.md` hierarchy, nested IRQ mask save/restore, NMI refusal,
 //!      priority inheritance with single-removal cancellation, and fallible allocation
 //!      injection at reservation and hold-list boundaries (`fos-e4g`, `fos-tv9`, `fos-pkf`).
+//!   5. `IrqSpinLock` lends shared state, `IrqSpinMutex` owns plain data and lends it
+//!      exclusively (`fos-gmu0o.8`, `fos-8jmrg`).
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ops::Deref;
+use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 
 /// Architectural 4 KiB translation granule exported by Frame (Plan §6.9, DEC-28).
@@ -1380,7 +1383,7 @@ impl SleepingLock {
 
 /// Hardware or simulated interrupt-masking backend for [`IrqSpinLock`].
 ///
-/// `fos-frame-sync` stays `#![forbid(unsafe_code)]`; callers supply the
+/// `fos-frame-sync` executes no instruction for it; callers supply the
 /// architecture or virtual-CPU IRQ masking implementation.
 pub trait IrqMask {
     /// Save the current CPU's IRQ-masked state and mask IRQs. Returns `true`
@@ -1532,9 +1535,9 @@ pub const TURNS_PER_PLACE: u32 = 2048;
 /// Leaf IRQ-safe ticket spin lock (`LockClass::IrqShared`, `docs/spec/locking.md`).
 ///
 /// Masks interrupts via the caller-supplied [`IrqMask`] BEFORE taking a ticket
-/// and restores the previous interrupt mask AFTER releasing the ticket. Pure
-/// `#![no_std]` and `#![forbid(unsafe_code)]`: protected state `S` holds
-/// interior-mutable atomic fields accessible exclusively through [`IrqSpinGuard`].
+/// and restores the previous interrupt mask AFTER releasing the ticket. The
+/// protected state `S` holds interior-mutable atomic fields accessible
+/// exclusively through [`IrqSpinGuard`]. [`IrqSpinMutex`] owns plain data.
 ///
 /// `held` alone decides who is in. The tickets decide whose turn it is: a
 /// waiter may take a free lock once every earlier ticket is finished. That is
@@ -1859,6 +1862,111 @@ impl<S, M: IrqMask> CheckedIrqSpinGuard<'_, S, M> {
         cpu.release(LockClass::IrqShared(lock_id), hook)?;
         cpu.release(LockClass::MaskIrq, hook)?;
         masked_ok
+    }
+}
+
+/// An [`IrqSpinLock`] that owns its data and lends it exclusively (`fos-8jmrg`).
+///
+/// [`IrqSpinLock`] lends its state shared, so that state has to be made of
+/// atomics. Behind this one a run queue can be a plain value.
+pub struct IrqSpinMutex<T> {
+    lock: IrqSpinLock,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: a shared reference reaches `value` only through a guard, and `held`
+// admits one guard at a time. Its Acquire and Release hand the value from one
+// CPU to the next, which is a move between them, so `T: Send` is enough.
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Sync for IrqSpinMutex<T> {}
+
+impl<T> IrqSpinMutex<T> {
+    pub const fn new(lock_id: u64, value: T) -> Self {
+        Self {
+            lock: IrqSpinLock::new(lock_id, ()),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// See [`IrqSpinLock::with_turns_per_place`].
+    #[must_use]
+    pub const fn with_turns_per_place(mut self, turns: u32) -> Self {
+        self.lock.turns_per_place = turns;
+        self
+    }
+
+    /// The lock without the data: its id, holder and counters.
+    #[inline]
+    pub const fn raw(&self) -> &IrqSpinLock {
+        &self.lock
+    }
+
+    /// Whoever has the lock to itself needs no turn.
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
+    /// See [`IrqSpinLock::lock`].
+    #[inline]
+    pub fn lock<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+        hook: &dyn YieldHook,
+    ) -> IrqSpinMutexGuard<'a, T, M> {
+        IrqSpinMutexGuard {
+            _held: self.lock.lock(cpu_id, mask, hook),
+            value: &self.value,
+        }
+    }
+
+    /// See [`IrqSpinLock::try_lock`].
+    #[inline]
+    pub fn try_lock<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+    ) -> Option<IrqSpinMutexGuard<'a, T, M>> {
+        Some(IrqSpinMutexGuard {
+            _held: self.lock.try_lock(cpu_id, mask)?,
+            value: &self.value,
+        })
+    }
+}
+
+/// The data of an [`IrqSpinMutex`] while its lock is held. The reference to the
+/// cell keeps the guard on the CPU that took it: it is neither `Send` nor `Sync`.
+pub struct IrqSpinMutexGuard<'a, T, M: IrqMask> {
+    _held: IrqSpinGuard<'a, (), M>,
+    value: &'a UnsafeCell<T>,
+}
+
+impl<T, M: IrqMask> Deref for IrqSpinMutexGuard<'_, T, M> {
+    type Target = T;
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn deref(&self) -> &T {
+        // SAFETY: `_held` keeps every other guard out until this one is gone,
+        // and `&self` keeps `deref_mut` of this one out for as long as the
+        // result lives.
+        unsafe { &*self.value.get() }
+    }
+}
+
+impl<T, M: IrqMask> DerefMut for IrqSpinMutexGuard<'_, T, M> {
+    #[inline]
+    #[allow(unsafe_code)]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `_held` keeps every other guard out until this one is gone,
+        // and `&mut self` makes this the only reference out of this one.
+        unsafe { &mut *self.value.get() }
     }
 }
 

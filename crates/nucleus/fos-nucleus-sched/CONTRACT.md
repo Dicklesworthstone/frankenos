@@ -12,7 +12,7 @@ Safe `#![no_std]` + `alloc` per-CPU Nucleus scheduler implementing lock-free rem
 - **Consumed Interfaces:** `fos-frame-sync`, `fos-nucleus-collections`, `fos-nucleus-region` (timer admission, deadline sampling and cancellation).
 - **Grants:** none (caller-supplied — operates strictly on caller-owned run queues, thread descriptors, and `AllocBudget`; zero ambient hardware authority).
 - **Effects:** R0 (ready-queue inspection, deadline computation), R1 (bounded per-CPU run-queue, timer-wheel, and slot-handoff state transitions).
-- **Payer:** Caller region / thread `AllocBudget` and donated caller-debt accounts (`FOS-INV-34`).
+- **Payer:** Caller region / thread `AllocBudget` and donated caller-debt accounts (`FOS-INV-34`). `refill_thread` adds CPU time that the caller grants to a thread's own budget and wakes a throttled thread; a refused refill changes nothing.
 - **Limits:** Fixed `PRIORITY_LEVELS = 8`, bounded per-CPU `MpscInbox` capacity, single-queue lock discipline (try-lock stealing never holds two run-queue locks), fallible allocation only.
 - **Invariants:** `FOS-INV-01` (forbid unsafe code), `FOS-INV-07` (single-ticket finalizer debit and donated budget conservation), `FOS-INV-08` and `FOS-INV-25` (bounded cancellation sweeps, protected finalizer service and streak breaks), `FOS-INV-09` (deterministic replay of dispatch, wake and timer transitions), `FOS-INV-34` (donated budget never throttles the server and records caller debt).
 - **Refusal:** Fails closed on allocation failure, double run-queue lock attempt, simultaneous/stale slot handoff, or non-monotonic timer input without corrupting run queues or losing wakeups.

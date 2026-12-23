@@ -14,6 +14,9 @@ Exercises `fos-frame-sync` across:
     stale payload and each seeded Relaxed half must, as the first diagnostic.
     A Relaxed publication cannot be refused on the host: hardware rarely shows the
     stale read, so only Miri's weak-memory model judges the ordering mutants.
+    The lock that owns plain data (`fos-8jmrg`) is judged in the same way: copies
+    of the crate that free it too weakly, take it too weakly or let two in must
+    each end its test as undefined behaviour, for the reason that belongs to it.
   - `--lane genmc` (`fos-3s1`, needs `FOS_GENMC`): an RC11 model of `PubCell` whose
     orderings are read from its source, explored exhaustively by GenMC over two
     publishers and one reader. No execution may be stale or torn, and weakening the
@@ -179,7 +182,33 @@ def miri_tmpdir() -> str:
 MIRI_TIMEOUT_S = 180
 MIRI_SEEDS = (42, 1337)
 # The frozen `tests/frm18.rs` inventory (`CASES["frm18"]` in scripts/landing_gate.py).
-FRM18_TESTS = 9
+FRM18_TESTS = 10
+
+# fos-8jmrg: one defect each in a copy of the crate, and how Miri must end the
+# test in it. Two inside at once are a race, or a borrow of what the other one
+# has borrowed exclusively, whichever comes first.
+OWNER_TEST = "fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
+OWNER_DEFECTS = {
+    "freed-relaxed": (
+        "self.lock.held.store(false, Ordering::Release);",
+        "self.lock.held.store(false, Ordering::Relaxed);",
+        ("data-race",),
+    ),
+    "taken-relaxed": (
+        ".compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)",
+        ".compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)",
+        ("data-race",),
+    ),
+    "two-inside": (
+        "        !self.held.load(Ordering::Relaxed)\n",
+        "        true || !self.held.load(Ordering::Relaxed)\n",
+        ("data-race", "second-borrow"),
+    ),
+}
+OWNER_DIAGNOSES = {
+    "error: Undefined Behavior: Data race detected": "data-race",
+    "error: Undefined Behavior: not granting access to tag": "second-borrow",
+}
 
 # fos-lmq: the real `PubCell`, not a stand-in. Each pinned seed must judge it
 # exactly so: the Release/Acquire pair passes, and each seeded Relaxed half
@@ -344,6 +373,47 @@ def run_miri_pubcell_seed(
     (crate_dir / f"miri-seed-{seed}.log").write_text(combined, encoding="utf-8")
     outcome, first = judge_pubcell_output(combined)
     return outcome, first, proc.returncode, combined[-400:]
+
+
+def run_miri_owner_defect(
+    seed: int, defect: str, scratch: Path, target_dir: Path
+) -> tuple[str | None, int | None, str]:
+    """What ends the owner's test in a copy with this defect: a diagnosis, passed or other."""
+    crate_dir = scratch / f"miri-owner-{defect}"
+    if not crate_dir.exists():
+        old, new, _ = OWNER_DEFECTS[defect]
+        text = (CRATE_DIR / "src" / "lib.rs").read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            return "no-place-for-the-defect", 1, f"{text.count(old)} places have {old!r}"
+        shutil.copytree(CRATE_DIR, crate_dir, ignore=shutil.ignore_patterns("target"))
+        shutil.copy2(TOOLCHAIN_FILE, crate_dir / "rust-toolchain.toml")
+        (crate_dir / "src" / "lib.rs").write_text(text.replace(old, new), encoding="utf-8")
+    env = os.environ.copy()
+    env["TMPDIR"] = miri_tmpdir()
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["MIRIFLAGS"] = f"-Zmiri-preemption-rate=0.2 -Zmiri-seed={seed}"
+    try:
+        proc = subprocess.run(
+            ["cargo", "miri", "test", "--manifest-path", "Cargo.toml", "--test", "frm18",
+             "--offline", "-j", "1", "--", "--exact", OWNER_TEST],
+            cwd=str(crate_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MIRI_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return None, None, f"did not finish within {MIRI_TIMEOUT_S}s"
+    combined = proc.stdout + "\n" + proc.stderr
+    first = next((line for line in combined.splitlines()
+                  if line.startswith("error: Undefined Behavior: ")), "")
+    if proc.returncode == 0 and "1 passed; 0 failed" in combined:
+        outcome = "passed"
+    else:
+        outcome = next((name for start, name in OWNER_DIAGNOSES.items()
+                        if first.startswith(start)), "other")
+    return outcome, proc.returncode, first or combined[-400:]
 
 
 # fos-3s1: an RC11 model of PubCell, bounded to two publishers and one reader,
@@ -581,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
             miri_all_ok = True
             miri_timed_out = False  # once Miri cannot finish, the rest of the lane did not run
             for seed in MIRI_SEEDS:
-                for kind in ("frm18", "pubcell"):
+                for kind in ("frm18", "pubcell", *OWNER_DEFECTS):
                     step += 1
                     t0 = time.monotonic()
                     expected: dict[str, object]
@@ -595,6 +665,18 @@ def main(argv: list[str] | None = None) -> int:
                             ok, rc, tail = run_miri_weak_memory_seed(seed, miri_target)
                         observed = {"exit": rc}
                         div = None if ok else f"miri seed {seed} failed (rc={rc}): {tail}"
+                    elif kind in OWNER_DEFECTS:
+                        case_id = f"fos-8jmrg-miri-owner-{kind}-seed-{seed}"
+                        accepted = OWNER_DEFECTS[kind][2]
+                        expected = {"outcome": " or ".join(accepted)}
+                        if miri_timed_out:
+                            ended, rc, tail = None, None, "skipped after an earlier Miri timeout"
+                        else:
+                            ended, rc, tail = run_miri_owner_defect(
+                                seed, kind, scratch, scratch / f"miri-target-{kind}")
+                        observed = {"exit": rc, "outcome": ended, "first_diagnostic": tail}
+                        div = (None if ended in accepted
+                               else f"defect {kind} seed {seed}: observed {ended} (rc={rc}): {tail}")
                     else:
                         case_id = f"fos-lmq-miri-pubcell-seed-{seed}"
                         expected = {"outcome": PUBCELL_EXPECTED, "fixture_sha256": fixture_sha}

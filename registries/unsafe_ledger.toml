@@ -1,7 +1,8 @@
 # Per-site unsafe ledger (plan §32.6, Doctrine #1 / FOS-INV-01), consumed by registry-check (GOV.02).
 # Covers the complete per-target compiled union of the freestanding UEFI loader (`fos-boot`)
 # and both Frame hardware targets (`fos-frame-x86_64`, `fos-frame-aarch64`) across
-# `x86_64-unknown-uefi` and `aarch64-unknown-uefi` (`fos-aw9zc`).
+# `x86_64-unknown-uefi` and `aarch64-unknown-uefi` (`fos-aw9zc`), and the portable
+# lock crate `fos-frame-sync` (`fos-8jmrg`).
 # Every root-workspace crate and every non-admitted target forbids `unsafe_code` with 0 sites.
 # C1 static/compiled ledger coverage is strictly separate from QEMU guest execution evidence.
 schema = 1
@@ -2400,3 +2401,47 @@ safety_invariant = "Reads ten words behind a live shared reference and writes th
 evidence = "compiled:rustc-force-warn-unsafe-code:aarch64-unknown-uefi;FRM.08:keys"
 fallback = "The boot probe names a task whose keys were not all its own and fails the line"
 no_claim = "The strength of the processor's algorithm is not shown; QEMU execution is separate from C1 proof"
+
+# ============================================================================
+# fos-frame-sync / lib / fos_frame_sync (crates/frame/fos-frame-sync/src/lib.rs) — 3 sites
+# The lock that owns plain data (`IrqSpinMutex`, fos-8jmrg). Portable, no target of its own.
+# ============================================================================
+
+[[sites]]
+id = "SITE-SYNC-001"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+line = 1881
+invariant = "FOS-INV-01"
+safety_invariant = "A shared reference reaches the value only through a guard, one guard exists at a time, and the Acquire and Release of `held` hand the value from one CPU to the next, so T: Send is enough"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
+fallback = "IrqSpinLock around a state of atomics"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-002"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+line = 1959
+invariant = "FOS-INV-01"
+safety_invariant = "The guard holds the lock for its whole life, so no other guard exists, and the shared borrow of the guard excludes its own mutable access"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
+fallback = "IrqSpinLock around a state of atomics"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"
+
+[[sites]]
+id = "SITE-SYNC-003"
+package = "fos-frame-sync"
+target_kind = "lib"
+target_name = "fos_frame_sync"
+path = "crates/frame/fos-frame-sync/src/lib.rs"
+line = 1969
+invariant = "FOS-INV-01"
+safety_invariant = "The guard holds the lock for its whole life, so no other guard exists, and the exclusive borrow of the guard makes this its only reference"
+evidence = "miri:scripts/test_frm18_e2e.py --lane miri;unit:fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time"
+fallback = "IrqSpinLock around a state of atomics"
+no_claim = "Miri runs chosen seeds on a model of the memory order, not every interleaving"

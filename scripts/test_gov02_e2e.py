@@ -44,7 +44,7 @@ REGISTRIES = (
 
 # Frozen case inventory: case_id -> (expected_exit, required diagnostic fields)
 CASES = {
-    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=183", "unsafe_sites=183")),
+    "clean-live-workspace-scan": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4", "ledger_sites=186", "unsafe_sites=186")),
     "clean-workspace": (0, ("status=passed", "invariants=57", "models=22", "abi_paths=4")),
     "wct-duplicate-id": (1, ("group=Invariants", "row=58", "key=FOS-INV-01", "reason=DuplicateId")),
     "wct-missing-referenced-invariant": (
@@ -110,7 +110,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=140",
+            "row=143",
             "key=fos-frame-x86_64/lib/fos_frame_x86_64:crates/frame/fos-frame-x86_64/src/hw.rs:1705",
             "reason=UnledgeredUnsafeSite",
         ),
@@ -120,7 +120,7 @@ CASES = {
         (
             "status=failed",
             "group=UnsafeLedger",
-            "row=184",
+            "row=187",
             "key=SITE-ARM-ORPHAN",
             "reason=StaleLedgerRow",
         ),
@@ -269,8 +269,12 @@ def live_edges() -> str:
     return result.stdout
 
 
+# Every package of registries/unsafe-crates.toml that exists outside the root workspace.
 FREESTANDING_MANIFESTS = (
     "crates/frame/fos-boot/Cargo.toml",
+    "crates/frame/fos-frame-mm/Cargo.toml",
+    "crates/frame/fos-frame-sync/Cargo.toml",
+    "crates/lab/fos-mir-gate/Cargo.toml",
     "crates/frame/fos-frame-x86_64/Cargo.toml",
     "crates/frame/fos-frame-aarch64/Cargo.toml",
 )
@@ -613,6 +617,7 @@ def prepare_case(
         for rel_dir in (
             "crates/frame/fos-boot/src",
             "crates/frame/fos-frame-aarch64/src",
+            "crates/frame/fos-frame-sync/src",
             "crates/frame/fos-frame-x86_64/src",
         ):
             shutil.copytree(ROOT / rel_dir, case_dir / rel_dir)
@@ -644,6 +649,7 @@ def prepare_case(
         targets_file.write_text(
             "fos-boot\tbin\tfos-boot\tcrates/frame/fos-boot/src/main.rs\n"
             "fos-frame-aarch64\tlib\tfos_frame_aarch64\tcrates/frame/fos-frame-aarch64/src/lib.rs\n"
+            "fos-frame-sync\tlib\tfos_frame_sync\tcrates/frame/fos-frame-sync/src/lib.rs\n"
             "fos-frame-x86_64\tlib\tfos_frame_x86_64\tcrates/frame/fos-frame-x86_64/src/lib.rs\n",
             encoding="utf-8",
         )

@@ -234,6 +234,9 @@ ISOLATED = {
             "nuc03_smp_lab": [
                 "fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology",
                 "fos_gmu0o_3_2_lab_catches_all_three_seeded_smp_scheduler_faults",
+                "fos_8jmrg_lab_campaign_judges_order_starvation_and_budgets",
+                "fos_8jmrg_lab_groups_keep_their_weighted_share",
+                "fos_8jmrg_lab_judge_catches_each_planted_defect",
             ],
             "nuc21_lab": [
                 "fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules",
@@ -345,6 +348,7 @@ ISOLATED = {
                 "fos_e4g_delivery_on_each_side_of_mask_acquire_release_restore",
                 "fos_tv9_no_reuse_before_the_last_pre_retire_guard_leaves",
                 "fos_pkf_deferred_cancel_is_observed_only_after_the_protected_region",
+                "fos_8jmrg_an_owning_lock_lends_its_data_to_one_at_a_time",
             ],
             "frm18_e2e": ["frm18_e2e_harness_passes_controls"],
         },

@@ -7,6 +7,7 @@ pub mod frm04;
 pub mod g1_abi;
 pub mod handle_ops;
 pub mod minimize;
+pub mod nuc03;
 pub mod nuc03_smp;
 pub mod nuc10;
 pub mod sec03;

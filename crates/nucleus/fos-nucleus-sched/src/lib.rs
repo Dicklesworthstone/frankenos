@@ -40,6 +40,9 @@ pub const BALANCE_INTERVAL_NS: u64 = 10_000_000;
 /// Nominal 1.0x core capacity scale (§8.8).
 pub const NOMINAL_CAPACITY: u32 = 1024;
 
+/// Virtual ns of a group with weight 1 for one nominal ns of service.
+const VRUNTIME_SCALE: u128 = 100;
+
 /// Guaranteed per-CPU finalizer service floor (1/10 = 10%, §8.2).
 pub const FINALIZER_FLOOR_NUM: u64 = 1;
 pub const FINALIZER_FLOOR_DEN: u64 = 10;
@@ -654,28 +657,86 @@ impl GroupSlotPool {
     }
 }
 
+/// One CPU's account of a group. Between two balancing passes only that
+/// CPU's charges write the clock (§8.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupQueue {
+    /// Service since the last pass over this CPU's part of the weight.
+    pub vruntime_ns: u128,
+    // Unbilled fraction of a virtual ns, distinct from the group's weight
+    // credit. Retain it even across switches between threads in this group.
+    remainder: u64,
+    divisor: u64,
+    // The same service without a weight, for the next pass to add up.
+    service_ns: u128,
+    /// Cancel dispatches in a row out of this CPU's run queue (§8.2).
+    pub cancel_streak: u32,
+}
+
+impl GroupQueue {
+    const EMPTY: Self = Self {
+        vruntime_ns: 0,
+        remainder: 0,
+        divisor: 1,
+        service_ns: 0,
+        cancel_streak: 0,
+    };
+}
+
 /// Scheduling group (nearest enclosing region declaring a CPU weight, §8.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchedulingGroup {
     pub id: GroupId,
     pub weight: u64,
-    /// Weighted virtual service runtime for O(groups) fair-share selection (§8.3).
+    /// Machine clock at the last balancing pass: service over the whole weight.
     pub vruntime_ns: u128,
-    // Unbilled fraction of a virtual ns, distinct from the weight credit
-    // below. Retain it even across switches between threads in this group.
     vruntime_remainder: u64,
-    vruntime_divisor: u64,
-    /// Deficit round-robin credit in scaled nanosecond units (positive = owed CPU).
-    pub deficit_ns: i64,
     /// Fractional credit preserved across rebalances (in 1/1024 ns sub-units, §8.3).
     pub fractional_credit: u64,
     pub total_service_ns: u64,
-    pub cancel_streak: u32,
     pub cancel_cohort_open: bool,
     pub slots: GroupSlotPool,
     pub throttled: bool,
     /// Per-CPU effective weight share computed by `rebalance` (scaled by `NOMINAL_CAPACITY`).
     pub per_cpu_share: FallibleVec<u64>,
+    pub queues: FallibleVec<GroupQueue>,
+}
+
+impl SchedulingGroup {
+    /// The clock that a dispatch on `cpu` compares.
+    pub fn vruntime_on(&self, cpu: CpuId) -> u128 {
+        let local = self.queues.get(cpu).map_or(0, |q| q.vruntime_ns);
+        self.vruntime_ns.saturating_add(local)
+    }
+
+    /// The machine clock with the service since the last pass, and its fraction.
+    fn folded_clock(&self) -> (u128, u64) {
+        let weight = u128::from(self.weight);
+        let units = self
+            .queues
+            .as_slice()
+            .iter()
+            .fold(0u128, |sum, q| sum.saturating_add(q.service_ns))
+            .saturating_mul(VRUNTIME_SCALE)
+            .saturating_add(u128::from(self.vruntime_remainder));
+        (
+            self.vruntime_ns.saturating_add(units / weight),
+            (units % weight) as u64,
+        )
+    }
+
+    /// Move the local clocks into the machine clock. The streaks go on.
+    fn fold(&mut self) {
+        (self.vruntime_ns, self.vruntime_remainder) = self.folded_clock();
+        for cpu in 0..self.queues.len() {
+            if let Some(queue) = self.queues.get_mut(cpu) {
+                *queue = GroupQueue {
+                    cancel_streak: queue.cancel_streak,
+                    ..GroupQueue::EMPTY
+                };
+            }
+        }
+    }
 }
 
 /// Per-CPU run queue — completely CPU-owned with its own `MpscInbox` and `CpuLockState`.
@@ -905,6 +966,10 @@ impl<'r> Scheduler<'r> {
         for _ in 0..cpu_count {
             per_cpu_share.try_push(base_share.max(1), budget)?;
         }
+        let mut queues = FallibleVec::try_with_capacity(cpu_count, budget)?;
+        for _ in 0..cpu_count {
+            queues.try_push(GroupQueue::EMPTY, budget)?;
+        }
         let min_vruntime = self
             .groups
             .as_slice()
@@ -916,7 +981,7 @@ impl<'r> Scheduler<'r> {
                             && matches!(rec.state, ThreadState::Ready | ThreadState::Running { .. })
                     })
             })
-            .map(|(_, g)| g.vruntime_ns)
+            .map(|(_, g)| g.folded_clock().0)
             .min()
             .unwrap_or(0);
         let group = SchedulingGroup {
@@ -924,15 +989,13 @@ impl<'r> Scheduler<'r> {
             weight,
             vruntime_ns: min_vruntime,
             vruntime_remainder: 0,
-            vruntime_divisor: 1,
-            deficit_ns: 0,
             fractional_credit: 0,
             total_service_ns: 0,
-            cancel_streak: 0,
             cancel_cohort_open: false,
             slots,
             throttled: false,
             per_cpu_share,
+            queues,
         };
         let _ = self.groups.try_insert(id, group, budget)?;
         Ok(())
@@ -1318,6 +1381,49 @@ impl<'r> Scheduler<'r> {
         Ok((target, needs_ipi, wake_gen))
     }
 
+    /// Add CPU time to a thread's own budget (§8.4). A throttled thread
+    /// becomes ready again through the inbox and the call returns that wake.
+    /// A refusal changes neither the budget nor the thread.
+    pub fn refill_thread(
+        &mut self,
+        tid: ThreadId,
+        grant_ns: u64,
+        hook: &dyn YieldHook,
+    ) -> Result<Option<(CpuId, bool, u64)>, SchedError> {
+        let undelivered = match self.thread(tid)?.state {
+            ThreadState::Exited => return Err(SchedError::WrongState),
+            ThreadState::Running { cpu, .. } => {
+                self.cpu(cpu)?.pending_budget_event != BudgetEvent::None
+            }
+            _ => false,
+        };
+        let t = self.thread_mut(tid)?;
+        let BudgetMode::Own { remaining_ns, .. } = &mut t.budget else {
+            return Err(SchedError::WrongState);
+        };
+        if undelivered {
+            return Err(SchedError::WrongState);
+        }
+        let before = *remaining_ns;
+        *remaining_ns = before
+            .checked_add(grant_ns)
+            .filter(|_| grant_ns != 0)
+            .ok_or(SchedError::InvalidCapacity)?;
+        if t.state != ThreadState::Throttled {
+            return Ok(None);
+        }
+        t.state = ThreadState::Blocked;
+        let woken = self.wake_remote(tid, hook);
+        if woken.is_err() {
+            let t = self.thread_mut(tid)?;
+            t.state = ThreadState::Throttled;
+            if let BudgetMode::Own { remaining_ns, .. } = &mut t.budget {
+                *remaining_ns = before;
+            }
+        }
+        woken.map(Some)
+    }
+
     /// Drain lock-free `MpscInbox` wake tickets on `cpu` under `LockClass::RunQueue(cpu)`.
     /// Ignores stale generations, already-running threads, or already-queued threads so
     /// every thread maintains at most one runnable instance (`fos-7dr8`). On allocation
@@ -1415,26 +1521,41 @@ impl<'r> Scheduler<'r> {
         admitted
     }
 
-    /// Rebalance group weight shares across CPUs using capped local demand
-    /// `min(eligible_runnable, 1) * capacity` normalized over eligible CPUs (§8.3, `fos-htx4`).
+    /// The balancing pass (§8.3, `fos-htx4`). Divide each group's weight among
+    /// the CPUs by capped local demand `min(eligible_runnable, 1) * capacity`,
+    /// add the service since the last pass to its machine clock, and limit the
+    /// credit of a group that could not use its share.
     pub fn rebalance(&mut self, now_ns: u64, budget: &mut AllocBudget) -> Result<(), SchedError> {
         if self.groups.is_empty() {
             self.last_rebalance_ns = now_ns;
             return Ok(());
         }
         let cpu_count = self.cpus.len();
-        let group_ids: FallibleVec<GroupId> = {
-            let mut ids = FallibleVec::try_with_capacity(self.groups.len(), budget)?;
-            for &(gid, _) in self.groups.as_slice() {
-                ids.try_push(gid, budget)?;
-            }
-            ids
-        };
+        // From the clock furthest ahead to the one furthest back.
+        let mut order: FallibleVec<(u128, GroupId)> =
+            FallibleVec::try_with_capacity(self.groups.len(), budget)?;
+        for &(gid, ref grp) in self.groups.as_slice() {
+            let clock = grp.folded_clock().0;
+            let at = order.as_slice().partition_point(|&(c, _)| c >= clock);
+            order.try_insert(at, (clock, gid), budget)?;
+        }
+        // What all CPUs can serve in one interval and two slices.
+        let room: u128 = self
+            .cpus
+            .as_slice()
+            .iter()
+            .map(|rq| {
+                u128::from(BALANCE_INTERVAL_NS) * u128::from(rq.topology.capacity)
+                    / u128::from(NOMINAL_CAPACITY)
+                    + 2 * u128::from(DEFAULT_TIMESLICE_NS)
+            })
+            .sum();
+        let mut ahead: Option<(u128, u128)> = None;
 
         // Fund the entire pass before updating any fractional credit. A
         // retry after allocation failure must not credit early groups twice.
         let mut capped_demand = FallibleVec::try_with_capacity(cpu_count, budget)?;
-        for &gid in group_ids.as_slice() {
+        for &(clock, gid) in order.as_slice() {
             capped_demand.clear();
             let mut total_demand: u64 = 0;
             for c in 0..cpu_count {
@@ -1464,6 +1585,16 @@ impl<'r> Scheduler<'r> {
             }
 
             let grp = self.groups.get_mut(&gid).ok_or(SchedError::InvalidGroup)?;
+            grp.fold();
+            if total_demand != 0 {
+                // Shorten the distance to the neighbour ahead, whose own clock
+                // may have moved up. Equal clocks stay equal.
+                if let Some((was, now)) = ahead {
+                    let credit = room * VRUNTIME_SCALE / u128::from(grp.weight);
+                    grp.vruntime_ns = now - (was - clock).min(credit);
+                }
+                ahead = Some((clock, grp.vruntime_ns));
+            }
             let scaled_weight = grp
                 .weight
                 .saturating_mul(u64::from(NOMINAL_CAPACITY))
@@ -1497,7 +1628,7 @@ impl<'r> Scheduler<'r> {
     }
 
     /// Charge elapsed runtime (normalized by core capacity) to the currently running
-    /// thread on `cpu` and advance its group deficit/service accounting (§8.4, `FOS-INV-34`).
+    /// thread on `cpu` and advance its group's local clock and service (§8.4, `FOS-INV-34`).
     pub fn charge_running(
         &mut self,
         cpu: CpuId,
@@ -1549,14 +1680,14 @@ impl<'r> Scheduler<'r> {
             };
             // Convert only the fraction when the share changes. For a fixed
             // share, arbitrarily many samples cost exactly one whole sample.
+            let queue = grp.queues.get_mut(cpu).ok_or(SchedError::InvalidCpu)?;
             let divisor = u128::from(share);
-            let carry =
-                u128::from(grp.vruntime_remainder) * divisor / u128::from(grp.vruntime_divisor);
-            let weighted = service * u128::from(NOMINAL_CAPACITY) * 100 + carry;
-            grp.vruntime_ns = grp.vruntime_ns.saturating_add(weighted / divisor);
-            grp.vruntime_remainder = (weighted % divisor) as u64;
-            grp.vruntime_divisor = share;
-            grp.deficit_ns = grp.deficit_ns.saturating_sub_unsigned(counted);
+            let carry = u128::from(queue.remainder) * divisor / u128::from(queue.divisor);
+            let weighted = service * u128::from(NOMINAL_CAPACITY) * VRUNTIME_SCALE + carry;
+            queue.vruntime_ns = queue.vruntime_ns.saturating_add(weighted / divisor);
+            queue.remainder = (weighted % divisor) as u64;
+            queue.divisor = share;
+            queue.service_ns = queue.service_ns.saturating_add(service);
         }
         let rq = self.cpu_mut(cpu)?;
         rq.total_dispatched_ns = rq.total_dispatched_ns.saturating_add(elapsed_ns);
@@ -2139,11 +2270,12 @@ impl<'r> Scheduler<'r> {
                                 )
                         })
                 })
-                .map(|(_, g)| g.vruntime_ns)
+                .map(|(_, g)| g.folded_clock().0)
                 .min()
             && let Some(grp) = self.groups.get_mut(&gid)
         {
-            grp.vruntime_ns = grp.vruntime_ns.max(min_active);
+            let behind = min_active.saturating_sub(grp.folded_clock().0);
+            grp.vruntime_ns = grp.vruntime_ns.saturating_add(behind);
         }
     }
 
@@ -2185,13 +2317,13 @@ impl<'r> Scheduler<'r> {
                     && t.effective_priority() == leader.effective_priority()
                     && competes(t, group)
             });
-            self.pick_lane(eligible, group, returning)
+            self.pick_lane(cpu, eligible, group, returning)
         };
         if !is_steal {
             let selected = candidates.min_by_key(|(t, g)| {
                 (
                     Reverse(t.effective_priority()),
-                    g.vruntime_ns,
+                    g.vruntime_on(cpu),
                     g.total_service_ns,
                     g.id,
                 )
@@ -2245,8 +2377,10 @@ impl<'r> Scheduler<'r> {
             .map(|(_, choice)| choice))
     }
 
+    /// Apply the lane rules to one group's threads in the run queue of `cpu`.
     fn pick_lane<'a>(
         &self,
+        cpu: CpuId,
         eligible: impl Iterator<Item = &'a ThreadRecord> + Clone,
         group: &SchedulingGroup,
         returning: Option<ThreadId>,
@@ -2279,7 +2413,8 @@ impl<'r> Scheduler<'r> {
                 Lane::Cancel { .. } => None,
             })
             .min();
-        if ordinary.is_none() || group.cancel_streak < CANCEL_STREAK_LIMIT {
+        let streak = group.queues.get(cpu).map_or(0, |q| q.cancel_streak);
+        if ordinary.is_none() || streak < CANCEL_STREAK_LIMIT {
             // An existing cohort always outranks a later arrival. Without
             // one, the first successful Cancel dispatch freezes the sweep.
             let cancel = eligible
@@ -2427,12 +2562,17 @@ impl<'r> Scheduler<'r> {
                 Some((id, generation)) => Some(grp.slots.acquire_specific(id, generation, tid)?),
                 None => grp.slots.acquire_any(tid)?,
             };
+            // The streak belongs to the queue that the thread waited in.
+            let queue = grp
+                .queues
+                .get_mut(source.unwrap_or(cpu))
+                .ok_or(SchedError::InvalidCpu)?;
             let broke_cancel_streak =
-                lane_kind != LaneKind::Cancel && grp.cancel_streak >= CANCEL_STREAK_LIMIT;
+                lane_kind != LaneKind::Cancel && queue.cancel_streak >= CANCEL_STREAK_LIMIT;
             if lane_kind == LaneKind::Cancel {
-                grp.cancel_streak = grp.cancel_streak.saturating_add(1);
+                queue.cancel_streak = queue.cancel_streak.saturating_add(1);
             } else {
-                grp.cancel_streak = 0;
+                queue.cancel_streak = 0;
             }
             let rq = self.cpu_mut(cpu)?;
             if source == Some(cpu) {

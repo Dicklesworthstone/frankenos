@@ -570,6 +570,12 @@ mod gov02_tests {
                 "crates/frame/fos-frame-aarch64/src/vectors.rs",
             ),
             (
+                "fos-frame-sync",
+                "lib",
+                "fos_frame_sync",
+                "crates/frame/fos-frame-sync/src/lib.rs",
+            ),
+            (
                 "fos-frame-x86_64",
                 "lib",
                 "fos_frame_x86_64",
@@ -620,8 +626,8 @@ mod gov02_tests {
         .expect("live workspace + freestanding registries must pass");
         assert_eq!(report.invariants, 57);
         assert_eq!(report.allowlist, 16);
-        assert_eq!(report.ledger_sites, 183);
-        assert_eq!(report.unsafe_sites, 183);
+        assert_eq!(report.ledger_sites, 186);
+        assert_eq!(report.unsafe_sites, 186);
         assert_eq!(report.models, 22);
         assert_eq!(report.abi_paths, 4);
 

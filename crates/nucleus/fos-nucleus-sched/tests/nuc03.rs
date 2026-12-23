@@ -216,7 +216,7 @@ fn check_capacity_clock() {
     let late = s.on_timer_tick(0, u64::MAX, &mut b, &NoopYield).unwrap();
     assert_eq!(late.charged_ns, u64::MAX / 4);
     assert_eq!(s.group(1).unwrap().total_service_ns, u64::MAX);
-    assert_eq!(s.group(1).unwrap().deficit_ns, i64::MIN);
+    assert_eq!(s.group(1).unwrap().vruntime_on(0), u128::from(u64::MAX));
     SchedulerOracle::verify(&s).unwrap();
 
     // Both shares fit easily even when the intermediate product does not.
@@ -347,6 +347,7 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
     check_lease_placement();
     check_wait_retries();
     check_full_inbox();
+    check_wake_placement();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -394,6 +395,40 @@ fn fos_7dr8_remote_wake_queue_removal_idle_race_and_duplicate_oracle() {
         SchedulerOracle::verify(&sched),
         Err(OracleFault::RunningThreadStillQueued(10))
     );
+}
+
+/// §8.5: the last CPU, then an idle cache sibling, then an idle CPU of the home node.
+fn check_wake_placement() {
+    let cpus =
+        [(0, 0), (1, 0), (2, 1), (3, 1)].map(|(c, near)| CpuTopology::uniform(c, near, near));
+    // CPUs with work, its level on CPU 0, and where the wake goes with or without a signal.
+    for (busy, level, expected) in [
+        (0..1, 3, (0, true)),
+        (0..1, 4, (1, true)),
+        (0..2, 4, (2, true)),
+        (0..4, 4, (0, false)),
+    ] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+        s.add_group(1, 100, None, &mut b).unwrap();
+        let mut sleeper = spec(1, 1, 4, LaneKind::Ready, 0, None);
+        sleeper.home_node = 1;
+        s.spawn_thread(sleeper, &mut b, &NoopYield).unwrap();
+        s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+        s.block_current(0, false, &mut b, &NoopYield).unwrap();
+        for cpu in busy.clone() {
+            let level = if cpu == 0 { level } else { 4 };
+            let mut other = spec(10 + cpu as u64, 1, level, LaneKind::Ready, cpu, None);
+            other.pinned = true;
+            s.spawn_thread(other, &mut b, &NoopYield).unwrap();
+            s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap();
+        }
+        let (target, signal, _) = s.wake_remote(1, &NoopYield).unwrap();
+        assert_eq!((target, signal), expected, "busy {busy:?} at level {level}");
+        s.dispatch_cpu(target, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.cpu(target).unwrap().current == Some(1), signal);
+        SchedulerOracle::verify(&s).unwrap();
+    }
 }
 
 fn check_wake_order() {
@@ -740,6 +775,7 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
         }
     ));
     SchedulerOracle::verify(&s2).unwrap();
+    check_queue_streaks();
 }
 
 /// `fos-htx4`: Multiply threads in one equal-weight group across four CPUs:
@@ -749,6 +785,7 @@ fn fos_dej1_effective_priority_pi_boost_cancel_timed_edf_ready_order() {
 fn fos_htx4_capped_demand_weight_division_fairness_under_skewed_threads() {
     check_weighted_clock();
     check_tick_balance();
+    check_pinned_groups();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [
@@ -894,24 +931,26 @@ fn check_weighted_clock() {
             s.yield_current(0, 2, &mut b, &NoopYield),
             Ok(DispatchAction::Switch { to: 1, .. })
         ));
-        assert_eq!(s.group(1).unwrap().vruntime_ns, 3);
-        assert_eq!(s.group(2).unwrap().vruntime_ns, 4);
+        assert_eq!(s.group(1).unwrap().vruntime_on(0), 3);
+        assert_eq!(s.group(2).unwrap().vruntime_on(0), 4);
         SchedulerOracle::verify(&s).unwrap();
     }
 
-    // The provisional two-CPU split charges 2/3 of a virtual ns. Once
-    // demand is known, the same work costs 1/3 at the full local share.
+    // The provisional two-CPU split charges 2/3 of a virtual ns on this CPU.
+    // Each pass adds the service over the whole weight, whatever the local
+    // share was, so three units at weight 300 cost one virtual ns.
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
     let mut s = Scheduler::try_new(&cpus, 2, &mut b).unwrap();
     s.add_group(1, 300, None, &mut b).unwrap();
     s.spawn_thread(spec(1, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
         .unwrap();
     s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
-    s.on_timer_tick(0, 1, &mut b, &NoopYield).unwrap();
-    assert_eq!(s.group(1).unwrap().vruntime_ns, 0);
-    s.rebalance(1, &mut b).unwrap();
-    s.on_timer_tick(0, 2, &mut b, &NoopYield).unwrap();
-    assert_eq!(s.group(1).unwrap().vruntime_ns, 1);
+    for now in 1..=3 {
+        s.on_timer_tick(0, now, &mut b, &NoopYield).unwrap();
+        assert_eq!(s.group(1).unwrap().vruntime_on(0), 0);
+        s.rebalance(now, &mut b).unwrap();
+    }
+    assert_eq!(s.group(1).unwrap().vruntime_on(0), 1);
 
     // Cold-CPU activity before the next rebalance (`per_cpu_share[1] == 0`) must
     // use the provisional even per-CPU share rather than dividing by 1 and
@@ -921,7 +960,44 @@ fn check_weighted_clock() {
         .unwrap();
     s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
     s.on_timer_tick(1, 3, &mut b, &NoopYield).unwrap();
-    assert_eq!(s.group(1).unwrap().vruntime_ns, 3);
+    assert_eq!(s.group(1).unwrap().vruntime_on(1), 3);
+    assert_eq!(s.group(1).unwrap().vruntime_on(0), 1);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
+/// Weights 1:3 with group 1 pinned to CPU 0 and group 2 to both CPUs (§8.13). Of the two
+/// CPUs, half of one belongs to group 1. A clock that adds up the local clocks of a group
+/// drifts away from that without a limit.
+fn check_pinned_groups() {
+    use fos_nucleus_sched::BALANCE_INTERVAL_NS;
+    const SLICES: u64 = 1_000;
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    s.add_group(2, 300, None, &mut b).unwrap();
+    for (id, group, cpu) in [(1, 1, 0), (2, 2, 0), (3, 2, 1)] {
+        let mut t = spec(id, group, 4, LaneKind::Ready, cpu, None);
+        t.pinned = true;
+        s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+    }
+    for cpu in [0, 1] {
+        s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap();
+    }
+    for slice in 1..=SLICES {
+        for cpu in [0, 1] {
+            s.on_timer_tick(cpu, slice * DEFAULT_TIMESLICE_NS, &mut b, &NoopYield)
+                .unwrap();
+        }
+    }
+    let elapsed = SLICES * DEFAULT_TIMESLICE_NS;
+    let [first, second] = [1, 2].map(|g| s.group(g).unwrap().total_service_ns);
+    assert_eq!(first + second, 2 * elapsed);
+    let bound = 4 * 2 * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS);
+    assert!(
+        first.abs_diff(elapsed / 2) <= bound,
+        "group 1 got {first} ns of {elapsed} ns, group 2 got {second} ns"
+    );
     SchedulerOracle::verify(&s).unwrap();
 }
 
@@ -1242,11 +1318,41 @@ fn check_finalizer_timer() {
     assert_eq!(sched.debited_tickets(), &[44]);
 }
 
+/// The oracle names each way in which a slot can have a wrong owner.
+fn check_slot_oracle() {
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    for planted in [
+        OracleFault::RelinquishingSlotOccupied(1, 0),
+        OracleFault::SlotExclusivityViolation(1, 0),
+        OracleFault::SlotOwnershipMismatch(1, 0),
+    ] {
+        let mut b = AllocBudget::unlimited();
+        let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+        s.add_group(1, 100, Some(2), &mut b).unwrap();
+        for cpu in [0, 1] {
+            let t = spec(1 + cpu as u64, 1, 4, LaneKind::Ready, cpu, None);
+            s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+            s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap();
+        }
+        SchedulerOracle::verify(&s).unwrap();
+        let slots = &mut s.group_mut(1).unwrap().slots.slots;
+        let other = slots.as_slice()[1].occupant;
+        let slot = slots.get_mut(0).unwrap();
+        match planted {
+            OracleFault::RelinquishingSlotOccupied(..) => slot.relinquishing = true,
+            OracleFault::SlotExclusivityViolation(..) => slot.occupant = other,
+            _ => slot.generation += 1,
+        }
+        assert_eq!(SchedulerOracle::verify(&s), Err(planted));
+    }
+}
+
 /// `fos-5gru`: Delay virtual-CPU slot relinquishment; reject simultaneous direct dispatch into
 /// the relinquishing slot (`SlotBusy`) and reject stale handoff generations (`StaleSlotHandoff`).
 #[test]
 fn fos_5gru_delayed_slot_relinquishment_rejects_simultaneous_and_stale_handoff() {
     check_leased_handoff();
+    check_slot_oracle();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let topo = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -1634,6 +1740,7 @@ fn fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort() {
 fn fos_inv_34_donated_budget_never_throttles_server_and_records_caller_debt() {
     check_exact_donation();
     check_throttle_releases_slot();
+    check_refill();
     let mut budget = AllocBudget::unlimited();
     let hook = NoopYield;
     let mut sched = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 16, &mut budget).unwrap();
@@ -1882,6 +1989,60 @@ fn check_wide_donation() {
     SchedulerOracle::verify(&s).unwrap();
 }
 
+/// New budget brings a throttled thread back once. A refused refill changes nothing (§8.4).
+fn check_refill() {
+    let mut b = AllocBudget::unlimited();
+    let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    s.spawn_thread(spec(2, 1, 4, LaneKind::Ready, 0, None), &mut b, &NoopYield)
+        .unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    s.block_current(0, false, &mut b, &NoopYield).unwrap();
+    let mut poor = spec(1, 1, 4, LaneKind::Ready, 0, None);
+    poor.budget = BudgetMode::Own {
+        remaining_ns: 10,
+        exhaustion: ExhaustionPolicy::Throttle,
+    };
+    s.spawn_thread(poor, &mut b, &NoopYield).unwrap();
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    s.on_timer_tick(0, 10, &mut b, &NoopYield).unwrap();
+    let throttled = s.thread(1).unwrap().clone();
+    assert_eq!(throttled.state, ThreadState::Throttled);
+    assert_eq!(s.wake_remote(1, &NoopYield), Err(SchedError::WrongState));
+
+    // Two tickets of thread 2 fill the inbox.
+    for _ in 0..2 {
+        s.wake_remote(2, &NoopYield).unwrap();
+    }
+    for (id, grant, refusal) in [
+        (1, 0, SchedError::InvalidCapacity),
+        (1, 5, SchedError::InboxFull),
+        (2, u64::MAX, SchedError::InvalidCapacity),
+    ] {
+        assert_eq!(s.refill_thread(id, grant, &NoopYield), Err(refusal));
+    }
+    assert_eq!(s.thread(1).unwrap(), &throttled);
+
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cpu(0).unwrap().current, Some(2));
+    assert_eq!(s.refill_thread(2, 1, &NoopYield), Ok(None));
+    assert!(matches!(
+        s.refill_thread(1, 5, &NoopYield),
+        Ok(Some((0, false, _)))
+    ));
+    s.exit_current(0, &mut b, &NoopYield).unwrap();
+    assert_eq!(
+        s.refill_thread(2, 1, &NoopYield),
+        Err(SchedError::WrongState)
+    );
+    s.dispatch_cpu(0, &mut b, &NoopYield).unwrap();
+    assert_eq!(s.cpu(0).unwrap().current, Some(1));
+    let spent = s.on_timer_tick(0, 17, &mut b, &NoopYield).unwrap();
+    assert_eq!(spent.charged_ns, 5);
+    assert_eq!(s.thread(1).unwrap().state, ThreadState::Throttled);
+    SchedulerOracle::verify(&s).unwrap();
+}
+
 fn check_throttle_releases_slot() {
     let mut budget = AllocBudget::unlimited();
     let mut s = Scheduler::try_new(&[CpuTopology::uniform(0, 0, 0)], 2, &mut budget).unwrap();
@@ -2028,7 +2189,7 @@ fn check_steal_order() {
             Err(SchedError::OutOfMemory)
         );
         assert!(!s.group(1).unwrap().cancel_cohort_open);
-        assert_eq!(s.group(1).unwrap().cancel_streak, 0);
+        assert_eq!(streak(&s, 0), 0);
         assert_eq!(s.cpu(0).unwrap().local_threads.as_slice(), &[1, 2, 3]);
     }
     for expected in [2, 3, 1, 4] {
@@ -2069,6 +2230,43 @@ fn check_steal_order() {
     }
 }
 
+fn streak(s: &Scheduler, cpu: usize) -> u32 {
+    s.group(1).unwrap().queues.as_slice()[cpu].cancel_streak
+}
+
+/// Two cancellations that never finish share CPU 0 with ordinary thread 3, while CPU 1 runs
+/// ordinary threads of the same group. Their turns say nothing about how long thread 3 waits.
+fn check_queue_streaks() {
+    let mut b = AllocBudget::unlimited();
+    let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
+    let mut s = Scheduler::try_new(&cpus, 4, &mut b).unwrap();
+    s.add_group(1, 100, None, &mut b).unwrap();
+    for (id, lane, cpu) in [
+        (1, LaneKind::Cancel, 0),
+        (2, LaneKind::Cancel, 0),
+        (3, LaneKind::Ready, 0),
+        (4, LaneKind::Ready, 1),
+        (5, LaneKind::Ready, 1),
+    ] {
+        let mut t = spec(id, 1, 4, lane, cpu, None);
+        t.pinned = true;
+        s.spawn_thread(t, &mut b, &NoopYield).unwrap();
+    }
+    let mut turns = Vec::new();
+    for _ in 0..=CANCEL_STREAK_LIMIT {
+        for cpu in [0, 1] {
+            match s.cpu(cpu).unwrap().current {
+                Some(id) => s.yield_current(cpu, id, &mut b, &NoopYield).unwrap(),
+                None => s.dispatch_cpu(cpu, &mut b, &NoopYield).unwrap(),
+            };
+        }
+        turns.push(s.cpu(0).unwrap().current);
+        SchedulerOracle::verify(&s).unwrap();
+    }
+    let served = turns.iter().position(|&id| id == Some(3));
+    assert_eq!(served, Some(CANCEL_STREAK_LIMIT as usize), "{turns:?}");
+}
+
 fn check_remote_streak() {
     let mut b = AllocBudget::unlimited();
     let cpus = [CpuTopology::uniform(0, 0, 0), CpuTopology::uniform(1, 0, 0)];
@@ -2088,9 +2286,10 @@ fn check_remote_streak() {
         s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
         assert_eq!(s.exit_current(1, &mut b, &NoopYield), Ok(id));
     }
+    assert_eq!((streak(&s, 0), streak(&s, 1)), (CANCEL_STREAK_LIMIT, 0));
     s.dispatch_cpu(1, &mut b, &NoopYield).unwrap();
     assert_eq!(s.cpu(1).unwrap().current, Some(99));
-    assert_eq!(s.group(1).unwrap().cancel_streak, 0);
+    assert_eq!(streak(&s, 0), 0);
     // SCHED-1 regression: an equal-priority Cancel arriving mid-slice MUST NOT
     // immediately preempt the streak-breaking Ready thread before its slice expires!
     s.spawn_thread(
@@ -2158,7 +2357,8 @@ fn check_pinned_winner() {
         if boost {
             s.set_pi_boost(1, Some(5)).unwrap();
         } else {
-            s.group_mut(1).unwrap().cancel_streak = CANCEL_STREAK_LIMIT;
+            let queues = &mut s.group_mut(1).unwrap().queues;
+            queues.get_mut(0).unwrap().cancel_streak = CANCEL_STREAK_LIMIT;
         }
         let priority = if boost { 5 } else { 4 };
         s.spawn_thread(
@@ -3680,21 +3880,49 @@ fn verify_n35_sched_hardening() {
 
 #[test]
 fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faults() {
-    use fos_nucleus_sched::smp::{
-        DiscoveredCpu, SMP_OBJECT_COUNT, SmpFault, SmpScheduler,
-    };
+    use fos_nucleus_sched::smp::{DiscoveredCpu, SMP_OBJECT_COUNT, SmpFault, SmpScheduler};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // 1. Topology-to-run-queue mapping with offline CPU tolerated & recorded + unique lock IDs.
     let sched = Arc::new(SmpScheduler::new_static());
     let topo_with_offline = [
-        DiscoveredCpu { logical_id: 0, hw_id: 0, cache_domain: 0, numa_node: 0, capacity: 1024, online: true },
-        DiscoveredCpu { logical_id: 1, hw_id: 2, cache_domain: 0, numa_node: 0, capacity: 1024, online: true },
-        DiscoveredCpu { logical_id: 2, hw_id: 4, cache_domain: 1, numa_node: 1, capacity: 1024, online: false },
-        DiscoveredCpu { logical_id: 3, hw_id: 6, cache_domain: 1, numa_node: 1, capacity: 1024, online: true },
+        DiscoveredCpu {
+            logical_id: 0,
+            hw_id: 0,
+            cache_domain: 0,
+            numa_node: 0,
+            capacity: 1024,
+            online: true,
+        },
+        DiscoveredCpu {
+            logical_id: 1,
+            hw_id: 2,
+            cache_domain: 0,
+            numa_node: 0,
+            capacity: 1024,
+            online: true,
+        },
+        DiscoveredCpu {
+            logical_id: 2,
+            hw_id: 4,
+            cache_domain: 1,
+            numa_node: 1,
+            capacity: 1024,
+            online: false,
+        },
+        DiscoveredCpu {
+            logical_id: 3,
+            hw_id: 6,
+            cache_domain: 1,
+            numa_node: 1,
+            capacity: 1024,
+            online: true,
+        },
     ];
-    let map = sched.configure_topology(&topo_with_offline).expect("map 4-CPU topology with 1 offline");
+    let map = sched
+        .configure_topology(&topo_with_offline)
+        .expect("map 4-CPU topology with 1 offline");
     assert_eq!(map.configured_cpus, 4);
     assert_eq!(map.online_cpus, 3);
     assert_eq!(map.offline_cpus, 1);
@@ -3703,7 +3931,9 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
     assert_ne!(sched.queue_lock_id(1), sched.queue_lock_id(2));
     assert_ne!(sched.queue_lock_id(2), sched.queue_lock_id(3));
 
-    let submitted = sched.submit_work_program(2, 4, SmpFault::None).expect("submit 3-online workload");
+    let submitted = sched
+        .submit_work_program(2, 4, SmpFault::None)
+        .expect("submit 3-online workload");
     assert_eq!(submitted, 24);
     let clock = Arc::new(AtomicU64::new(1000));
     let mut handles = Vec::new();
@@ -3723,7 +3953,10 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
         h.join().unwrap();
     }
     let summary = sched.summary();
-    assert!(summary.passed(), "3-online / 1-offline SMP run must pass: {summary:?}");
+    assert!(
+        summary.passed(),
+        "3-online / 1-offline SMP run must pass: {summary:?}"
+    );
     assert_eq!(summary.offline_cpus, 1);
     assert_eq!(summary.offline_dispatches, 0);
     assert_eq!(summary.active_online_cpus, 3);
@@ -3732,7 +3965,10 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
     assert_eq!(summary.reg_corruptions, 0);
     assert_eq!(summary.double_queue_violations, 0);
     assert_eq!(summary.linearizable_objects, SMP_OBJECT_COUNT);
-    assert!(summary.migrations >= 3, "forced migrations must happen across online CPUs");
+    assert!(
+        summary.migrations >= 3,
+        "forced migrations must happen across online CPUs"
+    );
 
     // 2. Clean 1-CPU, 2-CPU, 4-CPU, and 8-CPU runs (real OS threads competing on sharded locks).
     for ncpus in [1usize, 2, 4, 8] {
@@ -3783,14 +4019,21 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
 
     // 3a. DroppedWake -> dropped_wakes > 0 and incomplete work!
     sched.configure_topology(&two).unwrap();
-    let want_dw = sched.submit_work_program(2, 4, SmpFault::DroppedWake).unwrap();
+    let want_dw = sched
+        .submit_work_program(2, 4, SmpFault::DroppedWake)
+        .unwrap();
     let clk_dw = Arc::new(AtomicU64::new(1));
     let mut hs_dw = Vec::new();
     for c in 0..2 {
         let s = Arc::clone(&sched);
         let k = Arc::clone(&clk_dw);
         hs_dw.push(std::thread::spawn(move || {
-            s.run_cpu_loop(c, 500, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+            s.run_cpu_loop(
+                c,
+                500,
+                || k.fetch_add(1, Ordering::AcqRel),
+                std::thread::yield_now,
+            );
         }));
     }
     for h in hs_dw {
@@ -3803,14 +4046,21 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
 
     // 3b. DoubleQueued -> double_queue_violations > 0!
     sched.configure_topology(&two).unwrap();
-    sched.submit_work_program(2, 4, SmpFault::DoubleQueued).unwrap();
+    sched
+        .submit_work_program(2, 4, SmpFault::DoubleQueued)
+        .unwrap();
     let clk_dq = Arc::new(AtomicU64::new(1));
     let mut hs_dq = Vec::new();
     for c in 0..2 {
         let s = Arc::clone(&sched);
         let k = Arc::clone(&clk_dq);
         hs_dq.push(std::thread::spawn(move || {
-            s.run_cpu_loop(c, 5_000, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+            s.run_cpu_loop(
+                c,
+                5_000,
+                || k.fetch_add(1, Ordering::AcqRel),
+                std::thread::yield_now,
+            );
         }));
     }
     for h in hs_dq {
@@ -3822,14 +4072,21 @@ fn fos_gmu0o_3_2_smp_scheduler_topology_migration_steal_linearizability_and_faul
 
     // 3c. UnlockedSharedCounter -> shared_counter != work_submitted!
     sched.configure_topology(&two).unwrap();
-    let want_uc = sched.submit_work_program(2, 4, SmpFault::UnlockedSharedCounter).unwrap();
+    let want_uc = sched
+        .submit_work_program(2, 4, SmpFault::UnlockedSharedCounter)
+        .unwrap();
     let clk_uc = Arc::new(AtomicU64::new(1));
     let mut hs_uc = Vec::new();
     for c in 0..2 {
         let s = Arc::clone(&sched);
         let k = Arc::clone(&clk_uc);
         hs_uc.push(std::thread::spawn(move || {
-            s.run_cpu_loop(c, 5_000, || k.fetch_add(1, Ordering::AcqRel), std::thread::yield_now);
+            s.run_cpu_loop(
+                c,
+                5_000,
+                || k.fetch_add(1, Ordering::AcqRel),
+                std::thread::yield_now,
+            );
         }));
     }
     for h in hs_uc {

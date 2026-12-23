@@ -269,11 +269,11 @@ class = "liveness"
 owner = "NUC.03"
 extended_by = []
 required_from = "G1"
-checker = "fos_nucleus_sched::SchedulerOracle::verify"
+checker = "fos_fuzz::nuc03::Judge::turned"
 embedding = "Simulated"
 first_subject = "NUC.03 DEC-55 dispatch lane-starvation bound"
-checker_source = "crates/nucleus/fos-nucleus-sched/src/lib.rs"
-seeded_violation = "crates/nucleus/fos-nucleus-sched/tests/nuc03.rs#fos_2pri_one_slot_cancel_storm_holder_progress_and_frozen_cohort"
+checker_source = "crates/lab/fos-fuzz/src/nuc03.rs"
+seeded_violation = "crates/lab/fos-fuzz/tests/nuc03_smp_lab.rs#fos_8jmrg_lab_judge_catches_each_planted_defect"
 seeded_violation_pass = false
 
 [[invariants]]
