@@ -23,8 +23,10 @@ use super::linux_abi::{
             ENOTDIR, EOPNOTSUPP, EPERM, ERANGE, ESPIPE, ESRCH,
         },
         open::{
-            O_ACCMODE, O_CREAT, O_EXCL, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+            O_ACCMODE, O_CREAT, O_DSYNC, O_EXCL, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
+            O_WRONLY,
         },
+        open_whole::O_SYNC,
         seek::{SEEK_CUR, SEEK_END, SEEK_SET},
         sigmask::SIG_BLOCK,
         signal::SIGCHLD,
@@ -158,6 +160,8 @@ pub struct Calls {
     /// The children that the program has before the first call.
     kids: Vec<Kid>,
     rows: Vec<Row>,
+    /// The rows that Linux answers otherwise. Each is to leave a gap record.
+    pub gaps: Vec<usize>,
     data: Vec<u8>,
     /// Where the data holds the address of another place in it.
     addresses: Vec<usize>,
@@ -240,6 +244,7 @@ impl Calls {
         Self {
             kids: Vec::new(),
             rows: Vec::new(),
+            gaps: Vec::new(),
             data: Vec::new(),
             addresses: Vec::new(),
             left,
@@ -268,6 +273,12 @@ impl Calls {
 
     fn ask(&mut self, call: Syscall, args: &[Arg], want: i64) {
         self.ask_for(call, args, Want::Is(want));
+    }
+
+    /// A call that Linux does as asked, and nothing here can.
+    fn refuses(&mut self, call: Syscall, args: &[Arg], errno: i64) {
+        self.gaps.push(self.rows.len());
+        self.ask(call, args, errno);
     }
 
     /// The same of each file, except where the answer is [`UNASKED`].
@@ -825,6 +836,29 @@ impl Calls {
             calls.ask(Syscall::Close, &[is(PLACE)], 0);
             calls.ask(Syscall::Close, &[is(FILE)], 0);
         }
+        calls
+    }
+
+    /// Flags of `open` that Linux honours and nothing here does. Such a call
+    /// does not make the file `file`, which is not there.
+    pub fn flags_refused_here(isa: TargetIsa, file: &str) -> Self {
+        use linux_abi::{aarch64, x86_64};
+        let (direct, tmpfile) = match isa {
+            TargetIsa::X86_64 => (x86_64::open::O_DIRECT, x86_64::open_whole::O_TMPFILE),
+            TargetIsa::Aarch64 => (aarch64::open::O_DIRECT, aarch64::open_whole::O_TMPFILE),
+        };
+        let mut calls = Self::new(Left::Bytes(Vec::new()));
+        let path = calls.put(format!("{file}\0").as_bytes());
+        let here = Arg::Is(i64::from(AT_FDCWD) as u64);
+        let open = |flags| [here, path, Arg::Is(flags), Arg::Is(0o600)];
+        for (flags, errno) in [
+            (O_RDWR | O_CREAT | direct, EINVAL),
+            (O_RDWR | O_CREAT | (O_SYNC & !O_DSYNC), EINVAL),
+            (O_RDWR | tmpfile, EOPNOTSUPP),
+        ] {
+            calls.refuses(Syscall::Openat, &open(flags), -errno);
+        }
+        calls.ask(Syscall::Openat, &open(O_RDWR), -ENOENT);
         calls
     }
 
@@ -1774,6 +1808,18 @@ impl Calls {
         let waited = zone.graft.now_ms() - started;
         if matches!(self.left, Left::NameAndTimes) && waited != 26 {
             wrong.push(format!("the calls waited {waited} ms, not 26"));
+        }
+        // What nothing here can do is written down, with what the program was told (plan §14.12).
+        let gaps = self.gaps.iter().map(|&row| &self.rows[row]);
+        let gaps: Vec<_> = gaps
+            .map(|row| (number(isa, row.call), row.want(who)))
+            .collect();
+        let left = zone.graft.gap_records().iter();
+        let left: Vec<_> = left
+            .map(|gap| (gap.syscall_nr, Some(gap.returned_errno)))
+            .collect();
+        if left != gaps {
+            wrong.push(format!("the gap records are {left:?}, not {gaps:?}"));
         }
         wrong
     }

@@ -91,12 +91,16 @@ pub fn decode_probed_syscall(isa: TargetIsa, nr: u64) -> Option<Tier0Call> {
     }
 }
 
-/// Append-only unsupported syscall gap record (`fos-kbxa`, `§14.8`).
+/// Append-only record of something that a program asked for, that Linux does and
+/// this does not (`fos-kbxa`, `§14.8` and `§14.12`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnsupportedCallGapRecord {
     pub pid: u64,
     pub isa: TargetIsa,
     pub syscall_nr: u64,
+    /// This call is answered in general, but not what its arguments ask for.
+    pub in_part: bool,
+    /// What the program was told: `-ENOSYS`, unless the call is one `in_part`.
     pub returned_errno: i64,
 }
 
@@ -477,26 +481,22 @@ impl GraftTier0Runtime {
                 return Ok(answer);
             }
         }
-        self.record_gap(pid, isa, syscall_nr, -ENOSYS, budget)?;
-        Ok(-ENOSYS)
-    }
-
-    /// Record that a program asked for something that Linux does and this does
-    /// not, and what it was told (plan §14.12).
-    fn record_gap(
-        &mut self,
-        pid: u64,
-        isa: TargetIsa,
-        syscall_nr: u64,
-        returned_errno: i64,
-        budget: &mut AllocBudget,
-    ) -> Result<(), GraftError> {
         let gap = UnsupportedCallGapRecord {
             pid,
             isa,
             syscall_nr,
-            returned_errno,
+            in_part: false,
+            returned_errno: -ENOSYS,
         };
+        self.record_gap(gap, budget)?;
+        Ok(-ENOSYS)
+    }
+
+    fn record_gap(
+        &mut self,
+        gap: UnsupportedCallGapRecord,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftError> {
         let recorded = self.gap_records.try_push(gap, budget);
         recorded.map_err(|_| GraftError::OutOfMemory)
     }
@@ -1471,9 +1471,10 @@ impl GraftTier0Runtime {
                 }
             }
         }
-        // Every active gap record must carry `-ENOSYS`!
+        // Every active gap record must carry `-ENOSYS`, or another error if the
+        // call was only refused in part.
         for g in self.gap_records.as_slice() {
-            if g.returned_errno != -ENOSYS {
+            if g.returned_errno != -ENOSYS && !(g.in_part && g.returned_errno < 0) {
                 return Err(GraftError::InvariantViolation(
                     "unsupported syscall gap record did not return -ENOSYS (fos-kbxa)",
                 ));
@@ -2293,9 +2294,15 @@ impl<'a> ZoneProcIo<'a> {
                 match waited.map_err(GraftExecFault::Graft)? {
                     process_calls::Outcome::Return(answer) => {
                         if answer == -ENOSYS {
-                            graft
-                                .record_gap(self.pid, self.isa, nr, answer, budget)
-                                .map_err(GraftExecFault::Graft)?;
+                            let gap = UnsupportedCallGapRecord {
+                                pid: self.pid,
+                                isa: self.isa,
+                                syscall_nr: nr,
+                                in_part: true,
+                                returned_errno: answer,
+                            };
+                            let recorded = graft.record_gap(gap, budget);
+                            recorded.map_err(GraftExecFault::Graft)?;
                         }
                         Ok(answer)
                     }
@@ -2362,8 +2369,14 @@ impl LabFiles<'_, '_> {
             Ok(opening) => opening,
             Err(file_calls::BadFlags::Refused(errno)) => return errno,
             Err(file_calls::BadFlags::Missing { errno, .. }) => {
-                let (pid, isa) = (self.io.pid, self.io.isa);
-                let recorded = self.graft.record_gap(pid, isa, nr, errno, self.budget);
+                let gap = UnsupportedCallGapRecord {
+                    pid: self.io.pid,
+                    isa: self.io.isa,
+                    syscall_nr: nr,
+                    in_part: true,
+                    returned_errno: errno,
+                };
+                let recorded = self.graft.record_gap(gap, self.budget);
                 return recorded.map_or(-ENOMEM, |()| errno);
             }
         };

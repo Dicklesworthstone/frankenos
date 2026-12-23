@@ -719,6 +719,15 @@ mod tests {
             let once = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_NONBLOCK | O_CLOEXEC;
             let lasts = O_WRONLY | O_APPEND | O_SYNC | O_NOATIME | bits.nofollow;
             assert_eq!(kept(once | lasts), Ok(lasts | bits.largefile));
+            let calls = Calls::flags_refused_here(isa, "/none");
+            let wrong = calls.wrong_in_the_lab(isa);
+            assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
+            // The lab's check of the records notices one that is not there, and one too many.
+            let mut other = calls.clone();
+            other.gaps.pop();
+            assert_eq!(other.wrong_in_the_lab(isa).len(), 1);
+            other.gaps = [&calls.gaps[..], &[3]].concat();
+            assert_eq!(other.wrong_in_the_lab(isa).len(), 1);
         }
     }
 
