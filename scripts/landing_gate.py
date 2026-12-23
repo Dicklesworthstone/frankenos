@@ -1464,6 +1464,9 @@ PYTHON_SUITES = {
     "lab13-oracle": ("scripts/test_lab13_e2e.py", "Lab13UnitTests", 7, "--unit"),
     "lab14-contracts": ("scripts/test_lab14_e2e.py", "Lab14UnitTests", 7, "--unit"),
     "agt14-eval": ("scripts/test_agt14_e2e.py", "Agt14UnitTests", 10, "--unit"),
+    # What a kept QEMU replay still proves (fos-mtuui). Slower: they write captures to a disk directory.
+    "lab05-binding": ("scripts/lab05_qemu_replay.py", "Lab05BindingAndRetentionTests", 12),
+    "lab05-kept-evidence": ("scripts/lab05_qemu_replay.py", "Lab05KeptEvidenceTests", 16),
 }
 # All five G0 obligations in PENDING_G0_OBLIGATIONS are now bound to independent
 # verifiers in QUALIFIED_G0_VERIFIERS (fos-60ssf, fos-7o1s9, fos-4otap, fos-z8knu,
@@ -1520,6 +1523,8 @@ PYTHON_INCREMENTS = {
     "lab13-oracle": ("G1", "LAB.13"),
     "lab14-contracts": ("G1", "LAB.14"),
     "agt14-eval": ("G1", "AGT.14"),
+    "lab05-binding": ("G1", "LAB.05"),
+    "lab05-kept-evidence": ("G1", "LAB.05"),
 }
 
 FROZEN_OBLIGATIONS = {

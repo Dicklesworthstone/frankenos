@@ -155,12 +155,59 @@ the substituted role. A manifest alone can support local diagnosis only.
 The development runner assumes local custody of the export and returned
 files. It grants no release or hardware evidence.
 
+The five builds wait for workers side by side. A build that the offloader
+refused has started nothing, so it is asked for again, as often and with the
+same pause as in the landing gate, and each try keeps its own log. A build
+that ran and failed, or whose end was not confirmed, is not repeated.
+
 Use a fresh file-backed disk, replay log and private QMP endpoints per
 capture. Preserve existing captures on collision. Require the clean and
 fault paths to replay through the same first transition on each ISA.
 Keep an interrupted recording's original failure ahead of any playback
 symptom, including when there is no manifest. Reconcile the simulated
 regression and all fifteen cases per guest independently of wall time.
+
+The offline reader decides what a kept run still proves (`fos-mtuui`). A
+list of case names with `passed` beside them proves nothing about a replay.
+For each case the reader has its own table of the evidence class, attempt,
+expected outcome, observations and, for a capture, the results of its four
+stages, its counts and its digests. A row that says `passed` and contradicts
+the table fails the run. A row that leaves something out is unproven, and
+the run did not run. Two keys with one name in an object are malformed.
+
+| What the reader is given | Verdict of a flawless run | Eligible |
+|---|---|---|
+| `events.jsonl` alone | did not run: complete as an inventory | no |
+| The kept set, without the receipt of its run | did not run: it could have been rewritten as a whole | no |
+| The kept set and the receipt | passed | yes |
+
+The driver keeps a set for each passing run before it retires the scratch
+directory: the events, the producer records, the verifier, the three scripts
+and four captures per guest (clean, original, decoy and minimized). An index
+names every file with its length and SHA-256. The receipt is the SHA-256 of
+the index, and the driver prints it. It has to be kept apart from the set,
+because whoever can change a digest and its row can change the index too.
+
+With the receipt the reader checks each file against the index, the producer
+records against the files, and each row against the manifest of its capture.
+It then has the verifier read all eight captures again, and compare each
+original with its minimized capture, which must agree, and with its decoy,
+which must not. The guest of every capture must be the one that its producer
+record names. The controls on damaged copies are not kept. Their rows have
+to name the refusal that belongs to each. The control for a gap that one
+virtual CPU cannot model stays a gap and qualifies nothing.
+
+A set is written beside the others, synced, read back and only then renamed
+into place, and read back there. An older set is retired after that, so that
+an interruption at any point leaves a set that can be used. At most two sets
+of at most 1 GiB each are kept, for seven days as their manifests say. After
+that a set can still be read, and the reader calls it expired. If no set can
+be published, the run is not eligible and its scratch directory stays.
+
+The reader prints a report without rows of the run and without paths: run,
+tree, producers, passed and expected cases by guest and embedding, the first
+divergence and the command that reads the set again. A list with more than
+twenty entries is cut and has its length beside it.
 
 ### LAB.02 translation changes and delayed interrupts
 
