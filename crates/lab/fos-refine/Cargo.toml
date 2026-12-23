@@ -14,6 +14,9 @@ fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region" }
 fos-reference = { path = "../fos-reference" }
 fos-lab = { path = "../fos-lab" }
 
+[dev-dependencies]
+fos-frame-api = { path = "../../frame/fos-frame-api" }
+
 [lints.rust]
 unsafe_code = "forbid"
 

@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "fos-frame-api"
+version = "0.1.0"
+
+[[package]]
 name = "fos-frame-sync"
 version = "0.1.0"
 
@@ -46,6 +50,7 @@ version = "0.1.0"
 name = "fos-refine"
 version = "0.1.0"
 dependencies = [
+ "fos-frame-api",
  "fos-frame-sync",
  "fos-lab",
  "fos-nucleus-object",

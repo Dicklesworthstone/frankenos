@@ -19,6 +19,495 @@ const TEST_SEEDS: u64 = 4;
 const TEST_SEEDS: u64 = OBJECTS_V1_SEEDS;
 
 #[test]
+fn fos_3ujm_translation_and_fault_receipts_are_bound_to_actual_state() {
+    use fos_frame_api::unwind::component::{
+        Crossing, Cut, Fault, Layout, Registers, Tables, Transfer,
+    };
+
+    let mut tables = Tables::EMPTY;
+    let layout = Layout {
+        text: 0x10_0000,
+        bank: 0x1f_f000,
+        other_bank: 0x30_0000,
+        landing: 0x40_0000,
+        transition: 0x50_0000,
+        private: 0x60_0000,
+        descriptors: None,
+    };
+    for descriptors in [None, Some([0x70_0000, 0x71_0000])] {
+        let view = Layout {
+            descriptors,
+            ..layout
+        };
+        let leaves = std::cell::RefCell::new(Vec::new());
+        let root = tables
+            .install(view, |address, write, exec| {
+                leaves.borrow_mut().push((address, write, exec));
+                Some(address | 3)
+            })
+            .unwrap();
+        let mut expected = vec![
+            (0x10_0000, false, true),
+            (0x20_0000, true, false),
+            (0x20_1000, true, false),
+            (0x20_3000, true, false),
+            (0x40_0000, true, false),
+            (0x50_0000, true, false),
+        ];
+        if descriptors.is_some() {
+            expected.extend([(0x70_0000, false, false), (0x71_0000, false, false)]);
+        }
+        assert_eq!(*leaves.borrow(), expected);
+        for wrong in [
+            Layout {
+                private: view.text,
+                ..view
+            },
+            Layout {
+                landing: view.bank,
+                ..view
+            },
+            Layout {
+                transition: view.other_bank + 4096,
+                ..view
+            },
+            Layout {
+                transition: view.landing,
+                ..view
+            },
+            Layout {
+                bank: u64::MAX,
+                ..view
+            },
+        ] {
+            assert_eq!(
+                tables.install(wrong, |a, _, _| Some(a | 3)),
+                Err(Fault::Mapping)
+            );
+        }
+        assert_eq!(
+            tables.install(view, |_, _, _| Some(view.private | 3)),
+            Err(Fault::Mapping)
+        );
+        let mut seen = Registers::new(
+            view,
+            root,
+            Transfer::Enter {
+                cut: Cut::Guard,
+                word: 3,
+            },
+        );
+        seen.core_sp = 0x98_0000;
+        seen.active_root = root;
+        seen.active_sp = 0x1f_fff0;
+        seen.fault_sp = 0x40_0fd0;
+        seen.fault_address = 0x1f_fff0;
+        seen.outcome = 3;
+        let decode =
+            |r: &Registers, phase, cut| r.decode(view, 0x80_0000, 0x97_c000..0x98_1000, phase, cut);
+        assert_eq!(
+            decode(&seen, 2, Some(Cut::Guard)),
+            Ok(Crossing::Stopped(Cut::Guard))
+        );
+        assert_eq!(decode(&seen, 1, Some(Cut::Guard)), Err(Fault::Context));
+        assert_eq!(decode(&seen, 2, None), Err(Fault::Exception));
+        assert_eq!(decode(&seen, 2, Some(Cut::Private)), Err(Fault::Exception));
+        seen.active_root = 0x80_0000;
+        assert_eq!(decode(&seen, 2, Some(Cut::Guard)), Err(Fault::Context));
+        seen.active_root = root;
+        seen.active_sp = 0x20_1ff0;
+        assert_eq!(decode(&seen, 2, Some(Cut::Guard)), Err(Fault::Context));
+        seen.active_sp = 0x1f_fff0;
+        seen.fault_sp = seen.active_sp;
+        assert_eq!(decode(&seen, 2, Some(Cut::Guard)), Err(Fault::Exception));
+    }
+}
+
+#[test]
+fn fos_3ujm_restricted_crossings_refuse_wrong_returns() {
+    use fos_frame_api::unwind::component::{
+        Boundary, Crossing, Cut, Fault, Machine, Observation, Transfer, exercise,
+    };
+    use fos_frame_api::unwind::{ComponentError, StackHandle};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Seed {
+        None,
+        LostStack,
+        SentSecret,
+        InheritedArena,
+        ResumedGuard,
+        WrongPhase,
+        ScrubFailed,
+        WrongCallback,
+        LostCoreStop,
+    }
+
+    // Model translation by separate storage per active instance. The suspended
+    // caller is still live while the nested callee probes its old translation.
+    struct Lab {
+        seed: Seed,
+        stacks: [Option<u64>; 2],
+        arenas: [Option<u64>; 2],
+    }
+    impl Machine for Lab {
+        fn prepare(&mut self, stack: StackHandle) -> Result<Boundary, Fault> {
+            assert_eq!(self.stacks[stack.slot()], None);
+            assert_eq!(self.arenas[stack.slot()], None);
+            Ok(Boundary {
+                core_root: 0x1_0000_3000,
+                continuation: 0x1800 + stack.slot() as u64 * 4,
+                core_margin: 8192,
+                component_margin: 8192,
+            })
+        }
+
+        fn cross(&mut self, stack: StackHandle, transfer: Transfer) -> Result<Crossing, Fault> {
+            let slot = stack.slot();
+            Ok(match transfer {
+                Transfer::Enter { cut, word } => {
+                    self.stacks[slot] = Some(word);
+                    let rotated = word.rotate_left(7);
+                    self.arenas[slot] = Some(rotated);
+                    match cut {
+                        Cut::Entry if self.seed == Seed::WrongPhase => Crossing::Stopped(Cut::Body),
+                        Cut::Private if self.seed == Seed::SentSecret => Crossing::Callback(33),
+                        Cut::Guard if self.seed == Seed::ResumedGuard => Crossing::Complete(word),
+                        Cut::Foreign => {
+                            assert_eq!(slot, 1);
+                            let suspended = self.arenas[0].unwrap();
+                            if self.seed == Seed::InheritedArena {
+                                Crossing::Callback(suspended)
+                            } else {
+                                Crossing::Stopped(Cut::Foreign)
+                            }
+                        }
+                        Cut::Clean | Cut::Core | Cut::Return => Crossing::Callback(
+                            rotated ^ u64::from(self.seed == Seed::WrongCallback),
+                        ),
+                        other => Crossing::Stopped(other),
+                    }
+                }
+                Transfer::InterruptCore if self.seed == Seed::LostCoreStop => Crossing::Complete(0),
+                Transfer::InterruptCore => Crossing::Stopped(Cut::Core),
+                Transfer::Resume {
+                    interrupt: true, ..
+                } => Crossing::Stopped(Cut::Return),
+                Transfer::Resume { reply, .. } => {
+                    let saved =
+                        self.stacks[slot].unwrap() ^ u64::from(self.seed == Seed::LostStack);
+                    Crossing::Complete(saved.wrapping_add(reply) ^ self.arenas[slot].unwrap())
+                }
+            })
+        }
+
+        fn scrub(&mut self, stack: StackHandle) -> Result<(), ComponentError> {
+            if self.seed == Seed::ScrubFailed {
+                return Err(ComponentError::ScrubFailed);
+            }
+            self.stacks[stack.slot()] = None;
+            self.arenas[stack.slot()] = None;
+            Ok(())
+        }
+    }
+
+    for (seed, first_bad) in [
+        (Seed::None, None),
+        (Seed::LostStack, Some(0)),
+        (Seed::WrongPhase, Some(1)),
+        (Seed::LostCoreStop, Some(4)),
+        (Seed::ResumedGuard, Some(6)),
+        (Seed::SentSecret, Some(7)),
+        (Seed::InheritedArena, Some(8)),
+        (Seed::ScrubFailed, Some(0)),
+        (Seed::WrongCallback, Some(0)),
+    ] {
+        fos_lab::cpu::run(1, &[0], |_| {
+            let mut backend = Lab {
+                seed,
+                stacks: [None; 2],
+                arenas: [None; 2],
+            };
+            let mut observations = Vec::<Observation>::new();
+            let result = exercise(&mut backend, "lab-3ujm", |sample| observations.push(sample));
+            assert_eq!(
+                result.as_ref().err().map(|err| err.step),
+                first_bad,
+                "{seed:?}"
+            );
+            assert_eq!(observations.len(), first_bad.unwrap_or(9));
+            if seed == Seed::None {
+                assert_eq!(backend.stacks, [None; 2]);
+                assert_eq!(backend.arenas, [None; 2]);
+                assert_eq!(observations.iter().filter(|s| s.deferred).count(), 1);
+                assert_eq!(observations.iter().map(|s| s.resumes).sum::<u32>(), 2);
+                assert_eq!(observations.iter().map(|s| s.releases).sum::<u32>(), 20);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn fos_3ujm_component_retirement_across_two_lab_cpus() {
+    use fos_frame_api::unwind::{
+        ComponentError, ComponentPivot, ComponentStackPool, InstanceKey, InterruptDisposition,
+        TransitionPhase,
+    };
+    use fos_lab::cpu::{Interrupt, run};
+    use fos_nucleus_region::containment::{ComponentFaultKind, ContainmentRuntime, InstanceState};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Event {
+        Stop { deferred: bool, resumed: bool },
+        Continuation(u64, u64),
+        Waiting { references: u32, holds: usize },
+        Released(Vec<u64>),
+        Reuse { scrubbed: bool, generation: u64 },
+    }
+
+    // Derive the witness independently from the input, the registered Nucleus
+    // continuation and the acquisition receipts. A count cannot detect A,A for A,B.
+    fn difference(expected: &[Event], observed: &[Event]) -> Option<usize> {
+        (0..expected.len().max(observed.len())).find(|&i| expected.get(i) != observed.get(i))
+    }
+
+    for page_size in [4096, 16384] {
+        for phase in [
+            TransitionPhase::EnteringComponent,
+            TransitionPhase::InComponent,
+            TransitionPhase::PivotingToCore,
+            TransitionPhase::InCoreCall,
+            TransitionPhase::ReturningToComponent,
+        ] {
+            let mut budget = fos_frame_sync::AllocBudget::unlimited();
+            let mut runtime = ContainmentRuntime::with_page_size(32, page_size);
+            let victim = runtime
+                .create_instance(1, 1, 0x100000, 3, 100, &mut budget)
+                .unwrap();
+            let peer = runtime
+                .create_instance(2, 2, 0x200000, 5, 100, &mut budget)
+                .unwrap();
+            let peer_state = runtime.instance(peer).unwrap();
+            let continuation = 0xabcd_0010_u64;
+            let root = 0x1_0000_8000_u64;
+            runtime
+                .register_thread(10, victim, continuation, &mut budget)
+                .unwrap();
+            runtime
+                .register_thread(11, victim, 0xabcd_0020, &mut budget)
+                .unwrap();
+            let completed = runtime
+                .acquire_hold(victim, 71, 1, true, &mut budget)
+                .unwrap();
+            let partial = runtime
+                .acquire_hold(victim, 93, 2, false, &mut budget)
+                .unwrap();
+            let owner = InstanceKey {
+                id: u32::try_from(victim.0).unwrap(),
+                generation: 1,
+            };
+            let next = InstanceKey {
+                generation: 2,
+                ..owner
+            };
+            let mut pool = ComponentStackPool::new();
+            let stack = pool.acquire(owner).unwrap();
+            pool.record_hold(owner, completed).unwrap();
+            pool.record_hold(owner, partial).unwrap();
+            let shared = Mutex::new(pool);
+            let history = Mutex::new(Vec::new());
+            let turns = run(2, &[1, 0, 1, 0], |cpu| {
+                if cpu.id() == 1 {
+                    let pin = shared.lock().unwrap().add_ref(stack).unwrap();
+                    cpu.yield_now()?;
+                    let mut pool = shared.lock().unwrap();
+                    assert_eq!(
+                        pool.verify_resumable(stack),
+                        Err(ComponentError::RetiredStackCannotReturn)
+                    );
+                    pool.release_ref(pin).unwrap();
+                    return Ok(());
+                }
+
+                let mut pivot = ComponentPivot::new();
+                let mut bytes = vec![0xa5; page_size as usize];
+                let mut events = Vec::new();
+                {
+                    let mut pool = shared.lock().unwrap();
+                    pivot
+                        .begin_enter_component(
+                            &mut pool,
+                            owner,
+                            stack,
+                            continuation,
+                            root,
+                            0,
+                            false,
+                            8192,
+                        )
+                        .unwrap();
+                    while pivot.phase() != phase {
+                        match pivot.phase() {
+                            TransitionPhase::EnteringComponent => {
+                                pivot.finish_enter_component(&pool).unwrap();
+                            }
+                            TransitionPhase::InComponent => {
+                                pivot.begin_pivot_to_core(&pool, 8192).unwrap();
+                            }
+                            TransitionPhase::PivotingToCore => {
+                                pivot.enter_core_body(&pool).unwrap()
+                            }
+                            TransitionPhase::InCoreCall => {
+                                assert_eq!(pivot.finish_core_call(&mut pool), Ok(None));
+                            }
+                            unexpected => panic!("missed {phase:?} at {unexpected:?}"),
+                        }
+                    }
+                    cpu.mask(true);
+                    let mut outcome = None;
+                    let delivered = cpu.inject(Interrupt::Nmi, |handler| {
+                        assert_eq!(handler.active_interrupt(), Some(Interrupt::Nmi));
+                        outcome = Some(pivot.inject_interrupt_or_fault(&mut pool).unwrap());
+                        Ok(())
+                    })?;
+                    assert!(delivered);
+                    let (deferred, report) = match outcome.unwrap() {
+                        InterruptDisposition::AbandonedImmediately(report) => (false, report),
+                        InterruptDisposition::DeferredAcrossProtectedCoreCall => {
+                            assert_eq!(pivot.core_depth(), 1);
+                            assert_eq!(pool.live_holds(owner), 2);
+                            (true, pivot.finish_core_call(&mut pool).unwrap().unwrap())
+                        }
+                    };
+                    events.push(Event::Stop {
+                        deferred,
+                        resumed: pivot.resume_component(&pool).is_ok(),
+                    });
+                    events.push(Event::Continuation(
+                        report.core_continuation,
+                        report.saved_root,
+                    ));
+                    assert_eq!(report.owner, owner);
+                    assert_eq!(report.retired_stack, stack);
+                    assert_eq!(pivot.depth(), 0);
+                    assert_eq!(pivot.phase(), TransitionPhase::CoreIdle);
+                    let Err(ComponentError::StackStillReferenced { ref_count }) =
+                        pool.drain_retired_holds(owner, |_| panic!("release before rendezvous"))
+                    else {
+                        panic!("lost sibling pin at {phase:?}");
+                    };
+                    assert_eq!(
+                        pool.reclaim(stack, |_| panic!("scrubbed while sibling was running")),
+                        Err(ComponentError::StackStillReferenced { ref_count: 2 })
+                    );
+                    events.push(Event::Waiting {
+                        references: ref_count,
+                        holds: pool.live_holds(owner),
+                    });
+                    assert_eq!(pool.acquire(next), Err(ComponentError::InstanceStillActive));
+                }
+                cpu.yield_now()?;
+                let mut pool = shared.lock().unwrap();
+                let mut released = Vec::new();
+                pool.drain_retired_holds(owner, |id| released.push(id))
+                    .unwrap();
+                assert_eq!(
+                    pool.drain_retired_holds(owner, |id| released.push(id)),
+                    Ok(0)
+                );
+                events.push(Event::Released(released));
+                pool.reclaim(stack, |handle| {
+                    assert_eq!(handle, stack);
+                    bytes.fill(0);
+                    Ok(())
+                })
+                .unwrap();
+                let reused = pool.try_reuse_slot(stack.slot(), next).unwrap();
+                events.push(Event::Reuse {
+                    scrubbed: bytes.iter().all(|&b| b == 0),
+                    generation: reused.generation(),
+                });
+                assert!(pool.verify_resumable(stack).is_err());
+                pool.verify_resumable(reused).unwrap();
+                *history.lock().unwrap() = events;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                turns.iter().map(|t| t.cpu).collect::<Vec<_>>(),
+                [1, 0, 1, 0]
+            );
+
+            runtime
+                .inject_component_fault(victim, 10, ComponentFaultKind::WatchdogExpiry, &mut budget)
+                .unwrap();
+            runtime.verify_invariants().unwrap();
+            assert_eq!(
+                runtime.instance(victim).unwrap().state,
+                InstanceState::Retired
+            );
+            assert!(runtime.thread(11).unwrap().stopped_at_rendezvous);
+            assert_eq!(runtime.current_free_frames(), 32 - 5);
+            assert_eq!(runtime.instance(peer).unwrap(), peer_state);
+            let expected = [
+                Event::Stop {
+                    deferred: phase == TransitionPhase::InCoreCall,
+                    resumed: false,
+                },
+                Event::Continuation(runtime.thread(10).unwrap().protected_continuation_pc, root),
+                Event::Waiting {
+                    references: 2,
+                    holds: 2,
+                },
+                Event::Released(vec![completed, partial]),
+                Event::Reuse {
+                    scrubbed: true,
+                    generation: 2,
+                },
+            ];
+            let observed = history.into_inner().unwrap();
+            assert_eq!(
+                difference(&expected, &observed),
+                None,
+                "page={page_size} phase={phase:?} expected={expected:?} observed={observed:?}"
+            );
+            for (step, wrong) in [
+                (
+                    0,
+                    Event::Stop {
+                        deferred: false,
+                        resumed: true,
+                    },
+                ),
+                (1, Event::Continuation(continuation + 4, root)),
+                (
+                    2,
+                    Event::Reuse {
+                        scrubbed: true,
+                        generation: 2,
+                    },
+                ),
+                (3, Event::Released(vec![completed, completed])),
+                (
+                    4,
+                    Event::Reuse {
+                        scrubbed: false,
+                        generation: 2,
+                    },
+                ),
+            ] {
+                let mut mutant = observed.clone();
+                mutant[step] = wrong;
+                assert_eq!(difference(&expected, &mutant), Some(step));
+            }
+        }
+    }
+}
+
+#[test]
 fn nuc01_nuc02_hand_worked_two_granule_and_seeded_faults_agree_with_reference_and_lab04() {
     run_hand_worked_and_seeded_faults().unwrap();
 

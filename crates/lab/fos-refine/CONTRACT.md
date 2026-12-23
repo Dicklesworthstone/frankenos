@@ -9,7 +9,7 @@ Differential refinement harness comparing the real Nucleus `fos-nucleus-object` 
 - **Layer:** lab
 - **Principal:** Caller-owned verification harness (invoked by developers, `cargo test`, and `scripts/test_lab11_e2e.py`; no daemon or service principal).
 - **Provided Interfaces:** Differential step runner, cross-model state comparator, and CLI driver (`src/lib.rs`, `src/main.rs`).
-- **Consumed Interfaces:** `fos-frame-sync`, `fos-lab`, `fos-nucleus-object`, `fos-nucleus-region`, `fos-reference`.
+- **Consumed Interfaces:** `fos-frame-sync`, `fos-lab`, `fos-nucleus-object`, `fos-nucleus-region`, `fos-reference`. The FRM.16 integration test also drives `fos-frame-api::unwind` with the lab CPU scheduler and checks the retired stack and hold identities against the Nucleus instance and an independent schedule for `FOS-INV-48`. This test cannot establish physical isolation.
 - **Grants:** none (caller-supplied — pure in-memory differential checks over caller-supplied seeds and traces; zero network or ambient filesystem writes).
 - **Effects:** R0 (deterministic differential comparison and oracle verification; stdout/stderr diagnostic emission only).
 - **Payer:** Host operator CPU and memory budget.
