@@ -324,7 +324,10 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   in between. `poll` and `epoll_wait` listen for what a program asks to read.
   A refused handshake is `ECONNREFUSED`. A write after a reset is `EPIPE`, and
   a read after one `ECONNRESET`. A peer that is silent for about a minute is
-  `ETIMEDOUT`.
+  `ETIMEDOUT` to a `connect` or a `write`, and no other process runs until then.
+  A read waits as long as its peer is silent. It listens for one quiet step at a
+  time, and other processes run and signals arrive between two of them. One that
+  may not wait (`O_NONBLOCK`, `MSG_DONTWAIT`) is `EAGAIN` after the first.
   `connect` first asks the Warden about the address, and every `write` whether
   what the program has read by then may leave it. From the moment that it has
   read something secret, each `write` is `EACCES` with a record, and nothing at

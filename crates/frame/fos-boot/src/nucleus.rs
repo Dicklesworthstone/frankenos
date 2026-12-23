@@ -8162,7 +8162,7 @@ pub const LOADED_NAME: &str = "init";
 /// and capability-scoped console/network/storage/slot service exercises alongside
 /// yields and exit).
 pub const LOADED_CALL_COUNT: u64 = 512;
-/// Quiet steps a Linux program's call waits for its peer: about a minute.
+/// Quiet steps a Linux program's `connect` or `write` waits for its peer: about a minute.
 const STREAM_PATIENCE: u32 = 1_200;
 /// Quiet steps a closing socket waits for its peer to hear of it.
 const CLOSE_PATIENCE: u32 = 60;
@@ -15919,10 +15919,13 @@ fn linux_read_fd<I: LoadedIo>(
                 let Some(svc) = services.as_deref_mut() else {
                     return Ok(-LINUX_EIO);
                 };
-                let call = (StreamCall::Receive, STREAM_PATIENCE);
-                let heard = linux_stream_step(warden, svc, stream, call, budget);
-                if let Err(error) = heard {
-                    return Ok(linux_stream_errno(error));
+                // The program waits between two of these steps, not in one, so that the others
+                // run and a signal ends it: `linux_file_wait`.
+                let call = (StreamCall::Receive, 1);
+                match linux_stream_step(warden, svc, stream, call, budget) {
+                    Ok(_) => {}
+                    Err(StreamError::TimedOut) => return Ok(-LINUX_EAGAIN),
+                    Err(error) => return Ok(linux_stream_errno(error)),
                 }
             }
             let take = want.min(stream.ready().len());
@@ -20669,6 +20672,7 @@ fn linux_file_wait(
         Some(
             LinuxFd::PipeRead(_)
                 | LinuxFd::UnixSocket { .. }
+                | LinuxFd::TcpSocket { .. }
                 | LinuxFd::EventFd { .. }
                 | LinuxFd::TimerFd { .. }
         )
@@ -33203,6 +33207,151 @@ mod tests {
                 ]
             );
             assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [term as u8, 0, 0, 0]);
+
+            // A read on a connection whose far end is silent waits like any other
+            // (`fos-8nj0d`): the parent runs, and its signal ends the child.
+            let mut far = std::vec![2, 0, 0x1B, 0x59];
+            far.extend_from_slice(&LAB_GATEWAY);
+            far.extend_from_slice(&[0; 8]);
+            let p_far = put_str(&mut p_elf, 0x6D8, &far);
+            let far_policy = b"FOS_WARDEN_NET_SINKS=10.0.2.2:7001\n";
+            let connects = [
+                sys(
+                    41,
+                    [u64::from(LINUX_AF_INET), LINUX_SOCK_STREAM, 0, 0, 0, 0],
+                ),
+                sys(42, [3, p_far, 16, 0, 0, 0]),
+            ];
+            let hears = sys(0, [3, b_in, 8, 0, 0, 0]);
+            let ended = [
+                Seen::Start,
+                Seen::Linux(3),
+                Seen::Linux(0),
+                Seen::Fork(0, 0),
+                Seen::Linux(5),
+                Seen::Swap(0),
+                Seen::Linux(0),
+                Seen::Swap(0),
+                Seen::Linux(0),
+            ];
+            let mut io = SimLoadedIo::new(far_policy);
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &[
+                    connects[0],
+                    connects[1],
+                    sys(57, [0; 6]),
+                    sys(35, [t_30, 0, 0, 0, 0, 0]),
+                    hears, // child
+                    kill(5, SIGKILL),
+                    sys(61, [5, b_st, 0, 0, 0, 0]),
+                    exit(60, 0),
+                ],
+                false,
+                Some(&mut io),
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            assert_eq!(seen[..ended.len()], ended);
+            assert_eq!(
+                seen[ended.len()..],
+                [
+                    Seen::Linux(0),
+                    Seen::Swap(0),
+                    Seen::Reap,
+                    Seen::Swap(0),
+                    Seen::Linux(5),
+                    Seen::Retire,
+                ]
+            );
+            assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [SIGKILL as u8, 0, 0, 0]);
+            assert_eq!(io.peers.len(), 1);
+
+            // What the far end says later ends the wait too, whichever call it is.
+            // The program never hears that there was nothing yet.
+            let parts = put_str(&mut p_elf, 0x6E8, &{
+                let mut wire = b_in.to_le_bytes().to_vec();
+                wire.extend_from_slice(&8u64.to_le_bytes());
+                wire
+            });
+            let waits = [
+                hears,
+                sys(19, [3, parts, 1, 0, 0, 0]),
+                sys(45, [3, b_in, 8, 0, 0, 0]),
+            ];
+            for wait in waits {
+                let mut io = SimLoadedIo::new(far_policy);
+                let (res, seen, _) = boot_linux(
+                    &p_elf,
+                    TargetIsa::X86_64,
+                    &[
+                        connects[0],
+                        connects[1],
+                        sys(57, [0; 6]),
+                        sys(35, [t_30, 0, 0, 0, 0, 0]),
+                        wait, // child
+                        sys(1, [3, p_msg, 3, 0, 0, 0]),
+                        sys(61, [5, b_st, 0, 0, 0, 0]),
+                        exit(60, 9), // child
+                        exit(60, 0),
+                    ],
+                    false,
+                    Some(&mut io),
+                    Some(&mut p_ram),
+                );
+                assert_eq!(res, Ok(()));
+                assert_eq!(seen[..ended.len()], ended);
+                assert_eq!(
+                    seen[ended.len()..],
+                    [
+                        Seen::Linux(3),
+                        Seen::Swap(0),
+                        Seen::Linux(7),
+                        Seen::Reap,
+                        Seen::Swap(0),
+                        Seen::Linux(5),
+                        Seen::Retire,
+                    ]
+                );
+                assert_eq!(p_ram[at(b_st)..at(b_st) + 4], [0, 9, 0, 0]);
+                assert_eq!(io.peers[0].ep.delivered_bytes(), b"hel");
+            }
+
+            // An alarm ends it with `EINTR`. A call that may not wait says so after
+            // one step, and a later one hears the answer all the same.
+            let mut io = SimLoadedIo::new(far_policy);
+            let setfl = |flags: u64| sys(72, [3, LINUX_F_SETFL, flags, 0, 0, 0]);
+            let mut script = std::vec![
+                connects[0],
+                connects[1],
+                action(SIGALRM, a_plain),
+                one(37, 1),
+                hears,
+                back,
+                sys(45, [3, b_in, 8, LINUX_MSG_DONTWAIT, 0, 0]),
+                setfl(LINUX_O_NONBLOCK),
+            ];
+            script.extend(waits);
+            script.extend([setfl(0), sys(1, [3, p_msg, 3, 0, 0, 0]), hears, exit(60, 0)]);
+            let (res, seen, _) = boot_linux(
+                &p_elf,
+                TargetIsa::X86_64,
+                &script,
+                false,
+                Some(&mut io),
+                Some(&mut p_ram),
+            );
+            assert_eq!(res, Ok(()));
+            let mut want = std::vec![Seen::Start];
+            want.extend([3, 0, 0, 0].map(Seen::Linux));
+            want.extend([Seen::Handles(SIGALRM), failed(EINTR), errno(LINUX_EAGAIN)]);
+            want.push(Seen::Linux(0));
+            want.extend([errno(LINUX_EAGAIN); 3]);
+            want.extend([0, 3, 7].map(Seen::Linux));
+            want.push(Seen::Retire);
+            assert_eq!(seen, want);
+            assert_eq!(&p_ram[at(b_in)..at(b_in) + 7], b"ACK:hel");
 
             // `fos-uspjr`: aarch64 handlers without `SA_RESTORER` return through
             // the kernel's `ReadExecute` trampoline page, which the program cannot
