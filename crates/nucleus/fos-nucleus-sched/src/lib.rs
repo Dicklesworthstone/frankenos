@@ -42,6 +42,10 @@ pub const BALANCE_INTERVAL_NS: u64 = 10_000_000;
 /// group had no turn (`docs/spec/sched.md`, "No group waits for ever").
 pub const GROUP_WAIT_NS: u64 = 64 * BALANCE_INTERVAL_NS;
 
+/// After this long without a turn of its group, a thread that may move goes to a CPU where the
+/// group gets its share (§8.3).
+pub const SEND_AFTER_NS: u64 = 4 * BALANCE_INTERVAL_NS;
+
 /// Turns that the clocks give in a row, on one CPU and level, before an overdue group gets one.
 pub const CLOCK_TURN_LIMIT: u32 = 16;
 
@@ -1165,18 +1169,9 @@ fn pick_lane<'a>(
         Some((tid, seq)) if tid == t.id => seq,
         _ => t.lane.enqueue_seq(),
     };
-    if one_slot
-        && let Some(holder) = eligible
-            .clone()
-            .filter(|t| t.is_boosted())
-            .min_by_key(|t| sequence(t))
-    {
-        return Some(QueueChoice {
-            tid: holder.id,
-            start_sweep: false,
-            overdue: false,
-        });
-    }
+    // Others wait for the locks of boosted threads, so these go first. Among them the lanes count.
+    let holders = one_slot && eligible.clone().any(ThreadRecord::is_boosted);
+    let eligible = eligible.filter(move |t| !holders || t.is_boosted());
 
     // Timed precedes Ready. Both can break a long cancellation streak.
     let ordinary = eligible

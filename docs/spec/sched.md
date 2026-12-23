@@ -50,6 +50,8 @@ Fixed constants for G1:
 * `BALANCE_INTERVAL_NS = 10_000_000` (10 ms group-weight rebalancing interval).
 * `GROUP_WAIT_NS = 64 * BALANCE_INTERVAL_NS` (640 ms) and `CLOCK_TURN_LIMIT = 16`: when a
   group is overdue on a CPU, and how many turns the clocks give before it gets one.
+* `SEND_AFTER_NS = 4 * BALANCE_INTERVAL_NS` (40 ms): how long a group has no turn on a
+  CPU before one of its threads goes to a CPU where it has.
 * Finalizer floor `1/10` (10%) of per-CPU service under saturation and contention
   ceiling `C_max = 6/10` (60%, leaving `R_crit >= 4/10` for critical system
   services such as `witnessd`, `blockd`, and `netd`).
@@ -85,12 +87,15 @@ changes the thread's state. No path takes a lock while it holds another.
 | admit | cell, then own queue | woken | ready |
 | switch | own queue | ready, running | running, ready |
 | steal | the other queue, then cell | ready there | running here |
+| send | own queue, then cell | ready here | woken, with a ticket in the inbox of the other CPU |
 | block, throttle, exit | cell | running | in the cell |
 
 A thief removes the record, releases that queue and only then writes the new
 place into the cell. Requests that arrive in between go to the old CPU, which
 finds that the thread has left and drops the ticket. They are not lost: the thief
-takes all requests out of the cell in the step that writes the place.
+takes all requests out of the cell in the step that writes the place. A CPU that
+sends a thread away does the same. If the inbox of the other CPU is full, the
+thread goes back to its old place in the queue.
 
 **Requests.** Boost, cancellation and refill of a thread that is ready or running
 wait in its cell. One ticket in the inbox of its CPU announces them, however many
@@ -194,7 +199,8 @@ verified independently for linearizability over the cross-CPU monotonic clock.
      count. Thefts out of a queue have a count of their own, see step 6.
      Inside a one-slot group, a PI-boosted lock holder outranks non-boosted
      cancel threads so the holder clears its lock while the frozen cancel cohort
-     still drains (`fos-2pri`, `fos-dej1`).
+     still drains (`fos-2pri`, `fos-dej1`). Several such holders keep the order
+     of the lanes among themselves.
   6. If the local CPU has no eligible work, steal via try-lock in topology order
      (cache sibling, home NUMA node, imbalanced remote node), taking `Cancel`,
      then `Timed`, then at most half the cold end of `Ready`, never stealing
@@ -262,9 +268,31 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   The price: these turns do not follow the weights. They are at most one in 17 of a
   CPU and level, however many groups wait, and one slice per `GROUP_WAIT_NS` for each
   group.
-  This is a floor and no balance. The plan also wants the pass to move threads of
-  over-served groups towards CPUs where they are under-served. That does not exist
-  yet, so a thread that is not pinned can wait for `GROUP_WAIT_NS` too.
+  This is a floor for threads that have to stay where they are. In `SchedCore` a
+  thread that may move does not need it, as the next point says.
+* **Threads move between busy CPUs (§8.3, `fos-htx4`).** Only an idle CPU steals, so
+  on a machine without one the threads of a group would stay where they woke. That
+  costs a group its share in two ways, and a busy CPU mends both. Once in a
+  `BALANCE_INTERVAL_NS` it looks at one group, each in turn, and sends at most one
+  thread to another CPU:
+  - *Neglected.* The group had no turn here at the level that runs, for
+    `SEND_AFTER_NS` and for two rounds among the groups that are present, because it
+    gets its share elsewhere. The thread of it that has been ready for longest goes to
+    the CPU that lately served the group most for each of its threads there or on
+    their way, the new one counted. Service counts half as much with each pass. The CPU has to be better
+    than this one, so a thread does not go to and fro between two that give nothing.
+  - *Crowded.* The group has two or more threads here and more to come than the CPUs
+    where it has threads can give it: the last pass had to shorten its distance to
+    the group in front. The thread goes to the nearest CPU where the group has none and
+    none is on its way.
+    Its clock is far back, so it runs there soon.
+
+  The other CPU has to admit the group and run work of the same level or a lower
+  one. An idle CPU is left out, because it takes work itself. Pinned, direct-switch
+  and team threads stay, and so does a thread whose registers are still on this CPU.
+  A group whose slots are all taken is not crowded: more CPUs would not help it.
+  The rule is a threshold with a fixed interval and reads no measured time. Without
+  it the floor above remains. `Scheduler` does not have it: it runs on one CPU.
 * **Region timers (NUC.10, §§8.10 and 10.5).** At the deferred scheduler
   boundary each CPU owns a wheel and a port. Arm funds a binding for the
   timer's generation and region before publishing the handle. On a monotonic
@@ -392,6 +420,10 @@ verified independently for linearizability over the cross-CPU monotonic clock.
   `4 * cpus * (BALANCE_INTERVAL_NS + 2 * DEFAULT_TIMESLICE_NS)` nominal ns
   `[TARGET]`, apart from the turns of overdue groups. The lab checks this number; `PL-sched` decides whether it is good
   enough on hardware (`OQ-58`).
+  These sets are not given when threads may move. In `SchedCore` a group whose threads
+  may go to any CPU, and that has at least one for each, gets the share that it would
+  have with work on all of them, wherever its threads began: within a tenth
+  `[TARGET]`, over any window longer than a second that begins a second after they came.
 * `FOS-INV-07` (CPU budgets): every nominal ns that a CPU ran under a thread is
   counted once. A thread's runtime is the work of its intervals, an own budget
   is what is left plus what was charged, a group's service is the sum over its
@@ -463,6 +495,14 @@ QEMU multiprocessor stress remains due under `NUC.03` integration):
   weights up to 1 to 100 on one CPU each group gets its turns. A thread whose group has
   its share elsewhere still gets a turn in time, and twenty light groups that are all
   overdue take no more than one turn in 17 from a heavy one.
+  On four busy CPUs a group whose four threads all begin on one of them ends up with half
+  of the machine, and one with two threads with two CPUs. A thread that is neglected
+  moves within `SEND_AFTER_NS` and a few turns, unless a higher level runs there.
+* `fos-htx4` campaign `roam`: no CPU is ever idle, so no thread is stolen. The judge
+  checks that a thread which is sent may move, was neglected or crowded, finds room
+  and turns there, and does not go round without a turn. No thread that may move may
+  wait for `GROUP_WAIT_NS`, and the group must get the share that it can reach. A
+  thread that has to stay, given to the scheduler as one that may move, must be found.
 * `fos-8jmrg` campaign: seeded virtual CPUs run ticks, blocks, wakes, yields,
   exits, spawns, cancellations, boosts and refills against one scheduler, in
   phases of changing and of constant demand. Judge every step. Each of the four

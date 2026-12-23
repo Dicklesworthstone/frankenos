@@ -8,7 +8,8 @@
 //! Three seeded campaigns drive the same scheduler on `fos-lab` CPUs: [`churn`] mixes every
 //! operation, [`hold`] keeps threads busy on chosen CPUs in long phases, and [`flood`] sends
 //! cancellations against one ordinary thread. Each drives [`Scheduler`] or, one call after the
-//! other, [`SchedCore`]: both have to follow the same rules. A [`Plant`] gives the scheduler
+//! other, [`SchedCore`]: both have to follow the same rules. Only [`SchedCore`] sends threads
+//! from one busy CPU to another, and [`roam`] checks that. A [`Plant`] gives the scheduler
 //! something else than the judge was told.
 //!
 //! [`race`] lets several virtual CPUs into one [`SchedCore`] at the same time. An observer checks
@@ -31,8 +32,8 @@ use fos_nucleus_sched::shared::{At, CpuPort, CpuSet, SchedCore};
 use fos_nucleus_sched::{
     BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CANCEL_STREAK_LIMIT, CLOCK_TURN_LIMIT, CpuId,
     CpuTopology, DEFAULT_TIMESLICE_NS, DispatchAction, ExhaustionPolicy, GROUP_WAIT_NS, LaneKind,
-    NOMINAL_CAPACITY, SchedError, Scheduler, SchedulerOracle, ThreadRecord, ThreadSpec,
-    ThreadState, TickOutcome,
+    NOMINAL_CAPACITY, SEND_AFTER_NS, SchedError, Scheduler, SchedulerOracle, ThreadRecord,
+    ThreadSpec, ThreadState, TickOutcome,
 };
 
 use crate::frm04::LabYield;
@@ -53,7 +54,7 @@ pub enum Oracle {
     Share,
     /// `FOS-INV-07`: every ns is charged once.
     Conservation,
-    /// Wake placement (§8.5).
+    /// Wake placement (§8.5), and threads that go where their group runs (§8.3).
     Placement,
     /// One runnable instance, and the state that the history implies.
     State,
@@ -74,6 +75,8 @@ pub struct Tally {
     pub counts: BTreeMap<&'static str, u64>,
     /// The longest time with unchanged demand over which the share was judged.
     pub longest_window_ns: u64,
+    /// The longest time that a thread which may move was ready while its group had no turn there.
+    pub longest_neglect_ns: u64,
     /// The most dispatches of all CPUs that a ready thread waited in a race.
     pub longest_wait: u64,
     /// Folds every dispatch, so that a replay can be compared.
@@ -90,6 +93,7 @@ impl Tally {
             *self.counts.entry(class).or_insert(0) += n;
         }
         self.longest_window_ns = self.longest_window_ns.max(other.longest_window_ns);
+        self.longest_neglect_ns = self.longest_neglect_ns.max(other.longest_neglect_ns);
         self.longest_wait = self.longest_wait.max(other.longest_wait);
     }
 }
@@ -168,6 +172,8 @@ struct Seen {
     waited: u32,
     /// The most cancel-lane threads of its group and level in its queue meanwhile.
     crowd: u32,
+    /// How often it was sent to another CPU since it ran.
+    moves: usize,
     /// Requests that the CPU which has the thread does not know yet, and since when.
     asked: Vec<Change>,
     asked_at: u64,
@@ -254,6 +260,10 @@ pub struct Judge {
     streak: BTreeMap<(u64, u8, usize, bool), u32>,
     /// For each group, level and CPU, how long the group waits for a turn.
     waits: BTreeMap<(u64, u8, usize), Wait>,
+    /// When each CPU last worked for each group.
+    served: BTreeMap<(u64, usize), u64>,
+    /// Since when a group that can spread out is compared with its share, and that share.
+    reach: Option<(u64, Track)>,
     arrivals: u64,
     step: u64,
     window: Option<Window>,
@@ -275,6 +285,8 @@ impl Judge {
             threads: BTreeMap::new(),
             streak: BTreeMap::new(),
             waits: BTreeMap::new(),
+            served: BTreeMap::new(),
+            reach: None,
             arrivals: 0,
             step: 0,
             window: None,
@@ -423,6 +435,7 @@ impl Judge {
                 broke: false,
                 waited: 0,
                 crowd: 0,
+                moves: 0,
                 asked: Vec::new(),
                 asked_at: 0,
             },
@@ -652,6 +665,9 @@ impl Judge {
             if let Some(g) = self.groups.get_mut(&group) {
                 g.service += units;
             }
+            if units != 0 {
+                self.served.insert((group, cpu), now);
+            }
         }
         let got = (outcome.charged_ns, outcome.budget_event);
         if got != bill {
@@ -663,6 +679,58 @@ impl Judge {
         }
         self.turned(cpu, false, &outcome.action);
         self.weigh(cpu, now);
+    }
+
+    /// After its last dispatch `cpu` sent a thread that waited there to the CPU `to` (§8.3).
+    pub fn sent(&mut self, cpu: usize, id: u64, to: usize) {
+        let (t, now) = (&self.threads[&id], self.clock[cpu]);
+        let runs = |cpu| self.running(cpu).map(|id| self.level(id));
+        let turn = self.waits.get(&(t.group, t.level(), cpu));
+        let since = turn.map_or(0, |wait| wait.last_turn_ns).max(t.ready_ns);
+        let served = self.served.get(&(t.group, to));
+        let mates = |cpu| {
+            let here = [Place::Posted(cpu), Place::Queued(cpu), Place::Running(cpu)];
+            let mates = self.threads.values().filter(|m| m.group == t.group);
+            mates.filter(|m| here.contains(&m.place)).count()
+        };
+        let spreads = mates(cpu) > 1 && mates(to) == 0;
+        let neglected = now.saturating_sub(since) >= SEND_AFTER_NS
+            && served.is_some_and(|&at| now.saturating_sub(at) <= 32 * BALANCE_INTERVAL_NS);
+        let wrong = if t.place != Place::Queued(cpu) || t.pinned || t.left() == 0 {
+            Some("has to stay")
+        } else if to == cpu || runs(to).is_none_or(|level| level > t.level()) {
+            Some("gets no turn there")
+        } else if runs(cpu) != Some(t.level()) || !(spreads || neglected) {
+            Some("gains nothing there")
+        } else if self.posts[to] == self.inbox {
+            Some("has no room in that inbox")
+        } else if t.moves == self.cpus.len() {
+            Some("goes round and never runs")
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
+            let detail = format!(
+                "sent {id} to CPU {to} at {now}, but it {wrong}: last turn {since}, there {served:?}, \
+                 mates {} and {}, levels {:?} and {:?}: {t:?}",
+                mates(cpu),
+                mates(to),
+                runs(cpu),
+                runs(to)
+            );
+            return self.fault(Oracle::Placement, cpu, detail);
+        }
+        self.tally.hit(if spreads {
+            "thread sent where its group has none"
+        } else {
+            "thread sent where its group runs"
+        });
+        self.posts[to] += 1;
+        let arrival = self.arrive();
+        let t = self.seen(id);
+        t.arrival = arrival;
+        t.place = Place::Posted(to);
+        t.moves += 1;
     }
 
     /// Judge one dispatch decision on `cpu`, then follow it.
@@ -883,6 +951,12 @@ impl Judge {
             if t.level() == level {
                 let since = ready.entry(t.group).or_insert(t.ready_ns);
                 *since = t.ready_ns.min(*since);
+                let turn = self.waits.get(&(t.group, level, cpu));
+                let since = turn.map_or(0, |wait| wait.last_turn_ns).max(t.ready_ns);
+                if !t.pinned {
+                    let longest = &mut self.tally.longest_neglect_ns;
+                    *longest = now.saturating_sub(since).max(*longest);
+                }
             }
         }
         let crowd = ready.len() as u32;
@@ -988,6 +1062,7 @@ impl Judge {
         t.last = cpu;
         t.in_sweep = false;
         t.broke = broke;
+        t.moves = 0;
         t.forget_wait();
         if queue != cpu && !self.threads[&to].asked.is_empty() {
             self.tally.hit("request that a thief takes along");
@@ -1041,6 +1116,32 @@ impl Judge {
             }
         }
         if let Some(detail) = wide {
+            self.fault(Oracle::Share, cpu, detail);
+        }
+    }
+
+    /// The threads of `wide` may go to any CPU. From now on the group gets what it would have
+    /// with work on all of them, whatever CPUs they came from.
+    fn weigh_reach(&mut self, cpu: usize, now: u64, wide: u64) {
+        let Some((start, track)) = &self.reach else {
+            let mut sets: BTreeMap<u64, BTreeSet<usize>> = BTreeMap::new();
+            for t in self.threads.values() {
+                let own = sets.entry(t.group).or_default();
+                own.extend(if t.group == wide {
+                    0..self.cpus.len()
+                } else {
+                    t.last..t.last + 1
+                });
+            }
+            let track = max_min(&sets, &self.groups, &self.cpus).remove(&wide);
+            self.reach = track.map(|track| (now, track));
+            return;
+        };
+        let (elapsed, group) = (now - start, &self.groups[&wide]);
+        let served = u128::from(group.service - track.base);
+        let due = u128::from(elapsed) * track.gain / track.per;
+        if elapsed > 1_000 * MS && served.abs_diff(due) > due / 10 {
+            let detail = format!("group {wide} got {served} ns in {elapsed} ns, due {due} ns");
             self.fault(Oracle::Share, cpu, detail);
         }
     }
@@ -1179,6 +1280,8 @@ pub enum Plant {
     Stop,
     /// The threads of group 1 one level lower.
     Level,
+    /// Threads that have to stay as threads that may move.
+    Pin,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1474,6 +1577,14 @@ impl Engine {
         }
     }
 
+    /// The thread that the last dispatch of a CPU sent to another one.
+    fn sent(&mut self, cpu: usize) -> Option<(u64, usize)> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Shared(ports) => ports.ports[cpu].take_sent(),
+        }
+    }
+
     fn due(&self, cpu: usize) -> Option<u64> {
         match self {
             Self::Whole(sched) => sched.compute_next_deadline(cpu).ok().flatten(),
@@ -1536,6 +1647,7 @@ impl Bench {
             Plant::Lane if told.lane == LaneKind::Cancel => given.lane = LaneKind::Ready,
             Plant::Node => given.home_node ^= 1,
             Plant::Level if told.group == 1 => given.base_priority -= 1,
+            Plant::Pin => given.pinned = false,
             Plant::Grant => {
                 if let BudgetMode::Own { remaining_ns, .. } = &mut given.budget {
                     *remaining_ns += 1;
@@ -1567,6 +1679,7 @@ impl Bench {
             Ok(outcome) => self.judge.ticked(cpu, now, &outcome),
             Err(error) => self.refused(cpu, "tick", error),
         }
+        self.follow(cpu);
         if self.plant == Plant::Charge && now > 20 * MS && self.judge.running(cpu).is_some() {
             self.plant = Plant::None;
             if let Engine::Whole(sched) = &mut self.engine
@@ -1582,6 +1695,13 @@ impl Bench {
             Ok(action) => self.judge.turned(cpu, false, &action),
             Err(error) => self.refused(cpu, "dispatch", error),
         }
+        self.follow(cpu);
+    }
+
+    fn follow(&mut self, cpu: usize) {
+        if let Some((id, to)) = self.engine.sent(cpu) {
+            self.judge.sent(cpu, id, to);
+        }
     }
 
     fn yield_now(&mut self, cpu: usize) {
@@ -1595,6 +1715,7 @@ impl Bench {
             }
             Err(error) => self.refused(cpu, "yield", error),
         }
+        self.follow(cpu);
     }
 
     fn stop(&mut self, cpu: usize, gone: bool) {
@@ -1877,6 +1998,41 @@ pub fn hold(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result
         {
             bench.stop(cpu, false);
             bench.dispatch(cpu);
+        }
+    })
+}
+
+/// No CPU is ever idle, so no thread is stolen. Each CPU has a group of its own that stays there.
+/// The threads of one more group are spread out by the seed. One of them has to stay, and the
+/// others may move. Where a heavy group stays, the clocks give the spread one no turn, because it
+/// gets its share elsewhere. After one second it has to have the share that it can reach.
+pub fn roam(kind: Kind, seed: u64, plant: Plant, only: Option<Oracle>) -> Result<Outcome, String> {
+    let mut rng = DetRng::new(seed.wrapping_add(1).wrapping_mul(0x2545_f491_4f6c_dd1d));
+    let mut draw = |limit: u64| (rng.next_u64() >> 16) % limit;
+    let cpus = 2 + draw(3) as usize;
+    let topology: Vec<_> = (0..cpus)
+        .map(|c| CpuTopology::uniform(c, c / 2, c / 2))
+        .collect();
+    let wide = cpus as u64 + 1;
+    let groups: Vec<Group> = (1..=wide)
+        .map(|g| (g, [100, 300, 700][draw(3) as usize], None))
+        .collect();
+    let mut bench = Bench::new(kind, &topology, 8, &groups, (seed, plant), only);
+    for (cpu, group) in (0..cpus).zip(1..) {
+        bench.spawn(busy_thread(group, group, LaneKind::Ready, cpu));
+    }
+    // In every other seed all of them begin on one CPU.
+    let (first, spread) = (draw(cpus as u64), seed % 2 * cpus as u64);
+    for id in 0..wide + 1 {
+        let cpu = (first + draw(spread.max(1))) % cpus as u64;
+        let mut told = busy_thread(100 + id, wide, LaneKind::Ready, cpu as usize);
+        told.pinned = id == 0;
+        bench.spawn(told);
+    }
+    drive(bench, seed, 3_000 * MS, |bench, cpu, now| {
+        bench.tick(cpu, now);
+        if now >= 1_000 * MS {
+            bench.judge.weigh_reach(cpu, now, wide);
         }
     })
 }
@@ -2369,6 +2525,17 @@ impl Racer<'_> {
                 }
                 Err(error) => return self.blame(|| format!("dispatch: {error:?}")),
             };
+            if let Some((id, _)) = port.take_sent() {
+                let mut seen = self.race.account();
+                seen.tally.hit("thread sent where its group runs");
+                let now = seen.dispatches();
+                // The other CPU has to come round to it from now on.
+                if let Some(t) = seen.runners.get_mut(&id)
+                    && t.ready.is_some()
+                {
+                    t.ready = Some(now);
+                }
+            }
             let spent = match outcome.budget_event {
                 BudgetEvent::ThreadBudgetExhausted { thread }
                 | BudgetEvent::ThreadThrottled { thread, .. }

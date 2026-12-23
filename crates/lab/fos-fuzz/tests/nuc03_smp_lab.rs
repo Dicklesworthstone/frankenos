@@ -2,11 +2,12 @@
 //! the guest (`fos-gmu0o.3.2`) and the full per-CPU scheduler (`fos-8jmrg`).
 #![forbid(unsafe_code)]
 
-use fos_fuzz::nuc03::{Kind, Oracle, Outcome, Plant, Slip, Tally, churn, flood, hold, race};
+use fos_fuzz::nuc03::{Kind, Oracle, Outcome, Plant, Slip, Tally, churn, flood, hold, race, roam};
 use fos_fuzz::nuc03_smp::{
     DEFAULT_SMP_CPU_COUNTS, DEFAULT_SMP_LAB_SEEDS, run_nuc03_smp_fault_controls,
     run_nuc03_smp_lab_campaign,
 };
+use fos_nucleus_sched::GROUP_WAIT_NS;
 
 #[test]
 fn fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology() {
@@ -130,6 +131,20 @@ fn fos_8jmrg_lab_groups_keep_their_weighted_share() {
         let overdue = total.counts.get("turn of an overdue group");
         assert!(overdue.is_some(), "{kind:?}: no group was overdue");
     }
+
+    // Threads that may move do not need the turns of an overdue group. Others have them.
+    let total = sound("roam", 24, |seed| {
+        roam(Kind::Shared, seed, Plant::None, None)
+    });
+    for class in [
+        "thread sent where its group runs",
+        "thread sent where its group has none",
+        "turn of an overdue group",
+    ] {
+        let seen = total.counts.get(class).copied().unwrap_or(0);
+        assert_ne!(seen, 0, "no seed reached {class:?}");
+    }
+    assert!(total.longest_neglect_ns < GROUP_WAIT_NS, "{total:?}");
 }
 
 /// Each rule has to find, alone, the defect that was planted for it.
@@ -147,13 +162,17 @@ fn fos_8jmrg_lab_judge_catches_each_planted_defect() {
         (Oracle::Conservation, Plant::Charge, churn),
         (Oracle::Placement, Plant::Node, churn),
         (Oracle::State, Plant::Stop, churn),
+        (Oracle::Placement, Plant::Pin, roam),
     ];
     for (kind, (oracle, plant, campaign)) in KINDS
         .into_iter()
         .flat_map(|kind| planted.map(|control| (kind, control)))
     {
-        // Only `Scheduler` lets its caller charge a thread.
-        if (kind, plant) == (Kind::Shared, Plant::Charge) {
+        // Only `Scheduler` lets its caller charge a thread, and only `SchedCore` sends one.
+        if matches!(
+            (kind, plant),
+            (Kind::Shared, Plant::Charge) | (Kind::Whole, Plant::Pin)
+        ) {
             continue;
         }
         let run = |seed| campaign(kind, seed, plant, Some(oracle)).unwrap().first;

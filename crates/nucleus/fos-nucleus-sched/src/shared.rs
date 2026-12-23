@@ -5,8 +5,9 @@
 //! and takes one lock at a time for what other CPUs can reach. The rules are
 //! those of [`crate::Scheduler`], by the same functions.
 
+use core::cmp::Reverse;
 use core::mem;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 use fos_frame_sync::{AllocBudget, IrqMask, IrqSpinMutex, IrqSpinMutexGuard, MpscInbox, YieldHook};
 use fos_nucleus_collections::FallibleVec;
@@ -15,10 +16,11 @@ use crate::timer::TimerError;
 use crate::{
     Ahead, BALANCE_INTERVAL_NS, BudgetEvent, BudgetMode, CpuId, CpuLoad, CpuTopology,
     DEFAULT_TIMESLICE_NS, DispatchAction, Floor, GroupId, GroupTurn, LaneKind, MAX_CPUS,
-    MAX_PRIORITY, NOMINAL_CAPACITY, PRIORITY_LEVELS, QueueChoice, SchedError, SlotId,
-    SlotRelinquishToken, Streaks, ThreadId, ThreadRecord, ThreadSpec, ThreadState, TickOutcome,
-    TurnHistory, VRUNTIME_SCALE, WAKE_THREAD_MASK, balance_room, count_turn, distance, even_share,
-    limit_credit, pack_wake_ticket, pick, place_wake, preempts, share_of, unpack_wake_ticket,
+    MAX_PRIORITY, NOMINAL_CAPACITY, PRIORITY_LEVELS, QueueChoice, SEND_AFTER_NS, SchedError,
+    SlotId, SlotRelinquishToken, Streaks, ThreadId, ThreadRecord, ThreadSpec, ThreadState,
+    TickOutcome, TurnHistory, VRUNTIME_SCALE, WAKE_THREAD_MASK, balance_room, count_turn, distance,
+    even_share, limit_credit, pack_wake_ticket, pick, place_wake, preempts, share_of,
+    unpack_wake_ticket,
 };
 
 /// The lock of a CPU's run queue has this id plus the number of the CPU.
@@ -116,6 +118,9 @@ struct GroupShared {
     waiting: CpuBits,
     /// Machine clock at the last balancing pass, low half first.
     clock_ns: [AtomicU64; 2],
+    /// At the last pass it had more to come than the CPUs where it has threads
+    /// can give it.
+    short: AtomicBool,
 }
 
 impl GroupShared {
@@ -196,10 +201,21 @@ struct GroupPart {
     raised_ns: AtomicU64,
     /// Threads of the group that are ready or running there.
     members: AtomicUsize,
+    /// Those with a ticket in the inbox there. Changes under the lock of the thread's cell.
+    coming: AtomicUsize,
     // What the last balancing pass found, and what it gave.
     noted_service_ns: AtomicU64,
     noted_raised_ns: AtomicU64,
     share: AtomicU64,
+    /// The service of the last passes, each counting half of the one after it.
+    recent_ns: AtomicU64,
+}
+
+impl GroupPart {
+    /// The threads that are there or on their way.
+    fn all(&self) -> usize {
+        self.members.load(Ordering::Relaxed) + self.coming.load(Ordering::Relaxed)
+    }
 }
 
 /// How many threads are ready on a CPU. Changes under the lock of its queue.
@@ -414,6 +430,11 @@ pub struct CpuPort {
     views: FallibleVec<GroupView>,
     fresh: FallibleVec<GroupView>,
     kicks: CpuSet,
+    /// When this CPU last looked for a thread that is better off elsewhere.
+    looked_ns: u64,
+    /// The group that it looked at then.
+    sends: usize,
+    sent: Option<(ThreadId, CpuId)>,
 }
 
 impl CpuPort {
@@ -433,6 +454,11 @@ impl CpuPort {
     #[must_use]
     pub fn take_kicks(&mut self) -> CpuSet {
         mem::take(&mut self.kicks)
+    }
+
+    /// The thread that the last dispatch sent to another CPU, and that CPU.
+    pub fn take_sent(&mut self) -> Option<(ThreadId, CpuId)> {
+        self.sent.take()
     }
 
     fn slot(&self) -> Option<(GroupId, SlotId, u64)> {
@@ -571,6 +597,7 @@ impl SchedCore {
             slots,
             waiting: CpuBits::default(),
             clock_ns: Default::default(),
+            short: AtomicBool::new(false),
         };
         self.groups.try_insert(place, group, budget)?;
         for cpu in 0..self.cpus.len() {
@@ -628,6 +655,9 @@ impl SchedCore {
             views,
             fresh,
             kicks: 0,
+            looked_ns: now_ns,
+            sends: 0,
+            sent: None,
         })
     }
 
@@ -925,7 +955,8 @@ impl SchedCore {
         place_wake(t, loads)
     }
 
-    /// Put a ticket for this thread into the inbox of a CPU.
+    /// Put a ticket for this thread into the inbox of a CPU. A thread that no CPU has goes
+    /// there with it.
     fn announce_to<M: IrqMask>(
         &self,
         cpu: CpuId,
@@ -939,6 +970,10 @@ impl SchedCore {
         }
         let ticket = pack_wake_ticket(tid, state.wake_gen)?;
         state.ticket = Some((cpu, to.inbox.post(ticket, at.hook)?));
+        if let Some((place, _)) = state.record.as_ref().and_then(|t| self.group(t.group)) {
+            let part = &to.parts.as_slice()[place];
+            part.coming.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -1154,6 +1189,7 @@ impl SchedCore {
             port.again |= last;
         }
         self.pass_on_slots(port);
+        self.send_on(port, me, at);
 
         let from = port.loaded;
         let next = port.current.as_ref().map(|t| {
@@ -1277,6 +1313,10 @@ impl SchedCore {
         if let Some(mut t) = cell.record.take() {
             t.wake_gen = cell.wake_gen;
             let requests = cell.moves_to(Some(port.cpu));
+            if let Some((place, _)) = self.group(t.group) {
+                let part = &me.parts.as_slice()[place];
+                part.coming.fetch_sub(1, Ordering::Relaxed);
+            }
             drop(cell);
             requests.apply(&mut t, &mut port.next_seq);
             self.join(port, me, t, at);
@@ -1706,6 +1746,124 @@ impl SchedCore {
         true
     }
 
+    /// Send a ready thread to another CPU (§8.3), in one of two cases:
+    ///
+    /// - A group that gets its share on other CPUs gets no turn here, whatever it has
+    ///   ready. One of its threads goes to the CPU that serves the group best for each
+    ///   of its threads. A thread that has to stay gets a turn as in [`Floor`].
+    /// - A group cannot get its share because its threads are on too few CPUs. One of
+    ///   several that are here goes to a CPU that has none of them.
+    ///
+    /// One look for each interval, and one group for each look.
+    fn send_on<M: IrqMask>(&self, port: &mut CpuPort, me: &CpuShared, at: At<'_, M>) {
+        let now_ns = port.now_ns;
+        let Some(level) = port.current.as_ref().map(ThreadRecord::effective_priority) else {
+            return;
+        };
+        if now_ns.saturating_sub(port.looked_ns) < BALANCE_INTERVAL_NS
+            || me.topology.leased_to.is_some()
+        {
+            return;
+        }
+        port.looked_ns = now_ns;
+        let views = port.views.as_slice();
+        let parts = || me.parts.as_slice().iter().zip(views);
+        let present = parts().filter(|(part, _)| part.members.load(Ordering::Relaxed) != 0);
+        let shares: u128 = present.map(|(_, view)| u128::from(view.share)).sum();
+        let too_long = |place: usize, since: u64| {
+            // In a round among all that are here, a group waits for the others.
+            let share = views.get(place).map_or(1, |view| view.share.max(1));
+            let round = u128::from(DEFAULT_TIMESLICE_NS) * shares / u128::from(share);
+            let limit = u128::from(SEND_AFTER_NS).max(2 * round);
+            u128::from(now_ns.saturating_sub(since)) >= limit
+        };
+
+        let queue = locked(&me.queue, at);
+        let neglected = |place: &usize| {
+            let last = queue.history.get(*place).map(|history| history.last_ns);
+            let last = last.and_then(|turns| turns.get(usize::from(level)).copied());
+            let members = me.parts.get(*place).map(|part| &part.members);
+            members.is_some_and(|members| members.load(Ordering::Relaxed) != 0)
+                && last.is_some_and(|since| too_long(*place, since))
+        };
+        let crowded = |place: &usize| {
+            let part = me.parts.get(*place);
+            self.groups.get(*place).is_some_and(|group| {
+                group.short.load(Ordering::Relaxed) && group.has_slot_for(port.cpu)
+            }) && part.is_some_and(|part| part.members.load(Ordering::Relaxed) > 1)
+        };
+        let count = self.groups.len();
+        let place = (1..=count)
+            .map(|step| (port.sends + step) % count)
+            .find(|place| neglected(place) || crowded(place));
+        let waits = place.as_ref().is_some_and(neglected);
+        drop(queue);
+        let Some((place, group)) = place.and_then(|at| Some((at, self.groups.get(at)?.id))) else {
+            return;
+        };
+        // The next look begins behind this group.
+        port.sends = place;
+        let others = self.cpus.as_slice().iter().filter(|cpu| {
+            // An idle CPU takes work itself, and no thread goes to one that is off.
+            let runs = 1..=u64::from(level) + 1;
+            cpu.topology.cpu != port.cpu
+                && cpu.topology.admits(group)
+                && runs.contains(&cpu.runs.load(Ordering::Relaxed))
+        });
+        let to = if waits {
+            best_for(place, me, others)
+        } else {
+            let free = others.filter(|cpu| {
+                let part = cpu.parts.get(place);
+                part.is_some_and(|part| part.all() == 0)
+            });
+            free.min_by_key(|cpu| distance(&me.topology, &cpu.topology))
+        };
+        let Some(to) = to.map(|cpu| cpu.topology.cpu) else {
+            return;
+        };
+
+        let loaded = me.loaded.load(Ordering::Relaxed);
+        let mut queue = locked(&me.queue, at);
+        let ready = queue.ready.as_slice().iter().filter(|t| {
+            t.group == group
+                && t.effective_priority() == level
+                && t.is_stealable()
+                && t.id + 1 != loaded
+                && (!waits || too_long(place, t.ready_since_ns))
+        });
+        let longest = ready.map(|t| (t.ready_since_ns, t.id)).min();
+        let taken = longest.and_then(|(_, tid)| queue.take(tid, &me.count));
+        drop(queue);
+        let Some(mut t) = taken else {
+            return;
+        };
+        at.hook.yield_at("sched_sends");
+        let mut cell = self
+            .cell(t.id, at)
+            .expect("a thread in a queue keeps its cell until someone reaps it");
+        let requests = cell.moves_to(None);
+        requests.apply(&mut t, &mut port.next_seq);
+        let (tid, priority) = (t.id, t.effective_priority());
+        t.on_queue_cpu = None;
+        cell.record = Some(t);
+        if self.announce_to(to, tid, &mut cell, at).is_err() {
+            // That inbox is full. The thread keeps its place in this queue.
+            cell.on = Some(port.cpu);
+            let back = cell.record.take();
+            drop(cell);
+            if let Some(mut t) = back {
+                t.on_queue_cpu = Some(port.cpu);
+                locked(&me.queue, at).put(t, &me.count);
+            }
+            return;
+        }
+        self.leaves_group(me, group);
+        drop(cell);
+        port.kicks |= self.kick_for(to, priority, at).map_or(0, |cpu| 1 << cpu);
+        port.sent = Some((tid, to));
+    }
+
     /// A ready thread waits in the queue of `owner`. Call an idle CPU for it, the
     /// nearest one. That CPU has listed itself first and looked for work then.
     fn offer(&self, port: &mut CpuPort, owner: &CpuShared) {
@@ -1817,6 +1975,8 @@ impl SchedCore {
             for part in parts(place) {
                 let served = part.service_ns.load(Ordering::Relaxed);
                 let before = part.noted_service_ns.swap(served, Ordering::Relaxed);
+                let recent = part.recent_ns.load(Ordering::Relaxed) / 2 + (served - before);
+                part.recent_ns.store(recent, Ordering::Relaxed);
                 service += u128::from(served - before);
                 let moved = part.raised_ns.load(Ordering::Relaxed);
                 let before = part.noted_raised_ns.swap(moved, Ordering::Relaxed);
@@ -1854,8 +2014,12 @@ impl SchedCore {
                     return;
                 }
             }
+            group.short.store(false, Ordering::Relaxed);
             if total != 0 {
                 account.clock_ns = limit_credit(clock, group.weight, ahead, room);
+                group
+                    .short
+                    .store(account.clock_ns != clock, Ordering::Relaxed);
                 ahead = Some(Ahead {
                     was: clock,
                     now: account.clock_ns,
@@ -1925,15 +2089,14 @@ impl SchedCore {
         })
     }
 
-    /// How many threads of a group each CPU has ready or running, by the counts
-    /// that divide the group's weight.
+    /// How many threads of a group each CPU has ready or running or is about to get, by the
+    /// counts that divide the group's weight and move its threads.
     pub fn members_of(&self, group: GroupId) -> impl Iterator<Item = usize> {
         let place = self.group(group).map(|(place, _)| place);
-        self.cpus.as_slice().iter().map(move |cpu| {
-            place.map_or(0, |place| {
-                cpu.parts.as_slice()[place].members.load(Ordering::Relaxed)
-            })
-        })
+        self.cpus
+            .as_slice()
+            .iter()
+            .map(move |cpu| place.map_or(0, |place| cpu.parts.as_slice()[place].all()))
     }
 }
 
@@ -1963,6 +2126,27 @@ pub struct CellView<'a> {
 }
 
 /// Take a lock, with a place for the lab to let other CPUs run before and after.
+/// The CPU among `others` where a group gets most for each of its threads, with one
+/// more there, if that is more than it gets on `me`.
+fn best_for<'a>(
+    place: usize,
+    me: &CpuShared,
+    others: impl Iterator<Item = &'a CpuShared>,
+) -> Option<&'a CpuShared> {
+    let each = |cpu: &CpuShared, more: usize| {
+        let part = cpu.parts.get(place)?;
+        let threads = part.all() + more;
+        let recent = part.recent_ns.load(Ordering::Relaxed);
+        recent.checked_div(threads as u64)
+    };
+    let here = each(me, 0)?;
+    others
+        .filter_map(|cpu| Some((each(cpu, 1)?, cpu)))
+        .filter(|(there, _)| *there > here)
+        .max_by_key(|(there, cpu)| (*there, Reverse(cpu.topology.cpu)))
+        .map(|(_, cpu)| cpu)
+}
+
 fn locked<'a, T, M: IrqMask>(
     lock: &'a IrqSpinMutex<T>,
     at: At<'a, M>,
