@@ -622,6 +622,7 @@ def parse_invariant_join_lines(stdout: str):
 def run_check_sh(args_list, *, cwd=ROOT):
     proc = subprocess.run(
         ["bash", "scripts/check.sh", *args_list],
+        env=None if cwd == ROOT else gate.fixture_git_env(),
         cwd=cwd, capture_output=True, text=True, timeout=600,
     )
     report_path = None
@@ -643,7 +644,7 @@ def make_controlled_committed_repo(scratch: Path, staged_tree: str):
     with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
         tf.extractall(repo, filter="data")
     git_env = {
-        **os.environ,
+        **gate.fixture_git_env(),
         "GIT_AUTHOR_NAME": "FrankenOS GOV.05 Drill",
         "GIT_AUTHOR_EMAIL": "gov05@frankenos.invalid",
         "GIT_COMMITTER_NAME": "FrankenOS GOV.05 Drill",
@@ -653,8 +654,9 @@ def make_controlled_committed_repo(scratch: Path, staged_tree: str):
     subprocess.run(["git", "add", "-A"], cwd=repo, env=git_env, check=True, timeout=60)
     subprocess.run(["git", "commit", "-q", "-m", "controlled committed candidate"],
                    cwd=repo, env=git_env, check=True, timeout=60)
-    ctrl_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-    ctrl_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+    ctrl_commit, ctrl_tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=repo, env=git_env, text=True, timeout=30,
+    ).splitlines()
     assert ctrl_tree == staged_tree, f"controlled tree mismatch {ctrl_tree} != {staged_tree}"
     return repo, ctrl_commit, ctrl_tree
 

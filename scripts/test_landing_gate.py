@@ -226,9 +226,15 @@ class Landing(unittest.TestCase):
         clean = "row=g1-observation r wx-sealed 3 0 clean"
         fault = "row=g1-observation r wx-alias 3 1 WritableExecutable"
         banner = "---- nuc05_wx_rules_and_per_page_census stdout ----\n"
+        cargo = "     Running tests/nuc05.rs (target/debug/deps/nuc05-beef)\n"
+        start = "running 1 test\ntest nuc05_wx_rules_and_per_page_census ... ok\n"
+        finish = "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        isolated = {"fos-nucleus-vm": {"harnesses": {
+            "tests/nuc05.rs nuc05": "nuc05", "tests/nuc06.rs nuc06": "nuc06"}}}
 
-        def observed(text, target="fos-nucleus-vm-test"):
-            return g1.observed({target: {"log": text}}, "r")
+        def observed(text, target="fos-nucleus-vm-test", wrap=True):
+            log = cargo + start + text + finish if wrap else text
+            return g1.observed({target: {"log": log}}, "r", isolated)
 
         def verdict(text, terminal=("ok",), suite=gate.PASS, binding="h"):
             return g1.check_probe(probe, observed(banner + text), list(terminal), suite, binding)["verdict"]
@@ -255,6 +261,60 @@ class Landing(unittest.TestCase):
                 observed(changed)
         with self.assertRaisesRegex(ValueError, "foreign, stale or repeated"):
             observed(banner + both, "fos-refine-test")
+        # RCH may put stderr after stdout or in the middle of a libtest
+        # block. A different harness on the same target is not a substitute.
+        second = cargo.replace("nuc05", "nuc06")
+        sample = observed(banner + both)
+        for log in (start + banner + both + finish + cargo,
+                    start + banner + clean + "\n" + cargo + fault + finish):
+            self.assertEqual(observed(log, wrap=False), sample)
+        for log in (start + banner + both + finish + second,
+                    cargo + start + finish + second + start + banner + both + finish,
+                    cargo + banner + both + start + finish):
+            with self.assertRaisesRegex(ValueError, "foreign, stale or repeated"):
+                observed(log, wrap=False)
+
+        # A reservation retry does not try to spend the permit again. Require
+        # both paths and check the independent receiver and the receipt list.
+        spend = dict(status="passed", unit="fos-bzti",
+                     case="fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected",
+                     receipt="Unknown", identical_retry_spent_once=True, conflicting="ConflictingRetry",
+                     second_spend="PermitAlreadySpent", receiver_dispatches=1, receipts=1)
+        spend_probe = g1.PROBES[29][0]
+
+        def spend_state(payload):
+            sample = g1.project_region("spend", payload)
+            return g1.check_probe(spend_probe, {"region-spend": sample}, ["ok"], gate.PASS, "h")["verdict"]
+
+        self.assertEqual(spend_state(spend), gate.PASS)
+        for key in ("second_spend", "receipts", "receiver_dispatches"):
+            incomplete = {k: v for k, v in spend.items() if k != key}
+            self.assertEqual(spend_state(incomplete), gate.MISSING)
+            self.assertEqual(spend_state(incomplete | {"receipt": "Confirmed"}), gate.FAIL)
+            other = "receipts" if key != "receipts" else "receiver_dispatches"
+            self.assertEqual(spend_state(incomplete | {other: 2}), gate.FAIL)
+        for change in (dict(second_spend="Confirmed"), dict(receipt="Confirmed"),
+                       dict(second_spend="IntentNotDurable"), dict(receiver_dispatches=2),
+                       dict(receipts=0), dict(receiver_dispatches=True), dict(identical_retry_spent_once=1)):
+            self.assertEqual(spend_state(spend | change), gate.FAIL)
+        for change in (dict(unit="fos-vnws"), dict(case="unrelated"), dict(status="failed"),
+                       dict(receipt="secret-key"), dict(receipts=1.0)):
+            with self.assertRaises(ValueError):
+                spend_state(spend | change)
+
+        # The stopped consumer runs through teardown. The trace must witness
+        # both the lost records and the later decision to admit an effect.
+        from test_nuc12_e2e import FOS_5DANJ_STEPS
+        steps = list(map(list, FOS_5DANJ_STEPS))
+        samples = g1.teardown_samples({"check": "fos-5danj", "steps": steps})
+        self.assertEqual(samples, {"reserve": (22, 0, "clean"), "permit": (22, 18, "mismatch"),
+                                   "protected": (22, 10, "mismatch")})
+        for pos in range(len(steps)):
+            damaged = copy.deepcopy(steps)
+            damaged[pos][1] += "?"
+            rows = g1.teardown_samples({"check": "fos-5danj", "steps": damaged})
+            self.assertEqual(rows["reserve"], (22, pos + 1, "mismatch"))
+        self.assertEqual(g1.teardown_samples({"check": "fos-5danj", "steps": []}), {})
 
     def test_lab_terminals_require_exact_case_inventory(self):
         self.assertEqual(len(set(fuzz.CASES[:18])), 18)
@@ -1965,11 +2025,17 @@ class Landing(unittest.TestCase):
         with (gate.ROOT / "registries/unsafe_ledger.toml").open("rb") as ledger:
             sites = tomllib.load(ledger)["sites"]
         site, = (s for s in sites if s["id"] == "SITE-X86-028")
+        # The scanner walks targets and then paths by component (hw/ before
+        # hw.rs). Check the two frozen row numbers independently of either
+        # diagnostic, even when a new module moves this site in the census.
+        ordered = sorted(sites, key=lambda s: (s["package"], s["target_kind"], s["target_name"],
+                                              Path(s["path"]).parts, s["line"]))
+        row = ordered.index(site) + 1
         key = (f"{site['package']}/{site['target_kind']}/{site['target_name']}:"
                f"{site['path']}:{site['line']}")
-        self.assertEqual(by_case[case], (1, f"UnsafeLedger 143 {key} UnledgeredUnsafeSite"))
+        self.assertEqual(by_case[case], (1, f"UnsafeLedger {row} {key} UnledgeredUnsafeSite"))
         self.assertEqual(gate.gov02_fixtures.CASES[case], (1, (
-            "status=failed", "group=UnsafeLedger", "row=143", f"key={key}",
+            "status=failed", "group=UnsafeLedger", f"row={row}", f"key={key}",
             "reason=UnledgeredUnsafeSite",
         )))
 

@@ -451,19 +451,33 @@ LINKED_SUITE_CRATES = [
         "The hosted service `atlasd` links `fsqlite` with its parser, syntax tree and types. "
         "No suite crate is linked into the trusted workspace.",
     ),
+    (
+        ["asupersync", "ffs-block", "ffs-core", "ffs-error", "ffs-types",
+         "fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"],
+        "In the hosted services, `atlasd` links `fsqlite` with its parser, syntax tree and types. "
+        "`ffsd` links four FrankenFS crates and `asupersync`. "
+        "No suite crate is linked into the trusted workspace.",
+    ),
 ]
 
 
 def load_inventory(root: Path) -> tuple[str, str]:
     try:
         lock = tomllib.loads((root / "constellation.lock").read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise StatusError("Inventory", "constellation.lock", "InvalidInventory") from exc
+    return review_inventory(lock)
+
+
+def review_inventory(lock: dict) -> tuple[str, str]:
+    try:
         crates = lock["convergence"]["workspace_linked_suite_crates"]
         linked = next((text for listed, text in LINKED_SUITE_CRATES if listed == crates), None)
         if (lock["meta"]["status"] == "g0-inventory-unconverged"
                 and linked is not None
                 and lock["convergence"]["ucr19_open"] is True):
             return lock["meta"]["status"], linked
-    except (KeyError, TypeError, tomllib.TOMLDecodeError) as exc:
+    except (KeyError, TypeError) as exc:
         raise StatusError("Inventory", "constellation.lock", "InvalidInventory") from exc
     raise StatusError("Inventory", "constellation.lock", "ReviewConvergence")
 

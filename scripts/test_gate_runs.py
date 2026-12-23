@@ -161,11 +161,16 @@ class GateRunsOnARepository(unittest.TestCase):
         self.at = Path(scratch.name).resolve()
         for name in ("repo/scripts", "tracker", "exports"):
             (self.at / name).mkdir(parents=True)
-        self.env = {**os.environ, "SMALL_GATE": str(self.at / "order.json"), "BIG_SCRATCH": str(self.at / "exports"),
+        self.env = {**gate.fixture_git_env(),
+                    "SMALL_GATE": str(self.at / "order.json"), "BIG_SCRATCH": str(self.at / "exports"),
                     **{f"GIT_{who}_{what}": f"job@{who}.invalid".lower() for who in ("AUTHOR", "COMMITTER")
                        for what in ("NAME", "EMAIL")}}
         self.env.pop("BEADS_DB", None)
         self.git("init", "-q", "-b", "main")
+        # A staged check may have been launched through a caller-owned alternate
+        # index. Guard the destination before the first fixture add/commit.
+        self.assertEqual(Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "index")).resolve(),
+                         self.at / "repo/.git/index")
         (self.at / "repo/scripts/landing_gate.py").write_text(SMALL_GATE)
         subprocess.run(["br", "init", "--prefix", "t"], cwd=self.at / "tracker", env=self.env, check=True,
                        capture_output=True, timeout=60)

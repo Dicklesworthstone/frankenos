@@ -154,6 +154,52 @@ def stages(arch, machine, cpu, case=None):
                     rf"heap=64 slab=1 reclaimed=64 ticks={ticks} guards=2")
 
 
+COMPONENT_CASES = ("clean", "entry", "body", "pivot", "core", "return", "guard", "private", "foreign")
+COMPONENT_PREFIX = "FOS_COMPONENT:"
+
+
+def component_lines(arch, attempt):
+    """Independent answer for a word saved on stack, a callback and a private arena read."""
+    mask = (1 << 64) - 1
+    nonce = 1
+    for byte in attempt.encode("ascii"):
+        nonce = (((nonce << 5) & mask) | (nonce >> 59)) ^ byte
+    lines = []
+    for generation, case in enumerate(COMPONENT_CASES, 1):
+        word = nonce ^ generation
+        rotated = ((word << 7) & mask) | (word >> 57)
+        resume = case in ("clean", "foreign")
+        result = ((word - 1 - rotated) & mask) ^ rotated if resume else 0
+        callback = resume or case in ("core", "return")
+        banks = 2 if case == "foreign" else 1
+        lines.append(
+            f"FOS_COMPONENT:pivot arch={arch} attempt={attempt} generation={generation} case={case} "
+            f"callbacks={int(callback)} resumes={int(resume)} deferred={int(case == 'core')} "
+            f"releases={banks * 2} scrubs={banks} result={result:016x} ok"
+        )
+    return lines
+
+
+def component_divergence(lines, arch, attempt):
+    """Check the crossing inside its original boot. Never repeat foreign text."""
+    traps = [i for i, line in enumerate(lines)
+             if line.startswith("FOS_BOOT:trap ") and line.endswith(" ok")]
+    samples = [line for line in lines if line.startswith(COMPONENT_PREFIX)]
+    if not traps:
+        return "component_boundary" if samples else None
+    if len(samples) != len(COMPONENT_CASES):
+        return "component_count"
+    for name, expected, actual in zip(COMPONENT_CASES, component_lines(arch, attempt), samples, strict=True):
+        if actual != expected:
+            return f"component_{name}"
+    start = traps[0] + 1
+    end = start + len(samples)
+    if (len(traps) != 1 or lines[start:end] != samples or end >= len(lines)
+            or not lines[end].startswith(f"FOS_BOOT:timer arch={arch} attempt={attempt} ")):
+        return "component_boundary"
+    return None
+
+
 def observation(row, manifest, arch, step):
     """Accept only the fixed public fields. Errors identify the first mismatch without echoing guest bytes."""
     if not isinstance(row, dict) or not 1 <= step <= len(CASES[arch]):

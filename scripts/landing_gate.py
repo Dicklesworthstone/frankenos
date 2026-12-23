@@ -593,6 +593,7 @@ ISOLATED = {
                 "fos_gmu0o_5_refuses_swapped_leaf_wrong_height_truncated_frontier_and_other_stream_root",
                 "fos_gmu0o_5_post_truncation_retained_record_verifies_against_old_signed_head",
                 "fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_root",
+                "fos_im684_sync_survives_successive_torn_slot_repairs",
                 "fos_gmu0o_5_multi_group_crash_cuts_torn_slot_repair_and_ring_overflow_gap",
                 "fos_gmu0o_5_python_sta01_e2e_harness_passes",
             ],
@@ -1534,7 +1535,7 @@ PYTHON_SUITES = {
     "gov08-graph": ("scripts/test_gov08_graph.py", "Gov08GraphUnitTests", 9, "--unit"),
     "gov03-constellation": ("scripts/test_gov03_e2e.py", "Gov03UnitTests", 7, "--unit"),
     "sec01-controls": ("scripts/test_sec01_e2e.py", "Sec01UnitTests", 6, "--unit"),
-    "rel02-status": ("scripts/test_rel02_e2e.py", "Rel02UnitControls", 11, "--unit"),
+    "rel02-status": ("scripts/test_rel02_e2e.py", "Rel02UnitControls", 12, "--unit"),
     "gft01-abi": ("scripts/test_gft01_e2e.py", "Gft01UnitControls", 3, "--unit"),
     "lab01-seam": ("scripts/test_lab01_e2e.py", "Lab01UnitTests", 7, "--unit"),
     "lab09-g1-fuzz": ("scripts/test_lab09_g1_e2e.py", "Lab09G1UnitTests", 3, "--unit"),
@@ -4537,6 +4538,12 @@ def decode(text):
 
 def git(*args):
     return subprocess.check_output(["git", *args], timeout=60).decode().strip("\n")
+
+
+def fixture_git_env():
+    """Keep the invoking checkout's index, object store and work tree out of test repositories."""
+    local = set(git("rev-parse", "--local-env-vars").splitlines())
+    return {name: value for name, value in os.environ.items() if name not in local}
 
 
 def matching_overlay(paths):

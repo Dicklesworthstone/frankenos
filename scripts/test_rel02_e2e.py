@@ -24,12 +24,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_status as rs
-from landing_gate import reconcile_static_events, scenario_tree
+from landing_gate import fixture_git_env, reconcile_static_events, scenario_tree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -258,6 +259,32 @@ class Rel02UnitControls(unittest.TestCase):
         self.assertIn("LAB.02 fresh seeds", unrun)
         self.assertIn("FRM.02 QEMU x86_64", unrun)
 
+    def test_reviewed_suite_census_includes_the_hosted_filesystem(self):
+        # Read the actual consumers. A lock entry does not identify the
+        # linking service or distinguish a hosted build from a kernel build.
+        def dependencies(service):
+            path = ROOT / "crates/services" / service / "Cargo.toml"
+            deps = tomllib.loads(path.read_text(encoding="utf-8"))["dependencies"]
+            return sorted(k for k in deps if k == "asupersync" or k.startswith(("ffs-", "fsqlite")))
+
+        atlas, fs = dependencies("atlasd"), dependencies("ffsd")
+        self.assertEqual(atlas, ["fsqlite", "fsqlite-ast", "fsqlite-parser", "fsqlite-types"])
+        self.assertEqual(fs, ["asupersync", "ffs-block", "ffs-core", "ffs-error", "ffs-types"])
+        names = sorted(fs + atlas)
+        lock = tomllib.loads((ROOT / "constellation.lock").read_text(encoding="utf-8"))
+        self.assertEqual(lock["convergence"]["workspace_linked_suite_crates"], names)
+        status, linked = rs.load_inventory(ROOT)
+        self.assertEqual(status, "g0-inventory-unconverged")
+        for required in ("atlasd", "fsqlite", "ffsd", "FrankenFS", "asupersync", "trusted workspace"):
+            self.assertIn(required, linked)
+        for changed in (names[1:], names + ["unknown"], names + names[:1], names[::-1]):
+            with self.assertRaisesRegex(rs.StatusError, "ReviewConvergence"):
+                rs.review_inventory(dict(meta=lock["meta"], convergence=dict(
+                    workspace_linked_suite_crates=changed, ucr19_open=True)))
+        with self.assertRaisesRegex(rs.StatusError, "ReviewConvergence"):
+            rs.review_inventory(dict(meta=lock["meta"], convergence=dict(
+                workspace_linked_suite_crates=names, ucr19_open=False)))
+
     def test_preflight_blocks_do_not_retry_and_admits_clean(self):
         ne = ROOT / "docs/NEGATIVE_EVIDENCE.md"
         with self.assertRaises(rs.StatusError) as ctx:
@@ -409,7 +436,7 @@ def _frame_log_for_arch(manifest: dict, arch: str, efi_sha: str, *, fail_step: i
 
 
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = fixture_git_env()
     env.update({
         "GIT_AUTHOR_NAME": "REL02 Fixture",
         "GIT_AUTHOR_EMAIL": "rel02@example.invalid",
@@ -454,18 +481,19 @@ def _build_controlled_fixture(dest: Path, *, clm07_native: bool) -> dict:
     claims_path.write_text(claims_text, encoding="utf-8")
 
     # Render README.md (## Status) and IMPLEMENTATION_STATUS.md without embedding self-hash.
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dest, env=_git_env(), check=True, timeout=30)
-    subprocess.run(["git", "add", "-A"], cwd=dest, env=_git_env(), check=True, timeout=60)
-    subprocess.run(["git", "commit", "-q", "-m", "controlled fixture seed"], cwd=dest, env=_git_env(), check=True, timeout=60)
+    env = _git_env()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dest, env=env, check=True, timeout=30)
+    subprocess.run(["git", "add", "-A"], cwd=dest, env=env, check=True, timeout=60)
+    subprocess.run(["git", "commit", "-q", "-m", "controlled fixture seed"], cwd=dest, env=env, check=True, timeout=60)
     seed_commit, seed_tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, text=True, timeout=15
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, env=env, text=True, timeout=15
     ).splitlines()
 
     def build_manifest_for(commit_sha: str, tree_sha: str, run_uuid: str) -> dict:
         with tempfile.TemporaryDirectory(prefix="fos-rel02-export-") as exp_td:
             exp_arch = subprocess.run(
                 ["git", "archive", "--format=tar", tree_sha],
-                cwd=dest, capture_output=True, check=True, timeout=60,
+                cwd=dest, env=env, capture_output=True, check=True, timeout=60,
             )
             subprocess.run(["tar", "-xf", "-"], cwd=exp_td, input=exp_arch.stdout, check=True, timeout=60)
             code = (
@@ -474,7 +502,7 @@ def _build_controlled_fixture(dest: Path, *, clm07_native: bool) -> dict:
                 f"m = lg.build_manifest({commit_sha!r}, {tree_sha!r}, 'committed', {run_uuid!r}, 'aarch64-apple-darwin', remote); "
                 "print(json.dumps(m))"
             )
-            raw = subprocess.check_output([sys.executable, "-IB", "-c", code], cwd=exp_td, text=True, timeout=90)
+            raw = subprocess.check_output([sys.executable, "-IB", "-c", code], cwd=exp_td, env=env, text=True, timeout=90)
             return json.loads(raw)
 
     seed_run = str(uuid.uuid4())
@@ -538,10 +566,10 @@ def _build_controlled_fixture(dest: Path, *, clm07_native: bool) -> dict:
     readme_path.write_text(f"{before_status}## Status\n\n{summary_text}\n{next_sep}{tail_after}", encoding="utf-8")
     (dest / "IMPLEMENTATION_STATUS.md").write_text(status_doc, encoding="utf-8")
 
-    subprocess.run(["git", "add", "README.md", "IMPLEMENTATION_STATUS.md"], cwd=dest, env=_git_env(), check=True, timeout=30)
-    subprocess.run(["git", "commit", "-q", "-m", "render live docs without self-hash"], cwd=dest, env=_git_env(), check=True, timeout=60)
+    subprocess.run(["git", "add", "README.md", "IMPLEMENTATION_STATUS.md"], cwd=dest, env=env, check=True, timeout=30)
+    subprocess.run(["git", "commit", "-q", "-m", "render live docs without self-hash"], cwd=dest, env=env, check=True, timeout=60)
     head, tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, text=True, timeout=15
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=dest, env=env, text=True, timeout=15
     ).splitlines()
     run_id = str(uuid.uuid4())
     manifest = build_manifest_for(head, tree, run_id)
@@ -611,6 +639,7 @@ def run_e2e() -> int:
     seen: set[str] = set()
     controlled_pass = _build_controlled_fixture(work_dir / "_controlled_pass_repo", clm07_native=True)
     controlled_fail_arm = _build_controlled_fixture(work_dir / "_controlled_fail_arm_repo", clm07_native=False)
+    fixture_env = fixture_git_env()
 
     try:
       with events_path.open("x", encoding="utf-8") as events:
@@ -786,7 +815,7 @@ def run_e2e() -> int:
                     "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(rep_path),
                 ]
                 # Also test deterministic second recheck + external artifact --embed-report-identity vs self-hash refusal.
-                second = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                second = subprocess.run(cmd, env=fixture_env, capture_output=True, text=True, timeout=180)
                 ext_out = case_dir / "external-status.md"
                 render_ext = subprocess.run(
                     [
@@ -794,7 +823,7 @@ def run_e2e() -> int:
                         "--embed-report-identity", "--root", str(ctx["repo"]),
                         "--commit", ctx["commit"], "--gate-report", str(rep_path), "--out", str(ext_out),
                     ],
-                    capture_output=True, text=True, timeout=180,
+                    env=fixture_env, capture_output=True, text=True, timeout=180,
                 )
                 self_hash_refused = subprocess.run(
                     [
@@ -803,7 +832,7 @@ def run_e2e() -> int:
                         "--commit", ctx["commit"], "--gate-report", str(rep_path),
                         "--out", str(ctx["repo"] / "IMPLEMENTATION_STATUS.md"),
                     ],
-                    capture_output=True, text=True, timeout=180,
+                    env=fixture_env, capture_output=True, text=True, timeout=180,
                 )
                 tracked_doc = (ctx["repo"] / "IMPLEMENTATION_STATUS.md").read_text(encoding="utf-8")
                 tracked_readme = (ctx["repo"] / "README.md").read_text(encoding="utf-8")
@@ -829,7 +858,9 @@ def run_e2e() -> int:
                 ne.write_text(ne.read_text(encoding="utf-8") + "\n<!-- promote-check -->\n", encoding="utf-8")
                 subprocess.run(["git", "add", "docs/NEGATIVE_EVIDENCE.md"], cwd=promoted_repo, env=_git_env(), check=True, timeout=30)
                 subprocess.run(["git", "commit", "-q", "-m", "newer commit"], cwd=promoted_repo, env=_git_env(), check=True, timeout=30)
-                newer_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=promoted_repo, text=True, timeout=15).strip()
+                newer_commit = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=promoted_repo, env=fixture_env, text=True, timeout=15,
+                ).strip()
                 rep_path = case_dir / f"{ctx['run']}.json"
                 rep_path.write_text(json.dumps(ctx["report"]), encoding="utf-8")
                 report_digest = hashlib.sha256(rep_path.read_bytes()).hexdigest()[:16]
@@ -975,7 +1006,7 @@ def run_e2e() -> int:
                         sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
                         "--root", str(ctx["repo"]), "--commit", ctx["commit"], "--gate-report", str(hand_authored_path),
                     ],
-                    capture_output=True, text=True, timeout=180,
+                    env=fixture_env, capture_output=True, text=True, timeout=180,
                 )
                 extra_ok = hand_proc.returncode == 1 and "UnverifiedReport" in hand_proc.stderr
                 cmd = [
@@ -1004,7 +1035,7 @@ def run_e2e() -> int:
                         sys.executable, "-IB", str(TOOL), "--check", "--controlled-verifier-fixture",
                         "--root", str(ctx_n["repo"]), "--commit", ctx_n["commit"], "--gate-report", str(rep_n),
                     ],
-                    capture_output=True, text=True, timeout=180,
+                    env=fixture_env, capture_output=True, text=True, timeout=180,
                 )
                 # (b) Against CLM-07 designed, status check exits 1 (failed=1) and surfaces FRM.03 failed + FRM.02 passed + unrun lanes!
                 ctx = controlled_fail_arm
@@ -1058,7 +1089,8 @@ def run_e2e() -> int:
             if case == "live-repo-status-check":
                 cmd.append("--historical-fixture")
             fixture_digest = sha_tree(case_dir)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(cmd, env=None if str(ROOT) in cmd else fixture_env,
+                                  capture_output=True, text=True, timeout=180)
             combined = proc.stdout + proc.stderr
             if case == "unrun-lane-propagates-to-status":
                 rendered_text = (case_dir / "rendered.md").read_text(encoding="utf-8")

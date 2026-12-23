@@ -75,8 +75,8 @@ LAB_TESTS = (
     "fos_3ujm_restricted_crossings_refuse_wrong_returns",
     "fos_3ujm_translation_and_fault_receipts_are_bound_to_actual_state",
 )
-COMPONENT_CASES = ("clean", "entry", "body", "pivot", "core", "return", "guard", "private", "foreign")
-COMPONENT_PREFIX = "FOS_COMPONENT:"
+COMPONENT_CASES = frame_evidence.COMPONENT_CASES
+COMPONENT_PREFIX = frame_evidence.COMPONENT_PREFIX
 
 ALL_CASES: tuple[str, ...] = (
     "fos-3ujm-sim-pivot-interruption-and-retired-stack-guard",
@@ -212,28 +212,6 @@ def judge_dependencies(manifest: str, lockfile: str) -> bool:
     return True
 
 
-def component_lines(arch: str, attempt: str) -> list[str]:
-    """Independent answer for a word saved on stack, a callback and a private arena read."""
-    mask = (1 << 64) - 1
-    nonce = 1
-    for byte in attempt.encode("ascii"):
-        nonce = (((nonce << 5) & mask) | (nonce >> 59)) ^ byte
-    lines = []
-    for generation, case in enumerate(COMPONENT_CASES, 1):
-        word = nonce ^ generation
-        rotated = ((word << 7) & mask) | (word >> 57)
-        resume = case in ("clean", "foreign")
-        result = ((word - 1 - rotated) & mask) ^ rotated if resume else 0
-        callback = resume or case in ("core", "return")
-        banks = 2 if case == "foreign" else 1
-        lines.append(
-            f"FOS_COMPONENT:pivot arch={arch} attempt={attempt} generation={generation} case={case} "
-            f"callbacks={int(callback)} resumes={int(resume)} deferred={int(case == 'core')} "
-            f"releases={banks * 2} scrubs={banks} result={result:016x} ok"
-        )
-    return lines
-
-
 def parse_stage_kv(serial: str, stage: str, arch: str, attempt: str) -> dict[str, str] | None:
     prefix = f"FOS_BOOT:{stage} "
     lines = [line for line in serial.splitlines() if line.startswith(prefix)]
@@ -270,22 +248,13 @@ def judge_native_context_markers(serial: str, arch: str, attempt: str) -> tuple[
             if observed.get(field) != value:
                 return False, f"{field}!={value}"
     lines = serial.splitlines()
-    samples = [line for line in lines if line.startswith(COMPONENT_PREFIX)]
-    expected = component_lines(arch, attempt)
-    if len(samples) != len(expected):
-        return False, "component_count"
-    for index, line in enumerate(samples):
-        if line != expected[index]:
-            return False, f"component_{COMPONENT_CASES[index]}"
+    if issue := frame_evidence.component_divergence(lines, arch, attempt):
+        return False, issue
     if any(parse_stage_kv(serial, stage, arch, attempt) is None for stage in ("trap", "timer")):
         return False, "component_boundary"
     stages = [line.split(" ", 1)[0] for line in lines]
-    first = lines.index(samples[0])
-    if not (
-        stages.index("FOS_BOOT:mmu") < stages.index("FOS_BOOT:trap") == first - 1
-        and lines[first:first + len(samples)] == samples
-        and first + len(samples) == stages.index("FOS_BOOT:timer") < stages.index("FOS_BOOT:ready")
-    ):
+    if not (stages.index("FOS_BOOT:mmu") < stages.index("FOS_BOOT:trap")
+            < stages.index("FOS_BOOT:timer") < stages.index("FOS_BOOT:ready")):
         return False, "component_boundary"
     return True, "ok"
 
@@ -348,6 +317,7 @@ def run_live_boot(
             frm02.probe_inputs(arch, wire, case_id),
             disk_signature=secrets.randbits(32),
         )
+        before = img.read_bytes()
         res = frm02.run_qemu_case(
             arch,
             machine,
@@ -360,11 +330,24 @@ def run_live_boot(
             timeout_s=float(timeout),
             cap_s=max(120.0, float(timeout)),
         )
+        after = img.read_bytes()
     except (OSError, subprocess.TimeoutExpired):
         return "did_not_run", "qemu_or_fixture_unavailable", ""
+    status, why, serial = judge_boot_result(res, arch, attempt, machine, cpu_arg)
+    if status != "fail" and (status == "pass" or res.get("unreached") is True):
+        mode = "pass" if status == "pass" else "unreached"
+        if frm02.image_divergence(before, after, mode):
+            return "fail", "unexpected_disk_contents", ""
+    return status, why, serial
+
+
+def judge_boot_result(res, arch, attempt, machine, cpu_arg):
+    """An observed fault still fails when the guest subsequently times out."""
     trace = res.get("component_trace")
     if trace is None:
         return "did_not_run", "missing_component_collector", ""
+    if not isinstance(trace, list) or not all(isinstance(row, str) for row in trace):
+        return "fail", "invalid_component_trace", ""
     serial = "\n".join(trace)
     for line in trace:
         if not line.startswith("FOS_COMPONENT:failure "):
@@ -375,12 +358,23 @@ def run_live_boot(
                 if line == f"{prefix}{issue} fail":
                     return "fail", f"component_{case}_{issue}", serial
         return "fail", "invalid_component_failure", serial
+    if res["unreached"]:
+        if trace or res["marker_lines"] or not res["timed_out"] or res["returncode"] is not None:
+            return "fail", "contradictory_handoff", ""
+        return "did_not_run", "firmware_handoff_unreached", ""
     if res["timed_out"]:
-        return "did_not_run", "qemu_timeout", ""
+        return "fail", "guest_shutdown_timeout", ""
     if res["returncode"] != 0:
         return "fail", f"qemu_exit_{res['returncode']}", ""
     if res["judged"]["verdict"] != "passed":
         return "fail", "boot_contract:" + str(res["judged"]["error_code"]), ""
+    boot = [line for line in trace if not line.startswith(COMPONENT_PREFIX)]
+    if boot != res["marker_lines"] or trace != serial.splitlines():
+        return "fail", "inconsistent_marker_stream", ""
+    try:
+        frame_evidence.marker_stream(boot, arch, machine, cpu_arg, attempt, None, 128)
+    except ValueError:
+        return "fail", "invalid_boot_fields", ""
     ok, reason = judge_native_context_markers(serial, arch, attempt)
     return ("pass" if ok else "fail"), reason, serial
 
@@ -426,6 +420,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--arm-efi", type=Path, default=DEFAULT_ARM_EFI)
     parser.add_argument("--test-bin", type=Path, help="Compiled fos-frame-api frm16_unwind tests")
     parser.add_argument("--refine-bin", type=Path, help="Compiled fos-refine refine tests")
+    parser.add_argument("--runner-export", nargs=3, metavar=("BASE", "TREE", "MODE"),
+                        help="Verify a check.sh export from the source checkout. Does not attest the binaries.")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--keep-scratch", action="store_true", help="Retain the scratch path in the summary")
     args = parser.parse_args(argv)
@@ -433,7 +429,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("timeout must be positive")
 
     run_id = f"frm16-{uuid.uuid4().hex[:8]}"
-    tree = current_git_tree()
+    if args.runner_export:
+        import lab05_qemu_replay
+        try:
+            lab05_qemu_replay._export_inputs(*args.runner_export)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            print(json.dumps({"status": "failed", "reason": "unverified_runner_export", "exit_code": 1}))
+            return 1
+        tree = args.runner_export[1]
+    else:
+        tree = current_git_tree()
     canary = f"SECRET-CANARY-{secrets.token_hex(8)}"
     events: list[dict[str, object]] = []
     step = 0
@@ -575,13 +580,12 @@ def main(argv: list[str] | None = None) -> int:
             elapsed_ms=int((time.monotonic() - t0) * 1000),
             first_divergence=None if status == "pass" else reason,
         )
-        # Persist only exactly validated, non-address-bearing component observations.
+        # Only the fixed public fields, in the exact order seen by the collector.
         events[-1].update(
             efi_sha256=sha256_bytes(efi_b),
             boot_info_sha256=sha256_bytes(wire),
             fixture_sha256=sha256_bytes(serial.encode()) if serial else None,
-            component_rows=[line for line in serial.splitlines() if line.startswith(COMPONENT_PREFIX)]
-            if status == "pass" else [],
+            marker_lines=serial.splitlines() if status == "pass" else [],
         )
 
     # 3. Live-captured negative controls
@@ -720,10 +724,13 @@ def main(argv: list[str] | None = None) -> int:
             fh.write(line + "\n")
 
     replay_cmd = (
-        "python3 -IB scripts/test_frm16_e2e.py --x86-efi \"$X86_EFI\" "
+        "python3 -IB " + ('"$EXPORT"/' if args.runner_export else "")
+        + "scripts/test_frm16_e2e.py --x86-efi \"$X86_EFI\" "
         "--arm-efi \"$ARM_EFI\" --test-bin \"$FRAME_TEST_BIN\" --refine-bin \"$REFINE_TEST_BIN\" "
         f"--timeout {args.timeout}"
     )
+    if args.runner_export:
+        replay_cmd += " --runner-export " + " ".join(args.runner_export)
     if canary in replay_cmd:
         raise ValueError("private value in replay command")
     overall_rc = 1 if failed else 2 if unrun or passed != len(ALL_CASES) else 0
@@ -758,6 +765,24 @@ def main(argv: list[str] | None = None) -> int:
 
 class Frm16Controls(unittest.TestCase):
     """Judge regressions. Synthetic input here never supplies a live row."""
+
+    def test_only_a_pre_handoff_timeout_is_unreached(self):
+        result = dict(timed_out=True, returncode=None, unreached=True, marker_lines=[],
+                      component_trace=[], judged={"verdict": "passed"})
+
+        def check(**args):
+            return judge_boot_result({**result, **args}, "aarch64", "a", "virt", ARM_CPU_ARGS)[:2]
+
+        self.assertEqual(check(), ("did_not_run", "firmware_handoff_unreached"))
+        self.assertEqual(check(unreached=False), ("fail", "guest_shutdown_timeout"))
+        self.assertEqual(check(component_trace=["FOS_BOOT:loader"]), ("fail", "contradictory_handoff"))
+        fault = "FOS_COMPONENT:failure arch=aarch64 attempt=a step=0 case=clean issue=state fail"
+        self.assertEqual(check(component_trace=[fault]), ("fail", "component_clean_state"))
+        self.assertEqual(check(component_trace=[fault + " other"]), ("fail", "invalid_component_failure"))
+        result.update(unreached=False, timed_out=False, returncode=0)
+        # A collector saying "passed" cannot fill in dropped or contradictory evidence.
+        self.assertEqual(check(), ("fail", "invalid_boot_fields"))
+        self.assertEqual(check(marker_lines=["FOS_BOOT:loader"]), ("fail", "inconsistent_marker_stream"))
 
     def test_arm_trial_must_preserve_a_bounded_boot_frame(self):
         import struct

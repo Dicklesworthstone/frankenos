@@ -164,7 +164,10 @@ def project_region(name, payload):
     step, out = 0, []
     for position, field in enumerate(fields.split(), 1):
         if field not in payload:
-            return 0, 0, "missing"
+            # Preserve both sides of a gap. A later second dispatch or an
+            # earlier wrong receipt must survive an incomplete observation.
+            out.append("?")
+            continue
         value = payload[field]
         if type(value) is bool:
             text = str(value).lower()
@@ -179,10 +182,11 @@ def project_region(name, payload):
             text = value
         else:
             raise ValueError("invalid region field")
-        if control and field == control[0] and value != control[1]:
+        if (control and field == control[0]
+                and (type(value) is not type(control[1]) or value != control[1])):
             step = position
         out.append(text)
-    return len(out), step, ",".join(out)
+    return len(out) - out.count("?"), step, ",".join(out)
 
 
 def teardown_samples(payload):
@@ -354,24 +358,46 @@ def attach(manifest):
     manifest["g1_invariants"] = dict(schema=1, targets=sorted(targets))
 
 
-def observed(index, run):
-    """Keep each observation under its own producer and libtest stdout header."""
-    expected = {name: (p.target, p.case) for group in PROBES.values() for p in group
+def observed(index, run, isolated):
+    """Tie stdout to the ordinal Cargo banner, even when stderr arrives last."""
+    expected = {name: (p.target, p.fixture, p.case) for group in PROBES.values() for p in group
                 for name in p.observations}
     seen = {}
     for target, receipt in index.items():
+        if PREFIX not in receipt["log"]:
+            continue
+        harnesses = isolated.get(target.removesuffix("-test"), {}).get("harnesses", {})
+        lines = receipt["log"].splitlines()
+        fixtures = []
+        for raw in lines:
+            line = raw.strip()
+            if line.startswith("Doc-tests "):
+                fixtures.append(harnesses.get(line))
+            elif line.startswith("Running "):
+                match = re.fullmatch(r"Running (.+) \(.*/([\w-]+)-[0-9a-f]+\)", line)
+                fixtures.append(harnesses.get(" ".join(match.groups())) if match else None)
+        ordinal = -1
+        inside = False
         case = None
-        for line in receipt["log"].splitlines():
-            if header := HEADER.fullmatch(line):
+        for line in lines:
+            if re.fullmatch(r"running \d+ tests?", line):
+                ordinal += 1
+                inside, case = True, None
+            elif line.startswith("test result:"):
+                inside, case = False, None
+            elif header := HEADER.fullmatch(line):
                 case = header[1]
-            elif line.startswith(("running ", "test result:", "Running ", "Doc-tests ")):
-                case = None
             elif line.startswith(PREFIX):
                 fields = line[len(PREFIX):].split()
                 if len(fields) != 5:
                     raise ValueError("malformed G1 observation")
                 attempt, name, count, step, value = fields
-                if attempt != run or expected.get(name) != (target, case) or name in seen:
+                identity = expected.get(name)
+                # With a truncated stderr stream the harness cannot pass.
+                # Keep any counterexample even when its banner never arrived.
+                if (not inside or attempt != run or name in seen or not identity
+                        or (target, case) != (identity[0], identity[2])
+                        or (ordinal < len(fixtures) and fixtures[ordinal] != identity[1])):
                     raise ValueError("foreign, stale or repeated G1 observation")
                 if not re.fullmatch(r"(?:0|[1-9]\d*)", count) or not re.fullmatch(r"(?:0|[1-9]\d*)", step):
                     raise ValueError("invalid G1 counts")
@@ -388,7 +414,18 @@ def check_probe(probe, seen, terminal, suite, binding):
     ran = 0
     for name, expected in probe.observations.items():
         got = seen.get(name)
-        if not got or not got[0]:
+        if not got:
+            continue
+        if name.removeprefix("region-") in REGION and "?" in got[2]:
+            count, step, text = got
+            values = text.split(",")
+            want = expected[2].split(",")
+            if (len(values) != len(want) or count != len(values) - values.count("?")
+                    or any(v not in ("?", w) for v, w in zip(values, want))
+                    or step != (expected[1] if expected[1] and values[expected[1]-1] != "?" else 0)):
+                differences.append(name)
+            continue
+        if not got[0]:
             continue
         ran += 1
         if expected != got:
@@ -399,7 +436,10 @@ def check_probe(probe, seen, terminal, suite, binding):
         state = MISSING
     else:
         state = PASS
+    samples = {name: seen[name] for name in probe.observations if name in seen}
+    digest = hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest() if samples else None
     return dict(target=probe.target, fixture=probe.fixture, case=probe.case, binding=binding,
+                observations_sha256=digest,
                 expected=len(probe.observations), observed=ran, verdict=state,
                 first_difference=next(iter(differences), None))
 
@@ -415,7 +455,7 @@ def audit(root: Path, manifest, index, results, g0, terminal):
             raise ValueError(f"foreign invariant input: {path}")
         inputs[path] = content.decode("utf-8")
     rows, errors = inventory(inputs[PLAN], tomllib.loads(inputs[REGISTRY]), inputs[TRACKER])
-    seen = observed(index, manifest["run"])
+    seen = observed(index, manifest["run"], manifest["isolated"])
     decisions = {entry["invariant"]: entry["new_disposition"] for entry in g0["rows"]}
     if set(decisions) != set(map(number, G0)) or len(g0["rows"]) != len(G0):
         raise ValueError("incomplete G0 execution audit")
