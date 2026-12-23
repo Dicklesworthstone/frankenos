@@ -4,6 +4,7 @@
 //!   fos-image build --arch <x86_64|aarch64> --out <path> [--lock <path>] [--init <path> [--service <path>]]
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --qemu-esp <path> --expected-esp <hex>
 //!   fos-image build --arch <x86_64|aarch64> --out <path> --program <path on the data volume>=<static ELF file> [--program-arg <text>]...
+//!   Any build also takes what the slot lets its programs do: [--net-sink <ip:port|:port>]... [--fs-uses <u64>]
 //!   fos-image verify --image <path> --arch <x86_64|aarch64> [--expected-layout <hex>] [--expected-init <hex>] [--expected-service <hex>] [--expected-esp <hex>]
 //!   fos-image stage-trial --image <path> --arch <x86_64|aarch64> [--trial-id <u64>] [--required-boots <1..=3>] [--remaining-attempts <0..=3>] [--version <str>] [--init <path>] [--release-seed <path>] [--corrupt-candidate] [--commit]
 //!   fos-image inspect-journal --image <path> [--expected-gen <u64>] [--expected-slot <1|2>] [--expected-state <idle|staged|trial>] [--expected-remaining <u8>] [--expected-excluded <u64>]
@@ -21,7 +22,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fos_image::bootfs::{MAX_INIT_BYTES, ProgramPin, hex_encode};
+use fos_image::bootfs::{MAX_INIT_BYTES, ProgramPin, SlotLimits, hex_encode};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifyError,
     build_guest_image, build_qemu_image, build_update, verify_candidate_image,
@@ -62,6 +63,7 @@ fn default_spec(arch: Arch, lock_sha: [u8; 32], disk_tag: u8) -> ImageBuildSpec 
         init_elf: None,
         service_elf: None,
         program: None,
+        limits: SlotLimits::default(),
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -198,6 +200,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut esp_path = None;
     let mut esp_pin = None;
     let mut seed_path: Option<PathBuf> = None;
+    let mut limits = SlotLimits::default();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -205,6 +208,17 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 arch_s = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--net-sink" if i + 1 < args.len() => {
+                limits.net_sinks.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--net-sink" => return Err("--net-sink needs ip:port or :port".into()),
+            "--fs-uses" if i + 1 < args.len() && limits.fs_uses.is_none() => {
+                let uses = args[i + 1].parse::<u64>();
+                limits.fs_uses = Some(uses.map_err(|e| format!("--fs-uses: {e}"))?);
+                i += 2;
+            }
+            "--fs-uses" => return Err("provide --fs-uses once with a number".into()),
             "--release-seed" if i + 1 < args.len() && seed_path.is_none() => {
                 seed_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -260,6 +274,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         None => sha256(include_bytes!("../../../../constellation.lock")),
     };
     let mut spec = default_spec(arch, lock_hash, 0x10);
+    spec.limits = limits;
     // A throwaway release key for one run, which the dev root certifies
     // outside this tool. The default is the public REL.01 fixture.
     if let Some(path) = seed_path.as_deref() {
@@ -366,8 +381,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         }
     }
     let path = img_path.ok_or("missing --image")?;
-    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
-        .ok_or("invalid --arch")?;
+    let arch =
+        Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?).ok_or("invalid --arch")?;
     let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     // The key the caller certified for this run, or the public fixture.
     let pk = release_key.unwrap_or_else(|| public_key_from_seed(&DEFAULT_CHANNEL_SEED));
@@ -596,7 +611,9 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             let spec = default_spec(Arch::X86_64, lock_sha, 0x10);
             let build1 = build_guest_image(&spec).map_err(|e| e.to_string())?;
             let build2 = build_guest_image(&spec).map_err(|e| e.to_string())?;
-            if build1.image_bytes != build2.image_bytes || build1.image_sha256 != build2.image_sha256 {
+            if build1.image_bytes != build2.image_bytes
+                || build1.image_sha256 != build2.image_sha256
+            {
                 return Err("identical rebuild was not byte-for-byte deterministic".into());
             }
             verify(
@@ -611,7 +628,8 @@ fn cmd_rel01(case_id: &str) -> Result<(), String> {
             let slot_a = gpt.partition("SLOT-A").ok_or("missing SLOT-A")?;
             let mut tampered = build1.image_bytes.clone();
             let off = slot_a.byte_offset() + 56; // sidecar_offset u64 LE
-            let shifted = u64::from_le_bytes(tampered[off..off + 8].try_into().unwrap_or([0; 8])) + 512;
+            let shifted =
+                u64::from_le_bytes(tampered[off..off + 8].try_into().unwrap_or([0; 8])) + 512;
             tampered[off..off + 8].copy_from_slice(&shifted.to_le_bytes());
 
             let tamper_refused = matches!(
@@ -847,8 +865,8 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     }
     let path = img_path.ok_or("missing --image")?;
     validate_disposable_target(&path).map_err(|e| e.to_string())?;
-    let arch = Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?)
-        .ok_or("invalid --arch")?;
+    let arch =
+        Arch::from_name(arch_s.as_deref().ok_or("missing --arch")?).ok_or("invalid --arch")?;
     let signing_seed = match seed_path.as_deref() {
         Some(p) => {
             let seed: [u8; 32] = read_artifact(p, "--release-seed", 32)?
@@ -908,7 +926,9 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
         return Err("candidate layout_identity diverged from target disk".into());
     }
     let next_gpt = validate_gpt_image(&next.image_bytes).map_err(|e| e.to_string())?;
-    let next_slot_a = next_gpt.partition("SLOT-A").ok_or("missing source SLOT-A")?;
+    let next_slot_a = next_gpt
+        .partition("SLOT-A")
+        .ok_or("missing source SLOT-A")?;
     let target_slot_b = gpt.partition("SLOT-B").ok_or("missing target SLOT-B")?;
     if next_slot_a.byte_len() != target_slot_b.byte_len() {
         return Err("slot capacities differ".into());
@@ -923,8 +943,10 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("verify source candidate: {e}"))?;
 
-    let src = &next.image_bytes[next_slot_a.byte_offset()..next_slot_a.byte_offset() + next_slot_a.byte_len()];
-    let dst = &mut disk[target_slot_b.byte_offset()..target_slot_b.byte_offset() + target_slot_b.byte_len()];
+    let src = &next.image_bytes
+        [next_slot_a.byte_offset()..next_slot_a.byte_offset() + next_slot_a.byte_len()];
+    let dst = &mut disk
+        [target_slot_b.byte_offset()..target_slot_b.byte_offset() + target_slot_b.byte_len()];
     dst.fill(0);
     for (offset, len) in [
         (0u64, ENVELOPE_TOTAL_BYTES as u64),
@@ -944,7 +966,9 @@ fn cmd_stage_trial(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("verify staged SLOT-B: {e}"))?;
 
-    let cold = gpt.partition("COLD-JOURNAL").ok_or("missing COLD-JOURNAL")?;
+    let cold = gpt
+        .partition("COLD-JOURNAL")
+        .ok_or("missing COLD-JOURNAL")?;
     let cold_range = cold.byte_offset()..cold.byte_offset() + cold.byte_len();
     let mut journal = ColdUpdateJournal::new_idle(
         SlotId::SlotA,
@@ -1091,7 +1115,9 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     let path = img_path.ok_or("missing --image")?;
     let disk = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let gpt = validate_gpt_image(&disk).map_err(|e| e.to_string())?;
-    let cold = gpt.partition("COLD-JOURNAL").ok_or("missing COLD-JOURNAL")?;
+    let cold = gpt
+        .partition("COLD-JOURNAL")
+        .ok_or("missing COLD-JOURNAL")?;
     let part = &disk[cold.byte_offset()..cold.byte_offset() + cold.byte_len()];
     let min_journal_bytes = JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES;
     if part.len() < min_journal_bytes {
@@ -1100,7 +1126,9 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
             part.len()
         ));
     }
-    let seg0 = ColdUpdateJournal::decode_segment(&part[..JOURNAL_SEGMENT_BYTES], &DEFAULT_JOURNAL_KEY).ok();
+    let seg0 =
+        ColdUpdateJournal::decode_segment(&part[..JOURNAL_SEGMENT_BYTES], &DEFAULT_JOURNAL_KEY)
+            .ok();
     let seg1 = ColdUpdateJournal::decode_segment(
         &part[JOURNAL_SEG1_OFFSET..JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES],
         &DEFAULT_JOURNAL_KEY,
@@ -1124,7 +1152,11 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
         (None, Some(b)) => (1u8, b),
         (None, None) => return Err("no valid authenticated journal segment found".into()),
     };
-    let expected_seg = if active.generation.is_multiple_of(2) { 0u8 } else { 1u8 };
+    let expected_seg = if active.generation.is_multiple_of(2) {
+        0u8
+    } else {
+        1u8
+    };
     if active_seg != expected_seg {
         return Err(format!(
             "generation {} placed in wrong segment {} (expected {})",
@@ -1135,7 +1167,10 @@ fn cmd_inspect_journal(args: &[String]) -> Result<(), String> {
     if let Some(g) = expected_gen
         && active.generation != g
     {
-        return Err(format!("expected generation {g}, got {}", active.generation));
+        return Err(format!(
+            "expected generation {g}, got {}",
+            active.generation
+        ));
     }
     if let Some(s) = expected_slot
         && active.committed_slot as u8 != s

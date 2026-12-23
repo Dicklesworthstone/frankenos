@@ -3044,6 +3044,32 @@ class Landing(unittest.TestCase):
                     self.assertEqual(rel.guest_verdict(rows + rows[:1], arches)["status"], "failed")
                     self.assertEqual(rel.guest_verdict(rows[:-1], arches)["status"], "failed")
 
+    def test_rel01_reads_where_each_frame_of_the_guest_went(self):
+        import test_rel01_e2e
+
+        def packet(protocol, to, port, options=0):
+            return (bytes([0x45 + options]) + bytes(8) + bytes([protocol]) + bytes(6) + bytes(to)
+                    + bytes(4 * options) + struct.pack(">HH", 49152, port))
+
+        guest, gateway = bytes.fromhex("525400010203"), bytes.fromhex("52550a000202")
+        firmware = [(guest, b"\x86\xdd" + b"firmware")] * 2
+        frames = [*firmware, (guest, b"\x08\x06" + bytes(28)), (gateway, b"\x08\x00" + packet(6, (10, 0, 2, 15), 49152)),
+                  (guest, b"\x08\x00" + packet(6, (10, 0, 2, 2), 7)), (guest, b"\x08\x00" + packet(6, (10, 0, 2, 2), 7)),
+                  (guest, b"\x08\x00" + packet(17, (10, 0, 2, 3), 53, options=1)),
+                  (guest, b"\x86\xdd" + b"`"), (guest, b"\x08\x00" + packet(1, (10, 0, 2, 2), 0)[:20])]
+        for order, magic in (("<", b"\xd4\xc3\xb2\xa1"), (">", b"\xa1\xb2\xc3\xd4")):
+            capture = magic + struct.pack(f"{order}HHiIII", 2, 4, 0, 0, 262144, 1)
+            for source, rest in frames:
+                frame = bytes(6) + source + rest
+                capture += struct.pack(f"{order}4I", 0, 0, len(frame), len(frame)) + frame
+            sent = test_rel01_e2e.frames_sent(capture, guest)
+            self.assertEqual(sent[1:], ["86dd60", "arp", "tcp 10.0.2.2:7", "udp 10.0.2.3:53"])
+            self.assertTrue(sent[0].startswith("080045"), sent[0])
+            self.assertEqual(test_rel01_e2e.frames_sent(capture[:24], guest), [])
+            for bad in (b"", capture[:23], capture[:-1], capture[:30], capture[:20] + bytes(4) + capture[24:]):
+                with self.assertRaises(ValueError):
+                    test_rel01_e2e.frames_sent(bad, guest)
+
     def test_rel01_lanes_bind_the_esp_loader_builder_and_frame_suite(self):
         import test_frm02_e2e
         import test_rel01_e2e
@@ -3055,7 +3081,7 @@ class Landing(unittest.TestCase):
                  ("fixture-root", ("loader", "reason=raw_authority")),
                  ("impostor-root", ("loader", "reason=raw_authority")))
         linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
-                 ("dev-linux-cut", None), ("dev-linux-tree", None),
+                 ("dev-linux-cut", None), ("dev-linux-tree", None), ("dev-linux-limited", None),
                  ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
@@ -3110,7 +3136,7 @@ class Landing(unittest.TestCase):
             self.assertEqual(fixture[1], pinned)
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
             for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-files",
-                         "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
+                         "dev-linux-lost", "dev-linux-cut", "dev-linux-tree", "dev-linux-limited",
                          "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
@@ -3513,7 +3539,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 23)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 24)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -3571,28 +3597,32 @@ class Landing(unittest.TestCase):
                     # The program's other half: a nonzero exit, no exit, and a refusal.
                     (15, rows[14] | dict(proc_lines=[rows[14]["proc_lines"][0].replace("status=0", "status=1")])),
                     (15, rows[14] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
+                    (15, rows[14] | dict(marker_lines=rows[19]["marker_lines"], proc_lines=[])),
                     # The same on the disk that fails some writes.
                     (16, rows[15] | dict(proc_lines=[rows[15]["proc_lines"][0].replace("status=0", "status=1")])),
                     (16, rows[15] | dict(proc_lines=[])),
-                    (16, rows[15] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
+                    (16, rows[15] | dict(marker_lines=rows[19]["marker_lines"], proc_lines=[])),
                     # And on the disk that logs them.
                     (17, rows[16] | dict(proc_lines=[rows[16]["proc_lines"][0].replace("status=0", "status=1")])),
                     (17, rows[16] | dict(proc_lines=[])),
-                    (17, rows[16] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
+                    (17, rows[16] | dict(marker_lines=rows[19]["marker_lines"], proc_lines=[])),
                     # And when it removes a tree of directories.
                     (18, rows[17] | dict(proc_lines=[rows[17]["proc_lines"][0].replace("status=0", "status=1")])),
                     (18, rows[17] | dict(proc_lines=[])),
-                    (18, rows[17] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
-                    (19, rows[18] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
-                    (19, rows[18] | dict(marker_lines=rows[19]["marker_lines"])),
-                    (20, rows[19] | dict(slot_lines=[])),
+                    (18, rows[17] | dict(marker_lines=rows[19]["marker_lines"], proc_lines=[])),
+                    # And when it runs under limits that refuse all it wants to change or send.
+                    (19, rows[18] | dict(proc_lines=[rows[18]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (19, rows[18] | dict(proc_lines=[])),
+                    (19, rows[18] | dict(marker_lines=rows[19]["marker_lines"], proc_lines=[])),
+                    (20, rows[19] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
+                    (20, rows[19] | dict(marker_lines=rows[20]["marker_lines"])),
+                    (21, rows[20] | dict(slot_lines=[])),
                     # A volume refused for another feature than it has, and one whose program ran.
-                    (21, rows[20] | dict(marker_lines=rows[21]["marker_lines"])),
-                    (22, rows[21] | dict(marker_lines=rows[20]["marker_lines"])),
-                    (22, rows[21] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
-                    (23, rows[22] | dict(proc_lines=[])),
-                    (23, rows[22] | dict(slot_lines=[rows[22]["slot_lines"][0].replace(
+                    (22, rows[21] | dict(marker_lines=rows[22]["marker_lines"])),
+                    (23, rows[22] | dict(marker_lines=rows[21]["marker_lines"])),
+                    (23, rows[22] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
+                    (24, rows[23] | dict(proc_lines=[])),
+                    (24, rows[23] | dict(slot_lines=[rows[23]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)

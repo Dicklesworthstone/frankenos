@@ -1,6 +1,7 @@
 //! `REL.01 G3` integration tests (`fos-34vy6`: `fos-dv1w`, `fos-1ga3`, `fos-c3vp`).
 #![forbid(unsafe_code)]
 
+use fos_image::bootfs::SlotLimits;
 use fos_image::candidate::{Arch, ImageBuildSpec, build_guest_image};
 use fos_image::installer::{
     HostProvisioningBundle, InstallCutStage, InstallerError, compare_raw_images,
@@ -19,11 +20,20 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let r1 = run_rel01_g3_case("fos-dv1w").expect("fos-dv1w");
     assert!(r1.contains("\"status\":\"passed\""), "unexpected: {r1}");
     assert!(r1.contains("\"cuts_verified\":5"), "unexpected: {r1}");
-    assert!(r1.contains("\"host_provisioning_external\":true"), "unexpected: {r1}");
+    assert!(
+        r1.contains("\"host_provisioning_external\":true"),
+        "unexpected: {r1}"
+    );
 
     let r2 = run_rel01_g3_case("fos-1ga3").expect("fos-1ga3");
-    assert!(r2.contains("\"byte_for_byte_identical\":true"), "unexpected: {r2}");
-    assert!(r2.contains("\"divergence_input\":\"constellation.lock\""), "unexpected: {r2}");
+    assert!(
+        r2.contains("\"byte_for_byte_identical\":true"),
+        "unexpected: {r2}"
+    );
+    assert!(
+        r2.contains("\"divergence_input\":\"constellation.lock\""),
+        "unexpected: {r2}"
+    );
 
     // Raw cross-host image comparator: identical passes; 1-byte flip in SLOT-A localizes offset+partition!
     let spec_cmp = ImageBuildSpec {
@@ -31,6 +41,7 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
         init_elf: None,
         service_elf: None,
         program: None,
+        limits: SlotLimits::default(),
         version: "1.0.0".into(),
         build_id: "raw-cmp".into(),
         slot_generation: 1,
@@ -74,6 +85,7 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
         init_elf: None,
         service_elf: None,
         program: None,
+        limits: SlotLimits::default(),
         version: "1.0.0".into(),
         build_id: "guardrail-check".into(),
         slot_generation: 1,
@@ -132,15 +144,18 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
         InstallCutStage::BeforeWrite,
     );
     assert!(
-        matches!(dangling_res, Err(InstallerError::RealDeviceTargetForbidden(_))),
+        matches!(
+            dangling_res,
+            Err(InstallerError::RealDeviceTargetForbidden(_))
+        ),
         "dangling ancestor symlink was not rejected: {dangling_res:?}"
     );
 
     // Fresh-eyes regressions on fos-image CLI:
     // 1. `--program-arg` containing single quotes must produce valid RFC 8259 JSON (no `\'`).
     // 2. `inspect-journal` must reject split-brain duplicate generations (including even gen 4).
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
     let mut stub_elf = vec![0u8; 64];
     stub_elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
     stub_elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
@@ -218,12 +233,17 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let cold = split_gpt.partition("COLD-JOURNAL").expect("COLD-JOURNAL");
     let cold_off = cold.byte_offset();
     let seg0_copy = split_disk[cold_off..cold_off + JOURNAL_SEGMENT_BYTES].to_vec();
-    split_disk[cold_off + JOURNAL_SEG1_OFFSET..cold_off + JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
+    split_disk
+        [cold_off + JOURNAL_SEG1_OFFSET..cold_off + JOURNAL_SEG1_OFFSET + JOURNAL_SEGMENT_BYTES]
         .copy_from_slice(&seg0_copy);
     let split_img = reg_root.join("split-even.img");
     fs::write(&split_img, &split_disk).expect("write split-even.img");
     let split_out = Command::new(&bin)
-        .args(["inspect-journal", "--image", &split_img.display().to_string()])
+        .args([
+            "inspect-journal",
+            "--image",
+            &split_img.display().to_string(),
+        ])
         .output()
         .expect("run fos-image inspect-journal on split-brain image");
     assert!(
@@ -252,7 +272,11 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
     let short_img = reg_root.join("short-journal.img");
     fs::write(&short_img, &short_disk).expect("write short-journal.img");
     let short_out = Command::new(&bin)
-        .args(["inspect-journal", "--image", &short_img.display().to_string()])
+        .args([
+            "inspect-journal",
+            "--image",
+            &short_img.display().to_string(),
+        ])
         .output()
         .expect("run fos-image inspect-journal on short COLD-JOURNAL");
     assert_eq!(
@@ -294,8 +318,8 @@ fn fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build() {
 
 #[test]
 fn fos_c3vp_python_e2e_harness_passes() {
-    let bin = env::var("FOS_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
+    let bin =
+        env::var("FOS_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_fos-image").to_string());
     let repo_root = env::var("FOS_REPO_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {

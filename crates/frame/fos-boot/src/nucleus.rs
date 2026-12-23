@@ -41,7 +41,9 @@ use fos_nucleus_region::block_ring::{
     self, BlockBackend, BlockDeviceRuntime, BlockError, BlockOp, BlockSqe, BlockStatus,
     GptPartitionSpec, IoPriority, SQE_FLAG_FUA, VOL_RIGHT_FLUSH, VOL_RIGHT_READ, VOL_RIGHT_WRITE,
 };
-use fos_nucleus_region::bootfs::{BOOTFS_PAGE_SIZE, BootfsArchive, SealedBootfsObject};
+use fos_nucleus_region::bootfs::{
+    BOOTFS_PAGE_SIZE, Blake3Hasher, BootfsArchive, SealedBootfsObject, blake3_hash,
+};
 use fos_nucleus_region::channel::{
     ChannelError, EndpointRef, IpcRuntime, ThreadConfig, ThreadId as ChanThreadId,
 };
@@ -82,9 +84,9 @@ use fos_nucleus_region::virtio_ring_io::{
     self, BlockFrames, MAX_FRAME, NetFrames, ProbeError, ProbeFrames, VirtioBlkBackend,
 };
 use fos_nucleus_region::warden::{
-    DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity, EffectProposal,
-    ExecutionProvenance, IndependentReceiver, MediationPosture, ReceiptOutcome, ResolvedTarget,
-    RetryResolution, StandingGrant, WardenEngine, WardenError,
+    DecisionContext, DeclaredSinks, DispatchTicket, EffectClass, EffectCommitment, EffectFamily,
+    EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver, MediationPosture,
+    ReceiptOutcome, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
 };
 use fos_nucleus_region::{
     Budget, CancelKind, ProcessAccess, ROOT_REGION, RegionClosedEvent, RegionError, RegionOp,
@@ -965,9 +967,7 @@ fn read_os_release_from_bootfs(
     if !capture {
         return Ok(None);
     }
-    let len = usize::try_from(file.body_len)
-        .map_err(|_| "raw_file")?
-        .min(MAX_LOADED_IO);
+    let len = usize::try_from(file.body_len).map_err(|_| "raw_file")?;
     let mut out = Vec::new();
     budget.charge().map_err(|_| "raw_budget")?;
     out.try_reserve_exact(len).map_err(|_| "raw_budget")?;
@@ -1717,16 +1717,16 @@ pub fn read_boot_disk_context(
             })
             .map_err(|e| *e),
     );
-    let data_partition =
-        data.as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|&(first_lba, blocks, _)| DataArea {
-                first_lba,
-                blocks,
-                audit,
-                cache: BlockCache::default(),
-            });
+    // Without room for the log no program gets the volume.
+    let written = data.as_ref().ok().and_then(Option::as_ref);
+    let data_partition = written
+        .zip(audit)
+        .map(|(&(first_lba, blocks, _), audit)| DataArea {
+            first_lba,
+            blocks,
+            audit,
+            cache: BlockCache::default(),
+        });
     if signed {
         volume?;
         data?;
@@ -2022,6 +2022,7 @@ fn net_err_reason(err: NetError) -> &'static str {
         NetError::BadChecksum => "net_checksum",
         NetError::TruncatedPacket => "net_truncated",
         NetError::InvalidTcpState => "net_tcp",
+        NetError::NoMatchingFlow => "net_no_peer",
         _ => "net_proto",
     }
 }
@@ -3047,6 +3048,8 @@ pub const WITNESS_KIND_LINUX_GAP: u16 = 16;
 /// Bytes that a program wrote are gone, and the disk never got them
 /// ([`linux_lose_file`]).
 pub const WITNESS_KIND_WRITE_LOST: u16 = 17;
+/// A native program wrote one of the sectors before the audit log.
+pub const WITNESS_KIND_BLK_WRITE: u16 = 18;
 pub const WITNESS_DECISION_ALLOW: u8 = 1;
 pub const WITNESS_DECISION_DENY: u8 = 2;
 
@@ -3078,6 +3081,8 @@ pub struct AuditArea {
     blocks: u32,
     /// The head of the log, once all of it has been checked.
     known: Option<WitnessSummary>,
+    /// The log did not take its last record. See [`witness_ready_backend`].
+    refused: bool,
 }
 
 impl AuditArea {
@@ -3092,7 +3097,19 @@ impl AuditArea {
             first_lba: part.first_lba + skip,
             blocks: u32::try_from(blocks).ok().filter(|&blocks| blocks > 0)?,
             known: None,
+            refused: false,
         })
+    }
+
+    /// Keep whether the log took a write, and give that back. After a failure the disk says what
+    /// the log is, not this.
+    fn remember(
+        &mut self,
+        wrote: Result<WitnessSummary, &'static str>,
+    ) -> Result<WitnessSummary, &'static str> {
+        self.known = wrote.ok();
+        self.refused = wrote.is_err();
+        wrote
     }
 
     /// The block of the log that record `seq` is in, and its place there.
@@ -3116,7 +3133,7 @@ impl AuditArea {
 pub struct DataArea {
     pub first_lba: u64,
     pub blocks: u64,
-    pub audit: Option<AuditArea>,
+    pub audit: AuditArea,
     pub cache: BlockCache,
 }
 
@@ -3707,6 +3724,236 @@ pub struct Ext4File {
 pub enum Ext4Change<'a> {
     Write { offset: u32, data: &'a [u8] },
     Resize(u32),
+}
+
+/// One change to the data volume, just as the policy permits it and the disk gets it.
+#[derive(Clone, Copy)]
+pub enum VolumeChange<'a> {
+    /// Fill sector `number`, one of those before the audit log, with `data` and then zeros.
+    Sector {
+        number: u64,
+        data: &'a [u8],
+    },
+    /// Write all of a file durably. A new one gets the permissions `mode`.
+    Whole {
+        name: &'a str,
+        mode: u16,
+        data: &'a [u8],
+    },
+    /// Make one change to the file `ino`, which must still be called `name`.
+    File {
+        name: &'a str,
+        ino: u32,
+        change: Ext4Change<'a>,
+    },
+    /// Change the permissions of a file or directory.
+    SetMode {
+        name: &'a str,
+        mode: u16,
+    },
+    MakeDir {
+        name: &'a str,
+        mode: u16,
+    },
+    Remove {
+        name: &'a str,
+        dir: bool,
+    },
+    Rename {
+        old: &'a str,
+        new: &'a str,
+    },
+}
+
+/// What the policy and the audit log call a sector. No file can have such a name.
+fn sector_name(number: u64) -> &'static str {
+    match number {
+        1 => "sector:1",
+        2 => "sector:2",
+        3 => "sector:3",
+        _ => "sector:none",
+    }
+}
+
+impl<'a> VolumeChange<'a> {
+    /// What it changes. Of a rename, the old name.
+    fn name(&self) -> &'a str {
+        match *self {
+            Self::Sector { number, .. } => sector_name(number),
+            Self::Whole { name, .. }
+            | Self::File { name, .. }
+            | Self::SetMode { name, .. }
+            | Self::MakeDir { name, .. }
+            | Self::Remove { name, .. }
+            | Self::Rename { old: name, .. } => name,
+        }
+    }
+
+    /// All of it, so that leave for one change is none for another. Lengths come before what
+    /// they measure, so no two changes give the same bytes to the hash.
+    fn frozen(&self) -> Frozen {
+        let none: &[u8] = &[];
+        let (tag, numbers, new, data) = match *self {
+            Self::Sector { number, data } => (0, [number, 0], "", data),
+            Self::Whole { mode, data, .. } => (1, [u64::from(mode), 0], "", data),
+            Self::File { ino, change, .. } => match change {
+                Ext4Change::Write { offset, data } => {
+                    (2, [u64::from(ino), u64::from(offset)], "", data)
+                }
+                Ext4Change::Resize(size) => (3, [u64::from(ino), u64::from(size)], "", none),
+            },
+            Self::SetMode { mode, .. } => (4, [u64::from(mode), 0], "", none),
+            Self::MakeDir { mode, .. } => (5, [u64::from(mode), 0], "", none),
+            Self::Remove { dir, .. } => (6, [u64::from(dir), 0], "", none),
+            Self::Rename { new, .. } => (7, [0, 0], new, none),
+        };
+        Frozen::new([tag, numbers[0], numbers[1]], self.name(), new, data)
+    }
+}
+
+/// How something leaves the machine for a program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetWay {
+    /// Connect, send it all and hear the answer.
+    Tcp,
+    Http,
+    Udp,
+    Dns,
+    /// Open a connection that sends later.
+    Connect,
+    /// Let somebody connect to the program.
+    Accept,
+    /// Answer whoever did.
+    Reply,
+}
+
+/// One thing that the machine sends for a program, just as the policy permits it and the device
+/// gets it.
+#[derive(Clone, Copy)]
+struct NetSend<'a> {
+    way: NetWay,
+    /// The far end, or zeros while nobody knows who that is.
+    ip: [u8; 4],
+    port: u16,
+    /// The program's own port, or 0 if the driver picks one.
+    own_port: u16,
+    data: &'a [u8],
+}
+
+impl<'a> NetSend<'a> {
+    fn to(way: NetWay, ip: [u8; 4], port: u16, data: &'a [u8]) -> Self {
+        let own_port = 0;
+        Self {
+            way,
+            ip,
+            port,
+            own_port,
+            data,
+        }
+    }
+
+    fn connect(ip: [u8; 4], port: u16, own_port: u16) -> Self {
+        Self {
+            own_port,
+            ..Self::to(NetWay::Connect, ip, port, b"")
+        }
+    }
+
+    fn accept(own_port: u16) -> Self {
+        Self {
+            own_port,
+            ..Self::to(NetWay::Accept, [0; 4], 0, b"")
+        }
+    }
+
+    fn reply(conn: &TcpAcceptedState, data: &'a [u8]) -> Self {
+        Self {
+            own_port: conn.local_port,
+            ..Self::to(NetWay::Reply, conn.remote_ip, conn.remote_port, data)
+        }
+    }
+
+    /// The place that the signed policy has to name for this: the far end, or without an address
+    /// the program's own port, for whoever connects there.
+    fn place(&self) -> (Option<[u8; 4]>, u16) {
+        match self.way {
+            NetWay::Accept | NetWay::Reply => (None, self.own_port),
+            _ => (Some(self.ip), self.port),
+        }
+    }
+
+    /// The uses that it takes. That of a reply was taken when the caller came.
+    fn uses(&self) -> u64 {
+        u64::from(self.way != NetWay::Reply)
+    }
+
+    /// All of it, as for [`VolumeChange::frozen`], and no change to the volume has the same hash.
+    fn frozen(&self) -> Frozen {
+        let ip = u64::from(u32::from_be_bytes(self.ip));
+        let ports = (u64::from(self.port) << 16) | u64::from(self.own_port);
+        Frozen::new([8 + self.way as u64, ip, ports], "", "", self.data)
+    }
+}
+
+/// What one effect does, as its intent holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Frozen {
+    digest: [u8; 32],
+    /// What it takes from an allowance of bytes.
+    bytes: u64,
+}
+
+impl Frozen {
+    /// `numbers` say what the rest is. The hash also has the lengths of the two names, and `data`
+    /// comes last, so nothing else gives it the same bytes.
+    fn new(numbers: [u64; 3], name: &str, new: &str, data: &[u8]) -> Self {
+        let mut hash = Blake3Hasher::new();
+        for number in numbers {
+            hash.update(&number.to_le_bytes());
+        }
+        for text in [name, new] {
+            hash.update(&(text.len() as u64).to_le_bytes());
+        }
+        hash.update(name.as_bytes());
+        hash.update(new.as_bytes());
+        hash.update(data);
+        Self {
+            digest: hash.finalize(),
+            bytes: data.len() as u64,
+        }
+    }
+
+    /// Refuse if the intent behind `leave` holds anything but this. Each driver asks before its
+    /// first step, so leave for one thing is none for another, whoever mixed them up.
+    fn fits(&self, leave: &DispatchTicket) -> Result<(), &'static str> {
+        if leave.observed().commitment == self.commitment() {
+            Ok(())
+        } else {
+            Err("other_leave")
+        }
+    }
+
+    /// Only bytes.
+    fn of(payload: &[u8]) -> Self {
+        Self {
+            digest: blake3_hash(payload),
+            bytes: payload.len() as u64,
+        }
+    }
+
+    /// The first eight bytes of the hash.
+    fn short(&self) -> u64 {
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&self.digest[..8]);
+        u64::from_le_bytes(first)
+    }
+
+    fn commitment(&self) -> EffectCommitment {
+        EffectCommitment::FrozenEffect {
+            payload_digest: self.digest,
+            payload_size: self.bytes.max(1),
+        }
+    }
 }
 
 fn ext4_bit_is_free(bitmap: &[u8], bit: u32) -> bool {
@@ -5248,6 +5495,7 @@ fn witness_kind_name(kind: u16) -> &'static [u8] {
         WITNESS_KIND_EXT4_CHMOD => b"ext4_chmod",
         WITNESS_KIND_LINUX_GAP => b"linux_gap",
         WITNESS_KIND_WRITE_LOST => b"write_lost",
+        WITNESS_KIND_BLK_WRITE => b"blk_write",
         _ => b"unknown",
     }
 }
@@ -5494,6 +5742,26 @@ fn witness_append_backend<B: BlockBackend<SECTOR>>(
         count: seq,
         head_hash,
     })
+}
+
+/// Check the log, and whether it has a number for the next record. If it refused the last one, it
+/// must also take a write where the next one goes, which leaves that block as it is.
+#[inline(never)]
+fn witness_ready_backend<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    area: AuditArea,
+    budget: &mut AllocBudget,
+) -> Result<WitnessSummary, &'static str> {
+    let newest = audit_check(backend, area, budget)?;
+    let (index, at) = area.place(newest.count + 1);
+    if at == WITNESS_REC_BYTES && newest.count >= AUDIT_LAST {
+        return Err("witness_full");
+    }
+    if area.refused {
+        let block = audit_read(backend, area, index, budget)?;
+        audit_write(backend, area, index, &block, budget)?;
+    }
+    Ok(newest)
 }
 
 fn push_hex8(bs: &mut BoundedSlice<'_>, bytes: &[u8]) {
@@ -5890,6 +6158,22 @@ impl DiskBackendOp for WitnessAppendOp<'_> {
             self.target,
             budget,
         )
+    }
+}
+
+struct WitnessReadyOp {
+    area: AuditArea,
+}
+
+impl DiskBackendOp for WitnessReadyOp {
+    type Output = WitnessSummary;
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<WitnessSummary, &'static str> {
+        witness_ready_backend(backend, self.area, budget)
     }
 }
 
@@ -6608,14 +6892,23 @@ pub trait LoadedIo {
     fn console_write(&mut self, bytes: &[u8]) -> Result<usize, &'static str>;
     fn console_read(&mut self, out: &mut [u8]) -> Result<usize, &'static str>;
     fn net_info(&self) -> Option<([u8; 4], [u8; 4])>;
-    fn net_tcp(&mut self, port: u16, payload: &[u8], out: &mut [u8])
-    -> Result<usize, &'static str>;
+    /// Each call that starts to send for a program or changes the volume takes
+    /// the ticket of the policy's decision, so none can come before it.
+    fn net_tcp(
+        &mut self,
+        leave: &DispatchTicket,
+        port: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, &'static str>;
 
     /// A connection to `port` at `ip` for [`Self::net_stream_run`] to open.
     /// It leaves from `local`, or from a port of its own if that is 0, and
-    /// `seed` picks its first sequence number.
+    /// `seed` picks its first sequence number. There is no other way to get
+    /// one, so whoever has a [`TcpStream`] had a ticket.
     fn net_stream(
         &mut self,
+        leave: &DispatchTicket,
         ip: [u8; 4],
         port: u16,
         local: u16,
@@ -6633,12 +6926,14 @@ pub trait LoadedIo {
     ) -> Result<usize, StreamError>;
     fn net_http(
         &mut self,
+        leave: &DispatchTicket,
         port: u16,
         path: &str,
         out: &mut [u8],
     ) -> Result<(u16, usize), &'static str>;
     fn net_udp(
         &mut self,
+        leave: &DispatchTicket,
         remote_ip: [u8; 4],
         port: u16,
         payload: &[u8],
@@ -6646,23 +6941,27 @@ pub trait LoadedIo {
     ) -> Result<usize, &'static str>;
     fn net_dns(
         &mut self,
+        leave: &DispatchTicket,
         remote_ip: [u8; 4],
         port: u16,
         host: &[u8],
     ) -> Result<DnsARecord, &'static str>;
+    /// Let somebody connect to `local_port` and say something. After
+    /// `net_no_peer` or `no_dev` nothing has left the machine.
     fn net_tcp_accept(
         &mut self,
+        leave: &DispatchTicket,
         local_port: u16,
         accept_seq: u32,
         req_out: &mut [u8],
     ) -> Result<(TcpAcceptedState, usize), &'static str>;
     fn net_tcp_reply(
         &mut self,
+        leave: &DispatchTicket,
         conn: TcpAcceptedState,
         response: &[u8],
     ) -> Result<usize, &'static str>;
     fn blk_info(&self) -> Option<(u64, u64)>;
-    fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str>;
     fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str>;
     /// What may be done with the volume, or why it is refused.
     fn ext4_available(&mut self) -> Result<Ext4Access, &'static str>;
@@ -6694,26 +6993,14 @@ pub trait LoadedIo {
     fn keeps_program(&self, _file: &Ext4File, _head: &[u8], _sha256: &[u8; 32]) -> bool {
         false
     }
-    /// Write all of a file durably. A new one gets the permissions `mode`.
-    fn ext4_write_file(&mut self, name: &str, mode: u16, data: &[u8]) -> Result<(), &'static str>;
-    fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str> {
-        self.ext4_write_file(name, 0o644, data)
-    }
-    /// Change the permissions of a file or directory.
-    fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str>;
-    /// Make one change to the file `ino`, which must still be called `name`.
-    fn ext4_change_file(
+    /// Make one change to the volume. There is no other call for that, and
+    /// [`change_volume`] is the one place that has a ticket for it. Only
+    /// [`VolumeChange::File`] gives a map, that of the file as it is now.
+    fn volume_change(
         &mut self,
-        name: &str,
-        ino: u32,
-        change: Ext4Change<'_>,
-    ) -> Result<Ext4File, &'static str>;
-    fn ext4_make_dir(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str>;
-    fn ext4_mkdir(&mut self, rel_path: &str) -> Result<(), &'static str> {
-        self.ext4_make_dir(rel_path, 0o755)
-    }
-    fn ext4_unlink(&mut self, rel_path: &str, remove_dir: bool) -> Result<(), &'static str>;
-    fn ext4_rename(&mut self, old_rel: &str, new_rel: &str) -> Result<(), &'static str>;
+        leave: &DispatchTicket,
+        change: VolumeChange<'_>,
+    ) -> Result<Option<Ext4File>, &'static str>;
     fn witness_append(
         &mut self,
         kind: u16,
@@ -6721,6 +7008,9 @@ pub trait LoadedIo {
         outcome: u8,
         target: &str,
     ) -> Result<WitnessSummary, &'static str>;
+    /// Whether the audit log takes a record, for whoever is about to do something that gets its
+    /// record only afterwards. Once the log has refused one, this fails until a write to it works.
+    fn witness_ready(&mut self) -> Result<(), &'static str>;
     fn witness_read(&mut self, out: &mut [u8]) -> Result<(WitnessSummary, usize), &'static str>;
 }
 
@@ -6758,6 +7048,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_tcp(
         &mut self,
+        _leave: &DispatchTicket,
         _port: u16,
         _payload: &[u8],
         _out: &mut [u8],
@@ -6767,6 +7058,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_stream(
         &mut self,
+        _leave: &DispatchTicket,
         _ip: [u8; 4],
         _port: u16,
         _local: u16,
@@ -6787,6 +7079,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_http(
         &mut self,
+        _leave: &DispatchTicket,
         _port: u16,
         _path: &str,
         _out: &mut [u8],
@@ -6796,6 +7089,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_udp(
         &mut self,
+        _leave: &DispatchTicket,
         _remote_ip: [u8; 4],
         _port: u16,
         _payload: &[u8],
@@ -6806,6 +7100,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_dns(
         &mut self,
+        _leave: &DispatchTicket,
         _remote_ip: [u8; 4],
         _port: u16,
         _host: &[u8],
@@ -6815,6 +7110,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_tcp_accept(
         &mut self,
+        _leave: &DispatchTicket,
         _local_port: u16,
         _accept_seq: u32,
         _req_out: &mut [u8],
@@ -6824,6 +7120,7 @@ impl LoadedIo for NoLoadedIo {
 
     fn net_tcp_reply(
         &mut self,
+        _leave: &DispatchTicket,
         _conn: TcpAcceptedState,
         _response: &[u8],
     ) -> Result<usize, &'static str> {
@@ -6832,10 +7129,6 @@ impl LoadedIo for NoLoadedIo {
 
     fn blk_info(&self) -> Option<(u64, u64)> {
         None
-    }
-
-    fn blk_write(&mut self, _rel_sector: u64, _data: &[u8]) -> Result<(), &'static str> {
-        Err("no_dev")
     }
 
     fn blk_read(&mut self, _rel_sector: u64, _out: &mut [u8]) -> Result<usize, &'static str> {
@@ -6876,37 +7169,11 @@ impl LoadedIo for NoLoadedIo {
         Err("no_dev")
     }
 
-    fn ext4_write_file(
+    fn volume_change(
         &mut self,
-        _name: &str,
-        _mode: u16,
-        _data: &[u8],
-    ) -> Result<(), &'static str> {
-        Err("no_dev")
-    }
-
-    fn ext4_set_mode(&mut self, _rel_path: &str, _mode: u16) -> Result<(), &'static str> {
-        Err("no_dev")
-    }
-
-    fn ext4_change_file(
-        &mut self,
-        _name: &str,
-        _ino: u32,
-        _change: Ext4Change<'_>,
-    ) -> Result<Ext4File, &'static str> {
-        Err("no_dev")
-    }
-
-    fn ext4_make_dir(&mut self, _rel_path: &str, _mode: u16) -> Result<(), &'static str> {
-        Err("no_dev")
-    }
-
-    fn ext4_unlink(&mut self, _rel_path: &str, _remove_dir: bool) -> Result<(), &'static str> {
-        Err("no_dev")
-    }
-
-    fn ext4_rename(&mut self, _old_rel: &str, _new_rel: &str) -> Result<(), &'static str> {
+        _leave: &DispatchTicket,
+        _change: VolumeChange<'_>,
+    ) -> Result<Option<Ext4File>, &'static str> {
         Err("no_dev")
     }
 
@@ -6917,6 +7184,10 @@ impl LoadedIo for NoLoadedIo {
         _outcome: u8,
         _target: &str,
     ) -> Result<WitnessSummary, &'static str> {
+        Err("no_dev")
+    }
+
+    fn witness_ready(&mut self) -> Result<(), &'static str> {
         Err("no_dev")
     }
 
@@ -6938,6 +7209,30 @@ pub struct NativeLoadedIo<'a, 'c, 'n, 'd> {
 }
 
 impl<'d> NativeLoadedIo<'_, '_, '_, 'd> {
+    /// Make one change to the volume for whoever puts the machine together, before a program
+    /// runs. It asks no policy and leaves no record. The kernel has its drivers as a
+    /// [`LoadedIo`], which has no such call.
+    pub fn change_without_leave(
+        &mut self,
+        change: VolumeChange<'_>,
+    ) -> Result<Option<Ext4File>, &'static str> {
+        match change {
+            VolumeChange::Sector { number, data } => {
+                let (disk, area) = self.data()?;
+                user_blk_write_on_disk(disk, area, number, data, DISK_POLLS)?;
+            }
+            VolumeChange::Whole { name, mode, data } => self.ext4_write_file(name, mode, data)?,
+            VolumeChange::File { name, ino, change } => {
+                return self.ext4_change_file(name, ino, change).map(Some);
+            }
+            VolumeChange::SetMode { name, mode } => self.ext4_set_mode(name, mode)?,
+            VolumeChange::MakeDir { name, mode } => self.ext4_make_dir(name, mode)?,
+            VolumeChange::Remove { name, dir } => self.ext4_unlink(name, dir)?,
+            VolumeChange::Rename { old, new } => self.ext4_rename(old, new)?,
+        }
+        Ok(None)
+    }
+
     /// The disk and its data partition.
     fn data(&mut self) -> Result<(&mut (dyn Disk + 'd), &mut DataArea), &'static str> {
         let disk = self.disk.as_deref_mut();
@@ -6961,7 +7256,7 @@ impl<'d> NativeLoadedIo<'_, '_, '_, 'd> {
         &mut self,
     ) -> Result<(&mut (dyn Disk + 'd), &mut AuditArea, &mut BlockCache), &'static str> {
         let (disk, DataArea { audit, cache, .. }) = self.data()?;
-        Ok((disk, audit.as_mut().ok_or("no_dev")?, cache))
+        Ok((disk, audit, cache))
     }
 
     #[inline(never)]
@@ -6973,6 +7268,73 @@ impl<'d> NativeLoadedIo<'_, '_, '_, 'd> {
         };
         self.next_ephemeral_port = if port >= 60_000 { 49_200 } else { port + 1 };
         port
+    }
+
+    #[inline(never)]
+    fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4SetModeOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            mode,
+        })
+    }
+
+    #[inline(never)]
+    fn ext4_write_file(&mut self, name: &str, mode: u16, data: &[u8]) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4WriteSyncOp {
+            data_first_lba,
+            data_blocks,
+            name,
+            mode,
+            data,
+        })
+    }
+
+    #[inline(never)]
+    fn ext4_change_file(
+        &mut self,
+        name: &str,
+        ino: u32,
+        change: Ext4Change<'_>,
+    ) -> Result<Ext4File, &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4ChangeOp {
+            data_first_lba,
+            data_blocks,
+            name,
+            ino,
+            change,
+        })
+    }
+
+    #[inline(never)]
+    fn ext4_make_dir(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4MkdirOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            mode,
+        })
+    }
+
+    #[inline(never)]
+    fn ext4_unlink(&mut self, rel_path: &str, remove_dir: bool) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4UnlinkOp {
+            data_first_lba,
+            data_blocks,
+            rel_path,
+            remove_dir,
+        })
+    }
+
+    #[inline(never)]
+    fn ext4_rename(&mut self, old_rel: &str, new_rel: &str) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4RenameOp {
+            data_first_lba,
+            data_blocks,
+            old_rel,
+            new_rel,
+        })
     }
 }
 
@@ -7064,10 +7426,13 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_tcp(
         &mut self,
+        leave: &DispatchTicket,
         port: u16,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, &'static str> {
+        let what = NetSend::to(NetWay::Tcp, LAB_GATEWAY, port, payload);
+        what.frozen().fits(leave)?;
         let local_port = self.alloc_local_port();
         let Some((nic, arp)) = self.net.as_mut() else {
             return Err("no_dev");
@@ -7088,11 +7453,13 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
 
     fn net_stream(
         &mut self,
+        leave: &DispatchTicket,
         ip: [u8; 4],
         port: u16,
         local: u16,
         seed: u64,
     ) -> Result<TcpStream, &'static str> {
+        NetSend::connect(ip, port, local).frozen().fits(leave)?;
         let local_port = if local == 0 {
             self.alloc_local_port()
         } else {
@@ -7152,10 +7519,13 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_http(
         &mut self,
+        leave: &DispatchTicket,
         port: u16,
         path: &str,
         out: &mut [u8],
     ) -> Result<(u16, usize), &'static str> {
+        let what = NetSend::to(NetWay::Http, LAB_GATEWAY, port, path.as_bytes());
+        what.frozen().fits(leave)?;
         let local_port = self.alloc_local_port();
         let Some((nic, arp)) = self.net.as_mut() else {
             return Err("no_dev");
@@ -7178,11 +7548,14 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_udp(
         &mut self,
+        leave: &DispatchTicket,
         remote_ip: [u8; 4],
         port: u16,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, &'static str> {
+        let what = NetSend::to(NetWay::Udp, remote_ip, port, payload);
+        what.frozen().fits(leave)?;
         let local_port = self.alloc_local_port();
         let Some((nic, arp)) = self.net.as_mut() else {
             return Err("no_dev");
@@ -7204,10 +7577,13 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_dns(
         &mut self,
+        leave: &DispatchTicket,
         remote_ip: [u8; 4],
         port: u16,
         host: &[u8],
     ) -> Result<DnsARecord, &'static str> {
+        let what = NetSend::to(NetWay::Dns, remote_ip, port, host);
+        what.frozen().fits(leave)?;
         let local_port = self.alloc_local_port();
         let txid = local_port ^ 0x4242;
         let Some((nic, arp)) = self.net.as_mut() else {
@@ -7230,10 +7606,12 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_tcp_accept(
         &mut self,
+        leave: &DispatchTicket,
         local_port: u16,
         accept_seq: u32,
         req_out: &mut [u8],
     ) -> Result<(TcpAcceptedState, usize), &'static str> {
+        NetSend::accept(local_port).frozen().fits(leave)?;
         let Some((nic, arp)) = self.net.as_mut() else {
             return Err("no_dev");
         };
@@ -7252,9 +7630,11 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     #[inline(never)]
     fn net_tcp_reply(
         &mut self,
+        leave: &DispatchTicket,
         conn: TcpAcceptedState,
         response: &[u8],
     ) -> Result<usize, &'static str> {
+        NetSend::reply(&conn, response).frozen().fits(leave)?;
         let Some((nic, _arp)) = self.net.as_mut() else {
             return Err("no_dev");
         };
@@ -7264,12 +7644,6 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     fn blk_info(&self) -> Option<(u64, u64)> {
         let data = self.data_partition.as_ref()?;
         self.disk.is_some().then_some((data.first_lba, data.blocks))
-    }
-
-    #[inline(never)]
-    fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str> {
-        let (disk, area) = self.data()?;
-        user_blk_write_on_disk(disk, area, rel_sector, data, DISK_POLLS)
     }
 
     #[inline(never)]
@@ -7364,70 +7738,13 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4SetModeOp {
-            data_first_lba,
-            data_blocks,
-            rel_path,
-            mode,
-        })
-    }
-
-    #[inline(never)]
-    fn ext4_write_file(&mut self, name: &str, mode: u16, data: &[u8]) -> Result<(), &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4WriteSyncOp {
-            data_first_lba,
-            data_blocks,
-            name,
-            mode,
-            data,
-        })
-    }
-
-    #[inline(never)]
-    fn ext4_change_file(
+    fn volume_change(
         &mut self,
-        name: &str,
-        ino: u32,
-        change: Ext4Change<'_>,
-    ) -> Result<Ext4File, &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4ChangeOp {
-            data_first_lba,
-            data_blocks,
-            name,
-            ino,
-            change,
-        })
-    }
-
-    #[inline(never)]
-    fn ext4_make_dir(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4MkdirOp {
-            data_first_lba,
-            data_blocks,
-            rel_path,
-            mode,
-        })
-    }
-
-    #[inline(never)]
-    fn ext4_unlink(&mut self, rel_path: &str, remove_dir: bool) -> Result<(), &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4UnlinkOp {
-            data_first_lba,
-            data_blocks,
-            rel_path,
-            remove_dir,
-        })
-    }
-
-    #[inline(never)]
-    fn ext4_rename(&mut self, old_rel: &str, new_rel: &str) -> Result<(), &'static str> {
-        self.on_data(|data_first_lba, data_blocks| Ext4RenameOp {
-            data_first_lba,
-            data_blocks,
-            old_rel,
-            new_rel,
-        })
+        leave: &DispatchTicket,
+        change: VolumeChange<'_>,
+    ) -> Result<Option<Ext4File>, &'static str> {
+        change.frozen().fits(leave)?;
+        self.change_without_leave(change)
     }
 
     #[inline(never)]
@@ -7446,11 +7763,19 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
             outcome,
             target,
         };
-        // After a failure the disk says what the log is, not this.
-        area.known = None;
-        let newest = with_disk_backend(disk, DISK_POLLS, cache, op)?;
-        area.known = Some(newest);
-        Ok(newest)
+        let wrote = with_disk_backend(disk, DISK_POLLS, cache, op);
+        area.remember(wrote)
+    }
+
+    #[inline(never)]
+    fn witness_ready(&mut self) -> Result<(), &'static str> {
+        let (disk, area, cache) = self.audit()?;
+        if area.known.is_some() && !area.refused {
+            return Ok(());
+        }
+        let op = WitnessReadyOp { area: *area };
+        let ready = with_disk_backend(disk, DISK_POLLS, cache, op);
+        area.remember(ready).map(|_| ())
     }
 
     #[inline(never)]
@@ -8802,6 +9127,9 @@ struct LoadedIpcState {
     escrow_entries: [Option<EscrowEntry>; MAX_LOADED_ESCROW],
     subregions: [Option<RegionId>; MAX_LOADED_SUBREGIONS],
     subregions_closed: u64,
+    /// The policy for what the network and block services do for this program. It is there from
+    /// the first `OPEN:NET` or `OPEN:BLK` on.
+    warden: Vec<KernelWarden>,
 }
 
 impl LoadedIpcState {
@@ -8855,6 +9183,7 @@ fn ensure_loaded_ipc<'a>(
             escrow_entries: [None; MAX_LOADED_ESCROW],
             subregions: [None; MAX_LOADED_SUBREGIONS],
             subregions_closed: 0,
+            warden: Vec::new(),
         });
     }
     slot.first_mut().ok_or(AbiErr::NoMemory)
@@ -9327,6 +9656,224 @@ fn alloc_zeroed_buf(len: usize, budget: &mut AllocBudget) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// What a program asks the network service to send.
+#[derive(Clone, Copy)]
+enum NetAsk<'a> {
+    Tcp(&'a [u8]),
+    Http(&'a str),
+    Udp(&'a [u8]),
+    Dns(&'a [u8]),
+}
+
+/// Take `PORT:REST` apart. Neither may be missing.
+fn port_and_rest(raw: &[u8]) -> Option<(u16, &[u8])> {
+    let colon = raw.iter().position(|&b| b == b':')?;
+    let port = u16::try_from(parse_u64_ascii(&raw[..colon])?).ok()?;
+    let rest = &raw[colon + 1..];
+    (port > 0 && !rest.is_empty()).then_some((port, rest))
+}
+
+/// Answer one request to the network service. What it sends for a program goes through that
+/// program's policy, as what a Linux program sends does, and leaves the same audit records.
+#[inline(never)]
+fn loaded_net_request<I: LoadedIo>(
+    services: &mut I,
+    warden: Option<&mut KernelWarden>,
+    body: &[u8],
+    reply: &mut BoundedSlice<'_>,
+    budget: &mut AllocBudget,
+) {
+    if body == b"NET:INFO" {
+        if let Some((ip, gw)) = services.net_info() {
+            reply.push_bytes(b"OK:ip=");
+            reply.push_ipv4(ip);
+            reply.push_bytes(b" gw=");
+            reply.push_ipv4(gw);
+        } else {
+            reply.push_bytes(b"ERR:NO_DEV");
+        }
+        return;
+    }
+    let asked = if let Some(rest) = body.strip_prefix(b"TCP:") {
+        port_and_rest(rest).map(|(port, data)| (port, NetAsk::Tcp(data)))
+    } else if let Some(rest) = body.strip_prefix(b"HTTP:") {
+        port_and_rest(rest).and_then(|(port, path)| {
+            let path = core::str::from_utf8(path).ok()?;
+            let sound = path.starts_with('/') && path.bytes().all(|b| b.is_ascii_graphic());
+            sound.then_some((port, NetAsk::Http(path)))
+        })
+    } else if let Some(rest) = body.strip_prefix(b"UDP:") {
+        port_and_rest(rest).map(|(port, data)| (port, NetAsk::Udp(data)))
+    } else if let Some(rest) = body.strip_prefix(b"DNS:") {
+        let (port, host) = port_and_rest(rest).unwrap_or((53, rest));
+        let named = !host.is_empty() && !host.contains(&b':');
+        named.then_some((port, NetAsk::Dns(host)))
+    } else {
+        reply.push_bytes(b"ERR:BAD_CMD");
+        return;
+    };
+    let (Some((port, ask)), Some(warden)) = (asked, warden) else {
+        reply.push_bytes(b"ERR:BAD_ARG");
+        return;
+    };
+    let (kind, way, data) = match ask {
+        NetAsk::Tcp(data) => (WITNESS_KIND_NET_CONNECT, NetWay::Tcp, data),
+        NetAsk::Http(path) => (WITNESS_KIND_NET_CONNECT, NetWay::Http, path.as_bytes()),
+        NetAsk::Udp(data) => (WITNESS_KIND_NET_UDP, NetWay::Udp, data),
+        NetAsk::Dns(host) => (WITNESS_KIND_NET_DNS, NetWay::Dns, host),
+    };
+    let ip = if port == 53 && matches!(ask, NetAsk::Udp(_) | NetAsk::Dns(_)) {
+        QEMU_DNS_IP
+    } else {
+        LAB_GATEWAY
+    };
+    let mut target_buf = [0u8; 24];
+    let target = format_ipv4_port(ip, port, &mut target_buf);
+    let what = NetSend::to(way, ip, port, data);
+    // While audit is degraded the gateway refuses `channel_send`, so no request gets here.
+    let Ok(ticket) = warden.authorize_net_egress(&what, false, budget) else {
+        let (kind, deny) = (WITNESS_KIND_POLICY_DENY, WITNESS_DECISION_DENY);
+        let denied = linux_witness_record(Some(services), kind, deny, LINUX_EACCES as u8, target);
+        if denied.is_ok() {
+            reply.push_bytes(b"ERR:DENIED");
+        } else {
+            reply.push_bytes(b"ERR:IO:witness");
+        }
+        return;
+    };
+    let head = if matches!(ask, NetAsk::Http(_)) {
+        12
+    } else {
+        3
+    };
+    let Some(mut answer) = alloc_zeroed_buf(MAX_LOADED_IO.saturating_sub(head), budget) else {
+        warden.withdraw(ticket);
+        reply.push_bytes(b"ERR:NOMEM");
+        return;
+    };
+    let allow = WITNESS_DECISION_ALLOW;
+    if linux_witness_record(Some(&mut *services), kind, allow, 0, target).is_err() {
+        warden.withdraw(ticket);
+        reply.push_bytes(b"ERR:IO:witness");
+        return;
+    }
+    let out = answer.as_mut_slice();
+    let done = match ask {
+        NetAsk::Tcp(data) => services
+            .net_tcp(&ticket, port, data, out)
+            .map(|len| (None, len)),
+        NetAsk::Http(path) => services
+            .net_http(&ticket, port, path, out)
+            .map(|(status, len)| (Some(status), len)),
+        NetAsk::Udp(data) => services
+            .net_udp(&ticket, ip, port, data, out)
+            .map(|len| (None, len)),
+        NetAsk::Dns(host) => services.net_dns(&ticket, ip, port, host).map(|found| {
+            let mut line = BoundedSlice::new(out);
+            line.push_ipv4(found.ip);
+            line.push_bytes(b":");
+            line.push_u64(u64::from(found.ttl));
+            (None, line.as_slice().len())
+        }),
+    };
+    warden.settle(ticket, done.is_ok());
+    match done {
+        Ok(_)
+            if label_before_read(warden, Some(&mut *services), LabelSource::Net, budget)
+                .is_err() =>
+        {
+            reply.push_bytes(b"ERR:IO:witness");
+        }
+        Ok((status, len)) => {
+            reply.push_bytes(b"OK:");
+            if let Some(status) = status {
+                reply.push_u64(u64::from(status));
+                reply.push_bytes(b":");
+            }
+            reply.push_bytes(&answer[..len.min(answer.len())]);
+        }
+        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
+        Err(reason) => {
+            reply.push_bytes(b"ERR:NET:");
+            reply.push_bytes(reason.as_bytes());
+        }
+    }
+}
+
+/// Make one change to the volume for a native program, and record it as `kind`. If this returns
+/// false the program does not get it, and `reply` says why.
+#[inline(never)]
+fn loaded_volume_change<I: LoadedIo>(
+    services: &mut I,
+    warden: Option<&mut KernelWarden>,
+    kind: u16,
+    change: VolumeChange<'_>,
+    reply: &mut BoundedSlice<'_>,
+    budget: &mut AllocBudget,
+) -> bool {
+    let Some(warden) = warden else {
+        reply.push_bytes(b"ERR:DENIED");
+        return false;
+    };
+    // While audit is degraded the gateway refuses `channel_send`, so no request gets here.
+    match change_volume(warden, services, change, false, budget) {
+        Ok(Ok(_)) => {
+            let (allow, name) = (WITNESS_DECISION_ALLOW, change.name());
+            if linux_witness_record(Some(services), kind, allow, 0, name).is_ok() {
+                return true;
+            }
+            reply.push_bytes(b"ERR:IO:witness");
+        }
+        Ok(Err(reason)) => push_service_error(reply, reason),
+        Err(errno) if errno == -LINUX_EACCES => reply.push_bytes(b"ERR:DENIED"),
+        Err(_) => reply.push_bytes(b"ERR:IO:witness"),
+    }
+    false
+}
+
+/// Say why a service did not do what a native program asked for.
+fn push_service_error(reply: &mut BoundedSlice<'_>, reason: &'static str) {
+    match reason {
+        "out_of_range" => reply.push_bytes(b"ERR:OUT_OF_RANGE"),
+        "bad_arg" => reply.push_bytes(b"ERR:BAD_ARG"),
+        "no_dev" => reply.push_bytes(b"ERR:NO_DEV"),
+        "enoent" => reply.push_bytes(b"ERR:ENOENT"),
+        _ => {
+            reply.push_bytes(b"ERR:IO:");
+            reply.push_bytes(reason.as_bytes());
+        }
+    }
+}
+
+/// Give a native program the bytes that a service has read from what `name` names, once its
+/// label says that it has them.
+#[inline(never)]
+fn loaded_volume_read<I: LoadedIo>(
+    services: &mut I,
+    warden: Option<&mut KernelWarden>,
+    name: &str,
+    bytes: Result<&[u8], &'static str>,
+    reply: &mut BoundedSlice<'_>,
+    budget: &mut AllocBudget,
+) {
+    let Some(warden) = warden else {
+        reply.push_bytes(b"ERR:DENIED");
+        return;
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(reason) => return push_service_error(reply, reason),
+    };
+    if warden.secret.covers(name)
+        && label_before_read(warden, Some(services), LabelSource::Secret, budget).is_err()
+    {
+        reply.push_bytes(b"ERR:IO:witness");
+        return;
+    }
+    reply.push_bytes(b"OK:");
+    reply.push_bytes(bytes);
+}
+
 /// Dispatch one capability-scoped request sent to a kernel service endpoint
 /// (`Bootstrap`, `Console`, `Net`, or `Block`) and queue its reply on the peer.
 #[inline(never)]
@@ -9450,36 +9997,27 @@ fn handle_service_send<I: LoadedIo>(
                     return;
                 }
                 reply.push_bytes(b"ERR:NO_DEV");
-            } else if body == b"OPEN:NET" {
-                if services.net_info().is_some() {
+            } else if matches!(body, b"OPEN:NET" | b"OPEN:BLK") {
+                let (there, service, opened): (_, _, &[u8]) = if body == b"OPEN:NET" {
+                    (services.net_info().is_some(), ServiceKind::Net, b"OK:NET")
+                } else {
+                    let there = services.blk_info().is_some();
+                    (there, ServiceKind::Block, b"OK:BLK")
+                };
+                if !there {
+                    reply.push_bytes(b"ERR:NO_DEV");
+                } else if ipc.warden.is_empty()
+                    && alloc_warden(services.os_release(), handles.child as u64, budget)
+                        .map(|warden| ipc.warden = warden)
+                        .is_err()
+                {
+                    reply.push_bytes(b"ERR:NOMEM");
+                } else {
                     open_service_endpoint(
-                        sched,
-                        handles,
-                        ipc,
-                        ep_idx,
-                        svc_ep,
-                        ServiceKind::Net,
-                        b"OK:NET",
-                        budget,
+                        sched, handles, ipc, ep_idx, svc_ep, service, opened, budget,
                     );
                     return;
                 }
-                reply.push_bytes(b"ERR:NO_DEV");
-            } else if body == b"OPEN:BLK" {
-                if services.blk_info().is_some() {
-                    open_service_endpoint(
-                        sched,
-                        handles,
-                        ipc,
-                        ep_idx,
-                        svc_ep,
-                        ServiceKind::Block,
-                        b"OK:BLK",
-                        budget,
-                    );
-                    return;
-                }
-                reply.push_bytes(b"ERR:NO_DEV");
             } else {
                 reply.push_bytes(b"ERR:ENOENT");
             }
@@ -9531,145 +10069,7 @@ fn handle_service_send<I: LoadedIo>(
             }
         }
         ServiceKind::Net => {
-            if body == b"NET:INFO" {
-                if let Some((ip, gw)) = services.net_info() {
-                    reply.push_bytes(b"OK:ip=");
-                    reply.push_ipv4(ip);
-                    reply.push_bytes(b" gw=");
-                    reply.push_ipv4(gw);
-                } else {
-                    reply.push_bytes(b"ERR:NO_DEV");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"TCP:") {
-                if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(port) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && port > 0
-                    && !rest[colon + 1..].is_empty()
-                {
-                    let cap = MAX_LOADED_IO.saturating_sub(3);
-                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        match services.net_tcp(port, &rest[colon + 1..], scratch.as_mut_slice()) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("no_dev") => {
-                                reply.push_bytes(b"ERR:NO_DEV");
-                            }
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:NET:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
-                    } else {
-                        reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"HTTP:") {
-                if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(port) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && port > 0
-                    && let Ok(path) = core::str::from_utf8(&rest[colon + 1..])
-                    && path.starts_with('/')
-                {
-                    let cap = MAX_LOADED_IO.saturating_sub(12);
-                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        match services.net_http(port, path, scratch.as_mut_slice()) {
-                            Ok((status, n)) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_u64(u64::from(status));
-                                reply.push_bytes(b":");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("no_dev") => {
-                                reply.push_bytes(b"ERR:NO_DEV");
-                            }
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:NET:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
-                    } else {
-                        reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"UDP:") {
-                if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(port) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && port > 0
-                    && !rest[colon + 1..].is_empty()
-                {
-                    let cap = MAX_LOADED_IO.saturating_sub(3);
-                    if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        let dst_ip = if port == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
-                        match services.net_udp(
-                            dst_ip,
-                            port,
-                            &rest[colon + 1..],
-                            scratch.as_mut_slice(),
-                        ) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("no_dev") => {
-                                reply.push_bytes(b"ERR:NO_DEV");
-                            }
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:NET:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
-                    } else {
-                        reply.push_bytes(b"ERR:NOMEM");
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else if let Some(rest) = body.strip_prefix(b"DNS:") {
-                let (dst_ip, port, host) = if let Some(colon) = rest.iter().position(|&b| b == b':')
-                    && let Some(p) =
-                        parse_u64_ascii(&rest[..colon]).and_then(|v| u16::try_from(v).ok())
-                    && p > 0
-                {
-                    let ip = if p == 53 { QEMU_DNS_IP } else { LAB_GATEWAY };
-                    (ip, p, &rest[colon + 1..])
-                } else {
-                    (QEMU_DNS_IP, 53u16, rest)
-                };
-                if !host.is_empty() {
-                    match services.net_dns(dst_ip, port, host) {
-                        Ok(rec) => {
-                            reply.push_bytes(b"OK:");
-                            reply.push_u64(u64::from(rec.ip[0]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[1]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[2]));
-                            reply.push_bytes(b".");
-                            reply.push_u64(u64::from(rec.ip[3]));
-                            reply.push_bytes(b":");
-                            reply.push_u64(u64::from(rec.ttl));
-                        }
-                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                        Err(r) => {
-                            reply.push_bytes(b"ERR:NET:");
-                            reply.push_bytes(r.as_bytes());
-                        }
-                    }
-                } else {
-                    reply.push_bytes(b"ERR:BAD_ARG");
-                }
-            } else {
-                reply.push_bytes(b"ERR:BAD_CMD");
-            }
+            loaded_net_request(services, ipc.warden.first_mut(), body, &mut reply, budget);
         }
         ServiceKind::Block => {
             if body == b"BLK:INFO" {
@@ -9687,27 +10087,14 @@ fn handle_service_send<I: LoadedIo>(
                     && let Some(rel) = parse_u64_ascii(&rest[..colon])
                     && !rest[colon + 1..].is_empty()
                 {
-                    let payload = &rest[colon + 1..];
-                    match services.blk_write(rel, payload) {
-                        Ok(()) => {
-                            reply.push_bytes(b"OK:");
-                            reply.push_u64(rel);
-                            reply.push_bytes(b":");
-                            reply.push_u64(payload.len() as u64);
-                        }
-                        Err("out_of_range") => {
-                            reply.push_bytes(b"ERR:OUT_OF_RANGE");
-                        }
-                        Err("bad_arg") => {
-                            reply.push_bytes(b"ERR:BAD_ARG");
-                        }
-                        Err("no_dev") => {
-                            reply.push_bytes(b"ERR:NO_DEV");
-                        }
-                        Err(r) => {
-                            reply.push_bytes(b"ERR:IO:");
-                            reply.push_bytes(r.as_bytes());
-                        }
+                    let data = &rest[colon + 1..];
+                    let change = VolumeChange::Sector { number: rel, data };
+                    let (warden, kind) = (ipc.warden.first_mut(), WITNESS_KIND_BLK_WRITE);
+                    if loaded_volume_change(services, warden, kind, change, &mut reply, budget) {
+                        reply.push_bytes(b"OK:");
+                        reply.push_u64(rel);
+                        reply.push_bytes(b":");
+                        reply.push_u64(data.len() as u64);
                     }
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
@@ -9721,25 +10108,10 @@ fn handle_service_send<I: LoadedIo>(
                     && len <= MAX_LOADED_IO.saturating_sub(3)
                 {
                     if let Some(mut scratch) = alloc_zeroed_buf(len, budget) {
-                        match services.blk_read(rel, scratch.as_mut_slice()) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(len)]);
-                            }
-                            Err("out_of_range") => {
-                                reply.push_bytes(b"ERR:OUT_OF_RANGE");
-                            }
-                            Err("bad_arg") => {
-                                reply.push_bytes(b"ERR:BAD_ARG");
-                            }
-                            Err("no_dev") => {
-                                reply.push_bytes(b"ERR:NO_DEV");
-                            }
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:IO:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
+                        let got = services.blk_read(rel, scratch.as_mut_slice());
+                        let got = got.map(|n| &scratch[..n.min(len)]);
+                        let (warden, name) = (ipc.warden.first_mut(), sector_name(rel));
+                        loaded_volume_read(services, warden, name, got, &mut reply, budget);
                     } else {
                         reply.push_bytes(b"ERR:NOMEM");
                     }
@@ -9750,18 +10122,12 @@ fn handle_service_send<I: LoadedIo>(
                 if let Some(colon) = rest.iter().position(|&b| b == b':')
                     && let Ok(name) = core::str::from_utf8(&rest[..colon])
                 {
-                    let payload = &rest[colon + 1..];
-                    match services.ext4_write_sync_file(name, payload) {
-                        Ok(()) => {
-                            reply.push_bytes(b"OK:");
-                            reply.push_u64(payload.len() as u64);
-                        }
-                        Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
-                        Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                        Err(r) => {
-                            reply.push_bytes(b"ERR:IO:");
-                            reply.push_bytes(r.as_bytes());
-                        }
+                    let (mode, data) = (0o644, &rest[colon + 1..]);
+                    let change = VolumeChange::Whole { name, mode, data };
+                    let (warden, kind) = (ipc.warden.first_mut(), WITNESS_KIND_EXT4_FSYNC);
+                    if loaded_volume_change(services, warden, kind, change, &mut reply, budget) {
+                        reply.push_bytes(b"OK:");
+                        reply.push_u64(data.len() as u64);
                     }
                 } else {
                     reply.push_bytes(b"ERR:BAD_ARG");
@@ -9770,19 +10136,10 @@ fn handle_service_send<I: LoadedIo>(
                 if let Ok(name) = core::str::from_utf8(rest) {
                     let cap = MAX_LOADED_IO.saturating_sub(3);
                     if let Some(mut scratch) = alloc_zeroed_buf(cap, budget) {
-                        match services.ext4_read_file(name, scratch.as_mut_slice()) {
-                            Ok(n) => {
-                                reply.push_bytes(b"OK:");
-                                reply.push_bytes(&scratch[..n.min(cap)]);
-                            }
-                            Err("enoent") => reply.push_bytes(b"ERR:ENOENT"),
-                            Err("bad_arg") => reply.push_bytes(b"ERR:BAD_ARG"),
-                            Err("no_dev") => reply.push_bytes(b"ERR:NO_DEV"),
-                            Err(r) => {
-                                reply.push_bytes(b"ERR:IO:");
-                                reply.push_bytes(r.as_bytes());
-                            }
-                        }
+                        let got = services.ext4_read_file(name, scratch.as_mut_slice());
+                        let got = got.map(|n| &scratch[..n.min(cap)]);
+                        let warden = ipc.warden.first_mut();
+                        loaded_volume_read(services, warden, name, got, &mut reply, budget);
                     } else {
                         reply.push_bytes(b"ERR:NOMEM");
                     }
@@ -10757,10 +11114,8 @@ const BOOT_SERVER_TX_MAX: usize = 16_384;
 const BOOT_SERVER_RX_MAX: usize = 2048;
 const BOOT_UDP_MAX: usize = 1400;
 
-const WARDEN_BROKER_NET_ANY: u64 = 1;
+const WARDEN_BROKER_NET: u64 = 1;
 const WARDEN_BROKER_FS: u64 = 2;
-const WARDEN_BROKER_DENIED: u64 = 0xDEAD_0001;
-const WARDEN_BROKER_NET_PORT_BASE: u64 = 0x10_0000;
 /// How often a program may send to the network if the signed `/etc/os-release` does not say.
 const WARDEN_DEFAULT_NET_USES: u64 = 32;
 const LABEL_PROC_NODE: u64 = 1;
@@ -10787,21 +11142,57 @@ struct KernelWarden {
     engine: WardenEngine,
     receiver: IndependentReceiver,
     labels: LabelPolicyEngine,
-    secret_prefix: [u8; 32],
-    secret_prefix_len: usize,
-    protected_prefix: [u8; 32],
-    protected_prefix_len: usize,
+    secret: PathPrefix,
+    protected: PathPrefix,
+    /// For each [`LabelSource`], whether it raised the label and the audit log
+    /// does not say so yet.
+    unrecorded: [bool; 2],
     label_allows: u64,
     label_denies: u64,
     next_op_seq: u64,
     /// The signed `/etc/os-release` says how many file changes a program may make.
     fs_limited: bool,
-    net_ports: [u16; 8],
-    net_ports_len: usize,
+    /// Where the signed `/etc/os-release` lets a program send, and how much of that is left.
+    sinks: DeclaredSinks,
     control_admin_refused: bool,
     denied_count: u64,
     audit_degraded_denies: u64,
+    /// Refusals because no log here keeps an intent through a restart.
+    undurable_denies: u64,
     last_dispatch_hash: [u8; 8],
+}
+
+/// One effect that a program asks for, as the policy sees it.
+struct AskedEffect {
+    family: EffectFamily,
+    class: EffectClass,
+    broker_id: u64,
+    target: ResolvedTarget,
+    frozen: Frozen,
+}
+
+/// Where a program can get something that raises its label.
+#[derive(Clone, Copy)]
+enum LabelSource {
+    Secret,
+    Net,
+}
+
+impl LabelSource {
+    fn label(self) -> InfoLabel {
+        match self {
+            Self::Secret => InfoLabel::new(CAT_SECRET_CRED, Integrity::Agent, TAINT_NONE),
+            Self::Net => InfoLabel::new(CAT_PUBLIC, Integrity::Untrusted, TAINT_NET_RAW),
+        }
+    }
+
+    /// What the audit log says about it.
+    fn target(self) -> &'static str {
+        match self {
+            Self::Secret => "conf=secret",
+            Self::Net => "taint=net_raw",
+        }
+    }
 }
 
 /// A limit that the signed `/etc/os-release` sets. One that is no number allows nothing.
@@ -10809,29 +11200,110 @@ fn signed_limit(raw: &[u8]) -> u64 {
     parse_u64_ascii(raw).unwrap_or(0)
 }
 
-fn copy_label_prefix(raw: &[u8], dst: &mut [u8; 32]) -> usize {
-    let trimmed = raw
-        .strip_prefix(b"/data/")
-        .or_else(|| raw.strip_prefix(b"data/"))
-        .or_else(|| raw.strip_prefix(b"/"))
-        .unwrap_or(raw);
-    let n = trimmed.len().min(dst.len());
-    dst[..n].copy_from_slice(&trimmed[..n]);
-    n
+/// One place from `FOS_WARDEN_NET_SINKS`: `10.0.2.2:443`, or `:8080` for whoever connects to
+/// that port of the program.
+fn parse_sink(raw: &[u8]) -> Option<(Option<[u8; 4]>, u16)> {
+    let colon = raw.iter().position(|&b| b == b':')?;
+    let (host, port) = (&raw[..colon], &raw[colon + 1..]);
+    let port = u16::try_from(parse_u64_ascii(port)?).ok()?;
+    if host.is_empty() {
+        return Some((None, port));
+    }
+    let mut ip = [0u8; 4];
+    let mut parts = host.split(|&b| b == b'.');
+    for byte in &mut ip {
+        *byte = u8::try_from(parse_u64_ascii(parts.next()?)?).ok()?;
+    }
+    parts.next().is_none().then_some((Some(ip), port))
 }
 
-fn rel_matches_prefix(rel: &[u8], prefix: &[u8]) -> bool {
-    if prefix.is_empty() {
-        return false;
+/// Port `port` of `ip`, or of the program itself for whoever connects to it. The second has the
+/// unspecified IPv6 address, which no IPv4 address maps to.
+fn net_target(ip: Option<[u8; 4]>, port: u16) -> ResolvedTarget {
+    let mut pinned_addr = [0u8; 16];
+    let [a, b, c, d] = ip.unwrap_or_default();
+    if ip.is_some() {
+        pinned_addr[10..].copy_from_slice(&[0xFF, 0xFF, a, b, c, d]);
     }
-    let clean = prefix.strip_suffix(b"/").unwrap_or(prefix);
-    if clean.is_empty() {
-        return false;
+    let [low, high] = port.to_le_bytes();
+    ResolvedTarget::NetEndpoint {
+        pinned_addr,
+        port,
+        verified_host_hash: u64::from_le_bytes([a, b, c, d, low, high, 0, 0]),
     }
-    if rel == clean {
-        return true;
+}
+
+/// Every place that `line` names with the allowance that they share. If one cannot be read, or
+/// there are too many, there is none: who wrote the line meant something else.
+fn declared_sinks(line: &[u8], uses: u64) -> DeclaredSinks {
+    let none = DeclaredSinks::new(CAT_PUBLIC, uses, uses.saturating_mul(65_536));
+    let mut sinks = none;
+    if line.is_empty() {
+        return none;
     }
-    rel.len() > clean.len() && &rel[..clean.len()] == clean && rel[clean.len()] == b'/'
+    for place in line.split(|&b| b == b',') {
+        let target = parse_sink(place).map(|(ip, port)| net_target(ip, port));
+        let Some(ResolvedTarget::NetEndpoint {
+            pinned_addr, port, ..
+        }) = target
+        else {
+            return none;
+        };
+        if sinks.declare(pinned_addr, port).is_err() {
+            return none;
+        }
+    }
+    sinks
+}
+
+/// The part of the volume that a label guards: what `name` names and all below it, or the whole
+/// volume if that is empty.
+struct PathPrefix {
+    name: [u8; 32],
+    len: usize,
+}
+
+impl PathPrefix {
+    /// `raw` may begin with `/data/`, `data/` or `/`, and end with `/`. One that is no path of the
+    /// volume or does not fit guards the whole of it: a mistake may guard too much, not too little.
+    fn parse(raw: &[u8]) -> Self {
+        let path = raw
+            .strip_prefix(b"/data/")
+            .or_else(|| raw.strip_prefix(b"data/"))
+            .or_else(|| raw.strip_prefix(b"/"))
+            .unwrap_or(raw);
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let mut prefix = Self {
+            name: [0; 32],
+            len: 0,
+        };
+        let whole = matches!(raw, b"/data" | b"data");
+        if !whole
+            && core::str::from_utf8(path).is_ok_and(valid_ext4_relpath)
+            && let Some(name) = prefix.name.get_mut(..path.len())
+        {
+            name.copy_from_slice(path);
+            prefix.len = path.len();
+        }
+        prefix
+    }
+
+    /// Whether it guards `rel`.
+    fn covers(&self, rel: &str) -> bool {
+        let name = &self.name[..self.len];
+        name.is_empty() || lies_under(rel.as_bytes(), name)
+    }
+
+    /// Whether it guards `rel` or something below it.
+    fn touches(&self, rel: &str) -> bool {
+        self.covers(rel) || rel.is_empty() || lies_under(&self.name[..self.len], rel.as_bytes())
+    }
+}
+
+/// Whether `path` is `dir` or is below it. `ab` is not in `a`.
+fn lies_under(path: &[u8], dir: &[u8]) -> bool {
+    let rest = path.strip_prefix(dir);
+    rest.is_some_and(|rest| matches!(rest, [] | [b'/', ..]))
 }
 
 impl KernelWarden {
@@ -10842,46 +11314,57 @@ impl KernelWarden {
         budget: &mut AllocBudget,
     ) -> Result<Self, &'static str> {
         let raw = os_release.unwrap_or(b"");
-        let manifest_digest = fos_nucleus_region::bootfs::blake3_hash(raw);
-        let mut net_ports = [0u16; 8];
-        let mut net_ports_len = 0usize;
+        let manifest_digest = blake3_hash(raw);
+        let mut named_sinks: &[u8] = b"";
         let mut net_uses = WARDEN_DEFAULT_NET_USES;
         let mut fs_uses = None;
-        let mut secret_prefix = [0u8; 32];
-        let mut secret_prefix_len = copy_label_prefix(b"secret/", &mut secret_prefix);
-        let mut protected_prefix = [0u8; 32];
-        let mut protected_prefix_len = copy_label_prefix(b"protected/", &mut protected_prefix);
+        let mut secret = PathPrefix::parse(b"secret/");
+        let mut protected = PathPrefix::parse(b"protected/");
 
         // Parse optional sealed policy lines from Ed25519-verified `/etc/os-release`
         // using pure byte slices (no `&str` slice indexing -> safe aarch64 stack bound).
+        // A line that starts with `FOS_` is policy. If one is not known here or comes twice,
+        // nobody can say what was meant, and the program may change nothing and send nothing.
+        let (mut seen, mut understood) = (0u8, true);
         for line in raw.split(|&b| b == b'\n') {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_PORTS=") {
-                for tok in rest.split(|&b| b == b',') {
-                    if !tok.is_empty()
-                        && net_ports_len < net_ports.len()
-                        && let Some(p) = parse_u64_ascii(tok).and_then(|v| u16::try_from(v).ok())
-                        && p > 0
-                    {
-                        net_ports[net_ports_len] = p;
-                        net_ports_len += 1;
-                    }
-                }
-            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_NET_USES=") {
-                net_uses = signed_limit(rest);
-            } else if let Some(rest) = line.strip_prefix(b"FOS_WARDEN_FS_USES=") {
-                fs_uses = Some(signed_limit(rest));
-            } else if let Some(rest) = line.strip_prefix(b"FOS_LABEL_SECRET_PREFIX=")
-                && !rest.is_empty()
-            {
-                secret_prefix.fill(0);
-                secret_prefix_len = copy_label_prefix(rest, &mut secret_prefix);
-            } else if let Some(rest) = line.strip_prefix(b"FOS_LABEL_PROTECTED_PREFIX=")
-                && !rest.is_empty()
-            {
-                protected_prefix.fill(0);
-                protected_prefix_len = copy_label_prefix(rest, &mut protected_prefix);
+            let line = line.trim_ascii();
+            if !line.starts_with(b"FOS_") {
+                continue;
             }
+            let end = line.iter().position(|&b| b == b'=').unwrap_or(line.len());
+            let (key, value) = (&line[..end], line.get(end + 1..).unwrap_or(b""));
+            let bit = match key {
+                b"FOS_WARDEN_NET_SINKS" => {
+                    named_sinks = value;
+                    1
+                }
+                b"FOS_WARDEN_NET_USES" => {
+                    net_uses = signed_limit(value);
+                    2
+                }
+                b"FOS_WARDEN_FS_USES" => {
+                    fs_uses = Some(signed_limit(value));
+                    4
+                }
+                b"FOS_LABEL_SECRET_PREFIX" => {
+                    if !value.is_empty() {
+                        secret = PathPrefix::parse(value);
+                    }
+                    8
+                }
+                b"FOS_LABEL_PROTECTED_PREFIX" => {
+                    if !value.is_empty() {
+                        protected = PathPrefix::parse(value);
+                    }
+                    16
+                }
+                _ => 0,
+            };
+            understood &= bit != 0 && seen & bit == 0;
+            seen |= bit;
+        }
+        if !understood {
+            (named_sinks, net_uses, fs_uses) = (b"", 0, Some(0));
         }
 
         let mut engine = WardenEngine::new(1, 1, MediationPosture::NativeBrokeredEffects);
@@ -10919,39 +11402,6 @@ impl KernelWarden {
         );
         if !control_admin_refused {
             return Err("reason=loaded_warden");
-        }
-
-        let net_max_bytes = net_uses.saturating_mul(65_536).max(65_536);
-        if net_ports_len > 0 {
-            for (idx, &port) in net_ports[..net_ports_len].iter().enumerate() {
-                engine
-                    .register_standing_grant(
-                        make_grant(
-                            100 + idx as u64,
-                            EffectFamily::NetEgress,
-                            WARDEN_BROKER_NET_PORT_BASE + u64::from(port),
-                            CAT_PUBLIC,
-                            net_uses,
-                            net_max_bytes,
-                        ),
-                        budget,
-                    )
-                    .map_err(|_| "reason=loaded_memory")?;
-            }
-        } else {
-            engine
-                .register_standing_grant(
-                    make_grant(
-                        100,
-                        EffectFamily::NetEgress,
-                        WARDEN_BROKER_NET_ANY,
-                        CAT_PUBLIC,
-                        net_uses,
-                        net_max_bytes,
-                    ),
-                    budget,
-                )
-                .map_err(|_| "reason=loaded_memory")?;
         }
 
         // See `authorize_fs_promote`: without a signed limit no grant is needed.
@@ -11031,47 +11481,33 @@ impl KernelWarden {
             engine,
             receiver: IndependentReceiver::new(),
             labels,
-            secret_prefix,
-            secret_prefix_len,
-            protected_prefix,
-            protected_prefix_len,
+            secret,
+            protected,
+            unrecorded: [false; 2],
             label_allows: 0,
             label_denies: 0,
             next_op_seq: 1,
             fs_limited: fs_uses.is_some(),
-            net_ports,
-            net_ports_len,
+            // Without a line that names it, no place gets anything.
+            sinks: declared_sinks(named_sinks, net_uses),
             control_admin_refused,
             denied_count: 0,
             audit_degraded_denies: 0,
+            undurable_denies: 0,
             last_dispatch_hash: [0u8; 8],
         })
     }
 
-    fn is_secret_rel(&self, rel: &str) -> bool {
-        rel_matches_prefix(
-            rel.as_bytes(),
-            &self.secret_prefix[..self.secret_prefix_len],
-        )
-    }
-
-    fn touches_secret_rel(&self, rel: &str) -> bool {
-        let pre = &self.secret_prefix[..self.secret_prefix_len];
-        !pre.is_empty()
-            && (rel_matches_prefix(rel.as_bytes(), pre) || rel_matches_prefix(pre, rel.as_bytes()))
-    }
-
-    fn is_protected_rel(&self, rel: &str) -> bool {
-        rel_matches_prefix(
-            rel.as_bytes(),
-            &self.protected_prefix[..self.protected_prefix_len],
-        )
-    }
-
-    fn touches_protected_rel(&self, rel: &str) -> bool {
-        let pre = &self.protected_prefix[..self.protected_prefix_len];
-        !pre.is_empty()
-            && (rel_matches_prefix(rel.as_bytes(), pre) || rel_matches_prefix(pre, rel.as_bytes()))
+    /// The name that says why `change` matters: of a rename, the one that a label guards.
+    fn guarded_name<'n>(&self, change: &VolumeChange<'n>) -> &'n str {
+        match *change {
+            VolumeChange::Rename { old, new }
+                if !self.secret.touches(old) && !self.protected.touches(old) =>
+            {
+                new
+            }
+            _ => change.name(),
+        }
     }
 
     /// Drop what the engines still keep of earlier effects that are settled, so
@@ -11082,26 +11518,28 @@ impl KernelWarden {
         self.labels.clear_audit_log();
     }
 
-    fn may_write_fs(&mut self, rel: &str, budget: &mut AllocBudget) -> bool {
+    /// Whether what the program has read lets it make `change`. A rename moves all that is below
+    /// a name too, and nothing secret may go to where it would not be secret any more.
+    fn may_write_fs(&mut self, change: &VolumeChange<'_>, budget: &mut AllocBudget) -> bool {
         self.forget_settled();
-        let sink_id = if self.is_protected_rel(rel) {
+        let (tells, guarded) = match *change {
+            VolumeChange::Rename { old, new } => (
+                self.secret.touches(old) && !self.secret.covers(new),
+                self.protected.touches(old) || self.protected.touches(new),
+            ),
+            _ => (false, self.protected.covers(change.name())),
+        };
+        let sink_id = if guarded {
             LABEL_SINK_FS_PROTECTED
         } else {
             LABEL_SINK_FS_GENERAL
         };
-        let digest = fos_nucleus_region::bootfs::blake3_hash(rel.as_bytes());
-        let mut artifact = [0u8; 8];
-        artifact.copy_from_slice(&digest[..8]);
-        let allowed = self
-            .labels
-            .evaluate_sink(
-                LABEL_PROC_NODE,
-                sink_id,
-                u64::from_le_bytes(artifact),
-                None,
-                budget,
-            )
-            .is_ok();
+        let artifact = Frozen::of(self.guarded_name(change).as_bytes()).short();
+        let allowed = !tells
+            && self
+                .labels
+                .evaluate_sink(LABEL_PROC_NODE, sink_id, artifact, None, budget)
+                .is_ok();
         if !allowed {
             self.label_denies += 1;
             self.denied_count += 1;
@@ -11109,30 +11547,18 @@ impl KernelWarden {
         allowed
     }
 
+    /// Raise the program's label for what it is about to get from `source`. If this is false the
+    /// label did not rise, and the program must not get it. See [`label_before_read`].
     #[inline(never)]
-    fn record_secret_read(&mut self, budget: &mut AllocBudget) -> bool {
+    fn raise_label(&mut self, source: LabelSource, budget: &mut AllocBudget) -> bool {
         self.forget_settled();
-        matches!(
-            self.labels.private_read_and_propagate(
-                LABEL_PROC_NODE,
-                InfoLabel::new(CAT_SECRET_CRED, Integrity::Agent, TAINT_NONE),
-                budget,
-            ),
-            Ok(rep) if rep.nodes_raised > 0
-        )
-    }
-
-    #[inline(never)]
-    fn record_net_read(&mut self, budget: &mut AllocBudget) -> bool {
-        self.forget_settled();
-        matches!(
-            self.labels.private_read_and_propagate(
-                LABEL_PROC_NODE,
-                InfoLabel::new(CAT_PUBLIC, Integrity::Untrusted, TAINT_NET_RAW),
-                budget,
-            ),
-            Ok(rep) if rep.nodes_raised > 0
-        )
+        let (before, incoming) = (self.current_label(), source.label());
+        let raised = self
+            .labels
+            .private_read_and_propagate(LABEL_PROC_NODE, incoming, budget);
+        let now = self.current_label();
+        self.unrecorded[source as usize] |= now != before;
+        raised.is_ok() && incoming.flows_to(now)
     }
 
     fn current_label(&self) -> InfoLabel {
@@ -11153,21 +11579,12 @@ impl KernelWarden {
         (seq, key)
     }
 
-    /// Whether what the program has read lets it send `payload` out.
-    fn may_send(&mut self, payload: &[u8], budget: &mut AllocBudget) -> bool {
+    /// Whether what the program has read lets it send this out.
+    fn may_send(&mut self, sent: Frozen, budget: &mut AllocBudget) -> bool {
         self.forget_settled();
-        let digest = fos_nucleus_region::bootfs::blake3_hash(payload);
-        let mut artifact = [0u8; 8];
-        artifact.copy_from_slice(&digest[..8]);
         let allowed = self
             .labels
-            .evaluate_sink(
-                LABEL_PROC_NODE,
-                LABEL_SINK_NET,
-                u64::from_le_bytes(artifact),
-                None,
-                budget,
-            )
+            .evaluate_sink(LABEL_PROC_NODE, LABEL_SINK_NET, sent.short(), None, budget)
             .is_ok();
         if !allowed {
             self.label_denies += 1;
@@ -11176,71 +11593,36 @@ impl KernelWarden {
         allowed
     }
 
+    /// Count a refusal, by its reason.
+    fn refused(&mut self, reason: WardenError) -> WardenError {
+        self.denied_count += 1;
+        match reason {
+            WardenError::AuditDegraded => self.audit_degraded_denies += 1,
+            WardenError::AuditVolatile
+            | WardenError::WitnessUnavailable
+            | WardenError::WitnessReserveFull
+            | WardenError::WitnessRecovering => self.undurable_denies += 1,
+            _ => {}
+        }
+        reason
+    }
+
+    /// Get a permit and an intent for `asked`, and open its dispatch. Only the ticket lets
+    /// something leave, and [`Self::settle`] or [`Self::withdraw`] takes it back.
     #[inline(never)]
-    fn authorize_net_egress(
+    fn admit(
         &mut self,
-        ip: [u8; 4],
-        port: u16,
-        payload: &[u8],
+        asked: &AskedEffect,
         audit_degraded: bool,
         budget: &mut AllocBudget,
-    ) -> Result<(u64, u64, u64), WardenError> {
-        self.forget_settled();
-        let (seq, op_key) = self.next_op_key(b'N');
-        let ip_ok = ip == LAB_GATEWAY || (ip == QEMU_DNS_IP && port == 53);
-        let broker_id = if !ip_ok {
-            WARDEN_BROKER_DENIED
-        } else if self.net_ports_len > 0 {
-            WARDEN_BROKER_NET_PORT_BASE + u64::from(port)
-        } else {
-            WARDEN_BROKER_NET_ANY
-        };
-        let mut pinned_addr = [0u8; 16];
-        pinned_addr[10] = 0xFF;
-        pinned_addr[11] = 0xFF;
-        pinned_addr[12..16].copy_from_slice(&ip);
-        let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
-        let artifact_digest = u64::from_le_bytes([
-            payload_digest[0],
-            payload_digest[1],
-            payload_digest[2],
-            payload_digest[3],
-            payload_digest[4],
-            payload_digest[5],
-            payload_digest[6],
-            payload_digest[7],
-        ]);
-        if self
-            .labels
-            .evaluate_sink(
-                LABEL_PROC_NODE,
-                LABEL_SINK_NET,
-                artifact_digest,
-                None,
-                budget,
-            )
-            .is_err()
-        {
-            self.label_denies += 1;
-            self.denied_count += 1;
-            return Err(WardenError::UnmatchedEffectDenied);
-        }
-        let eff = self.current_label();
-        let qty_bytes = (payload.len() as u64).max(1);
-        let host_hash = u64::from_le_bytes([
-            ip[0],
-            ip[1],
-            ip[2],
-            ip[3],
-            (port & 0xFF) as u8,
-            (port >> 8) as u8,
-            0,
-            0,
-        ]);
+    ) -> Result<DispatchTicket, WardenError> {
+        let (seq, operation_key) = self.next_op_key(asked.family as u8);
+        let label = self.current_label();
+        let qty_bytes = asked.frozen.bytes.max(1);
         let proposal = EffectProposal {
             identity: EffectIdentity {
-                family: EffectFamily::NetEgress,
-                class: EffectClass::R3,
+                family: asked.family,
+                class: asked.class,
                 session_principal: 1,
                 session_id: self.pid,
                 zone_id: 1,
@@ -11250,182 +11632,187 @@ impl KernelWarden {
                     execution_generation: 1,
                     full_coverage: true,
                 },
-                target: ResolvedTarget::NetEndpoint {
-                    pinned_addr,
-                    port,
-                    verified_host_hash: host_hash,
-                },
-                commitment: EffectCommitment::FrozenEffect {
-                    payload_digest,
-                    payload_size: qty_bytes,
-                },
-                broker_id,
+                target: asked.target,
+                commitment: asked.frozen.commitment(),
+                broker_id: asked.broker_id,
                 contract_version: 1,
             },
             context: DecisionContext {
                 region_id: self.pid,
                 trace_id: seq,
-                effective_label_conf: eff.conf,
-                effective_label_taint: eff.taint,
+                effective_label_conf: label.conf,
+                effective_label_taint: label.taint,
                 qty_bytes,
                 qty_calls: 1,
                 qty_cost: 1,
-                operation_key: op_key,
-                has_compensation: false,
+                operation_key,
+                has_compensation: asked.family == EffectFamily::FsPromote,
                 deadline_ns: u64::MAX,
                 policy_epoch: 1,
                 decision_snapshot_seq: 1,
             },
         };
         self.engine.observe_audit_degraded(audit_degraded);
-        match self
-            .engine
-            .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
-        {
-            Ok(RetryResolution::FreshReservation {
-                permit_id,
-                intent_id,
-            }) => {
-                self.label_allows += 1;
-                Ok((permit_id, intent_id, broker_id))
-            }
-            Ok(RetryResolution::ExistingIntent { .. }) => {
-                self.denied_count += 1;
-                Err(WardenError::ConflictingRetry)
-            }
-            Err(WardenError::AuditDegraded) => {
-                self.audit_degraded_denies += 1;
-                self.denied_count += 1;
-                Err(WardenError::AuditDegraded)
-            }
-            Err(e) => {
-                self.denied_count += 1;
-                Err(e)
-            }
+        if audit_degraded {
+            // The engine would let an R1 effect go on without a working audit log.
+            // Each effect here has to leave a record, so there is none without one.
+            return Err(self.refused(WardenError::AuditDegraded));
         }
+        let now = seq.saturating_mul(1_000);
+        let reserved = self
+            .engine
+            .reserve_permit_and_intent(&proposal, now, budget);
+        let opened = match reserved {
+            Ok(RetryResolution::FreshReservation { permit_id, .. }) => {
+                let engine = &mut self.engine;
+                let opened = engine.begin_dispatch(permit_id, asked.broker_id, now, 0, budget);
+                if opened.is_err() {
+                    // A program that tries again asks for a new one.
+                    let _ = engine.abort_permit(permit_id);
+                }
+                opened
+            }
+            Ok(RetryResolution::ExistingIntent { .. }) => Err(WardenError::ConflictingRetry),
+            Err(reason) => Err(reason),
+        };
+        let ticket = opened.map_err(|reason| self.refused(reason))?;
+        let seen = ticket.observed();
+        if let Err(reason) = self.receiver.observe(seen, budget) {
+            self.withdraw(ticket);
+            return Err(self.refused(reason));
+        }
+        self.last_dispatch_hash
+            .copy_from_slice(&seen.dispatch_hash[..8]);
+        self.label_allows += 1;
+        Ok(ticket)
     }
 
-    /// May the program change `path` in its own volume? No other region can
+    /// Write down that the effect came out, or that it did not come out clean. Nothing can ask
+    /// later how much of it was done, so the receipt then says that this stays unknown. The
+    /// program has the error.
+    fn settle(&mut self, ticket: DispatchTicket, succeeded: bool) {
+        let outcome = if succeeded {
+            ReceiptOutcome::Confirmed
+        } else {
+            ReceiptOutcome::IrrecoverablyUnknown
+        };
+        let _ = self.engine.finish_dispatch(ticket, outcome);
+    }
+
+    /// Write down that nothing left.
+    fn withdraw(&mut self, ticket: DispatchTicket) {
+        let _ = self
+            .engine
+            .finish_dispatch(ticket, ReceiptOutcome::ConfirmedNotExecuted);
+    }
+
+    /// The class of what this program would send to `target` now.
+    fn send_class(&self, target: &ResolvedTarget) -> EffectClass {
+        self.sinks.class(target, self.current_label().conf)
+    }
+
+    /// Whether what the program has read lets anybody hear from it at all. If not, a connection
+    /// that it has falls silent. See [`linux_stream_step`].
+    fn may_be_heard(&self) -> bool {
+        self.current_label().conf == CAT_PUBLIC
+    }
+
+    /// May the machine send `what` for the program? With a place that the signed
+    /// `/etc/os-release` names in `FOS_WARDEN_NET_SINKS` this is R1 (C11) while the program has
+    /// read nothing secret, and takes its uses and bytes. With any other it is R3, and there is
+    /// none here until a service keeps its intent through a restart (`FOS-INV-13`, `STA.12`).
+    #[inline(never)]
+    fn authorize_net_egress(
+        &mut self,
+        what: &NetSend<'_>,
+        audit_degraded: bool,
+        budget: &mut AllocBudget,
+    ) -> Result<DispatchTicket, WardenError> {
+        let frozen = what.frozen();
+        if !self.may_send(frozen, budget) {
+            return Err(WardenError::UnmatchedEffectDenied);
+        }
+        let (ip, port) = what.place();
+        let target = net_target(ip, port);
+        let class = self.send_class(&target);
+        let mut left = self.sinks;
+        if class == EffectClass::R1 {
+            left.take(what.uses(), frozen.bytes)
+                .map_err(|reason| self.refused(reason))?;
+        }
+        let asked = AskedEffect {
+            family: EffectFamily::NetEgress,
+            class,
+            broker_id: WARDEN_BROKER_NET,
+            target,
+            frozen,
+        };
+        let ticket = self.admit(&asked, audit_degraded, budget)?;
+        self.sinks = left;
+        Ok(ticket)
+    }
+
+    /// May the program send `payload` on a connection that it has? The connection has its
+    /// ticket. What is asked again is what may have changed since: the audit log, what the
+    /// program has read, and how many bytes are left.
+    #[inline(never)]
+    fn may_send_more(
+        &mut self,
+        payload: &[u8],
+        audit_degraded: bool,
+        budget: &mut AllocBudget,
+    ) -> bool {
+        if audit_degraded {
+            self.refused(WardenError::AuditDegraded);
+            return false;
+        }
+        let sent = Frozen::of(payload);
+        if !self.may_send(sent, budget) {
+            return false;
+        }
+        let paid = self.sinks.take(0, sent.bytes);
+        paid.map_err(|reason| self.refused(reason)).is_ok()
+    }
+
+    /// May the program make `change` to its own volume? No other region can
     /// reach that volume, so the change is R1 (C11): it needs no grant and is not
     /// counted against one, and what bounds it is the size of the volume. It
     /// still has to pass the labels, and leaves a decision, a permit, an intent
     /// and a receipt. If the signed `/etc/os-release` sets `FOS_WARDEN_FS_USES`,
-    /// changes are R2 and each takes one use of that grant.
+    /// changes are R2 and each takes one use of that grant. There is none here
+    /// until a service keeps its intent through a restart (`FOS-INV-13`, `STA.12`).
     #[inline(never)]
     fn authorize_fs_promote(
         &mut self,
-        ino: u32,
-        path: &str,
-        payload: &[u8],
+        change: &VolumeChange<'_>,
         audit_degraded: bool,
         budget: &mut AllocBudget,
-    ) -> Result<(u64, u64, u64), WardenError> {
-        self.forget_settled();
-        let (seq, op_key) = self.next_op_key(b'F');
-        let path_hash_full = fos_nucleus_region::bootfs::blake3_hash(path.as_bytes());
-        let display_path_hash = u64::from_le_bytes([
-            path_hash_full[0],
-            path_hash_full[1],
-            path_hash_full[2],
-            path_hash_full[3],
-            path_hash_full[4],
-            path_hash_full[5],
-            path_hash_full[6],
-            path_hash_full[7],
-        ]);
-        let sink_id = if self.is_protected_rel(path) {
-            LABEL_SINK_FS_PROTECTED
-        } else {
-            LABEL_SINK_FS_GENERAL
-        };
-        if self
-            .labels
-            .evaluate_sink(LABEL_PROC_NODE, sink_id, display_path_hash, None, budget)
-            .is_err()
-        {
-            self.label_denies += 1;
-            self.denied_count += 1;
+    ) -> Result<DispatchTicket, WardenError> {
+        if !self.may_write_fs(change, budget) {
             return Err(WardenError::UnmatchedEffectDenied);
         }
-        let eff = self.current_label();
-        let payload_digest = fos_nucleus_region::bootfs::blake3_hash(payload);
-        let qty_bytes = (payload.len() as u64).max(1);
-        let proposal = EffectProposal {
-            identity: EffectIdentity {
-                family: EffectFamily::FsPromote,
-                class: if self.fs_limited {
-                    EffectClass::R2
-                } else {
-                    EffectClass::R1
-                },
-                session_principal: 1,
-                session_id: self.pid,
-                zone_id: 1,
-                execution: ExecutionProvenance {
-                    principal_generation: 1,
-                    manifest_digest: self.manifest_digest,
-                    execution_generation: 1,
-                    full_coverage: true,
-                },
-                target: ResolvedTarget::FsInode {
-                    mount_id: 1,
-                    inode_id: u64::from(ino),
-                    inode_gen: 1,
-                    display_path_hash,
-                },
-                commitment: EffectCommitment::FrozenEffect {
-                    payload_digest,
-                    payload_size: qty_bytes,
-                },
-                broker_id: WARDEN_BROKER_FS,
-                contract_version: 1,
-            },
-            context: DecisionContext {
-                region_id: self.pid,
-                trace_id: seq,
-                effective_label_conf: eff.conf,
-                effective_label_taint: eff.taint,
-                qty_bytes,
-                qty_calls: 1,
-                qty_cost: 1,
-                operation_key: op_key,
-                has_compensation: true,
-                deadline_ns: u64::MAX,
-                policy_epoch: 1,
-                decision_snapshot_seq: 1,
-            },
+        let ino = match *change {
+            VolumeChange::File { ino, .. } => ino,
+            _ => 0,
         };
-        self.engine.observe_audit_degraded(audit_degraded);
-        // The engine would let an R1 effect go on without a working audit log.
-        // Each change here has to leave a record, so there is none without one.
-        let reserved = if audit_degraded {
-            Err(WardenError::AuditDegraded)
-        } else {
-            self.engine
-                .reserve_permit_and_intent(&proposal, seq.saturating_mul(1_000), budget)
+        let path = Frozen::of(self.guarded_name(change).as_bytes());
+        let asked = AskedEffect {
+            family: EffectFamily::FsPromote,
+            class: if self.fs_limited {
+                EffectClass::R2
+            } else {
+                EffectClass::R1
+            },
+            broker_id: WARDEN_BROKER_FS,
+            target: ResolvedTarget::FsInode {
+                mount_id: 1,
+                inode_id: u64::from(ino),
+                inode_gen: 1,
+                display_path_hash: path.short(),
+            },
+            frozen: change.frozen(),
         };
-        match reserved {
-            Ok(RetryResolution::FreshReservation {
-                permit_id,
-                intent_id,
-            }) => {
-                self.label_allows += 1;
-                Ok((permit_id, intent_id, WARDEN_BROKER_FS))
-            }
-            Ok(RetryResolution::ExistingIntent { .. }) => {
-                self.denied_count += 1;
-                Err(WardenError::ConflictingRetry)
-            }
-            Err(WardenError::AuditDegraded) => {
-                self.audit_degraded_denies += 1;
-                self.denied_count += 1;
-                Err(WardenError::AuditDegraded)
-            }
-            Err(e) => {
-                self.denied_count += 1;
-                Err(e)
-            }
-        }
+        self.admit(&asked, audit_degraded, budget)
     }
 
     #[inline(never)]
@@ -11483,60 +11870,20 @@ impl KernelWarden {
         Ok(tmp)
     }
 
-    /// Spend the permit and write the receipt. If the effect did not come out
-    /// clean, nothing can ask later how much of it was done, so the receipt says
-    /// that this stays unknown. The program has the error.
-    #[inline(never)]
-    fn commit_effect(
-        &mut self,
-        permit_id: u64,
-        intent_id: u64,
-        broker_id: u64,
-        succeeded: bool,
-        budget: &mut AllocBudget,
-    ) {
-        let now = self.next_op_seq.saturating_mul(1_000);
-        if self.engine.witness_sync_intent(intent_id).is_ok()
-            && let Ok(receipt) = self.engine.broker_dispatch(
-                permit_id,
-                broker_id,
-                now,
-                !succeeded,
-                0,
-                &mut self.receiver,
-                budget,
-            )
-        {
-            self.last_dispatch_hash
-                .copy_from_slice(&receipt.result_digest[..8]);
-            if !succeeded {
-                let _ = self.engine.resolve_unknown_receipt(
-                    intent_id,
-                    ReceiptOutcome::IrrecoverablyUnknown,
-                    now,
-                    budget,
-                );
-            }
-        }
-    }
-
     #[inline(never)]
     fn format_status(
         &self,
         audit_degraded: bool,
         budget: &mut AllocBudget,
     ) -> Result<Vec<u8>, i64> {
-        let Some(mut tmp) = alloc_zeroed_buf(512, budget) else {
+        let Some(mut tmp) = alloc_zeroed_buf(1024, budget) else {
             return Err(-LINUX_ENOMEM);
         };
-        let mut net_rem = 0u64;
         let mut fs_rem = 0u64;
         if let Ok(snap) = self.engine.capture_snapshot(budget) {
             for g in snap.standing_grants.as_slice() {
-                match g.family {
-                    EffectFamily::NetEgress => net_rem = net_rem.saturating_add(g.uses_remaining),
-                    EffectFamily::FsPromote => fs_rem = fs_rem.saturating_add(g.uses_remaining),
-                    _ => {}
+                if g.family == EffectFamily::FsPromote {
+                    fs_rem = fs_rem.saturating_add(g.uses_remaining);
                 }
             }
         }
@@ -11556,19 +11903,26 @@ impl KernelWarden {
         bs.push_u64(self.receiver.total());
         bs.push_bytes(b"\ndenied=");
         bs.push_u64(self.denied_count);
-        bs.push_bytes(b"\nnet_ports=");
-        if self.net_ports_len == 0 {
-            bs.push_bytes(b"any");
-        } else {
-            for (idx, &p) in self.net_ports[..self.net_ports_len].iter().enumerate() {
-                if idx > 0 {
-                    bs.push_bytes(b",");
-                }
-                bs.push_u64(u64::from(p));
+        bs.push_bytes(b"\nintent_log=");
+        bs.push_bytes(self.engine.intent_log().posture().as_bytes());
+        bs.push_bytes(b"\nundurable_denies=");
+        bs.push_u64(self.undurable_denies);
+        bs.push_bytes(b"\nnet_sinks=");
+        if self.sinks.places().is_empty() {
+            bs.push_bytes(b"none");
+        }
+        for (idx, (addr, port)) in self.sinks.places().iter().enumerate() {
+            if idx > 0 {
+                bs.push_bytes(b",");
             }
+            if let [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, a, b, c, d] = *addr {
+                bs.push_ipv4([a, b, c, d]);
+            }
+            bs.push_bytes(b":");
+            bs.push_u64(u64::from(*port));
         }
         bs.push_bytes(b"\nnet_uses_remaining=");
-        bs.push_u64(net_rem);
+        bs.push_u64(self.sinks.uses_left());
         bs.push_bytes(b"\nfs_uses_remaining=");
         if self.fs_limited {
             bs.push_u64(fs_rem);
@@ -12051,6 +12405,7 @@ fn parse_witness_kind_code(name: &[u8]) -> u16 {
         b"ext4_chmod" => WITNESS_KIND_EXT4_CHMOD,
         b"linux_gap" => WITNESS_KIND_LINUX_GAP,
         b"write_lost" => WITNESS_KIND_WRITE_LOST,
+        b"blk_write" => WITNESS_KIND_BLK_WRITE,
         _ => 0,
     }
 }
@@ -13247,11 +13602,11 @@ fn linux_ext4_ready<I: LoadedIo>(
     }
 }
 
-/// Fail-closed Witness integrity check before mutating ext4 on disk.
+/// Refuse what gets its audit record only once it is done, if the log would not take one.
 #[inline(never)]
 fn linux_witness_preflight<I: LoadedIo>(svc: &mut I) -> Result<(), i64> {
-    match svc.witness_read(&mut []) {
-        Ok(_) | Err("no_dev") => Ok(()),
+    match svc.witness_ready() {
+        Ok(()) | Err("no_dev") => Ok(()),
         Err(_) => Err(-LINUX_EIO),
     }
 }
@@ -13273,6 +13628,26 @@ fn linux_witness_record<I: LoadedIo>(
         Ok(_) | Err("no_dev") => Ok(()),
         Err(_) => Err(-LINUX_EIO),
     }
+}
+
+/// Raise the label of what the program is about to get from `source`, and record that. Until
+/// both are done it gets nothing: a record that failed is tried again at the next read.
+#[inline(never)]
+fn label_before_read<I: LoadedIo>(
+    warden: &mut KernelWarden,
+    services: Option<&mut I>,
+    source: LabelSource,
+    budget: &mut AllocBudget,
+) -> Result<(), i64> {
+    if !warden.raise_label(source, budget) {
+        return Err(-LINUX_EACCES);
+    }
+    if warden.unrecorded[source as usize] {
+        let (kind, allow) = (WITNESS_KIND_LABEL_RAISE, WITNESS_DECISION_ALLOW);
+        linux_witness_record(services, kind, allow, 0, source.target())?;
+        warden.unrecorded[source as usize] = false;
+    }
+    Ok(())
 }
 
 fn pack_dir_path(norm: &str) -> ([u8; BOOT_MAX_NORM_PATH], u8) {
@@ -14366,7 +14741,7 @@ fn linux_open_data<I: LoadedIo>(
             buf: Vec::new(),
             owed: Owed::Bytes,
         };
-        let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
+        let file = OpenFile::new(rel, stat, proc.warden.secret.covers(rel), body);
         return Ok(proc.open_new_file(file, opening));
     };
     match stat.mode & 0xF000 {
@@ -14375,7 +14750,12 @@ fn linux_open_data<I: LoadedIo>(
         _ => return Err(-LINUX_EIO),
     }
     let empties = step == Step::Empty;
-    if empties && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
+    let emptied = VolumeChange::Whole {
+        name: rel,
+        mode: 0,
+        data: &[],
+    };
+    if empties && (proc.audit_degraded || !proc.warden.may_write_fs(&emptied, budget)) {
         linux_witness_record(
             Some(svc),
             WITNESS_KIND_POLICY_DENY,
@@ -14404,7 +14784,7 @@ fn linux_open_data<I: LoadedIo>(
         let owed = Owed::Nothing;
         FileBody::Whole { buf, owed }
     };
-    let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
+    let file = OpenFile::new(rel, stat, proc.warden.secret.covers(rel), body);
     Ok(proc.open_new_file(file, opening))
 }
 
@@ -15016,6 +15396,14 @@ impl OpenFile {
         }
     }
 
+    /// Whether the disk has changes that the audit log does not say yet.
+    fn unrecorded(&self) -> bool {
+        match &self.body {
+            FileBody::Whole { owed, .. } => *owed == Owed::Record,
+            FileBody::Large(large) => large.unrecorded,
+        }
+    }
+
     /// The bytes that the disk has yet to get, if there are any: where they
     /// start, and how many there are.
     fn unwritten(&self) -> Option<(usize, usize)> {
@@ -15057,25 +15445,21 @@ impl OpenFile {
                     *owed = Owed::Nothing;
                     return Ok(());
                 }
-                let ino = self.stat.ino;
-                let (permit, intent, broker) =
-                    linux_permit_write(warden, svc, ino, name, buf, audit_degraded, budget)?;
-                if let Err(e) = svc.ext4_write_file(name, self.stat.mode & 0o7777, buf) {
-                    warden.commit_effect(permit, intent, broker, false, budget);
-                    return Err(linux_map_ext4_err(e));
-                }
+                let whole = VolumeChange::Whole {
+                    name,
+                    mode: self.stat.mode & 0o7777,
+                    data: buf,
+                };
+                change_volume(warden, svc, whole, audit_degraded, budget)?
+                    .map_err(linux_map_ext4_err)?;
                 *owed = Owed::Record;
-                if ino == 0
+                if self.stat.ino == 0
                     && let Ok(stat) = svc.ext4_stat(name)
                 {
                     self.stat = stat;
                 }
-                if let Err(e) = record(svc) {
-                    warden.commit_effect(permit, intent, broker, false, budget);
-                    return Err(e);
-                }
+                record(svc)?;
                 *owed = Owed::Nothing;
-                warden.commit_effect(permit, intent, broker, true, budget);
             }
             FileBody::Large(large) => {
                 if large.held == 0 && !large.unrecorded {
@@ -15146,25 +15530,15 @@ impl LargeFile {
         if name.is_empty() {
             return Err(-LINUX_EIO);
         }
-        let payload = match change {
-            Ext4Change::Write { data, .. } => data,
-            Ext4Change::Resize(_) => &[],
-        };
         let ino = self.map.ino;
-        let (permit, intent, broker) =
-            linux_permit_write(warden, svc, ino, name, payload, audit_degraded, budget)?;
-        self.map = match svc.ext4_change_file(name, ino, change) {
-            Ok(map) => map,
-            Err(e) => {
-                warden.commit_effect(permit, intent, broker, false, budget);
-                return Err(match e {
-                    "enoent" => -LINUX_EIO,
-                    _ => linux_map_ext4_err(e),
-                });
-            }
-        };
+        let change = VolumeChange::File { name, ino, change };
+        let changed = change_volume(warden, svc, change, audit_degraded, budget)?;
+        let map = changed.map_err(|e| match e {
+            "enoent" => -LINUX_EIO,
+            _ => linux_map_ext4_err(e),
+        })?;
         self.unrecorded = true;
-        warden.commit_effect(permit, intent, broker, true, budget);
+        self.map = map.ok_or(-LINUX_EIO)?;
         Ok(())
     }
 
@@ -15320,16 +15694,9 @@ fn linux_read_large<I: LoadedIo>(
     };
     // `DEC-61` / `NUC.14`, as for a buffered file: the label rises first.
     if is_secret
-        && warden.record_secret_read(budget)
-        && let Err(e) = linux_witness_record(
-            Some(&mut *svc),
-            WITNESS_KIND_LABEL_RAISE,
-            WITNESS_DECISION_ALLOW,
-            0,
-            "conf=secret",
-        )
+        && let Err(errno) = label_before_read(warden, Some(&mut *svc), LabelSource::Secret, budget)
     {
-        return Ok(e);
+        return Ok(errno);
     }
     let mut done = 0;
     while done < take {
@@ -15512,16 +15879,9 @@ fn linux_read_fd<I: LoadedIo>(
             let take = want.min(buf.len() - start);
             // `DEC-61` / `NUC.14`: raise effective confidentiality BEFORE delivering secret bytes!
             if is_secret
-                && warden.record_secret_read(budget)
-                && let Err(e) = linux_witness_record(
-                    services,
-                    WITNESS_KIND_LABEL_RAISE,
-                    WITNESS_DECISION_ALLOW,
-                    0,
-                    "conf=secret",
-                )
+                && let Err(errno) = label_before_read(warden, services, LabelSource::Secret, budget)
             {
-                return Ok(e);
+                return Ok(errno);
             }
             if let Err(errno) = linux_write_user(enter, buf_va, &buf[start..start + take])? {
                 return Ok(errno);
@@ -15543,8 +15903,8 @@ fn linux_read_fd<I: LoadedIo>(
                 let Some(svc) = services.as_deref_mut() else {
                     return Ok(-LINUX_EIO);
                 };
-                let heard =
-                    svc.net_stream_run(stream, StreamCall::Receive, STREAM_PATIENCE, budget);
+                let call = (StreamCall::Receive, STREAM_PATIENCE);
+                let heard = linux_stream_step(warden, svc, stream, call, budget);
                 if let Err(error) = heard {
                     return Ok(linux_stream_errno(error));
                 }
@@ -15557,16 +15917,8 @@ fn linux_read_fd<I: LoadedIo>(
                     0
                 });
             }
-            if warden.record_net_read(budget)
-                && let Err(e) = linux_witness_record(
-                    services,
-                    WITNESS_KIND_LABEL_RAISE,
-                    WITNESS_DECISION_ALLOW,
-                    0,
-                    "taint=net_raw",
-                )
-            {
-                return Ok(e);
+            if let Err(errno) = label_before_read(warden, services, LabelSource::Net, budget) {
+                return Ok(errno);
             }
             if let Err(errno) = linux_write_user(enter, buf_va, &stream.ready()[..take])? {
                 return Ok(errno);
@@ -15579,16 +15931,8 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(rx_buf.len() - *rx_pos);
-            if warden.record_net_read(budget)
-                && let Err(e) = linux_witness_record(
-                    services,
-                    WITNESS_KIND_LABEL_RAISE,
-                    WITNESS_DECISION_ALLOW,
-                    0,
-                    "taint=net_raw",
-                )
-            {
-                return Ok(e);
+            if let Err(errno) = label_before_read(warden, services, LabelSource::Net, budget) {
+                return Ok(errno);
             }
             if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])? {
                 return Ok(errno);
@@ -15601,16 +15945,8 @@ fn linux_read_fd<I: LoadedIo>(
                 return Ok(0);
             }
             let take = want.min(rx_buf.len() - *rx_pos);
-            if warden.record_net_read(budget)
-                && let Err(e) = linux_witness_record(
-                    services,
-                    WITNESS_KIND_LABEL_RAISE,
-                    WITNESS_DECISION_ALLOW,
-                    0,
-                    "taint=net_raw",
-                )
-            {
-                return Ok(e);
+            if let Err(errno) = label_before_read(warden, services, LabelSource::Net, budget) {
+                return Ok(errno);
             }
             if let Err(errno) = linux_write_user(enter, buf_va, &rx_buf[*rx_pos..*rx_pos + take])? {
                 return Ok(errno);
@@ -16011,7 +16347,9 @@ fn linux_write_fd<I: LoadedIo>(
             let Some(stream) = stream.first_mut() else {
                 return Ok(-LINUX_ENOTCONN);
             };
-            if *shutdown_wr || stream.was_reset() {
+            // Once the program has read a secret, each attempt gets the policy's answer and a
+            // record of it, whatever has become of the connection.
+            if *shutdown_wr || (stream.was_reset() && proc.warden.may_be_heard()) {
                 return Ok(-LINUX_EPIPE);
             }
             if want == 0 {
@@ -16023,8 +16361,7 @@ fn linux_write_fd<I: LoadedIo>(
             if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
                 return Ok(errno);
             }
-            // It may have read a secret since it connected, or audit may have degraded.
-            if proc.audit_degraded || !proc.warden.may_send(&tmp, budget) {
+            if !proc.warden.may_send_more(&tmp, proc.audit_degraded, budget) {
                 let mut target_buf = [0u8; 24];
                 let denied = linux_witness_record(
                     services,
@@ -16038,9 +16375,9 @@ fn linux_write_fd<I: LoadedIo>(
             let Some(svc) = services else {
                 return Ok(-LINUX_EIO);
             };
-            let call = StreamCall::Send(&tmp);
+            let call = (StreamCall::Send(&tmp), STREAM_PATIENCE);
             Ok(
-                match svc.net_stream_run(stream, call, STREAM_PATIENCE, budget) {
+                match linux_stream_step(&proc.warden, svc, stream, call, budget) {
                     Ok(sent) => sent as i64,
                     Err(StreamError::Reset) => -LINUX_EPIPE,
                     Err(error) => linux_stream_errno(error),
@@ -16071,7 +16408,7 @@ fn linux_write_fd<I: LoadedIo>(
                 return Ok(errno);
             }
             let (remote_ip, remote_port) = (conn.remote_ip, conn.remote_port);
-            if proc.audit_degraded || !proc.warden.may_send(&tmp, budget) {
+            if proc.audit_degraded || !proc.warden.may_send(Frozen::of(&tmp), budget) {
                 let mut target_buf = [0u8; 24];
                 let denied = linux_witness_record(
                     services,
@@ -16217,36 +16554,32 @@ fn linux_connect<I: LoadedIo>(
     }
     let mut target_buf = [0u8; 24];
     let target_str = format_ipv4_port(ip, port, &mut target_buf);
-    // Live Bet-B4 `WardenEngine` evaluation (`FOS-INV-13`, `FOS-INV-29`):
-    // unauthorized IPs, unpinned ports, or exhausted standing grants are refused
-    // BEFORE touching `virtio-net` and recorded in `FOSWIT01`.
-    let (permit_id, intent_id, broker_id) =
-        match proc
-            .warden
-            .authorize_net_egress(ip, port, b"connect", proc.audit_degraded, budget)
-        {
-            Ok(ids) => ids,
-            Err(_) => {
-                if let Err(e) = linux_witness_record(
-                    services.as_deref_mut(),
-                    WITNESS_KIND_POLICY_DENY,
-                    WITNESS_DECISION_DENY,
-                    LINUX_EACCES as u8,
-                    target_str,
-                ) {
-                    return Ok(e);
-                }
-                return Ok(-LINUX_EACCES);
+    // A place that the signed policy does not name, or a used-up allowance, is refused
+    // before `virtio-net` sees anything, and `FOSWIT01` has the refusal.
+    let degraded = proc.audit_degraded;
+    let what = NetSend::connect(ip, port, bound_port);
+    let ticket = match proc.warden.authorize_net_egress(&what, degraded, budget) {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            if let Err(e) = linux_witness_record(
+                services.as_deref_mut(),
+                WITNESS_KIND_POLICY_DENY,
+                WITNESS_DECISION_DENY,
+                LINUX_EACCES as u8,
+                target_str,
+            ) {
+                return Ok(e);
             }
-        };
+            return Ok(-LINUX_EACCES);
+        }
+    };
     let Some(svc) = services.filter(|svc| svc.net_info().is_some()) else {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
+        proc.warden.withdraw(ticket);
         return Ok(-LINUX_ECONNREFUSED);
     };
-    let Ok(mut opened) = svc.net_stream(ip, port, bound_port, u64::from_le_bytes(seed)) else {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
+    let seed = u64::from_le_bytes(seed);
+    let Ok(mut opened) = svc.net_stream(&ticket, ip, port, bound_port, seed) else {
+        proc.warden.withdraw(ticket);
         return Ok(-LINUX_ECONNREFUSED);
     };
     if let Err(e) = linux_witness_record(
@@ -16256,13 +16589,11 @@ fn linux_connect<I: LoadedIo>(
         0,
         target_str,
     ) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
+        proc.warden.withdraw(ticket);
         return Ok(e);
     }
     let done = svc.net_stream_run(&mut opened, StreamCall::Connect, STREAM_PATIENCE, budget);
-    proc.warden
-        .commit_effect(permit_id, intent_id, broker_id, done.is_ok(), budget);
+    proc.warden.settle(ticket, done.is_ok());
     match done {
         Ok(_) => {
             if let Some(LinuxFd::TcpSocket {
@@ -16279,6 +16610,25 @@ fn linux_connect<I: LoadedIo>(
         }
         Err(error) => Ok(linux_stream_errno(error)),
     }
+}
+
+/// Do one step of a connection that a program has, unless the program has read a secret. After
+/// that nothing leaves on it, not even what TCP would send by itself: an acknowledgement says how
+/// much room is left, an end says when, and the program decides both. What came before can still
+/// be read, and then the connection is as if it had been reset.
+#[inline(never)]
+fn linux_stream_step<I: LoadedIo>(
+    warden: &KernelWarden,
+    svc: &mut I,
+    stream: &mut TcpStream,
+    (call, patience): (StreamCall<'_>, u32),
+    budget: &mut AllocBudget,
+) -> Result<usize, StreamError> {
+    if !warden.may_be_heard() {
+        stream.abandon();
+        return Err(StreamError::Reset);
+    }
+    svc.net_stream_run(stream, call, patience, budget)
 }
 
 /// What a call on a connection returns when it ended like this.
@@ -16409,29 +16759,45 @@ fn linux_accept<I: LoadedIo>(
     if let Err(e) = linux_witness_preflight(svc) {
         return Ok(e);
     }
-    let Some(mut req_buf) = alloc_zeroed_buf(BOOT_SERVER_RX_MAX, budget) else {
-        return Ok(-LINUX_ENOMEM);
-    };
-    let (conn, req_len) = match svc.net_tcp_accept(port, seq, req_buf.as_mut_slice()) {
-        Ok(pair) => pair,
-        Err("no_dev") => return Ok(-LINUX_ECONNREFUSED),
-        Err(_) => return Ok(-LINUX_EAGAIN),
-    };
-    req_buf.truncate(req_len);
     let mut tbuf = [0u8; 24];
     let mut bs = BoundedSlice::new(&mut tbuf);
     bs.push_bytes(b"accept:");
     bs.push_u64(u64::from(port));
     let target_str = core::str::from_utf8(bs.as_slice()).unwrap_or("accept");
-    if let Err(e) = linux_witness_record(
-        Some(svc),
-        WITNESS_KIND_NET_SERVE,
-        WITNESS_DECISION_ALLOW,
-        0,
-        target_str,
-    ) {
+    let Some(mut req_buf) = alloc_zeroed_buf(BOOT_SERVER_RX_MAX, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
+    // The machine answers whoever connects, so this takes leave and a use like any other
+    // connection. If nobody came nothing has left, and the use comes back.
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    let unspent = warden.sinks;
+    let asked = warden.authorize_net_egress(&NetSend::accept(port), degraded, budget);
+    let Ok(ticket) = asked else {
+        let (kind, deny) = (WITNESS_KIND_POLICY_DENY, WITNESS_DECISION_DENY);
+        let denied = linux_witness_record(Some(svc), kind, deny, LINUX_EACCES as u8, target_str);
+        return Ok(denied.err().unwrap_or(-LINUX_EACCES));
+    };
+    let came = svc.net_tcp_accept(&ticket, port, seq, req_buf.as_mut_slice());
+    if let Err(reason @ ("no_dev" | "net_no_peer")) = came {
+        warden.withdraw(ticket);
+        warden.sinks = unspent;
+        return Ok(if reason == "no_dev" {
+            -LINUX_ECONNREFUSED
+        } else {
+            -LINUX_EAGAIN
+        });
+    }
+    warden.settle(ticket, came.is_ok());
+    // Whoever came has had an answer, so the log has them, also if they then said nothing.
+    let (kind, allow) = (WITNESS_KIND_NET_SERVE, WITNESS_DECISION_ALLOW);
+    let outcome = if came.is_ok() { 0 } else { LINUX_EAGAIN as u8 };
+    if let Err(e) = linux_witness_record(Some(svc), kind, allow, outcome, target_str) {
         return Ok(e);
     }
+    let Ok((conn, req_len)) = came else {
+        return Ok(-LINUX_EAGAIN);
+    };
+    req_buf.truncate(req_len);
     if let Err(errno) =
         linux_write_sockaddr_in(enter, addr_va, addrlen_va, conn.remote_ip, conn.remote_port)?
     {
@@ -16546,16 +16912,15 @@ fn linux_udp_sendto<I: LoadedIo>(
     if services.as_deref().is_some_and(|s| s.net_info().is_none()) {
         return Ok(-LINUX_ECONNREFUSED);
     }
+    let Some(mut reply) = alloc_zeroed_buf(BOOT_UDP_MAX, budget) else {
+        return Ok(-LINUX_ENOMEM);
+    };
     let mut target_buf = [0u8; 24];
     let target_str = format_ipv4_port(ip, port, &mut target_buf);
-    let (permit_id, intent_id, broker_id) = match proc.warden.authorize_net_egress(
-        ip,
-        port,
-        payload.as_slice(),
-        proc.audit_degraded,
-        budget,
-    ) {
-        Ok(ids) => ids,
+    let what = NetSend::to(NetWay::Udp, ip, port, payload.as_slice());
+    let degraded = proc.audit_degraded;
+    let ticket = match proc.warden.authorize_net_egress(&what, degraded, budget) {
+        Ok(ticket) => ticket,
         Err(_) => {
             if let Err(e) = linux_witness_record(
                 services,
@@ -16570,8 +16935,7 @@ fn linux_udp_sendto<I: LoadedIo>(
         }
     };
     let Some(svc) = services else {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
+        proc.warden.withdraw(ticket);
         return Ok(-LINUX_EIO);
     };
     if let Err(e) = linux_witness_record(
@@ -16581,19 +16945,11 @@ fn linux_udp_sendto<I: LoadedIo>(
         0,
         target_str,
     ) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
+        proc.warden.withdraw(ticket);
         return Ok(e);
     }
-    let Some(mut reply) = alloc_zeroed_buf(BOOT_UDP_MAX, budget) else {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(-LINUX_ENOMEM);
-    };
-    let res = svc.net_udp(ip, port, payload.as_slice(), reply.as_mut_slice());
-    let ok = res.is_ok();
-    proc.warden
-        .commit_effect(permit_id, intent_id, broker_id, ok, budget);
+    let res = svc.net_udp(&ticket, ip, port, payload.as_slice(), reply.as_mut_slice());
+    proc.warden.settle(ticket, res.is_ok());
     match res {
         Ok(n) => {
             reply.truncate(n);
@@ -16887,7 +17243,9 @@ fn linux_flush_server_reply<I: LoadedIo>(
     }
     *replied = true;
     let peer = *conn;
-    if proc.audit_degraded || !proc.warden.may_send(tx_buf.as_slice(), budget) {
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    let asked = warden.authorize_net_egress(&NetSend::reply(&peer, tx_buf), degraded, budget);
+    let Ok(ticket) = asked else {
         let mut target_buf = [0u8; 24];
         let denied = linux_witness_record(
             services,
@@ -16897,41 +17255,40 @@ fn linux_flush_server_reply<I: LoadedIo>(
             format_ipv4_port(peer.remote_ip, peer.remote_port, &mut target_buf),
         );
         return denied.err().unwrap_or(-LINUX_EACCES);
-    }
+    };
     let Some(svc) = services else {
+        warden.withdraw(ticket);
         return -LINUX_EIO;
     };
-    match svc.net_tcp_reply(peer, tx_buf.as_slice()) {
-        Ok(_) => 0,
-        Err(_) => -LINUX_EIO,
-    }
+    let sent = svc.net_tcp_reply(&ticket, peer, tx_buf.as_slice());
+    warden.settle(ticket, sent.is_ok());
+    if sent.is_ok() { 0 } else { -LINUX_EIO }
 }
 
-/// Ask the policy whether this process may write `payload` to the file `name`,
-/// and record a refusal. The permit is to be committed once the bytes are on
-/// the disk.
+/// Make `change` for a program, if the policy lets it, and record a refusal. This is the only
+/// place that changes the volume. The inner result is the disk's own answer.
 #[inline(never)]
-fn linux_permit_write<I: LoadedIo>(
+fn change_volume<I: LoadedIo>(
     warden: &mut KernelWarden,
     svc: &mut I,
-    ino: u32,
-    name: &str,
-    payload: &[u8],
+    change: VolumeChange<'_>,
     audit_degraded: bool,
     budget: &mut AllocBudget,
-) -> Result<(u64, u64, u64), i64> {
+) -> Result<Result<Option<Ext4File>, &'static str>, i64> {
     linux_witness_preflight(svc)?;
-    if let Ok(permit) = warden.authorize_fs_promote(ino, name, payload, audit_degraded, budget) {
-        return Ok(permit);
-    }
-    linux_witness_record(
-        Some(svc),
-        WITNESS_KIND_POLICY_DENY,
-        WITNESS_DECISION_DENY,
-        LINUX_EACCES as u8,
-        name,
-    )?;
-    Err(-LINUX_EACCES)
+    let Ok(ticket) = warden.authorize_fs_promote(&change, audit_degraded, budget) else {
+        linux_witness_record(
+            Some(svc),
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EACCES as u8,
+            warden.guarded_name(&change),
+        )?;
+        return Err(-LINUX_EACCES);
+    };
+    let done = svc.volume_change(&ticket, change);
+    warden.settle(ticket, done.is_ok());
+    Ok(done)
 }
 
 /// Bring the disk up to date with `files[file]`.
@@ -16986,7 +17343,11 @@ fn linux_lose_file<I: LoadedIo>(
     };
     let name = lost.name();
     // The bytes of a file that was removed are not missing anywhere.
-    if !name.is_empty() && lost.owes() {
+    if !name.is_empty() {
+        if lost.unrecorded() {
+            let (kind, allow) = (WITNESS_KIND_EXT4_FSYNC, WITNESS_DECISION_ALLOW);
+            linux_witness_record(services.as_deref_mut(), kind, allow, 0, name)?;
+        }
         if let Some((from, count)) = lost.unwritten() {
             let mut range = [0; 16];
             let mut bs = BoundedSlice::new(&mut range);
@@ -17000,9 +17361,6 @@ fn linux_lose_file<I: LoadedIo>(
                 linux_witness_record(services.as_deref_mut(), kind, deny, lost.failed, part)?;
             }
             linux_witness_record(services, kind, deny, lost.failed, range)?;
-        } else {
-            let (kind, allow) = (WITNESS_KIND_EXT4_FSYNC, WITNESS_DECISION_ALLOW);
-            linux_witness_record(services, kind, allow, 0, name)?;
         }
     }
     proc.files[file] = None;
@@ -17254,49 +17612,18 @@ fn linux_mkdirat<I: LoadedIo>(
     if let Err(e) = linux_ext4_ready(proc, svc, true) {
         return Ok(e);
     }
-    if let Err(e) = linux_witness_preflight(svc) {
-        return Ok(e);
-    }
-    let (permit_id, intent_id, broker_id) =
-        match proc
-            .warden
-            .authorize_fs_promote(0, rel, rel.as_bytes(), proc.audit_degraded, budget)
-        {
-            Ok(ids) => ids,
-            Err(_) => {
-                if let Err(e) = linux_witness_record(
-                    Some(svc),
-                    WITNESS_KIND_POLICY_DENY,
-                    WITNESS_DECISION_DENY,
-                    LINUX_EACCES as u8,
-                    rel,
-                ) {
-                    return Ok(e);
-                }
-                return Ok(-LINUX_EACCES);
-            }
-        };
     // `mkdir(2)`: the permissions and the sticky bit, and no others.
     let mode = mode as u16 & 0o1777 & !proc.task.umask;
-    if let Err(e) = svc.ext4_make_dir(rel, mode) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_path_error(proc, Some(svc), e, rel));
+    let change = VolumeChange::MakeDir { name: rel, mode };
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    match change_volume(warden, svc, change, degraded, budget) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Ok(linux_path_error(proc, Some(svc), e, rel)),
+        Err(errno) => return Ok(errno),
     }
-    if let Err(e) = linux_witness_record(
-        Some(svc),
-        WITNESS_KIND_EXT4_MKDIR,
-        WITNESS_DECISION_ALLOW,
-        0,
-        rel,
-    ) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(e);
-    }
-    proc.warden
-        .commit_effect(permit_id, intent_id, broker_id, true, budget);
-    Ok(0)
+    let (kind, allow) = (WITNESS_KIND_EXT4_MKDIR, WITNESS_DECISION_ALLOW);
+    let recorded = linux_witness_record(Some(svc), kind, allow, 0, rel);
+    Ok(recorded.err().unwrap_or(0))
 }
 
 /// `chmod` and `fchmodat`.
@@ -17398,23 +17725,12 @@ fn linux_set_mode<I: LoadedIo>(
         return -LINUX_EIO;
     };
     let mode = mode as u16 & 0o7777;
-    let degraded = proc.audit_degraded;
-    let (permit, intent, broker) = match linux_permit_write(
-        &mut proc.warden,
-        svc,
-        0,
-        rel,
-        rel.as_bytes(),
-        degraded,
-        budget,
-    ) {
-        Ok(ids) => ids,
+    let change = VolumeChange::SetMode { name: rel, mode };
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    match change_volume(warden, svc, change, degraded, budget) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return linux_map_ext4_err(e),
         Err(errno) => return errno,
-    };
-    if let Err(e) = svc.ext4_set_mode(rel, mode) {
-        proc.warden
-            .commit_effect(permit, intent, broker, false, budget);
-        return linux_map_ext4_err(e);
     }
     if let Some(Some(file)) = proc.file_named(rel).map(|at| proc.files[at].as_mut()) {
         file.stat.mode = file.stat.mode & 0xF000 | mode;
@@ -17434,14 +17750,8 @@ fn linux_set_mode<I: LoadedIo>(
         }
     }
     let (kind, allow) = (WITNESS_KIND_EXT4_CHMOD, WITNESS_DECISION_ALLOW);
-    if let Err(errno) = linux_witness_record(Some(svc), kind, allow, 0, rel) {
-        proc.warden
-            .commit_effect(permit, intent, broker, false, budget);
-        return errno;
-    }
-    proc.warden
-        .commit_effect(permit, intent, broker, true, budget);
-    0
+    let recorded = linux_witness_record(Some(svc), kind, allow, 0, rel);
+    recorded.err().unwrap_or(0)
 }
 
 #[inline(never)]
@@ -17509,32 +17819,15 @@ fn linux_unlinkat<I: LoadedIo>(
     if let Err(e) = linux_ext4_ready(proc, svc, true) {
         return Ok(e);
     }
-    if let Err(e) = linux_witness_preflight(svc) {
-        return Ok(e);
-    }
-    let (permit_id, intent_id, broker_id) =
-        match proc
-            .warden
-            .authorize_fs_promote(0, rel, rel.as_bytes(), proc.audit_degraded, budget)
-        {
-            Ok(ids) => ids,
-            Err(_) => {
-                if let Err(e) = linux_witness_record(
-                    Some(svc),
-                    WITNESS_KIND_POLICY_DENY,
-                    WITNESS_DECISION_DENY,
-                    LINUX_EACCES as u8,
-                    rel,
-                ) {
-                    return Ok(e);
-                }
-                return Ok(-LINUX_EACCES);
-            }
-        };
-    if let Err(e) = svc.ext4_unlink(rel, remove_dir) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_path_error(proc, Some(svc), e, rel));
+    let change = VolumeChange::Remove {
+        name: rel,
+        dir: remove_dir,
+    };
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    match change_volume(warden, svc, change, degraded, budget) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Ok(linux_path_error(proc, Some(svc), e, rel)),
+        Err(errno) => return Ok(errno),
     }
     linux_follow_name(
         &mut proc.files,
@@ -17543,20 +17836,9 @@ fn linux_unlinkat<I: LoadedIo>(
         rel,
         None,
     );
-    if let Err(e) = linux_witness_record(
-        Some(svc),
-        WITNESS_KIND_EXT4_UNLINK,
-        WITNESS_DECISION_ALLOW,
-        u8::from(remove_dir),
-        rel,
-    ) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(e);
-    }
-    proc.warden
-        .commit_effect(permit_id, intent_id, broker_id, true, budget);
-    Ok(0)
+    let (kind, allow) = (WITNESS_KIND_EXT4_UNLINK, WITNESS_DECISION_ALLOW);
+    let recorded = linux_witness_record(Some(svc), kind, allow, u8::from(remove_dir), rel);
+    Ok(recorded.err().unwrap_or(0))
 }
 
 /// Let the open files, the open directory handles and the rules of Landlock follow what `old`
@@ -17588,7 +17870,7 @@ fn linux_follow_name(
                     name[..new.len()].copy_from_slice(new.as_bytes());
                     *name_len = len as u8;
                     if let Ok(updated) = core::str::from_utf8(&name[..len]) {
-                        file.is_secret |= warden.is_secret_rel(updated);
+                        file.is_secret |= warden.secret.covers(updated);
                     }
                 } else {
                     *name_len = 0;
@@ -17726,62 +18008,15 @@ fn linux_renameat<I: LoadedIo>(
     if let Err(e) = linux_ext4_ready(proc, svc, true) {
         return Ok(e);
     }
-    if let Err(e) = linux_witness_preflight(svc) {
-        return Ok(e);
-    }
-    // Never allow declassifying a secret path (or moving an ancestor directory above it)
-    // outside the secret prefix.
-    if proc.warden.touches_secret_rel(old_rel) && !proc.warden.is_secret_rel(new_rel) {
-        if let Err(e) = linux_witness_record(
-            Some(svc),
-            WITNESS_KIND_POLICY_DENY,
-            WITNESS_DECISION_DENY,
-            LINUX_EACCES as u8,
-            old_rel,
-        ) {
-            return Ok(e);
-        }
-        return Ok(-LINUX_EACCES);
-    }
-    let mut prot_buf = [0u8; 32];
-    let prot_len = proc.warden.protected_prefix_len;
-    prot_buf[..prot_len].copy_from_slice(&proc.warden.protected_prefix[..prot_len]);
-    let auth_rel = if proc.warden.is_protected_rel(old_rel) {
-        old_rel
-    } else if proc.warden.is_protected_rel(new_rel) {
-        new_rel
-    } else if proc.warden.touches_protected_rel(old_rel)
-        || proc.warden.touches_protected_rel(new_rel)
-    {
-        core::str::from_utf8(&prot_buf[..prot_len]).unwrap_or("protected")
-    } else {
-        new_rel
+    let change = VolumeChange::Rename {
+        old: old_rel,
+        new: new_rel,
     };
-    let (permit_id, intent_id, broker_id) = match proc.warden.authorize_fs_promote(
-        0,
-        auth_rel,
-        new_rel.as_bytes(),
-        proc.audit_degraded,
-        budget,
-    ) {
-        Ok(ids) => ids,
-        Err(_) => {
-            if let Err(e) = linux_witness_record(
-                Some(svc),
-                WITNESS_KIND_POLICY_DENY,
-                WITNESS_DECISION_DENY,
-                LINUX_EACCES as u8,
-                auth_rel,
-            ) {
-                return Ok(e);
-            }
-            return Ok(-LINUX_EACCES);
-        }
-    };
-    if let Err(e) = svc.ext4_rename(old_rel, new_rel) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(linux_path_error(proc, Some(svc), e, old_rel));
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    match change_volume(warden, svc, change, degraded, budget) {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => return Ok(linux_path_error(proc, Some(svc), e, old_rel)),
+        Err(errno) => return Ok(errno),
     }
     linux_follow_name(
         &mut proc.files,
@@ -17790,20 +18025,9 @@ fn linux_renameat<I: LoadedIo>(
         old_rel,
         Some(new_rel),
     );
-    if let Err(e) = linux_witness_record(
-        Some(svc),
-        WITNESS_KIND_EXT4_RENAME,
-        WITNESS_DECISION_ALLOW,
-        0,
-        new_rel,
-    ) {
-        proc.warden
-            .commit_effect(permit_id, intent_id, broker_id, false, budget);
-        return Ok(e);
-    }
-    proc.warden
-        .commit_effect(permit_id, intent_id, broker_id, true, budget);
-    Ok(0)
+    let (kind, allow) = (WITNESS_KIND_EXT4_RENAME, WITNESS_DECISION_ALLOW);
+    let recorded = linux_witness_record(Some(svc), kind, allow, 0, new_rel);
+    Ok(recorded.err().unwrap_or(0))
 }
 
 #[inline(never)]
@@ -17954,8 +18178,9 @@ fn linux_settle_file<I: LoadedIo>(
                 && !stream.was_reset()
             {
                 *shutdown_wr = true;
+                let call = (StreamCall::Finish, CLOSE_PATIENCE);
                 // The peer may be gone by now, and Linux does not say so here.
-                let _ = svc.net_stream_run(stream, StreamCall::Finish, CLOSE_PATIENCE, budget);
+                let _ = linux_stream_step(&proc.warden, svc, stream, call, budget);
             }
             0
         }
@@ -19400,7 +19625,8 @@ fn linux_hear_streams<I: LoadedIo>(
             && !stream.at_end()
         {
             // What fails here, the next read reports.
-            let _ = svc.net_stream_run(stream, StreamCall::Receive, 1, budget);
+            let call = (StreamCall::Receive, 1);
+            let _ = linux_stream_step(&proc.warden, svc, stream, call, budget);
         }
     }
 }
@@ -21684,13 +21910,15 @@ fn retire_user(
     Ok(())
 }
 
-/// The policy of a program whose signed configuration limits its file
-/// changes, so that they are R2.
+/// The policy that `os_release` sets for the program `pid`, on the heap.
 #[inline(never)]
-fn alloc_probe_warden(budget: &mut AllocBudget) -> Result<Vec<KernelWarden>, &'static str> {
-    const ERR: &str = "reason=audit_degraded_memory";
-    let limit = Some(b"FOS_WARDEN_FS_USES=64\n".as_slice());
-    let warden = KernelWarden::init(limit, 42, budget).map_err(|_| ERR)?;
+fn alloc_warden(
+    os_release: Option<&[u8]>,
+    pid: u64,
+    budget: &mut AllocBudget,
+) -> Result<Vec<KernelWarden>, &'static str> {
+    const ERR: &str = "reason=loaded_memory";
+    let warden = KernelWarden::init(os_release, pid, budget)?;
     budget.charge().map_err(|_| ERR)?;
     let mut slot = Vec::new();
     slot.try_reserve_exact(1).map_err(|_| ERR)?;
@@ -21710,7 +21938,9 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
 /// and R3 (`NetEgress`) permits with `WardenError::AuditDegraded` (zero permits/intents
 /// minted), proves `witnessd_drain_and_record_gap(false)` keeps `audit_degraded` latched,
 /// and proves `witnessd_drain_and_record_gap(true)` records exact drops, clears the state,
-/// and restores dispatcher + Warden R2/R3 operation.
+/// and restores the dispatcher and what Warden permits without a durable intent (R1). R2 and
+/// R3 then still get none, because nothing here keeps their intent through a restart
+/// (`FOS-INV-13`, `fos-sqciw`).
 ///
 /// Under [`AuditDegradedProbe::Ignore`], simulates the seeded bug where `audit_degraded` is
 /// ignored (`false`) despite reserve overflow and fails closed with
@@ -21825,14 +22055,23 @@ fn exercise_native_audit_degraded(
         }
     };
 
-    let mut warden_box = alloc_probe_warden(budget)?;
+    // File changes are limited, so they are R2, and one place on the network is named.
+    let policy = b"FOS_WARDEN_FS_USES=64\nFOS_WARDEN_NET_SINKS=10.0.2.2:18080\n";
+    let mut warden_box =
+        alloc_warden(Some(policy), 42, budget).map_err(|_| "reason=audit_degraded_memory")?;
     let warden = warden_box.first_mut().ok_or(ERR_WARDEN)?;
     let before = warden.engine.totals();
 
     let (disp_admitted, disp_outcome) =
         dispatch_probe(&mut dispatcher, &mut space, HANDLE_DUPLICATE_ID, observed)?;
-    let r2_res = warden.authorize_fs_promote(2, "audit_probe.txt", b"r2-payload", observed, budget);
-    let r3_res = warden.authorize_net_egress(LAB_GATEWAY, 18080, b"r3-payload", observed, budget);
+    let change = VolumeChange::Whole {
+        name: "audit_probe.txt",
+        mode: 0o644,
+        data: b"r2-payload",
+    };
+    let r2_res = warden.authorize_fs_promote(&change, observed, budget);
+    let unnamed = NetSend::to(NetWay::Tcp, LAB_GATEWAY, 18081, b"r3-payload");
+    let r3_res = warden.authorize_net_egress(&unnamed, observed, budget);
 
     if disp_admitted || r2_res.is_ok() || r3_res.is_ok() {
         return Err(ERR_IGNORED);
@@ -21882,14 +22121,9 @@ fn exercise_native_audit_degraded(
     if ng_admitted || ng_outcome != AbiOutcome::Err(AbiErr::AuditDegraded) {
         return Err(ERR_GAP);
     }
-    if warden.authorize_fs_promote(
-        2,
-        "audit_probe.txt",
-        b"r2-no-gap",
-        live_after_no_gap,
-        budget,
-    ) != Err(WardenError::AuditDegraded)
-        || warden.authorize_net_egress(LAB_GATEWAY, 18080, b"r3-no-gap", live_after_no_gap, budget)
+    if warden.authorize_fs_promote(&change, live_after_no_gap, budget)
+        != Err(WardenError::AuditDegraded)
+        || warden.authorize_net_egress(&unnamed, live_after_no_gap, budget)
             != Err(WardenError::AuditDegraded)
         || warden.engine.totals() != before
         || warden.audit_degraded_denies != 4
@@ -21905,7 +22139,8 @@ fn exercise_native_audit_degraded(
         return Err(ERR_GAP);
     }
 
-    // Recovery: non-exempt dispatcher call and Warden R2/R3 permits succeed again.
+    // Recovery: a non-exempt dispatcher call succeeds again, and so does what Warden permits
+    // without a durable intent. The rest is refused by name, before any permit exists.
     let live_recovered = evidence.audit_degraded();
     let (rec_admitted, rec_outcome) = dispatch_probe(
         &mut dispatcher,
@@ -21916,19 +22151,25 @@ fn exercise_native_audit_degraded(
     if !rec_admitted || rec_outcome != AbiOutcome::Ok(0) {
         return Err(ERR_RECOVER);
     }
-    let (r2_permit, r2_intent, r2_broker) = warden
-        .authorize_fs_promote(2, "audit_probe.txt", b"r2-ok", live_recovered, budget)
+    let r2_res = warden.authorize_fs_promote(&change, live_recovered, budget);
+    let r3_res = warden.authorize_net_egress(&unnamed, live_recovered, budget);
+    if r2_res != Err(WardenError::AuditVolatile)
+        || r3_res != Err(WardenError::AuditVolatile)
+        || warden.engine.totals() != before
+        || warden.undurable_denies != 2
+    {
+        return Err(ERR_RECOVER);
+    }
+    let named = NetSend::to(NetWay::Tcp, LAB_GATEWAY, 18080, b"r1-ok");
+    let r1_ticket = warden
+        .authorize_net_egress(&named, live_recovered, budget)
         .map_err(|_| ERR_RECOVER)?;
-    warden.commit_effect(r2_permit, r2_intent, r2_broker, true, budget);
-    let (r3_permit, r3_intent, r3_broker) = warden
-        .authorize_net_egress(LAB_GATEWAY, 18080, b"r3-ok", live_recovered, budget)
-        .map_err(|_| ERR_RECOVER)?;
-    warden.commit_effect(r3_permit, r3_intent, r3_broker, true, budget);
+    warden.settle(r1_ticket, true);
     let after = warden.engine.totals();
-    if after.permits != before.permits + 2
-        || after.intents != before.intents + 2
-        || after.receipts != before.receipts + 2
-        || warden.receiver.total() != 2
+    if after.permits != before.permits + 1
+        || after.intents != before.intents + 1
+        || after.receipts != before.receipts + 1
+        || warden.receiver.total() != 1
     {
         return Err(ERR_RECOVER);
     }
@@ -21937,6 +22178,8 @@ fn exercise_native_audit_degraded(
         .map_err(|_| ERR_RECOVER)?;
     if !bytes_contain(&status_recovered, b"audit_degraded=0\n")
         || !bytes_contain(&status_recovered, b"audit_degraded_denies=4\n")
+        || !bytes_contain(&status_recovered, b"intent_log=audit-volatile\n")
+        || !bytes_contain(&status_recovered, b"undurable_denies=2\n")
     {
         return Err(ERR_RECOVER);
     }
@@ -22921,6 +23164,7 @@ mod tests {
             first_lba: 2,
             blocks: 3,
             known: None,
+            refused: false,
         };
         let numbers = |disk: &mut SimDisk<SECTOR>, area, room: usize| {
             let mut out = std::vec![0u8; room];
@@ -22956,6 +23200,18 @@ mod tests {
             // Three blocks of 7 records; the oldest block makes room.
             let oldest = number.saturating_sub(14).saturating_sub(1) / 7 * 7 + 1;
             assert_eq!(left, (oldest..=number).collect::<std::vec::Vec<_>>());
+            // To see whether it takes another one changes nothing in it.
+            let (known, refused) = (None, true);
+            let again = AuditArea {
+                known,
+                refused,
+                ..area
+            };
+            let mut blocks = [[[0u8; SECTOR]; 3]; 2];
+            disk.read_blocks(2, &mut blocks[0]).unwrap();
+            assert_eq!(witness_ready_backend(&mut disk, again, budget), Ok(newest));
+            disk.read_blocks(2, &mut blocks[1]).unwrap();
+            assert_eq!(blocks[0], blocks[1]);
         }
         // The newest ones, if not all fit.
         let (_, last) = numbers(&mut disk, area, 200).unwrap();
@@ -22971,6 +23227,8 @@ mod tests {
             let tampered = Some("witness_tampered");
             assert_eq!(numbers(disk, area, 4096).err(), tampered, "{what}");
             assert_eq!(append(disk, area, 61).err(), tampered, "{what}");
+            let ready = witness_ready_backend(disk, area, &mut AllocBudget::unlimited());
+            assert_eq!(ready.err(), tampered, "{what}");
             disk.write_blocks(2, &good).unwrap();
         };
         for index in 0..3 {
@@ -25109,6 +25367,8 @@ mod tests {
     /// it heard, and finishes once the program has.
     struct SimPeer {
         ep: TcpEndpoint,
+        /// The frames that reached it, with bytes in them or not.
+        frames: usize,
         heard: usize,
         owes: Vec<u8>,
         room: u16,
@@ -25143,6 +25403,7 @@ mod tests {
         fn step(&mut self, link: &L2LinkConfig, tx: Option<&[u8]>, rx: &mut [u8]) -> Option<usize> {
             let budget = &mut AllocBudget::unlimited();
             if let Some(frame) = tx {
+                self.frames += 1;
                 let (_, _, hdr, bytes) = decode_tcp_eth_frame(frame).unwrap();
                 self.room = hdr.window;
                 let resets = link.remote_port == PORT_RESETS && !bytes.is_empty();
@@ -25293,6 +25554,87 @@ mod tests {
         ext4_disk: TestDisk,
         ext4_first_lba: u64,
         ext4_data_blocks: u64,
+        audit_refused: bool,
+    }
+
+    /// The far side of the policy. What arrives must be what the intent of `leave` holds: leave for
+    /// something else is none.
+    fn arrives(leave: &DispatchTicket, what: Frozen) {
+        assert_eq!(leave.observed().commitment, what.commitment());
+    }
+
+    fn sent(leave: &DispatchTicket, what: NetSend<'_>) {
+        arrives(leave, what.frozen());
+    }
+
+    /// The volume as a test changes it, with leave for each change, as a program needs it.
+    trait LabVolume: LoadedIo {
+        fn change(&mut self, change: VolumeChange<'_>) -> Result<Option<Ext4File>, &'static str> {
+            let budget = &mut AllocBudget::unlimited();
+            let mut warden = KernelWarden::init(None, 1, budget).unwrap();
+            let leave = warden.authorize_fs_promote(&change, false, budget);
+            self.volume_change(&leave.unwrap(), change)
+        }
+
+        fn ext4_write_file(
+            &mut self,
+            name: &str,
+            mode: u16,
+            data: &[u8],
+        ) -> Result<(), &'static str> {
+            self.change(VolumeChange::Whole { name, mode, data })
+                .map(|_| ())
+        }
+
+        fn ext4_write_sync_file(&mut self, name: &str, data: &[u8]) -> Result<(), &'static str> {
+            self.ext4_write_file(name, 0o644, data)
+        }
+
+        fn ext4_change_file(
+            &mut self,
+            name: &str,
+            ino: u32,
+            change: Ext4Change<'_>,
+        ) -> Result<Ext4File, &'static str> {
+            let changed = self.change(VolumeChange::File { name, ino, change });
+            changed.map(|map| map.expect("the file's map"))
+        }
+
+        fn ext4_set_mode(&mut self, name: &str, mode: u16) -> Result<(), &'static str> {
+            self.change(VolumeChange::SetMode { name, mode })
+                .map(|_| ())
+        }
+
+        fn ext4_make_dir(&mut self, name: &str, mode: u16) -> Result<(), &'static str> {
+            self.change(VolumeChange::MakeDir { name, mode })
+                .map(|_| ())
+        }
+
+        fn ext4_mkdir(&mut self, name: &str) -> Result<(), &'static str> {
+            self.ext4_make_dir(name, 0o755)
+        }
+
+        fn ext4_unlink(&mut self, name: &str, dir: bool) -> Result<(), &'static str> {
+            self.change(VolumeChange::Remove { name, dir }).map(|_| ())
+        }
+
+        fn ext4_rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+            self.change(VolumeChange::Rename { old, new }).map(|_| ())
+        }
+    }
+
+    impl<I: LoadedIo> LabVolume for I {}
+
+    /// What the audit log has: each record's kind, decision, outcome and target.
+    fn said(io: &mut SimLoadedIo) -> std::vec::Vec<std::string::String> {
+        let mut text = [0u8; 3072];
+        let (_, len) = io.witness_read(&mut text).unwrap();
+        let mut said = std::vec::Vec::new();
+        for line in core::str::from_utf8(&text[..len]).unwrap().lines() {
+            let fields: std::vec::Vec<&str> = line.split(' ').skip(1).take(4).collect();
+            said.push(fields.join(" "));
+        }
+        said
     }
 
     impl SimLoadedIo {
@@ -25301,7 +25643,19 @@ mod tests {
                 first_lba: self.ext4_first_lba + WITNESS_DATA_OFFSET_SECTORS,
                 blocks: WITNESS_SECTORS as u32,
                 known: None,
+                refused: self.audit_refused,
             }
+        }
+
+        /// Keep whether the log took a write, as the native driver does.
+        fn remember_audit(
+            &mut self,
+            wrote: Result<WitnessSummary, &'static str>,
+        ) -> Result<WitnessSummary, &'static str> {
+            let mut area = self.audit_area();
+            let wrote = area.remember(wrote);
+            self.audit_refused = area.refused;
+            wrote
         }
 
         pub(super) fn new(os_release: &'static [u8]) -> Self {
@@ -25342,6 +25696,7 @@ mod tests {
                 },
                 ext4_first_lba,
                 ext4_data_blocks,
+                audit_refused: false,
             }
         }
     }
@@ -25430,10 +25785,12 @@ mod tests {
 
         fn net_tcp(
             &mut self,
+            leave: &DispatchTicket,
             port: u16,
             payload: &[u8],
             out: &mut [u8],
         ) -> Result<usize, &'static str> {
+            sent(leave, NetSend::to(NetWay::Tcp, LAB_GATEWAY, port, payload));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25446,11 +25803,13 @@ mod tests {
 
         fn net_stream(
             &mut self,
+            leave: &DispatchTicket,
             ip: [u8; 4],
             port: u16,
             local: u16,
             seed: u64,
         ) -> Result<TcpStream, &'static str> {
+            sent(leave, NetSend::connect(ip, port, local));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25462,6 +25821,7 @@ mod tests {
             };
             self.peers.push(SimPeer {
                 ep: TcpEndpoint::new(5, ip, port, LAB_IP, local_port, true),
+                frames: 0,
                 heard: 0,
                 owes: Vec::new(),
                 room: 0,
@@ -25502,10 +25862,13 @@ mod tests {
 
         fn net_http(
             &mut self,
+            leave: &DispatchTicket,
             port: u16,
             path: &str,
             out: &mut [u8],
         ) -> Result<(u16, usize), &'static str> {
+            let data = path.as_bytes();
+            sent(leave, NetSend::to(NetWay::Http, LAB_GATEWAY, port, data));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25518,11 +25881,13 @@ mod tests {
 
         fn net_udp(
             &mut self,
+            leave: &DispatchTicket,
             remote_ip: [u8; 4],
             port: u16,
             payload: &[u8],
             out: &mut [u8],
         ) -> Result<usize, &'static str> {
+            sent(leave, NetSend::to(NetWay::Udp, remote_ip, port, payload));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25535,10 +25900,12 @@ mod tests {
 
         fn net_dns(
             &mut self,
+            leave: &DispatchTicket,
             remote_ip: [u8; 4],
             port: u16,
             host: &[u8],
         ) -> Result<DnsARecord, &'static str> {
+            sent(leave, NetSend::to(NetWay::Dns, remote_ip, port, host));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25549,19 +25916,25 @@ mod tests {
             })
         }
 
+        /// Whoever is there with nothing to say has had an answer to that.
         fn net_tcp_accept(
             &mut self,
+            leave: &DispatchTicket,
             local_port: u16,
             accept_seq: u32,
             req_out: &mut [u8],
         ) -> Result<(TcpAcceptedState, usize), &'static str> {
+            sent(leave, NetSend::accept(local_port));
             if !self.has_net {
                 return Err("no_dev");
             }
             if self.pending_accepts.is_empty() {
-                return Err("net_tcp");
+                return Err("net_no_peer");
             }
             let (remote_port, req) = self.pending_accepts.remove(0);
+            if req.is_empty() {
+                return Err("net_tcp");
+            }
             let take = req.len().min(req_out.len());
             req_out[..take].copy_from_slice(&req[..take]);
             Ok((
@@ -25583,9 +25956,11 @@ mod tests {
 
         fn net_tcp_reply(
             &mut self,
+            leave: &DispatchTicket,
             conn: TcpAcceptedState,
             response: &[u8],
         ) -> Result<usize, &'static str> {
+            sent(leave, NetSend::reply(&conn, response));
             if !self.has_net {
                 return Err("no_dev");
             }
@@ -25596,19 +25971,6 @@ mod tests {
 
         fn blk_info(&self) -> Option<(u64, u64)> {
             (!self.sectors.is_empty()).then_some((2048, self.sectors.len() as u64))
-        }
-
-        fn blk_write(&mut self, rel_sector: u64, data: &[u8]) -> Result<(), &'static str> {
-            if rel_sector == 0 || rel_sector as usize >= self.sectors.len() {
-                return Err("out_of_range");
-            }
-            if data.is_empty() || data.len() > SECTOR {
-                return Err("bad_arg");
-            }
-            let slot = &mut self.sectors[rel_sector as usize];
-            slot.fill(0);
-            slot[..data.len()].copy_from_slice(data);
-            Ok(())
         }
 
         fn blk_read(&mut self, rel_sector: u64, out: &mut [u8]) -> Result<usize, &'static str> {
@@ -25712,85 +26074,48 @@ mod tests {
             self.ext4_disk.cache.keeps_program(area, file, head, sha256)
         }
 
-        fn ext4_set_mode(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-            ext4_set_mode_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                rel_path,
-                mode,
-                &mut AllocBudget::unlimited(),
-            )
-        }
-
-        fn ext4_write_file(
+        fn volume_change(
             &mut self,
-            name: &str,
-            mode: u16,
-            data: &[u8],
-        ) -> Result<(), &'static str> {
-            let mut alloc = AllocBudget::unlimited();
-            ext4_write_sync_file_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                name,
-                (mode, data),
-                &mut alloc,
-            )
-        }
-
-        fn ext4_change_file(
-            &mut self,
-            name: &str,
-            ino: u32,
-            change: Ext4Change<'_>,
-        ) -> Result<Ext4File, &'static str> {
-            ext4_change_file_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                name,
-                ino,
-                change,
-                &mut AllocBudget::unlimited(),
-            )
-        }
-
-        fn ext4_make_dir(&mut self, rel_path: &str, mode: u16) -> Result<(), &'static str> {
-            let mut alloc = AllocBudget::unlimited();
-            ext4_mkdir_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                rel_path,
-                mode,
-                &mut alloc,
-            )
-        }
-
-        fn ext4_unlink(&mut self, rel_path: &str, remove_dir: bool) -> Result<(), &'static str> {
-            let mut alloc = AllocBudget::unlimited();
-            ext4_unlink_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                rel_path,
-                remove_dir,
-                &mut alloc,
-            )
-        }
-
-        fn ext4_rename(&mut self, old_rel: &str, new_rel: &str) -> Result<(), &'static str> {
-            let mut alloc = AllocBudget::unlimited();
-            ext4_rename_backend(
-                &mut self.ext4_disk,
-                self.ext4_first_lba,
-                self.ext4_data_blocks,
-                old_rel,
-                new_rel,
-                &mut alloc,
-            )
+            leave: &DispatchTicket,
+            change: VolumeChange<'_>,
+        ) -> Result<Option<Ext4File>, &'static str> {
+            arrives(leave, change.frozen());
+            let (first, blocks) = (self.ext4_first_lba, self.ext4_data_blocks);
+            let (disk, alloc) = (&mut self.ext4_disk, &mut AllocBudget::unlimited());
+            match change {
+                VolumeChange::Sector { number, data } => {
+                    if number == 0 || number as usize >= self.sectors.len() {
+                        return Err("out_of_range");
+                    }
+                    if data.is_empty() || data.len() > SECTOR {
+                        return Err("bad_arg");
+                    }
+                    let slot = &mut self.sectors[number as usize];
+                    slot.fill(0);
+                    slot[..data.len()].copy_from_slice(data);
+                }
+                VolumeChange::Whole { name, mode, data } => {
+                    ext4_write_sync_file_backend(disk, first, blocks, name, (mode, data), alloc)?;
+                }
+                VolumeChange::File { name, ino, change } => {
+                    let changed =
+                        ext4_change_file_backend(disk, first, blocks, name, ino, change, alloc);
+                    return changed.map(Some);
+                }
+                VolumeChange::SetMode { name, mode } => {
+                    ext4_set_mode_backend(disk, first, blocks, name, mode, alloc)?;
+                }
+                VolumeChange::MakeDir { name, mode } => {
+                    ext4_mkdir_backend(disk, first, blocks, name, mode, alloc)?;
+                }
+                VolumeChange::Remove { name, dir } => {
+                    ext4_unlink_backend(disk, first, blocks, name, dir, alloc)?;
+                }
+                VolumeChange::Rename { old, new } => {
+                    ext4_rename_backend(disk, first, blocks, old, new, alloc)?;
+                }
+            }
+            Ok(None)
         }
 
         fn witness_append(
@@ -25802,7 +26127,7 @@ mod tests {
         ) -> Result<WitnessSummary, &'static str> {
             let mut alloc = AllocBudget::unlimited();
             let area = self.audit_area();
-            witness_append_backend(
+            let wrote = witness_append_backend(
                 &mut self.ext4_disk,
                 area,
                 kind,
@@ -25810,7 +26135,14 @@ mod tests {
                 outcome,
                 target,
                 &mut alloc,
-            )
+            );
+            self.remember_audit(wrote)
+        }
+
+        fn witness_ready(&mut self) -> Result<(), &'static str> {
+            let (area, budget) = (self.audit_area(), &mut AllocBudget::unlimited());
+            let ready = witness_ready_backend(&mut self.ext4_disk, area, budget);
+            self.remember_audit(ready).map(|_| ())
         }
 
         fn witness_read(
@@ -25997,6 +26329,585 @@ mod tests {
         }
     }
 
+    /// Have `io` send `what`, with `leave`, and return what it complains of.
+    fn send_with<I: LoadedIo>(
+        io: &mut I,
+        leave: &DispatchTicket,
+        what: NetSend<'_>,
+    ) -> Option<&'static str> {
+        let NetSend {
+            way,
+            ip,
+            port,
+            own_port,
+            data,
+        } = what;
+        let out = &mut [0; 64];
+        match way {
+            NetWay::Tcp => io.net_tcp(leave, port, data, out).err(),
+            NetWay::Http => {
+                let path = core::str::from_utf8(data).unwrap();
+                io.net_http(leave, port, path, out).err()
+            }
+            NetWay::Udp => io.net_udp(leave, ip, port, data, out).err(),
+            NetWay::Dns => io.net_dns(leave, ip, port, data).err(),
+            NetWay::Connect => io.net_stream(leave, ip, port, own_port, 1).err(),
+            NetWay::Accept => io.net_tcp_accept(leave, own_port, 1, out).err(),
+            NetWay::Reply => {
+                let conn = caller(own_port, ip, port);
+                io.net_tcp_reply(leave, conn, data).err()
+            }
+        }
+    }
+
+    /// Somebody at `remote_port` of `remote_ip` who has connected to `local_port`.
+    fn caller(local_port: u16, remote_ip: [u8; 4], remote_port: u16) -> TcpAcceptedState {
+        TcpAcceptedState {
+            local_mac: [2, 0, 0, 0, 0, 1],
+            remote_mac: [2, 0, 0, 0, 0, 2],
+            local_ip: LAB_IP,
+            remote_ip,
+            local_port,
+            remote_port,
+            snd_una: 1,
+            snd_nxt: 1,
+            rcv_nxt: 1,
+            peer_fin: false,
+        }
+    }
+
+    /// Leave for one change to the volume, or for one thing to send, is none for any other
+    /// (`fos-sqciw`).
+    #[test]
+    fn fos_sqciw_leave_is_for_one_change_only() {
+        let write = |name, ino, offset, data| VolumeChange::File {
+            name,
+            ino,
+            change: Ext4Change::Write { offset, data },
+        };
+        let resize = |ino, size| VolumeChange::File {
+            name: "a",
+            ino,
+            change: Ext4Change::Resize(size),
+        };
+        let whole = |name, mode, data| VolumeChange::Whole { name, mode, data };
+        let changes = [
+            VolumeChange::Sector {
+                number: 1,
+                data: b"x",
+            },
+            VolumeChange::Sector {
+                number: 2,
+                data: b"x",
+            },
+            VolumeChange::Sector {
+                number: 1,
+                data: b"y",
+            },
+            whole("a", 0o644, b"x"),
+            whole("a", 0o600, b"x"),
+            whole("b", 0o644, b"x"),
+            whole("a", 0o644, b"y"),
+            whole("a", 0o644, b""),
+            whole("ax", 0o644, b""),
+            write("a", 12, 0, b"x"),
+            write("a", 13, 0, b"x"),
+            write("a", 12, 1, b"x"),
+            write("b", 12, 0, b"x"),
+            write("a", 12, 0, b"y"),
+            write("a", 12, 0, b""),
+            resize(12, 0),
+            resize(12, 1),
+            resize(13, 0),
+            VolumeChange::SetMode {
+                name: "a",
+                mode: 0o644,
+            },
+            VolumeChange::SetMode {
+                name: "a",
+                mode: 0o600,
+            },
+            VolumeChange::MakeDir {
+                name: "a",
+                mode: 0o644,
+            },
+            VolumeChange::Remove {
+                name: "a",
+                dir: false,
+            },
+            VolumeChange::Remove {
+                name: "a",
+                dir: true,
+            },
+            VolumeChange::Rename { old: "a", new: "b" },
+            VolumeChange::Rename { old: "b", new: "a" },
+            VolumeChange::Rename { old: "a", new: "c" },
+            VolumeChange::Rename {
+                old: "a",
+                new: "bc",
+            },
+            VolumeChange::Rename {
+                old: "ab",
+                new: "c",
+            },
+        ];
+        let to = |way, port, data: &'static [u8]| NetSend::to(way, LAB_GATEWAY, port, data);
+        let answer = |own_port, ip, port, data: &'static [u8]| {
+            NetSend::reply(&caller(own_port, ip, port), data)
+        };
+        let sends = [
+            to(NetWay::Tcp, 80, b"/a"),
+            to(NetWay::Tcp, 81, b"/a"),
+            to(NetWay::Tcp, 80, b"/b"),
+            to(NetWay::Tcp, 80, b"/"),
+            to(NetWay::Http, 80, b"/a"),
+            to(NetWay::Http, 81, b"/a"),
+            to(NetWay::Udp, 80, b"/a"),
+            NetSend::to(NetWay::Udp, QEMU_DNS_IP, 80, b"/a"),
+            to(NetWay::Dns, 80, b"/a"),
+            NetSend::to(NetWay::Dns, QEMU_DNS_IP, 80, b"/a"),
+            NetSend::connect(LAB_GATEWAY, 80, 0),
+            NetSend::connect(LAB_GATEWAY, 81, 0),
+            NetSend::connect(LAB_GATEWAY, 80, 81),
+            NetSend::connect(LAB_GATEWAY, 81, 80),
+            NetSend::connect(QEMU_DNS_IP, 80, 0),
+            NetSend::accept(80),
+            NetSend::accept(81),
+            answer(80, LAB_GATEWAY, 80, b"/a"),
+            answer(80, LAB_GATEWAY, 81, b"/a"),
+            answer(81, LAB_GATEWAY, 80, b"/a"),
+            answer(80, QEMU_DNS_IP, 80, b"/a"),
+            answer(80, LAB_GATEWAY, 80, b"/b"),
+        ];
+        let frozen: std::vec::Vec<Frozen> = (changes.iter().map(VolumeChange::frozen))
+            .chain(sends.iter().map(NetSend::frozen))
+            .collect();
+        for (nth, one) in frozen.iter().enumerate() {
+            let same = |other: &&Frozen| other.digest == one.digest;
+            assert_eq!(frozen.iter().filter(same).count(), 1, "{nth}");
+        }
+
+        // The machine's own driver compares too, before it looks for its device. Here it has none.
+        let budget = &mut AllocBudget::unlimited();
+        let policy = b"FOS_WARDEN_NET_SINKS=10.0.2.2:80,10.0.2.2:81,10.0.2.3:80,:80,:81\nFOS_WARDEN_NET_USES=64\n";
+        let mut warden = KernelWarden::init(Some(policy), 1, budget).unwrap();
+        let mut native = NativeLoadedIo {
+            os_release: None,
+            slot: None,
+            console: None,
+            net: None,
+            disk: None,
+            data_partition: None,
+            trial_commit: None,
+            next_ephemeral_port: 0,
+        };
+        for asked in 0..frozen.len() {
+            let leave = match changes.get(asked) {
+                Some(change) => warden.authorize_fs_promote(change, false, budget),
+                None => warden.authorize_net_egress(&sends[asked - changes.len()], false, budget),
+            };
+            let leave = leave.unwrap();
+            for done in 0..frozen.len() {
+                let complaint = match changes.get(done) {
+                    Some(&change) => native.volume_change(&leave, change).err(),
+                    None => send_with(&mut native, &leave, sends[done - changes.len()]),
+                };
+                let want = if asked == done {
+                    "no_dev"
+                } else {
+                    "other_leave"
+                };
+                assert_eq!(complaint, Some(want), "{asked} {done}");
+            }
+            warden.withdraw(leave);
+        }
+
+        // The lab's devices are who notices: with leave for the one before it, none is done.
+        for pair in sends.windows(2) {
+            let mut io = SimLoadedIo::new(b"");
+            let leave = warden.authorize_net_egress(&pair[0], false, budget);
+            let leave = leave.unwrap();
+            let done = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                send_with(&mut io, &leave, pair[1])
+            }));
+            assert!(done.is_err());
+            warden.withdraw(leave);
+        }
+        for pair in changes.windows(2) {
+            let mut io = SimLoadedIo::new(b"");
+            let leave = warden.authorize_fs_promote(&pair[0], false, budget);
+            let leave = leave.unwrap();
+            let made = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                io.volume_change(&leave, pair[1]).is_ok()
+            }));
+            assert!(made.is_err());
+            warden.withdraw(leave);
+        }
+    }
+
+    /// What a native program hears from the kernel's services for each of `requests`. `OPEN` goes
+    /// to the channel that it starts with, and the others go to the one of their service.
+    fn ask_services(io: &mut SimLoadedIo, requests: &[&str]) -> std::vec::Vec<std::string::String> {
+        let mut elf = three_segment_elf(62, 6);
+        elf.resize(0x2000 + 1024, 0);
+        elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&1024u64.to_le_bytes());
+        let first = (1u64 << 32) | 1;
+        let (mut newest, mut net, mut blk) = (first, 0, 0);
+        let (data, mut at) = (WINDOW.base + 0x2000, 0);
+        let mut script = std::vec::Vec::new();
+        for (nth, request) in (0..).zip(requests) {
+            elf[0x2000 + at..][..request.len()].copy_from_slice(request.as_bytes());
+            let to = match request.split(':').next() {
+                Some("OPEN") => first,
+                Some("BLK" | "EXT4") => blk,
+                _ => net,
+            };
+            newest += u64::from(to == first);
+            match *request {
+                "OPEN:NET" => net = newest,
+                "OPEN:BLK" => blk = newest,
+                _ => {}
+            }
+            let (from, into) = (data + at as u64, data + 0x400 + 64 * nth);
+            let len = request.len() as u64;
+            script.push(call_args(CHANNEL_SEND_ID, to, 0, [from, len, 0, 0]));
+            script.push(call_args(CHANNEL_RECEIVE_ID, to, into, [64, 0, 0, 0]));
+            at += request.len().next_multiple_of(8);
+        }
+        script.push(call(THREAD_EXIT_ID, 0));
+        let mut ram = Vec::new();
+        let (result, seen, _) =
+            boot_loaded_with_service(&elf, &script, None, false, Some(io), Some(&mut ram));
+        assert_eq!(result, Ok(()));
+        // After the start, each request has two results. The second is its answer's length.
+        let mut answers = std::vec::Vec::new();
+        for nth in 0..requests.len() {
+            let Seen::Call(len, _) = seen[2 + 2 * nth] else {
+                panic!("{seen:?}");
+            };
+            let answer = &ram[0x2400 + 64 * nth..][..len as usize];
+            answers.push(std::string::String::from_utf8(answer.to_vec()).unwrap());
+        }
+        answers
+    }
+
+    /// The block service writes sectors and files for native programs, and reads them. It asks the
+    /// same policy as the network service, about the same program (`fos-sqciw`).
+    #[test]
+    fn fos_sqciw_native_programs_ask_the_policy_for_the_disk() {
+        let allow =
+            |kind: &str, target: &str| std::format!("kind={kind} dec=ALLOW out=0 target={target}");
+        let deny = |target: &str| std::format!("kind=policy_deny dec=DENY out=13 target={target}");
+        let log_of = |io: &SimLoadedIo| {
+            let area = io.audit_area();
+            area.first_lba..area.first_lba + u64::from(area.blocks)
+        };
+
+        // A signed limit makes each change R2, and there is none: only the audit log changes.
+        let mut io = SimLoadedIo::new(b"FOS_WARDEN_FS_USES=9\n");
+        io.ext4_disk.raw.log = Some(Vec::new());
+        let heard = ask_services(
+            &mut io,
+            &[
+                "OPEN:BLK",
+                "BLK:WRITE:1:new",
+                "EXT4:WRITE:a:new",
+                "BLK:READ:1:3",
+                "EXT4:READ:a",
+            ],
+        );
+        assert_eq!(
+            heard,
+            [
+                "OK:BLK",
+                "ERR:DENIED",
+                "ERR:DENIED",
+                "OK:\0\0\0",
+                "ERR:ENOENT"
+            ]
+        );
+        assert!(io.sectors.iter().all(|sector| *sector == [0; SECTOR]));
+        let written = io.ext4_disk.raw.log.take().unwrap();
+        let log = log_of(&io);
+        assert!(!written.is_empty() && written.iter().all(|(lba, _)| log.contains(lba)));
+        assert_eq!(said(&mut io), [deny("sector:1"), deny("a")]);
+
+        // Without a limit each change is made, and each leaves a record.
+        let mut io = SimLoadedIo::new(b"");
+        let heard = ask_services(
+            &mut io,
+            &[
+                "OPEN:BLK",
+                "BLK:WRITE:1:new",
+                "BLK:WRITE:0:new",
+                "EXT4:WRITE:a:new",
+                "EXT4:WRITE:../a:new",
+                "BLK:READ:1:3",
+                "EXT4:READ:a",
+            ],
+        );
+        assert_eq!(
+            heard,
+            [
+                "OK:BLK",
+                "OK:1:3",
+                "ERR:OUT_OF_RANGE",
+                "OK:3",
+                "ERR:BAD_ARG",
+                "OK:new",
+                "OK:new"
+            ]
+        );
+        assert_eq!(
+            said(&mut io),
+            [allow("blk_write", "sector:1"), allow("ext4_fsync", "a")]
+        );
+
+        // What the program has heard and read follows it from one service to the other.
+        let with_files = |policy: &'static [u8]| {
+            let mut io = SimLoadedIo::new(policy);
+            io.ext4_mkdir("secret").unwrap();
+            io.ext4_mkdir("protected").unwrap();
+            io.ext4_write_sync_file("secret/key", b"hush").unwrap();
+            io
+        };
+        let far_end = "10.0.2.2:18080";
+        let mut io = with_files(b"FOS_WARDEN_NET_SINKS=10.0.2.2:18080\n");
+        let heard = ask_services(
+            &mut io,
+            &[
+                "OPEN:BLK",
+                "OPEN:NET",
+                "EXT4:WRITE:protected/x:mine",
+                "TCP:18080:one",
+                "EXT4:WRITE:protected/x:theirs",
+                "EXT4:READ:secret/key",
+                "TCP:18080:two",
+                "OPEN:NET",
+                "TCP:18080:two",
+                "EXT4:WRITE:a:hush",
+            ],
+        );
+        assert_eq!(
+            heard,
+            [
+                "OK:BLK",
+                "OK:NET",
+                "OK:4",
+                "OK:ACK:one",
+                "ERR:DENIED",
+                "OK:hush",
+                "ERR:DENIED",
+                "OK:NET",
+                "ERR:DENIED",
+                "OK:4"
+            ]
+        );
+        assert_eq!(io.tcp_seen, [(18_080, b"one".to_vec())]);
+        let mut kept = [0; 8];
+        assert_eq!(io.ext4_read_file("protected/x", &mut kept), Ok(4));
+        assert_eq!(
+            said(&mut io),
+            [
+                allow("ext4_fsync", "protected/x"),
+                allow("net_connect", far_end),
+                allow("label_raise", "taint=net_raw"),
+                deny("protected/x"),
+                allow("label_raise", "conf=secret"),
+                deny(far_end),
+                deny(far_end),
+                allow("ext4_fsync", "a"),
+            ]
+        );
+
+        // If the whole volume is secret, so are the sectors before its files.
+        let mut io =
+            with_files(b"FOS_LABEL_SECRET_PREFIX=/data\nFOS_WARDEN_NET_SINKS=10.0.2.2:18080\n");
+        let asked = ["OPEN:BLK", "OPEN:NET", "BLK:READ:1:1", "TCP:18080:one"];
+        assert_eq!(
+            ask_services(&mut io, &asked),
+            ["OK:BLK", "OK:NET", "OK:\0", "ERR:DENIED"]
+        );
+        assert!(io.tcp_seen.is_empty());
+
+        // While the log takes nothing, nothing leaves the machine.
+        let mut io = SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:18080,10.0.2.3:53\n");
+        io.ext4_disk.raw.bad = (log_of(&io), u32::MAX);
+        let heard = ask_services(
+            &mut io,
+            &[
+                "OPEN:NET",
+                "TCP:18080:one",
+                "HTTP:18080:/one",
+                "UDP:18080:one",
+                "DNS:one",
+                // This one is not even asked about.
+                "HTTP:18080:/a b",
+            ],
+        );
+        let unwritten = "ERR:IO:witness";
+        assert_eq!(
+            heard,
+            [
+                "OK:NET",
+                unwritten,
+                unwritten,
+                unwritten,
+                unwritten,
+                "ERR:BAD_ARG"
+            ]
+        );
+        assert!(io.tcp_seen.is_empty() && io.http_seen.is_empty() && io.udp_seen.is_empty());
+
+        // A change to the disk gets its record once it is made. The first one that the log does
+        // not take says so, and nothing else changes until the log has taken a write again.
+        let mut io = SimLoadedIo::new(b"");
+        io.ext4_disk.raw.bad = (log_of(&io), u32::MAX);
+        let writes = [
+            "OPEN:BLK",
+            "BLK:WRITE:1:one",
+            "BLK:WRITE:2:two",
+            "EXT4:WRITE:a:new",
+        ];
+        assert_eq!(
+            ask_services(&mut io, &writes),
+            ["OK:BLK", unwritten, unwritten, unwritten]
+        );
+        assert_eq!(&io.sectors[1][..3], b"one");
+        assert_eq!(io.sectors[2], [0; SECTOR]);
+        assert_eq!(io.ext4_stat("a"), Err("enoent"));
+        assert!(said(&mut io).is_empty());
+        io.ext4_disk.raw.bad.1 = 0;
+        let heard = ask_services(&mut io, &["OPEN:BLK", writes[2], writes[3]]);
+        assert_eq!(heard, ["OK:BLK", "OK:2:3", "OK:3"]);
+        assert_eq!(
+            said(&mut io),
+            [allow("blk_write", "sector:2"), allow("ext4_fsync", "a")]
+        );
+
+        // Without a record of its new label the program gets nothing. The next read tries again.
+        let mut io = with_files(b"");
+        io.ext4_disk.raw.bad = (log_of(&io), 1);
+        let read = "EXT4:READ:secret/key";
+        assert_eq!(
+            ask_services(&mut io, &["OPEN:BLK", read, read, read]),
+            ["OK:BLK", "ERR:IO:witness", "OK:hush", "OK:hush"]
+        );
+        assert_eq!(said(&mut io), [allow("label_raise", "conf=secret")]);
+    }
+
+    /// The kernel reads all of the signed policy. What it cannot understand allows nothing and
+    /// guards everything (`fos-sqciw`).
+    #[test]
+    fn fos_sqciw_a_signed_policy_counts_whole_or_not_at_all() {
+        use fos_nucleus_region::bootfs::{BootfsInput, MODE_READ, build_bootfs};
+        const CHANGE: VolumeChange<'static> = VolumeChange::MakeDir {
+            name: "a",
+            mode: 0o755,
+        };
+        let budget = &mut AllocBudget::unlimited();
+        let mut body = std::string::String::from("NAME=FrankenOS\nID=frankenos\n");
+        while body.len() <= 2 * MAX_LOADED_IO {
+            body.push_str("HOME_URL=https://franken-os.com\n");
+        }
+        body.push_str("FOS_WARDEN_FS_USES=0\n");
+        let input = BootfsInput {
+            path: "/etc/os-release",
+            mode: MODE_READ,
+            body: body.as_bytes(),
+        };
+        let built = build_bootfs(&[input], budget).unwrap();
+        let image = built.image.as_slice();
+        let mut archive = BootfsArchive::mount(image, Some(built.root_digest), budget).unwrap();
+        let read = read_os_release_from_bootfs(&mut archive, image, true, budget);
+        let read = read.unwrap().unwrap();
+        assert_eq!(read, body.as_bytes());
+        let mut warden = KernelWarden::init(Some(&read), 1, budget).unwrap();
+        let volatile = Err(WardenError::AuditVolatile);
+        let asked = warden.authorize_fs_promote(&CHANGE, false, budget);
+        assert_eq!(asked, volatile);
+
+        // One key too many, or one that is not known, and nothing else counts either.
+        let sink = "FOS_WARDEN_NET_SINKS=10.0.2.2:80";
+        for (lines, understood) in [
+            ("", true),
+            ("# FOS_WARDEN_FS_USES=0", true),
+            ("VERSION_ID=1", true),
+            ("  FOS_WARDEN_NET_USES=1 ", true),
+            ("FOS_LABEL_SECRET_PREFIX=", true),
+            ("FOS_WARDEN_NET_USES=1\nFOS_WARDEN_NET_USES=1", false),
+            (sink, false),
+            ("FOS_LABEL_SECRET_PREFIX=\nFOS_LABEL_SECRET_PREFIX=a", false),
+            ("FOS_WARDEN_FS_USE=1", false),
+            ("FOS_WARDEN_NET_USES", true),
+            ("FOS_LABEL_PROTECTED=a", false),
+            ("  FOS_WARDEN=", false),
+            ("FOS_WARDEN_NET_USES =1", false),
+        ] {
+            let policy = std::format!("{lines}\r\n{sink}\n");
+            let mut warden = KernelWarden::init(Some(policy.as_bytes()), 1, budget).unwrap();
+            let changed = warden.authorize_fs_promote(&CHANGE, false, budget);
+            assert_eq!(changed.is_ok(), understood, "{lines}");
+            let what = NetSend::to(NetWay::Tcp, LAB_GATEWAY, 80, b"a");
+            let sent = warden.authorize_net_egress(&what, false, budget);
+            // A key without a value sets a limit of nothing.
+            let some = understood && lines != "FOS_WARDEN_NET_USES";
+            assert_eq!(sent.is_ok(), some, "{lines}");
+        }
+
+        // Which names a prefix guards, and which have something guarded below them.
+        for (prefix, name, covers, touches) in [
+            ("home/", "home", true, true),
+            ("home/", "home/a", true, true),
+            ("home/", "homes", false, false),
+            ("home/", "", false, true),
+            ("/data/home", "home/a", true, true),
+            ("data/home/", "home/a", true, true),
+            ("/home", "home/a", true, true),
+            ("a/b", "a", false, true),
+            ("a/b", "a/b/c", true, true),
+            ("a/b", "a/c", false, false),
+            ("/data/data", "data/a", true, true),
+            ("/data/data", "a", false, false),
+            // The whole volume, by name or because nobody can say what was meant.
+            ("/", "a", true, true),
+            ("/data", "a", true, true),
+            ("/data/", "a", true, true),
+            ("data", "a", true, true),
+            ("\"home/\"", "a", true, true),
+            ("home//", "a", true, true),
+            ("../home", "a", true, true),
+            ("a-name-of-thirty-two-bytes-is-ok-", "b", true, true),
+            ("a-name-of-thirty-two-bytes-is-ok", "b", false, false),
+        ] {
+            let guarded = PathPrefix::parse(prefix.as_bytes());
+            let got = (guarded.covers(name), guarded.touches(name));
+            assert_eq!(got, (covers, touches), "{prefix} {name}");
+        }
+
+        // What may be renamed at first, and once the program has heard from the network.
+        for (policy, old, new, at_first, later, recorded) in [
+            ("", "a", "b", true, true, "b"),
+            ("", "a", "secret/b", true, true, "secret/b"),
+            ("", "secret/a", "secret/b", true, true, "secret/a"),
+            ("", "secret/a", "b", false, false, "secret/a"),
+            ("", "secret", "b", false, false, "secret"),
+            ("", "protected/a", "b", true, false, "protected/a"),
+            ("", "a", "protected/b", true, false, "protected/b"),
+            ("", "protected", "b", true, false, "protected"),
+            ("FOS_LABEL_SECRET_PREFIX=a/b", "a", "c", false, false, "a"),
+            ("FOS_LABEL_PROTECTED_PREFIX=a/b", "a", "c", true, false, "a"),
+            ("FOS_LABEL_PROTECTED_PREFIX=a/b", "c", "a", true, false, "a"),
+        ] {
+            let change = VolumeChange::Rename { old, new };
+            let mut warden = KernelWarden::init(Some(policy.as_bytes()), 1, budget).unwrap();
+            assert_eq!(warden.guarded_name(&change), recorded);
+            assert_eq!(warden.may_write_fs(&change, budget), at_first, "{old}");
+            assert!(warden.raise_label(LabelSource::Net, budget));
+            assert_eq!(warden.may_write_fs(&change, budget), later, "{old} {new}");
+        }
+    }
+
     #[test]
     fn loaded_program_runs_after_the_fixed_one_and_retires() {
         let elf = three_segment_elf(62, 6);
@@ -26134,6 +27045,8 @@ mod tests {
         // CON/NET/BLK services + attenuation & out-of-range refusals + unclosed
         // nested region teardown.
         let os_rel = b"NAME=FrankenOS\nID=frankenos\nVERSION_ID=0.2.0\n";
+        // The same system with two places that a program may send to (`fos-sqciw`).
+        let net_rel = b"FOS_WARDEN_NET_SINKS=10.0.2.2:18080,10.0.2.2:18081\n";
         let svc_h = (1u64 << 32) | 1;
         let mut svc_elf = elf.clone();
         svc_elf.resize(0x2000 + 1024, 0);
@@ -26155,6 +27068,10 @@ mod tests {
             b"BLK:WRITE:1:NONCE:/r1",
             b"BLK:READ:1:9",
             b"SLOT:COMMIT",
+            b"TCP:18082:PING2",
+            b"HTTP:18082:/r2",
+            b"UDP:18082:PING3",
+            b"DNS:example.com",
         ];
         let mut req_va = Vec::new();
         let mut cur = 0usize;
@@ -26203,6 +27120,35 @@ mod tests {
             call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(8), [64, 0, 0, 0]),
             call_args(CHANNEL_SEND_ID, net_h, 0, [req_va[9].0, req_va[9].1, 0, 0]),
             call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(9), [64, 0, 0, 0]),
+            // A place that the policy does not name hears nothing, whatever the request.
+            call_args(
+                CHANNEL_SEND_ID,
+                net_h,
+                0,
+                [req_va[16].0, req_va[16].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(17), [64, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                net_h,
+                0,
+                [req_va[17].0, req_va[17].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(18), [64, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                net_h,
+                0,
+                [req_va[18].0, req_va[18].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(19), [64, 0, 0, 0]),
+            call_args(
+                CHANNEL_SEND_ID,
+                net_h,
+                0,
+                [req_va[19].0, req_va[19].1, 0, 0],
+            ),
+            call_args(CHANNEL_RECEIVE_ID, net_h, reply_va(20), [64, 0, 0, 0]),
             // OPEN:BLK -> BLK:INFO + sector-0 refusal + write/read sector 1.
             call_args(
                 CHANNEL_SEND_ID,
@@ -26256,7 +27202,7 @@ mod tests {
             call_args(CHANNEL_RECEIVE_ID, svc_h, reply_va(16), [64, 0, 0, 0]),
             call(THREAD_EXIT_ID, 0),
         ];
-        let mut sim_io = SimLoadedIo::new(os_rel);
+        let mut sim_io = SimLoadedIo::new(net_rel);
         let mut svc_ram = Vec::new();
         let (result, seen, _) = boot_loaded_with_service(
             &svc_elf,
@@ -26271,7 +27217,7 @@ mod tests {
             let off = (reply_va(slot) - WINDOW.base) as usize;
             &svc_ram[off..off + len]
         };
-        assert_eq!(reply_bytes(0, os_rel.len()), os_rel);
+        assert_eq!(reply_bytes(0, net_rel.len()), net_rel);
         assert_eq!(reply_bytes(1, 10), b"ERR:ENOENT");
         assert_eq!(reply_bytes(2, 33), b"OK:slot=2 gen=4 mode=trial rem=1 ");
         assert_eq!(reply_bytes(3, 6), b"OK:CON");
@@ -26284,6 +27230,14 @@ mod tests {
         assert_eq!(reply_bytes(7, 25), b"OK:ip=10.0.2.15 gw=10.0.2");
         assert_eq!(reply_bytes(8, 16), b"OK:200:NONCE:/r1");
         assert_eq!(reply_bytes(9, 12), b"OK:ACK:PING1");
+        for refused in 17..=20 {
+            assert_eq!(reply_bytes(refused, 11), b"ERR:DENIED\0", "{refused}");
+        }
+        // Their far ends are the witnesses, not the replies.
+        assert_eq!(sim_io.tcp_seen, [(18_080, b"PING1".to_vec())]);
+        assert_eq!(sim_io.http_seen.len(), 1);
+        assert_eq!(sim_io.http_seen[0].1, "/r1");
+        assert!(sim_io.udp_seen.is_empty());
         assert_eq!(reply_bytes(10, 6), b"OK:BLK");
         assert!(seen.contains(&Seen::Call(6, blk_h)));
         assert_eq!(reply_bytes(11, 29), b"OK:base=2048 count=4 user_sta");
@@ -26825,7 +27779,7 @@ mod tests {
             // exit_group(0) -> clean retire!
             lsys(231, [0; 6], Some(0), false),
         ];
-        let mut linux_io = SimLoadedIo::new(os_rel);
+        let mut linux_io = SimLoadedIo::new(net_rel);
         let mut linux_ram = Vec::new();
         let (res, lseen, lmarker) = boot_linux(
             &linux_elf,
@@ -26849,7 +27803,9 @@ mod tests {
         };
         assert_eq!(ram_slice(b_r1, 13), b"LINUX-R1-DATA");
         assert_eq!(ram_slice(b_tcp, 14), b"ACK:PING-LINUX");
-        assert_eq!(ram_slice(b_osrel, os_rel.len()), os_rel);
+        assert_eq!(ram_slice(b_osrel, net_rel.len()), net_rel);
+        // Only the named place ever saw a connection.
+        assert_eq!(linux_io.peers.len(), 1);
         assert!(ram_slice(b_status, 64).starts_with(b"Name:\tinit\nPid:\t4\n"));
         assert_eq!(ram_slice(b_cwd, 2), b"/\0");
         assert_eq!(ram_slice(b_uts, 6), b"Linux\0");
@@ -27800,7 +28756,7 @@ mod tests {
         let gp_copy = gp(&mut g_lin_elf, 0x3C0, b"/data/protected/copy\0");
         let letters: std::vec::Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
         let large_io = || {
-            let mut io = SimLoadedIo::new(os_rel);
+            let mut io = SimLoadedIo::new(net_rel);
             let (head, tail) = letters.split_at(EXT4_MAX_FILE_BYTES);
             io.ext4_write_sync_file("big.bin", head).unwrap();
             let ino = io.ext4_open_file("big.bin").unwrap().ino;
@@ -28345,9 +29301,9 @@ mod tests {
 
         // A program may change its own volume as often as it likes
         // (`fos-bsitw`): here 10,000 times, with 2,500 failures in between.
-        // Each has its permit, and a failure has a second receipt that says
+        // Each has its permit and its receipt, and that of a failure says that
         // its outcome stays unknown.
-        let mut io = SimLoadedIo::new(os_rel);
+        let mut io = SimLoadedIo::new(net_rel);
         io.ext4_mkdir("many").unwrap();
         let make = one(83, [gp_made, 0o755, 0]);
         let round = [
@@ -28360,8 +29316,10 @@ mod tests {
         let status = |hash: &str| {
             std::format!(
                 "mediation=enforce\npolicy_epoch=1\ncontrol_admin_refused=1\ndecisions=12500\n\
-                 permits=12500\nintents=12500\nreceipts=15000\nobserved=12500\ndenied=0\n\
-                 net_ports=any\nnet_uses_remaining=32\nfs_uses_remaining=unlimited\n\
+                 permits=12500\nintents=12500\nreceipts=12500\nobserved=12500\ndenied=0\n\
+                 intent_log=audit-volatile\nundurable_denies=0\n\
+                 net_sinks=10.0.2.2:18080,10.0.2.2:18081\nnet_uses_remaining=32\n\
+                 fs_uses_remaining=unlimited\n\
                  last_dispatch={hash}\naudit_degraded=0\naudit_degraded_denies=0\n"
             )
         };
@@ -28732,16 +29690,6 @@ mod tests {
             io.ext4_disk.raw.bad = (blocks, times);
             io
         };
-        let said = |io: &mut SimLoadedIo| {
-            let mut text = [0u8; 3072];
-            let (_, len) = io.witness_read(&mut text).unwrap();
-            let mut said = std::vec::Vec::new();
-            for line in core::str::from_utf8(&text[..len]).unwrap().lines() {
-                let fields: std::vec::Vec<&str> = line.split(' ').skip(1).take(4).collect();
-                said.push(fields.join(" "));
-            }
-            said
-        };
         let lost = |out: i64, targets: &[&str]| -> std::vec::Vec<std::string::String> {
             let line = |target| std::format!("kind=write_lost dec=DENY out={out} target={target}");
             targets.iter().map(line).collect()
@@ -28828,6 +29776,49 @@ mod tests {
         let (restarted, _, _) = boot_linux(&g_lin_elf, x86, &killed, true, Some(&mut io), None);
         assert_eq!(restarted, Ok(()));
         assert_eq!(said(&mut io), lost(0, &f6));
+        // Of a large file one piece is on the disk and one is lost. The log has both.
+        let mut io = faulty(0..0, 0);
+        let killed = [
+            one(2, [gp_big, LINUX_O_RDWR, 0]),
+            pwrite(3, gp_text, 3, 10),
+            pwrite(3, gp_text, 3, 20_000),
+            lsys(24, [0; 6], None, true),
+            exit,
+        ];
+        let (restarted, _, _) = boot_linux(&g_lin_elf, x86, &killed, true, Some(&mut io), None);
+        assert_eq!(restarted, Ok(()));
+        let both = [synced("big.bin"), lost(0, &["big.bin", "20000+3"])].concat();
+        assert_eq!(said(&mut io), both);
+        // The log does not take the record of what a call has just changed. That call says so,
+        // and after it nothing changes until the log has taken a write again.
+        let changes = [
+            one(83, [gp_dir2, 0o755, 0]),
+            one(90, [gp_big, 0o600, 0]),
+            one(84, [gp_many, 0, 0]),
+            one(82, [gp_dir, gp_b5, 0]),
+        ];
+        let made = |io: &mut SimLoadedIo| {
+            [
+                io.ext4_stat("moved").is_ok(),
+                io.ext4_stat("big.bin").unwrap().mode & 0o777 == 0o600,
+                io.ext4_stat("many").is_err(),
+                io.ext4_stat("b5").is_ok(),
+            ]
+        };
+        for first in 0..changes.len() {
+            let mut io = faulty(log.clone(), u32::MAX);
+            assert_eq!(made(&mut io), [false; 4]);
+            let mut order = changes;
+            order.rotate_left(first);
+            run_large(&mut io, &order.map(|call| (call, eio)));
+            assert_eq!(made(&mut io), [0, 1, 2, 3].map(|nth| nth == first));
+            assert!(said(&mut io).is_empty());
+            io.ext4_disk.raw.bad.1 = 0;
+            let rest: std::vec::Vec<_> = order[1..].iter().map(|&call| (call, 0)).collect();
+            run_large(&mut io, &rest);
+            assert_eq!(made(&mut io), [true; 4]);
+            assert_eq!(said(&mut io).len(), 3);
+        }
         // `fsync` on a directory puts the new files in it on the disk, before
         // anything else does, or says that it cannot. Others can wait.
         let made = (one(2, [gp_dir, 0, 0]), 3);
@@ -29404,8 +30395,10 @@ mod tests {
         let gp_ignore = gp(&mut g_lin_elf, 0x390, &1u128.to_le_bytes());
         let ignores = [SIGPIPE, gp_ignore, 0, 8, 0, 0];
         let stream = LINUX_SOCK_STREAM;
+        let far_ends: &[u8] =
+            b"FOS_WARDEN_NET_SINKS=10.0.2.2:7001,10.0.2.2:7002,10.0.2.2:7003,10.0.2.2:7004\n";
         let run_net = |script: &[(LoadedStop, u64)]| {
-            let mut io = SimLoadedIo::new(os_rel);
+            let mut io = SimLoadedIo::new(far_ends);
             // As a program does that looks at what its writes return.
             let mut calls = std::vec![lsys(13, ignores, None, false)];
             calls.extend(script.iter().map(|&(call, _)| call));
@@ -29486,31 +30479,89 @@ mod tests {
         // A program that has read a secret tells it to no connection, not even
         // to one that it opened before.
         let gp_secret = gp(&mut g_lin_elf, 0x360, b"/data/secret/key\0");
-        let mut io = SimLoadedIo::new(os_rel);
+        let mut io = SimLoadedIo::new(far_ends);
         io.ext4_mkdir("secret").unwrap();
         io.ext4_write_sync_file("secret/key", b"TOP-SECRET")
             .unwrap();
+        // The connection falls silent: no acknowledgement of what is read then, and no end.
         let script = [
             (one(41, [2, stream, 0]), 3),
             (one(42, [3, gp_echo, 16]), 0),
+            (one(1, [3, gp_text, 10]), 10),
+            // The first of the pieces that the answer comes in is `ACK:REL`.
+            (one(0, [3, gb_cwd1, 4]), 4),
             (one(2, [gp_secret, 0, 0]), 4),
             (one(0, [4, gb_in, 10]), 10),
+            // What had come is still there, and then nothing more comes.
+            (one(0, [3, gb_cwd1 + 4, 32]), 3),
+            (one(7, [gp_poll, 2, 0]), 2),
+            (one(0, [3, gb_cwd1, 32]), refused(LINUX_ECONNRESET)),
+            // Each attempt has the policy's answer, however often.
             (one(1, [3, gb_in, 10]), refused(LINUX_EACCES)),
+            (one(1, [3, gb_in, 10]), refused(LINUX_EACCES)),
+            (one(48, [3, 1, 0]), 0),
+            (one(3, [3, 0, 0]), 0),
+        ];
+        let mut frames = std::vec::Vec::new();
+        // All of it, only up to the secret, and without one.
+        for calls in [script.len(), 6, 4] {
+            let mut calls: std::vec::Vec<_> =
+                script[..calls].iter().map(|&(call, _)| call).collect();
+            calls.push(lsys(231, [0; 6], Some(0), false));
+            io.peers.clear();
+            let ios = (Some(&mut io), None);
+            let (result, seen, _) =
+                boot_linux(&g_lin_elf, TargetIsa::X86_64, &calls, false, ios.0, ios.1);
+            assert_eq!(result, Ok(()));
+            let want = script.iter().map(|&(_, ret)| Seen::Linux(ret));
+            let want: std::vec::Vec<_> = want.take(calls.len() - 1).collect();
+            assert_eq!(&seen[1..=want.len()], want);
+            assert_eq!(heard(&io, 0), b"REL-CWD-OK");
+            frames.push((io.peers[0].frames, io.peers[0].ep.state));
+        }
+        let open = TcpState::Established;
+        assert_eq!(frames[0], frames[1]);
+        assert_eq!(frames[1].1, open);
+        assert!(frames[2].0 > frames[1].0 && frames[2].1 != open);
+
+        // While the audit log takes nothing, one caller gets an answer before that shows, and
+        // the call says so. After that nobody does, and nothing else leaves.
+        let gp_here = gp(
+            &mut g_lin_elf,
+            0x3A0,
+            &[2, 0, 0x1B, 0x59, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let policy = b"FOS_WARDEN_NET_SINKS=10.0.2.2:7001,:7001\n";
+        let mut io = SimLoadedIo::new(policy);
+        let area = io.audit_area();
+        let log = area.first_lba..area.first_lba + u64::from(area.blocks);
+        io.ext4_disk.raw.bad = (log, u32::MAX);
+        for port in [55_555, 55_556] {
+            io.pending_accepts.push((port, b"hello".to_vec()));
+        }
+        let eio = refused(LINUX_EIO);
+        let send = lsys(44, [5, gp_text, 3, 0, gp_echo, 16], None, false);
+        let script = [
+            (one(41, [2, stream, 0]), 3),
+            (one(49, [3, gp_here, 16]), 0),
+            (one(50, [3, 2, 0]), 0),
+            (one(43, [3, 0, 0]), eio),
+            (one(43, [3, 0, 0]), eio),
+            (one(41, [2, stream, 0]), 4),
+            (one(42, [4, gp_echo, 16]), eio),
+            (one(41, [2, LINUX_SOCK_DGRAM, 0]), 5),
+            (send, eio),
         ];
         let mut calls: std::vec::Vec<_> = script.iter().map(|&(call, _)| call).collect();
         calls.push(lsys(231, [0; 6], Some(0), false));
-        let (result, seen, _) = boot_linux(
-            &g_lin_elf,
-            TargetIsa::X86_64,
-            &calls,
-            false,
-            Some(&mut io),
-            None,
-        );
+        let x86 = TargetIsa::X86_64;
+        let (result, seen, _) = boot_linux(&g_lin_elf, x86, &calls, false, Some(&mut io), None);
         assert_eq!(result, Ok(()));
         let want: std::vec::Vec<_> = script.iter().map(|&(_, ret)| Seen::Linux(ret)).collect();
         assert_eq!(&seen[1..=want.len()], want);
-        assert_eq!(heard(&io, 0), b"");
+        assert_eq!(io.pending_accepts.len(), 1);
+        assert!(io.peers.iter().all(|peer| peer.frames == 0) && io.udp_seen.is_empty());
+        assert!(said(&mut io).is_empty());
 
         // Verify aarch64 Track G syscalls (chdir=49, getcwd=17, mmap=222, munmap=215)
         let mut g_arm_elf = g_lin_elf.clone();
@@ -29558,13 +30609,18 @@ mod tests {
         assert_eq!(&g_arm_ram[ga_off..ga_off + 6], b"/data\0");
 
         // Track H (`FOS-INV-13`, `FOS-INV-29`, `FOS-INV-39`, Bet B4/B5):
-        // Live WardenEngine enforcement (port pinning, budget exhaustion, ControlAdmin refusal,
+        // Live WardenEngine enforcement (named places, budget exhaustion, ControlAdmin refusal,
         // /proc/self/warden), UDP SOCK_DGRAM sendto/recvfrom, and passive TCP server
         // (setsockopt/bind/getsockname/listen/accept/getpeername/read/write/close) on BOTH arches!
-        let h_policy: &'static [u8] = b"NAME=FrankenOS\nID=frankenos\nFOS_WARDEN_NET_PORTS=18080,53\nFOS_WARDEN_NET_USES=1\nFOS_WARDEN_FS_USES=1\n";
+        // What is not named is R3, and a limited file change is R2. Neither happens at all
+        // while an intent would not survive a restart (`fos-sqciw`): the devices are asked,
+        // not the program's results.
+        let h_policy: &'static [u8] = b"NAME=FrankenOS\nID=frankenos\nFOS_WARDEN_NET_SINKS=10.0.2.2:18080,10.0.2.3:53,:8080\nFOS_WARDEN_NET_USES=3\nFOS_WARDEN_FS_USES=1\n";
         let mut h_io = SimLoadedIo::new(h_policy);
-        h_io.pending_accepts
-            .push((54_321, b"GET /proc/self/warden HTTP/1.0\r\n\r\n".to_vec()));
+        for port in [54_321, 54_322] {
+            h_io.pending_accepts
+                .push((port, b"GET /proc/self/warden HTTP/1.0\r\n\r\n".to_vec()));
+        }
         let mut h_elf = three_segment_elf(62, 6);
         h_elf.resize(0x2000 + 4096, 0);
         h_elf[64 + 56 * 2 + 32..64 + 56 * 2 + 40].copy_from_slice(&4096u64.to_le_bytes());
@@ -29586,6 +30642,7 @@ mod tests {
         let hsa_udp_denied_port = put_sa(&mut h_elf, 0xB0, LAB_GATEWAY, 9999);
         let hsa_dns_ok = put_sa(&mut h_elf, 0xC0, QEMU_DNS_IP, 53);
         let hsa_bind = put_sa(&mut h_elf, 0xD0, [0, 0, 0, 0], 8080);
+        let hsa_bind_unnamed = put_sa(&mut h_elf, 0xE0, [0, 0, 0, 0], 9090);
         let hsa_out = rw_va + 0x100;
         let hsa_len = rw_va + 0x110;
         h_elf[0x2000 + 0x110..0x2000 + 0x114].copy_from_slice(&16u32.to_le_bytes());
@@ -29604,19 +30661,25 @@ mod tests {
                 lsys(41, [2, LINUX_SOCK_DGRAM, 17, 0, 0, 0], None, false),
                 lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
                 lsys(45, [3, h_udp_rx, 64, 0, hsa_out, hsa_len], None, false),
-                // 2. Denied unpinned port 10.0.2.2:9999 -> -EACCES (0 packets!)
+                // 2. Unnamed port 10.0.2.2:9999 -> -EACCES (0 packets!)
                 lsys(
                     44,
                     [3, hp_udp_msg, 9, 0, hsa_udp_denied_port, 16],
                     None,
                     false,
                 ),
-                // 3. Exhausted budget on port 18080 (FOS_WARDEN_NET_USES=1) -> -EACCES!
-                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
-                // 4. Separate standing grant on DNS 10.0.2.3:53 still has 1 use -> 9!
+                // 3. The other named place, 10.0.2.3:53 -> 9. Two of three uses are gone.
                 lsys(44, [3, hp_udp_msg, 9, 0, hsa_dns_ok, 16], None, false),
                 lsys(3, [3, 0, 0, 0, 0, 0], None, false),
-                // 5. FS budget exhaustion (FOS_WARDEN_FS_USES=1): /data/w1 succeeds, /data/w2 -> -EACCES!
+                // 4. A connection to the unnamed port -> -EACCES (no SYN!), and one that a
+                //    server at a port that is not named would take -> -EACCES (no SYN-ACK!)
+                lsys(41, [2, LINUX_SOCK_STREAM, 6, 0, 0, 0], None, false),
+                lsys(42, [3, hsa_udp_denied_port, 16, 0, 0, 0], None, false),
+                lsys(49, [3, hsa_bind_unnamed, 16, 0, 0, 0], None, false),
+                lsys(50, [3, 4, 0, 0, 0, 0], None, false),
+                lsys(43, [3, hsa_out, hsa_len, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                // 5. Limited file changes (FOS_WARDEN_FS_USES=1) are R2 -> -EACCES, both.
                 lsys(83, [hp_dir1, 0o755, 0, 0, 0, 0], None, false),
                 lsys(83, [hp_dir2, 0o755, 0, 0, 0, 0], None, false),
                 // 6. Passive TCP server: socket(fd 3) -> setsockopt -> bind(:8080) -> listen -> accept(fd 4)
@@ -29630,6 +30693,11 @@ mod tests {
                 lsys(0, [4, h_srv_rx, 128, 0, 0, 0], None, false),
                 lsys(1, [4, hp_srv_resp, 32, 0, 0, 0], None, false),
                 lsys(3, [4, 0, 0, 0, 0, 0], None, false),
+                //    That connection was the third use: no more accept, no more datagram.
+                lsys(43, [3, hsa_out, hsa_len, 0, 0, 0], None, false),
+                lsys(3, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(41, [2, LINUX_SOCK_DGRAM, 17, 0, 0, 0], None, false),
+                lsys(44, [3, hp_udp_msg, 9, 0, hsa_udp_ok, 16], None, false),
                 lsys(3, [3, 0, 0, 0, 0, 0], None, false),
                 // 7. Read live /proc/self/warden telemetry!
                 lsys(257, [at_fdcwd, hp_warden, 0, 0, 0, 0], None, false),
@@ -29648,6 +30716,10 @@ mod tests {
         assert_eq!(h_io.udp_seen[0].1, 18_080);
         assert_eq!(h_io.udp_seen[1].0, QEMU_DNS_IP);
         assert_eq!(h_io.udp_seen[1].1, 53);
+        assert_eq!(h_io.peers.len(), 0);
+        // The two refused accepts left the second caller where it was.
+        assert_eq!(h_io.pending_accepts.len(), 1);
+        h_io.pending_accepts.clear();
         // Server reply flushed cleanly on close(4)!
         assert_eq!(h_io.server_replies.len(), 1);
         assert_eq!(h_io.server_replies[0].0, 8080);
@@ -29655,16 +30727,18 @@ mod tests {
             h_io.server_replies[0].1.as_slice(),
             b"HTTP/1.0 200 OK\r\n\r\nSERVED-BY-FOS"
         );
-        // FS budget stopped /data/w2 BEFORE touching ext4!
-        assert!(h_io.ext4_stat("w1").is_ok());
+        // Both limited changes were stopped BEFORE touching ext4!
+        assert_eq!(h_io.ext4_stat("w1"), Err("enoent"));
         assert_eq!(h_io.ext4_stat("w2"), Err("enoent"));
-        // Three Warden denials (port 9999, exhausted 18080, exhausted FS w2) all returned -EACCES!
+        // Seven Warden denials all returned -EACCES: the datagram and the connection to 9999,
+        // accept on 9090, w1, w2, and the accept and the datagram with nothing left.
         assert_eq!(
             h_seen
                 .iter()
                 .filter(|&&s| s == Seen::Linux((-LINUX_EACCES) as u64))
                 .count(),
-            3
+            7,
+            "{h_seen:?}"
         );
         let h_slice = |va: u64, len: usize| {
             let off = (va - WINDOW.base) as usize;
@@ -29675,26 +30749,32 @@ mod tests {
             h_slice(h_srv_rx, 34),
             b"GET /proc/self/warden HTTP/1.0\r\n\r\n"
         );
-        let w_raw = h_slice(h_warden_buf, 320);
+        let w_raw = h_slice(h_warden_buf, 512);
         let w_end = w_raw.iter().position(|&b| b == 0).unwrap_or(w_raw.len());
         let w_txt = core::str::from_utf8(&w_raw[..w_end]).unwrap();
         assert!(w_txt.contains("mediation=enforce"), "{w_txt}");
         assert!(w_txt.contains("control_admin_refused=1"), "{w_txt}");
-        assert!(w_txt.contains("decisions=6"), "{w_txt}");
-        assert!(w_txt.contains("permits=3"), "{w_txt}");
-        assert!(w_txt.contains("intents=3"), "{w_txt}");
-        assert!(w_txt.contains("receipts=3"), "{w_txt}");
-        assert!(w_txt.contains("observed=3"), "{w_txt}");
-        assert!(w_txt.contains("denied=3"), "{w_txt}");
-        assert!(w_txt.contains("net_ports=18080,53"), "{w_txt}");
+        assert!(w_txt.contains("decisions=4"), "{w_txt}");
+        assert!(w_txt.contains("permits=4"), "{w_txt}");
+        assert!(w_txt.contains("intents=4"), "{w_txt}");
+        assert!(w_txt.contains("receipts=4"), "{w_txt}");
+        assert!(w_txt.contains("observed=4"), "{w_txt}");
+        assert!(w_txt.contains("denied=7"), "{w_txt}");
+        assert!(w_txt.contains("intent_log=audit-volatile\n"), "{w_txt}");
+        assert!(w_txt.contains("undurable_denies=5\n"), "{w_txt}");
+        assert!(
+            w_txt.contains("net_sinks=10.0.2.2:18080,10.0.2.3:53,:8080\n"),
+            "{w_txt}"
+        );
         assert!(w_txt.contains("net_uses_remaining=0"), "{w_txt}");
-        assert!(w_txt.contains("fs_uses_remaining=0"), "{w_txt}");
+        assert!(w_txt.contains("fs_uses_remaining=1"), "{w_txt}");
 
         // Verify aarch64 Track H socket/server syscalls (socket=198, bind=200, listen=201,
         // accept4=242, getsockname=204, sendto=206, recvfrom=207)
         let mut h_arm_elf = h_elf.clone();
         h_arm_elf[18..20].copy_from_slice(&183u16.to_le_bytes());
         h_io.pending_accepts.push((55_555, b"ARM-PING".to_vec()));
+        h_io.pending_accepts.push((55_556, Vec::new()));
         let mut h_arm_ram = Vec::new();
         let (ha_res, ha_seen, _) = boot_linux(
             &h_arm_elf,
@@ -29713,7 +30793,12 @@ mod tests {
                 lsys(63, [4, h_srv_rx, 64, 0, 0, 0], None, false),
                 lsys(64, [4, hp_srv_resp, 32, 0, 0, 0], None, false),
                 lsys(57, [4, 0, 0, 0, 0, 0], None, false),
+                // Somebody connects and says nothing. Then nobody does.
+                lsys(242, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(242, [3, 0, 0, 0, 0, 0], None, false),
                 lsys(57, [3, 0, 0, 0, 0, 0], None, false),
+                lsys(56, [at_fdcwd, hp_warden, 0, 0, 0, 0], None, false),
+                lsys(63, [3, h_warden_buf, 512, 0, 0, 0], None, false),
                 lsys(94, [0; 6], Some(0), false),
             ],
             false,
@@ -29722,7 +30807,7 @@ mod tests {
         );
         assert_eq!(ha_res, Ok(()));
         assert_eq!(
-            ha_seen,
+            ha_seen[..13],
             [
                 Seen::Start,
                 Seen::Linux(3),
@@ -29733,11 +30818,35 @@ mod tests {
                 Seen::Linux(8),
                 Seen::Linux(32),
                 Seen::Linux(0),
+                Seen::Linux((-LINUX_EAGAIN) as u64),
+                Seen::Linux((-LINUX_EAGAIN) as u64),
                 Seen::Linux(0),
-                Seen::Retire,
+                Seen::Linux(3),
             ]
         );
         assert_eq!(h_io.server_replies.len(), 2);
+        // Each of the three callers so far is in the log, also the one who said nothing.
+        let mut callers = said(&mut h_io);
+        callers.retain(|line| line.starts_with("kind=net_serve"));
+        assert_eq!(
+            callers,
+            [0, 0, LINUX_EAGAIN]
+                .map(|out| std::format!("kind=net_serve dec=ALLOW out={out} target=accept:8080"))
+        );
+        // The first two took a use each. The reply took none, and neither did waiting for nobody.
+        let Seen::Linux(len) = ha_seen[13] else {
+            panic!("{ha_seen:?}");
+        };
+        let at = (h_warden_buf - WINDOW.base) as usize;
+        let ha_warden = core::str::from_utf8(&h_arm_ram[at..at + len as usize]).unwrap();
+        for line in [
+            "net_uses_remaining=1\n",
+            "receipts=4\n",
+            "observed=4\n",
+            "denied=0\n",
+        ] {
+            assert!(ha_warden.contains(line), "{ha_warden}");
+        }
 
         // Track I: live `LabelPolicyEngine` IFC (secret exfil + untrusted-net taint protection),
         // classic BPF `seccomp(2)` + `prctl(2)`, and Landlock (`444`/`445`/`446`) on BOTH ISAs!
@@ -29843,7 +30952,9 @@ mod tests {
         i_elf[64 + 56 * 2 + 40..64 + 56 * 2 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
         i_elf[0x2000..0x2000 + PAGE].copy_from_slice(&i_data);
 
-        let mut i_io = SimLoadedIo::new(b"NAME=FrankenOS\nID=frankenos\n");
+        // Both places are named, so what refuses the secret below is its label.
+        let mut i_io =
+            SimLoadedIo::new(b"FOS_WARDEN_NET_SINKS=10.0.2.2:18080,10.0.2.2:8080\nID=frankenos\n");
         i_io.ext4_mkdir("secret").unwrap();
         i_io.ext4_mkdir("protected").unwrap();
         i_io.ext4_write_sync_file("secret/api.key", b"TOP-SECRET-TOKEN")
@@ -32582,19 +33693,28 @@ mod tests {
         assert_eq!(close_out, Ok(AbiOutcome::Ok(0)));
         assert!(ran_exempt);
 
-        // 4. Direct `KernelWarden` + live `EvidenceRuntime`: R2/R3 refused while degraded,
-        //    seeded ignore caught (mints permit), drain(false) keeps refused, drain(true) restores!
-        //    A file change that no signed limit makes R2 is refused as well.
+        // 4. Direct `KernelWarden` + live `EvidenceRuntime`: all refused while degraded,
+        //    seeded ignore caught (mints permit), drain(false) keeps refused, drain(true) restores
+        //    R1. R2 and R3 are then refused for another reason: no durable intent (`fos-sqciw`).
+        let gateway = Some(LAB_GATEWAY);
+        let to = |port, data: &'static [u8]| NetSend::to(NetWay::Tcp, LAB_GATEWAY, port, data);
+        let one_sink = "FOS_WARDEN_NET_SINKS=10.0.2.2:18080\n";
         let limited = |policy: &str, eb: &mut AllocBudget| {
             KernelWarden::init(Some(policy.as_bytes()), 77, eb).unwrap()
         };
-        let mut w = limited("FOS_WARDEN_FS_USES=64\n", &mut eb);
+        const F_TXT: VolumeChange<'static> = VolumeChange::Whole {
+            name: "f.txt",
+            mode: 0o644,
+            data: b"a",
+        };
+        let both = std::format!("FOS_WARDEN_FS_USES=64\n{one_sink}");
+        let mut w = limited(&both, &mut eb);
         assert_eq!(
-            w.authorize_fs_promote(2, "f.txt", b"a", ev.audit_degraded(), &mut eb),
+            w.authorize_fs_promote(&F_TXT, ev.audit_degraded(), &mut eb),
             Err(WardenError::AuditDegraded)
         );
         assert_eq!(
-            w.authorize_net_egress(LAB_GATEWAY, 18080, b"b", ev.audit_degraded(), &mut eb),
+            w.authorize_net_egress(&to(18080, b"b"), ev.audit_degraded(), &mut eb),
             Err(WardenError::AuditDegraded)
         );
         assert_eq!(w.engine.permits().len(), 0);
@@ -32605,7 +33725,7 @@ mod tests {
         // Seeded negative control on Warden alone: ignoring audit_degraded would mint a permit!
         let mut w_ignored = KernelWarden::init(None, 78, &mut eb).unwrap();
         assert_eq!(
-            w_ignored.authorize_fs_promote(2, "f.txt", b"a", ev.audit_degraded(), &mut eb),
+            w_ignored.authorize_fs_promote(&F_TXT, ev.audit_degraded(), &mut eb),
             Err(WardenError::AuditDegraded)
         );
         let none = fos_nucleus_region::warden::EffectTotals::default();
@@ -32613,7 +33733,7 @@ mod tests {
         assert_eq!(w_ignored.audit_degraded_denies, 1);
         assert!(
             w_ignored
-                .authorize_fs_promote(2, "f.txt", b"a", false, &mut eb)
+                .authorize_fs_promote(&F_TXT, false, &mut eb)
                 .is_ok()
         );
         assert_eq!(w_ignored.engine.permits().len(), 1);
@@ -32621,7 +33741,7 @@ mod tests {
         assert!(!ev.witnessd_drain_and_record_gap(false).degraded_cleared);
         assert!(ev.audit_degraded());
         assert_eq!(
-            w.authorize_net_egress(LAB_GATEWAY, 18080, b"c", ev.audit_degraded(), &mut eb),
+            w.authorize_net_egress(&to(18080, b"c"), ev.audit_degraded(), &mut eb),
             Err(WardenError::AuditDegraded)
         );
         let rep = ev.witnessd_drain_and_record_gap(true);
@@ -32631,15 +33751,20 @@ mod tests {
             1
         );
         assert!(!ev.audit_degraded());
+        let volatile = Err(WardenError::AuditVolatile);
+        let live = ev.audit_degraded();
+        assert_eq!(w.authorize_fs_promote(&F_TXT, live, &mut eb), volatile);
+        assert_eq!(
+            w.authorize_net_egress(&to(18081, b"e"), live, &mut eb),
+            volatile
+        );
+        assert_eq!(w.undurable_denies, 2);
+        assert_eq!(w.engine.permits().len(), 0);
         assert!(
-            w.authorize_fs_promote(2, "f.txt", b"d", ev.audit_degraded(), &mut eb)
+            w.authorize_net_egress(&to(18080, b"f"), live, &mut eb)
                 .is_ok()
         );
-        assert!(
-            w.authorize_net_egress(LAB_GATEWAY, 18080, b"e", ev.audit_degraded(), &mut eb)
-                .is_ok()
-        );
-        assert_eq!(w.engine.permits().len(), 2);
+        assert_eq!(w.engine.permits().len(), 1);
 
         // What the policy keeps does not grow with the number of effects,
         // whether they work, fail or are refused (`fos-bsitw`).
@@ -32651,39 +33776,170 @@ mod tests {
                 + w.receiver.dispatches().len()
                 + w.labels.audit_log().len()
         };
-        for (policy, allowed) in [
-            ("", 1_000),
-            ("FOS_WARDEN_FS_USES=600\n", 600),
-            ("FOS_WARDEN_FS_USES=1\n", 1),
-            ("FOS_WARDEN_FS_USES=0\n", 0),
-            ("FOS_WARDEN_FS_USES=\n", 0),
-            ("FOS_WARDEN_FS_USES=many\n", 0),
+        // A file change is R1 without a signed limit. With any, it is R2 and there is none.
+        // What goes to a named place is R1 as long as the signed limit lasts, and one that is
+        // no number allows nothing.
+        type Ask = fn(&mut KernelWarden, &mut AllocBudget) -> Result<DispatchTicket, WardenError>;
+        let change: Ask = |w, eb| w.authorize_fs_promote(&F_TXT, false, eb);
+        let send: Ask = |w, eb| {
+            let what = NetSend::to(NetWay::Tcp, LAB_GATEWAY, 18080, b"a");
+            w.authorize_net_egress(&what, false, eb)
+        };
+        let spent = WardenError::GrantAllowanceExhausted;
+        for (policy, ask, allowed, reason) in [
+            ("", change, 1_000, spent),
+            (
+                "FOS_WARDEN_FS_USES=600\n",
+                change,
+                0,
+                WardenError::AuditVolatile,
+            ),
+            (
+                "FOS_WARDEN_FS_USES=0\n",
+                change,
+                0,
+                WardenError::AuditVolatile,
+            ),
+            (
+                "FOS_WARDEN_FS_USES=many\n",
+                change,
+                0,
+                WardenError::AuditVolatile,
+            ),
+            ("", send, WARDEN_DEFAULT_NET_USES, spent),
+            ("FOS_WARDEN_NET_USES=600\n", send, 600, spent),
+            ("FOS_WARDEN_NET_USES=1\n", send, 1, spent),
+            ("FOS_WARDEN_NET_USES=0\n", send, 0, spent),
+            ("FOS_WARDEN_NET_USES=\n", send, 0, spent),
+            ("FOS_WARDEN_NET_USES=x\n", send, 0, spent),
         ] {
-            let mut w = limited(policy, &mut eb);
+            let mut w = limited(&std::format!("{one_sink}{policy}"), &mut eb);
             for nth in 0..1_000 {
-                let permit = w.authorize_fs_promote(2, "f.txt", b"a", false, &mut eb);
-                if nth < allowed {
-                    let (permit, intent, broker) = permit.unwrap();
-                    w.commit_effect(permit, intent, broker, nth % 3 != 0, &mut eb);
-                } else {
-                    assert_eq!(permit, Err(WardenError::GrantAllowanceExhausted));
+                match ask(&mut w, &mut eb) {
+                    Ok(ticket) if nth % 3 == 0 => w.withdraw(ticket),
+                    Ok(ticket) => w.settle(ticket, nth % 3 == 1),
+                    Err(refused) => assert_eq!((refused, nth >= allowed), (reason, true)),
                 }
-                assert!(w.may_send(b"a", &mut eb) && w.may_write_fs("f.txt", &mut eb));
+                assert!(w.may_send(Frozen::of(b"a"), &mut eb) && w.may_write_fs(&F_TXT, &mut eb));
                 // The label check just made.
                 assert_eq!(kept(&w), 1);
             }
             let totals = w.engine.totals();
-            assert_eq!((totals.decisions, totals.permits), (1_000, allowed));
+            assert_eq!((totals.decisions, totals.permits), (allowed, allowed));
             assert_eq!(w.denied_count, 1_000 - allowed);
         }
-        // A signed limit on the network that is no number allows nothing.
-        for policy in ["FOS_WARDEN_NET_USES=0\n", "FOS_WARDEN_NET_USES=x\n"] {
-            let mut w = limited(policy, &mut eb);
-            assert_eq!(
-                w.authorize_net_egress(LAB_GATEWAY, 18080, b"e", false, &mut eb),
-                Err(WardenError::GrantAllowanceExhausted)
-            );
+
+        // Without memory for any part of it nothing is permitted, and nothing is kept of the try.
+        let mut had_permit = 0;
+        for nth in 1.. {
+            let mut w = limited(one_sink, &mut eb);
+            let asked = w.authorize_fs_promote(&F_TXT, false, &mut AllocBudget::fail_on(nth));
+            let permitted = asked.map(|ticket| w.settle(ticket, true)).is_ok();
+            w.forget_settled();
+            assert_eq!(kept(&w), 0, "{nth}");
+            if permitted {
+                break;
+            }
+            had_permit += w.engine.totals().permits;
         }
+        // There was one already when there was no room for its receipt.
+        assert!(had_permit > 0);
+
+        // Which places a line names. One that cannot be read, or a ninth, and it names none.
+        let seven = "10.0.0.1:1,10.0.0.1:2,10.0.0.1:3,10.0.0.1:4,10.0.0.1:5,10.0.0.1:6,10.0.0.1:7";
+        let eighth = std::format!("{seven},10.0.2.2:18080");
+        let ninth = std::format!("{seven},10.0.0.1:8,10.0.2.2:18080");
+        let of_nine = std::format!("10.0.2.2:18080,{seven},10.0.0.1:8");
+        for (line, ip, port, named) in [
+            ("10.0.2.2:18080", gateway, 18080, true),
+            ("10.0.2.2:18080", gateway, 18081, false),
+            ("10.0.2.2:18080", Some(QEMU_DNS_IP), 18080, false),
+            ("10.0.2.2:18080", None, 18080, false),
+            (":8080", None, 8080, true),
+            (":8080", None, 8081, false),
+            (":8080", Some([0; 4]), 8080, false),
+            ("0.0.0.0:8080", None, 8080, false),
+            ("?,10.0.2.2:18080", gateway, 18080, false),
+            ("10.0.2.2:18080,", gateway, 18080, false),
+            ("10.0.2.2:18080,10.0.2.2:18080", gateway, 18080, true),
+            ("", gateway, 18080, false),
+            ("10.0.2.2", gateway, 18080, false),
+            ("18080", gateway, 18080, false),
+            ("*:18080", gateway, 18080, false),
+            ("10.0.2:18080", gateway, 18080, false),
+            ("10.0.2.2.2:18080", gateway, 18080, false),
+            ("10.0.2.258:18080", gateway, 18080, false),
+            ("10.0.2.2:83616", gateway, 18080, false),
+            ("10.0.2.2: 18080", gateway, 18080, false),
+            ("10.0.2.2:0", gateway, 0, false),
+            (
+                "10.0.2.2:18080\nFOS_WARDEN_NET_SINKS=",
+                gateway,
+                18080,
+                false,
+            ),
+            (&eighth, gateway, 18080, true),
+            (&ninth, gateway, 18080, false),
+            (&of_nine, gateway, 18080, false),
+        ] {
+            let mut w = limited(&std::format!("FOS_WARDEN_NET_SINKS={line}\n"), &mut eb);
+            let what = match ip {
+                Some(ip) => NetSend::to(NetWay::Tcp, ip, port, b"a"),
+                None => NetSend::accept(port),
+            };
+            let asked = w.authorize_net_egress(&what, false, &mut eb);
+            assert_eq!(asked.is_ok(), named, "{line} {ip:?} {port}");
+            assert!(named || asked == volatile, "{line} {ip:?} {port}");
+        }
+
+        // A connection has its ticket. More on it costs bytes only, until they are gone, the
+        // audit log has a gap, or the program has read a secret. Then not even a named place
+        // hears more, and nobody may connect.
+        let served = "FOS_WARDEN_NET_SINKS=10.0.2.2:18080,:8080\nFOS_WARDEN_NET_USES=1\n";
+        let mut w = limited(served, &mut eb);
+        let connect = NetSend::connect(LAB_GATEWAY, 18080, 0);
+        let accept = NetSend::accept(8080);
+        let opened = w.authorize_net_egress(&connect, false, &mut eb);
+        w.settle(opened.unwrap(), true);
+        let asked = w.authorize_net_egress(&accept, false, &mut eb);
+        assert_eq!(asked, Err(spent));
+        let rest = std::vec![7u8; 65_536];
+        assert!(!w.may_send_more(b"a", true, &mut eb));
+        assert!(w.may_send_more(&rest[1..], false, &mut eb));
+        assert!(w.may_send_more(b"a", false, &mut eb));
+        assert!(!w.may_send_more(b"a", false, &mut eb));
+        assert_eq!((w.denied_count, w.audit_degraded_denies), (3, 1));
+        // Whoever connects to the program takes the use, and the reply takes its bytes.
+        let mut w = limited(served, &mut eb);
+        let degraded = Err(WardenError::AuditDegraded);
+        let asked = w.authorize_net_egress(&accept, true, &mut eb);
+        assert_eq!(asked, degraded);
+        let came = w.authorize_net_egress(&accept, false, &mut eb);
+        w.settle(came.unwrap(), true);
+        for (port, payload, late, answer) in [
+            (8080, &rest[..], true, Some(WardenError::AuditDegraded)),
+            (8081, &rest[..], false, Some(WardenError::AuditVolatile)),
+            (8080, &rest[..], false, None),
+            (8080, b"ab", false, Some(spent)),
+        ] {
+            let conn = caller(port, LAB_GATEWAY, 55_555);
+            let asked = w.authorize_net_egress(&NetSend::reply(&conn, payload), late, &mut eb);
+            assert_eq!(asked.map(|ticket| w.settle(ticket, true)).err(), answer);
+        }
+        let mut w = limited(served, &mut eb);
+        assert!(w.raise_label(LabelSource::Secret, &mut eb));
+        assert!(!w.may_send_more(b"a", false, &mut eb));
+        let secret = Err(WardenError::UnmatchedEffectDenied);
+        let conn = caller(8080, LAB_GATEWAY, 55_555);
+        for what in [
+            to(18080, b"a"),
+            connect,
+            accept,
+            NetSend::reply(&conn, b"a"),
+        ] {
+            assert_eq!(w.authorize_net_egress(&what, false, &mut eb), secret);
+        }
+        assert_eq!(w.engine.totals(), none);
 
         // 5. Allocation failure sweep on Enforce probe: every fail_at fails closed with empty marker!
         let mut enforce_ok = false;

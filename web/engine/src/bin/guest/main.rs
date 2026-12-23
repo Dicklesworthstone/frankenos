@@ -19,7 +19,7 @@ mod trace;
 use devices::{Kind, Virtio};
 use fos_boot::nucleus::{
     EXT4_MAX_FILE_BYTES, Ext4Change, LoadedIo, LoadedProgram, NET_POLLS, NativeLoadedIo,
-    ProgramPin, ProgramSource, TargetIsa, UserProgram, read_boot_disk_context,
+    ProgramPin, ProgramSource, TargetIsa, UserProgram, VolumeChange, read_boot_disk_context,
     resolve_boot_gateway, run_programs,
 };
 use fos_frame_api::trap::{UserStep, UserStop};
@@ -29,7 +29,7 @@ use std::io::BufRead;
 type Reason = &'static str;
 
 /// Puts files on the volume through the kernel's own ext4 driver.
-fn install(io: &mut impl LoadedIo, mut files: &[u8]) -> Result<(), Reason> {
+fn install(io: &mut NativeLoadedIo<'_, '_, '_, '_>, mut files: &[u8]) -> Result<(), Reason> {
     while !files.is_empty() {
         let mut line = String::new();
         files.read_line(&mut line).map_err(|_| "bad file name")?;
@@ -39,11 +39,16 @@ fn install(io: &mut impl LoadedIo, mut files: &[u8]) -> Result<(), Reason> {
         if let Some((dir, _)) = path.rsplit_once('/')
             && io.ext4_stat(dir).is_err()
         {
-            io.ext4_make_dir(dir, 0o755)?;
+            let (name, mode) = (dir, 0o755);
+            io.change_without_leave(VolumeChange::MakeDir { name, mode })?;
         }
         // A file is written whole up to a limit, and grown in place from there.
         let (head, more) = data.split_at(data.len().min(EXT4_MAX_FILE_BYTES));
-        io.ext4_write_file(path, 0o644, head)?;
+        io.change_without_leave(VolumeChange::Whole {
+            name: path,
+            mode: 0o644,
+            data: head,
+        })?;
         let ino = io.ext4_open_file(path)?.ino;
         let mut offset = head.len();
         for data in more.chunks(EXT4_MAX_FILE_BYTES) {
@@ -51,7 +56,8 @@ fn install(io: &mut impl LoadedIo, mut files: &[u8]) -> Result<(), Reason> {
                 offset: offset as u32,
                 data,
             };
-            io.ext4_change_file(path, ino, change)?;
+            let name = path;
+            io.change_without_leave(VolumeChange::File { name, ino, change })?;
             offset += data.len();
         }
         files = rest;

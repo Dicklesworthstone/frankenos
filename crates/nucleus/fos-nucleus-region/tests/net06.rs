@@ -131,7 +131,9 @@ fn fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend() {
         requested_upgrade: None,
         stream_cost_units: 25,
     };
-    let r1 = broker.dispatch_http(&meta, &req1, 0).expect("initial approved dispatch");
+    let r1 = broker
+        .dispatch_http(&meta, &req1, 0)
+        .expect("initial approved dispatch");
     assert!(!r1.replayed_idempotent);
     assert!(r1.credential_injected);
     assert_eq!(broker.total_spend_events, 1);
@@ -201,9 +203,9 @@ fn fos_t0n0_changed_body_under_same_operation_key_fails_without_second_spend() {
     let mut req_gen43 = empty_op;
     req_gen43.operation_key = "op-immutable-1".into();
     req_gen43.body_digest = d2;
-    let r_gen43 = broker
-        .dispatch_http(&meta_gen43, &req_gen43, 0)
-        .expect("fresh zone generation dispatches cleanly without colliding with retired generation");
+    let r_gen43 = broker.dispatch_http(&meta_gen43, &req_gen43, 0).expect(
+        "fresh zone generation dispatches cleanly without colliding with retired generation",
+    );
     assert!(!r_gen43.replayed_idempotent);
     assert_eq!(r_gen43.body_digest, d2);
     assert_eq!(broker.total_spend_events, 2);
@@ -269,13 +271,15 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
         use fos_frame_sync::AllocBudget;
         use fos_nucleus_region::warden::{
             ApprovalGrant, DecisionContext, EffectClass, EffectCommitment, EffectFamily,
-            EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver,
+            EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver, IntentLog,
             MediationPosture, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine,
             WardenError, compute_identity_hash,
         };
 
         let mut alloc = AllocBudget::unlimited();
         let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+        eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+            .unwrap();
         let mut recv = IndependentReceiver::new();
         let base_exec = ExecutionProvenance {
             principal_generation: 2,
@@ -430,7 +434,9 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
         };
         let snap_after = eng.capture_snapshot(&mut alloc).unwrap();
         assert!(snap_after.snapshot_seq > snap_before.snapshot_seq);
-        eng.witness_sync_intent(intent_id).unwrap();
+        let ack = eng.intents().last().unwrap().acknowledged_by(1);
+        assert_eq!(ack.intent_id, intent_id);
+        eng.acknowledge_intent(ack).unwrap();
         assert_eq!(
             eng.broker_dispatch(permit_id, 9, 2_500, false, 5_000, &mut recv, &mut alloc),
             Err(WardenError::PermitExpiredOrRevoked)
@@ -535,9 +541,7 @@ fn fos_9hul_fos_9vb1_unapproved_upgrade_and_warden_crash_recovery_fail_closed() 
     // pending_verdicts, and Rename of an existing entry must update in place without extra allocation.
     {
         use fos_frame_sync::AllocBudget;
-        use fos_nucleus_region::fs_proto::{
-            FsProtoError, FsProtoMount, MutationKind, StagingRef,
-        };
+        use fos_nucleus_region::fs_proto::{FsProtoError, FsProtoMount, MutationKind, StagingRef};
 
         let mut alloc = AllocBudget::unlimited();
         let mut m = FsProtoMount::try_new(1, 4, &mut alloc).unwrap();

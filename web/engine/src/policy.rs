@@ -8,8 +8,8 @@ use fos_nucleus_region::labels::{
 };
 use fos_nucleus_region::warden::{
     ApprovalGrant, DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity,
-    EffectProposal, ExecutionProvenance, IndependentReceiver, MediationPosture, ReceiptOutcome,
-    RepoRefScope, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine,
+    EffectProposal, ExecutionProvenance, IndependentReceiver, IntentLog, MediationPosture,
+    ReceiptOutcome, RepoRefScope, ResolvedTarget, RetryResolution, StandingGrant, WardenEngine,
     compute_identity_hash,
 };
 use fos_refine::sha256::Sha256;
@@ -70,6 +70,13 @@ fn push(scope: RepoRefScope, commit: u64, key: u64) -> EffectProposal {
 pub fn warden(req: &JsonValue) -> Reply {
     let mut alloc = AllocBudget::unlimited();
     let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+    // The log on this page has room for every push that a visitor makes, and never restarts.
+    let epoch = 1;
+    let log = IntentLog::Durable {
+        epoch,
+        room: u64::MAX,
+    };
+    eng.report_intent_log(log).map_err(|e| name(&e))?;
     let mut remote = IndependentReceiver::new();
     let uses = num(req, "uses")?;
     eng.register_standing_grant(
@@ -177,7 +184,11 @@ pub fn warden(req: &JsonValue) -> Reply {
                         );
                         let early = early.err().map_or(JsonValue::Null, |e| s(name(&e)));
                         row.push(("early", early));
-                        eng.witness_sync_intent(intent_id).map_err(|e| name(&e))?;
+                        // The log has it, and says for which dispatch.
+                        let mut kept = eng.intents().iter();
+                        let kept = kept.find(|i| i.intent_id == intent_id);
+                        let ack = kept.ok_or("no such intent")?.acknowledged_by(epoch);
+                        eng.acknowledge_intent(ack).map_err(|e| name(&e))?;
                         let sent = eng.broker_dispatch(
                             permit_id,
                             9,

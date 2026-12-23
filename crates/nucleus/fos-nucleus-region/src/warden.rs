@@ -59,6 +59,16 @@ pub enum WardenError {
     PolicyAdapterUnavailable,
     /// `FOS-INV-33`: no new R2 or R3 permit while the kernel reports `audit-degraded`.
     AuditDegraded,
+    /// The four reasons why no new R2 or R3 permit can be backed by a durable intent
+    /// (`FOS-INV-13`, §20.9), one for each `IntentLog` that is not ready.
+    AuditVolatile,
+    WitnessUnavailable,
+    WitnessReserveFull,
+    WitnessRecovering,
+    /// The witness service has restarted since it took the intent.
+    StaleWitnessEpoch,
+    /// An acknowledgement names another dispatch than the intent does.
+    AckMismatch,
     InvariantViolation(&'static str),
 }
 
@@ -86,6 +96,77 @@ pub enum EffectClass {
     R1 = 1,
     R2 = 2,
     R3 = 3,
+}
+
+/// Where the intents of an engine go, as its witness service last reported (§20.9).
+/// An R2 or R3 effect may leave only when its intent would survive a restart
+/// (`FOS-INV-13`), so every state but `Durable` refuses a new one, each by its own name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntentLog {
+    /// Memory only. Every engine starts here, and the guest stays here until `STA.12`.
+    #[default]
+    Volatile,
+    /// The service appends and syncs. It has set aside room for `room` more intents,
+    /// each with its receipt.
+    Durable { epoch: u64, room: u64 },
+    /// The service of `epoch` does not answer.
+    Unavailable { epoch: u64 },
+    /// The service of `epoch` is back from a restart and still asks how intents of before
+    /// it ended. Until all have an outcome, no new one starts.
+    Recovering { epoch: u64 },
+}
+
+impl IntentLog {
+    /// Each start of the service has a higher one. `Volatile` has none.
+    pub const fn epoch(self) -> u64 {
+        match self {
+            Self::Volatile => 0,
+            Self::Durable { epoch, .. }
+            | Self::Unavailable { epoch }
+            | Self::Recovering { epoch } => epoch,
+        }
+    }
+
+    /// The posture's fixed public name (§20.9, §31.5).
+    pub const fn posture(self) -> &'static str {
+        match self {
+            Self::Volatile => "audit-volatile",
+            Self::Durable { .. } => "audit-durable",
+            Self::Unavailable { .. } => "audit-unavailable",
+            Self::Recovering { .. } => "audit-recovering",
+        }
+    }
+
+    /// Whether a new R2 or R3 effect can get a durable intent now.
+    const fn admits(self) -> Result<(), WardenError> {
+        match self {
+            Self::Volatile => Err(WardenError::AuditVolatile),
+            Self::Unavailable { .. } => Err(WardenError::WitnessUnavailable),
+            Self::Recovering { .. } => Err(WardenError::WitnessRecovering),
+            Self::Durable { room: 0, .. } => Err(WardenError::WitnessReserveFull),
+            Self::Durable { .. } => Ok(()),
+        }
+    }
+}
+
+/// What a witness service says when an intent is on stable storage. It is bound to the
+/// dispatch and to the service's start, so an old or a foreign one covers nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntentAck {
+    pub epoch: u64,
+    pub intent_id: u64,
+    pub dispatch_hash: [u8; 32],
+}
+
+/// What has to be known of an intent before its effect may leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentDurability {
+    /// R0 or R1: nothing that a restart could lose has to be known afterwards.
+    NotRequired,
+    /// Due from the service of `epoch`, which has not answered.
+    Awaited { epoch: u64 },
+    /// The service of `epoch` has it on stable storage.
+    Acknowledged { epoch: u64 },
 }
 
 /// Repository reference scope (`§22.5`: staging-only grant MUST refuse main branch!).
@@ -783,6 +864,88 @@ pub fn pure_decide(
     make(outcome, reason, None, None)
 }
 
+/// How many places a signed policy can name for a program's data.
+pub const MAX_DECLARED_SINKS: usize = 8;
+
+/// The places that the signed policy names and the labels cleared for them (§22.6, `DEC-65`).
+/// What goes there under such a label is R1: permitted, metered and recorded, with no permit
+/// that needs a durable intent. Everything else that leaves the machine is R3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredSinks {
+    places: [([u8; 16], u16); MAX_DECLARED_SINKS],
+    len: usize,
+    max_conf: u64,
+    uses_left: u64,
+    bytes_left: u64,
+}
+
+impl DeclaredSinks {
+    /// No place yet. All of them together get `uses` and `bytes`.
+    pub const fn new(max_conf: u64, uses: u64, bytes: u64) -> Self {
+        Self {
+            places: [([0; 16], 0); MAX_DECLARED_SINKS],
+            len: 0,
+            max_conf,
+            uses_left: uses,
+            bytes_left: bytes,
+        }
+    }
+
+    /// Name one more place. A policy that names too many has not been understood, and the
+    /// ones that do not fit get nothing.
+    pub fn declare(&mut self, addr: [u8; 16], port: u16) -> Result<(), WardenError> {
+        if port == 0 {
+            return Err(WardenError::InvalidConfig);
+        }
+        if self.places().contains(&(addr, port)) {
+            return Ok(());
+        }
+        let place = self
+            .places
+            .get_mut(self.len)
+            .ok_or(WardenError::InvalidConfig)?;
+        *place = (addr, port);
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn places(&self) -> &[([u8; 16], u16)] {
+        &self.places[..self.len]
+    }
+
+    pub const fn uses_left(&self) -> u64 {
+        self.uses_left
+    }
+
+    /// The class of data under `conf` that goes to `target`. It does not depend on what is
+    /// left: a used-up allowance is a refusal and makes nothing R3.
+    pub fn class(&self, target: &ResolvedTarget, conf: u64) -> EffectClass {
+        match target {
+            ResolvedTarget::NetEndpoint {
+                pinned_addr, port, ..
+            } if conf & !self.max_conf == 0 && self.places().contains(&(*pinned_addr, *port)) => {
+                EffectClass::R1
+            }
+            _ => EffectClass::R3,
+        }
+    }
+
+    /// Pay for `uses` more connections or datagrams and `bytes` more, or for none of it.
+    pub fn take(&mut self, uses: u64, bytes: u64) -> Result<(), WardenError> {
+        match (
+            self.uses_left.checked_sub(uses),
+            self.bytes_left.checked_sub(bytes),
+        ) {
+            (Some(uses_left), Some(bytes_left)) => {
+                self.uses_left = uses_left;
+                self.bytes_left = bytes_left;
+                Ok(())
+            }
+            _ => Err(WardenError::GrantAllowanceExhausted),
+        }
+    }
+}
+
 /// Recorded decision audit receipt (`§D.8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {
@@ -817,7 +980,13 @@ pub struct ConcretePermit {
     pub state: PermitState,
 }
 
-/// Durable intent record (`§D.8`, `FOS-INV-13`): MUST reach `durable_synced == true` BEFORE dispatch!
+/// R2, R3 and every control-plane effect need a durable intent before they are dispatched.
+pub const fn needs_durable_intent(class: EffectClass, family: EffectFamily) -> bool {
+    matches!(class, EffectClass::R2 | EffectClass::R3)
+        || matches!(family, EffectFamily::ControlAdmin)
+}
+
+/// Intent record (`§D.8`, `FOS-INV-13`). `durability` says what still has to happen before dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntentRecord {
     pub intent_id: u64,
@@ -832,9 +1001,23 @@ pub struct IntentRecord {
     pub session_principal: u64,
     pub session_id: u64,
     pub operation_key: [u8; 32],
-    pub durable_synced: bool,
+    pub class: EffectClass,
+    pub family: EffectFamily,
+    pub commitment: EffectCommitment,
+    pub durability: IntentDurability,
     pub dispatched_externally: bool,
     pub mediation: MediationPosture,
+}
+
+impl IntentRecord {
+    /// What the witness service of `epoch` answers once this record is on stable storage.
+    pub const fn acknowledged_by(&self, epoch: u64) -> IntentAck {
+        IntentAck {
+            epoch,
+            intent_id: self.intent_id,
+            dispatch_hash: self.dispatch_hash,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,7 +1072,26 @@ pub struct ObservedDispatch {
     pub broker_id: u64,
     pub identity_hash: [u8; 32],
     pub dispatch_hash: [u8; 32],
+    /// What was permitted, for a receiver that compares it with what it gets.
+    pub commitment: EffectCommitment,
     pub mediation: MediationPosture,
+}
+
+/// Leave for one effect: its permit is spent and its receipt has a place. Only
+/// `WardenEngine::begin_dispatch` makes one and nothing copies it, so code that takes a
+/// ticket cannot run before the decision, and one decision cannot pay for two effects.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "the receipt says `Unknown` until `finish_dispatch`"]
+pub struct DispatchTicket {
+    seen: ObservedDispatch,
+    receipt_id: u64,
+}
+
+impl DispatchTicket {
+    /// What the receiver of this effect sees of its authority.
+    pub const fn observed(&self) -> ObservedDispatch {
+        self.seen
+    }
 }
 
 /// Independent observing sink outside Warden & the broker (`fos-pcbw`, `fos-vnws`).
@@ -969,6 +1171,9 @@ pub struct WardenEngine {
     sampling_counter: u64,
     /// The kernel's sticky `audit-degraded` state as last observed (`FOS-INV-33`, `§7.10`).
     audit_degraded: bool,
+    intent_log: IntentLog,
+    /// The last start of the witness service that has been `Durable`.
+    durable_epoch: Option<u64>,
     decisions: FallibleVec<DecisionRecord>,
     permits: FallibleVec<ConcretePermit>,
     intents: FallibleVec<IntentRecord>,
@@ -987,6 +1192,8 @@ impl WardenEngine {
             next_broker_seq: 1,
             sampling_counter: 0,
             audit_degraded: false,
+            intent_log: IntentLog::Volatile,
+            durable_epoch: None,
             decisions: FallibleVec::new(),
             permits: FallibleVec::new(),
             intents: FallibleVec::new(),
@@ -1007,6 +1214,28 @@ impl WardenEngine {
 
     pub const fn audit_degraded(&self) -> bool {
         self.audit_degraded
+    }
+
+    /// Take over what the witness service says of itself. A report from before its last
+    /// known start is refused, and so is a way back to `Volatile`: a service that is gone
+    /// is `Unavailable`. It recovers once in each start, before it is `Durable`. After that
+    /// nobody could tell which of its acknowledgements still hold.
+    pub fn report_intent_log(&mut self, log: IntentLog) -> Result<(), WardenError> {
+        let was_durable = self.durable_epoch == Some(log.epoch());
+        if log.epoch() < self.intent_log.epoch()
+            || (was_durable && matches!(log, IntentLog::Recovering { .. }))
+        {
+            return Err(WardenError::StaleWitnessEpoch);
+        }
+        if let IntentLog::Durable { epoch, .. } = log {
+            self.durable_epoch = Some(epoch);
+        }
+        self.intent_log = log;
+        Ok(())
+    }
+
+    pub const fn intent_log(&self) -> IntentLog {
+        self.intent_log
     }
 
     pub const fn sampling_counter(&self) -> u64 {
@@ -1040,20 +1269,21 @@ impl WardenEngine {
 
     /// Drop the records of effects that are settled, so that what the engine
     /// keeps does not grow with the number of effects. An intent that has its
-    /// final receipt goes, and with it its permit, its receipts, the decision
-    /// behind it and what `receiver` saw of it. So does a decision that led to
-    /// no intent. What is under way or `Unknown` stays, and `totals` still
-    /// counts what is gone.
+    /// final receipt or an aborted permit goes, and with it its permit, its
+    /// receipts, the decision behind it and what `receiver` saw of it. So does a
+    /// decision that led to no intent. What is under way or `Unknown` stays, and
+    /// `totals` still counts what is gone.
     ///
     /// The engine forgets the operation key of a dropped intent and would take
     /// it for a new one. Call this only if no key is ever used again.
     pub fn retire_settled(&mut self, receiver: &mut IndependentReceiver) {
-        let receipts = &self.receipts;
+        let (receipts, permits) = (self.receipts.as_slice(), self.permits.as_slice());
         self.intents.retain(|intent| {
-            !receipts
-                .as_slice()
-                .iter()
-                .any(|r| r.intent_id == intent.intent_id && r.outcome.is_final())
+            let id = intent.intent_id;
+            let mut ends = receipts.iter();
+            let mut given_up = permits.iter();
+            !ends.any(|r| r.intent_id == id && r.outcome.is_final())
+                && !given_up.any(|p| p.intent_id == id && p.state == PermitState::Aborted)
         });
         let open = self.intents.as_slice();
         let is_open = |id: u64| open.iter().any(|intent| intent.intent_id == id);
@@ -1184,7 +1414,8 @@ impl WardenEngine {
     ///   - If `identity_hash` differs (conflicting retry!) -> `Err(WardenError::ConflictingRetry)`!
     ///   - If identical -> returns `ExistingIntent` WITHOUT debiting or minting a second permit!
     /// - Otherwise evaluates `pure_decide`, checks allowance, atomically debits grant limits, and
-    ///   creates ONE `Live` permit + ONE unsynced `IntentRecord` (`durable_synced = false`)!
+    ///   creates ONE `Live` permit + ONE `IntentRecord`. That of an R2 or R3 effect takes one
+    ///   place in the witness service's reserve and still awaits its acknowledgement.
     pub fn reserve_permit_and_intent(
         &mut self,
         proposal: &EffectProposal,
@@ -1208,14 +1439,16 @@ impl WardenEngine {
             });
         }
 
-        // `FOS-INV-33` (`§7.10` rule 3): while audit is degraded, refuse a new R2, R3, or
-        // ControlAdmin permit before any decision, permit or intent exists. Bounded R0/R1
-        // proceed, and the retry above still returns what an existing intent holds.
-        if self.audit_degraded
-            && (proposal.identity.class >= EffectClass::R2
-                || proposal.identity.family == EffectFamily::ControlAdmin)
-        {
-            return Err(WardenError::AuditDegraded);
+        // `FOS-INV-33` (`§7.10` rule 3) and `FOS-INV-13` (§20.9): while audit is degraded, or
+        // no durable intent can be had, refuse a new R2, R3, or ControlAdmin permit before any
+        // decision, permit or intent exists. Bounded R0/R1 proceed, and the retry above still
+        // returns what an existing intent holds.
+        let needs_durable = needs_durable_intent(proposal.identity.class, proposal.identity.family);
+        if needs_durable {
+            if self.audit_degraded {
+                return Err(WardenError::AuditDegraded);
+            }
+            self.intent_log.admits()?;
         }
 
         // 2. Evaluate policy and refuse BEFORE creating any permit or intent on non-Allow!
@@ -1333,7 +1566,16 @@ impl WardenEngine {
                     session_principal: proposal.identity.session_principal,
                     session_id: proposal.identity.session_id,
                     operation_key: proposal.context.operation_key,
-                    durable_synced: false,
+                    class: proposal.identity.class,
+                    family: proposal.identity.family,
+                    commitment: proposal.identity.commitment,
+                    durability: if needs_durable {
+                        IntentDurability::Awaited {
+                            epoch: self.intent_log.epoch(),
+                        }
+                    } else {
+                        IntentDurability::NotRequired
+                    },
                     dispatched_externally: false,
                     mediation: self.mediation,
                 },
@@ -1358,6 +1600,9 @@ impl WardenEngine {
             }
             self.snapshot.snapshot_seq += 1;
         }
+        if needs_durable && let IntentLog::Durable { room, .. } = &mut self.intent_log {
+            *room -= 1;
+        }
         self.next_permit_id += 1;
         self.next_intent_id += 1;
         self.next_broker_seq += 1;
@@ -1367,37 +1612,77 @@ impl WardenEngine {
         })
     }
 
-    /// `fos-vnws` (`FOS-INV-13`): Acknowledge covering Witness Sync for `intent_id`!
-    pub fn witness_sync_intent(&mut self, intent_id: u64) -> Result<(), WardenError> {
+    /// `fos-vnws` (`FOS-INV-13`): the witness service has the intent on stable storage. Only
+    /// the service that took it can say so, and only for this dispatch. A second time is no
+    /// error, because an answer can be sent again.
+    pub fn acknowledge_intent(&mut self, ack: IntentAck) -> Result<(), WardenError> {
         let pos = self
             .intents
             .as_slice()
             .iter()
-            .position(|it| it.intent_id == intent_id)
+            .position(|it| it.intent_id == ack.intent_id)
             .ok_or(WardenError::InvalidIntent)?;
+        let intent = self.intents.as_slice()[pos];
+        if intent.dispatch_hash != ack.dispatch_hash {
+            return Err(WardenError::AckMismatch);
+        }
+        match intent.durability {
+            IntentDurability::NotRequired => return Err(WardenError::InvalidIntent),
+            IntentDurability::Awaited { epoch } | IntentDurability::Acknowledged { epoch }
+                if epoch != ack.epoch || epoch != self.intent_log.epoch() =>
+            {
+                return Err(WardenError::StaleWitnessEpoch);
+            }
+            _ => {}
+        }
         if let Some(im) = self.intents.get_mut(pos) {
-            im.durable_synced = true;
+            im.durability = IntentDurability::Acknowledged { epoch: ack.epoch };
         }
         Ok(())
     }
 
-    /// `fos-vnws` + `fos-bzti` (`FOS-INV-13`, `FOS-INV-29`): Spend `permit_id` and dispatch externally!
-    /// - REFUSES if `intent.durable_synced == false` (`IntentNotDurable`: ZERO external releases!).
+    /// Whether what has to be known of `intent` is known, and still holds.
+    fn may_leave(&self, intent: &IntentRecord) -> Result<(), WardenError> {
+        if !needs_durable_intent(intent.class, intent.family) {
+            return Ok(());
+        }
+        if self.audit_degraded {
+            return Err(WardenError::AuditDegraded);
+        }
+        match (intent.durability, self.intent_log) {
+            (IntentDurability::Acknowledged { epoch }, IntentLog::Durable { epoch: now, .. }) => {
+                if epoch == now {
+                    Ok(())
+                } else {
+                    Err(WardenError::StaleWitnessEpoch)
+                }
+            }
+            (IntentDurability::Acknowledged { .. }, IntentLog::Unavailable { .. }) => {
+                Err(WardenError::WitnessUnavailable)
+            }
+            (IntentDurability::Acknowledged { .. }, IntentLog::Recovering { .. }) => {
+                Err(WardenError::WitnessRecovering)
+            }
+            _ => Err(WardenError::IntentNotDurable),
+        }
+    }
+
+    /// `fos-vnws` + `fos-bzti` (`FOS-INV-13`, `FOS-INV-29`, §22.5 step 5): spend `permit_id`, the
+    /// last thing before the effect.
+    /// - REFUSES if the intent has to be durable and is not (`may_leave`).
     /// - REFUSES if `now_ns > permit.expires_ns` (marks permit `Expired`!).
     /// - REFUSES if permit already spent, revoked, or broker mismatches (`FOS-INV-29`).
-    /// - If `simulate_lost_reply == true`: dispatches & records `ReceiptOutcome::Unknown` (NEVER
-    ///   replenishes debited allowance!). Otherwise records `ReceiptOutcome::Confirmed`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn broker_dispatch(
+    ///
+    /// The receipt is written here and says `Unknown`: once the permit is spent, whoever asks
+    /// before `finish_dispatch`, or after a restart instead of it, cannot know more.
+    pub fn begin_dispatch(
         &mut self,
         permit_id: u64,
         broker_id: u64,
         now_ns: u64,
-        simulate_lost_reply: bool,
         probe_deadline_ns: u64,
-        receiver: &mut IndependentReceiver,
         budget: &mut AllocBudget,
-    ) -> Result<EffectReceipt, WardenError> {
+    ) -> Result<DispatchTicket, WardenError> {
         let ppos = self
             .permits
             .as_slice()
@@ -1437,60 +1722,115 @@ impl WardenEngine {
             .position(|it| it.intent_id == permit.intent_id)
             .ok_or(WardenError::InvalidIntent)?;
         let intent = self.intents.as_slice()[ipos];
-        // HARD FOS-INV-13 GATE: NEVER release externally before covering Witness Sync!
-        if !intent.durable_synced {
-            return Err(WardenError::IntentNotDurable);
-        }
+        // HARD FOS-INV-13 GATE: nothing leaves before its intent would survive a restart.
+        self.may_leave(&intent)?;
 
-        let outcome = if simulate_lost_reply {
-            ReceiptOutcome::Unknown
-        } else {
-            ReceiptOutcome::Confirmed
-        };
-        let rid = self.next_receipt_id;
-        let receipt = EffectReceipt {
-            receipt_id: rid,
-            intent_id: intent.intent_id,
-            outcome,
-            result_digest: permit.dispatch_hash,
-            probe_deadline_ns,
-            resolves_receipt_id: None,
-        };
-        // Stage receipt slot BEFORE external dispatch so OOM can NEVER leave an unreceipted external effect!
+        let receipt_id = self.next_receipt_id;
+        // Without a place for the receipt nothing leaves, so no effect can lack one.
         self.receipts
-            .try_push(receipt, budget)
+            .try_push(
+                EffectReceipt {
+                    receipt_id,
+                    intent_id: intent.intent_id,
+                    outcome: ReceiptOutcome::Unknown,
+                    result_digest: permit.dispatch_hash,
+                    probe_deadline_ns,
+                    resolves_receipt_id: None,
+                },
+                budget,
+            )
             .map_err(|_| WardenError::OutOfMemory)?;
-
-        // Spend concrete permit atomically BEFORE external release, rolling back both permit & receipt
-        // if receiver staging fails with OOM before external delivery!
+        self.next_receipt_id += 1;
         if let Some(pm) = self.permits.get_mut(ppos) {
             pm.state = PermitState::Spent;
         }
         if let Some(im) = self.intents.get_mut(ipos) {
             im.dispatched_externally = true;
         }
-        if let Err(e) = receiver.observe(
-            ObservedDispatch {
+        Ok(DispatchTicket {
+            seen: ObservedDispatch {
                 intent_id: intent.intent_id,
                 permit_id: permit.permit_id,
                 broker_id,
                 identity_hash: permit.identity_hash,
                 dispatch_hash: permit.dispatch_hash,
+                commitment: intent.commitment,
                 mediation: self.mediation,
             },
-            budget,
-        ) {
-            let _ = self.receipts.pop();
-            if let Some(pm) = self.permits.get_mut(ppos) {
-                pm.state = PermitState::Live;
+            receipt_id,
+        })
+    }
+
+    /// Give up a permit that has not been spent, so that it never can be. What it took from a
+    /// grant stays taken.
+    pub fn abort_permit(&mut self, permit_id: u64) -> Result<(), WardenError> {
+        let mut permits = self.permits.as_slice().iter();
+        let at = permits
+            .position(|p| p.permit_id == permit_id)
+            .ok_or(WardenError::InvalidPermit)?;
+        let permit = self.permits.get_mut(at).ok_or(WardenError::InvalidPermit)?;
+        match permit.state {
+            PermitState::Live => {
+                permit.state = PermitState::Aborted;
+                Ok(())
             }
-            if let Some(im) = self.intents.get_mut(ipos) {
-                im.dispatched_externally = false;
-            }
-            return Err(e);
+            PermitState::Spent => Err(WardenError::PermitAlreadySpent),
+            _ => Err(WardenError::PermitExpiredOrRevoked),
         }
-        self.next_receipt_id += 1;
-        Ok(receipt)
+    }
+
+    /// Say in the receipt how the effect came out. `Unknown` leaves it as it is, for
+    /// `resolve_unknown_receipt`. If that has given the intent its final receipt already, this
+    /// is no second one. It takes no memory, so it cannot fail for want of it.
+    pub fn finish_dispatch(
+        &mut self,
+        ticket: DispatchTicket,
+        outcome: ReceiptOutcome,
+    ) -> Result<EffectReceipt, WardenError> {
+        let pos = self
+            .receipts
+            .as_slice()
+            .iter()
+            .position(|r| r.receipt_id == ticket.receipt_id)
+            .ok_or(WardenError::InvalidIntent)?;
+        let intent_id = ticket.seen.intent_id;
+        let ended = |r: &EffectReceipt| r.intent_id == intent_id && r.outcome.is_final();
+        if self.receipts.as_slice().iter().any(ended) {
+            return Err(WardenError::AtMostOneFinalReceipt);
+        }
+        let receipt = self
+            .receipts
+            .get_mut(pos)
+            .ok_or(WardenError::InvalidIntent)?;
+        receipt.outcome = outcome;
+        Ok(*receipt)
+    }
+
+    /// `begin_dispatch`, the effect at `receiver`, `finish_dispatch`: for a sink that takes the
+    /// effect in one step. With `simulate_lost_reply` nobody hears how it came out, the receipt
+    /// stays `Unknown`, and the debited allowance stays spent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn broker_dispatch(
+        &mut self,
+        permit_id: u64,
+        broker_id: u64,
+        now_ns: u64,
+        simulate_lost_reply: bool,
+        probe_deadline_ns: u64,
+        receiver: &mut IndependentReceiver,
+        budget: &mut AllocBudget,
+    ) -> Result<EffectReceipt, WardenError> {
+        let ticket =
+            self.begin_dispatch(permit_id, broker_id, now_ns, probe_deadline_ns, budget)?;
+        let seen = receiver.observe(ticket.observed(), budget);
+        let outcome = match (&seen, simulate_lost_reply) {
+            // The sink had no memory for it and says so: it did not happen.
+            (Err(_), _) => ReceiptOutcome::ConfirmedNotExecuted,
+            (Ok(()), true) => ReceiptOutcome::Unknown,
+            (Ok(()), false) => ReceiptOutcome::Confirmed,
+        };
+        let receipt = self.finish_dispatch(ticket, outcome)?;
+        seen.map(|()| receipt)
     }
 
     /// `fos-bzti` (`§D.8`): Resolve a prior `Unknown` receipt into a final outcome (or escalate to
@@ -1538,8 +1878,9 @@ impl WardenEngine {
 
     /// Independent `FOS-INV-13`, `FOS-INV-29` & `FOS-INV-39` oracle:
     /// - ZERO standing grants covering `ControlAdmin` (`FOS-INV-39`).
-    /// - Every observed external dispatch on `receiver` has a covering durable intent (`durable_synced == true`)
-    ///   AND a `Spent` permit with matching `dispatch_hash` (`FOS-INV-13`, `FOS-INV-29`).
+    /// - Every observed external dispatch on `receiver` has an intent, acknowledged as durable if
+    ///   its class needs that, AND a `Spent` permit with matching `dispatch_hash` (`FOS-INV-13`,
+    ///   `FOS-INV-29`).
     /// - Every intent has AT MOST ONE final receipt (`§D.8`).
     /// - Every permit is spent at most once (unique `permit_id` across observed dispatches!).
     pub fn verify_invariants(&self, receiver: &IndependentReceiver) -> Result<(), WardenError> {
@@ -1569,7 +1910,9 @@ impl WardenEngine {
                     "external dispatch occurred without intent record (FOS-INV-13)",
                 ));
             };
-            if !intent.durable_synced {
+            if needs_durable_intent(intent.class, intent.family)
+                && !matches!(intent.durability, IntentDurability::Acknowledged { .. })
+            {
                 return Err(WardenError::InvariantViolation(
                     "external dispatch occurred before durable Witness Sync (FOS-INV-13)",
                 ));
@@ -1655,12 +1998,14 @@ impl HostedPolicyAdapter {
     }
 
     /// Hosted broker path: checks adapter liveness BEFORE authorization; if stopped, fails closed
-    /// with `PolicyAdapterUnavailable` and NEVER touches `receiver`!
+    /// with `PolicyAdapterUnavailable` and NEVER touches `receiver`! `witness` gets an intent that
+    /// has to survive a restart and returns the service's answer. Without one nothing leaves, and
+    /// the same proposal can come again: it keeps its permit and takes nothing more of a grant.
     pub fn authorize_and_dispatch(
         &mut self,
         proposal: &EffectProposal,
         now_ns: u64,
-        witness_sync_available: bool,
+        witness: impl FnOnce(&IntentRecord) -> Option<IntentAck>,
         receiver: &mut IndependentReceiver,
         budget: &mut AllocBudget,
     ) -> Result<EffectReceipt, WardenError> {
@@ -1675,10 +2020,26 @@ impl HostedPolicyAdapter {
                 permit_id,
                 intent_id,
             } => (permit_id, intent_id),
+            // Each dispatch writes its receipt first, so nothing has left for this one.
+            RetryResolution::ExistingIntent {
+                intent_id,
+                receipt: None,
+            } => {
+                let mut permits = self.engine.permits().iter();
+                let permit = permits
+                    .find(|p| p.intent_id == intent_id)
+                    .ok_or(WardenError::InvalidPermit)?;
+                (permit.permit_id, intent_id)
+            }
             RetryResolution::ExistingIntent { .. } => return Err(WardenError::PermitAlreadySpent),
         };
-        if witness_sync_available {
-            self.engine.witness_sync_intent(intent_id)?;
+        let mut intents = self.engine.intents().iter();
+        let answer = intents
+            .find(|it| it.intent_id == intent_id)
+            .filter(|it| needs_durable_intent(it.class, it.family))
+            .and_then(witness);
+        if let Some(answer) = answer {
+            self.engine.acknowledge_intent(answer)?;
         }
         self.engine.broker_dispatch(
             permit_id,

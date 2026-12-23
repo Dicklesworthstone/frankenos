@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitCode, Stdio};
@@ -78,7 +78,8 @@ fn many_files() -> std::io::Result<String> {
 /// is slow to read. It says when it has it all. This side then marks where it
 /// starts to sleep and where it wakes, and when asked tells its own time since
 /// the start, which the service holds against its clock. Nobody listens on
-/// the next port, and no policy allows the last address.
+/// the next port. The signed policy does not name the last two places. At the
+/// second of them somebody listens, and must not hear of this (`fos-sqciw`).
 fn tcp() -> std::io::Result<String> {
     let connect = |ip: [u8; 4], port: u16| TcpStream::connect(SocketAddr::from((ip, port)));
     let mut stream = connect([10, 0, 2, 2], 7)?;
@@ -103,7 +104,7 @@ fn tcp() -> std::io::Result<String> {
     Ok(format!(
         "{answer:?} slept={slept} closed={:?} denied={:?}",
         refusal([10, 0, 2, 2], 8),
-        refusal([10, 0, 2, 99], 7)
+        [refusal([10, 0, 2, 99], 7), refusal([10, 0, 2, 2], 9)]
     ))
 }
 
@@ -310,6 +311,47 @@ fn tree() -> std::io::Result<String> {
     Ok(format!("read={read} gone={}", !top.try_exists()?))
 }
 
+/// Under a policy that counts the changes to files and names no place to send
+/// to (`fos-sqciw`). Nothing on this machine keeps an intent through a crash,
+/// so each of these is refused before anything happens, and the file still
+/// reads as it was.
+fn limited() -> std::io::Result<String> {
+    let dir = std::path::Path::new("/data/many");
+    let errno = |done: std::io::Result<()>| match done {
+        Ok(()) => 0,
+        Err(error) => error.raw_os_error().unwrap_or(-1),
+    };
+    let mut file = std::fs::File::options()
+        .write(true)
+        .open(dir.join("kept"))?;
+    file.write_all(b"new")?;
+    let synced = errno(file.sync_all());
+    drop(file);
+    let service = SocketAddr::from(([10, 0, 2, 2], 7));
+    let listener = TcpListener::bind(("0.0.0.0", 8080))?;
+    let refused = [
+        synced,
+        errno(std::fs::create_dir(dir.join("dir"))),
+        errno(std::fs::rename(dir.join("old"), dir.join("moved"))),
+        errno(std::fs::remove_file(dir.join("old"))),
+        errno(std::fs::set_permissions(
+            dir,
+            PermissionsExt::from_mode(0o700),
+        )),
+        errno(TcpStream::connect(service).map(drop)),
+        errno(listener.accept().map(drop)),
+    ];
+    let policy = std::fs::read_to_string("/proc/self/warden")?;
+    let told = ["intent_log=", "permits=", "intents=", "undurable_denies="]
+        .map(|name| policy.lines().find(|line| line.starts_with(name)))
+        .map(|line| line.unwrap_or("nothing"));
+    let kept = std::fs::read_to_string(dir.join("kept"))?;
+    Ok(format!(
+        "refused={refused:?} kept={kept} {}",
+        told.join(" ")
+    ))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -363,6 +405,9 @@ fn main() -> ExitCode {
         }
         Some("tree") => {
             return ExitCode::from(u8::from(!part("tree", tree())));
+        }
+        Some("limited") => {
+            return ExitCode::from(u8::from(!part("limited", limited())));
         }
         _ => {}
     }

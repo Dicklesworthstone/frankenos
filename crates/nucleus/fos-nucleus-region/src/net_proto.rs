@@ -1555,14 +1555,25 @@ impl TcpEndpoint {
     }
 
     fn oldest_unacked_segment(&self) -> Option<TcpSegment> {
-        let s = self.sent_queue.as_slice().iter().find(|s| !s.acked).copied()?;
+        let s = self
+            .sent_queue
+            .as_slice()
+            .iter()
+            .find(|s| !s.acked)
+            .copied()?;
         self.make_seg(s.seq, s.flags, &s.payload[..s.len]).ok()
     }
 
     /// Process an incoming ACK under RFC 6582 NewReno and RFC 5681 Slow Start / Congestion Avoidance.
     /// Returns an optional fast-retransmit segment when triggered by 3 duplicate ACKs or a partial ACK
     /// during Fast Recovery.
-    fn process_ack(&mut self, ack: u32, seg_len: usize, flags: u8, now_ms: u64) -> Option<TcpSegment> {
+    fn process_ack(
+        &mut self,
+        ack: u32,
+        seg_len: usize,
+        flags: u8,
+        now_ms: u64,
+    ) -> Option<TcpSegment> {
         if seq_lt(self.snd_una, ack) && seq_le(ack, self.snd_nxt) {
             let acked_bytes = ack.wrapping_sub(self.snd_una);
             let established_data = matches!(
@@ -1628,8 +1639,7 @@ impl TcpEndpoint {
                         self.cwnd = self.cwnd.saturating_add(acked_bytes.min(self.mss));
                     } else {
                         // RFC 5681 §3.1 Congestion Avoidance: ~1 MSS per RTT.
-                        let inc = ((self.mss as u64 * self.mss as u64)
-                            / self.cwnd.max(1) as u64)
+                        let inc = ((self.mss as u64 * self.mss as u64) / self.cwnd.max(1) as u64)
                             .max(1) as u32;
                         self.cwnd = self.cwnd.saturating_add(inc);
                     }
@@ -1853,7 +1863,10 @@ impl TcpEndpoint {
                 return Ok(None);
             }
             if seq_lt(self.rcv_nxt, h.seq)
-                && seq_lt(h.seq, self.rcv_nxt.wrapping_add(u32::from(TCP_DEFAULT_WINDOW)))
+                && seq_lt(
+                    h.seq,
+                    self.rcv_nxt.wrapping_add(u32::from(TCP_DEFAULT_WINDOW)),
+                )
             {
                 return Ok(Some(self.make_seg(self.snd_nxt, TCP_ACK, &[])?));
             }
@@ -1946,7 +1959,8 @@ impl TcpEndpoint {
         }
         if has_fin && !buffered_ooo_fin {
             let fin_seq = h.seq.wrapping_add(seg.len as u32);
-            if fin_seq == self.rcv_nxt && !matches!(self.state, TcpState::CloseWait | TcpState::Closed)
+            if fin_seq == self.rcv_nxt
+                && !matches!(self.state, TcpState::CloseWait | TcpState::Closed)
             {
                 self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                 self.fin_received = true;
@@ -2426,9 +2440,15 @@ impl TcpStream {
             || (self.started && matches!(self.ep.state, TcpState::CloseWait | TcpState::Closed))
     }
 
-    /// Whether the peer reset the connection.
+    /// Whether the peer reset the connection, or this side has abandoned it.
     pub const fn was_reset(&self) -> bool {
         self.reset
+    }
+
+    /// Give the connection up without a word to the peer: nothing leaves on it any more. What
+    /// is ready can still be read.
+    pub const fn abandon(&mut self) {
+        self.reset = true;
     }
 
     /// The room left for the peer's bytes. It shrinks only as they arrive, so
@@ -2572,9 +2592,7 @@ impl TcpStream {
     fn may_send(&self, call: StreamCall<'_>, sent: usize) -> bool {
         match call {
             StreamCall::Send(data) => {
-                sent < data.len()
-                    && seq_lt(self.ep.snd_nxt, self.send_edge)
-                    && self.cwnd_room() > 0
+                sent < data.len() && seq_lt(self.ep.snd_nxt, self.send_edge) && self.cwnd_room() > 0
             }
             StreamCall::Finish => !self.finished,
             StreamCall::Connect | StreamCall::Receive => false,
@@ -2807,9 +2825,7 @@ where
         || !raw_slice.starts_with(b"HTTP/1.")
         || !matches!(raw_slice[7], b'0' | b'1')
         || raw_slice[8] != b' '
-        || (raw_slice.len() > 12
-            && raw_slice[12] != b' '
-            && !raw_slice[12..].starts_with(b"\r\n"))
+        || (raw_slice.len() > 12 && raw_slice[12] != b' ' && !raw_slice[12..].starts_with(b"\r\n"))
     {
         return Err(NetError::TruncatedPacket);
     }
@@ -2947,7 +2963,9 @@ pub fn encode_udp_eth_frame(
 }
 
 /// Decode an Ethernet+IPv4+UDP datagram, validating Ethernet, IPv4, and UDP checksums.
-pub fn decode_udp_eth_frame(frame: &[u8]) -> Result<(EthHeader, Ipv4Header, u16, u16, &[u8]), NetError> {
+pub fn decode_udp_eth_frame(
+    frame: &[u8],
+) -> Result<(EthHeader, Ipv4Header, u16, u16, &[u8]), NetError> {
     let (eth, ip_bytes) = decode_eth(frame)?;
     if eth.ethertype != ETHERTYPE_IPV4 {
         return Err(NetError::InvalidIpHeader);
@@ -3104,7 +3122,8 @@ fn http_request_headers_complete(bytes: &[u8]) -> bool {
 
 /// Accept one inbound RFC 9293 passive TCP connection (`Listen -> SynReceived -> Established`)
 /// over raw L2 Ethernet frames, answering ARP probes for `local_ip` and buffering the peer's
-/// initial request bytes with ACK acknowledgement.
+/// initial request bytes with ACK acknowledgement. `NoMatchingFlow` says that nobody asked for a
+/// connection, so no segment left. After any other error one may have.
 #[allow(clippy::too_many_arguments)]
 pub fn tcp_l2_accept_request<F>(
     local_mac: [u8; 6],
@@ -3250,8 +3269,9 @@ where
                     || (!endpoint.delivered_bytes().is_empty() && idle_with_data >= 6)
                     || idle_established >= 24);
             if ready {
-                let mut req = FallibleVec::try_with_capacity(endpoint.delivered_bytes().len(), budget)
-                    .map_err(|_| NetError::OutOfMemory)?;
+                let mut req =
+                    FallibleVec::try_with_capacity(endpoint.delivered_bytes().len(), budget)
+                        .map_err(|_| NetError::OutOfMemory)?;
                 req.try_extend_from_slice(endpoint.delivered_bytes(), budget)
                     .map_err(|_| NetError::OutOfMemory)?;
                 let conn = TcpAcceptedState {
@@ -3276,7 +3296,11 @@ where
         }
     }
 
-    Err(NetError::InvalidTcpState)
+    Err(if ep.is_some() {
+        NetError::InvalidTcpState
+    } else {
+        NetError::NoMatchingFlow
+    })
 }
 
 /// Transmit a passive-server TCP response over an accepted connection and drive
@@ -3384,12 +3408,9 @@ where
             && rx_len <= rx_frame.len()
         {
             let rx = &rx_frame.as_slice()[..rx_len];
-            if let Ok(Some(alen)) = maybe_reply_arp_frame(
-                conn.local_mac,
-                conn.local_ip,
-                rx,
-                arp_frame.as_mut_slice(),
-            ) {
+            if let Ok(Some(alen)) =
+                maybe_reply_arp_frame(conn.local_mac, conn.local_ip, rx, arp_frame.as_mut_slice())
+            {
                 pending_arp_len = Some(alen);
                 continue;
             }

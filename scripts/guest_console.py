@@ -204,8 +204,8 @@ def check_inspection(text, jobs, effects):
         "session": {"session_id": "1", "principal_id": "100", "exec_zone_id": "1000",
                     "budget_total": "10", "invariants": "ok"},
         "mcp": {"session_id": "1", "principal_id": "100", "core_tools": "101,102", "invariants": "ok"},
-        "warden": {"mediation": "enforce", "net_uses_remaining": "32",
-                   "fs_uses_remaining": "unlimited", "denied": "0", "audit_degraded": "0"},
+        "warden": {"mediation": "enforce", "intent_log": "audit-volatile", "net_uses_remaining": "32",
+                   "fs_uses_remaining": "unlimited", "denied": "0", "undurable_denies": "0", "audit_degraded": "0"},
     }
     for key in ("decisions", "permits", "intents", "receipts", "observed"):
         expected["warden"][key] = str(effects)

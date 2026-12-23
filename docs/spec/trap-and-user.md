@@ -209,15 +209,62 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   decision, a permit, an intent and a receipt. The policy keeps those only until
   the receipt is final and then just counts them, so its memory does not grow
   with their number. `/proc/self/warden` shows the counts. If a change fails,
-  the kernel cannot ask the volume later how much of it was done, so a second
-  receipt says that this stays unknown. The program has the error.
-* The signed `/etc/os-release` can limit both kinds of effect.
-  `FOS_WARDEN_FS_USES=n` allows `n` file changes. They are then R2, each takes
-  one use of a standing grant, and the next one fails with `EACCES` and leaves a
-  `policy_deny` record. Sending to the network is R3 and always takes a use:
-  `FOS_WARDEN_NET_USES=n` sets how many, 32 if the line is missing, for each
-  port in `FOS_WARDEN_NET_PORTS` or for all together. A value that is not a
-  number allows nothing.
+  the kernel cannot ask the volume later how much of it was done, so the
+  receipt says that this stays unknown. The program has the error. A change gets
+  its record in the audit log once it is made. If the log does not take it, the
+  call returns `EIO`, and from then on every change is refused with `EIO` until
+  the log has taken a write again. The kernel tries that with the block where
+  the next record goes, and leaves the block as it was. A disk without room for
+  the log has no volume for programs.
+* The signed `/etc/os-release` says what else a program may do (`fos-sqciw`,
+  [SEC.03](security.md)). `FOS_WARDEN_NET_SINKS=10.0.2.2:443,:8080` names up to
+  eight places: an address with its port, or a port of the program itself, for
+  whoever connects to it. What goes there is R1 while the program has read
+  nothing secret. All of them together get `FOS_WARDEN_NET_USES=n` connections,
+  datagrams or callers, 32 if the line is missing, and 65536 bytes for each. A
+  reply to a caller takes its bytes and no other use, and `accept` gives the use
+  back if nobody called. What was asked for and then fails keeps its use and its
+  bytes. Without the first line, or with a ninth place or one that cannot be
+  read, no place is named. What a program prints goes to the operator of the
+  machine and asks no policy. Everything else that leaves the machine is R3.
+* The audit log gets one record for each connection, datagram, lookup and
+  caller, also for a caller who then says nothing (`net_serve` with `EAGAIN`).
+  What is sent on a connection leaves none. The record of a connection, a
+  datagram or a lookup is on the disk before the first packet, and without it
+  nothing is sent.
+* `FOS_WARDEN_FS_USES=n` counts the changes to the volume, and makes them R2.
+* `FOS_LABEL_SECRET_PREFIX=home/` and `FOS_LABEL_PROTECTED_PREFIX=etc/` name what
+  the labels guard, `secret/` and `protected/` if the line is missing or empty. A
+  program that reads something below the first has read something secret, and
+  from then on sends nothing. One that has heard from the network changes nothing
+  below the second. A name guards itself and all below it: `home` does not guard
+  `homes`. A value that is no path of the volume, or longer than 32 bytes, guards
+  the whole of it. A rename moves everything below a name, so it counts for both
+  names, and it is refused if something secret would come to where it is not
+  guarded. The label rises, and its `label_raise` record is on the disk, before
+  the program gets the bytes. Without the record it gets `EIO`, and the next read
+  tries again.
+* Every line that begins with `FOS_` is part of this policy. If the kernel does
+  not know its name, or finds it twice, the program changes nothing and sends
+  nothing. The kernel reads the whole file, and does not start with one that is
+  longer than a page of 4096 bytes.
+* What the policy decides about is one operation, frozen: which bytes go to
+  which place in which file, which name gets which mode, or what is sent how,
+  from which port to which address and port. Its digest is in the intent. The
+  code that drives the disk and the network has no way in without a ticket, and
+  compares the digest with what it is about to do, before it does anything. For
+  a connection what is frozen is that it opens. What the program sends on it
+  later passes the same checks and counts, but is in no intent.
+* A native program asks the same policy through the kernel's services, and is one
+  program for all of them. `BLK:WRITE`, `EXT4:WRITE`, `TCP`, `HTTP`, `UDP` and
+  `DNS` answer `ERR:DENIED` where a Linux call returns `EACCES`, and
+  `ERR:IO:witness` if the audit log took no record. A sector that it writes
+  leaves a `blk_write` record (kind 18) with the sector's number.
+* An R2 or R3 effect needs an intent that survives a crash (`FOS-INV-13`). In
+  this guest intents are in memory only (`intent_log=audit-volatile`), so each
+  is refused with `EACCES` before the disk or the network hears of it, and
+  leaves a `policy_deny` record. That ends when a service keeps the intents
+  (`STA.12`). A number that cannot be read is 0.
 * A descriptor names an open file, and `dup`, `dup2`, `dup3` and `F_DUPFD`
   give the same file another number, so they share its position and its
   contents. Closing the last number writes back what was not synced and
@@ -261,7 +308,11 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   a read after one `ECONNRESET`. A peer that is silent for about a minute is
   `ETIMEDOUT`.
   `connect` first asks the Warden about the address, and every `write` whether
-  what the program has read by then may leave it.
+  what the program has read by then may leave it. From the moment that it has
+  read something secret, each `write` is `EACCES` with a record, and nothing at
+  all leaves on its connections: no acknowledgement, no end of the stream. A
+  `read` returns what had come before and then `ECONNRESET`, and `poll` reports
+  an error and a hangup.
 * A Linux program can start others (`fos-tak1`): `fork`, `vfork`, and the
   `clone` flags that make a process (`SIGCHLD` alone, or with `CLONE_VFORK`
   or both `CLONE_VM` and `CLONE_VFORK`). Other flags are `ENOSYS`: there are

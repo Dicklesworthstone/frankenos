@@ -18,7 +18,9 @@ use std::process::Command;
 use fos_boot::cold::CommittedSelection;
 use fos_boot::kernel::{Architecture, KernelImage};
 use fos_frame_sync::AllocBudget;
-use fos_image::bootfs::{BootfsEntry, BootfsError, ProgramPin, decode_bootfs, encode_bootfs};
+use fos_image::bootfs::{
+    BootfsEntry, BootfsError, MAX_NET_SINKS, ProgramPin, SlotLimits, decode_bootfs, encode_bootfs,
+};
 use fos_image::candidate::{
     Arch, DEFAULT_PAYLOAD_OFFSET, DEFAULT_SIDECAR_OFFSET, ENVELOPE_BODY_BYTES,
     ENVELOPE_TOTAL_BYTES, ImageBuildSpec, Installation, VerifiedCandidate, VerifyError,
@@ -75,6 +77,7 @@ fn sample_spec(arch: Arch, disk_tag: u8) -> ImageBuildSpec {
         init_elf: None,
         service_elf: None,
         program: None,
+        limits: SlotLimits::default(),
         version: "0.1.0-g1".to_string(),
         build_id: format!("rel01-{}-g1", arch.as_str()),
         slot_generation: 1,
@@ -3196,6 +3199,78 @@ sys.stdout.buffer.write(files['COLD    BIN'])"#,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// fos-sqciw: what a slot lets its programs do is in the file that its release key signs, word
+/// for word as the guest reads it. A limit that the guest would pass over builds nothing.
+#[test]
+fn fos_sqciw_signed_slot_says_where_its_programs_may_send_and_how_often_they_change_files() {
+    assert_eq!(
+        MAX_NET_SINKS,
+        fos_nucleus_region::warden::MAX_DECLARED_SINKS
+    );
+    let os_release = |limits: SlotLimits| -> Result<String, VerifyError> {
+        let mut spec = sample_spec(Arch::X86_64, 0x10);
+        spec.limits = limits;
+        let image = build_guest_image(&spec)?.image_bytes;
+        let keys = [public_key_from_seed(&TEST_SEED)];
+        let slot = verify_candidate_image(&image, spec.arch, None, &keys, 1, &TEST_JOURNAL_KEY)?;
+        let gpt = validate_gpt_image(&image).unwrap();
+        let start = gpt.partition("SLOT-A").unwrap().byte_offset() + slot.payload_offset as usize;
+        let payload = &image[start..start + slot.payload_len as usize];
+        let len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        let mut files = decode_bootfs(&payload[len + 8..]).unwrap().into_iter();
+        let file = files.find(|file| file.path == "etc/os-release").unwrap();
+        Ok(String::from_utf8(file.bytes).unwrap())
+    };
+    let places = |names: &[&str]| SlotLimits {
+        net_sinks: names.iter().map(ToString::to_string).collect(),
+        fs_uses: None,
+    };
+    let plain = os_release(SlotLimits::default()).unwrap();
+    assert!(!plain.contains("WARDEN"), "{plain}");
+    let both = SlotLimits {
+        fs_uses: Some(64),
+        ..places(&["10.0.2.2:7", ":8080"])
+    };
+    let lines = "FOS_WARDEN_NET_SINKS=10.0.2.2:7,:8080\nFOS_WARDEN_FS_USES=64\n";
+    assert_eq!(os_release(both).unwrap(), format!("{plain}{lines}"));
+    let no_change = SlotLimits {
+        fs_uses: Some(0),
+        ..SlotLimits::default()
+    };
+    let line = "FOS_WARDEN_FS_USES=0\n";
+    assert_eq!(os_release(no_change).unwrap(), format!("{plain}{line}"));
+
+    for bad in [
+        "",
+        "10.0.2.2",
+        "10.0.2.2:",
+        "10.0.2.2:0",
+        "10.0.2.2:+7",
+        "10.0.2.2:07",
+        "10.0.2.2:70000",
+        "10.0.2:7",
+        "10.0.2.2.2:7",
+        " 10.0.2.2:7",
+        "localhost:7",
+        "[::1]:7",
+        "10.0.2.2:7,10.0.2.2:9",
+        "10.0.2.2:7\nFOS_WARDEN_NET_USES=9",
+    ] {
+        assert!(os_release(places(&[bad])).is_err(), "{bad:?}");
+    }
+    assert!(os_release(places(&[":7", ":7"])).is_err());
+    let many: Vec<String> = (1..=MAX_NET_SINKS + 1)
+        .map(|port| format!(":{port}"))
+        .collect();
+    for count in [MAX_NET_SINKS, MAX_NET_SINKS + 1] {
+        let limits = SlotLimits {
+            net_sinks: many[..count].to_vec(),
+            fs_uses: None,
+        };
+        assert_eq!(os_release(limits).is_ok(), count == MAX_NET_SINKS);
+    }
 }
 
 #[test]

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use fos_kernel_crypto::sha256::sha256;
 
-use crate::bootfs::hex_encode;
+use crate::bootfs::{SlotLimits, hex_encode};
 use crate::candidate::{
     Arch, BuiltImage, ImageBuildSpec, build_guest_image, verify_candidate_image,
 };
@@ -35,7 +35,12 @@ pub struct HostProvisioningBundle {
 }
 
 impl HostProvisioningBundle {
-    pub fn generate(host_id: &str, host_seed: &[u8; 32], journal_key: &[u8; 32], salt: &[u8; 16]) -> Self {
+    pub fn generate(
+        host_id: &str,
+        host_seed: &[u8; 32],
+        journal_key: &[u8; 32],
+        salt: &[u8; 16],
+    ) -> Self {
         let mut s = String::with_capacity(32);
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for &b in salt {
@@ -188,7 +193,8 @@ fn is_forbidden_absolute_components(normals: &[String]) -> bool {
         || (first == Some("private") && matches!(second, Some("etc" | "dev" | "var")));
     // Allow macOS `/private/var/folders/...` temporary directories (from `std::env::temp_dir()`)
     // while refusing `/private/etc`, `/private/dev`, `/var/db`, and `/private/var/db`.
-    let is_macos_temp = first == Some("private") && second == Some("var") && third == Some("folders");
+    let is_macos_temp =
+        first == Some("private") && second == Some("var") && third == Some("folders");
     forbidden_root && !is_macos_temp
 }
 
@@ -406,8 +412,7 @@ pub fn compare_independent_builds(
         };
     }
 
-    let attributed_input = if spec_a.constellation_lock_sha256 != spec_b.constellation_lock_sha256
-    {
+    let attributed_input = if spec_a.constellation_lock_sha256 != spec_b.constellation_lock_sha256 {
         Some("constellation.lock".to_string())
     } else if spec_a.disk_guid != spec_b.disk_guid {
         Some("disk_guid".to_string())
@@ -509,8 +514,7 @@ pub fn install_to_disposable_image(
                 existing[dst_start..dst_start + half_len]
                     .copy_from_slice(&built.image_bytes[src_start..src_start + half_len]);
                 fs::write(&tmp_path, &existing).map_err(|e| InstallerError::Io(e.to_string()))?;
-                fs::rename(&tmp_path, target_img)
-                    .map_err(|e| InstallerError::Io(e.to_string()))?;
+                fs::rename(&tmp_path, target_img).map_err(|e| InstallerError::Io(e.to_string()))?;
             }
         }
         return Err(InstallerError::InstallInterrupted(cut));
@@ -568,6 +572,7 @@ fn spec_for(arch: Arch, version: &str, lock_tag: &[u8]) -> ImageBuildSpec {
         init_elf: None,
         service_elf: None,
         program: None,
+        limits: SlotLimits::default(),
         version: version.to_string(),
         build_id: format!("rel01-g3-{}-{version}", arch.as_str()),
         slot_generation: 1,
@@ -599,10 +604,8 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             }
 
             // 2. Disposable image installation with cuts after each write stage!
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "fos-rel01-g3-dv1w-{}",
-                std::process::id()
-            ));
+            let tmp_dir =
+                std::env::temp_dir().join(format!("fos-rel01-g3-dv1w-{}", std::process::id()));
             fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
             let img_path = tmp_dir.join("disposable-guest.img");
             let prov_path = tmp_dir.join("host-provisioning.json");
@@ -620,8 +623,14 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             );
 
             // Install initial v1 cleanly
-            install_to_disposable_image(&img_path, &prov_path, &built_v1, &prov, InstallCutStage::Complete)
-                .map_err(|e| e.to_string())?;
+            install_to_disposable_image(
+                &img_path,
+                &prov_path,
+                &built_v1,
+                &prov,
+                InstallCutStage::Complete,
+            )
+            .map_err(|e| e.to_string())?;
             let v1_bytes = fs::read(&img_path).map_err(|e| e.to_string())?;
             let v1_verified = verify_candidate_image(
                 &v1_bytes,
@@ -642,7 +651,9 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             ] {
                 let res = install_to_disposable_image(&img_path, &prov_path, &built_v2, &prov, cut);
                 if !matches!(res, Err(InstallerError::InstallInterrupted(_))) {
-                    return Err(format!("expected interrupted install at {cut:?}, got {res:?}"));
+                    return Err(format!(
+                        "expected interrupted install at {cut:?}, got {res:?}"
+                    ));
                 }
                 let after_cut = fs::read(&img_path).map_err(|e| e.to_string())?;
                 if after_cut != v1_bytes {
@@ -724,8 +735,14 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             }
 
             // Complete install of v2 -> verifies cleanly as v2, and host provisioning stays external!
-            install_to_disposable_image(&img_path, &prov_path, &built_v2, &prov, InstallCutStage::Complete)
-                .map_err(|e| e.to_string())?;
+            install_to_disposable_image(
+                &img_path,
+                &prov_path,
+                &built_v2,
+                &prov,
+                InstallCutStage::Complete,
+            )
+            .map_err(|e| e.to_string())?;
             let v2_bytes = fs::read(&img_path).map_err(|e| e.to_string())?;
             let v2_verified = verify_candidate_image(
                 &v2_bytes,
@@ -762,7 +779,9 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
                 || v2_verified.payload_sha256 != built_v2.payload_sha256
                 || !host_key_not_in_image
             {
-                return Err("disposable installer verification or provisioning separation failed".into());
+                return Err(
+                    "disposable installer verification or provisioning separation failed".into(),
+                );
             }
 
             Ok("{\"status\":\"passed\",\"unit\":\"fos-dv1w\",\"real_devices_refused\":6,\"cuts_verified\":5,\"complete_install_verified\":true,\"host_provisioning_external\":true}".into())
@@ -796,7 +815,8 @@ pub fn run_rel01_g3_case(case_id: &str) -> Result<String, String> {
             let spec_orig = spec_for(Arch::X86_64, "1.0.0", b"constellation-lock-pinned-v1");
             let spec_mut = spec_for(Arch::X86_64, "1.0.0", b"constellation-lock-DRIFTED-v2");
             let orig = build_reproducible_for_env(&spec_orig, &env_a).map_err(|e| e.to_string())?;
-            let drifted = build_reproducible_for_env(&spec_mut, &env_b).map_err(|e| e.to_string())?;
+            let drifted =
+                build_reproducible_for_env(&spec_mut, &env_b).map_err(|e| e.to_string())?;
             let diff = compare_independent_builds(
                 &orig.image_bytes,
                 &spec_orig,

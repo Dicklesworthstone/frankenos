@@ -7,8 +7,8 @@ use fos_kernel_crypto::sha256::{Sha256, ct_eq, sha256};
 
 use crate::bootfs::{
     BootfsEntry, INIT_PATH, InitArtifact, MAX_INIT_BYTES, PROGRAM_PATH, ProgramPin,
-    SERVICE_MANIFEST_PATH, SERVICE_PATH, decode_bootfs, default_bootfs_entries, encode_bootfs,
-    init_manifest, metadata_root, service_entries, service_manifest,
+    SERVICE_MANIFEST_PATH, SERVICE_PATH, SlotLimits, decode_bootfs, default_bootfs_entries,
+    encode_bootfs, init_manifest, metadata_root, service_entries, service_manifest,
 };
 use crate::ed25519_sign::{G0_FIXTURE_TEST_PUBLIC_KEY, public_key_from_seed, sign};
 use crate::gpt::{
@@ -68,7 +68,7 @@ impl Arch {
 
     pub fn elf_machine(self) -> u16 {
         match self {
-            Self::X86_64 => 62,  // EM_X86_64
+            Self::X86_64 => 62,   // EM_X86_64
             Self::Aarch64 => 183, // EM_AARCH64
         }
     }
@@ -82,6 +82,8 @@ pub struct ImageBuildSpec {
     pub service_elf: Option<Vec<u8>>,
     /// The program the slot runs from the data volume. Never with `init_elf`.
     pub program: Option<ProgramPin>,
+    /// What the slot lets its programs do.
+    pub limits: SlotLimits,
     pub version: String,
     pub build_id: String,
     pub slot_generation: u64,
@@ -203,7 +205,10 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::Layout(e) => write!(f, "layout error: {e}"),
             Self::FixtureTestKeyRejected => {
-                write!(f, "G0 fixture test key is rejected for candidate authorization")
+                write!(
+                    f,
+                    "G0 fixture test key is rejected for candidate authorization"
+                )
             }
             Self::UntrustedSignerKey => write!(f, "envelope signer public key is not trusted"),
             Self::BadEnvelopeMagic => write!(f, "invalid slot envelope magic"),
@@ -211,10 +216,16 @@ impl std::fmt::Display for VerifyError {
             Self::UnknownArch(a) => write!(f, "unknown architecture id {a}"),
             Self::SignatureInvalid(e) => write!(f, "Ed25519 signature invalid: {e}"),
             Self::LayoutIdentityMismatch { .. } => {
-                write!(f, "candidate layout_identity does not match expected layout identity")
+                write!(
+                    f,
+                    "candidate layout_identity does not match expected layout identity"
+                )
             }
             Self::EnvelopeLayoutMismatch { .. } => {
-                write!(f, "signed envelope layout_identity does not match disk GPT layout_identity")
+                write!(
+                    f,
+                    "signed envelope layout_identity does not match disk GPT layout_identity"
+                )
             }
             Self::ArchMismatch { expected, observed } => write!(
                 f,
@@ -243,13 +254,19 @@ impl std::fmt::Display for VerifyError {
             Self::PayloadDigestMismatch => write!(f, "slot payload SHA-256 mismatch"),
             Self::SidecarDigestMismatch => write!(f, "detached sidecar SHA-256 mismatch"),
             Self::SelfReferentialSidecar => {
-                write!(f, "detached sidecar illegally contains its enclosing envelope digest")
+                write!(
+                    f,
+                    "detached sidecar illegally contains its enclosing envelope digest"
+                )
             }
             Self::BadSidecar(msg) => write!(f, "invalid detached sidecar: {msg}"),
             Self::BadPayloadStructure(msg) => write!(f, "invalid slot payload structure: {msg}"),
             Self::BadBootfs(msg) => write!(f, "invalid bootfs archive: {msg}"),
             Self::ProgramMismatch => {
-                write!(f, "sealed program pin is malformed or shares the slot with an init")
+                write!(
+                    f,
+                    "sealed program pin is malformed or shares the slot with an init"
+                )
             }
             Self::InitMismatch => {
                 write!(f, "sealed /sbin/init does not match the expected artifact")
@@ -596,16 +613,24 @@ impl DetachedSidecar {
         }
         let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         if ver != SIDECAR_VERSION {
-            return Err(VerifyError::BadSidecar(format!("unsupported version {ver}")));
+            return Err(VerifyError::BadSidecar(format!(
+                "unsupported version {ver}"
+            )));
         }
         let arch = Arch::from_u16(u16::from_le_bytes([raw[12], raw[13]]))?;
         let security_release = match raw[14] {
             0 => false,
             1 => true,
-            other => return Err(VerifyError::BadSidecar(format!("bad security_release {other}"))),
+            other => {
+                return Err(VerifyError::BadSidecar(format!(
+                    "bad security_release {other}"
+                )));
+            }
         };
         if raw[15] != 0 {
-            return Err(VerifyError::BadSidecar("non-zero sidecar padding byte".into()));
+            return Err(VerifyError::BadSidecar(
+                "non-zero sidecar padding byte".into(),
+            ));
         }
         let rollback_counter = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
         let mut build_witness_dag_root = [0u8; 32];
@@ -641,7 +666,9 @@ impl DetachedSidecar {
             .checked_add(blen)
             .ok_or_else(|| VerifyError::BadSidecar("build_id length overflow".into()))?;
         if b_end != raw.len() {
-            return Err(VerifyError::BadSidecar("truncated or trailing build_id".into()));
+            return Err(VerifyError::BadSidecar(
+                "truncated or trailing build_id".into(),
+            ));
         }
         let build_id = std::str::from_utf8(&raw[pos..b_end])
             .map_err(|_| VerifyError::BadSidecar("invalid utf-8 build_id".into()))?
@@ -793,7 +820,9 @@ fn assemble_guest_image(
         let p = partitions
             .iter()
             .find(|p| p.name == name)
-            .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(name)))?;
+            .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(
+                name,
+            )))?;
         let off = p.byte_offset();
         let len = p.byte_len();
         let volume = &mut image[off..off + len];
@@ -830,6 +859,7 @@ fn assemble_guest_image(
         &spec.constellation_lock_sha256,
         &pub_key,
         spec.init_elf.as_deref(),
+        &spec.limits,
     )
     .map_err(|e| VerifyError::BuildError(e.to_string()))?;
     bootfs_entries.extend(spec.program.as_ref().map(ProgramPin::entry));
@@ -846,8 +876,8 @@ fn assemble_guest_image(
             bytes: esp_digests,
         });
     }
-    let bootfs_bytes = encode_bootfs(&bootfs_entries)
-        .map_err(|e| VerifyError::BuildError(e.to_string()))?;
+    let bootfs_bytes =
+        encode_bootfs(&bootfs_entries).map_err(|e| VerifyError::BuildError(e.to_string()))?;
     let bootfs_sha256 = sha256(&bootfs_bytes);
     let bootfs_root_blake3 =
         metadata_root(&bootfs_bytes).map_err(|e| VerifyError::BuildError(e.to_string()))?;
@@ -921,13 +951,15 @@ fn assemble_guest_image(
     let envelope_sha256 = sha256(&env_buf);
 
     // 5. Write envelope, payload, and detached sidecar into SLOT-A.
-    let slot_a = validated
-        .partition("SLOT-A")
-        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition("SLOT-A")))?;
+    let slot_a = validated.partition("SLOT-A").ok_or(VerifyError::Layout(
+        LayoutError::MissingRequiredPartition("SLOT-A"),
+    ))?;
     let slot_off = slot_a.byte_offset();
     let slot_len = slot_a.byte_len();
     if (sidecar_offset + sidecar_len) as usize > slot_len.min(GUEST_SLOT_BYTES) {
-        return Err(VerifyError::BuildError("payload or sidecar exceeds SLOT-A capacity".into()));
+        return Err(VerifyError::BuildError(
+            "payload or sidecar exceeds SLOT-A capacity".into(),
+        ));
     }
     image[slot_off..slot_off + ENVELOPE_TOTAL_BYTES].copy_from_slice(&env_buf);
     image[slot_off + payload_offset as usize..slot_off + (payload_offset + payload_len) as usize]
@@ -939,7 +971,9 @@ fn assemble_guest_image(
     let journal = ColdUpdateJournal::new_idle(SlotId::SlotA, payload_sha256, spec.rollback_counter);
     let cold_part = validated
         .partition("COLD-JOURNAL")
-        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition("COLD-JOURNAL")))?;
+        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(
+            "COLD-JOURNAL",
+        )))?;
     let c_off = cold_part.byte_offset();
     let c_len = cold_part.byte_len();
     journal
@@ -947,9 +981,9 @@ fn assemble_guest_image(
         .map_err(|e| VerifyError::BuildError(e.to_string()))?;
 
     // 7. Write Witness genesis record binding payload, constellation.lock, trust root & layout.
-    let witness_part = validated
-        .partition("WITNESS")
-        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition("WITNESS")))?;
+    let witness_part = validated.partition("WITNESS").ok_or(VerifyError::Layout(
+        LayoutError::MissingRequiredPartition("WITNESS"),
+    ))?;
     let w_off = witness_part.byte_offset();
     let genesis = encode_witness_genesis(
         &payload_sha256,
@@ -1117,9 +1151,9 @@ fn verify_signed_slot(
 
     // 3. Parse outer signed slot envelope from the selected A/B slot.
     let slot_name = slot_id.partition_name();
-    let slot_part = gpt
-        .partition(slot_name)
-        .ok_or(VerifyError::Layout(LayoutError::MissingRequiredPartition(slot_name)))?;
+    let slot_part = gpt.partition(slot_name).ok_or(VerifyError::Layout(
+        LayoutError::MissingRequiredPartition(slot_name),
+    ))?;
     let slot_off = slot_part.byte_offset();
     let slot_len = slot_part.byte_len();
     if slot_len < ENVELOPE_RESERVED_BYTES {
@@ -1131,7 +1165,9 @@ fn verify_signed_slot(
         return Err(VerifyError::BadEnvelopeMagic);
     }
     if env_buf[20..24] != [0u8; 4] || env_buf[296..304] != [0u8; 8] {
-        return Err(VerifyError::InvalidSlotBounds("non-zero reserved envelope bytes"));
+        return Err(VerifyError::InvalidSlotBounds(
+            "non-zero reserved envelope bytes",
+        ));
     }
     let env_arch = Arch::from_u16(u16::from_le_bytes([env_buf[16], env_buf[17]]))?;
     let security_release = match env_buf[18] {
@@ -1246,7 +1282,10 @@ fn verify_signed_slot(
 
     // 9. §32.9: No sidecar may contain its own enclosing envelope digest.
     let envelope_sha256 = sha256(env_buf);
-    if sidecar_slice.windows(32).any(|w| ct_eq(w, &envelope_sha256)) {
+    if sidecar_slice
+        .windows(32)
+        .any(|w| ct_eq(w, &envelope_sha256))
+    {
         return Err(VerifyError::SelfReferentialSidecar);
     }
 
@@ -1264,8 +1303,13 @@ fn verify_signed_slot(
     if !ct_eq(&sidecar.bootfs_sha256, &bootfs_sha256) {
         return Err(VerifyError::SidecarFieldMismatch("bootfs_sha256"));
     }
-    if !ct_eq(&sidecar.constellation_lock_sha256, &constellation_lock_sha256) {
-        return Err(VerifyError::SidecarFieldMismatch("constellation_lock_sha256"));
+    if !ct_eq(
+        &sidecar.constellation_lock_sha256,
+        &constellation_lock_sha256,
+    ) {
+        return Err(VerifyError::SidecarFieldMismatch(
+            "constellation_lock_sha256",
+        ));
     }
     if !ct_eq(&sidecar.format_table_sha256, &format_table_sha256) {
         return Err(VerifyError::SidecarFieldMismatch("format_table_sha256"));
@@ -1273,7 +1317,9 @@ fn verify_signed_slot(
 
     // 11. Unpack payload, validate ELF64 architecture (`fos-p3h`), and decode deterministic bootfs.
     if payload_slice.len() < 8 {
-        return Err(VerifyError::BadPayloadStructure("truncated payload header".into()));
+        return Err(VerifyError::BadPayloadStructure(
+            "truncated payload header".into(),
+        ));
     }
     let k_len = u32::from_le_bytes([
         payload_slice[0],
@@ -1288,7 +1334,9 @@ fn verify_signed_slot(
         .checked_add(4)
         .ok_or_else(|| VerifyError::BadPayloadStructure("kernel length overflow".into()))?;
     if b_start > payload_slice.len() {
-        return Err(VerifyError::BadPayloadStructure("truncated kernel segment".into()));
+        return Err(VerifyError::BadPayloadStructure(
+            "truncated kernel segment".into(),
+        ));
     }
     let kernel_bytes = &payload_slice[4..k_end];
     validate_elf64_for_arch(kernel_bytes, expected_arch)?;

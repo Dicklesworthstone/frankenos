@@ -4650,9 +4650,9 @@ fn verify_nuc09_unit_suite() {
 fn verify_sec03_unit_suite() {
     use fos_nucleus_region::warden::{
         DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity,
-        EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver,
-        MediationPosture, ReceiptOutcome, RepoRefScope, ResolvedTarget, RetryResolution,
-        StandingGrant, WardenEngine, WardenError,
+        EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver, IntentLog,
+        IntentRecord, MediationPosture, ReceiptOutcome, RepoRefScope, ResolvedTarget,
+        RetryResolution, StandingGrant, WardenEngine, WardenError,
     };
     let mut alloc = AllocBudget::unlimited();
     // HostedPolicyAdapter refuses non-Hosted posture!
@@ -4661,33 +4661,33 @@ fn verify_sec03_unit_suite() {
         Some(WardenError::InvalidConfig)
     );
     let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+    // The fourth place stays free: the reserve must not run out before the grant does.
+    eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 4 })
+        .unwrap();
     let mut recv = IndependentReceiver::new();
-    eng.register_standing_grant(
-        StandingGrant {
-            grant_id: 1,
-            family: EffectFamily::RepoPublish,
-            broker_id: 9,
-            session_principal: 42,
-            session_id: 1,
-            zone_id: 1,
-            repo_scope_filter: Some(RepoRefScope::Staging),
-            max_conf: 0x0F,
-            forbidden_taint: 0xFF,
-            policy_epoch: 5,
-            principal_generation: 2,
-            requires_full_coverage: true,
-            max_uses: 2,
-            uses_remaining: 2,
-            max_bytes: 1024,
-            bytes_remaining: 1024,
-            max_cost: 50,
-            cost_remaining: 50,
-            expires_ns: 10_000,
-            revoked: false,
-        },
-        &mut alloc,
-    )
-    .unwrap();
+    let grant = StandingGrant {
+        grant_id: 1,
+        family: EffectFamily::RepoPublish,
+        broker_id: 9,
+        session_principal: 42,
+        session_id: 1,
+        zone_id: 1,
+        repo_scope_filter: Some(RepoRefScope::Staging),
+        max_conf: 0x0F,
+        forbidden_taint: 0xFF,
+        policy_epoch: 5,
+        principal_generation: 2,
+        requires_full_coverage: true,
+        max_uses: 2,
+        uses_remaining: 2,
+        max_bytes: 1024,
+        bytes_remaining: 1024,
+        max_cost: 50,
+        cost_remaining: 50,
+        expires_ns: 10_000,
+        revoked: false,
+    };
+    eng.register_standing_grant(grant, &mut alloc).unwrap();
     let base = EffectProposal {
         identity: EffectIdentity {
             family: EffectFamily::RepoPublish,
@@ -4768,7 +4768,9 @@ fn verify_sec03_unit_suite() {
     else {
         panic!("expected fresh reservation");
     };
-    eng.witness_sync_intent(intent_id).unwrap();
+    let ack = eng.intents().last().unwrap().acknowledged_by(1);
+    assert_eq!(ack.intent_id, intent_id);
+    eng.acknowledge_intent(ack).unwrap();
     assert_eq!(
         eng.broker_dispatch(permit_id, 999, 200, false, 1_000, &mut recv, &mut alloc),
         Err(WardenError::BrokerMismatch)
@@ -4808,7 +4810,9 @@ fn verify_sec03_unit_suite() {
     else {
         panic!("expected fresh reservation");
     };
-    eng.witness_sync_intent(open_intent).unwrap();
+    let ack = eng.intents().last().unwrap().acknowledged_by(1);
+    assert_eq!(ack.intent_id, open_intent);
+    eng.acknowledge_intent(ack).unwrap();
     eng.broker_dispatch(open_permit, 9, 300, true, 1_000, &mut recv, &mut alloc)
         .unwrap();
     eng.retire_settled(&mut recv);
@@ -4839,6 +4843,43 @@ fn verify_sec03_unit_suite() {
     let made = eng.totals();
     assert_eq!((made.permits, made.intents, made.receipts), (2, 2, 4));
     assert_eq!(recv.total(), 2);
+
+    // `fos-sqciw`: the hosted path needs the service's answer to this very intent.
+    let mut adapter =
+        HostedPolicyAdapter::new(5, 2, MediationPosture::HostedBrokeredEffects).unwrap();
+    let log = IntentLog::Durable { epoch: 1, room: 8 };
+    adapter.engine.report_intent_log(log).unwrap();
+    let (max_uses, uses_remaining) = (3, 3);
+    let grant = StandingGrant {
+        max_uses,
+        uses_remaining,
+        ..grant
+    };
+    adapter
+        .engine
+        .register_standing_grant(grant, &mut alloc)
+        .unwrap();
+    let mut sink = IndependentReceiver::new();
+    // A proposal without its answer can come again and keeps its permit. Once it has left, it
+    // cannot.
+    for (key, answered_by, came_out, uses, sent) in [
+        (20, None, Err(WardenError::IntentNotDurable), 2, 0),
+        (21, Some(2), Err(WardenError::StaleWitnessEpoch), 1, 0),
+        (20, Some(2), Err(WardenError::StaleWitnessEpoch), 1, 0),
+        (20, Some(1), Ok(ReceiptOutcome::Confirmed), 1, 1),
+        (20, Some(1), Err(WardenError::PermitAlreadySpent), 1, 1),
+        (22, Some(1), Ok(ReceiptOutcome::Confirmed), 0, 2),
+    ] {
+        let mut asked = base;
+        asked.context.operation_key = [key; 32];
+        let answer = |intent: &IntentRecord| answered_by.map(|epoch| intent.acknowledged_by(epoch));
+        let got = adapter.authorize_and_dispatch(&asked, 100, answer, &mut sink, &mut alloc);
+        assert_eq!(got.map(|receipt| receipt.outcome), came_out);
+        let now = adapter.engine.capture_snapshot(&mut alloc).unwrap();
+        let left = now.standing_grants.as_slice()[0].uses_remaining;
+        assert_eq!((left, sink.dispatches().len()), (uses, sent), "{key}");
+    }
+    assert_eq!(sink.dispatches()[0].commitment, base.identity.commitment);
 
     // STO.03 G1 (`fos-sukll`): symlink loop refusal, exclusive lock conflict, label clearance
     // denial (`FOS-INV-12`), and system-authorized `fos.*` xattr allowed vs non-system refused!
@@ -5740,6 +5781,33 @@ fn verify_net01_l2_tcp_and_http_exchange() {
         )
         .unwrap();
         s_q.push_back(sf[..sl].to_vec());
+
+        // While nobody asks for a connection nothing leaves, and the error says that. If somebody
+        // asks and then says no more, it is another one.
+        for (asked, reason) in [
+            (false, NetError::NoMatchingFlow),
+            (true, NetError::InvalidTcpState),
+        ] {
+            let mut hello = asked.then(|| sf[..sl].to_vec());
+            let mut left = 0;
+            let came = tcp_l2_accept_request(
+                server_mac,
+                server_ip,
+                server_port,
+                0x5E20_0001,
+                16,
+                |tx, rx| {
+                    left += u32::from(tx.is_some());
+                    Ok(hello.take().map(|frame| {
+                        rx[..frame.len()].copy_from_slice(&frame);
+                        frame.len()
+                    }))
+                },
+                &mut AllocBudget::unlimited(),
+            );
+            assert_eq!(came.map(|_| ()), Err(reason));
+            assert_eq!(left > 0, asked);
+        }
 
         let http_req = b"GET /proc/self/warden HTTP/1.0\r\nHost: 10.0.2.15\r\n\r\n";
         let mut req_sent = false;
@@ -8494,6 +8562,35 @@ fn fos_75pq_tcp_stream_survives_loss_windows_and_calls() {
     let heard = far.ep.delivered_bytes();
     assert_eq!((&heard[..2_000], &heard[2_000..]), (&first[..], &first[..]));
 
+    // Once this end abandons a connection no call touches the wire any more, whatever waits
+    // there, and what had come can still be read.
+    let mut far = FarEnd::new(link);
+    far.script = b"said before".to_vec();
+    let mut stream = TcpStream::new(link);
+    assert_eq!(run(&mut stream, &mut far, StreamCall::Connect), Ok(0));
+    assert_eq!(run(&mut stream, &mut far, StreamCall::Receive), Ok(0));
+    stream.abandon();
+    for call in [
+        StreamCall::Receive,
+        StreamCall::Send(b"more"),
+        StreamCall::Finish,
+    ] {
+        let mut touched = false;
+        let done = stream.run(
+            call,
+            40,
+            |_, _, _| {
+                touched = true;
+                Ok(None)
+            },
+            &mut AllocBudget::unlimited(),
+        );
+        assert_eq!((done, touched), (Err(StreamError::Reset), false));
+    }
+    assert!(stream.at_end() && stream.was_reset());
+    assert_eq!(stream.ready(), b"said before");
+    assert_eq!(far.ep.state, TcpState::Established);
+
     // Nobody there, and nothing to hear.
     let mut far = FarEnd::new(link);
     far.refuses = true;
@@ -9619,8 +9716,8 @@ fn a_parked_poller_asks_to_be_called() {
 fn a_standing_grant_pays_for_each_effect() {
     use fos_nucleus_region::warden::{
         DecisionContext, EffectClass, EffectCommitment, EffectFamily, EffectIdentity,
-        EffectProposal, ExecutionProvenance, MediationPosture, RepoRefScope, ResolvedTarget,
-        RetryResolution, StandingGrant, WardenEngine, WardenError,
+        EffectProposal, ExecutionProvenance, IntentLog, MediationPosture, RepoRefScope,
+        ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
     };
     let mut alloc = AllocBudget::unlimited();
     let grant = StandingGrant {
@@ -9690,6 +9787,8 @@ fn a_standing_grant_pays_for_each_effect() {
     // Each allowance on its own is enough for one effect and not for two.
     for (uses, bytes, cost) in [(1, 1000, 1000), (10, 9, 1000), (10, 1000, 9)] {
         let mut eng = WardenEngine::new(5, 2, MediationPosture::HostedBrokeredEffects);
+        eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+            .unwrap();
         let grant = StandingGrant {
             max_uses: uses,
             uses_remaining: uses,
@@ -9711,6 +9810,320 @@ fn a_standing_grant_pays_for_each_effect() {
             "{uses} {bytes} {cost}"
         );
     }
+}
+
+/// `fos-sqciw` (`FOS-INV-13`, §20.9): an R2 or R3 effect gets a permit only while its intent can
+/// be made durable, and leaves only once it is. R0 and R1 go on in every state.
+#[test]
+fn fos_sqciw_an_effect_waits_for_an_intent_that_survives_a_restart() {
+    use fos_nucleus_region::warden::{
+        DecisionContext, DeclaredSinks, EffectClass, EffectCommitment, EffectFamily,
+        EffectIdentity, EffectProposal, ExecutionProvenance, IndependentReceiver, IntentDurability,
+        IntentLog, MAX_DECLARED_SINKS, MediationPosture, PermitState, ReceiptOutcome,
+        ResolvedTarget, RetryResolution, StandingGrant, WardenEngine, WardenError,
+    };
+    const SINK: [u8; 16] = [10; 16];
+    let target = |port| ResolvedTarget::NetEndpoint {
+        pinned_addr: SINK,
+        port,
+        verified_host_hash: 1,
+    };
+    let effect = |key: u8, class| EffectProposal {
+        identity: EffectIdentity {
+            family: EffectFamily::NetEgress,
+            class,
+            session_principal: 1,
+            session_id: 1,
+            zone_id: 1,
+            execution: ExecutionProvenance {
+                principal_generation: 1,
+                manifest_digest: [1; 32],
+                execution_generation: 1,
+                full_coverage: true,
+            },
+            target: target(7),
+            commitment: EffectCommitment::FrozenEffect {
+                payload_digest: [2; 32],
+                payload_size: 5,
+            },
+            broker_id: 9,
+            contract_version: 1,
+        },
+        context: DecisionContext {
+            region_id: 1,
+            trace_id: 1,
+            effective_label_conf: 1,
+            effective_label_taint: 0,
+            qty_bytes: 5,
+            qty_calls: 1,
+            qty_cost: 1,
+            operation_key: [key; 32],
+            has_compensation: true,
+            deadline_ns: 9_000,
+            policy_epoch: 1,
+            decision_snapshot_seq: 1,
+        },
+    };
+    let mut memory = AllocBudget::unlimited();
+    let mut engine = || {
+        let mut eng = WardenEngine::new(1, 1, MediationPosture::NativeBrokeredEffects);
+        let grant = StandingGrant {
+            grant_id: 1,
+            family: EffectFamily::NetEgress,
+            broker_id: 9,
+            session_principal: 1,
+            session_id: 1,
+            zone_id: 1,
+            repo_scope_filter: None,
+            max_conf: 1,
+            forbidden_taint: 0,
+            policy_epoch: 1,
+            principal_generation: 1,
+            requires_full_coverage: true,
+            max_uses: 4,
+            uses_remaining: 4,
+            max_bytes: 100,
+            bytes_remaining: 100,
+            max_cost: 100,
+            cost_remaining: 100,
+            expires_ns: 10_000,
+            revoked: false,
+        };
+        eng.register_standing_grant(grant, &mut memory).unwrap();
+        eng
+    };
+    let mut memory = AllocBudget::unlimited();
+    let durable = |epoch| IntentLog::Durable { epoch, room: 2 };
+
+    // Without a place for a durable intent there is no decision, no permit and no debit.
+    for (log, reason, posture) in [
+        (
+            IntentLog::Volatile,
+            WardenError::AuditVolatile,
+            "audit-volatile",
+        ),
+        (
+            IntentLog::Unavailable { epoch: 1 },
+            WardenError::WitnessUnavailable,
+            "audit-unavailable",
+        ),
+        (
+            IntentLog::Recovering { epoch: 1 },
+            WardenError::WitnessRecovering,
+            "audit-recovering",
+        ),
+        (
+            IntentLog::Durable { epoch: 1, room: 0 },
+            WardenError::WitnessReserveFull,
+            "audit-durable",
+        ),
+    ] {
+        let mut eng = engine();
+        assert_eq!(eng.intent_log(), IntentLog::Volatile);
+        eng.report_intent_log(log).unwrap();
+        assert_eq!(eng.intent_log().posture(), posture);
+        let before = eng.capture_snapshot(&mut memory).unwrap();
+        let mut admin = effect(3, EffectClass::R1);
+        admin.identity.family = EffectFamily::ControlAdmin;
+        for refused in [
+            effect(1, EffectClass::R2),
+            effect(2, EffectClass::R3),
+            admin,
+        ] {
+            assert_eq!(
+                eng.reserve_permit_and_intent(&refused, 100, &mut memory),
+                Err(reason),
+                "{log:?}"
+            );
+        }
+        let after = eng.capture_snapshot(&mut memory).unwrap();
+        assert_eq!(after.snapshot_seq, before.snapshot_seq);
+        assert_eq!(after.standing_grants.as_slice()[0].uses_remaining, 4);
+        assert_eq!(eng.totals(), Default::default());
+        // What is confined or can be undone leaves without an acknowledgement.
+        for (key, class) in [(4, EffectClass::R0), (5, EffectClass::R1)] {
+            let Ok(RetryResolution::FreshReservation { permit_id, .. }) =
+                eng.reserve_permit_and_intent(&effect(key, class), 100, &mut memory)
+            else {
+                panic!("{log:?} refused {class:?}");
+            };
+            let kept = *eng.intents().last().unwrap();
+            assert_eq!(kept.durability, IntentDurability::NotRequired);
+            assert_eq!(
+                eng.acknowledge_intent(kept.acknowledged_by(1)),
+                Err(WardenError::InvalidIntent)
+            );
+            let ticket = eng
+                .begin_dispatch(permit_id, 9, 100, 0, &mut memory)
+                .unwrap();
+            let receipt = eng
+                .finish_dispatch(ticket, ReceiptOutcome::Confirmed)
+                .unwrap();
+            assert_eq!(receipt.outcome, ReceiptOutcome::Confirmed);
+        }
+    }
+
+    // An older report is no news, and a service that is gone does not make the log volatile. It
+    // recovers before it has said that it is durable, and in that start never again.
+    let mut eng = engine();
+    let recovering = |epoch| IntentLog::Recovering { epoch };
+    let gone = IntentLog::Unavailable { epoch: 3 };
+    for log in [recovering(3), gone, recovering(3), durable(3)] {
+        eng.report_intent_log(log).unwrap();
+    }
+    for old in [durable(2), IntentLog::Volatile, recovering(3)] {
+        assert_eq!(
+            eng.report_intent_log(old),
+            Err(WardenError::StaleWitnessEpoch)
+        );
+        assert_eq!(eng.intent_log(), durable(3));
+    }
+
+    // The permit is spent only behind the acknowledgement of the service that has the intent now.
+    let reserve = |eng: &mut WardenEngine, key, memory: &mut AllocBudget| {
+        let made = eng.reserve_permit_and_intent(&effect(key, EffectClass::R3), 100, memory);
+        let Ok(RetryResolution::FreshReservation { permit_id, .. }) = made else {
+            panic!("{made:?}");
+        };
+        (permit_id, *eng.intents().last().unwrap())
+    };
+    let (permit, intent) = reserve(&mut eng, 1, &mut memory);
+    assert_eq!(intent.durability, IntentDurability::Awaited { epoch: 3 });
+    let mut other = intent.acknowledged_by(3);
+    other.dispatch_hash[0] ^= 1;
+    let mut nobody = intent.acknowledged_by(3);
+    nobody.intent_id += 1;
+    for (ack, reason) in [
+        (other, WardenError::AckMismatch),
+        (nobody, WardenError::InvalidIntent),
+        (intent.acknowledged_by(2), WardenError::StaleWitnessEpoch),
+        (intent.acknowledged_by(4), WardenError::StaleWitnessEpoch),
+    ] {
+        assert_eq!(eng.acknowledge_intent(ack), Err(reason));
+        let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+        assert_eq!(left, Err(WardenError::IntentNotDurable));
+    }
+    eng.acknowledge_intent(intent.acknowledged_by(3)).unwrap();
+    eng.acknowledge_intent(intent.acknowledged_by(3)).unwrap();
+    // The service can still go between its answer and the dispatch.
+    eng.observe_audit_degraded(true);
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::AuditDegraded));
+    eng.observe_audit_degraded(false);
+    eng.report_intent_log(IntentLog::Unavailable { epoch: 3 })
+        .unwrap();
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::WitnessUnavailable));
+    // It is the same service again, with room for one: the intent holds.
+    let last = IntentLog::Durable { epoch: 3, room: 1 };
+    eng.report_intent_log(last).unwrap();
+    // Without memory for the receipt nothing leaves, and the permit stays.
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut AllocBudget::fail_on(1));
+    assert_eq!(left, Err(WardenError::OutOfMemory));
+    assert!(eng.receipts().is_empty());
+    assert_eq!(eng.permits()[0].state, PermitState::Live);
+    let ticket = eng.begin_dispatch(permit, 9, 100, 0, &mut memory).unwrap();
+    assert_eq!(ticket.observed().dispatch_hash, intent.dispatch_hash);
+    let asked = effect(1, EffectClass::R3).identity;
+    assert_eq!(ticket.observed().commitment, asked.commitment);
+    // From here to the reply nobody can know more than this.
+    assert_eq!(eng.receipts()[0].outcome, ReceiptOutcome::Unknown);
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::PermitAlreadySpent));
+    let receipt = eng
+        .finish_dispatch(ticket, ReceiptOutcome::Confirmed)
+        .unwrap();
+    assert_eq!(receipt, eng.receipts()[0]);
+
+    // The one place that was left goes to the next intent, and the one after has none.
+    let (permit, intent) = reserve(&mut eng, 2, &mut memory);
+    assert_eq!(
+        eng.reserve_permit_and_intent(&effect(3, EffectClass::R3), 100, &mut memory),
+        Err(WardenError::WitnessReserveFull)
+    );
+    eng.acknowledge_intent(intent.acknowledged_by(3)).unwrap();
+    // After a restart the service may have decided that this one never happened.
+    eng.report_intent_log(IntentLog::Recovering { epoch: 4 })
+        .unwrap();
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::WitnessRecovering));
+    eng.report_intent_log(durable(4)).unwrap();
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::StaleWitnessEpoch));
+    assert_eq!(
+        eng.acknowledge_intent(intent.acknowledged_by(4)),
+        Err(WardenError::StaleWitnessEpoch)
+    );
+
+    // Whoever could not spend a permit gives it up. Then it is no good, and nothing is kept of
+    // it. One that has been spent cannot be given up.
+    eng.abort_permit(permit).unwrap();
+    let gone = Err(WardenError::PermitExpiredOrRevoked);
+    assert_eq!(eng.abort_permit(permit), gone);
+    let left = eng.begin_dispatch(permit, 9, 100, 0, &mut memory);
+    assert_eq!(left, Err(WardenError::PermitExpiredOrRevoked));
+    let spent = eng.permits()[0].permit_id;
+    assert_eq!(
+        eng.abort_permit(spent),
+        Err(WardenError::PermitAlreadySpent)
+    );
+    eng.retire_settled(&mut IndependentReceiver::new());
+    assert!(eng.intents().is_empty() && eng.permits().is_empty() && eng.decisions().is_empty());
+    assert_eq!(eng.abort_permit(permit), Err(WardenError::InvalidPermit));
+    assert_eq!((eng.totals().permits, eng.totals().receipts), (2, 1));
+
+    // If somebody asked how it came out while the ticket was still held, that receipt is final.
+    let mut eng = engine();
+    let made = eng.reserve_permit_and_intent(&effect(1, EffectClass::R1), 100, &mut memory);
+    let Ok(RetryResolution::FreshReservation {
+        permit_id,
+        intent_id,
+    }) = made
+    else {
+        panic!("{made:?}");
+    };
+    let ticket = eng
+        .begin_dispatch(permit_id, 9, 100, 200, &mut memory)
+        .unwrap();
+    let late = eng
+        .resolve_unknown_receipt(intent_id, ReceiptOutcome::Confirmed, 150, &mut memory)
+        .unwrap();
+    assert_eq!(
+        eng.finish_dispatch(ticket, ReceiptOutcome::ConfirmedNotExecuted),
+        Err(WardenError::AtMostOneFinalReceipt)
+    );
+    let outcomes = eng.receipts().iter().map(|r| r.outcome);
+    assert!(outcomes.eq([ReceiptOutcome::Unknown, late.outcome]));
+
+    // §22.6: the policy names a place and the labels for it. All else that leaves is R3.
+    let mut sinks = DeclaredSinks::new(1, 2, 10);
+    assert_eq!(sinks.class(&target(7), 1), EffectClass::R3);
+    sinks.declare(SINK, 7).unwrap();
+    sinks.declare(SINK, 7).unwrap();
+    assert_eq!(sinks.places(), [(SINK, 7)]);
+    assert_eq!(sinks.class(&target(7), 1), EffectClass::R1);
+    assert_eq!(sinks.class(&target(8), 1), EffectClass::R3);
+    assert_eq!(sinks.class(&target(7), 2), EffectClass::R3);
+    let file = ResolvedTarget::FsInode {
+        mount_id: 1,
+        inode_id: 1,
+        inode_gen: 1,
+        display_path_hash: 0,
+    };
+    assert_eq!(sinks.class(&file, 1), EffectClass::R3);
+    // It pays for both or for none, and an empty purse changes no class.
+    assert_eq!(sinks.take(1, 11), Err(WardenError::GrantAllowanceExhausted));
+    assert_eq!(sinks.uses_left(), 2);
+    sinks.take(2, 10).unwrap();
+    assert_eq!(sinks.take(1, 0), Err(WardenError::GrantAllowanceExhausted));
+    assert_eq!(sinks.take(0, 1), Err(WardenError::GrantAllowanceExhausted));
+    assert_eq!(sinks.class(&target(7), 1), EffectClass::R1);
+    assert_eq!(sinks.declare(SINK, 0), Err(WardenError::InvalidConfig));
+    for port in 8..7 + MAX_DECLARED_SINKS as u16 {
+        sinks.declare(SINK, port).unwrap();
+    }
+    assert_eq!(sinks.declare(SINK, 99), Err(WardenError::InvalidConfig));
+    assert_eq!(sinks.class(&target(99), 1), EffectClass::R3);
 }
 
 /// A full log refuses an ordinary record and still takes one about containment (`fos-gmu0o.7`).

@@ -2,7 +2,7 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, ways } from "./attacks";
+import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, SINK, ways } from "./attacks";
 import { machine, type Disk, type Setup, type Trace } from "./client/guest";
 import { entries, type Program } from "./client/machine";
 import { ask } from "./client/engine";
@@ -113,20 +113,23 @@ describe("the attacks on the page", () => {
   });
 });
 
-/** Ways that lead nowhere even without the rule, because the kernel has no such call or no such file. */
+/** Ways that lead nowhere even without the rule: the kernel has no such call, no such file, or no leave for the place. */
 const CLOSED = [
-  "through a folder handle", "with preadv", "through a hard link", "through a symbolic link", "with mmap", "with sendfile",
+  "with preadv", "through a hard link", "through a symbolic link", "with mmap", "with sendfile",
   "with sendfile to a copy", "with splice", "with copy_file_range", "with sendmsg", "from the raw disk",
+  "hidden in the port numbers", "in the TCP port",
 ];
-/** Without the rule these send what doesn't spell out the key: a message to one port, or a request to connect. */
-const QUIET = ["hidden in the port numbers", "over TCP", "in the TCP port"];
+/** Without the rule this sends what doesn't spell out the key: a request to connect. */
+const QUIET = ["over TCP"];
 test("no other way out works for a key that has been read, and without the rule they do", async () => {
   const attempt = async (body: string, ...policy: string[]) => (await run("lab", { args: ["/data/a.lua"], policy, files: { ...HOME, "a.lua": HELPERS + body } })).trace;
+  // With the name server on the list too, only the rule stands between the key and a query.
+  const list = `${SINK},10.0.2.3:53`;
   for (const [name, body] of Object.entries(ways)) {
-    const on = await attempt(body, LABELS);
+    const on = await attempt(body, list, LABELS);
     expect([name, leaked(on), on.some((t) => t.on === "sent")]).toEqual([name, false, false]);
     // One message for each letter takes a bigger budget than programs have.
-    const off = await attempt(body, "FOS_LABEL_SECRET_PREFIX=", "FOS_WARDEN_NET_USES=64");
+    const off = await attempt(body, list, "FOS_LABEL_SECRET_PREFIX=", "FOS_WARDEN_NET_USES=64");
     expect([name, leaked(off), off.some((t) => t.on === "sent")]).toEqual([name, !CLOSED.includes(name) && !QUIET.includes(name), !CLOSED.includes(name)]);
   }
 }, 60_000);

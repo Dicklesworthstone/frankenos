@@ -154,13 +154,15 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # fos-gmu0o.17: `dev-linux-cut` runs its `cut` part. QEMU logs each write, and the harness looks at the disk
 # as a power cut after any of them would leave it.
 # fos-wzf29: `dev-linux-tree` runs its `tree` part, which makes directories in each other and removes them all.
+# fos-sqciw: `dev-linux-limited` runs its `limited` part in a slot whose signed limits count the changes to files
+# and name no place to send to. Nothing in the guest keeps an intent through a crash, so each effect is refused.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
-PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree", *PROGRAM_REFUSALS,
-                 "linux-withheld")
+PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
+                 "dev-linux-limited", *PROGRAM_REFUSALS, "linux-withheld")
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
 # These are its names and which file each belongs to: 200 names for 100 files, and in the second block
@@ -173,6 +175,7 @@ MANY_REMOVED = tuple(number.ljust(43, "-") for number in ("050", "060", "150"))
 MAGIC = b"\x7fELF"
 # fos-p3cu: QEMU's network stays closed to the host and the internet, but for one service at the
 # gateway's address. QEMU moves its own to the spare one and starts `tcp_peer` for a connection.
+# fos-sqciw: the slot's signed limits name that service and the port next to it, where nobody listens.
 TCP_UPLOAD = bytes(i % 251 for i in range(300_000))
 TCP_SPARE_GATEWAY = "10.0.2.9"
 
@@ -202,7 +205,7 @@ PROGRAM_OUTPUT = (
     + f'own file: {json.dumps([PROGRAM_PATH.rpartition("/")[2]])} magic={list(MAGIC)} whole=true\n'.encode("ascii")
     # fos-mgrdz: the program's clock over a sleep of a second, as `tcp_peer` and the guest saw it.
     + f'tcp: "{len(TCP_UPLOAD)} bytes clock=true {hashlib.sha256(TCP_UPLOAD).hexdigest()}" '.encode("ascii")
-    + b'slept=1 closed="connection refused" denied="permission denied"\n'
+    + b'slept=1 closed="connection refused" denied=["permission denied", "permission denied"]\n'
     # fos-tak1: the same file twice as a child, from `posix_spawn` and from `fork`.
     + b'children: [(Some(7), true), (Some(7), true)] missing="entity not found"\n')
 FILES_OUTPUT = (b'many files: all=true right=3 long=[65, 255] still=199 rmdir="directory not empty"\n'
@@ -222,11 +225,43 @@ def tcp_args(gateway: str, observer: milestones.LiveObserver | None = None) -> l
             "-set", f"netdev.n0.guestfwd=tcp:{gateway}:7-cmd:{peer}"]
 
 
+# fos-sqciw: the signed limits of a slot, and where all that its machine sends goes. QEMU writes down every frame
+# on the guest's wire. The ARP is the kernel's own, at boot, and shows that QEMU does.
+SLOT_LIMITS = {"dev-linux": ("--net-sink", "10.0.2.2:7", "--net-sink", "10.0.2.2:8"),
+               "dev-linux-limited": ("--fs-uses", "64")}
+SENT = {"dev-linux": ["arp", "tcp 10.0.2.2:7", "tcp 10.0.2.2:8"]}
+
+
+def frames_sent(dump: bytes, mac: bytes) -> list[str]:
+    """Where the frames in this capture that come from `mac` go: `tcp 10.0.2.2:7`, or `arp`, each once. The
+    firmware makes itself known to IPv6 neighbours before the kernel runs, whose first frame is an ARP request."""
+    order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(dump[:4])
+    if order is None or len(dump) < 24 or struct.unpack_from(f"{order}I", dump, 20) != (1,):
+        raise ValueError("QEMU's capture of the guest's network is not one of Ethernet frames")
+    at, sent = 24, set()
+    while at < len(dump):
+        kept, length = struct.unpack_from(f"{order}2I", dump, at + 8) if at + 16 <= len(dump) else (0, 0)
+        frame, at = dump[at + 16:at + 16 + kept], at + 16 + kept
+        if len(frame) != length or length < 14:
+            raise ValueError("QEMU's capture of the guest's network is cut short")
+        kind, packet = frame[12:14], frame[14:]
+        if frame[6:12] != mac or (kind == b"\x86\xdd" and not sent):
+            continue
+        if kind == b"\x08\x06":
+            sent.add("arp")
+        elif kind == b"\x08\x00" and len(packet) >= 24 and packet[9] in (6, 17):
+            port = int.from_bytes(packet[(packet[0] & 15) * 4 + 2:][:2])
+            sent.add(f"{'tcp' if packet[9] == 6 else 'udp'} {'.'.join(map(str, packet[16:20]))}:{port}")
+        else:
+            sent.add(frame[12:].hex())
+    return sorted(sent)
+
+
 # The audit records of those connections: kind, decision, outcome, target. A permit is on the disk
 # before its first packet leaves, so it cannot say how the connection ends. The second record is the
-# program's label, raised by what it read from the network. The last is a denial, with its errno.
+# program's label, raised by what it read from the network. The last two are denials, with their errno.
 TCP_AUDIT = ((5, 1, 0, b"10.0.2.2:7"), (10, 1, 0, b"taint=net_raw"),
-             (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"))
+             (5, 1, 0, b"10.0.2.2:8"), (7, 2, 13, b"10.0.2.99:7"), (7, 2, 13, b"10.0.2.2:9"))
 # Each file that goes leaves one too, with as much of its name as fits. fos-bsitw: so does each of the
 # 70 times that the directory then gets other permissions, up to MANY_MODE.
 FILES_AUDIT = (*((3, 1, 0, f"many/{name}".encode("ascii")[:16]) for name in MANY_REMOVED), *[(15, 1, 0, b"many")] * 70)
@@ -270,6 +305,14 @@ TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
               (1, 1, 0, b"tree/leaf"), (1, 1, 0, b"tree/a/leaf"), (1, 1, 0, b"tree/a/b/leaf"),
               (3, 1, 0, b"tree/a/b/leaf"), (3, 1, 1, b"tree/a/b"), (3, 1, 0, b"tree/a/leaf"),
               (3, 1, 1, b"tree/a"), (3, 1, 0, b"tree/leaf"), (3, 1, 1, b"tree"))
+# fos-sqciw: the program may do none of this. Closing the file tries once more to write it, and names the bytes
+# that are lost. Everything on the disk but these records stays as it was.
+LIMITED = {"old": 0, "kept": 1}
+LIMITED_OUTPUT = (b"limited: refused=[13, 13, 13, 13, 13, 13, 13] kept=001 "
+                  b"intent_log=audit-volatile permits=0 intents=0 undurable_denies=8\n")
+LIMITED_AUDIT = ((7, 2, 13, b"many/kept"), (7, 2, 13, b"many/kept"), (17, 2, 13, b"many/kept"), (17, 2, 13, b"0+3"),
+                 (7, 2, 13, b"many/dir"), (7, 2, 13, b"many/moved"), (7, 2, 13, b"many/old"), (7, 2, 13, b"many"),
+                 (7, 2, 13, b"10.0.2.2:7"), (7, 2, 13, b"accept:8080"))
 
 
 class ProgramRun(NamedTuple):
@@ -284,7 +327,8 @@ PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT)
                 "dev-linux-files": ProgramRun(("files",), FILES_OUTPUT, FILES_AUDIT),
                 "dev-linux-lost": ProgramRun(("lost",), LOST_OUTPUT, LOST_AUDIT),
                 "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT),
-                "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT)}
+                "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT),
+                "dev-linux-limited": ProgramRun(("limited",), LIMITED_OUTPUT, LIMITED_AUDIT)}
 
 
 def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
@@ -1021,7 +1065,7 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         linux = program.read_bytes()
         event.update(init_sha256=None, program_sha256=hashlib.sha256(linux).hexdigest())
         sealing = ["--program", f"{path}={program}",
-                   *(word for arg in arguments for word in ("--program-arg", arg))]
+                   *(word for arg in arguments for word in ("--program-arg", arg)), *SLOT_LIMITS.get(case, ())]
         sealed = []
     event["service_sha256"] = None
     if case in SERVED_CASES:
@@ -1154,7 +1198,8 @@ def prepare_guest(bin_path: Path, efi: bytes, event: dict[str, Any], canary: str
         content = {"dev-linux-code": code_defect(linux), "dev-linux-short": linux[:len(linux) // 2]}.get(case, linux)
         start, length, _ = frame.data_volume(before)
         volume_at, volume_blocks = (start + 8) * 512, (length - 8) // 8
-        many = {"dev-linux-files": MANY, "dev-linux-lost": LOST, "dev-linux-cut": CUT}.get(case)
+        many = {"dev-linux-files": MANY, "dev-linux-lost": LOST, "dev-linux-cut": CUT,
+                "dev-linux-limited": LIMITED}.get(case)
         volume = bytearray(ext4_volume(volume_blocks, path, content, many))
         if case in VOLUME_FEATURES:
             struct.pack_into("<III", volume, 1024 + 92, *VOLUME_FEATURES[case])
@@ -1185,7 +1230,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         prepare_guest(bin_path, efi, event, canary, program))
     disk = frame.disk_facts(guest)
     observer = linux_observer(event, guest)
-    network = tcp_args(frame.LAB_GATEWAY, observer) if case == "dev-linux" else []
+    wire = guest.parent / "wire.pcap"
+    network = ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"] if case in PROGRAM_RUNS else []
+    if case == "dev-linux":
+        network += tcp_args(frame.LAB_GATEWAY, observer)
     failing = None
     if case == "dev-linux-lost":
         volume = ext4_place(before)
@@ -1230,6 +1278,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
     if case in PROGRAM_RUNS:
+        # Asked before what the program says: it may say that it was refused, with the packet long gone.
+        mac = frame.nic_mac(attempt)
+        event["sent"] = frames_sent(wire.read_bytes(), bytes.fromhex(mac.replace(":", "")))
+        if event["sent"] != SENT.get(case, ["arp"]):
+            raise ValueError(f"the guest sent {event['sent']}, expected {SENT.get(case, ['arp'])}")
         printed, output = result.get("console") or b"", PROGRAM_RUNS[case].output
         if not printed.endswith(output):
             raise ValueError(f"program transcript differs: console_bytes={len(printed)}, stages={len(lines)}")

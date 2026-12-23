@@ -102,7 +102,7 @@ use fos_nucleus_region::virtqueue_guard::{
 use fos_nucleus_region::warden::{
     ApprovalGrant, DecisionContext, DecisionOutcome, DecisionReason,
     EffectClass as WardenEffectClass, EffectCommitment, EffectFamily, EffectIdentity,
-    EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver,
+    EffectProposal, ExecutionProvenance, HostedPolicyAdapter, IndependentReceiver, IntentLog,
     MediationPosture, ReceiptOutcome, RepoRefScope, ResolvedTarget, RetryResolution, StandingGrant,
     WardenEngine, WardenError, compute_identity_hash, pure_decide,
 };
@@ -4253,6 +4253,8 @@ fn nuc12_reserve_steps(s: &mut nuc02_steps::Steps) -> Result<(), String> {
 
     // FOS-INV-33: Warden mints no R2/R3 permit while the kernel reports audit-degraded.
     let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+    eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+        .map_err(|e| format!("{e:?}"))?;
     let recv = IndependentReceiver::new();
     eng.register_standing_grant(
         StandingGrant {
@@ -8684,6 +8686,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                 return Err("changed inode produced identical identity_hash".into());
             }
             let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
             let recv = IndependentReceiver::new();
             // Approve ONLY prop_a (inode 500)!
             eng.register_approval_grant(
@@ -8727,6 +8731,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
         }
         "fos-1jj0-sibling-session-staging-scope-and-admin-standing-refused" => {
             let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
             let recv = IndependentReceiver::new();
 
             // 1. Constitutional ban (`FOS-INV-39`): `control.admin` standing grant MUST be refused!
@@ -8871,6 +8877,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
         }
         "fos-vnws-withheld-witness-sync-zero-external-releases-to-deadline" => {
             let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
             let mut recv = IndependentReceiver::new();
             eng.register_standing_grant(
                 StandingGrant {
@@ -8941,6 +8949,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
         }
         "fos-bzti-lost-reply-unknown-and-conflicting-retry-rejected" => {
             let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
             let mut recv = IndependentReceiver::new();
             eng.register_standing_grant(
                 StandingGrant {
@@ -8992,8 +9002,13 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             else {
                 return Err("expected fresh reservation".into());
             };
-            eng.witness_sync_intent(intent_id)
-                .map_err(|e| format!("{e:?}"))?;
+            let ack = eng
+                .intents()
+                .iter()
+                .find(|it| it.intent_id == intent_id)
+                .ok_or("no intent record")?
+                .acknowledged_by(1);
+            eng.acknowledge_intent(ack).map_err(|e| format!("{e:?}"))?;
             // Simulate lost reply after external dispatch -> records Unknown receipt!
             let rec = eng
                 .broker_dispatch(permit_id, 9, 1_100, true, 5_000, &mut recv, &mut alloc)
@@ -9040,6 +9055,8 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
         }
         "fos-vtzj-denied-proposal-replay-bit-identical-no-sampling-leak" => {
             let mut eng = WardenEngine::new(11, 3, MediationPosture::HostedBrokeredEffects);
+            eng.report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
             let denied_prop = mk_warden_proposal(
                 EffectFamily::RepoPublish,
                 WardenEffectClass::R3,
@@ -9089,6 +9106,10 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
                     .map_err(|e| format!("{e:?}"))?;
             adapter
                 .engine
+                .report_intent_log(IntentLog::Durable { epoch: 1, room: 8 })
+                .map_err(|e| format!("{e:?}"))?;
+            adapter
+                .engine
                 .register_standing_grant(
                     StandingGrant {
                         grant_id: 50,
@@ -9133,7 +9154,13 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             // 1. Control: live hosted adapter allows matching staging proposal -> 1 dispatch at receiver!
             let mut recv_live = IndependentReceiver::new();
             let rec = adapter
-                .authorize_and_dispatch(&allowed_req, 1_000, true, &mut recv_live, &mut alloc)
+                .authorize_and_dispatch(
+                    &allowed_req,
+                    1_000,
+                    |intent| Some(intent.acknowledged_by(1)),
+                    &mut recv_live,
+                    &mut alloc,
+                )
                 .map_err(|e| format!("{e:?}"))?;
             if rec.outcome != ReceiptOutcome::Confirmed
                 || recv_live.dispatches().len() != 1
@@ -9163,7 +9190,7 @@ fn cmd_sec03(case_id: &str) -> Result<(), String> {
             if adapter.authorize_and_dispatch(
                 &req_after_stop,
                 1_100,
-                true,
+                |intent| Some(intent.acknowledged_by(1)),
                 &mut recv_stopped,
                 &mut alloc,
             ) != Err(WardenError::PolicyAdapterUnavailable)

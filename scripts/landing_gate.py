@@ -203,6 +203,7 @@ ISOLATED = {
             "tests/frm04_lab.rs": ("test", "frm04_lab", "frm04_lab"),
             "tests/nuc03_smp_lab.rs": ("test", "nuc03_smp_lab", "nuc03_smp_lab"),
             "tests/nuc21_lab.rs": ("test", "nuc21_lab", "nuc21_lab"),
+            "tests/sec03_lab.rs": ("test", "sec03_lab", "sec03_lab"),
         },
         cases={
             "lab09": [
@@ -236,6 +237,11 @@ ISOLATED = {
             ],
             "nuc21_lab": [
                 "fos_e6n_radix_lookups_linearize_and_never_see_a_freed_slot_under_lab_schedules",
+            ],
+            "sec03_lab": [
+                "fos_sqciw_nothing_consequential_leaves_without_a_durable_intent",
+                "fos_sqciw_without_a_witness_service_only_confined_effects_leave",
+                "fos_sqciw_each_planted_defect_is_caught",
             ],
         },
     ),
@@ -495,6 +501,7 @@ ISOLATED = {
                 "a_long_input_has_its_published_digest",
                 "a_parked_poller_asks_to_be_called",
                 "a_standing_grant_pays_for_each_effect",
+                "fos_sqciw_an_effect_waits_for_an_intent_that_survives_a_restart",
                 "a_full_log_refuses_an_ordinary_record",
                 "a_session_that_takes_over_shares_no_number",
                 "a_device_is_quiet_after_its_bus_changed",
@@ -911,6 +918,9 @@ ISOLATED = {
                 "nucleus::tests::fos_gmu0o_17_a_cut_while_a_directory_is_renamed_leaves_it_a_name",
                 "nucleus::tests::fos_gmu0o_17_a_name_without_room_changes_nothing",
                 "nucleus::tests::fos_gmu0o_17_what_a_name_costs",
+                "nucleus::tests::fos_sqciw_leave_is_for_one_change_only",
+                "nucleus::tests::fos_sqciw_native_programs_ask_the_policy_for_the_disk",
+                "nucleus::tests::fos_sqciw_a_signed_policy_counts_whole_or_not_at_all",
                 "nucleus::tests::fos_axctx_boot_cfg_probe_overrides_refused_for_granted_executables",
                 "nucleus::pair::tests::a_client_is_served_through_the_route_by_the_ready_run",
                 "nucleus::pair::tests::a_run_stopped_before_the_console_is_told_as_not_performed_and_the_next_serves",
@@ -1394,6 +1404,7 @@ ISOLATED = {
                 "fos_m521_candidate_verification_layout_mismatch_and_boot_journal_trials",
                 "fos_y6wn_fos_lax0_python_e2e_harness_passes",
                 "fos_axctx_guest_enforces_sealed_entry_manifest_and_rejects_inconsistent_archives_both_isas",
+                "fos_sqciw_signed_slot_says_where_its_programs_may_send_and_how_often_they_change_files",
             ],
             "rel01_g3": [
                 "fos_dv1w_fos_1ga3_disposable_installer_cuts_and_cross_root_double_build",

@@ -3,6 +3,8 @@
 //! Entries are sorted strictly by UTF-8 path with zero timestamps so identical
 //! inputs always produce byte-for-byte identical archives.
 
+use core::net::Ipv4Addr;
+
 use fos_kernel_crypto::blake3;
 use fos_kernel_crypto::sha256::sha256;
 
@@ -12,6 +14,8 @@ const HEADER: usize = 64;
 const RECORD: usize = 60;
 const PAGE: usize = 4096;
 const HASH: usize = 32;
+/// The guest's Warden keeps no more places than these (`MAX_DECLARED_SINKS`).
+pub const MAX_NET_SINKS: usize = 8;
 pub const INIT_PATH: &str = "sbin/init";
 /// The console service whose client the sealed init is (`fos-nfxov`).
 pub const SERVICE_PATH: &str = "sbin/consoled";
@@ -108,6 +112,7 @@ pub struct BootfsEntry {
 pub enum BootfsError {
     InvalidPath(String),
     InvalidArguments,
+    InvalidLimit,
     DuplicatePath(String),
     UnsortedPath { prev: String, current: String },
     Truncated,
@@ -125,7 +130,13 @@ impl std::fmt::Display for BootfsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidPath(p) => write!(f, "invalid bootfs path: {p}"),
-            Self::InvalidArguments => write!(f, "program arguments too long, too many or not ASCII"),
+            Self::InvalidArguments => {
+                write!(f, "program arguments too long, too many or not ASCII")
+            }
+            Self::InvalidLimit => write!(
+                f,
+                "a net sink is ip:port or :port, each named once and at most {MAX_NET_SINKS} of them"
+            ),
             Self::DuplicatePath(p) => write!(f, "duplicate bootfs path: {p}"),
             Self::UnsortedPath { prev, current } => {
                 write!(f, "unsorted bootfs path {current} after {prev}")
@@ -212,7 +223,13 @@ pub(crate) fn init_manifest(arch: &str, init: Option<InitArtifact>) -> BootfsEnt
 
 /// The descriptor of [`SERVICE_PATH`], which is never without its executable.
 pub(crate) fn service_manifest(arch: &str, service: InitArtifact) -> BootfsEntry {
-    manifest("consoled", SERVICE_MANIFEST_PATH, SERVICE_PATH, arch, Some(service))
+    manifest(
+        "consoled",
+        SERVICE_MANIFEST_PATH,
+        SERVICE_PATH,
+        arch,
+        Some(service),
+    )
 }
 
 fn manifest(
@@ -467,6 +484,48 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// What a slot lets its programs do (`SEC.03`, `docs/spec/security.md`). The guest's Warden
+/// reads the lines from the sealed `etc/os-release`, so the release key signs them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotLimits {
+    /// Where programs may send: `10.0.2.2:443`, or `:8080` for whoever connects to that port of
+    /// the program. A place that is not here gets nothing, and by default no place is.
+    pub net_sinks: Vec<String>,
+    /// How many changes to files a program may make. Counted changes are R2, so each needs an
+    /// intent that survives a crash. Without a number they are R1 and not counted.
+    pub fs_uses: Option<u64>,
+}
+
+impl SlotLimits {
+    /// The lines for `etc/os-release`. With a place that it cannot read, or one too many, the
+    /// guest takes none of them, so both are refused here.
+    fn lines(&self) -> Result<String, BootfsError> {
+        if self.net_sinks.len() > MAX_NET_SINKS {
+            return Err(BootfsError::InvalidLimit);
+        }
+        for (at, sink) in self.net_sinks.iter().enumerate() {
+            let (host, port) = sink.rsplit_once(':').ok_or(BootfsError::InvalidLimit)?;
+            let port: u16 = port.parse().map_err(|_| BootfsError::InvalidLimit)?;
+            if !host.is_empty() && host.parse::<Ipv4Addr>().is_err() {
+                return Err(BootfsError::InvalidLimit);
+            }
+            // Spelled in one way only: no sign, no zero in front, no place twice.
+            let again = self.net_sinks[..at].contains(sink);
+            if port == 0 || again || format!("{host}:{port}") != *sink {
+                return Err(BootfsError::InvalidLimit);
+            }
+        }
+        let mut lines = String::new();
+        if !self.net_sinks.is_empty() {
+            lines += &format!("FOS_WARDEN_NET_SINKS={}\n", self.net_sinks.join(","));
+        }
+        if let Some(uses) = self.fs_uses {
+            lines += &format!("FOS_WARDEN_FS_USES={uses}\n");
+        }
+        Ok(lines)
+    }
+}
+
 /// Standard §21.5 early bootfs content set for a FrankenOS guest image.
 pub fn default_bootfs_entries(
     arch_name: &str,
@@ -474,11 +533,13 @@ pub fn default_bootfs_entries(
     constellation_lock_sha256: &[u8; 32],
     trust_root_pubkey: &[u8; 32],
     init_elf: Option<&[u8]>,
+    limits: &SlotLimits,
 ) -> Result<Vec<BootfsEntry>, BootfsError> {
+    let limits = limits.lines()?;
     let lock_hex = hex_encode(constellation_lock_sha256);
     let pk_hex = hex_encode(trust_root_pubkey);
     let os_release = format!(
-        "NAME=FrankenOS\nID=frankenos\nVERSION={version}\nARCH={arch_name}\nCONSTELLATION_LOCK_SHA256={lock_hex}\n"
+        "NAME=FrankenOS\nID=frankenos\nVERSION={version}\nARCH={arch_name}\nCONSTELLATION_LOCK_SHA256={lock_hex}\n{limits}"
     );
     let mut entries = vec![
         BootfsEntry {

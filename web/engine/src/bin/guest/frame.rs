@@ -257,8 +257,12 @@ impl Frame {
                 }
                 Ok(LoadedStop::Retired)
             }
+            // There is no room for a copy of an image, so the kernel reads its file again.
+            LoadedStep::Keep | LoadedStep::Kept => Ok(LoadedStop::MemoryDenied),
             // Those of native programs, and of x86.
-            _ => Err(ORDER),
+            LoadedStep::AfterYield
+            | LoadedStep::AfterCall(..)
+            | LoadedStep::SetThreadPointer(_) => Err(ORDER),
         }
     }
 
