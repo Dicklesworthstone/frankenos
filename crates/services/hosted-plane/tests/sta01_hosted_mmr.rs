@@ -3,6 +3,7 @@
 //! two-barrier Sync append cost measurement tests.
 #![forbid(unsafe_code)]
 
+use hosted_plane::atlas::HostedAtlas;
 use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{
     HOSTED_COMMIT_SLOT_BYTES, HOSTED_COMMIT_SLOT_MAX_BYTES, HostedWitness, PlaneError, ProfileJail,
@@ -241,7 +242,7 @@ fn fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot() {
     assert_eq!(recovered.recovery_events()[0].kind, "commit_rolled_forward");
     assert_eq!(fs::read(&slot0).unwrap(), second);
     assert_eq!(fs::read(&slot1).unwrap(), first);
-    let mut clean = open().unwrap();
+    let clean = open().unwrap();
     assert!(clean.recovery_events().is_empty());
     assert_eq!(clean.commit_slot_gen(), 2);
 
@@ -268,7 +269,7 @@ fn fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot() {
     fs::write(&slot0, &genesis).unwrap();
     refuse();
     fs::write(&slot0, &second).unwrap();
-    clean = open().unwrap();
+    let mut clean = open().unwrap();
     clean.append_batch_sync_with_mmr(&[entry(4)]).unwrap();
     let upgraded = parse_json(&fs::read_to_string(&frontier).unwrap()).unwrap();
     assert_eq!(upgraded.get("schema").and_then(JsonValue::as_u64), Some(2));
@@ -293,6 +294,107 @@ fn fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot() {
     refuse();
     fs::write(&slot1, &third).unwrap();
     refuse();
+}
+
+#[test]
+fn fos_im684_atlas_rebuild_uses_only_the_verified_mmr_cut() {
+    let dir = fresh_profile_dir("read-cut");
+    let jail = ProfileJail::open(&dir).unwrap();
+    let open = || HostedWitness::open_with_mmr(&jail, "events.log", 31);
+    let rebuild = || HostedAtlas::rebuild_from_witness(&jail, "events.log", "atlas.view");
+    let view = jail.resolve_rel("atlas.view").unwrap();
+    let register = |writer: &mut HostedWitness, id: &str| {
+        let data = JsonValue::obj(vec![
+            ("session_id", JsonValue::str_val(id)),
+            ("alias", JsonValue::str_val(id)),
+            ("zone_id", JsonValue::str_val("sandbox")),
+            ("posture", JsonValue::str_val("hosted")),
+        ]);
+        writer
+            .append_sync_with_mmr(id, "agent", WitnessKind::SessionRegister, data)
+            .unwrap()
+    };
+    let mut writer = open().unwrap();
+    let (one, _) = register(&mut writer, "one");
+    let first = rebuild().unwrap();
+    let canonical = fs::read(&view).unwrap();
+    assert_eq!(first.applied_seq, one.seq);
+    assert_eq!(first.sessions.len(), 1);
+    assert!(first.sessions.contains_key("one"));
+    let slot0 = writer.commit_slot_path(0);
+    let slot1 = writer.commit_slot_path(1);
+    let frontier = writer.frontier_path();
+    let genesis = fs::read(&slot0).unwrap();
+    let before = fs::read(&frontier).unwrap();
+    let (two, _) = register(&mut writer, "two");
+    let submitted = fs::read(&frontier).unwrap();
+    let snapshot = || [writer.log_path(), &frontier, &slot0, &slot1].map(|p| fs::read(p).unwrap());
+
+    // Stop before submission. Even a complete, correctly hashed line cannot
+    // move the cut by itself. A poisoned view carries no authority either.
+    fs::write(&slot0, genesis).unwrap();
+    fs::write(&frontier, before).unwrap();
+    fs::write(&view, b"untrusted projection").unwrap();
+    let old = snapshot();
+    let clean = rebuild().unwrap();
+    assert_eq!(clean.cut_digest(), first.cut_digest());
+    assert_eq!(clean.sessions, first.sessions);
+    assert_eq!(fs::read(&view).unwrap(), canonical);
+    assert_eq!(snapshot(), old);
+    assert!(!writer.recovery_log_path().exists());
+    assert!(!dir.join("events.log.cut").exists());
+
+    // The end marker is durable but no covering slot exists. Inspecting
+    // the stream does not repair it, truncate it or publish a newer view.
+    fs::write(&frontier, submitted).unwrap();
+    let pending = snapshot();
+    let unknown = matches!(rebuild(), Err(PlaneError::OutcomeUnknown(_)));
+    let unchanged = snapshot() == pending && fs::read(&view).unwrap() == canonical;
+    assert!(unknown && unchanged);
+    assert!(!writer.recovery_log_path().exists());
+    let settled = open().expect("complete publication under the writer lock");
+    let next = rebuild().unwrap();
+    assert_eq!(next.applied_seq, two.seq);
+    assert_eq!(next.sessions.len(), 2);
+    assert!(next.sessions.contains_key("two"));
+    assert_ne!(next.cut_digest(), first.cut_digest());
+    assert_eq!(
+        next.cut_digest(),
+        HostedAtlas::rebuild_from_records(settled.records())
+            .unwrap()
+            .cut_digest()
+    );
+
+    // Losing the newest acknowledged record leaves a valid chain of one.
+    // A rebuild may neither accept it nor destroy the two-record view.
+    let retained = fs::read(&view).unwrap();
+    let old_line = format!("{}\n", one.to_json().to_canonical_string());
+    fs::write(writer.log_path(), old_line).unwrap();
+    let damaged = snapshot();
+    let first_missing = damaged[0].iter().filter(|b| **b == b'\n').count() as u64 + 1;
+    assert_eq!(first_missing, two.seq);
+    let rejected = matches!(rebuild(), Err(PlaneError::ChainTampered(_)));
+    let kept = snapshot() == damaged && fs::read(&view).unwrap() == retained;
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} atlas-cut {} 0 {}-{}-{}",
+            settled.head_seq(),
+            clean.applied_seq,
+            next.applied_seq,
+            next.sessions.len()
+        );
+        println!(
+            "row=g1-observation {run} atlas-unsettled {} {} {unknown}-{unchanged}",
+            settled.head_seq(),
+            clean.applied_seq + 1
+        );
+        println!(
+            "row=g1-observation {run} atlas-short {} {} {rejected}-{kept}",
+            settled.head_seq(),
+            first_missing
+        );
+    }
+    assert!(rejected && kept);
 }
 
 #[test]

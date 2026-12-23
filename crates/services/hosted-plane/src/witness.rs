@@ -24,6 +24,7 @@ const DOMAIN_MMR_PEAKBAG: &[u8] = b"fos.witness.mmr.peakbag.v1\0";
 const DOMAIN_MMR_FRONTIER: &[u8] = b"fos.witness.mmr.frontier.v1\0";
 const DOMAIN_MMR_ROOT: &[u8] = b"fos.witness.mmr.root.v1\0";
 const DOMAIN_HOSTED_COMMIT: &[u8] = b"fos.witness.hosted.commit.v1\0";
+const DOMAIN_PUBLICATION: &[u8] = b"fos.witness.hosted.publication.v2\0";
 const HOSTED_COMMIT_MAGIC: [u8; 8] = *b"FOSWCMT1";
 
 pub const MMR_SCHEMA_VERSION: u32 = 1;
@@ -920,14 +921,42 @@ impl HostedMmrFrontier {
         ])
     }
 
-    fn from_bytes(raw: &[u8]) -> Result<Self, PlaneError> {
+    fn persisted(&self, publication: Option<[u8; 32]>) -> JsonValue {
+        let Some(digest) = publication else {
+            return self.to_json();
+        };
+        JsonValue::obj(vec![
+            ("schema", JsonValue::Int(2)),
+            ("frontier", self.to_json()),
+            (
+                "publication",
+                JsonValue::str_val(format_blake3_hex(&digest)),
+            ),
+        ])
+    }
+
+    fn from_bytes(raw: &[u8]) -> Result<(Self, Option<[u8; 32]>), PlaneError> {
         let text = std::str::from_utf8(raw)
             .map_err(|_| PlaneError::ChainTampered("non-utf8 MMR frontier sidecar".into()))?;
         let body = text
             .strip_suffix('\n')
             .ok_or_else(|| PlaneError::ChainTampered("truncated MMR frontier sidecar".into()))?;
-        let val = parse_json(body)
+        let envelope = parse_json(body)
             .map_err(|e| PlaneError::ChainTampered(format!("corrupt MMR frontier json: {e}")))?;
+        let (val, publication) = if envelope.get("schema").and_then(JsonValue::as_u64) == Some(2) {
+            let inner = envelope.get("frontier").ok_or_else(|| {
+                PlaneError::ChainTampered("missing MMR publication frontier".into())
+            })?;
+            let link = envelope
+                .get("publication")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    PlaneError::ChainTampered("missing MMR publication digest".into())
+                })?;
+            (inner, Some(parse_blake3_hex(link)?))
+        } else {
+            (&envelope, None)
+        };
         let Some(obj) = val.as_object() else {
             return Err(PlaneError::ChainTampered(
                 "MMR frontier must be a json object".into(),
@@ -1012,16 +1041,65 @@ impl HostedMmrFrontier {
             frontier_hash,
             mmr_root,
         };
-        if body != parsed.to_json().to_canonical_string() {
+        if body != parsed.persisted(publication).to_canonical_string() {
             return Err(PlaneError::ChainTampered(
                 "non-canonical MMR frontier encoding".into(),
             ));
         }
-        Ok(parsed)
+        Ok((parsed, publication))
     }
 }
 
 impl HostedCommitSlot {
+    // The end marker binds exactly one submitted group to its predecessor.
+    // The proposed slot always uses S + 1, even if a torn write needs S + 2.
+    fn publication(&self, proposed: &Self) -> [u8; 32] {
+        let mut bytes = Vec::with_capacity(DOMAIN_PUBLICATION.len() + 64);
+        bytes.extend_from_slice(DOMAIN_PUBLICATION);
+        bytes.extend_from_slice(&self.digest);
+        bytes.extend_from_slice(&proposed.digest);
+        blake3::hash(&bytes)
+    }
+
+    fn verify_prefix(&self, stream_id: u64, hashes: &[[u8; 32]]) -> Result<(), PlaneError> {
+        if self.stream_id != stream_id
+            || self.leaf_count > hashes.len() as u64
+            || (self.slot_gen == 0) != (self.leaf_count == 0)
+        {
+            return Err(PlaneError::ChainTampered(
+                "invalid stream or length in MMR commitment slot".into(),
+            ));
+        }
+        let prefix = &hashes[..self.leaf_count as usize];
+        let frontier = compute_hosted_mmr_frontier(stream_id, prefix)?;
+        if self.chain_hash != prefix.last().copied().unwrap_or_default()
+            || self.frontier_hash != frontier.frontier_hash
+            || self.mmr_root != frontier.mmr_root
+        {
+            return Err(PlaneError::ChainTampered(
+                "committed MMR slot disagrees with recomputed witness prefix".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist(&self, path: &Path) -> Result<(), PlaneError> {
+        let encoded = self.encode();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(Failure::Unsettled)?;
+        write_line(&mut file, &encoded).map_err(Failure::Unsettled)?;
+        sync_file(&file).map_err(Failure::Unsettled)?;
+        if fs::read(path).map_err(Failure::Unsettled)? != encoded {
+            return Err(PlaneError::OutcomeUnknown(
+                "commitment slot readback did not match publication".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn compute_digest(&self) -> [u8; 32] {
         let mut buf = Vec::with_capacity(DOMAIN_HOSTED_COMMIT.len() + 132);
         buf.extend_from_slice(DOMAIN_HOSTED_COMMIT);
@@ -1436,9 +1514,18 @@ pub struct HostedWitness {
     mmr_enabled: bool,
     mmr_frontier: Option<HostedMmrFrontier>,
     commit_slot_gen: u64,
+    // S + 2 repairs the other physical slot. Generation parity no longer
+    // identifies which copy subsequent publication must preserve.
+    commit_slot_index: usize,
     recovery_events: Vec<HostedRecoveryEvent>,
     recovered_torn_tail_bytes: u64,
     lost: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Copy)]
+enum WitnessAccess {
+    Inspect,
+    Append(Option<u64>),
 }
 
 impl HostedWitness {
@@ -1446,7 +1533,7 @@ impl HostedWitness {
     /// off an unfinished last line. If the disk refuses that, or anything else
     /// that makes the end certain, the log can be read and `append` refuses.
     pub fn open(jail: &ProfileJail, filename: &str) -> Result<Self, PlaneError> {
-        Self::open_internal(jail, filename, None)
+        Self::open_internal(jail, filename, WitnessAccess::Append(None))
     }
 
     /// Open a Hosted Witness log with `STA.01` G1 BLAKE3 MMR commitments enabled for new streams.
@@ -1462,14 +1549,18 @@ impl HostedWitness {
                 "witness stream_id must be in 1..=i64::MAX".into(),
             ));
         }
-        Self::open_internal(jail, filename, Some(stream_id))
+        Self::open_internal(jail, filename, WitnessAccess::Append(Some(stream_id)))
     }
 
     fn open_internal(
         jail: &ProfileJail,
         filename: &str,
-        requested_stream: Option<u64>,
+        access: WitnessAccess,
     ) -> Result<Self, PlaneError> {
+        let (writable, requested_stream) = match access {
+            WitnessAccess::Inspect => (false, None),
+            WitnessAccess::Append(stream) => (true, stream),
+        };
         let log_path = jail.resolve_rel(filename)?;
         let frontier_path =
             jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.frontier"))?;
@@ -1478,10 +1569,11 @@ impl HostedWitness {
         let recovery_path =
             jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.recovery"))?;
 
-        let has_frontier = frontier_path.exists();
-        let has_slot0 = slot0_path.exists();
-        let has_slot1 = slot1_path.exists();
-        let any_sidecar = has_frontier || has_slot0 || has_slot1;
+        let present = |path: &Path| path.try_exists().map_err(|e| PlaneError::Io(e.to_string()));
+        let has_frontier = present(&frontier_path)?;
+        let has_slot0 = present(&slot0_path)?;
+        let has_slot1 = present(&slot1_path)?;
+        let any_sidecar = has_frontier || has_slot0 || has_slot1 || present(&recovery_path)?;
 
         if !any_sidecar {
             // Damage is refused before anything is written.
@@ -1505,17 +1597,44 @@ impl HostedWitness {
                 records,
                 log_bytes: whole.len() as u64,
                 unsettled: Some("not settled yet".into()),
-                cut: (whole.len() < raw.len())
+                cut: (writable && whole.len() < raw.len())
                     .then(|| CutLine::copy(jail, filename, whole.len(), &raw[whole.len()..])),
                 stream_id: requested_stream.unwrap_or(DEFAULT_HOSTED_STREAM_ID),
                 mmr_enabled: new_stream.is_some(),
                 mmr_frontier: new_stream.map(HostedMmrFrontier::empty),
                 commit_slot_gen: 0,
+                commit_slot_index: 0,
                 recovery_events: Vec::new(),
                 recovered_torn_tail_bytes: 0,
                 lost: BTreeMap::new(),
             };
-            log.settle();
+            if !writable {
+                return Ok(log);
+            }
+            log.settle_lines();
+            if let Some(frontier) = &log.mmr_frontier {
+                log.require_settled()?;
+                // Both empty copies precede the first group. If the first
+                // append stops at either barrier, it is never a legacy log.
+                let genesis = HostedCommitSlot::new(frontier.stream_id, 0, 0, [0; 32], frontier);
+                let encoded = genesis.encode();
+                let line = format!("{}\n", frontier.to_json().to_canonical_string());
+                for (path, bytes) in [
+                    (&frontier_path, line.as_bytes()),
+                    (&slot0_path, encoded.as_slice()),
+                    (&slot1_path, encoded.as_slice()),
+                ] {
+                    let mut file = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(path)
+                        .map_err(Failure::Unsettled)?;
+                    write_line(&mut file, bytes).map_err(Failure::Unsettled)?;
+                    sync_file(&file).map_err(Failure::Unsettled)?;
+                }
+                durable::sync_dir_of(&slot1_path).map_err(Failure::Unsettled)?;
+            }
             return Ok(log);
         }
 
@@ -1533,7 +1652,7 @@ impl HostedWitness {
         }
 
         let frontier_raw = fs::read(&frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        let disk_frontier = HostedMmrFrontier::from_bytes(&frontier_raw)?;
+        let (disk_frontier, publication) = HostedMmrFrontier::from_bytes(&frontier_raw)?;
         if let Some(req_sid) = requested_stream
             && disk_frontier.stream_id != req_sid
         {
@@ -1552,49 +1671,62 @@ impl HostedWitness {
                 decoded_slots[idx] = Some(slot);
             }
         }
-        let damaged_indices: Vec<usize> = decoded_slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| if s.is_none() { Some(i) } else { None })
-            .collect();
-        if damaged_indices.len() == 2 {
+        // Prefer slot zero only for the two equal generation-zero copies.
+        let mut current_slot = usize::from(
+            decoded_slots[1].map(|s| s.slot_gen) > decoded_slots[0].map(|s| s.slot_gen),
+        );
+        let best = decoded_slots[current_slot].ok_or_else(|| {
+            PlaneError::ChainTampered("no intact MMR commitment slot available".into())
+        })?;
+        let peer = decoded_slots[1 - current_slot];
+        if let Some(previous) = peer
+            && !(best.slot_gen == 0 && previous == best)
+            && (!matches!(best.slot_gen.checked_sub(previous.slot_gen), Some(1 | 2))
+                || previous.leaf_count >= best.leaf_count)
+        {
             return Err(PlaneError::ChainTampered(
-                "all present MMR commitment slots are corrupt".into(),
-            ));
-        }
-        let best = decoded_slots
-            .iter()
-            .flatten()
-            .max_by_key(|s| s.slot_gen)
-            .copied()
-            .ok_or_else(|| {
-                PlaneError::ChainTampered("no intact MMR commitment slot available".into())
-            })?;
-        if best.stream_id != disk_frontier.stream_id {
-            return Err(PlaneError::ChainTampered(
-                "commit slot stream_id disagrees with MMR frontier".into(),
+                "conflicting MMR commitment slot lineage".into(),
             ));
         }
 
-        // Parse `.jsonl`, recovering ONLY a single torn trailing line strictly AFTER `best.leaf_count`.
-        // Any damage or truncation at or before `best.leaf_count` fails closed (`fos-gmu0o.5`).
-        let (records, log_bytes, torn_tail_bytes) =
-            Self::verify_and_recover_torn_tail(&log_path, best.leaf_count)?;
+        // Do not truncate any bytes until both slots and the boundary of the
+        // last submitted group are known. A malformed whole line is damage.
+        let raw = read_log(&log_path)?;
+        let whole = whole_lines(&raw);
+        let mut records = Self::verify_lines(whole)?;
+        let covered = disk_frontier.leaf_count;
+        if covered < best.leaf_count || covered > records.len() as u64 {
+            return Err(PlaneError::ChainTampered(
+                "MMR frontier outside the available committed history".into(),
+            ));
+        }
+        let pending = covered > best.leaf_count;
+        if peer.is_none() && !pending {
+            return Err(PlaneError::ChainTampered(
+                "damaged peer MMR commitment slot without eligible successor group".into(),
+            ));
+        }
+        let end = if covered == records.len() as u64 {
+            whole.len()
+        } else {
+            whole
+                .split_inclusive(|b| *b == b'\n')
+                .take(covered as usize)
+                .map(<[u8]>::len)
+                .sum()
+        };
+        if pending && end != raw.len() {
+            return Err(PlaneError::ChainTampered(
+                "additional data follows an unsettled MMR publication".into(),
+            ));
+        }
+        records.truncate(covered as usize);
+        let log_bytes = end as u64;
+        let torn_tail_bytes = (raw.len() - end) as u64;
         let (head_seq, head_hash) = match records.last() {
             Some(last) => (last.seq, last.record_hash.clone()),
             None => (0, GENESIS_HASH.to_string()),
         };
-
-        let mut recovery_events = Vec::new();
-        if torn_tail_bytes > 0 {
-            let ev = HostedRecoveryEvent {
-                kind: String::from("torn_tail_discarded"),
-                at_seq: head_seq,
-                detail: format!("discarded_bytes={torn_tail_bytes}"),
-            };
-            Self::append_recovery_event(&recovery_path, &ev)?;
-            recovery_events.push(ev);
-        }
 
         // Recompute count, frontier, and MMR root from scratch BEFORE trusting recovered sidecars.
         let mut rec_hashes = Vec::with_capacity(records.len());
@@ -1607,78 +1739,101 @@ impl HostedWitness {
                 "recovered MMR frontier disagrees with recomputed witness records".into(),
             ));
         }
-        if best.leaf_count > rec_hashes.len() as u64 {
-            return Err(PlaneError::ChainTampered(format!(
-                "witness log truncated below committed MMR slot: log={} slot={}",
-                rec_hashes.len(),
-                best.leaf_count
-            )));
+        for slot in decoded_slots.iter().flatten() {
+            slot.verify_prefix(disk_frontier.stream_id, &rec_hashes)?;
         }
-        let prefix_len = best.leaf_count as usize;
-        let expected_chain = if prefix_len == 0 {
-            [0u8; 32]
-        } else {
-            rec_hashes[prefix_len - 1]
-        };
-        let recomputed_prefix =
-            compute_hosted_mmr_frontier(best.stream_id, &rec_hashes[..prefix_len])?;
-        if best.chain_hash != expected_chain
-            || best.frontier_hash != recomputed_prefix.frontier_hash
-            || best.mmr_root != recomputed_prefix.mmr_root
-        {
-            return Err(PlaneError::ChainTampered(
-                "committed MMR slot disagrees with recomputed witness prefix".into(),
-            ));
-        }
-
-        // Plan §20.1 torn peer slot table:
-        // - If one peer slot is damaged AND a complete flushed group strictly follows the intact
-        //   slot (`records.len() > best.leaf_count` matching `disk_frontier`), repair the damaged
-        //   slot with generation `S + 2` and record the media fault.
-        // - If one peer slot is damaged with NO successor group above `best`, REFUSE fail-closed
-        //   (never silently fall back to the older slot).
-        let mut highest_gen = best.slot_gen;
-        if let [damaged_idx] = damaged_indices.as_slice() {
-            if rec_hashes.len() as u64 <= best.leaf_count {
-                return Err(PlaneError::ChainTampered(
-                    "damaged peer MMR commitment slot without eligible successor group".into(),
-                ));
-            }
-            let repaired_gen = best
-                .slot_gen
-                .checked_add(2)
-                .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?;
-            let last_hash = *rec_hashes
-                .last()
-                .ok_or_else(|| PlaneError::ChainTampered("empty successor group".into()))?;
-            let repaired_slot = HostedCommitSlot::new(
-                disk_frontier.stream_id,
-                repaired_gen,
-                rec_hashes.len() as u64,
+        let last_hash = rec_hashes.last().copied().unwrap_or_default();
+        if pending || publication.is_some() {
+            let prior = if pending {
+                best
+            } else {
+                peer.ok_or_else(|| PlaneError::ChainTampered("missing MMR predecessor".into()))?
+            };
+            let proposed = HostedCommitSlot::new(
+                prior.stream_id,
+                prior
+                    .slot_gen
+                    .checked_add(1)
+                    .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?,
+                head_seq,
                 last_hash,
                 &recomputed_full,
             );
-            let encoded = repaired_slot.encode();
+            if head_seq <= prior.committed_seq || publication != Some(prior.publication(&proposed))
             {
-                let mut sf = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(slot_paths[*damaged_idx])
-                    .map_err(|e| PlaneError::Io(e.to_string()))?;
-                sf.write_all(&encoded)
-                    .map_err(|e| PlaneError::Io(e.to_string()))?;
-                sf.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
+                return Err(PlaneError::ChainTampered(
+                    "no unique MMR publication linked to the preceding slot".into(),
+                ));
             }
+        }
+
+        let mut recovery_events = Vec::new();
+        let mut highest_gen = best.slot_gen;
+        let mut cut = None;
+        if pending {
+            if !writable {
+                return Err(PlaneError::OutcomeUnknown(
+                    "the Witness writer must settle a pending MMR publication".into(),
+                ));
+            }
+            // A submitted group must survive a second cut during recovery.
+            // Reflush it and its proof before replacing the other slot.
+            let (step, kind) = if peer.is_none() {
+                (2, "torn_slot_repaired")
+            } else {
+                (1, "commit_rolled_forward")
+            };
+            highest_gen = best
+                .slot_gen
+                .checked_add(step)
+                .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?;
+            for path in [&log_path, &frontier_path] {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .map_err(Failure::Unsettled)?;
+                sync_file(&file).map_err(Failure::Unsettled)?;
+            }
+            durable::sync_dir_of(&frontier_path).map_err(Failure::Unsettled)?;
+            current_slot = 1 - current_slot;
+            let recovered = HostedCommitSlot::new(
+                best.stream_id,
+                highest_gen,
+                head_seq,
+                last_hash,
+                &recomputed_full,
+            );
+            recovered.persist(slot_paths[current_slot])?;
             let ev = HostedRecoveryEvent {
-                kind: String::from("torn_slot_repaired"),
-                at_seq: rec_hashes.len() as u64,
-                detail: format!("slot={damaged_idx} repaired_gen={repaired_gen}"),
+                kind: kind.into(),
+                at_seq: head_seq,
+                detail: format!("slot={current_slot} repaired_gen={highest_gen}"),
             };
             Self::append_recovery_event(&recovery_path, &ev)?;
             recovery_events.push(ev);
-            highest_gen = repaired_gen;
+        } else if writable && torn_tail_bytes > 0 {
+            let evidence = CutLine::copy(jail, filename, end, &raw[end..]);
+            if !evidence.copied {
+                return Err(PlaneError::Io(
+                    "cannot preserve unfinished MMR group".into(),
+                ));
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&log_path)
+                .map_err(|e| PlaneError::Io(e.to_string()))?;
+            cut_back(&file, log_bytes).map_err(Failure::Unsettled)?;
+            let ev = HostedRecoveryEvent {
+                kind: String::from("torn_tail_discarded"),
+                at_seq: head_seq,
+                detail: format!(
+                    "discarded_bytes={torn_tail_bytes} digest={}",
+                    evidence.blake3
+                ),
+            };
+            Self::append_recovery_event(&recovery_path, &ev)?;
+            recovery_events.push(ev);
+            cut = Some(evidence);
         }
 
         Ok(Self {
@@ -1691,11 +1846,12 @@ impl HostedWitness {
             records,
             log_bytes,
             unsettled: None,
-            cut: None,
+            cut,
             stream_id: disk_frontier.stream_id,
             mmr_enabled: true,
             mmr_frontier: Some(recomputed_full),
             commit_slot_gen: highest_gen,
+            commit_slot_index: current_slot,
             recovery_events,
             recovered_torn_tail_bytes: torn_tail_bytes,
             lost: BTreeMap::new(),
@@ -1726,134 +1882,25 @@ impl HostedWitness {
         Ok(())
     }
 
-    fn verify_and_recover_torn_tail(
-        log_path: &Path,
-        committed_seq: u64,
-    ) -> Result<(Vec<WitnessRecord>, u64, u64), PlaneError> {
-        let raw = match fs::read(log_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0, 0)),
-            Err(e) => return Err(PlaneError::Io(e.to_string())),
-        };
-        if raw.is_empty() {
-            return Ok((Vec::new(), 0, 0));
-        }
-
-        let mut records = Vec::new();
-        let mut expected_seq = 1u64;
-        let mut expected_prev = GENESIS_HASH.to_string();
-        let mut offset = 0usize;
-        let mut valid_end = 0usize;
-        let mut line_no = 0usize;
-
-        while offset < raw.len() {
-            line_no += 1;
-            let nl_pos = raw[offset..].iter().position(|&b| b == b'\n');
-            let (line_bytes, next_offset, terminated) = match nl_pos {
-                Some(rel) => (&raw[offset..offset + rel], offset + rel + 1, true),
-                None => (&raw[offset..], raw.len(), false),
-            };
-            let is_last_segment = next_offset == raw.len();
-
-            if !terminated {
-                // Half-written trailing line with no terminating '\n'.
-                if (records.len() as u64) >= committed_seq {
-                    let discarded = (raw.len() - valid_end) as u64;
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .open(log_path)
-                        .map_err(|e| PlaneError::Io(e.to_string()))?;
-                    file.set_len(valid_end as u64)
-                        .map_err(|e| PlaneError::Io(e.to_string()))?;
-                    file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-                    return Ok((records, valid_end as u64, discarded));
-                }
-                return Err(PlaneError::ChainTampered(
-                    "unterminated trailing witness record at or before committed MMR slot".into(),
-                ));
-            }
-
-            let parsed_line: Result<WitnessRecord, PlaneError> = (|| {
-                let line = std::str::from_utf8(line_bytes).map_err(|_| {
-                    PlaneError::ChainTampered(format!("non-utf8 witness line {line_no}"))
-                })?;
-                if line.trim().is_empty() {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "blank line at witness line {line_no}"
-                    )));
-                }
-                if line.contains('\r') {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "non-canonical CR byte at witness line {line_no}"
-                    )));
-                }
-                let val = parse_json(line).map_err(|e| {
-                    PlaneError::ChainTampered(format!("corrupt json at line {line_no}: {e}"))
-                })?;
-                let rec = WitnessRecord::from_json(&val)?;
-                if line != rec.to_json().to_canonical_string() {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "non-canonical witness line {line_no}"
-                    )));
-                }
-                if rec.seq != expected_seq {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "sequence gap at line {line_no}: expected {expected_seq}, got {}",
-                        rec.seq
-                    )));
-                }
-                if rec.prev_hash != expected_prev {
-                    return Err(PlaneError::ChainTampered(format!(
-                        "broken prev_hash chain at seq {}: expected {expected_prev}, got {}",
-                        rec.seq, rec.prev_hash
-                    )));
-                }
-                Ok(rec)
-            })();
-
-            match parsed_line {
-                Ok(rec) => {
-                    expected_prev = rec.record_hash.clone();
-                    expected_seq = expected_seq
-                        .checked_add(1)
-                        .ok_or_else(|| PlaneError::ChainTampered("sequence overflow".into()))?;
-                    records.push(rec);
-                    valid_end = next_offset;
-                    offset = next_offset;
-                }
-                Err(err) => {
-                    if is_last_segment && (records.len() as u64) >= committed_seq {
-                        let discarded = (raw.len() - valid_end) as u64;
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .open(log_path)
-                            .map_err(|e| PlaneError::Io(e.to_string()))?;
-                        file.set_len(valid_end as u64)
-                            .map_err(|e| PlaneError::Io(e.to_string()))?;
-                        file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-                        return Ok((records, valid_end as u64, discarded));
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        Ok((records, valid_end as u64, 0))
-    }
-
-    /// The records of a log that stays as it is. An unfinished last line is
-    /// ignored, since nobody was told that it is recorded.
+    /// Read the verified cut without settling, repairing or trimming the log.
+    /// A complete line alone does not prove publication on an MMR stream.
     pub fn verify_and_read_all(
         jail: &ProfileJail,
         filename: &str,
     ) -> Result<Vec<WitnessRecord>, PlaneError> {
-        let log_path = jail.resolve_rel(filename)?;
-        Self::verify_lines(whole_lines(&read_log(&log_path)?))
+        Ok(Self::open_internal(jail, filename, WitnessAccess::Inspect)?.records)
     }
 
     /// Try again to make the end of the log certain. What this instance does
     /// not know goes away, so nobody else may have relied on it.
     pub(crate) fn settle(&mut self) {
+        // Reopening is the only way to judge a pending MMR publication.
+        if !self.mmr_enabled {
+            self.settle_lines();
+        }
+    }
+
+    fn settle_lines(&mut self) {
         if self.unsettled.is_none() {
             return;
         }
@@ -2241,7 +2288,8 @@ impl HostedWitness {
                 "append_batch_sync_with_mmr requires at least one record".into(),
             ));
         }
-        for (op_id, principal, _, _) in entries {
+        let mut owners = BTreeMap::new();
+        for (op_id, principal, kind, payload) in entries {
             if op_id.is_empty()
                 || principal.is_empty()
                 || op_id.contains('\0')
@@ -2251,7 +2299,20 @@ impl HostedWitness {
                     "op_id and principal must be non-empty and NUL-free".into(),
                 ));
             }
+            self.require_own_operation(op_id, principal, *kind, payload)?;
+            if is_operation(*kind) || is_request_done(*kind, payload) {
+                let owner = (principal, payload.get("method").and_then(JsonValue::as_str));
+                if owners
+                    .insert(op_id, owner)
+                    .is_some_and(|prior| prior != owner)
+                {
+                    return Err(PlaneError::OperationTaken(
+                        "conflicting operation owners in witness batch".into(),
+                    ));
+                }
+            }
         }
+        self.admit_lost()?;
         let Some(cur_frontier) = self.mmr_frontier.as_ref() else {
             return Err(PlaneError::ChainTampered(
                 "MMR frontier missing on MMR-enabled witness".into(),
@@ -2302,55 +2363,42 @@ impl HostedWitness {
             &next_frontier,
         );
 
-        // Barrier 1: persist record batch AND authenticated MMR frontier before commitment slot.
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&self.log_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            file.write_all(wire_bytes.as_bytes())
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            file.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-        }
-        let frontier_path = sidecar_path(&self.log_path, ".mmr.frontier");
-        let mut frontier_line = next_frontier.to_json().to_canonical_string();
+        let previous = HostedCommitSlot::new(
+            self.stream_id,
+            self.commit_slot_gen,
+            self.head_seq,
+            parse_blake3_hex(&self.head_hash)?,
+            cur_frontier,
+        );
+        let mut frontier_line = next_frontier
+            .persisted(Some(previous.publication(&slot)))
+            .to_canonical_string();
         frontier_line.push('\n');
-        // This also makes the name of a new log durable: both are in one directory.
-        durable::replace(&frontier_path, frontier_line.as_bytes(), Some(0o600))?;
+        let slot_idx = 1 - self.commit_slot_index;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&self.log_path)
+            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| PlaneError::Io(e.to_string()))?
+            .len();
+        let prior = fs::read(self.commit_slot_path(self.commit_slot_index))
+            .map_err(|e| PlaneError::Io(e.to_string()))?;
+        if len != self.log_bytes || prior != previous.encode() {
+            return Err(PlaneError::ChainTampered(
+                "stale MMR writer or damaged predecessor".into(),
+            ));
+        }
 
-        // Barrier 2: ensure both alternating slot files exist from the first commit onward
-        // (so removing either whole slot is always detected) and persist the new <= 512-byte slot.
-        let peer_slot_path = self.commit_slot_path((next_gen as usize + 1) % 2);
-        if next_gen == 1 && !peer_slot_path.exists() {
-            let empty_frontier = HostedMmrFrontier::empty(self.stream_id);
-            let genesis_slot =
-                HostedCommitSlot::new(self.stream_id, 0, 0, [0u8; 32], &empty_frontier);
-            durable::replace(&peer_slot_path, &genesis_slot.encode(), Some(0o600))?;
-        }
-        let slot_idx = (next_gen as usize) % 2;
-        let slot_path = self.commit_slot_path(slot_idx);
-        let slot_created = !slot_path.exists();
-        {
-            let encoded = slot.encode();
-            let mut sfile = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&slot_path)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            sfile
-                .write_all(&encoded)
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-            sfile
-                .sync_all()
-                .map_err(|e| PlaneError::Io(e.to_string()))?;
-        }
-        if slot_created {
-            durable::sync_dir_of(&slot_path).map_err(Failure::Unsettled)?;
-        }
+        // Once any write starts, a failure fences this writer. Even a failed
+        // frontier rename can leave whole lines on disk. Only reopen decides.
+        self.unsettled = Some("reopen to settle the MMR publication".into());
+        write_line(&mut file, wire_bytes.as_bytes()).map_err(Failure::Unsettled)?;
+        sync_file(&file).map_err(Failure::Unsettled)?;
+        durable::replace(&self.frontier_path(), frontier_line.as_bytes(), Some(0o600))
+            .map_err(|e| PlaneError::OutcomeUnknown(format!("MMR frontier publication: {e}")))?;
+        slot.persist(&self.commit_slot_path(slot_idx))?;
 
         self.head_seq = next_seq;
         self.head_hash = prev_hash;
@@ -2360,6 +2408,8 @@ impl HostedWitness {
         }
         self.mmr_frontier = Some(next_frontier);
         self.commit_slot_gen = next_gen;
+        self.commit_slot_index = slot_idx;
+        self.unsettled = None;
         Ok((new_records, slot))
     }
 
@@ -2636,6 +2686,65 @@ pub(crate) mod settle_tests {
         let note = JsonValue::obj(vec![("note", JsonValue::str_val("žluťoučký kůň"))]);
         log.append(op_id, "a", WitnessKind::SessionEvent, note)
             .map(|rec| rec.seq)
+    }
+
+    #[test]
+    fn fos_im684_mmr_failed_publication_fences_the_writer_until_reopen() {
+        use DiskStep::{Rename, Sync, SyncDir, Write};
+        let (_root, jail) = profile("mmr-steps");
+        // The first barrier submits the group at the frontier rename. A torn
+        // slot needs a repair, a missed slot write an ordinary roll-forward.
+        let cases = [
+            (Write, 0, 0, 0),
+            (Sync, 0, 0, 0),
+            (Write, 1, 0, 0),
+            (Sync, 1, 0, 0),
+            (Rename, 0, 0, 0),
+            (SyncDir, 0, 1, 1),
+            (Write, 2, 1, 2),
+            (Sync, 2, 1, 1),
+        ];
+        for base in [0, 1, 2] {
+            for (index, (step, passes, added, generations)) in cases.into_iter().enumerate() {
+                let name = format!("steps-{base}-{index}.log");
+                let open = || HostedWitness::open_with_mmr(&jail, &name, 77).unwrap();
+                let mut log = open();
+                for n in 1..=base {
+                    assert_eq!(add(&mut log, &format!("base-{n}")).unwrap(), n);
+                }
+                let accepted = log.records().to_vec();
+                fail_after(passes, &[step]);
+                assert!(matches!(
+                    add(&mut log, "interrupted"),
+                    Err(PlaneError::OutcomeUnknown(_))
+                ));
+                assert!(
+                    all_failed(),
+                    "{step:?} occurrence {passes} was never reached"
+                );
+                let bytes = fs::read(log.log_path()).unwrap();
+                log.settle();
+                assert!(matches!(
+                    add(&mut log, "too early"),
+                    Err(PlaneError::ChangesRefused(_))
+                ));
+                assert_eq!(fs::read(log.log_path()).unwrap(), bytes);
+                let mut recovered = open();
+                assert_eq!(recovered.head_seq(), base + added, "{step:?} {passes}");
+                assert_eq!(recovered.commit_slot_gen(), base + generations);
+                assert!(recovered.records().starts_with(&accepted));
+                if added == 1 {
+                    assert_eq!(recovered.records().last().unwrap().op_id, "interrupted");
+                } else {
+                    assert!(recovered.take_cut().unwrap().copied);
+                }
+                assert_eq!(add(&mut recovered, "next").unwrap(), base + added + 1);
+                let again = open();
+                assert_eq!(again.records(), recovered.records());
+                assert_eq!(again.mmr_root(), recovered.mmr_root());
+                assert!(again.recovery_events().is_empty());
+            }
+        }
     }
 
     /// Every step of creating a log, of an append, and of the repair after it
