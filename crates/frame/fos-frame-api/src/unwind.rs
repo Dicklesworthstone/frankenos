@@ -26,28 +26,51 @@ pub enum TransitionPhase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StackHandle {
-    pub slot: usize,
+pub struct InstanceKey {
+    pub id: u32,
     pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackHandle {
+    pool: u64,
+    slot: usize,
+    generation: u64,
+}
+
+impl StackHandle {
+    pub const fn slot(self) -> usize {
+        self.slot
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+/// A sibling can acknowledge its own use exactly once. A missing acknowledgment
+/// keeps the storage quarantined, even if its owner has already abandoned it.
+#[must_use = "release the pin after the sibling has stopped using this stack"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct StackPin(StackHandle);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActivationFrame {
-    pub instance_id: u32,
-    pub instance_gen: u64,
+    pub owner: InstanceKey,
     pub prev_core_depth: u32,
     pub core_continuation: u64,
-    pub saved_root: u32,
+    pub saved_root: u64,
     pub stack: StackHandle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbandonmentReport {
-    pub instance_id: u32,
+    pub owner: InstanceKey,
     pub abandoned_activations: usize,
-    pub retired_holds: usize,
+    /// Drain through the pool only after every sibling acknowledges the stop.
+    pub quarantined_holds: usize,
     pub core_continuation: u64,
-    pub saved_root: u32,
+    pub saved_root: u64,
     pub retired_stack: StackHandle,
 }
 
@@ -66,13 +89,22 @@ pub enum ComponentError {
     InsufficientStackMargin,
     MaxNestingExceeded,
     InstanceAlreadyFaulted,
+    StaleInstance,
+    InstanceTableFull,
+    InstanceStillActive,
+    StopPending,
     NoFreeComponentStack,
     InvalidStackHandle,
+    WrongStackOwner,
+    StackAlreadyAttached,
     RetiredStackCannotReturn,
     StackStillReferenced { ref_count: u32 },
+    StackNotRetired,
+    ScrubFailed,
     InvalidPhaseTransition,
     HoldTableFull,
-    DuplicateHoldRetirement,
+    DuplicateHold,
+    HoldsOutstanding,
     NoActiveComponent,
     GenerationExhausted,
     RefCountOverflow,
@@ -81,22 +113,26 @@ pub enum ComponentError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StackSlot {
     generation: u64,
-    in_use: bool,
+    owner: Option<InstanceKey>,
+    attached: bool,
     retired: bool,
-    scrubbed: bool,
-    instance_id: u32,
     ref_count: u32,
 }
 
 impl StackSlot {
     const EMPTY: Self = Self {
         generation: 0,
-        in_use: false,
+        owner: None,
+        attached: false,
         retired: false,
-        scrubbed: true,
-        instance_id: 0,
         ref_count: 0,
     };
+}
+
+#[derive(Clone, Copy)]
+struct InstanceSlot {
+    key: InstanceKey,
+    faulted: bool,
 }
 
 /// Bounded component stack pool enforcing `FOS-INV-48`:
@@ -104,138 +140,263 @@ impl StackSlot {
 /// - A stack with `ref_count > 0` can NEVER be reused (`StackStillReferenced`).
 /// - Reclaiming a retired stack after its final reference drops scrubs it and bumps generation.
 pub struct ComponentStackPool {
+    identity: u64,
     slots: [StackSlot; MAX_COMPONENT_STACKS],
+    // One high-water mark per admitted instance id. Never evict a fault
+    // tombstone to make room for an unrelated id.
+    instances: [Option<InstanceSlot>; MAX_COMPONENT_STACKS],
+    holds: CoreHoldLedger,
 }
 
 impl ComponentStackPool {
     pub const fn new() -> Self {
         Self {
+            identity: 0,
             slots: [StackSlot::EMPTY; MAX_COMPONENT_STACKS],
+            instances: [None; MAX_COMPONENT_STACKS],
+            holds: CoreHoldLedger::new(),
         }
     }
 
-    pub fn acquire(&mut self, instance_id: u32) -> Result<StackHandle, ComponentError> {
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.in_use && slot.ref_count == 0 {
-                let next_gen = slot
-                    .generation
-                    .checked_add(1)
-                    .ok_or(ComponentError::GenerationExhausted)?;
-                slot.generation = next_gen;
-                slot.in_use = true;
-                slot.retired = false;
-                slot.scrubbed = false;
-                slot.instance_id = instance_id;
-                slot.ref_count = 1;
-                return Ok(StackHandle {
-                    slot: idx,
-                    generation: slot.generation,
-                });
+    fn instance_index(&self, id: u32) -> Option<usize> {
+        self.instances
+            .iter()
+            .position(|row| row.is_some_and(|instance| instance.key.id == id))
+    }
+
+    pub fn is_faulted(&self, owner: InstanceKey) -> bool {
+        self.instances
+            .iter()
+            .flatten()
+            .any(|row| row.key == owner && row.faulted)
+    }
+
+    fn fence(&mut self, owner: InstanceKey) -> Result<(), ComponentError> {
+        let row = self
+            .instances
+            .iter_mut()
+            .flatten()
+            .find(|row| row.key == owner)
+            .ok_or(ComponentError::StaleInstance)?;
+        row.faulted = true;
+        // This never inspects a hold list. It is safe even before the current
+        // callback has finished publishing a partial acquisition.
+        for slot in &mut self.slots {
+            if slot.owner == Some(owner) {
+                slot.retired = true;
             }
-        }
-        Err(ComponentError::NoFreeComponentStack)
-    }
-
-    /// Add a sibling/rendezvous reference keeping the stack pinned against reuse.
-    pub fn add_ref(&mut self, handle: StackHandle) -> Result<u32, ComponentError> {
-        let slot = self
-            .slots
-            .get_mut(handle.slot)
-            .ok_or(ComponentError::InvalidStackHandle)?;
-        if !slot.in_use || slot.generation != handle.generation {
-            return Err(ComponentError::InvalidStackHandle);
-        }
-        let next_refs = slot
-            .ref_count
-            .checked_add(1)
-            .ok_or(ComponentError::RefCountOverflow)?;
-        slot.ref_count = next_refs;
-        Ok(slot.ref_count)
-    }
-
-    /// Verify a stack is still active (not retired) before resuming into it (`fos-3ujm`).
-    pub fn verify_resumable(&self, handle: StackHandle) -> Result<(), ComponentError> {
-        let slot = self
-            .slots
-            .get(handle.slot)
-            .ok_or(ComponentError::InvalidStackHandle)?;
-        if slot.generation != handle.generation {
-            return Err(ComponentError::RetiredStackCannotReturn);
-        }
-        if slot.retired || !slot.in_use {
-            return Err(ComponentError::RetiredStackCannotReturn);
         }
         Ok(())
     }
 
-    /// Mark a component stack retired immediately on abandonment (no future return allowed).
-    pub fn mark_retired(&mut self, handle: StackHandle) -> Result<u32, ComponentError> {
-        let slot = self
+    pub fn acquire(&mut self, owner: InstanceKey) -> Result<StackHandle, ComponentError> {
+        let index = self
             .slots
-            .get_mut(handle.slot)
-            .ok_or(ComponentError::InvalidStackHandle)?;
-        if !slot.in_use || slot.generation != handle.generation {
-            return Err(ComponentError::InvalidStackHandle);
-        }
-        slot.retired = true;
-        Ok(slot.ref_count)
+            .iter()
+            .position(|slot| slot.owner.is_none() && slot.generation != u64::MAX)
+            .ok_or(ComponentError::NoFreeComponentStack)?;
+        self.try_reuse_slot(index, owner)
     }
 
     /// Explicitly attempt to reuse a specific stack slot (fails closed while `ref_count > 0`).
     pub fn try_reuse_slot(
         &mut self,
         slot_idx: usize,
-        new_instance_id: u32,
+        owner: InstanceKey,
     ) -> Result<StackHandle, ComponentError> {
         let slot = self
             .slots
-            .get_mut(slot_idx)
+            .get(slot_idx)
             .ok_or(ComponentError::InvalidStackHandle)?;
         if slot.ref_count > 0 {
             return Err(ComponentError::StackStillReferenced {
                 ref_count: slot.ref_count,
             });
         }
-        if slot.in_use && !slot.retired {
-            return Err(ComponentError::StackStillReferenced { ref_count: 1 });
-        }
         let next_gen = slot
             .generation
             .checked_add(1)
             .ok_or(ComponentError::GenerationExhausted)?;
-        slot.generation = next_gen;
-        slot.in_use = true;
-        slot.retired = false;
-        slot.scrubbed = false;
-        slot.instance_id = new_instance_id;
-        slot.ref_count = 1;
+        if owner.generation == 0 {
+            return Err(ComponentError::StaleInstance);
+        }
+        let row = self
+            .instance_index(owner.id)
+            .or_else(|| self.instances.iter().position(Option::is_none))
+            .ok_or(ComponentError::InstanceTableFull)?;
+        if let Some(previous) = self.instances[row] {
+            if owner.generation < previous.key.generation {
+                return Err(ComponentError::StaleInstance);
+            }
+            if owner == previous.key && previous.faulted {
+                return Err(ComponentError::InstanceAlreadyFaulted);
+            }
+            if owner != previous.key && self.slots.iter().any(|s| s.owner == Some(previous.key)) {
+                return Err(ComponentError::InstanceStillActive);
+            }
+        }
+        // Allocate a namespace once per pool, outside the transition path. A
+        // pin from a different or destroyed pool cannot release a local pin.
+        if self.identity == 0 {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
+            self.identity = NEXT_POOL
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| ComponentError::GenerationExhausted)?;
+        }
+        self.instances[row] = Some(InstanceSlot {
+            key: owner,
+            faulted: false,
+        });
+        self.slots[slot_idx] = StackSlot {
+            generation: next_gen,
+            owner: Some(owner),
+            ref_count: 1,
+            ..StackSlot::EMPTY
+        };
         Ok(StackHandle {
+            pool: self.identity,
             slot: slot_idx,
-            generation: slot.generation,
+            generation: next_gen,
         })
     }
 
-    /// Release one reference; once `retired && ref_count == 0`, scrubs and returns slot to free.
-    pub fn release_ref(&mut self, handle: StackHandle) -> Result<bool, ComponentError> {
-        let slot = self
+    fn slot(&self, handle: StackHandle) -> Result<&StackSlot, ComponentError> {
+        self.slots
+            .get(handle.slot)
+            .filter(|slot| {
+                handle.pool == self.identity
+                    && slot.owner.is_some()
+                    && handle.generation == slot.generation
+            })
+            .ok_or(ComponentError::InvalidStackHandle)
+    }
+
+    pub fn verify_resumable(&self, handle: StackHandle) -> Result<(), ComponentError> {
+        if self.slot(handle).is_ok_and(|slot| !slot.retired) {
+            Ok(())
+        } else {
+            Err(ComponentError::RetiredStackCannotReturn)
+        }
+    }
+
+    fn attach(&mut self, owner: InstanceKey, handle: StackHandle) -> Result<(), ComponentError> {
+        self.verify_resumable(handle)?;
+        let slot = &mut self.slots[handle.slot];
+        if slot.owner != Some(owner) {
+            return Err(ComponentError::WrongStackOwner);
+        }
+        if slot.attached {
+            return Err(ComponentError::StackAlreadyAttached);
+        }
+        slot.attached = true;
+        Ok(())
+    }
+
+    pub fn add_ref(&mut self, handle: StackHandle) -> Result<StackPin, ComponentError> {
+        self.verify_resumable(handle)?;
+        let slot = &mut self.slots[handle.slot];
+        slot.ref_count = slot
+            .ref_count
+            .checked_add(1)
+            .ok_or(ComponentError::RefCountOverflow)?;
+        Ok(StackPin(handle))
+    }
+
+    /// Refuse a foreign pin without losing the right to acknowledge it in its own pool.
+    pub fn release_ref(&mut self, pin: StackPin) -> Result<(), StackPin> {
+        if !self.slot(pin.0).is_ok_and(|slot| slot.ref_count > 1) {
+            return Err(pin);
+        }
+        self.slots[pin.0.slot].ref_count -= 1;
+        Ok(())
+    }
+
+    pub fn mark_retired(&mut self, handle: StackHandle) -> Result<u32, ComponentError> {
+        let refs = self.slot(handle)?.ref_count;
+        self.slots[handle.slot].retired = true;
+        Ok(refs)
+    }
+
+    pub fn record_hold(&mut self, owner: InstanceKey, hold_id: u64) -> Result<(), ComponentError> {
+        if self.is_faulted(owner) {
+            return Err(ComponentError::InstanceAlreadyFaulted);
+        }
+        if !self
             .slots
-            .get_mut(handle.slot)
-            .ok_or(ComponentError::InvalidStackHandle)?;
-        if slot.generation != handle.generation || slot.ref_count == 0 {
-            return Err(ComponentError::InvalidStackHandle);
+            .iter()
+            .any(|s| s.owner == Some(owner) && !s.retired)
+        {
+            return Err(ComponentError::StaleInstance);
         }
-        slot.ref_count -= 1;
-        if slot.retired && slot.ref_count == 0 {
-            slot.in_use = false;
-            slot.scrubbed = true;
-            slot.instance_id = 0;
-            return Ok(true);
+        self.holds.record_hold(owner, hold_id)
+    }
+
+    pub fn live_holds(&self, owner: InstanceKey) -> usize {
+        self.holds.live_holds(owner)
+    }
+
+    fn check_rendezvous(&self, owner: InstanceKey) -> Result<(), ComponentError> {
+        if !self.instances.iter().flatten().any(|row| row.key == owner) {
+            return Err(ComponentError::StaleInstance);
         }
-        Ok(false)
+        for slot in self.slots.iter().filter(|s| s.owner == Some(owner)) {
+            if !slot.retired || slot.attached {
+                return Err(ComponentError::InstanceStillActive);
+            }
+            if slot.ref_count != 1 {
+                return Err(ComponentError::StackStillReferenced {
+                    ref_count: slot.ref_count,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// No callback can see the ledger until the final sibling has stopped.
+    /// The callback acknowledges exactly one completed release per identity.
+    pub fn drain_retired_holds(
+        &mut self,
+        owner: InstanceKey,
+        release: impl FnMut(u64),
+    ) -> Result<usize, ComponentError> {
+        self.check_rendezvous(owner)?;
+        Ok(self.holds.retire_instance_holds(owner, release))
+    }
+
+    /// The owner reference remains live until real backing storage is scrubbed.
+    /// A refused or failed scrub leaves the slot retired for a later attempt.
+    pub fn reclaim(
+        &mut self,
+        handle: StackHandle,
+        scrub: impl FnOnce(StackHandle) -> Result<(), ComponentError>,
+    ) -> Result<(), ComponentError> {
+        let slot = self.slot(handle)?;
+        if !slot.retired {
+            return Err(ComponentError::StackNotRetired);
+        }
+        if slot.attached || slot.ref_count != 1 {
+            return Err(ComponentError::StackStillReferenced {
+                ref_count: slot.ref_count,
+            });
+        }
+        let owner = slot.owner.ok_or(ComponentError::InvalidStackHandle)?;
+        if self.is_faulted(owner) {
+            self.check_rendezvous(owner)?;
+        }
+        if self.live_holds(owner) != 0 {
+            return Err(ComponentError::HoldsOutstanding);
+        }
+        scrub(handle)?;
+        self.slots[handle.slot] = StackSlot {
+            generation: handle.generation,
+            ..StackSlot::EMPTY
+        };
+        Ok(())
     }
 
     pub fn active_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.in_use).count()
+        self.slots.iter().filter(|s| s.owner.is_some()).count()
     }
 }
 
@@ -248,67 +409,56 @@ impl Default for ComponentStackPool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CoreHoldRecord {
     hold_id: u64,
-    instance_id: u32,
-    retired: bool,
+    owner: InstanceKey,
 }
 
 /// Core-owned hold ledger guaranteeing exactly-once allocation-free retirement (§7.9, `FOS-INV-48`).
-pub struct CoreHoldLedger {
+struct CoreHoldLedger {
     holds: [Option<CoreHoldRecord>; MAX_CORE_HOLDS],
-    pub total_retirements: usize,
 }
 
 impl CoreHoldLedger {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             holds: [None; MAX_CORE_HOLDS],
-            total_retirements: 0,
         }
     }
 
-    pub fn record_hold(&mut self, instance_id: u32, hold_id: u64) -> Result<(), ComponentError> {
-        for slot in &mut self.holds {
-            if slot.is_none() {
-                *slot = Some(CoreHoldRecord {
-                    hold_id,
-                    instance_id,
-                    retired: false,
-                });
-                return Ok(());
-            }
+    fn record_hold(&mut self, owner: InstanceKey, hold_id: u64) -> Result<(), ComponentError> {
+        let record = CoreHoldRecord { hold_id, owner };
+        if self.holds.contains(&Some(record)) {
+            return Err(ComponentError::DuplicateHold);
         }
-        Err(ComponentError::HoldTableFull)
+        let slot = self
+            .holds
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(ComponentError::HoldTableFull)?;
+        *slot = Some(record);
+        Ok(())
     }
 
-    /// Retire every active hold owned by `instance_id` at most once (zero heap allocation).
-    pub fn retire_instance_holds(&mut self, instance_id: u32) -> usize {
+    fn retire_instance_holds(&mut self, owner: InstanceKey, mut release: impl FnMut(u64)) -> usize {
         let mut retired_now = 0;
         for slot in &mut self.holds {
             if let Some(rec) = slot
-                && rec.instance_id == instance_id
-                && !rec.retired
+                && rec.owner == owner
             {
-                rec.retired = true;
-                retired_now += 1;
-                self.total_retirements += 1;
+                let id = rec.hold_id;
                 *slot = None;
+                release(id);
+                retired_now += 1;
             }
         }
         retired_now
     }
 
-    pub fn live_holds(&self, instance_id: u32) -> usize {
+    fn live_holds(&self, owner: InstanceKey) -> usize {
         self.holds
             .iter()
             .flatten()
-            .filter(|r| r.instance_id == instance_id && !r.retired)
+            .filter(|r| r.owner == owner)
             .count()
-    }
-}
-
-impl Default for CoreHoldLedger {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -317,7 +467,6 @@ pub struct ComponentPivot {
     phase: TransitionPhase,
     core_depth: u32,
     pending_stop: bool,
-    faulted_instance: Option<u32>,
     depth: usize,
     frames: [Option<ActivationFrame>; MAX_COMPONENT_DEPTH],
 }
@@ -328,7 +477,6 @@ impl ComponentPivot {
             phase: TransitionPhase::CoreIdle,
             core_depth: 0,
             pending_stop: false,
-            faulted_instance: None,
             depth: 0,
             frames: [None; MAX_COMPONENT_DEPTH],
         }
@@ -346,20 +494,35 @@ impl ComponentPivot {
         self.depth
     }
 
-    pub const fn is_faulted(&self, instance_id: u32) -> bool {
-        matches!(self.faulted_instance, Some(id) if id == instance_id)
+    fn top(&self) -> Result<ActivationFrame, ComponentError> {
+        self.frames[..self.depth]
+            .last()
+            .copied()
+            .flatten()
+            .ok_or(ComponentError::NoActiveComponent)
+    }
+
+    fn pop(&mut self, pool: &mut ComponentStackPool, frame: ActivationFrame) {
+        pool.slots[frame.stack.slot].attached = false;
+        self.depth -= 1;
+        self.frames[self.depth] = None;
+        self.core_depth = frame.prev_core_depth;
+        self.phase = if self.depth == 0 {
+            TransitionPhase::CoreIdle
+        } else {
+            TransitionPhase::InCoreCall
+        };
     }
 
     /// Begin pivoting from core into a confined component (§7.9 rules 2 & 4).
     #[allow(clippy::too_many_arguments)]
     pub fn begin_enter_component(
         &mut self,
-        pool: &ComponentStackPool,
-        instance_id: u32,
-        instance_gen: u64,
+        pool: &mut ComponentStackPool,
+        owner: InstanceKey,
         stack: StackHandle,
         core_continuation: u64,
-        saved_root: u32,
+        saved_root: u64,
         held_core_locks: u32,
         in_interrupt: bool,
         available_stack_bytes: usize,
@@ -376,30 +539,35 @@ impl ComponentPivot {
         if self.depth >= MAX_COMPONENT_DEPTH {
             return Err(ComponentError::MaxNestingExceeded);
         }
-        if self.is_faulted(instance_id) {
-            return Err(ComponentError::InstanceAlreadyFaulted);
-        }
-        pool.verify_resumable(stack)?;
         if !matches!(
             self.phase,
             TransitionPhase::CoreIdle | TransitionPhase::InCoreCall
         ) {
             return Err(ComponentError::InvalidPhaseTransition);
         }
+        if self.pending_stop {
+            return Err(ComponentError::StopPending);
+        }
+        if self.depth > 0 {
+            pool.verify_resumable(self.top()?.stack)?;
+        }
+        pool.attach(owner, stack)?;
         self.frames[self.depth] = Some(ActivationFrame {
-            instance_id,
-            instance_gen,
+            owner,
             prev_core_depth: self.core_depth,
             core_continuation,
             saved_root,
             stack,
         });
         self.depth += 1;
+        // The outer callback is suspended. Its protection must not mask a
+        // fault in the new ownership transition.
+        self.core_depth = 0;
         self.phase = TransitionPhase::EnteringComponent;
         Ok(())
     }
 
-    /// Complete the stack & root switch into the component (`core_depth` drops to 0).
+    /// Complete the stack and root switch after the activation was published.
     pub fn finish_enter_component(
         &mut self,
         pool: &ComponentStackPool,
@@ -407,12 +575,7 @@ impl ComponentPivot {
         if self.phase != TransitionPhase::EnteringComponent || self.depth == 0 {
             return Err(ComponentError::InvalidPhaseTransition);
         }
-        let frame = self.frames[self.depth - 1].ok_or(ComponentError::NoActiveComponent)?;
-        if self.is_faulted(frame.instance_id) {
-            return Err(ComponentError::InstanceAlreadyFaulted);
-        }
-        pool.verify_resumable(frame.stack)?;
-        self.core_depth = 0;
+        pool.verify_resumable(self.top()?.stack)?;
         self.phase = TransitionPhase::InComponent;
         Ok(())
     }
@@ -421,6 +584,7 @@ impl ComponentPivot {
     /// THEN pivot to bounded kernel stack and raise `core_depth` in [`Self::enter_core_body`].
     pub fn begin_pivot_to_core(
         &mut self,
+        pool: &ComponentStackPool,
         available_kernel_stack_bytes: usize,
     ) -> Result<(), ComponentError> {
         if self.phase != TransitionPhase::InComponent || self.depth == 0 {
@@ -429,16 +593,18 @@ impl ComponentPivot {
         if available_kernel_stack_bytes < MIN_STACK_MARGIN_BYTES {
             return Err(ComponentError::InsufficientStackMargin);
         }
+        pool.verify_resumable(self.top()?.stack)?;
         self.phase = TransitionPhase::PivotingToCore;
         Ok(())
     }
 
     /// Raise `core_depth` AFTER pivoting onto the bounded kernel stack (§7.9 rule 2).
-    pub fn enter_core_body(&mut self) -> Result<(), ComponentError> {
+    pub fn enter_core_body(&mut self, pool: &ComponentStackPool) -> Result<(), ComponentError> {
         if self.phase != TransitionPhase::PivotingToCore {
             return Err(ComponentError::InvalidPhaseTransition);
         }
-        self.core_depth = self.core_depth.saturating_add(1);
+        pool.verify_resumable(self.top()?.stack)?;
+        self.core_depth = 1;
         self.phase = TransitionPhase::InCoreCall;
         Ok(())
     }
@@ -448,20 +614,16 @@ impl ComponentPivot {
     pub fn finish_core_call(
         &mut self,
         pool: &mut ComponentStackPool,
-        holds: &mut CoreHoldLedger,
     ) -> Result<Option<AbandonmentReport>, ComponentError> {
         if self.phase != TransitionPhase::InCoreCall || self.depth == 0 {
             return Err(ComponentError::InvalidPhaseTransition);
         }
-        self.core_depth = self.core_depth.saturating_sub(1);
-        self.phase = TransitionPhase::ReturningToComponent;
-
-        let frame = self.frames[self.depth - 1].ok_or(ComponentError::NoActiveComponent)?;
-        if self.pending_stop || self.is_faulted(frame.instance_id) {
-            self.pending_stop = false;
-            let report = self.abandon_active(pool, holds)?;
-            return Ok(Some(report));
+        let frame = self.top()?;
+        if self.pending_stop || pool.slot(frame.stack)?.retired {
+            return self.abandon_active(pool).map(Some);
         }
+        self.core_depth = 0;
+        self.phase = TransitionPhase::ReturningToComponent;
         Ok(None)
     }
 
@@ -470,11 +632,7 @@ impl ComponentPivot {
         if self.phase != TransitionPhase::ReturningToComponent || self.depth == 0 {
             return Err(ComponentError::InvalidPhaseTransition);
         }
-        let frame = self.frames[self.depth - 1].ok_or(ComponentError::NoActiveComponent)?;
-        if self.is_faulted(frame.instance_id) {
-            return Err(ComponentError::RetiredStackCannotReturn);
-        }
-        pool.verify_resumable(frame.stack)?;
+        pool.verify_resumable(self.top()?.stack)?;
         self.phase = TransitionPhase::InComponent;
         Ok(())
     }
@@ -487,17 +645,9 @@ impl ComponentPivot {
         if self.phase != TransitionPhase::InComponent || self.depth == 0 {
             return Err(ComponentError::InvalidPhaseTransition);
         }
-        let frame = self.frames[self.depth - 1]
-            .take()
-            .ok_or(ComponentError::NoActiveComponent)?;
-        self.depth -= 1;
+        let frame = self.top()?;
         pool.verify_resumable(frame.stack)?;
-        self.core_depth = frame.prev_core_depth;
-        self.phase = if self.depth == 0 {
-            TransitionPhase::CoreIdle
-        } else {
-            TransitionPhase::InCoreCall
-        };
+        self.pop(pool, frame);
         Ok(frame)
     }
 
@@ -505,74 +655,52 @@ impl ComponentPivot {
     ///
     /// - If `core_depth > 0`, defers stop across the protected core transition so shared
     ///   core lists are never walked mid-mutation.
-    /// - If `core_depth == 0`, immediately faults the instance, retires its stack and every
-    ///   core-owned hold exactly once (allocation-free), and returns to `core_continuation`.
+    /// - If `core_depth == 0`, fence the instance and its stacks, quarantine the
+    ///   hold list until rendezvous and return to the protected continuation.
     pub fn inject_interrupt_or_fault(
         &mut self,
         pool: &mut ComponentStackPool,
-        holds: &mut CoreHoldLedger,
     ) -> Result<InterruptDisposition, ComponentError> {
-        if self.depth == 0 {
-            return Err(ComponentError::NoActiveComponent);
-        }
         if self.core_depth > 0 {
+            let frame = self.top()?;
+            pool.slot(frame.stack)?;
+            pool.fence(frame.owner)?;
             self.pending_stop = true;
             return Ok(InterruptDisposition::DeferredAcrossProtectedCoreCall);
         }
-        let report = self.abandon_active(pool, holds)?;
+        let report = self.abandon_active(pool)?;
         Ok(InterruptDisposition::AbandonedImmediately(report))
     }
 
     fn abandon_active(
         &mut self,
         pool: &mut ComponentStackPool,
-        holds: &mut CoreHoldLedger,
     ) -> Result<AbandonmentReport, ComponentError> {
-        if self.depth == 0 {
-            return Err(ComponentError::NoActiveComponent);
-        }
-        let top = self.frames[self.depth - 1].ok_or(ComponentError::NoActiveComponent)?;
-        let instance_id = top.instance_id;
-        self.faulted_instance = Some(instance_id);
-        let retired_holds = holds.retire_instance_holds(instance_id);
-
-        // Skip every retired activation belonging to this faulted instance.
+        let top = self.top()?;
+        pool.slot(top.stack)?;
+        let owner = top.owner;
+        // Admission and reclamation share this authority. Fence siblings,
+        // suspended A in A -> B -> A and even unattached stacks of this owner.
+        pool.fence(owner)?;
+        self.pending_stop = false;
+        // Only unwind consecutive activations. B still has its own protected
+        // callback to finish. The next return into A will see its retired stack.
         let mut abandoned_activations = 0;
-        let mut last_continuation = top.core_continuation;
-        let mut last_root = top.saved_root;
-        let mut last_stack = top.stack;
-        while self.depth > 0 {
-            let Some(frame) = self.frames[self.depth - 1] else {
-                break;
-            };
-            if frame.instance_id != instance_id {
-                break;
-            }
-            self.frames[self.depth - 1] = None;
-            self.depth -= 1;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "retiring abandoned component stack during fault unwind; pool state already bounded"
-            )]
-            let _ = pool.mark_retired(frame.stack);
+        let mut last = top;
+        while let Ok(frame) = self.top()
+            && frame.owner == owner
+        {
+            self.pop(pool, frame);
             abandoned_activations += 1;
-            last_continuation = frame.core_continuation;
-            last_root = frame.saved_root;
-            last_stack = frame.stack;
-            self.core_depth = frame.prev_core_depth;
+            last = frame;
         }
-        self.phase = if self.depth == 0 {
-            TransitionPhase::CoreIdle
-        } else {
-            TransitionPhase::InCoreCall
-        };
         Ok(AbandonmentReport {
-            instance_id,
+            owner,
             abandoned_activations,
-            retired_holds,
-            core_continuation: last_continuation,
-            saved_root: last_root,
-            retired_stack: last_stack,
+            quarantined_holds: pool.live_holds(owner),
+            core_continuation: last.core_continuation,
+            saved_root: last.saved_root,
+            retired_stack: last.stack,
         })
     }
 }
