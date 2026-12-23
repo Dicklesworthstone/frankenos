@@ -40,6 +40,22 @@ fn refine_e2e_harness_passes_controls() {
     assert_eq!(n13_derive.seeds, NUC13_DERIVE_SEEDS);
     assert!(n13_camp.total_steps >= NUC13_CAMPAIGN_SEEDS * 48);
     assert_eq!(n13_ctrl.controls_passed, 5);
+    #[cfg(not(miri))]
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        let fos_nucleus_region::cx::CxError::AttributionMismatch {
+            attributed_cost,
+            total_cost,
+            attributed_cpu,
+            total_cpu,
+        } = n13_ctrl.attribution_error
+        else {
+            panic!("missing attribution mismatch")
+        };
+        println!(
+            "row=g1-observation {run} cx-uncharged {} {} attribution-{attributed_cost}-{total_cost}-{attributed_cpu}-{total_cpu}",
+            n13_ctrl.controls_passed, n13_ctrl.attribution_control
+        );
+    }
 
     #[cfg(not(miri))]
     {

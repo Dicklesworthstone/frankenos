@@ -56,6 +56,8 @@ pub struct CampaignStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NegativeControlStats {
     pub controls_passed: usize,
+    pub attribution_control: usize,
+    pub attribution_error: CxError,
 }
 
 fn to_ref_kind(k: PrincipalKind) -> RefPrincipalKind {
@@ -1811,12 +1813,24 @@ pub fn run_nuc13_negative_controls() -> Result<NegativeControlStats, Nuc13Diverg
         passed += 1;
     }
 
-    // Control 3 (`FOS-INV-19`): seeded unattributed charge MUST fail attribution oracle!
-    {
+    // Control 3 (`FOS-INV-19`): the same manager has to accept the clean
+    // account before it rejects the first charge without an attribution.
+    let attribution_control = passed + 1;
+    let attribution_error = {
         let mut nm = CxManager::try_new(7);
+        nm.verify_attribution_completeness()
+            .map_err(|e| Nuc13Divergence {
+                case: CASE,
+                seed: 3,
+                step: 0,
+                op: "before-unattributed-charge".to_string(),
+                expected: "Ok".to_string(),
+                observed: format!("Err({e:?})"),
+            })?;
         nm.inject_unattributed_charge_for_test(5, 50);
+        let observed = nm.verify_attribution_completeness();
         if !matches!(
-            nm.verify_attribution_completeness(),
+            observed,
             Err(CxError::AttributionMismatch {
                 attributed_cost: 0,
                 total_cost: 5,
@@ -1830,11 +1844,12 @@ pub fn run_nuc13_negative_controls() -> Result<NegativeControlStats, Nuc13Diverg
                 step: 1,
                 op: "seed-unattributed-charge".to_string(),
                 expected: "Err(AttributionMismatch)".to_string(),
-                observed: format!("{:?}", nm.verify_attribution_completeness()),
+                observed: format!("{observed:?}"),
             });
         }
         passed += 1;
-    }
+        observed.unwrap_err()
+    };
 
     // Control 4 (`fos-2sxk`): leaked active guest (missing cx_exit) MUST fail zero-guest oracle!
     {
@@ -1925,6 +1940,8 @@ pub fn run_nuc13_negative_controls() -> Result<NegativeControlStats, Nuc13Diverg
 
     Ok(NegativeControlStats {
         controls_passed: passed,
+        attribution_control,
+        attribution_error,
     })
 }
 
