@@ -296,6 +296,20 @@ fn cut() -> std::io::Result<String> {
     ))
 }
 
+/// Make a tree of directories and remove it from the top (fos-wzf29). The
+/// standard library removes each name through the descriptor of the directory
+/// that holds it, and opens each directory below in the same way.
+fn tree() -> std::io::Result<String> {
+    let top = std::path::Path::new("/data/tree");
+    std::fs::create_dir_all(top.join("a/b"))?;
+    for name in ["leaf", "a/leaf", "a/b/leaf"] {
+        std::fs::write(top.join(name), name)?;
+    }
+    let read = std::fs::read_to_string(top.join("a/b/leaf"))?;
+    std::fs::remove_dir_all(top)?;
+    Ok(format!("read={read} gone={}", !top.try_exists()?))
+}
+
 fn child() -> std::io::Result<()> {
     let add: u8 = std::env::var("ADD")
         .ok()
@@ -346,6 +360,9 @@ fn main() -> ExitCode {
         }
         Some("cut") => {
             return ExitCode::from(u8::from(!part("cut", cut())));
+        }
+        Some("tree") => {
+            return ExitCode::from(u8::from(!part("tree", tree())));
         }
         _ => {}
     }

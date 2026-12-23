@@ -33,6 +33,9 @@ fos-frame-x86_64 = { path = "../fos-frame-x86_64" }
 fos-frame-aarch64 = { path = "../fos-frame-aarch64" }
 fos-frame-pci = { path = "../fos-frame-pci" }
 
+[dev-dependencies]
+fos-nucleus-region = { path = "../../nucleus/fos-nucleus-region", features = ["linux-calls"] }
+
 [lints.rust]
 unsafe_code = "deny"
 

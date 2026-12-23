@@ -3055,7 +3055,7 @@ class Landing(unittest.TestCase):
                  ("fixture-root", ("loader", "reason=raw_authority")),
                  ("impostor-root", ("loader", "reason=raw_authority")))
         linux = (("dev-linux", None), ("dev-linux-files", None), ("dev-linux-lost", None),
-                 ("dev-linux-cut", None),
+                 ("dev-linux-cut", None), ("dev-linux-tree", None),
                  ("dev-linux-code", ("ready", "reason=loaded_digest")),
                  ("dev-linux-short", ("ready", "reason=loaded_elf")),
                  ("dev-linux-recover", ("ready", "reason=ext4_needs_recovery")),
@@ -3110,7 +3110,7 @@ class Landing(unittest.TestCase):
             self.assertEqual(fixture[1], pinned)
             self.assertEqual(len({pinned, *(public for _, public in impostors)}), 3)
             for case in ("dev-root", "dev-root-init", "dev-served", "dev-served-bad", "dev-linux", "dev-linux-files",
-                         "dev-linux-lost", "dev-linux-cut",
+                         "dev-linux-lost", "dev-linux-cut", "dev-linux-tree",
                          "dev-linux-code", "dev-linux-short", "dev-linux-recover", "dev-linux-64bit"):
                 self.assertEqual(test_rel01_e2e.authority_signer(case, scratch),
                                  (test_rel01_e2e.DEV_ROOT_KEY, None))
@@ -3251,6 +3251,17 @@ class Landing(unittest.TestCase):
         struct.pack_into("<Q", disk, 1024 + 128 + 40, len(disk) // 512 - 1)
         self.assertIn("wrong files ['many/gone', 'many/moved', 'many/new', 'many/old'], new=None",
                       test_rel01_e2e.lost_divergence("power cut", bytes(disk), bytes(disk), 3, b"new"))
+        # fos-wzf29: that same disk is right for a program that takes away all it made. One where a file
+        # from before has other bytes or another name, or where a free block is in use, is not.
+        whole = bytes(disk)
+        self.assertIsNone(test_rel01_e2e.tree_divergence(whole, whole))
+        old = 64 * 512 + test_rel01_e2e.ext4_tree(lost)["many/old"].blocks[0] * 4096
+        many_at = 64 * 512 + test_rel01_e2e.ext4_tree(lost)["many"].blocks[0] * 4096
+        for at, says in ((old, r"wrong files \['many/old'\]"), (many_at + 24 + 8, r"wrong files .*'many/old'"),
+                         (64 * 512 + 2 * 4096 + 3, "bitmap in block 2")):
+            with self.subTest(at=at):
+                self.assertRegex(test_rel01_e2e.tree_divergence(
+                    whole, whole[:at] + bytes([whole[at] ^ 2]) + whole[at + 1:]), says)
         # fos-gmu0o.17: one rename, sector by sector. The guest's order leaves a good disk at every cut.
         # The old order loses the file, a link not counted could free it, and a new record with its start
         # first is no record yet.
@@ -3502,7 +3513,7 @@ class Landing(unittest.TestCase):
             for text, root in ((const + "None;\n", None), (some, key)):
                 source.write_text("// cold.rs\n" + text)
                 self.assertEqual(gate.frame.dev_root(tmp), root)
-                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 22)
+                self.assertEqual(len(gate.frame.rel_cases(tmp)), 9 if root is None else 23)
                 self.assertEqual(test_rel01_e2e.planned_cases(Path(tmp)),
                                  tuple(case for case, _ in gate.frame.rel_cases(tmp)))
             for text in (const + "None;\n" + const + "None;\n", some.replace("0x01", "0x1"),
@@ -3529,7 +3540,7 @@ class Landing(unittest.TestCase):
                     self.assertEqual(gate.rel_verdict(log_of(rows), 0, manifest, arch, efi_sha, builder, gate.PASS,
                                                       built), verdict)
                 # Without the dev cases, or with either one validated instead of executed, it fails.
-                for kept in (9, 11, 13, 14, 15, 16, 19, 21):
+                for kept in (9, 11, 13, 14, 15, 16, 19, 21, 22):
                     self.assertEqual(gate.rel_verdict(log_of(rows[:kept]), 0, manifest, arch, efi_sha, builder,
                                                       gate.PASS, program_sha), gate.FAIL)
                 for step, damaged in (
@@ -3560,24 +3571,28 @@ class Landing(unittest.TestCase):
                     # The program's other half: a nonzero exit, no exit, and a refusal.
                     (15, rows[14] | dict(proc_lines=[rows[14]["proc_lines"][0].replace("status=0", "status=1")])),
                     (15, rows[14] | dict(proc_lines=[])),
-                    (15, rows[14] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
+                    (15, rows[14] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
                     # The same on the disk that fails some writes.
                     (16, rows[15] | dict(proc_lines=[rows[15]["proc_lines"][0].replace("status=0", "status=1")])),
                     (16, rows[15] | dict(proc_lines=[])),
-                    (16, rows[15] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
+                    (16, rows[15] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
                     # And on the disk that logs them.
                     (17, rows[16] | dict(proc_lines=[rows[16]["proc_lines"][0].replace("status=0", "status=1")])),
                     (17, rows[16] | dict(proc_lines=[])),
-                    (17, rows[16] | dict(marker_lines=rows[17]["marker_lines"], proc_lines=[])),
-                    (18, rows[17] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
-                    (18, rows[17] | dict(marker_lines=rows[18]["marker_lines"])),
-                    (19, rows[18] | dict(slot_lines=[])),
+                    (17, rows[16] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
+                    # And when it removes a tree of directories.
+                    (18, rows[17] | dict(proc_lines=[rows[17]["proc_lines"][0].replace("status=0", "status=1")])),
+                    (18, rows[17] | dict(proc_lines=[])),
+                    (18, rows[17] | dict(marker_lines=rows[18]["marker_lines"], proc_lines=[])),
+                    (19, rows[18] | dict(proc_lines=[rows[13]["proc_lines"][0] + "-code"])),
+                    (19, rows[18] | dict(marker_lines=rows[19]["marker_lines"])),
+                    (20, rows[19] | dict(slot_lines=[])),
                     # A volume refused for another feature than it has, and one whose program ran.
-                    (20, rows[19] | dict(marker_lines=rows[20]["marker_lines"])),
-                    (21, rows[20] | dict(marker_lines=rows[19]["marker_lines"])),
-                    (21, rows[20] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
-                    (22, rows[21] | dict(proc_lines=[])),
-                    (22, rows[21] | dict(slot_lines=[rows[21]["slot_lines"][0].replace(
+                    (21, rows[20] | dict(marker_lines=rows[21]["marker_lines"])),
+                    (22, rows[21] | dict(marker_lines=rows[20]["marker_lines"])),
+                    (22, rows[21] | dict(marker_lines=rows[13]["marker_lines"], proc_lines=rows[13]["proc_lines"])),
+                    (23, rows[22] | dict(proc_lines=[])),
+                    (23, rows[22] | dict(slot_lines=[rows[22]["slot_lines"][0].replace(
                         "validate init=withheld", "execute init=pinned")])),
                 ):
                     bad = list(rows)

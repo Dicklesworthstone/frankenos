@@ -1,0 +1,921 @@
+//! The Linux calls on files, decided once for every embedding
+//! (`fos-gmu0o.3.7`, plan §14.2). Which files there are and how bytes reach them
+//! belongs to the embedding, which supplies [`Files`] for those that are open,
+//! and asks an [`Opening`] what to do with what it found at a path. What a call
+//! refuses, and in which order, is decided here and nowhere else.
+//!
+//! The order was asked of a running Linux. The questions and the answers are in
+//! `linux_calls.rs`.
+
+use super::calls::Program;
+use super::linux_abi::{
+    Syscall, aarch64,
+    common::{
+        errno::{
+            EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOMEM, ENOTDIR, EOPNOTSUPP,
+            ERANGE, ESPIPE,
+        },
+        open::{
+            O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DSYNC, O_EXCL, O_NOATIME, O_NOCTTY,
+            O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+        },
+        open_whole::O_SYNC,
+        seek::{SEEK_CUR, SEEK_END, SEEK_SET},
+    },
+    x86_64,
+};
+use crate::elf_loader::TargetIsa;
+use fos_frame_sync::AllocBudget;
+use fos_nucleus_collections::FallibleVec;
+
+/// The most parts that one call may name. A call with more is refused, by Linux
+/// too.
+pub const MAX_PARTS: usize = 1024;
+
+/// The longest path of a working directory, with its NUL.
+pub const MAX_DIRECTORY: usize = 256;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    /// It has a size, and each opening of it a place.
+    File,
+    /// Its place is where its next record starts.
+    Dir,
+    /// A device that is the same everywhere, such as `/dev/null`.
+    Device,
+    /// What comes and goes in order: a pipe, a socket or a terminal.
+    Stream,
+    /// A counter, a timer, or a set of files to wait for.
+    Counter,
+}
+
+/// An open file, as far as a call has to know it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Open {
+    pub kind: Kind,
+    /// Whether it can be read, or what a program that tries is told.
+    pub reads: Result<(), i64>,
+    pub writes: Result<(), i64>,
+}
+
+impl Open {
+    /// One whose opening allows only what is true here.
+    pub fn new(kind: Kind, reads: bool, writes: bool) -> Self {
+        let may = |allowed: bool| if allowed { Ok(()) } else { Err(-EBADF) };
+        Self {
+            kind,
+            reads: may(reads),
+            writes: may(writes),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Way {
+    /// From the file to the program.
+    Read,
+    Write,
+}
+
+/// A piece of the program's memory: where it starts, and its bytes.
+pub type Part = (u64, u64);
+
+/// The files of the process that made the call.
+pub trait Files: Program {
+    /// The open file that `fd` names, if a program can use it: one that was
+    /// opened with `O_PATH` is not open for any call here.
+    fn open(&self, fd: u32) -> Option<Open>;
+
+    /// Where the next read or write of a [`Kind::File`] or [`Kind::Dir`] starts,
+    /// and its size.
+    fn place(&self, fd: u32) -> (u64, u64);
+    fn set_place(&mut self, fd: u32, place: u64);
+
+    /// Move bytes between `parts` and the file, at `at` or else at its place,
+    /// which then moves on. The file can be read or written that way, and no
+    /// part leaves the lower half of the address space. The answer is the number
+    /// of bytes that moved, or a negative errno if none did.
+    fn transfer(
+        &mut self,
+        fd: u32,
+        way: Way,
+        at: Option<u64>,
+        parts: &[Part],
+    ) -> Result<i64, Self::Stop>;
+
+    /// Give a [`Kind::File`] that is open for writing another size.
+    fn resize(&mut self, fd: u32, size: u64) -> Result<i64, Self::Stop>;
+
+    /// Make what was written to a file or directory durable.
+    fn sync(&mut self, fd: u32) -> Result<i64, Self::Stop>;
+
+    /// Put the path of the working directory at the start of `into`, without a
+    /// NUL, and say how long it is.
+    fn directory(&self, into: &mut [u8; MAX_DIRECTORY]) -> usize;
+
+    /// Open both ends of a new pipe on the lowest free descriptors, the end to
+    /// read from first, or a negative errno.
+    fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64>;
+
+    /// Give up the descriptor `fd`, also one that was opened with `O_PATH`, and
+    /// with the last one its file. The answer is 0, or a negative errno if bytes
+    /// that were written to the file are lost: the descriptor is gone all the
+    /// same. `None` if `fd` names nothing.
+    fn close(&mut self, fd: u32) -> Option<i64>;
+
+    fn budget(&mut self) -> &mut AllocBudget;
+}
+
+/// What `call` returns to the program, or `None` if it is not of this group.
+/// A descriptor, a count of parts, a whence and the flags of a pipe are the low
+/// 32 bits of their arguments.
+pub fn answer<F: Files>(
+    files: &mut F,
+    call: Syscall,
+    args: [u64; 6],
+) -> Result<Option<i64>, F::Stop> {
+    let fd = args[0] as u32;
+    let value = match call {
+        Syscall::Read => one_part(files, fd, Way::Read, None, (args[1], args[2]))?,
+        Syscall::Write => one_part(files, fd, Way::Write, None, (args[1], args[2]))?,
+        Syscall::Pread64 => one_part(files, fd, Way::Read, Some(args[3]), (args[1], args[2]))?,
+        Syscall::Pwrite64 => one_part(files, fd, Way::Write, Some(args[3]), (args[1], args[2]))?,
+        Syscall::Readv => many_parts(files, fd, Way::Read, args[1], args[2] as u32)?,
+        Syscall::Writev => many_parts(files, fd, Way::Write, args[1], args[2] as u32)?,
+        Syscall::Lseek => lseek(files, fd, args[1] as i64, args[2] as u32),
+        Syscall::Ftruncate => ftruncate(files, fd, args[1] as i64)?,
+        Syscall::Fsync | Syscall::Fdatasync => match files.open(fd).map(|open| open.kind) {
+            None => -EBADF,
+            Some(Kind::File | Kind::Dir) => files.sync(fd)?,
+            Some(_) => -EINVAL,
+        },
+        Syscall::Getcwd => getcwd(files, args[0], args[1])?,
+        Syscall::Pipe => pipe(files, args[0], 0)?,
+        Syscall::Pipe2 => pipe(files, args[0], args[1])?,
+        Syscall::Close => files.close(fd).unwrap_or(-EBADF),
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+/// Do `one` for each part in turn. One that moves less than its part ends the
+/// call, and one that fails counts only if nothing has moved yet.
+pub fn part_by_part<S>(
+    parts: &[Part],
+    mut one: impl FnMut(Part) -> Result<i64, S>,
+) -> Result<i64, S> {
+    let mut total = 0i64;
+    for &part in parts {
+        let moved = one(part)?;
+        if moved < 0 {
+            return Ok(if total > 0 { total } else { moved });
+        }
+        total += moved;
+        if (moved as u64) < part.1 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// The open file, if it can be used that way.
+fn usable<F: Files>(files: &F, fd: u32, way: Way, positioned: bool) -> Result<Open, i64> {
+    let open = files.open(fd).ok_or(-EBADF)?;
+    // A stream refuses a place even if it could not be used that way either.
+    if positioned && matches!(open.kind, Kind::Stream | Kind::Counter) {
+        return Err(-ESPIPE);
+    }
+    match way {
+        Way::Read => open.reads?,
+        Way::Write => open.writes?,
+    }
+    Ok(open)
+}
+
+/// Whether `len` bytes from `start` end at a number that fits an `i64`. No program
+/// has memory above that, and no file has a place there.
+fn fits(start: u64, len: u64) -> bool {
+    start
+        .checked_add(len)
+        .is_some_and(|end| end <= i64::MAX as u64)
+}
+
+/// Whether the file has places for `len` bytes, however large it may get. Linux
+/// refuses the others before it looks at what the file is or at the memory.
+fn has_places<F: Files>(files: &F, fd: u32, open: &Open, at: Option<u64>, len: u64) -> bool {
+    let start = at.unwrap_or_else(|| match open.kind {
+        Kind::File | Kind::Dir => files.place(fd).0,
+        Kind::Stream | Kind::Counter | Kind::Device => 0,
+    });
+    fits(start, len)
+}
+
+fn one_part<F: Files>(
+    files: &mut F,
+    fd: u32,
+    way: Way,
+    at: Option<u64>,
+    part: Part,
+) -> Result<i64, F::Stop> {
+    // This comes before everything, also for a descriptor that is not open.
+    if at.is_some_and(|at| (at as i64) < 0) {
+        return Ok(-EINVAL);
+    }
+    let open = match usable(files, fd, way, at.is_some()) {
+        Ok(open) => open,
+        Err(errno) => return Ok(errno),
+    };
+    if !fits(part.0, part.1) {
+        return Ok(-EFAULT);
+    }
+    if !has_places(files, fd, &open, at, part.1) {
+        return Ok(-EINVAL);
+    }
+    if open.kind == Kind::Dir {
+        return Ok(-EISDIR);
+    }
+    files.transfer(fd, way, at, &[part])
+}
+
+/// The whole list is read and checked before any byte moves.
+#[inline(never)]
+fn many_parts<F: Files>(
+    files: &mut F,
+    fd: u32,
+    way: Way,
+    list_va: u64,
+    count: u32,
+) -> Result<i64, F::Stop> {
+    let open = match usable(files, fd, way, false) {
+        Ok(open) => open,
+        Err(errno) => return Ok(errno),
+    };
+    let count = count as usize;
+    if count > MAX_PARTS {
+        return Ok(-EINVAL);
+    }
+    let mut parts = FallibleVec::new();
+    let mut total = 0u64;
+    for first in (0..count).step_by(PARTS_AT_ONCE) {
+        let mut wire = [0u8; PART_BYTES * PARTS_AT_ONCE];
+        let wire = &mut wire[..PART_BYTES * (count - first).min(PARTS_AT_ONCE)];
+        let Some(va) = list_va.checked_add((first * PART_BYTES) as u64) else {
+            return Ok(-EFAULT);
+        };
+        if let Err(errno) = files.read(va, wire)? {
+            return Ok(errno);
+        }
+        for part in wire.as_chunks::<PART_BYTES>().0 {
+            let part = part_from(files.isa(), part);
+            if part.1 > i64::MAX as u64 {
+                return Ok(-EINVAL);
+            }
+            if !fits(part.0, part.1) {
+                return Ok(-EFAULT);
+            }
+            total = total.saturating_add(part.1);
+            if parts.try_push(part, files.budget()).is_err() {
+                return Ok(-ENOMEM);
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(0);
+    }
+    if !has_places(files, fd, &open, None, total) {
+        return Ok(-EINVAL);
+    }
+    if open.kind == Kind::Dir {
+        return Ok(-EISDIR);
+    }
+    files.transfer(fd, way, None, parts.as_slice())
+}
+
+const PARTS_AT_ONCE: usize = 16;
+const PART_BYTES: usize = x86_64::layout::iovec::STRIDE;
+const _: () = assert!(PART_BYTES == aarch64::layout::iovec::STRIDE);
+
+fn part_from(isa: TargetIsa, wire: &[u8]) -> Part {
+    let (base, len) = match isa {
+        TargetIsa::X86_64 => {
+            use x86_64::layout::iovec as at;
+            (at::IOV_BASE_OFFSET, at::IOV_LEN_OFFSET)
+        }
+        TargetIsa::Aarch64 => {
+            use aarch64::layout::iovec as at;
+            (at::IOV_BASE_OFFSET, at::IOV_LEN_OFFSET)
+        }
+    };
+    let word = |at: usize| {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&wire[at..at + 8]);
+        u64::from_le_bytes(word)
+    };
+    (word(base), word(len))
+}
+
+fn lseek<F: Files>(files: &mut F, fd: u32, offset: i64, whence: u32) -> i64 {
+    let Some(open) = files.open(fd) else {
+        return -EBADF;
+    };
+    let whence = u64::from(whence);
+    if ![SEEK_SET, SEEK_CUR, SEEK_END].contains(&whence) {
+        return -EINVAL;
+    }
+    match open.kind {
+        Kind::Stream => return -ESPIPE,
+        // They have no place to be at, and Linux says that of any.
+        Kind::Device | Kind::Counter => return 0,
+        Kind::File | Kind::Dir => {}
+    }
+    let (place, size) = files.place(fd);
+    let from = match whence {
+        SEEK_CUR => place,
+        SEEK_END => size,
+        _ => 0,
+    };
+    let next = i64::try_from(from)
+        .ok()
+        .and_then(|from| from.checked_add(offset));
+    let Some(next) = next.filter(|&next| next >= 0) else {
+        return -EINVAL;
+    };
+    files.set_place(fd, next as u64);
+    next
+}
+
+fn ftruncate<F: Files>(files: &mut F, fd: u32, size: i64) -> Result<i64, F::Stop> {
+    // This comes first here too.
+    let Ok(size) = u64::try_from(size) else {
+        return Ok(-EINVAL);
+    };
+    let Some(open) = files.open(fd) else {
+        return Ok(-EBADF);
+    };
+    if open.kind != Kind::File || open.writes.is_err() {
+        return Ok(-EINVAL);
+    }
+    files.resize(fd, size)
+}
+
+#[inline(never)]
+fn getcwd<F: Files>(files: &mut F, buf_va: u64, room: u64) -> Result<i64, F::Stop> {
+    let mut path = [0u8; MAX_DIRECTORY];
+    // Its NUL is what the array held before.
+    let len = files.directory(&mut path).min(MAX_DIRECTORY - 1) + 1;
+    if room < len as u64 {
+        return Ok(-ERANGE);
+    }
+    Ok(match files.write(buf_va, &path[..len])? {
+        Ok(()) => len as i64,
+        Err(errno) => errno,
+    })
+}
+
+fn pipe<F: Files>(files: &mut F, pair_va: u64, flags: u64) -> Result<i64, F::Stop> {
+    let flags = u64::from(flags as u32);
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return Ok(-EINVAL);
+    }
+    let ends = match files.open_pipe(flags) {
+        Ok(ends) => ends,
+        Err(errno) => return Ok(errno),
+    };
+    let (read_at, write_at) = match files.isa() {
+        TargetIsa::X86_64 => {
+            use x86_64::layout::pipefd_pair as at;
+            (at::READ_FD_OFFSET, at::WRITE_FD_OFFSET)
+        }
+        TargetIsa::Aarch64 => {
+            use aarch64::layout::pipefd_pair as at;
+            (at::READ_FD_OFFSET, at::WRITE_FD_OFFSET)
+        }
+    };
+    let mut wire = [0u8; PAIR_BYTES];
+    for (at, end) in [(read_at, ends[0]), (write_at, ends[1])] {
+        wire[at..at + 4].copy_from_slice(&end.to_le_bytes());
+    }
+    Ok(match files.write(pair_va, &wire)? {
+        Ok(()) => 0,
+        Err(errno) => {
+            // The program never heard of them.
+            for end in ends {
+                files.close(end);
+            }
+            errno
+        }
+    })
+}
+
+const PAIR_BYTES: usize = x86_64::layout::pipefd_pair::STRIDE;
+const _: () = assert!(PAIR_BYTES == aarch64::layout::pipefd_pair::STRIDE);
+
+/// The flags of `open` that have other bits on the other ISA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OpenBits {
+    directory: u64,
+    nofollow: u64,
+    largefile: u64,
+    /// More than one bit: `O_DIRECTORY` is in it.
+    tmpfile: u64,
+}
+
+impl OpenBits {
+    fn of(isa: TargetIsa) -> Self {
+        match isa {
+            TargetIsa::X86_64 => Self {
+                directory: x86_64::open::O_DIRECTORY,
+                nofollow: x86_64::open::O_NOFOLLOW,
+                largefile: x86_64::open::O_LARGEFILE,
+                tmpfile: x86_64::open_whole::O_TMPFILE,
+            },
+            TargetIsa::Aarch64 => Self {
+                directory: aarch64::open::O_DIRECTORY,
+                nofollow: aarch64::open::O_NOFOLLOW,
+                largefile: aarch64::open::O_LARGEFILE,
+                tmpfile: aarch64::open_whole::O_TMPFILE,
+            },
+        }
+    }
+}
+
+/// Why the flags of an `open` are refused. Linux looks at them before the path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BadFlags {
+    /// Linux refuses them too.
+    Refused(i64),
+    /// No embedding does what these `flags` ask for. The call fails as `open(2)`
+    /// says for a file system without it, and the caller records the gap (plan
+    /// §14.12).
+    Missing { errno: i64, flags: u64 },
+}
+
+/// What the path of an `open` names, once the links in it are followed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Found {
+    /// Nothing, in a directory that is there. Whether the program may add a file
+    /// to it, or what one that tries is told.
+    Nothing(Result<(), i64>),
+    /// A symbolic link that [`Opening::follows`] says to leave alone.
+    Link,
+    /// A directory, and whether it can be read.
+    Dir(Result<(), i64>),
+    /// Anything else, and whether it can be read and written. A file system that
+    /// cannot change says so with its own errno.
+    File {
+        reads: Result<(), i64>,
+        writes: Result<(), i64>,
+    },
+}
+
+/// What an embedding does for an `open` that succeeds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// Open what is there.
+    Open,
+    /// Open what is there. A file, but not a device, loses its bytes.
+    Empty,
+    /// Make a new file and open it.
+    Create,
+}
+
+/// What an `open` asks for: flags that this system can honour.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Opening {
+    flags: u64,
+    bits: OpenBits,
+    /// The path has a slash after its last name, so it names a directory.
+    slash: bool,
+}
+
+impl Opening {
+    /// Those of `flags`, which are the low 32 bits of the argument. Linux looks at
+    /// them before it reads the path.
+    pub fn new(isa: TargetIsa, flags: u64) -> Result<Self, BadFlags> {
+        let (flags, bits) = (u64::from(flags as u32), OpenBits::of(isa));
+        if flags & O_PATH != 0 {
+            // `open(2)`: it ignores all others.
+            let with = O_PATH | O_CLOEXEC | bits.directory | bits.nofollow;
+            return Ok(Self {
+                flags: flags & with,
+                bits,
+                slash: false,
+            });
+        }
+        // Nothing here has a time of last access or a controlling terminal, and
+        // every offset has 64 bits.
+        let honoured = O_ACCMODE
+            | O_CREAT
+            | O_EXCL
+            | O_NOCTTY
+            | O_TRUNC
+            | O_APPEND
+            | O_NONBLOCK
+            | O_SYNC
+            | O_NOATIME
+            | O_CLOEXEC
+            | bits.directory
+            | bits.nofollow
+            | bits.largefile;
+        let mut other = flags & !honoured;
+        if flags & O_SYNC & !O_DSYNC != 0 && flags & O_DSYNC == 0 {
+            other |= flags & O_SYNC;
+        }
+        if other != 0 {
+            let whole = flags & bits.tmpfile == bits.tmpfile;
+            let errno = if whole { -EOPNOTSUPP } else { -EINVAL };
+            let flags = other;
+            return Err(BadFlags::Missing { errno, flags });
+        }
+        // Linux does not make directories here, and refuses to be asked.
+        if flags & O_CREAT != 0 && flags & bits.directory != 0 {
+            return Err(BadFlags::Refused(-EINVAL));
+        }
+        let slash = false;
+        Ok(Self { flags, bits, slash })
+    }
+
+    /// The same for this path, as the program wrote it, or what a program with no
+    /// path is told.
+    pub fn at(self, path: &[u8]) -> Result<Self, i64> {
+        let slash = path.ends_with(b"/") && path.iter().any(|&byte| byte != b'/');
+        if path.is_empty() {
+            return Err(-ENOENT);
+        }
+        Ok(Self { slash, ..self })
+    }
+
+    fn has(&self, flag: u64) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// The flags that count.
+    pub fn flags(&self) -> u64 {
+        self.flags
+    }
+
+    /// Whether only a directory will do.
+    fn wants_dir(&self) -> bool {
+        self.has(self.bits.directory) || self.slash
+    }
+
+    /// Whether it opens a path and nothing at it (`O_PATH`).
+    pub fn path_only(&self) -> bool {
+        self.has(O_PATH)
+    }
+
+    /// Whether it may make a file.
+    pub fn creates(&self) -> bool {
+        self.has(O_CREAT)
+    }
+
+    /// Whether anything at the path is in its way.
+    fn is_exclusive(&self) -> bool {
+        self.has(O_CREAT) && self.has(O_EXCL)
+    }
+
+    /// Whether it follows a symbolic link that is the last name in the path.
+    pub fn follows(&self) -> bool {
+        self.slash || (!self.has(self.bits.nofollow) && !self.is_exclusive())
+    }
+
+    /// Whether the descriptor can read. `open(2)`: the fourth access mode gives
+    /// neither, but needs permission for both.
+    pub fn reads(&self) -> bool {
+        !self.path_only() && matches!(self.flags & O_ACCMODE, O_RDONLY | O_RDWR)
+    }
+
+    pub fn writes(&self) -> bool {
+        matches!(self.flags & O_ACCMODE, O_WRONLY | O_RDWR)
+    }
+
+    /// What `F_GETFL` reports, without `O_NONBLOCK`, which can change. Linux
+    /// always reports `O_LARGEFILE`, but for a path alone.
+    pub fn kept(&self) -> u64 {
+        let once = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_NONBLOCK | O_CLOEXEC;
+        let large = if self.path_only() {
+            0
+        } else {
+            self.bits.largefile
+        };
+        (self.flags | large) & !once
+    }
+
+    /// What to do with what is at the path, or what the program is told. The
+    /// directory that has the last name of the path, or would get it, is there.
+    pub fn step(&self, found: Found) -> Result<Step, i64> {
+        if self.creates() && self.slash {
+            // Linux makes no file under such a name, whatever has it.
+            return Err(-EISDIR);
+        }
+        if self.is_exclusive() && !matches!(found, Found::Nothing(_)) {
+            return Err(-EEXIST);
+        }
+        let is_dir = matches!(found, Found::Dir(_));
+        let access = self.flags & O_ACCMODE;
+        let empties = self.has(O_TRUNC);
+        let needs_write = access != O_RDONLY || empties;
+        let (reads, writes) = match found {
+            Found::Nothing(may_add) if self.creates() => return may_add.map(|()| Step::Create),
+            Found::Nothing(_) => return Err(-ENOENT),
+            _ if self.wants_dir() && !is_dir => return Err(-ENOTDIR),
+            _ if self.path_only() => return Ok(Step::Open),
+            Found::Link => return Err(-ELOOP),
+            Found::Dir(_) if needs_write || self.creates() => return Err(-EISDIR),
+            Found::Dir(reads) => (reads, Ok(())),
+            Found::File { reads, writes } => (reads, writes),
+        };
+        // First, as a file system that cannot change is what Linux names.
+        if needs_write {
+            writes?;
+        }
+        if access != O_WRONLY {
+            reads?;
+        }
+        Ok(if empties { Step::Empty } else { Step::Open })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! One program makes the calls on open files at their edges. The lab runs it
+    //! for both architectures, and a Linux host on its own kernel. The kinds of
+    //! file that the lab does not have are asked of the Linux host, and of the
+    //! boot kernel in its own tests.
+
+    use super::*;
+    use crate::graft_tier0::linux_calls::Calls;
+
+    #[test]
+    fn fos_gmu0o_3_7_the_lab_answers_on_files_as_linux_does() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            let calls = Calls::open_files(isa, "/calls", "/files");
+            let wrong = calls.wrong_in_the_lab(isa);
+            assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_answers_on_files_as_recorded() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use crate::graft_tier0::linux_calls::this_isa;
+
+            let dir = std::env::temp_dir();
+            let file = dir.join(std::format!("fos-linux-file-{}", std::process::id()));
+            let path = |path: &std::path::Path| path.to_str().map(alloc::string::String::from);
+            let (at, dir) = (path(&file).unwrap(), path(&dir).unwrap());
+            let calls = Calls::open_files(this_isa(), &at, &dir);
+            let wrong = calls.wrong_on_this_linux("file-calls");
+            assert_eq!(std::fs::read(&file).unwrap(), b"01789567\0\0\0\0\0\0");
+            std::fs::remove_file(&file).unwrap();
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_answers_on_other_files_as_recorded() {
+        #[cfg(target_os = "linux")]
+        {
+            let wrong = Calls::other_files().wrong_on_this_linux("other-files");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    /// It is refused by name, never dropped, and `F_GETFL` reports those that last.
+    #[test]
+    fn fos_gmu0o_3_7_a_flag_that_nothing_honours_is_a_gap() {
+        for (isa, direct) in [
+            (TargetIsa::X86_64, x86_64::open::O_DIRECT),
+            (TargetIsa::Aarch64, aarch64::open::O_DIRECT),
+        ] {
+            let bits = OpenBits::of(isa);
+            let half = O_SYNC & !O_DSYNC;
+            for (flags, errno, missing) in [
+                (O_RDWR | direct, -EINVAL, direct),
+                (O_CREAT | bits.directory | direct, -EINVAL, direct),
+                (
+                    O_RDWR | bits.tmpfile,
+                    -EOPNOTSUPP,
+                    bits.tmpfile & !bits.directory,
+                ),
+                (half, -EINVAL, half),
+            ] {
+                let flags_missing = BadFlags::Missing {
+                    errno,
+                    flags: missing,
+                };
+                assert_eq!(Opening::new(isa, flags), Err(flags_missing), "{flags:#o}");
+            }
+            let kept = |flags| Opening::new(isa, flags).map(|opening| opening.kept());
+            assert_eq!(kept(O_PATH | direct | O_TRUNC), Ok(O_PATH));
+            // The lab gives the handle these rights. No call can show them: a path alone is
+            // closed to every one that reads or writes.
+            let path = Opening::new(isa, O_PATH | O_RDWR).expect("a path alone");
+            assert!(!path.reads() && !path.writes());
+            let once = O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_NONBLOCK | O_CLOEXEC;
+            let lasts = O_WRONLY | O_APPEND | O_SYNC | O_NOATIME | bits.nofollow;
+            assert_eq!(kept(once | lasts), Ok(lasts | bits.largefile));
+        }
+    }
+
+    #[test]
+    fn fos_gmu0o_3_7_the_lab_opens_paths_as_linux_does() {
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for calls in [Calls::paths(isa, "/files"), Calls::links(isa, "/files")] {
+                let wrong = calls.wrong_in_the_lab(isa);
+                assert!(wrong.is_empty(), "{isa:?}: {wrong:#?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_opens_paths_as_recorded() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use crate::graft_tier0::linux_calls::this_isa;
+            use std::fs;
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let dir = std::env::temp_dir().join(std::format!("fos-paths-{}", std::process::id()));
+            let mode = |path: &std::path::Path, mode| {
+                fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+            };
+            fs::create_dir(&dir).unwrap();
+            // The program may have to run as another user than this test.
+            mode(&dir, 0o777);
+            let at = dir.to_str().unwrap();
+            let wrong = Calls::paths(this_isa(), at).wrong_on_this_linux("paths");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            assert_eq!(fs::read(dir.join("new")).unwrap(), b"");
+            let wrong = Calls::trees(this_isa(), at).wrong_on_this_linux("trees");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+
+            fs::write(dir.join("one"), b"1").unwrap();
+            mode(&dir.join("one"), 0o666);
+            let links = [("to-one", "one"), ("to-dir", "."), ("to-none", "none")];
+            for (link, target) in links {
+                symlink(target, dir.join(link)).unwrap();
+            }
+            let wrong = Calls::links(this_isa(), at).wrong_on_this_linux("links");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            assert_eq!(fs::read(dir.join("one")).unwrap(), b"0123");
+            for name in ["new", "one", "to-one", "to-dir", "to-none"] {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+            fs::remove_dir(&dir).unwrap();
+        }
+    }
+
+    /// Each set of the flags that decide an `open`, on each kind of target and
+    /// with each permission, is decided as this Linux does it: the same errno or
+    /// none, and the same files afterwards.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "asks a Linux kernel")]
+    fn fos_gmu0o_3_7_this_linux_decides_each_open_the_same() {
+        #[cfg(target_os = "linux")]
+        {
+            extern crate std;
+            use super::super::linux_abi::common::errno::{EACCES, EROFS};
+            use crate::graft_tier0::linux_calls::this_isa;
+            use std::fs::{self, OpenOptions};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+            use std::{format, vec::Vec};
+
+            let isa = this_isa();
+            let bits = OpenBits::of(isa);
+            let sets = [
+                O_CREAT,
+                O_EXCL,
+                O_TRUNC,
+                bits.directory,
+                bits.nofollow,
+                O_PATH,
+            ];
+            let dir = std::env::temp_dir().join(format!("fos-opens-{}", std::process::id()));
+            let mode = |name: &str, mode| {
+                fs::set_permissions(dir.join(name), PermissionsExt::from_mode(mode)).unwrap();
+            };
+            for name in ["", "dir", "closed"] {
+                fs::create_dir(dir.join(name)).unwrap();
+            }
+            fs::write(dir.join("closed/file"), b"abcdef").unwrap();
+            for name in ["file", "dir", "none"] {
+                symlink(name, dir.join(format!("to-{name}"))).unwrap();
+            }
+            mode("closed", 0o500);
+            // No mode stops a process with privilege.
+            let root = fs::metadata("/proc/self").unwrap().uid() == 0;
+            let may = |yes: bool| if yes || root { Ok(()) } else { Err(-EACCES) };
+
+            let mut targets = Vec::new();
+            for bits in [0, 0o400, 0o200, 0o600] {
+                targets.extend([("file", bits), ("dir", bits), ("file/", bits)]);
+            }
+            for name in ["none", "none/", "to-file", "to-dir", "to-none", "to-dir/"] {
+                targets.push((name, 0o600));
+            }
+            targets.extend([
+                ("closed/file", 0o600),
+                ("closed/none", 0),
+                ("closed/none/", 0),
+            ]);
+            let (mut asked, mut opened) = (0, 0);
+            for (name, bits) in targets {
+                for (access, chosen) in (0..3).flat_map(|a| (0..64).map(move |set| (a, set))) {
+                    fs::write(dir.join("file"), b"abcdef").unwrap();
+                    mode(
+                        "file",
+                        if name.starts_with("file") {
+                            bits
+                        } else {
+                            0o600
+                        },
+                    );
+                    mode("dir", if name == "dir" { bits | 0o100 } else { 0o700 });
+                    let set = sets.iter().enumerate();
+                    let set = set.filter(|(i, _)| chosen >> i & 1 != 0);
+                    let flags = set.fold(access, |all, (_, flag)| all | flag);
+
+                    let decided = Opening::new(isa, flags).map_err(|bad| match bad {
+                        BadFlags::Refused(errno) | BadFlags::Missing { errno, .. } => errno,
+                    });
+                    let decided = decided.and_then(|opening| opening.at(name.as_bytes()));
+                    let decided = decided.and_then(|opening| {
+                        let place = name.trim_end_matches('/');
+                        let (reads, writes) = (may(bits & 0o400 != 0), may(bits & 0o200 != 0));
+                        let named = place.strip_prefix("to-");
+                        opening.step(match named.unwrap_or(place) {
+                            _ if named.is_some() && !opening.follows() => Found::Link,
+                            "none" => Found::Nothing(Ok(())),
+                            "closed/none" => Found::Nothing(may(false)),
+                            "dir" => Found::Dir(reads),
+                            _ => Found::File { reads, writes },
+                        })
+                    });
+
+                    let mut options = OpenOptions::new();
+                    options.read(access != O_WRONLY).write(access != O_RDONLY);
+                    options.mode(0o600).custom_flags(flags as i32);
+                    let done = options.open(dir.join(name));
+                    let errno = |error: std::io::Error| -i64::from(error.raw_os_error().unwrap());
+                    let about = format!("{name} {bits:o} flags {flags:#o}: {decided:?}");
+                    assert_eq!(
+                        done.map(drop).map_err(errno).err(),
+                        decided.err(),
+                        "{about}"
+                    );
+                    mode("file", 0o600);
+                    let new = ["none", "closed/none"].map(|name| dir.join(name));
+                    for new in new.iter().filter(|new| new.exists()) {
+                        assert_eq!(decided, Ok(Step::Create), "{about}");
+                        assert_eq!(fs::read(new).unwrap(), b"");
+                        fs::remove_file(new).unwrap();
+                        opened += 1;
+                    }
+                    let place = dir.join(if name == "closed/file" { name } else { "file" });
+                    let emptied = fs::read(&place).unwrap().is_empty();
+                    assert_eq!(emptied, decided == Ok(Step::Empty), "{about}");
+                    fs::write(&place, b"abcdef").unwrap();
+                    opened += usize::from(emptied);
+                    asked += 1;
+                }
+            }
+            assert_eq!(asked, 21 * 3 * 64);
+            // Counted by hand from the flags: 51 emptied and 30 created without privilege, 99 and 54
+            // with it.
+            assert_eq!(opened, if root { 153 } else { 81 }, "files changed");
+            // A file system that cannot change says so before anything about modes.
+            let fixed = Found::File {
+                reads: Err(-EACCES),
+                writes: Err(-EROFS),
+            };
+            let opening = Opening::new(isa, O_RDWR).unwrap();
+            assert_eq!(opening.step(fixed), Err(-EROFS));
+
+            mode("closed", 0o700);
+            mode("dir", 0o700);
+            for name in ["file", "closed/file", "to-file", "to-dir", "to-none"] {
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+            for name in ["dir", "closed", ""] {
+                fs::remove_dir(dir.join(name)).unwrap();
+            }
+        }
+    }
+
+    /// Every answer, and every byte the calls leave in memory, can fail the check.
+    #[test]
+    fn fos_gmu0o_3_7_the_check_notices_each_wrong_answer_on_files() {
+        Calls::open_files(TargetIsa::X86_64, "/calls", "/files").assert_each_mistake_shows(0);
+        Calls::other_files().assert_each_mistake_shows(0);
+        Calls::paths(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::links(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+        Calls::trees(TargetIsa::X86_64, "/files").assert_each_mistake_shows(0);
+    }
+}

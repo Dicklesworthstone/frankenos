@@ -820,7 +820,8 @@ pub const fn loaded_call_resumes(id: u16) -> bool {
 /// (clean-room §32.7: man2/_exit.2, man2/exit_group.2, System V AMD64 & AAPCS64 Linux ABI).
 pub const fn linux_exit_status(isa: Isa, nr: u64, arg0: u64) -> Option<u64> {
     match (isa, nr) {
-        (Isa::X86_64, 60 | 231) | (Isa::Aarch64, 93 | 94) => Some(arg0),
+        // The parent is told only these bits of it.
+        (Isa::X86_64, 60 | 231) | (Isa::Aarch64, 93 | 94) => Some(arg0 & 0xFF),
         _ => None,
     }
 }

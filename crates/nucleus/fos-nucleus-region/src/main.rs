@@ -12533,8 +12533,8 @@ fn cmd_sto01(case_id: &str) -> Result<(), String> {
 fn cmd_gft03(case_id: &str) -> Result<(), String> {
     use fos_nucleus_region::graft_tier0::{
         ANON_PAGE_BYTES, ConsoleIoctlReply, ECHILD, EINTR, ENOSYS, ENOTTY, EPERM, GraftError,
-        GraftTier0Runtime, IOCTL_TCGETS, IOCTL_TIOCGWINSZ, POLLHUP, POLLIN, ProcessPersona,
-        SEALED_GATEWAY_ADDR,
+        GraftTier0Runtime, IOCTL_TCGETS, IOCTL_TIOCGWINSZ, POLLHUP, POLLIN, PagePerm,
+        ProcessPersona, SEALED_GATEWAY_ADDR, UserAddressSpace, process_calls::Outcome,
     };
     let mut alloc = AllocBudget::unlimited();
     match case_id {
@@ -12727,18 +12727,30 @@ fn cmd_gft03(case_id: &str) -> Result<(), String> {
                 .pipe_read(s2, r_fd, &mut buf)
                 .map_err(|e| format!("{e:?}"))?;
             let _ = rt.sys_exit(s2, 22).map_err(|e| format!("{e:?}"))?;
-            let w1 = rt
-                .sys_wait4(shell, s1 as i64)
+            let mut mem = UserAddressSpace::new();
+            let perm = PagePerm {
+                read: true,
+                write: true,
+                exec: false,
+            };
+            mem.map_page(PAGE_SIZE, perm, &mut alloc)
                 .map_err(|e| format!("{e:?}"))?;
-            let w2 = rt
-                .sys_wait4(shell, s2 as i64)
-                .map_err(|e| format!("{e:?}"))?;
-            let w3 = rt.sys_wait4(shell, -1);
+            let mut wait = |want: u64| {
+                let args = [want, PAGE_SIZE, 0, 0, 0, 0];
+                let waited = rt
+                    .sys_wait4(shell, args, &mut mem)
+                    .map_err(|e| format!("{e:?}"))?;
+                let mut status = [0; 4];
+                mem.read_bytes(PAGE_SIZE, &mut status)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok::<_, String>((waited, status))
+            };
+            let (w1, w2, w3) = (wait(s1)?, wait(s2)?, wait(u64::MAX)?);
             if !(n == 7
                 && &buf[..7] == b"PIPE_OK"
-                && w1 == (s1, 11)
-                && w2 == (s2, 22)
-                && w3 == Err(GraftError::Errno(ECHILD)))
+                && w1 == (Outcome::Return(s1 as i64), [0, 11, 0, 0])
+                && w2 == (Outcome::Return(s2 as i64), [0, 22, 0, 0])
+                && w3.0 == Outcome::Return(-ECHILD))
             {
                 return Err("fos-tak1 fork/exec/wait4 pipeline check failed".into());
             }

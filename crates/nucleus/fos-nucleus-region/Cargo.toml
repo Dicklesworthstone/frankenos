@@ -21,6 +21,9 @@ lab-seed-4096-charge = []
 # Test-only negative control (fos-b62dp): disables NetworkCapKind::sends_outside_machine
 # so fos_b62dp_template_allow_egress_enforcement_all_seven_templates proves it fails when the check is omitted.
 lab-seed-ignore-egress = []
+# Test-only (fos-gmu0o.3.7): the Linux calls and answers that the lab and the boot
+# kernel's host tests share. Never enable on a guest.
+linux-calls = []
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -3418,3 +3418,36 @@ fn fos_91zi_a_native_call_counts_only_at_its_own_stub() {
         assert_eq!(image.judge_calls(SITE, refused, stop).to_string(), want);
     }
 }
+
+/// `fos-gmu0o.3.7`: `exit(2)` tells the parent the low byte of its argument.
+/// The registers can hold any number, and only the two calls that end a
+/// program on that architecture have an exit code.
+#[test]
+fn fos_gmu0o_3_7_a_linux_exit_code_is_the_low_byte_of_its_argument() {
+    use fos_frame_api::trap::linux_exit_status;
+    for (isa, endings, of_the_other) in [
+        (Isa::X86_64, [60, 231], [93, 94]),
+        (Isa::Aarch64, [93, 94], [60, 231]),
+    ] {
+        for nr in endings {
+            for (argument, code) in [
+                (0, 0),
+                (7, 7),
+                (255, 255),
+                (256, 0),
+                (257, 1),
+                (0xFFFF_FF00, 0),
+                (u64::MAX, 255),
+            ] {
+                assert_eq!(
+                    linux_exit_status(isa, nr, argument),
+                    Some(code),
+                    "{argument}"
+                );
+            }
+        }
+        for nr in of_the_other {
+            assert_eq!(linux_exit_status(isa, nr, 0), None);
+        }
+    }
+}

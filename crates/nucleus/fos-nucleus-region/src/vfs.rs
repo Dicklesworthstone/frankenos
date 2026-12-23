@@ -89,6 +89,21 @@ pub struct PosixCred {
     pub gid: u32,
 }
 
+impl PosixCred {
+    /// Whether the mode of `node` gives this user all of `need`: 4 to read, 2 to
+    /// write, 1 to execute or search.
+    pub fn may(self, node: &VfsNode, need: u16) -> bool {
+        let shift = if self.uid == node.uid {
+            6
+        } else if self.gid == node.gid {
+            3
+        } else {
+            0
+        };
+        self.uid == 0 || (node.mode >> shift) & need == need
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixedName {
     pub len: u8,
@@ -409,6 +424,15 @@ impl VfsRuntime {
         Ok(root_key)
     }
 
+    /// Give the live node `key` another owner in its zone.
+    pub fn set_owner(&mut self, key: NodeKey, owner: PosixCred) -> Result<(), VfsError> {
+        self.node(key)?;
+        let at = self.node_pos(key)?;
+        let node = self.nodes.get_mut(at).ok_or(VfsError::InvalidNode)?;
+        (node.uid, node.gid) = (owner.uid, owner.gid);
+        Ok(())
+    }
+
     /// Open a handle / capability on a live `NodeKey` (creating a fresh OFD).
     #[allow(clippy::too_many_arguments)]
     pub fn open_node(
@@ -442,19 +466,8 @@ impl VfsRuntime {
                 || rights.contains(Rights::MAP_WRITE)
                 || rights.contains(Rights::DMA_WRITE);
             let need_x = rights.contains(Rights::EXECUTE);
-            let shift = if c.uid == n.uid {
-                6
-            } else if c.gid == n.gid {
-                3
-            } else {
-                0
-            };
-            let bits = (n.mode >> shift) & 0o7;
-            if c.uid != 0
-                && ((need_r && (bits & 0o4) == 0)
-                    || (need_w && (bits & 0o2) == 0)
-                    || (need_x && (bits & 0o1) == 0))
-            {
+            let need = u16::from(need_r) << 2 | u16::from(need_w) << 1 | u16::from(need_x);
+            if !c.may(&n, need) {
                 return Err(VfsError::PermissionDenied);
             }
         }
@@ -945,6 +958,17 @@ impl VfsRuntime {
     /// `dir_handle`! Any `/` prefix, `..` climbing above depth 0, or nested symlink escaping the
     /// capability subtree is REFUSED BEFORE consulting any outside node!
     pub fn resolve_beneath(&mut self, dir_handle: u64, path: &str) -> Result<NodeKey, VfsError> {
+        self.resolve_last_beneath(dir_handle, path, true)
+    }
+
+    /// As [`Self::resolve_beneath`]. Without `follow_last`, a symbolic link that is
+    /// the last part of `path` is the answer itself.
+    pub fn resolve_last_beneath(
+        &mut self,
+        dir_handle: u64,
+        path: &str,
+        follow_last: bool,
+    ) -> Result<NodeKey, VfsError> {
         let (h, root_node) = self.validate_live_handle(dir_handle)?;
         if root_node.kind != NodeKind::Directory {
             return Err(VfsError::NotDirectory);
@@ -956,21 +980,28 @@ impl VfsRuntime {
             return Err(VfsError::EscapeAboveCapability);
         }
         let mut hops = 0usize;
-        self.resolve_beneath_inner(h.node_key, h.node_key, 0, h.max_conf, path, &mut hops)
+        let start = (h.node_key, 0);
+        self.resolve_beneath_inner(
+            h.node_key,
+            start,
+            h.max_conf,
+            (path, follow_last),
+            &mut hops,
+        )
     }
 
     fn resolve_beneath_inner(
         &self,
         cap_root: NodeKey,
-        start_dir: NodeKey,
-        start_depth: usize,
+        (start_dir, start_depth): (NodeKey, usize),
         max_conf: u64,
-        rel_path: &str,
+        (rel_path, follow_last): (&str, bool),
         hops: &mut usize,
     ) -> Result<NodeKey, VfsError> {
         let mut cur = start_dir;
         let mut depth = start_depth;
-        for comp in rel_path.split('/') {
+        let mut parts = rel_path.split('/').peekable();
+        while let Some(comp) = parts.next() {
             if comp.is_empty() {
                 continue;
             }
@@ -1018,7 +1049,7 @@ impl VfsRuntime {
                 return Err(VfsError::LabelDenied);
             }
             match child.kind {
-                NodeKind::Symlink => {
+                NodeKind::Symlink if follow_last || parts.peek().is_some() => {
                     *hops += 1;
                     if *hops > MAX_SYMLINK_HOPS {
                         return Err(VfsError::SymlinkLoop);
@@ -1044,12 +1075,12 @@ impl VfsRuntime {
                         }
                     }
                     // Resolve symlink relative to its containing directory `cur` at `depth`!
-                    cur =
-                        self.resolve_beneath_inner(cap_root, cur, depth, max_conf, target_str, hops)?;
+                    let (start, target) = ((cur, depth), (target_str, true));
+                    cur = self.resolve_beneath_inner(cap_root, start, max_conf, target, hops)?;
                     // Recompute depth from `cap_root` (verify STILL inside cap_root subtree!).
                     depth = self.depth_under(cap_root, cur)?;
                 }
-                NodeKind::Directory | NodeKind::File => {
+                NodeKind::Directory | NodeKind::File | NodeKind::Symlink => {
                     cur = child_key;
                     depth += 1;
                 }
@@ -1096,7 +1127,9 @@ impl VfsRuntime {
         }
         let avail = n.size_bytes.saturating_sub(offset);
         let nread = dst.len().min(avail);
-        dst[..nread].copy_from_slice(&n.data[offset..offset + nread]);
+        // Past the end there is nothing to read, however far past it is.
+        let from = n.data.get(offset..).unwrap_or(&[]);
+        dst[..nread].copy_from_slice(&from[..nread]);
         Ok(nread)
     }
 

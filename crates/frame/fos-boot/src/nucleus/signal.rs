@@ -801,12 +801,12 @@ pub(super) fn linux_interrupt(
     let mut ret = if wrote > 0 { wrote as i64 } else { -EINTR };
     let left_va = match call {
         Some(LinuxSyscall::Nanosleep) => args[1],
-        Some(LinuxSyscall::ClockNanosleep) if args[1] == 0 => args[3],
+        Some(LinuxSyscall::ClockNanosleep) if args[1] & LINUX_TIMER_ABSTIME == 0 => args[3],
         _ => 0,
     };
     if left_va != 0 {
         let left = until.unwrap_or(proc.now).saturating_sub(proc.now);
-        if let Err(errno) = linux_write_user(enter, left_va, &linux_to_timespec(left))? {
+        if let Err(errno) = linux_write_user(enter, left_va, &calls::to_timespec(left))? {
             ret = errno;
         }
     }
@@ -1108,7 +1108,7 @@ impl Frame {
         );
         put(&mut bytes, start + SIGINFO_CODE, &info.code.to_le_bytes());
         if info.code != SI_KERNEL {
-            let (pid, uid) = (info.pid as u32, GUEST_ID as u32);
+            let (pid, uid) = (info.pid as u32, GUEST_ID);
             put(&mut bytes, start + SIGINFO_PID, &pid.to_le_bytes());
             put(&mut bytes, start + SIGINFO_UID, &uid.to_le_bytes());
             put(

@@ -153,12 +153,14 @@ DEV_ROOT_CASES = ("dev-root", "dev-root-init", *SERVED_CASES)
 # blocks of two files.
 # fos-gmu0o.17: `dev-linux-cut` runs its `cut` part. QEMU logs each write, and the harness looks at the disk
 # as a power cut after any of them would leave it.
+# fos-wzf29: `dev-linux-tree` runs its `tree` part, which makes directories in each other and removes them all.
 PROGRAM_PATH = "bin/hello"
 PROGRAM_ARGS = ("two words",)
 VOLUME_FEATURES = {"dev-linux-recover": (0x3C, 0x46, 0x2), "dev-linux-64bit": (0x3C, 0x2C2, 0x46B)}
 PROGRAM_REFUSALS = {"dev-linux-code": "loaded_digest", "dev-linux-short": "loaded_elf",
                     "dev-linux-recover": "ext4_needs_recovery", "dev-linux-64bit": "ext4_64bit"}
-PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", *PROGRAM_REFUSALS, "linux-withheld")
+PROGRAM_CASES = ("dev-linux", "dev-linux-files", "dev-linux-lost", "dev-linux-cut", "dev-linux-tree", *PROGRAM_REFUSALS,
+                 "linux-withheld")
 GRANTED_CASES = (*DEV_ROOT_CASES, *PROGRAM_CASES[:-1])
 # fos-9xdjs.3: with `files`, the program lists a directory of three blocks and removes some files on the way.
 # These are its names and which file each belongs to: 200 names for 100 files, and in the second block
@@ -262,6 +264,12 @@ CUT_STEPS = (((), {cut_name("made"): b"made"}, 1),
 CUT_AUDIT = tuple((kind, 1, int(gone == ("bin/dir",)), next(iter((*added, *gone))).encode("ascii")[:16])
                   for gone, added, kind in CUT_STEPS)
 CUT_OUTPUT = b"cut: names=22 kept=saved\n"
+# fos-wzf29: what the program makes in /data and takes away again, a directory after all that it holds.
+TREE_OUTPUT = b"tree: read=a/b/leaf gone=true\n"
+TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
+              (1, 1, 0, b"tree/leaf"), (1, 1, 0, b"tree/a/leaf"), (1, 1, 0, b"tree/a/b/leaf"),
+              (3, 1, 0, b"tree/a/b/leaf"), (3, 1, 1, b"tree/a/b"), (3, 1, 0, b"tree/a/leaf"),
+              (3, 1, 1, b"tree/a"), (3, 1, 0, b"tree/leaf"), (3, 1, 1, b"tree"))
 
 
 class ProgramRun(NamedTuple):
@@ -275,7 +283,8 @@ class ProgramRun(NamedTuple):
 PROGRAM_RUNS = {"dev-linux": ProgramRun(PROGRAM_ARGS, PROGRAM_OUTPUT, TCP_AUDIT),
                 "dev-linux-files": ProgramRun(("files",), FILES_OUTPUT, FILES_AUDIT),
                 "dev-linux-lost": ProgramRun(("lost",), LOST_OUTPUT, LOST_AUDIT),
-                "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT)}
+                "dev-linux-cut": ProgramRun(("cut",), CUT_OUTPUT, CUT_AUDIT),
+                "dev-linux-tree": ProgramRun(("tree",), TREE_OUTPUT, TREE_AUDIT)}
 
 
 def audited(before: bytes, records: tuple[tuple[int, int, int, bytes], ...] = TCP_AUDIT) -> bytes:
@@ -656,6 +665,18 @@ def lost_divergence(what: str, before: bytes, image: bytes, records: int, new: b
     expected[volume] = image[volume]
     problem = frame.image_divergence(bytes(expected), image, "program")
     return problem and f"{what}: {problem}"
+
+
+def tree_divergence(before: bytes, after: bytes) -> str | None:
+    """What is wrong with the volume that `dev-linux-tree` leaves: every file and directory from before
+    is there with all that it had, and nothing else is there or in use."""
+    volume = ext4_place(before)
+    try:
+        was, now = (ext4_tree(disk[volume]) for disk in (before, after))
+    except (ValueError, struct.error) as error:
+        return str(error)
+    wrong = sorted(name for name in was.keys() | now.keys() if was.get(name) != now.get(name))
+    return f"wrong files {wrong}" if wrong else None
 
 
 def cut_divergence(before: bytes, writes: list[tuple[int, bytes] | None], after: bytes,
@@ -1241,6 +1262,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         # Judge this one even if the program found something wrong itself: the cut says why.
         wrong, event["cut_costs"] = cut_divergence(before, logged.writes(), after)
         problem = wrong or problem
+    if case == "dev-linux-tree":
+        problem = problem or tree_divergence(before, after)
+    if case in ("dev-linux-cut", "dev-linux-tree"):
+        # Its own judge has read the volume. Everything around it must still be exact.
         volume = ext4_place(before)
         expected = expected[:volume.start] + after[volume] + expected[volume.stop:]
     if failing is not None:

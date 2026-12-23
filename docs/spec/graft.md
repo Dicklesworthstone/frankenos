@@ -194,6 +194,64 @@ including after debugger substitution. Only on allowance look up the number,
 decode, check the zone grant and dispatch. Linearize at the underlying
 capability operation. A denied filter action performs no lookup or gap write.
 
+The lab and the boot kernel decide five groups of calls with the same code
+(`fos-gmu0o.3.7`), and neither decides a call of these groups itself:
+
+- Time and identity: `graft_tier0::calls::answer`. Each embedding supplies its
+  memory, clock and way to wait through the `Caller` trait.
+- The end of a process (`exit` and `exit_group`): `graft_tier0::calls::exit_code`.
+  The parent is told the low eight bits of the argument.
+- Waiting for a child (`wait4`, `fos-v32sw`): `graft_tier0::process_calls::wait4`.
+  It decides which child is meant and in which order wrong arguments are found.
+  Each embedding supplies the caller's children through the `Parent` trait and
+  forgets the one it is told to. The boot kernel asks `process_calls::find` again
+  to learn whether a waiting parent can go on. Of several children that ended,
+  the one made first comes first. A child is gone once a `wait4` found it, even
+  if the address for its status is bad.
+- Calls on open files (`read`, `write`, `pread64`, `pwrite64`, `readv`,
+  `writev`, `lseek`, `ftruncate`, `fsync`, `fdatasync`, `getcwd`, `pipe`, `pipe2`
+  and `close`): `graft_tier0::file_calls::answer`. It decides what is refused and
+  in which order. Each embedding supplies its files through the `Files` trait and
+  moves the bytes.
+- Opening a path (`openat`, and the older `open` and `creat` where the boot kernel
+  has them): `graft_tier0::file_calls::Opening`. It decides which flags count,
+  whether the last name in the path may be a link, and what happens with what is
+  there: open it, empty it, make it, or refuse. Each embedding resolves the path,
+  says what it found and whether the program may read, write or add it, and then
+  does what it is told. A policy of the zone or of Landlock is asked after that.
+- A relative path starts at the working directory, or at the directory that the
+  call's descriptor has open. The boot kernel has one function for this,
+  `linux_start_of_path`, and every call that takes a path goes through it. The
+  open directory follows a rename. After its removal nothing is in it.
+
+`graft_tier0/linux_calls.rs` holds the calls at their edges with the answers of
+a running Linux. The lab, the boot kernel's host tests and the Linux host that
+runs the tests of these two modules are all held to those rows. The lab has no
+devices, counters, timers, `epoll` or sockets, and no calls that make, rename or
+remove a directory, so only the boot kernel and the Linux host answer the rows
+about those.
+
+These differences from Linux remain. The CPU-time, alarm and TAI clocks are
+refused with `EINVAL`, because the registry has no value for them; `SEEK_DATA`
+and `SEEK_HOLE` likewise. Where a program can reach only the first bytes of its
+buffer, Linux moves those and returns their number, and both embeddings return
+`EFAULT`. How large a file may get, and so where `EFBIG` starts and which offsets
+`lseek` accepts, depends on the filesystem on Linux too; the rows leave it out.
+An `openat` that creates through a link to nothing makes the target on Linux and
+answers `EEXIST` in the lab. The boot kernel does not follow a symbolic link on
+its volume and answers `EIO`; only the lab and the Linux host answer the rows
+about links. In the lab an open directory is a capability, so `..` does not leave
+it (`EPERM`); on Linux and in the boot kernel it does. On Linux `.` and `..` of an
+open directory that was removed can still be opened, and the boot kernel answers
+`ENOENT`. Nothing measures what a child used, so a `wait4` that finds an ended
+child and asks for its usage answers `ENOSYS`, and the child can still be waited
+for without that. Linux also takes the `wait4` options `__WNOTHREAD`, `__WALL` and
+`__WCLONE`; both embeddings refuse them with `EINVAL`, because the registry has no
+value for them. The lab runs one program at a time, so its programs make no
+children: a test makes them first, and a program that would have to wait for one
+stops with a fault. The lab has no handlers for the memory and socket groups, so
+there is nothing to share there yet.
+
 ## Invariants
 
 FOS-INV-10 requires the dependency-edge check and a separate authorization

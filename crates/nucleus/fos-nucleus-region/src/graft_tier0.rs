@@ -17,7 +17,7 @@ use crate::elf_loader::{
     TlsThreadRuntime, build_initial_stack, load_static_elf64, release_staged_elf,
 };
 use crate::gateway::Personality;
-use crate::vfs::{NodeKey, NodeKind, PosixCred, VFS_FILE_MAX_BYTES, VfsError, VfsRuntime};
+use crate::vfs::{NodeKey, NodeKind, PosixCred, VFS_FILE_MAX_BYTES, VfsError, VfsNode, VfsRuntime};
 use crate::zone::{
     ChildZoneSpec, NetworkCapKind, ZoneCapGrant, ZoneError, ZoneId, ZoneManager, ZoneRole,
 };
@@ -29,10 +29,19 @@ use fos_nucleus_object::Rights;
 /// number and flag Tier 0 consumes comes from here; none is written in this file.
 pub mod linux_abi;
 
+pub mod calls;
+pub mod file_calls;
+pub mod process_calls;
+
+#[cfg(any(test, feature = "linux-calls"))]
+pub mod linux_calls;
+
+/// In place of a directory: the working directory.
+pub use linux_abi::common::dirfd::AT_FDCWD;
 /// errno magnitudes; syscalls return `-errno`.
 pub use linux_abi::common::errno::{
-    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EINTR, EINVAL, EISDIR, ENOENT, ENOMEM, ENOSYS,
-    ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
+    EACCES, EAGAIN, EBADF, ECHILD, EEXIST, EFAULT, EFBIG, EINTR, EINVAL, EISDIR, ELOOP, ENOENT,
+    ENOMEM, ENOSYS, ENOTDIR, ENOTTY, EPERM, EPIPE, ERANGE, ESPIPE,
 };
 /// TTY ioctl requests.
 pub use linux_abi::common::ioctl::{TCGETS as IOCTL_TCGETS, TIOCGWINSZ as IOCTL_TIOCGWINSZ};
@@ -217,6 +226,98 @@ pub struct GraftProcess {
     pub active_signal_frame: Option<SignalFrame>,
 }
 
+/// A lab process for [`calls::answer`] and [`process_calls::wait4`], with its
+/// memory where the caller has it.
+struct LabCaller<'a> {
+    process: GraftProcess,
+    procs: &'a mut FallibleVec<GraftProcess>,
+    now_ms: &'a mut u64,
+    mem: Option<&'a mut UserAddressSpace>,
+}
+
+impl calls::Program for LabCaller<'_> {
+    type Stop = core::convert::Infallible;
+
+    fn isa(&self) -> TargetIsa {
+        self.process.isa
+    }
+
+    fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Self::Stop> {
+        let mem = self.mem.as_ref().ok_or(-EFAULT);
+        Ok(mem.and_then(|mem| mem.read_bytes(va, into).map_err(|_| -EFAULT)))
+    }
+
+    fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Self::Stop> {
+        let mem = self.mem.as_mut().ok_or(-EFAULT);
+        Ok(mem.and_then(|mem| mem.write_bytes(va, from).map_err(|_| -EFAULT)))
+    }
+}
+
+impl calls::Caller for LabCaller<'_> {
+    fn ids(&self) -> calls::Ids {
+        calls::Ids {
+            pid: self.process.pid,
+            ppid: self.process.ppid,
+            uid: self.process.uid,
+            gid: self.process.gid,
+        }
+    }
+
+    fn now(&mut self) -> Result<u64, Self::Stop> {
+        Ok(self.now_ms.saturating_mul(1_000_000))
+    }
+
+    fn until(&self) -> Option<u64> {
+        None
+    }
+
+    /// The lab runs a program to its end before anything else in its zone, so
+    /// nothing happens during a wait but that the time passes.
+    fn wait(&mut self, until: u64) -> i64 {
+        *self.now_ms = until.div_ceil(1_000_000).max(*self.now_ms);
+        0
+    }
+}
+
+impl process_calls::Parent for LabCaller<'_> {
+    /// Nothing in the lab changes its group, so all are in the group of the
+    /// process that was started from outside.
+    fn group(&self) -> u64 {
+        let mut leader = self.process;
+        while let Some(parent) = self
+            .procs
+            .as_slice()
+            .iter()
+            .find(|process| process.pid == leader.ppid)
+        {
+            leader = *parent;
+        }
+        leader.pid
+    }
+
+    fn children(&self) -> impl Iterator<Item = process_calls::Child> {
+        let group = process_calls::Parent::group(self);
+        let children = self.procs.as_slice().iter();
+        children
+            .filter(|child| child.ppid == self.process.pid && child.state != ProcState::Reaped)
+            .map(move |child| process_calls::Child {
+                pid: child.pid,
+                group,
+                ended: match child.state {
+                    ProcState::Zombie(code) => Some(process_calls::ended_with(code as u8)),
+                    _ => None,
+                },
+            })
+    }
+
+    fn forget(&mut self, pid: u64) {
+        let at = self.procs.as_slice().iter().position(|p| p.pid == pid);
+        if let Some(child) = at.and_then(|at| self.procs.get_mut(at)) {
+            child.state = ProcState::Reaped;
+        }
+    }
+}
+
 /// `GFT.03 G1` Tier 0 Linux Personality Runtime (`FOS-INV-10`, `FOS-INV-12`, `FOS-INV-14`, `FOS-INV-16`).
 pub struct GraftTier0Runtime {
     now_ms: u64,
@@ -341,57 +442,63 @@ impl GraftTier0Runtime {
             .ok_or(GraftError::InvalidOfd)
     }
 
-    /// `fos-kbxa`: Raw trap dispatcher — handles probed Tier 0 identity calls directly and returns
-    /// `-ENOSYS` + appends an `UnsupportedCallGapRecord` for ANY unfiltered call outside every tier!
+    /// The running process `pid`, as [`calls::answer`] sees it.
+    fn caller<'a>(
+        &'a mut self,
+        pid: u64,
+        mem: Option<&'a mut UserAddressSpace>,
+    ) -> Result<LabCaller<'a>, GraftError> {
+        let process = self.process(pid)?;
+        if process.state != ProcState::Running {
+            return Err(GraftError::InvalidProcess);
+        }
+        Ok(LabCaller {
+            process,
+            procs: &mut self.procs,
+            now_ms: &mut self.now_ms,
+            mem,
+        })
+    }
+
+    /// `fos-kbxa`: Answer a call that comes without arguments and without the
+    /// memory of its process. One that needs either is a recorded gap here, like
+    /// one outside every tier, and returns `-ENOSYS`.
     pub fn dispatch_raw_trap(
         &mut self,
         pid: u64,
         syscall_nr: u64,
         budget: &mut AllocBudget,
     ) -> Result<i64, GraftError> {
-        let p = self.process(pid)?;
-        if p.state != ProcState::Running {
-            return Err(GraftError::InvalidProcess);
-        }
-        match decode_probed_syscall(p.isa, syscall_nr) {
-            Some(Tier0Call::Getpid) => Ok(p.pid as i64),
-            Some(Tier0Call::Getppid) => Ok(p.ppid as i64),
-            Some(Tier0Call::Getuid | Tier0Call::Geteuid) => Ok(i64::from(p.uid)),
-            Some(Tier0Call::Getgid | Tier0Call::Getegid) => Ok(i64::from(p.gid)),
-            Some(
-                Tier0Call::Uname
-                | Tier0Call::Getcwd
-                | Tier0Call::MemfdCreate
-                | Tier0Call::Write
-                | Tier0Call::Pwrite64
-                | Tier0Call::Pread64
-                | Tier0Call::Lseek
-                | Tier0Call::Read
-                | Tier0Call::Ftruncate
-                | Tier0Call::Fsync
-                | Tier0Call::Fdatasync
-                | Tier0Call::Openat
-                | Tier0Call::Close
-                | Tier0Call::Pipe2
-                | Tier0Call::Writev
-                | Tier0Call::Readv,
-            ) => Ok(0),
-            // Process exit and non-Tier-0 calls stay recorded gaps here.
-            _ => {
-                self.gap_records
-                    .try_push(
-                        UnsupportedCallGapRecord {
-                            pid,
-                            isa: p.isa,
-                            syscall_nr,
-                            returned_errno: -ENOSYS,
-                        },
-                        budget,
-                    )
-                    .map_err(|_| GraftError::OutOfMemory)?;
-                Ok(-ENOSYS)
+        let mut caller = self.caller(pid, None)?;
+        let isa = caller.process.isa;
+        if let Some(call) = decode_probed_syscall(isa, syscall_nr) {
+            let Ok(shared) = calls::answer(&mut caller, call, [0; 6]);
+            if let Some(answer) = shared {
+                return Ok(answer);
             }
         }
+        self.record_gap(pid, isa, syscall_nr, -ENOSYS, budget)?;
+        Ok(-ENOSYS)
+    }
+
+    /// Record that a program asked for something that Linux does and this does
+    /// not, and what it was told (plan §14.12).
+    fn record_gap(
+        &mut self,
+        pid: u64,
+        isa: TargetIsa,
+        syscall_nr: u64,
+        returned_errno: i64,
+        budget: &mut AllocBudget,
+    ) -> Result<(), GraftError> {
+        let gap = UnsupportedCallGapRecord {
+            pid,
+            isa,
+            syscall_nr,
+            returned_errno,
+        };
+        let recorded = self.gap_records.try_push(gap, budget);
+        recorded.map_err(|_| GraftError::OutOfMemory)
     }
 
     /// Create a pipe (`pipe2`) returning `(read_fd, write_fd)` owned by `pid`!
@@ -776,27 +883,36 @@ impl GraftTier0Runtime {
         Ok(n)
     }
 
-    /// Read from a pipe read-end FD (`fos-6nzp`, `fos-tak1`). Returns `Ok(0)` on clean EOF!
-    pub fn pipe_read(&mut self, pid: u64, fd: i32, out: &mut [u8]) -> Result<usize, GraftError> {
+    /// The index of the pipe whose read end `fd` is.
+    fn pipe_to_read(&self, pid: u64, fd: i32) -> Result<usize, GraftError> {
         let slot = self.find_open_fd(pid, fd)?;
         let ofd = self.find_ofd(slot.ofd_id)?;
         let OfdKind::PipeRead { pipe_id } = ofd.kind else {
             return Err(GraftError::Errno(EINVAL));
         };
-        let ppos = self
-            .pipes
+        self.pipes
             .as_slice()
             .iter()
             .position(|p| p.pipe_id == pipe_id)
-            .ok_or(GraftError::InvalidOfd)?;
-        let p = self.pipes.as_slice()[ppos];
-        if p.len == 0 {
-            return if p.writers_open == 0 {
-                Ok(0)
-            } else {
-                Err(GraftError::Errno(EAGAIN))
-            };
+            .ok_or(GraftError::InvalidOfd)
+    }
+
+    /// How many bytes [`Self::pipe_read`] would find now, or 0 at the end.
+    fn pipe_ready(&self, pid: u64, fd: i32) -> Result<usize, GraftError> {
+        let pipe = self.pipes.as_slice()[self.pipe_to_read(pid, fd)?];
+        if pipe.len == 0 && pipe.writers_open > 0 {
+            return Err(GraftError::Errno(EAGAIN));
         }
+        Ok(pipe.len)
+    }
+
+    /// Read from a pipe read-end FD (`fos-6nzp`, `fos-tak1`). Returns `Ok(0)` on clean EOF!
+    pub fn pipe_read(&mut self, pid: u64, fd: i32, out: &mut [u8]) -> Result<usize, GraftError> {
+        if self.pipe_ready(pid, fd)? == 0 {
+            return Ok(0);
+        }
+        let ppos = self.pipe_to_read(pid, fd)?;
+        let p = self.pipes.as_slice()[ppos];
         let n = out.len().min(p.len);
         out[..n].copy_from_slice(&p.buf[..n]);
         if let Some(pm) = self.pipes.get_mut(ppos) {
@@ -1219,29 +1335,16 @@ impl GraftTier0Runtime {
         Ok(surviving_children)
     }
 
-    /// `fos-tak1`: `wait4` — reaps ONE zombie child of `parent_pid` (or specific `target_pid` if > 0)
-    /// EXACTLY ONCE; returns `Err(Errno(ECHILD))` if none remain!
+    /// `fos-tak1`: `wait4` by the running process `pid`, whose memory is `mem`
+    /// ([`process_calls::wait4`]).
     pub fn sys_wait4(
         &mut self,
-        parent_pid: u64,
-        target_pid: i64,
-    ) -> Result<(u64, i32), GraftError> {
-        let pos = self.procs.as_slice().iter().position(|c| {
-            c.ppid == parent_pid
-                && matches!(c.state, ProcState::Zombie(_))
-                && (target_pid <= 0 || c.pid == target_pid as u64)
-        });
-        let Some(cpos) = pos else {
-            return Err(GraftError::Errno(ECHILD));
-        };
-        let child = self.procs.as_slice()[cpos];
-        let ProcState::Zombie(code) = child.state else {
-            return Err(GraftError::Errno(ECHILD));
-        };
-        if let Some(cm) = self.procs.get_mut(cpos) {
-            cm.state = ProcState::Reaped;
-        }
-        Ok((child.pid, code))
+        pid: u64,
+        args: [u64; 6],
+        mem: &mut UserAddressSpace,
+    ) -> Result<process_calls::Outcome, GraftError> {
+        let Ok(outcome) = process_calls::wait4(&mut self.caller(pid, Some(mem))?, args);
+        Ok(outcome)
     }
 
     /// `fos-m9w0`: Interrupt a timed wait (`duration_ms`) at `elapsed_ms` with signal `signum`:
@@ -1428,6 +1531,7 @@ pub enum GraftExecFault {
     UnalignedInstructionFetch { pc: u64 },
     IllegalInstruction { pc: u64, opcode: u32 },
     StepBudgetExhausted { steps: u64 },
+    WaitsForChild,
     Elf(ElfError),
     Zone(ZoneError),
     Vfs(VfsError),
@@ -1733,6 +1837,8 @@ enum ZoneFdKind {
         offset: usize,
         can_read: bool,
         can_write: bool,
+        /// Opened with `O_PATH`: no call that takes an open file takes this one.
+        path_only: bool,
     },
     GraftPipeRead {
         graft_fd: i32,
@@ -1758,7 +1864,6 @@ struct ZoneProcIo<'a> {
     zone_id_u64: u64,
     zone_root_rights: Rights,
     zone_root_dir_handle: u64,
-    zone_root_key: NodeKey,
     uid: u32,
     gid: u32,
     stdin: &'a [u8],
@@ -1779,7 +1884,6 @@ impl<'a> ZoneProcIo<'a> {
         zone_id_u64: u64,
         zone_root_rights: Rights,
         zone_root_dir_handle: u64,
-        zone_root_key: NodeKey,
         next_inode_id: u64,
         stdin: &'a [u8],
         budget: &mut AllocBudget,
@@ -1806,7 +1910,6 @@ impl<'a> ZoneProcIo<'a> {
             zone_id_u64,
             zone_root_rights,
             zone_root_dir_handle,
-            zone_root_key,
             uid: 1000,
             gid: 1000,
             stdin,
@@ -1896,56 +1999,26 @@ impl<'a> ZoneProcIo<'a> {
         enum Action {
             Stdout,
             Stderr,
-            Vfs {
-                vfs_handle: u64,
-                offset: usize,
-                can_write: bool,
-            },
-            Pipe {
-                graft_fd: i32,
-            },
+            Vfs { vfs_handle: u64, offset: usize },
+            Pipe { graft_fd: i32 },
             Memfd,
-            Denied(i64),
         }
         let action = match &self.fds.as_slice()[slot_pos].kind {
-            ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => Action::Denied(-EBADF),
-            ZoneFdKind::Stdout => {
-                if pos_override.is_some() {
-                    Action::Denied(-ESPIPE)
-                } else {
-                    Action::Stdout
-                }
-            }
-            ZoneFdKind::Stderr => {
-                if pos_override.is_some() {
-                    Action::Denied(-ESPIPE)
-                } else {
-                    Action::Stderr
-                }
-            }
+            ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => return -EBADF,
+            ZoneFdKind::Stdout => Action::Stdout,
+            ZoneFdKind::Stderr => Action::Stderr,
             ZoneFdKind::VfsFile {
-                vfs_handle,
-                offset,
-                can_write,
-                ..
+                vfs_handle, offset, ..
             } => Action::Vfs {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
-                can_write: *can_write,
             },
-            ZoneFdKind::GraftPipeWrite { graft_fd } => {
-                if pos_override.is_some() {
-                    Action::Denied(-ESPIPE)
-                } else {
-                    Action::Pipe {
-                        graft_fd: *graft_fd,
-                    }
-                }
-            }
+            ZoneFdKind::GraftPipeWrite { graft_fd } => Action::Pipe {
+                graft_fd: *graft_fd,
+            },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
         };
         match action {
-            Action::Denied(err) => err,
             Action::Stdout => {
                 for &b in src {
                     if self.stdout.try_push(b, budget).is_err() {
@@ -1962,28 +2035,19 @@ impl<'a> ZoneProcIo<'a> {
                 }
                 src.len() as i64
             }
-            Action::Vfs {
-                vfs_handle,
-                offset,
-                can_write,
-            } => {
-                if !can_write {
-                    return -EBADF;
-                }
-                match vfs.write_file(vfs_handle, offset, src) {
-                    Ok(n) => {
-                        if pos_override.is_none()
-                            && let Some(slot) = self.fds.get_mut(slot_pos)
-                            && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
-                        {
-                            *off = off.saturating_add(n);
-                        }
-                        n as i64
+            Action::Vfs { vfs_handle, offset } => match vfs.write_file(vfs_handle, offset, src) {
+                Ok(n) => {
+                    if pos_override.is_none()
+                        && let Some(slot) = self.fds.get_mut(slot_pos)
+                        && let ZoneFdKind::VfsFile { offset: off, .. } = &mut slot.kind
+                    {
+                        *off = off.saturating_add(n);
                     }
-                    Err(VfsError::PermissionDenied) => -EACCES,
-                    Err(_) => -EINVAL,
+                    n as i64
                 }
-            }
+                Err(VfsError::PermissionDenied) => -EACCES,
+                Err(_) => -EINVAL,
+            },
             Action::Pipe { graft_fd } => match graft.pipe_write(pid, graft_fd, src) {
                 Ok(n) => n as i64,
                 Err(GraftError::Errno(e)) => -e,
@@ -1994,11 +2058,9 @@ impl<'a> ZoneProcIo<'a> {
                     && let ZoneFdKind::Memfd { data, offset } = &mut slot.kind
                 {
                     let start = pos_override.unwrap_or(*offset);
-                    let Some(end) = start.checked_add(src.len()) else {
-                        return -EINVAL;
-                    };
+                    let end = start.saturating_add(src.len());
                     if end > MEMFD_MAX_BYTES {
-                        return -ENOMEM;
+                        return -EFBIG;
                     }
                     while data.len() < end {
                         if data.try_push(0, budget).is_err() {
@@ -2034,54 +2096,28 @@ impl<'a> ZoneProcIo<'a> {
         };
         let pid = self.pid;
         enum Action {
-            Stdin {
-                offset: usize,
-            },
-            Vfs {
-                vfs_handle: u64,
-                offset: usize,
-                can_read: bool,
-            },
-            Pipe {
-                graft_fd: i32,
-            },
+            Stdin { offset: usize },
+            Vfs { vfs_handle: u64, offset: usize },
+            Pipe { graft_fd: i32 },
             Memfd,
-            Denied(i64),
         }
         let action = match &self.fds.as_slice()[slot_pos].kind {
             ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
-                Action::Denied(-EBADF)
+                return -EBADF;
             }
-            ZoneFdKind::Stdin { offset } => {
-                if pos_override.is_some() {
-                    Action::Denied(-ESPIPE)
-                } else {
-                    Action::Stdin { offset: *offset }
-                }
-            }
+            ZoneFdKind::Stdin { offset } => Action::Stdin { offset: *offset },
             ZoneFdKind::VfsFile {
-                vfs_handle,
-                offset,
-                can_read,
-                ..
+                vfs_handle, offset, ..
             } => Action::Vfs {
                 vfs_handle: *vfs_handle,
                 offset: pos_override.unwrap_or(*offset),
-                can_read: *can_read,
             },
-            ZoneFdKind::GraftPipeRead { graft_fd } => {
-                if pos_override.is_some() {
-                    Action::Denied(-ESPIPE)
-                } else {
-                    Action::Pipe {
-                        graft_fd: *graft_fd,
-                    }
-                }
-            }
+            ZoneFdKind::GraftPipeRead { graft_fd } => Action::Pipe {
+                graft_fd: *graft_fd,
+            },
             ZoneFdKind::Memfd { .. } => Action::Memfd,
         };
         match action {
-            Action::Denied(e) => e,
             Action::Stdin { offset } => {
                 let avail = self.stdin.len().saturating_sub(offset);
                 let n = dst.len().min(avail);
@@ -2093,14 +2129,7 @@ impl<'a> ZoneProcIo<'a> {
                 }
                 n as i64
             }
-            Action::Vfs {
-                vfs_handle,
-                offset,
-                can_read,
-            } => {
-                if !can_read {
-                    return -EBADF;
-                }
+            Action::Vfs { vfs_handle, offset } => {
                 let n = match vfs.read_file(vfs_handle, offset, dst) {
                     Ok(n) => n,
                     Err(VfsError::InvalidNode) => return -EINVAL,
@@ -2127,7 +2156,9 @@ impl<'a> ZoneProcIo<'a> {
                     let start = pos_override.unwrap_or(*offset);
                     let avail = data.len().saturating_sub(start);
                     let n = dst.len().min(avail);
-                    dst[..n].copy_from_slice(&data.as_slice()[start..start + n]);
+                    if let Some(from) = data.as_slice().get(start..start.saturating_add(n)) {
+                        dst[..n].copy_from_slice(from);
+                    }
                     if pos_override.is_none() {
                         *offset = start.saturating_add(n);
                     }
@@ -2137,6 +2168,80 @@ impl<'a> ZoneProcIo<'a> {
                 }
             }
         }
+    }
+
+    /// How many bytes [`Self::read_fd_bytes`] would find now, or the errno that
+    /// it would give.
+    fn ready(
+        &self,
+        fd: i32,
+        pos_override: Option<usize>,
+        vfs: &VfsRuntime,
+        graft: &GraftTier0Runtime,
+    ) -> Result<usize, i64> {
+        let slot_pos = self.find_open_fd_pos(fd).ok_or(-EBADF)?;
+        let (size, place) = match &self.fds.as_slice()[slot_pos].kind {
+            ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
+                return Err(-EBADF);
+            }
+            ZoneFdKind::GraftPipeRead { graft_fd } => {
+                return graft
+                    .pipe_ready(self.pid, *graft_fd)
+                    .map_err(|error| match error {
+                        GraftError::Errno(errno) => -errno,
+                        _ => -EINVAL,
+                    });
+            }
+            ZoneFdKind::Stdin { offset } => (self.stdin.len(), *offset),
+            ZoneFdKind::VfsFile {
+                node_key, offset, ..
+            } => (vfs.node(*node_key).map_or(0, |n| n.size_bytes), *offset),
+            ZoneFdKind::Memfd { data, offset } => (data.len(), *offset),
+        };
+        Ok(size.saturating_sub(pos_override.unwrap_or(place)))
+    }
+
+    /// Give `kind` the lowest free descriptor.
+    fn open_fd(&mut self, kind: ZoneFdKind, budget: &mut AllocBudget) -> Result<i32, i64> {
+        let fd = self.alloc_lowest_fd();
+        let slot = ZoneFdSlot {
+            fd,
+            open: true,
+            kind,
+        };
+        match self.fds.try_push(slot, budget) {
+            Ok(()) => Ok(fd),
+            Err(_) => Err(-ENOMEM),
+        }
+    }
+
+    fn close_fd(
+        &mut self,
+        fd: i32,
+        vfs: &mut VfsRuntime,
+        graft: &mut GraftTier0Runtime,
+    ) -> Option<i64> {
+        let at = self.find_open_fd_pos(fd)?;
+        let slot = self.fds.get_mut(at)?;
+        slot.open = false;
+        match slot.kind {
+            ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "close(2) retires the FD slot; VfsRuntime::close_handle only fails with InvalidHandle if already closed"
+                )]
+                let _ = vfs.close_handle(vfs_handle);
+            }
+            ZoneFdKind::GraftPipeRead { graft_fd } | ZoneFdKind::GraftPipeWrite { graft_fd } => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "close(2) retires the FD slot; Graft pipe close only fails if the peer handle was already retired"
+                )]
+                let _ = graft.sys_close(self.pid, graft_fd);
+            }
+            _ => {}
+        }
+        Some(0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2157,616 +2262,46 @@ impl<'a> ZoneProcIo<'a> {
                 .map_err(GraftExecFault::Graft)?;
             return Ok(res);
         };
+        if let Some(code) = calls::exit_code(call, args) {
+            self.exited = Some(i32::from(code));
+            return Ok(0);
+        }
+        let mut caller = graft
+            .caller(self.pid, Some(mem))
+            .map_err(GraftExecFault::Graft)?;
+        let Ok(shared) = calls::answer(&mut caller, call, args);
+        if let Some(answer) = shared {
+            return Ok(answer);
+        }
+        let mut files = LabFiles {
+            io: self,
+            mem,
+            vfs,
+            graft,
+            budget,
+        };
+        let Ok(shared) = file_calls::answer(&mut files, call, args);
+        if let Some(answer) = shared {
+            return Ok(answer);
+        }
 
         match call {
-            // Published Linux process-exit ABI (`_exit(2)`, `exit_group(2)`).
-            Tier0Call::Exit | Tier0Call::ExitGroup => {
-                self.exited = Some((args[0] & 0xFF) as i32);
-                Ok(0)
-            }
+            Tier0Call::Openat => Ok(files.openat(nr, args)),
 
-            Tier0Call::Getpid
-            | Tier0Call::Getppid
-            | Tier0Call::Getuid
-            | Tier0Call::Geteuid
-            | Tier0Call::Getgid
-            | Tier0Call::Getegid => graft
-                .dispatch_raw_trap(self.pid, nr, budget)
-                .map_err(GraftExecFault::Graft),
-
-            Tier0Call::Uname => {
-                // Probed `struct utsname` layout from generated `linux_abi` tables (`fos-zfp6a`).
-                const UTSNAME_CAP: usize = if linux_abi::x86_64::layout::utsname::STRIDE
-                    >= linux_abi::aarch64::layout::utsname::STRIDE
-                {
-                    linux_abi::x86_64::layout::utsname::STRIDE
-                } else {
-                    linux_abi::aarch64::layout::utsname::STRIDE
-                };
-                let uts_ptr = args[0];
-                let (stride, offsets) = match self.isa {
-                    TargetIsa::X86_64 => {
-                        use linux_abi::x86_64::layout::utsname as u;
-                        (
-                            u::STRIDE,
-                            [
-                                u::SYSNAME_OFFSET,
-                                u::NODENAME_OFFSET,
-                                u::RELEASE_OFFSET,
-                                u::VERSION_OFFSET,
-                                u::MACHINE_OFFSET,
-                                u::DOMAINNAME_OFFSET,
-                            ],
-                        )
-                    }
-                    TargetIsa::Aarch64 => {
-                        use linux_abi::aarch64::layout::utsname as u;
-                        (
-                            u::STRIDE,
-                            [
-                                u::SYSNAME_OFFSET,
-                                u::NODENAME_OFFSET,
-                                u::RELEASE_OFFSET,
-                                u::VERSION_OFFSET,
-                                u::MACHINE_OFFSET,
-                                u::DOMAINNAME_OFFSET,
-                            ],
-                        )
-                    }
-                };
-                let field_width = offsets[1] - offsets[0];
-                let max_payload = field_width - 1;
-                let mut buf = [0u8; UTSNAME_CAP];
-                let machine: &[u8] = match self.isa {
-                    TargetIsa::X86_64 => b"x86_64",
-                    TargetIsa::Aarch64 => b"aarch64",
-                };
-                let fields: [&[u8]; 6] = [
-                    b"Linux",
-                    b"frankenos-zone",
-                    b"6.12.0-frankenos-graft",
-                    b"#1 FrankenOS Graft",
-                    machine,
-                    b"(none)",
-                ];
-                for (&start, field) in offsets.iter().zip(fields.iter()) {
-                    let n = field.len().min(max_payload);
-                    buf[start..start + n].copy_from_slice(&field[..n]);
-                }
-                if mem.write_bytes(uts_ptr, &buf[..stride]).is_err() {
-                    return Ok(-EFAULT);
-                }
-                Ok(0)
-            }
-
-            Tier0Call::Getcwd => {
-                let (buf_ptr, size) = (args[0], args[1] as usize);
-                let cwd = b"/\0";
-                if size < cwd.len() {
-                    return Ok(-ERANGE);
-                }
-                if mem.write_bytes(buf_ptr, cwd).is_err() {
-                    return Ok(-EFAULT);
-                }
-                Ok(cwd.len() as i64)
-            }
-
-            Tier0Call::Openat => {
-                let (_dirfd, path_ptr, flags) = (args[0] as i64, args[1], args[2]);
-                let raw = match mem.read_cstr(path_ptr, 256, budget) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(-EFAULT),
-                };
-                let Ok(path_str) = core::str::from_utf8(raw.as_slice()) else {
-                    return Ok(-EINVAL);
-                };
-                // Strip leading `/` for zone-root relative resolution, preserving any `..` escape attempt!
-                let rel = path_str.trim_start_matches('/');
-                if rel.is_empty() {
-                    return Ok(-EINVAL);
-                }
-                let accmode = flags & O_ACCMODE;
-                let want_read = accmode == O_RDONLY || accmode == O_RDWR;
-                let want_write = accmode == O_WRONLY || accmode == O_RDWR;
-                if !want_read && !want_write {
-                    return Ok(-EINVAL);
-                }
-                let want_creat = (flags & O_CREAT) != 0;
-                let want_trunc = (flags & O_TRUNC) != 0;
-
-                let mut req_rights = Rights::NONE;
-                if want_read {
-                    req_rights = req_rights.union(Rights::READ);
-                }
-                if want_write {
-                    req_rights = req_rights.union(Rights::WRITE);
-                }
-                // Doctrine C12: a Linux zone NEVER obtains rights outside its zone capability grant!
-                if !req_rights.is_subset_of(self.zone_root_rights) {
-                    return Ok(-EACCES);
-                }
-
-                let node_key = match vfs.resolve_beneath(self.zone_root_dir_handle, rel) {
-                    Ok(k) => k,
-                    Err(VfsError::EscapeAboveCapability | VfsError::SymlinkEscapeRefused) => {
-                        return Ok(-EPERM);
-                    }
-                    Err(VfsError::NotFound) if want_creat && want_write => {
-                        // Create new file strictly beneath `zone_root_dir_handle`!
-                        let (parent_key, leaf) = match rel.rsplit_once('/') {
-                            Some((p, f)) => {
-                                match vfs.resolve_beneath(self.zone_root_dir_handle, p) {
-                                    Ok(pk) => (pk, f),
-                                    Err(
-                                        VfsError::EscapeAboveCapability
-                                        | VfsError::SymlinkEscapeRefused,
-                                    ) => return Ok(-EPERM),
-                                    Err(VfsError::NotFound) => return Ok(-ENOENT),
-                                    Err(_) => return Ok(-EINVAL),
-                                }
-                            }
-                            None => (self.zone_root_key, rel),
-                        };
-                        if vfs.node(parent_key).is_ok_and(|p| p.label_conf != 0) {
-                            return Ok(-EACCES);
+            Tier0Call::Wait4 => {
+                let waited = graft.sys_wait4(self.pid, args, mem);
+                match waited.map_err(GraftExecFault::Graft)? {
+                    process_calls::Outcome::Return(answer) => {
+                        if answer == -ENOSYS {
+                            graft
+                                .record_gap(self.pid, self.isa, nr, answer, budget)
+                                .map_err(GraftExecFault::Graft)?;
                         }
-                        let ino = self.next_inode_id;
-                        self.next_inode_id += 1;
-                        match vfs.create_entry(
-                            parent_key,
-                            leaf,
-                            ino,
-                            NodeKind::File,
-                            None,
-                            self.uid,
-                            self.gid,
-                            0o644,
-                            0,
-                            budget,
-                        ) {
-                            Ok(k) => k,
-                            Err(VfsError::AlreadyExists) => return Ok(-EEXIST),
-                            Err(VfsError::OutOfMemory) => return Ok(-ENOMEM),
-                            Err(_) => return Ok(-EINVAL),
-                        }
+                        Ok(answer)
                     }
-                    Err(VfsError::NotFound) => return Ok(-ENOENT),
-                    Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return Ok(-EACCES),
-                    Err(_) => return Ok(-EINVAL),
-                };
-
-                if want_write
-                    && vfs
-                        .node(node_key)
-                        .is_ok_and(|n| n.kind == NodeKind::Directory)
-                {
-                    return Ok(-EISDIR);
+                    // The lab runs nothing else until this program has ended.
+                    process_calls::Outcome::Wait(_) => Err(GraftExecFault::WaitsForChild),
                 }
-
-                let vfs_handle = match vfs.open_node(
-                    self.pid,
-                    self.zone_id_u64,
-                    node_key,
-                    req_rights,
-                    0,
-                    Some(PosixCred {
-                        uid: self.uid,
-                        gid: self.gid,
-                    }),
-                    budget,
-                ) {
-                    Ok(h) => h,
-                    Err(VfsError::PermissionDenied | VfsError::LabelDenied) => return Ok(-EACCES),
-                    Err(VfsError::OutOfMemory) => return Ok(-ENOMEM),
-                    Err(_) => return Ok(-EINVAL),
-                };
-
-                if want_trunc && want_write && vfs.truncate_file(vfs_handle, 0).is_err() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "closing freshly opened VFS handle before returning -EACCES on truncate denial"
-                    )]
-                    let _ = vfs.close_handle(vfs_handle);
-                    return Ok(-EACCES);
-                }
-
-                let fd = self.alloc_lowest_fd();
-                if self
-                    .fds
-                    .try_push(
-                        ZoneFdSlot {
-                            fd,
-                            open: true,
-                            kind: ZoneFdKind::VfsFile {
-                                vfs_handle,
-                                node_key,
-                                offset: 0,
-                                can_read: want_read,
-                                can_write: want_write,
-                            },
-                        },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "closing freshly opened VFS handle before returning -ENOMEM on FD table OOM"
-                    )]
-                    let _ = vfs.close_handle(vfs_handle);
-                    return Ok(-ENOMEM);
-                }
-                Ok(i64::from(fd))
-            }
-
-            Tier0Call::Read | Tier0Call::Pread64 => {
-                let fd = args[0] as i32;
-                let buf_ptr = args[1];
-                let count = (args[2] as usize).min(VFS_FILE_MAX_BYTES);
-                let pos_override = if call == Tier0Call::Pread64 {
-                    let off = args[3] as i64;
-                    if off < 0 {
-                        return Ok(-EINVAL);
-                    }
-                    Some(off as usize)
-                } else {
-                    None
-                };
-                if self.find_open_fd_pos(fd).is_none() {
-                    return Ok(-EBADF);
-                }
-                if count > 0 && mem.check_writable(buf_ptr, count).is_err() {
-                    return Ok(-EFAULT);
-                }
-                let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
-                let n = self.read_fd_bytes(fd, &mut tmp[..count], pos_override, vfs, graft);
-                if n < 0 {
-                    return Ok(n);
-                }
-                if mem.write_bytes(buf_ptr, &tmp[..n as usize]).is_err() {
-                    return Ok(-EFAULT);
-                }
-                Ok(n)
-            }
-
-            Tier0Call::Write | Tier0Call::Pwrite64 => {
-                let fd = args[0] as i32;
-                let buf_ptr = args[1];
-                let count = (args[2] as usize).min(VFS_FILE_MAX_BYTES);
-                let pos_override = if call == Tier0Call::Pwrite64 {
-                    let off = args[3] as i64;
-                    if off < 0 {
-                        return Ok(-EINVAL);
-                    }
-                    Some(off as usize)
-                } else {
-                    None
-                };
-                let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
-                if mem.read_bytes(buf_ptr, &mut tmp[..count]).is_err() {
-                    return Ok(-EFAULT);
-                }
-                Ok(self.write_fd_bytes(fd, &tmp[..count], pos_override, vfs, graft, budget))
-            }
-
-            Tier0Call::Readv => {
-                let fd = args[0] as i32;
-                let iov_ptr = args[1];
-                let iovcnt = args[2] as usize;
-                if iovcnt > 64 {
-                    return Ok(-EINVAL);
-                }
-                if self.find_open_fd_pos(fd).is_none() {
-                    return Ok(-EBADF);
-                }
-                let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
-                    TargetIsa::X86_64 => {
-                        use linux_abi::x86_64::layout::iovec as v;
-                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
-                    }
-                    TargetIsa::Aarch64 => {
-                        use linux_abi::aarch64::layout::iovec as v;
-                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
-                    }
-                };
-                let mut total = 0i64;
-                for i in 0..iovcnt {
-                    let Some(entry_va) = iov_ptr.checked_add((i * iov_stride) as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Some(base_va) = entry_va.checked_add(iov_base_off as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Some(len_va) = entry_va.checked_add(iov_len_off as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Ok(base) = mem.read_u64_le(base_va) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Ok(len) = mem.read_u64_le(len_va) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let want = (len as usize).min(VFS_FILE_MAX_BYTES);
-                    if want == 0 {
-                        continue;
-                    }
-                    if mem.check_writable(base, want).is_err() {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    }
-                    let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
-                    let n = self.read_fd_bytes(fd, &mut tmp[..want], None, vfs, graft);
-                    if n < 0 {
-                        return Ok(if total > 0 { total } else { n });
-                    }
-                    if mem.write_bytes(base, &tmp[..n as usize]).is_err() {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    }
-                    total += n;
-                    if (n as u64) < len {
-                        break;
-                    }
-                }
-                Ok(total)
-            }
-
-            Tier0Call::Writev => {
-                let fd = args[0] as i32;
-                let iov_ptr = args[1];
-                let iovcnt = args[2] as usize;
-                if iovcnt > 64 {
-                    return Ok(-EINVAL);
-                }
-                if self.find_open_fd_pos(fd).is_none() {
-                    return Ok(-EBADF);
-                }
-                let (iov_stride, iov_base_off, iov_len_off) = match self.isa {
-                    TargetIsa::X86_64 => {
-                        use linux_abi::x86_64::layout::iovec as v;
-                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
-                    }
-                    TargetIsa::Aarch64 => {
-                        use linux_abi::aarch64::layout::iovec as v;
-                        (v::STRIDE, v::IOV_BASE_OFFSET, v::IOV_LEN_OFFSET)
-                    }
-                };
-                let mut total = 0i64;
-                for i in 0..iovcnt {
-                    let Some(entry_va) = iov_ptr.checked_add((i * iov_stride) as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Some(base_va) = entry_va.checked_add(iov_base_off as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Some(len_va) = entry_va.checked_add(iov_len_off as u64) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Ok(base) = mem.read_u64_le(base_va) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let Ok(len) = mem.read_u64_le(len_va) else {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    };
-                    let want = (len as usize).min(VFS_FILE_MAX_BYTES);
-                    if want == 0 {
-                        continue;
-                    }
-                    let mut tmp = [0u8; VFS_FILE_MAX_BYTES];
-                    if mem.read_bytes(base, &mut tmp[..want]).is_err() {
-                        return Ok(if total > 0 { total } else { -EFAULT });
-                    }
-                    let n = self.write_fd_bytes(fd, &tmp[..want], None, vfs, graft, budget);
-                    if n < 0 {
-                        return Ok(if total > 0 { total } else { n });
-                    }
-                    total += n;
-                    if (n as u64) < len {
-                        break;
-                    }
-                }
-                Ok(total)
-            }
-
-            Tier0Call::Lseek => {
-                let fd = args[0] as i32;
-                let delta = args[1] as i64;
-                let whence = args[2];
-                let Some(pos) = self.find_open_fd_pos(fd) else {
-                    return Ok(-EBADF);
-                };
-                let (cur_off, cur_size) = match &self.fds.as_slice()[pos].kind {
-                    ZoneFdKind::VfsFile {
-                        node_key, offset, ..
-                    } => {
-                        let Ok(node) = vfs.node(*node_key) else {
-                            return Ok(-EBADF);
-                        };
-                        (*offset as i64, node.size_bytes as i64)
-                    }
-                    ZoneFdKind::Memfd { data, offset } => (*offset as i64, data.len() as i64),
-                    _ => return Ok(-ESPIPE),
-                };
-                let Some(new_off) = (match whence {
-                    SEEK_SET => Some(delta),
-                    SEEK_CUR => cur_off.checked_add(delta),
-                    SEEK_END => cur_size.checked_add(delta),
-                    _ => None,
-                }) else {
-                    return Ok(-EINVAL);
-                };
-                if new_off < 0 {
-                    return Ok(-EINVAL);
-                }
-                if let Some(slot) = self.fds.get_mut(pos) {
-                    match &mut slot.kind {
-                        ZoneFdKind::VfsFile { offset, .. } | ZoneFdKind::Memfd { offset, .. } => {
-                            *offset = new_off as usize;
-                        }
-                        _ => return Ok(-ESPIPE),
-                    }
-                }
-                Ok(new_off)
-            }
-
-            Tier0Call::Ftruncate => {
-                let fd = args[0] as i32;
-                let new_len = args[1] as i64;
-                if new_len < 0 {
-                    return Ok(-EINVAL);
-                }
-                let Some(pos) = self.find_open_fd_pos(fd) else {
-                    return Ok(-EBADF);
-                };
-                let new_size = new_len as usize;
-                match &self.fds.as_slice()[pos].kind {
-                    ZoneFdKind::VfsFile { vfs_handle, .. } => {
-                        let h = *vfs_handle;
-                        match vfs.truncate_file(h, new_size) {
-                            Ok(()) => Ok(0),
-                            Err(VfsError::PermissionDenied) => Ok(-EACCES),
-                            Err(_) => Ok(-EINVAL),
-                        }
-                    }
-                    ZoneFdKind::Memfd { .. } => {
-                        if new_size > MEMFD_MAX_BYTES {
-                            return Ok(-ENOMEM);
-                        }
-                        if let Some(slot) = self.fds.get_mut(pos)
-                            && let ZoneFdKind::Memfd { data, .. } = &mut slot.kind
-                        {
-                            while data.len() > new_size {
-                                let _ = data.pop();
-                            }
-                            while data.len() < new_size {
-                                if data.try_push(0, budget).is_err() {
-                                    return Ok(-ENOMEM);
-                                }
-                            }
-                            return Ok(0);
-                        }
-                        Ok(-EBADF)
-                    }
-                    _ => Ok(-EINVAL),
-                }
-            }
-
-            Tier0Call::Fsync | Tier0Call::Fdatasync => {
-                let fd = args[0] as i32;
-                let Some(pos) = self.find_open_fd_pos(fd) else {
-                    return Ok(-EBADF);
-                };
-                match &self.fds.as_slice()[pos].kind {
-                    ZoneFdKind::VfsFile { .. } | ZoneFdKind::Memfd { .. } => {
-                        self.fsync_calls += 1;
-                        Ok(0)
-                    }
-                    _ => Ok(-EINVAL),
-                }
-            }
-
-            Tier0Call::Close => {
-                let fd = args[0] as i32;
-                let Some(pos) = self.find_open_fd_pos(fd) else {
-                    return Ok(-EBADF);
-                };
-                if let Some(slot) = self.fds.get_mut(pos) {
-                    slot.open = false;
-                    match slot.kind {
-                        ZoneFdKind::VfsFile { vfs_handle, .. } => {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "close(2) retires the FD slot; VfsRuntime::close_handle only fails with InvalidHandle if already closed"
-                            )]
-                            let _ = vfs.close_handle(vfs_handle);
-                        }
-                        ZoneFdKind::GraftPipeRead { graft_fd }
-                        | ZoneFdKind::GraftPipeWrite { graft_fd } => {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "close(2) retires the FD slot; Graft pipe close only fails if the peer handle was already retired"
-                            )]
-                            let _ = graft.sys_close(self.pid, graft_fd);
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(0)
-            }
-
-            Tier0Call::Pipe2 => {
-                let fds_ptr = args[0];
-                let flags = args[1];
-                let cloexec = (flags & O_CLOEXEC) != 0;
-                let (gr, gw) = match graft.sys_pipe2(self.pid, cloexec, budget) {
-                    Ok(pair) => pair,
-                    Err(GraftError::OutOfMemory) => return Ok(-ENOMEM),
-                    Err(_) => return Ok(-EINVAL),
-                };
-                let r_fd = self.alloc_lowest_fd();
-                if self
-                    .fds
-                    .try_push(
-                        ZoneFdSlot {
-                            fd: r_fd,
-                            open: true,
-                            kind: ZoneFdKind::GraftPipeRead { graft_fd: gr },
-                        },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    self.rollback_pipe_fds(graft, gr, gw);
-                    return Ok(-ENOMEM);
-                }
-                let w_fd = self.alloc_lowest_fd();
-                if self
-                    .fds
-                    .try_push(
-                        ZoneFdSlot {
-                            fd: w_fd,
-                            open: true,
-                            kind: ZoneFdKind::GraftPipeWrite { graft_fd: gw },
-                        },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    let _ = self.fds.pop();
-                    self.rollback_pipe_fds(graft, gr, gw);
-                    return Ok(-ENOMEM);
-                }
-                const PIPE_PAIR_CAP: usize = if linux_abi::x86_64::layout::pipefd_pair::STRIDE
-                    >= linux_abi::aarch64::layout::pipefd_pair::STRIDE
-                {
-                    linux_abi::x86_64::layout::pipefd_pair::STRIDE
-                } else {
-                    linux_abi::aarch64::layout::pipefd_pair::STRIDE
-                };
-                let (pair_stride, read_fd_off, write_fd_off) = match self.isa {
-                    TargetIsa::X86_64 => {
-                        use linux_abi::x86_64::layout::pipefd_pair as p;
-                        (p::STRIDE, p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
-                    }
-                    TargetIsa::Aarch64 => {
-                        use linux_abi::aarch64::layout::pipefd_pair as p;
-                        (p::STRIDE, p::READ_FD_OFFSET, p::WRITE_FD_OFFSET)
-                    }
-                };
-                let fd_width = write_fd_off - read_fd_off;
-                let mut pair_bytes = [0u8; PIPE_PAIR_CAP];
-                pair_bytes[read_fd_off..read_fd_off + fd_width]
-                    .copy_from_slice(&r_fd.to_le_bytes());
-                pair_bytes[write_fd_off..write_fd_off + fd_width]
-                    .copy_from_slice(&w_fd.to_le_bytes());
-                if mem
-                    .write_bytes(fds_ptr, &pair_bytes[..pair_stride])
-                    .is_err()
-                {
-                    let _ = self.fds.pop();
-                    let _ = self.fds.pop();
-                    self.rollback_pipe_fds(graft, gr, gw);
-                    return Ok(-EFAULT);
-                }
-                Ok(0)
             }
 
             Tier0Call::MemfdCreate => {
@@ -2774,31 +2309,426 @@ impl<'a> ZoneProcIo<'a> {
                 if mem.read_cstr(name_ptr, 128, budget).is_err() {
                     return Ok(-EFAULT);
                 }
-                let fd = self.alloc_lowest_fd();
-                if self
-                    .fds
-                    .try_push(
-                        ZoneFdSlot {
-                            fd,
-                            open: true,
-                            kind: ZoneFdKind::Memfd {
-                                data: FallibleVec::new(),
-                                offset: 0,
-                            },
-                        },
-                        budget,
-                    )
-                    .is_err()
-                {
-                    return Ok(-ENOMEM);
-                }
-                Ok(i64::from(fd))
+                let kind = ZoneFdKind::Memfd {
+                    data: FallibleVec::new(),
+                    offset: 0,
+                };
+                Ok(self.open_fd(kind, budget).map_or_else(|e| e, i64::from))
             }
 
             _ => graft
                 .dispatch_raw_trap(self.pid, nr, budget)
                 .map_err(GraftExecFault::Graft),
         }
+    }
+}
+
+/// The mode bits that a new file does not get. No program in the lab changes them.
+const UMASK: u16 = 0o022;
+
+/// What a program is told for an error that stopped its call on a path.
+fn vfs_errno(error: VfsError) -> i64 {
+    match error {
+        VfsError::EscapeAboveCapability | VfsError::SymlinkEscapeRefused => -EPERM,
+        VfsError::NotFound => -ENOENT,
+        VfsError::NotDirectory => -ENOTDIR,
+        VfsError::SymlinkLoop => -ELOOP,
+        VfsError::AlreadyExists => -EEXIST,
+        VfsError::PermissionDenied | VfsError::LabelDenied => -EACCES,
+        VfsError::OutOfMemory => -ENOMEM,
+        _ => -EINVAL,
+    }
+}
+
+/// The open files of a program that the lab runs, for [`file_calls::answer`].
+struct LabFiles<'a, 'b> {
+    io: &'a mut ZoneProcIo<'b>,
+    mem: &'a mut UserAddressSpace,
+    vfs: &'a mut VfsRuntime,
+    graft: &'a mut GraftTier0Runtime,
+    budget: &'a mut AllocBudget,
+}
+
+impl LabFiles<'_, '_> {
+    fn kind(&self, fd: u32) -> Option<&ZoneFdKind> {
+        let slot = self.io.find_open_fd_pos(fd as i32)?;
+        self.io.fds.as_slice().get(slot).map(|slot| &slot.kind)
+    }
+
+    /// `openat`, whose number is `nr`: find what the path names in the zone, and
+    /// do with it what [`file_calls::Opening`] says.
+    fn openat(&mut self, nr: u64, [dirfd, path_va, flags, mode, ..]: [u64; 6]) -> i64 {
+        let opening = match file_calls::Opening::new(self.io.isa, flags) {
+            Ok(opening) => opening,
+            Err(file_calls::BadFlags::Refused(errno)) => return errno,
+            Err(file_calls::BadFlags::Missing { errno, .. }) => {
+                let (pid, isa) = (self.io.pid, self.io.isa);
+                let recorded = self.graft.record_gap(pid, isa, nr, errno, self.budget);
+                return recorded.map_or(-ENOMEM, |()| errno);
+            }
+        };
+        let opened = self.open_path(opening, dirfd as u32, path_va, mode);
+        opened.map_or_else(|errno| errno, i64::from)
+    }
+
+    fn open_path(
+        &mut self,
+        opening: file_calls::Opening,
+        dirfd: u32,
+        path_va: u64,
+        mode: u64,
+    ) -> Result<i32, i64> {
+        use file_calls::{Found, Step};
+        let raw = self.mem.read_cstr(path_va, 256, self.budget);
+        let raw = raw.map_err(|_| -EFAULT)?;
+        let path = core::str::from_utf8(raw.as_slice()).map_err(|_| -EINVAL)?;
+        let opening = opening.at(path.as_bytes())?;
+        // The root of the zone is the working directory too. No `..` leaves the
+        // directory that a path starts from.
+        let from = if path.starts_with('/') || dirfd as i32 == AT_FDCWD {
+            self.io.zone_root_dir_handle
+        } else {
+            match self.kind(dirfd).ok_or(-EBADF)? {
+                ZoneFdKind::VfsFile { vfs_handle, .. } => *vfs_handle,
+                _ => return Err(-ENOTDIR),
+            }
+        };
+        let rel = path.trim_matches('/');
+        let rel = if rel.is_empty() { "." } else { rel };
+        let (dir, name) = rel.rsplit_once('/').unwrap_or((".", rel));
+
+        // What is there, or the directory that a new file would be in.
+        let there = self.vfs.resolve_last_beneath(from, rel, opening.follows());
+        let is_new = there == Err(VfsError::NotFound);
+        let key = if is_new {
+            self.vfs.resolve_beneath(from, dir)
+        } else {
+            there
+        };
+        let key = key.map_err(vfs_errno)?;
+        let node = self.vfs.node(key).map_err(vfs_errno)?;
+        let (reads, writes) = (self.may(&node, 0o4), self.may(&node, 0o2));
+        let found = match node.kind {
+            _ if is_new => Found::Nothing(self.may(&node, 0o3)),
+            NodeKind::Symlink => Found::Link,
+            NodeKind::Directory => Found::Dir(reads),
+            NodeKind::File => Found::File { reads, writes },
+        };
+        let step = opening.step(found)?;
+
+        // Doctrine C12: whatever was decided, no descriptor and no change here
+        // goes beyond what the zone was granted.
+        let on = |on: bool, right: Rights| if on { right } else { Rights::NONE };
+        let rights = on(opening.reads(), Rights::READ).union(on(opening.writes(), Rights::WRITE));
+        let changes = on(step != Step::Open, Rights::WRITE);
+        if !rights.union(changes).is_subset_of(self.io.zone_root_rights) {
+            return Err(-EACCES);
+        }
+        let user = PosixCred {
+            uid: self.io.uid,
+            gid: self.io.gid,
+        };
+        let (key, cred) = match step {
+            Step::Open => (key, Some(user)),
+            Step::Empty => {
+                let writer = self.open_node(key, Rights::WRITE, Some(user))?;
+                let emptied = self.vfs.truncate_file(writer, 0);
+                self.vfs.close_handle(writer).map_err(vfs_errno)?;
+                emptied.map_err(vfs_errno)?;
+                (key, Some(user))
+            }
+            Step::Create => {
+                let ino = self.io.next_inode_id;
+                self.io.next_inode_id += 1;
+                let new = self.vfs.create_entry(
+                    key,
+                    name,
+                    ino,
+                    NodeKind::File,
+                    None,
+                    user.uid,
+                    user.gid,
+                    mode as u16 & 0o7777 & !UMASK,
+                    0,
+                    self.budget,
+                );
+                // Its mode is for whoever opens it next.
+                (new.map_err(vfs_errno)?, None)
+            }
+        };
+        let vfs_handle = self.open_node(key, rights, cred)?;
+        let kind = ZoneFdKind::VfsFile {
+            vfs_handle,
+            node_key: key,
+            offset: 0,
+            can_read: opening.reads(),
+            can_write: opening.writes(),
+            path_only: opening.path_only(),
+        };
+        let opened = self.io.open_fd(kind, self.budget);
+        if opened.is_err() {
+            self.vfs.close_handle(vfs_handle).map_err(vfs_errno)?;
+        }
+        opened
+    }
+
+    fn open_node(
+        &mut self,
+        key: NodeKey,
+        rights: Rights,
+        cred: Option<PosixCred>,
+    ) -> Result<u64, i64> {
+        let (pid, zone) = (self.io.pid, self.io.zone_id_u64);
+        self.vfs
+            .open_node(pid, zone, key, rights, 0, cred, self.budget)
+            .map_err(vfs_errno)
+    }
+
+    /// Whether the program can use `node` in all the ways of `need`, which are the
+    /// bits of a mode: its zone was granted them, no label is in the way, and its
+    /// user is allowed them.
+    fn may(&self, node: &VfsNode, need: u16) -> Result<(), i64> {
+        let granted = self.io.zone_root_rights;
+        let user = PosixCred {
+            uid: self.io.uid,
+            gid: self.io.gid,
+        };
+        let allowed = (need & 0o4 == 0 || granted.contains(Rights::READ))
+            && (need & 0o2 == 0 || granted.contains(Rights::WRITE))
+            && node.label_conf == 0
+            && user.may(node, need);
+        if allowed { Ok(()) } else { Err(-EACCES) }
+    }
+
+    /// Move one part, in as many pieces as it takes. The first piece that does
+    /// not move whole is the last.
+    fn move_part(
+        &mut self,
+        fd: u32,
+        way: file_calls::Way,
+        at: Option<u64>,
+        (va, len): file_calls::Part,
+    ) -> i64 {
+        let mut done = 0;
+        while done < len {
+            let piece = (va + done, (len - done).min(VFS_FILE_MAX_BYTES as u64));
+            let at = at.map(|at| at.saturating_add(done));
+            let moved = match way {
+                file_calls::Way::Read => self.read_piece(fd, at, piece),
+                file_calls::Way::Write => self.write_piece(fd, at, piece),
+            };
+            if moved < 0 && done == 0 {
+                return moved;
+            }
+            let moved = moved.max(0) as u64;
+            done += moved;
+            if moved < piece.1 {
+                break;
+            }
+        }
+        done as i64
+    }
+
+    fn read_piece(&mut self, fd: u32, at: Option<u64>, (va, len): file_calls::Part) -> i64 {
+        let (fd, at) = (fd as i32, at.map(|at| at as usize));
+        let ready = match self.io.ready(fd, at, self.vfs, self.graft) {
+            Ok(ready) => ready.min(len as usize),
+            Err(errno) => return errno,
+        };
+        let mut bytes = [0u8; VFS_FILE_MAX_BYTES];
+        let bytes = &mut bytes[..ready.min(VFS_FILE_MAX_BYTES)];
+        // First, as a pipe would lose what the program cannot take.
+        if self.mem.check_writable(va, bytes.len()).is_err() {
+            return -EFAULT;
+        }
+        let got = self.io.read_fd_bytes(fd, bytes, at, self.vfs, self.graft);
+        let read = usize::try_from(got).map_or(&[][..], |got| &bytes[..got]);
+        match self.mem.write_bytes(va, read) {
+            Ok(()) => got,
+            Err(_) => -EFAULT,
+        }
+    }
+
+    fn write_piece(&mut self, fd: u32, at: Option<u64>, (va, len): file_calls::Part) -> i64 {
+        let at = at.map(|at| at as usize);
+        let room = match self.kind(fd) {
+            Some(ZoneFdKind::VfsFile { offset, .. }) => {
+                VFS_FILE_MAX_BYTES.saturating_sub(at.unwrap_or(*offset))
+            }
+            Some(ZoneFdKind::Memfd { offset, .. }) => {
+                MEMFD_MAX_BYTES.saturating_sub(at.unwrap_or(*offset))
+            }
+            _ => VFS_FILE_MAX_BYTES,
+        };
+        if room == 0 {
+            return -EFBIG;
+        }
+        let mut bytes = [0u8; VFS_FILE_MAX_BYTES];
+        let bytes = &mut bytes[..room.min(len as usize).min(VFS_FILE_MAX_BYTES)];
+        if self.mem.read_bytes(va, bytes).is_err() {
+            return -EFAULT;
+        }
+        self.io
+            .write_fd_bytes(fd as i32, bytes, at, self.vfs, self.graft, self.budget)
+    }
+}
+
+impl calls::Program for LabFiles<'_, '_> {
+    type Stop = core::convert::Infallible;
+
+    fn isa(&self) -> TargetIsa {
+        self.io.isa
+    }
+
+    fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Self::Stop> {
+        Ok(self.mem.read_bytes(va, into).map_err(|_| -EFAULT))
+    }
+
+    fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Self::Stop> {
+        Ok(self.mem.write_bytes(va, from).map_err(|_| -EFAULT))
+    }
+}
+
+impl file_calls::Files for LabFiles<'_, '_> {
+    fn open(&self, fd: u32) -> Option<file_calls::Open> {
+        use file_calls::{Kind, Open};
+        Some(match self.kind(fd)? {
+            ZoneFdKind::Stdin { .. } | ZoneFdKind::GraftPipeRead { .. } => {
+                Open::new(Kind::Stream, true, false)
+            }
+            ZoneFdKind::Stdout | ZoneFdKind::Stderr | ZoneFdKind::GraftPipeWrite { .. } => {
+                Open::new(Kind::Stream, false, true)
+            }
+            ZoneFdKind::VfsFile {
+                path_only: true, ..
+            } => return None,
+            ZoneFdKind::VfsFile {
+                node_key,
+                can_read,
+                can_write,
+                ..
+            } => {
+                let node = self.vfs.node(*node_key);
+                let kind = if node.is_ok_and(|n| n.kind == NodeKind::Directory) {
+                    Kind::Dir
+                } else {
+                    Kind::File
+                };
+                Open::new(kind, *can_read, *can_write)
+            }
+            ZoneFdKind::Memfd { .. } => Open::new(Kind::File, true, true),
+        })
+    }
+
+    fn place(&self, fd: u32) -> (u64, u64) {
+        let (place, size) = match self.kind(fd) {
+            Some(ZoneFdKind::VfsFile {
+                node_key, offset, ..
+            }) => {
+                let node = self.vfs.node(*node_key);
+                (*offset, node.map_or(0, |n| n.size_bytes))
+            }
+            Some(ZoneFdKind::Memfd { data, offset }) => (*offset, data.len()),
+            _ => (0, 0),
+        };
+        (place as u64, size as u64)
+    }
+
+    fn set_place(&mut self, fd: u32, place: u64) {
+        let slot = self.io.find_open_fd_pos(fd as i32);
+        if let Some(slot) = slot.and_then(|slot| self.io.fds.get_mut(slot))
+            && let ZoneFdKind::VfsFile { offset, .. } | ZoneFdKind::Memfd { offset, .. } =
+                &mut slot.kind
+        {
+            *offset = place as usize;
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        fd: u32,
+        way: file_calls::Way,
+        at: Option<u64>,
+        parts: &[file_calls::Part],
+    ) -> Result<i64, Self::Stop> {
+        file_calls::part_by_part(parts, |part| Ok(self.move_part(fd, way, at, part)))
+    }
+
+    fn resize(&mut self, fd: u32, size: u64) -> Result<i64, Self::Stop> {
+        let size = size as usize;
+        let slot = self.io.find_open_fd_pos(fd as i32);
+        let Some(slot) = slot.and_then(|slot| self.io.fds.get_mut(slot)) else {
+            return Ok(-EBADF);
+        };
+        Ok(match &mut slot.kind {
+            ZoneFdKind::VfsFile { .. } if size > VFS_FILE_MAX_BYTES => -EFBIG,
+            ZoneFdKind::VfsFile { vfs_handle, .. } => {
+                match self.vfs.truncate_file(*vfs_handle, size) {
+                    Ok(()) => 0,
+                    Err(VfsError::PermissionDenied) => -EACCES,
+                    Err(_) => -EINVAL,
+                }
+            }
+            ZoneFdKind::Memfd { .. } if size > MEMFD_MAX_BYTES => -EFBIG,
+            ZoneFdKind::Memfd { data, .. } => {
+                while data.len() > size {
+                    let _ = data.pop();
+                }
+                while data.len() < size {
+                    if data.try_push(0, self.budget).is_err() {
+                        return Ok(-ENOMEM);
+                    }
+                }
+                0
+            }
+            _ => -EINVAL,
+        })
+    }
+
+    /// The lab keeps files in memory, so all that a sync does here is count.
+    fn sync(&mut self, _fd: u32) -> Result<i64, Self::Stop> {
+        self.io.fsync_calls += 1;
+        Ok(0)
+    }
+
+    fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> usize {
+        into[0] = b'/';
+        1
+    }
+
+    fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64> {
+        let cloexec = flags & O_CLOEXEC != 0;
+        let pipe = self.graft.sys_pipe2(self.io.pid, cloexec, self.budget);
+        let (read, write) = pipe.map_err(|error| match error {
+            GraftError::OutOfMemory => -ENOMEM,
+            _ => -EINVAL,
+        })?;
+        let ends = [
+            ZoneFdKind::GraftPipeRead { graft_fd: read },
+            ZoneFdKind::GraftPipeWrite { graft_fd: write },
+        ];
+        let mut fds = [0; 2];
+        for (at, end) in ends.into_iter().enumerate() {
+            match self.io.open_fd(end, self.budget) {
+                Ok(fd) => fds[at] = fd as u32,
+                Err(errno) => {
+                    if at > 0 {
+                        let _ = self.io.fds.pop();
+                    }
+                    self.io.rollback_pipe_fds(self.graft, read, write);
+                    return Err(errno);
+                }
+            }
+        }
+        Ok(fds)
+    }
+
+    fn close(&mut self, fd: u32) -> Option<i64> {
+        self.io.close_fd(fd as i32, self.vfs, self.graft)
+    }
+
+    fn budget(&mut self) -> &mut AllocBudget {
+        self.budget
     }
 }
 
@@ -3809,6 +3739,13 @@ impl GraftZoneExec {
         let zone_root_key = vfs
             .mount_zone_root(mount_id, zone_id.0 as u64, budget)
             .map_err(GraftExecFault::Vfs)?;
+        // The user that every program of the zone runs as.
+        let owner = PosixCred {
+            uid: 1000,
+            gid: 1000,
+        };
+        vfs.set_owner(zone_root_key, owner)
+            .map_err(GraftExecFault::Vfs)?;
         let zone_root_dir_handle = vfs
             .open_node(
                 0,
@@ -3862,8 +3799,8 @@ impl GraftZoneExec {
                             ino,
                             NodeKind::Directory,
                             None,
-                            0,
-                            0,
+                            1000,
+                            1000,
                             0o755,
                             0,
                             budget,
@@ -4168,7 +4105,6 @@ impl GraftZoneExec {
             self.zone_id.0 as u64,
             self.zone_root_rights,
             self.zone_root_dir_handle,
-            self.zone_root_key,
             self.next_inode_id,
             stdin_bytes,
             budget,
@@ -4346,7 +4282,6 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             exec.zone_id.0 as u64,
             exec.zone_root_rights,
             exec.zone_root_dir_handle,
-            exec.zone_root_key,
             exec.next_inode_id,
             &[],
             &mut budget,
@@ -4428,8 +4363,9 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             )
             .expect("openat wr");
         assert_eq!(denied, -EACCES);
-        // Regression: invalid O_ACCMODE == 3 must be rejected with -EINVAL.
-        let bad_mode = io
+        // The fourth access mode needs permission to read and to write (`open(2)`), and
+        // this zone may only read. Linux 6.12 answers the same for a mode of 0400.
+        let both = io
             .dispatch_syscall(
                 syscall_nr(isa, Tier0Call::Openat),
                 [0, path_va, O_ACCMODE | O_CLOEXEC, 0, 0, 0],
@@ -4438,8 +4374,8 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 &mut exec.graft,
                 &mut budget,
             )
-            .expect("openat bad accmode");
-        assert_eq!(bad_mode, -EINVAL);
+            .expect("openat with the fourth access mode");
+        assert_eq!(both, -EACCES);
 
         // 3. Pipe2 + Writev + Readv: verify generated pipefd_pair and iovec layouts.
         let pipe_va = page_va + 0x500;
@@ -4634,8 +4570,8 @@ pub fn verify_generated_abi_dispatch_both_isas() {
             .expect("lseek overflow");
         assert_eq!(seek_ov, -EINVAL);
 
-        // Rewind to 0 and test Writev with iov0.len = 300 (> VFS_FILE_MAX_BYTES = 256) + iov1 = "FOS":
-        // MUST return 256 and stop without splicing iov1 at offset 256!
+        // Rewind to 0 and test Writev with iov0.len = 300 + iov1 = "FOS". Linux moves all 303
+        // bytes; the lab used to stop at 256, the size of the pieces it moves (`fos-gmu0o.3.7`).
         assert_eq!(
             io.dispatch_syscall(
                 syscall_nr(isa, Tier0Call::Lseek),
@@ -4668,21 +4604,21 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 &mut exec.graft,
                 &mut budget,
             )
-            .expect("capped writev");
-        assert_eq!(cw_n, VFS_FILE_MAX_BYTES as i64);
-        // Append 4 more bytes so memfd has 260 bytes, rewind to 0, then Readv with iov0.len=300
-        // + iov1=4B sentinel: MUST return 256 and leave iov1 sentinel completely untouched!
-        let extra_w = io
+            .expect("long writev");
+        assert_eq!(cw_n, 303);
+        // Cut the memfd to 260 bytes, rewind to 0, then Readv with iov0.len=300 + iov1=4B
+        // sentinel: iov0 comes up short, which MUST end the call and leave iov1 untouched!
+        let cut = io
             .dispatch_syscall(
-                syscall_nr(isa, Tier0Call::Write),
-                [mfd as u64, s2_va, 4, 0, 0, 0],
+                syscall_nr(isa, Tier0Call::Ftruncate),
+                [mfd as u64, 260, 0, 0, 0, 0],
                 &mut mem,
                 &mut exec.vfs,
                 &mut exec.graft,
                 &mut budget,
             )
-            .expect("append 4");
-        assert_eq!(extra_w, 4);
+            .expect("cut to 260");
+        assert_eq!(cut, 0);
         assert_eq!(
             io.dispatch_syscall(
                 syscall_nr(isa, Tier0Call::Lseek),
@@ -4719,12 +4655,50 @@ pub fn verify_generated_abi_dispatch_both_isas() {
                 &mut exec.graft,
                 &mut budget,
             )
-            .expect("capped readv");
-        assert_eq!(cr_n, VFS_FILE_MAX_BYTES as i64);
+            .expect("short readv");
+        assert_eq!(cr_n, 260);
+        let mut got = [0u8; 260];
+        mem.read_bytes(big_dst_va, &mut got).expect("read iov0");
+        assert_eq!(got, [b'X'; 260]);
         let mut sent_after = [0u8; 4];
         mem.read_bytes(sent_dst_va, &mut sent_after)
             .expect("read sentinel");
         assert_eq!(&sent_after, b"KEEP");
+
+        // Regression: far past the end of a memfd there is nothing to read, by place or by
+        // offset, and Linux does not look at the buffer. The lab used to panic here.
+        // Where the bytes would pass the last place that any file has, Linux says -EINVAL. A
+        // memfd of the lab may get no larger than `MEMFD_MAX_BYTES`, and then -EFBIG is right.
+        let last = i64::MAX as u64;
+        let mfd = mfd as u64;
+        for (call, args, want) in [
+            (Tier0Call::Pread64, [mfd, big_dst_va, 5, 1000], 0),
+            (Tier0Call::Pread64, [mfd, 0, 5, 1000], 0),
+            (Tier0Call::Lseek, [mfd, 5000, SEEK_SET, 0], 5000),
+            (Tier0Call::Read, [mfd, big_dst_va, 5, 0], 0),
+            (Tier0Call::Lseek, [mfd, 0, SEEK_CUR, 0], 5000),
+            (Tier0Call::Write, [mfd, s1_va, 3, 0], -EFBIG),
+            (Tier0Call::Ftruncate, [mfd, 1 << 62, 0, 0], -EFBIG),
+            (Tier0Call::Lseek, [mfd, last, SEEK_SET, 0], i64::MAX),
+            (Tier0Call::Read, [mfd, big_dst_va, 5, 0], -EINVAL),
+            (Tier0Call::Write, [mfd, s1_va, 3, 0], -EINVAL),
+            (Tier0Call::Readv, [mfd, iov_cap_r, 2, 0], -EINVAL),
+            (Tier0Call::Read, [mfd, big_dst_va, 0, 0], 0),
+            (Tier0Call::Lseek, [mfd, 0, SEEK_CUR, 0], i64::MAX),
+        ] {
+            let [a, b, c, d] = args;
+            let answer = io
+                .dispatch_syscall(
+                    syscall_nr(isa, call),
+                    [a, b, c, d, 0, 0],
+                    &mut mem,
+                    &mut exec.vfs,
+                    &mut exec.graft,
+                    &mut budget,
+                )
+                .expect("past the end");
+            assert_eq!(answer, want, "{call:?} {args:?}");
+        }
 
         io.close_all(&mut exec.vfs, &mut exec.graft);
         let _surviving = exec.graft.sys_exit(pid, 0).expect("exit parity test pid");

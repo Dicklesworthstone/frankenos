@@ -10640,18 +10640,15 @@ fn run_instance<I: LoadedIo>(
 mod pair;
 mod signal;
 
+use fos_nucleus_region::graft_tier0::calls;
+use fos_nucleus_region::graft_tier0::file_calls::{
+    self, BadFlags, Found, Kind, Open, Opening, Part, Step, Way, part_by_part,
+};
 use fos_nucleus_region::graft_tier0::linux_abi::{
     self, Syscall as LinuxSyscall,
     common::{
         af::{AF_INET as LINUX_AF_INET, AF_UNIX as LINUX_AF_UNIX},
         at::{AT_EMPTY_PATH as LINUX_AT_EMPTY_PATH, AT_REMOVEDIR as LINUX_AT_REMOVEDIR},
-        clock::{
-            CLOCK_BOOTTIME as LINUX_CLOCK_BOOTTIME, CLOCK_MONOTONIC as LINUX_CLOCK_MONOTONIC,
-            CLOCK_MONOTONIC_COARSE as LINUX_CLOCK_MONOTONIC_COARSE,
-            CLOCK_MONOTONIC_RAW as LINUX_CLOCK_MONOTONIC_RAW,
-            CLOCK_REALTIME as LINUX_CLOCK_REALTIME,
-            CLOCK_REALTIME_COARSE as LINUX_CLOCK_REALTIME_COARSE,
-        },
         clone::{CLONE_VFORK as LINUX_CLONE_VFORK, CLONE_VM as LINUX_CLONE_VM},
         dirent::{DT_CHR as LINUX_DT_CHR, DT_DIR as LINUX_DT_DIR, DT_REG as LINUX_DT_REG},
         dirfd::AT_FDCWD as LINUX_AT_FDCWD,
@@ -10662,18 +10659,17 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         errno::{
             E2BIG as LINUX_E2BIG, EACCES as LINUX_EACCES, EADDRINUSE as LINUX_EADDRINUSE,
             EAFNOSUPPORT as LINUX_EAFNOSUPPORT, EAGAIN as LINUX_EAGAIN, EBADF as LINUX_EBADF,
-            ECHILD as LINUX_ECHILD, ECONNREFUSED as LINUX_ECONNREFUSED,
-            ECONNRESET as LINUX_ECONNRESET, EDESTADDRREQ as LINUX_EDESTADDRREQ,
-            EEXIST as LINUX_EEXIST, EFAULT as LINUX_EFAULT, EFBIG as LINUX_EFBIG,
-            EINVAL as LINUX_EINVAL, EIO as LINUX_EIO, EISCONN as LINUX_EISCONN,
-            EISDIR as LINUX_EISDIR, ELOOP as LINUX_ELOOP, EMFILE as LINUX_EMFILE,
-            EMSGSIZE as LINUX_EMSGSIZE, ENFILE as LINUX_ENFILE, ENOENT as LINUX_ENOENT,
-            ENOEXEC as LINUX_ENOEXEC, ENOMEM as LINUX_ENOMEM, ENOPROTOOPT as LINUX_ENOPROTOOPT,
-            ENOSPC as LINUX_ENOSPC, ENOSYS as LINUX_ENOSYS, ENOTCONN as LINUX_ENOTCONN,
-            ENOTDIR as LINUX_ENOTDIR, ENOTEMPTY as LINUX_ENOTEMPTY, ENOTSOCK as LINUX_ENOTSOCK,
-            ENOTTY as LINUX_ENOTTY, ENXIO as LINUX_ENXIO, EOPNOTSUPP as LINUX_EOPNOTSUPP,
-            EPERM as LINUX_EPERM, EPIPE as LINUX_EPIPE, EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT,
-            ERANGE as LINUX_ERANGE, EROFS as LINUX_EROFS, ESPIPE as LINUX_ESPIPE,
+            ECONNREFUSED as LINUX_ECONNREFUSED, ECONNRESET as LINUX_ECONNRESET,
+            EDESTADDRREQ as LINUX_EDESTADDRREQ, EEXIST as LINUX_EEXIST, EFAULT as LINUX_EFAULT,
+            EFBIG as LINUX_EFBIG, EINVAL as LINUX_EINVAL, EIO as LINUX_EIO,
+            EISCONN as LINUX_EISCONN, EISDIR as LINUX_EISDIR, ELOOP as LINUX_ELOOP,
+            EMFILE as LINUX_EMFILE, EMSGSIZE as LINUX_EMSGSIZE, ENFILE as LINUX_ENFILE,
+            ENOENT as LINUX_ENOENT, ENOEXEC as LINUX_ENOEXEC, ENOMEM as LINUX_ENOMEM,
+            ENOPROTOOPT as LINUX_ENOPROTOOPT, ENOSPC as LINUX_ENOSPC, ENOSYS as LINUX_ENOSYS,
+            ENOTCONN as LINUX_ENOTCONN, ENOTDIR as LINUX_ENOTDIR, ENOTEMPTY as LINUX_ENOTEMPTY,
+            ENOTSOCK as LINUX_ENOTSOCK, ENOTTY as LINUX_ENOTTY, ENXIO as LINUX_ENXIO,
+            EOPNOTSUPP as LINUX_EOPNOTSUPP, EPERM as LINUX_EPERM, EPIPE as LINUX_EPIPE,
+            EPROTONOSUPPORT as LINUX_EPROTONOSUPPORT, EROFS as LINUX_EROFS,
             ETIMEDOUT as LINUX_ETIMEDOUT, EXDEV as LINUX_EXDEV,
         },
         eventfd::EFD_SEMAPHORE as LINUX_EFD_SEMAPHORE,
@@ -10707,13 +10703,10 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         msg::MSG_DONTWAIT as LINUX_MSG_DONTWAIT,
         open::{
             O_ACCMODE as LINUX_O_ACCMODE, O_APPEND as LINUX_O_APPEND, O_CLOEXEC as LINUX_O_CLOEXEC,
-            O_CREAT as LINUX_O_CREAT, O_DSYNC as LINUX_O_DSYNC, O_EXCL as LINUX_O_EXCL,
-            O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY,
-            O_NONBLOCK as LINUX_O_NONBLOCK, O_PATH as LINUX_O_PATH, O_RDWR as LINUX_O_RDWR,
-            O_TRUNC as LINUX_O_TRUNC, O_WRONLY as LINUX_O_WRONLY,
+            O_CREAT as LINUX_O_CREAT, O_DSYNC as LINUX_O_DSYNC, O_NONBLOCK as LINUX_O_NONBLOCK,
+            O_PATH as LINUX_O_PATH, O_RDWR as LINUX_O_RDWR, O_TRUNC as LINUX_O_TRUNC,
+            O_WRONLY as LINUX_O_WRONLY,
         },
-        // More than one bit: `O_DSYNC` is in it.
-        open_whole::O_SYNC as LINUX_O_SYNC,
         poll::{
             POLLERR as LINUX_POLLERR, POLLHUP as LINUX_POLLHUP, POLLIN as LINUX_POLLIN,
             POLLNVAL as LINUX_POLLNVAL, POLLOUT as LINUX_POLLOUT,
@@ -10733,9 +10726,6 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
             SECCOMP_SET_MODE_FILTER as LINUX_SECCOMP_SET_MODE_FILTER,
         },
         seccomp_flag::SECCOMP_FILTER_FLAG_TSYNC as LINUX_SECCOMP_FILTER_FLAG_TSYNC,
-        seek::{
-            SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET,
-        },
         signal::{SIGCHLD as LINUX_SIGCHLD, SIGSEGV as LINUX_SIGSEGV},
         sock::{
             SOCK_DGRAM as LINUX_SOCK_DGRAM, SOCK_SEQPACKET as LINUX_SOCK_SEQPACKET,
@@ -10749,11 +10739,9 @@ use fos_nucleus_region::graft_tier0::linux_abi::{
         tcpopt::TCP_NODELAY as LINUX_TCP_NODELAY,
         timer_flag::TIMER_ABSTIME as LINUX_TIMER_ABSTIME,
         timerfd_flag::TFD_TIMER_ABSTIME as LINUX_TFD_TIMER_ABSTIME,
-        wait::{
-            WCONTINUED as LINUX_WCONTINUED, WNOHANG as LINUX_WNOHANG, WUNTRACED as LINUX_WUNTRACED,
-        },
     },
 };
+use fos_nucleus_region::graft_tier0::process_calls;
 pub use pair::{PairFault, PairService, RouteSink, write_route_line};
 
 const BOOT_MAX_FDS: usize = 16;
@@ -10784,7 +10772,7 @@ const BOOT_SECCOMP_MAX_INSNS: usize = 64;
 const BOOT_LANDLOCK_ABI_VERSION: i64 = 3;
 
 /// The user and group a Linux program runs as.
-const GUEST_ID: i64 = 1000;
+const GUEST_ID: u32 = 1000;
 
 fn decode_linux_syscall(isa: TargetIsa, nr: u64) -> Option<LinuxSyscall> {
     match isa {
@@ -12608,8 +12596,8 @@ struct LinuxProcState {
     files: [Option<OpenFile>; BOOT_MAX_FDS],
     /// The open files that never make a call wait, one bit each.
     nonblock: u16,
-    /// What each open file keeps of the flags that `open` got, without
-    /// [`OPEN_NOT_KEPT`]. With `O_APPEND`, every write goes to the end of the
+    /// What each open file keeps of the flags that `open` got
+    /// ([`Opening::kept`]). With `O_APPEND`, every write goes to the end of the
     /// file.
     kept: [u32; BOOT_MAX_FDS],
     /// The options that are on for each socket: [`SOCKET_REUSE`] and
@@ -12647,20 +12635,18 @@ impl LinuxProcState {
         files.position(|file| matches!(file, Some(file) if file.name() == rel))
     }
 
-    /// Open `files[file]` as `flags` say, and return the new descriptor.
-    fn open_file(&mut self, file: usize, flags: u64) -> i64 {
-        let access = flags & LINUX_O_ACCMODE;
-        let writable = access == LINUX_O_WRONLY || access == LINUX_O_RDWR;
+    /// Open `files[file]` for `opening`, and return the new descriptor.
+    fn open_file(&mut self, file: usize, opening: Opening) -> i64 {
         let opened = self.alloc_fd(LinuxFd::Ext4 {
             file,
             pos: 0,
-            readable: access == 0 || access == LINUX_O_RDWR,
-            writable,
+            readable: opening.reads(),
+            writable: opening.writes(),
         });
         match opened {
             Ok(number) => {
                 // Linux empties a file whatever access it was opened for.
-                if flags & LINUX_O_TRUNC != 0
+                if opening.flags() & LINUX_O_TRUNC != 0
                     && let Some(Some(file)) = self.files.get_mut(file)
                 {
                     let buf = Vec::new();
@@ -12676,13 +12662,13 @@ impl LinuxProcState {
         }
     }
 
-    /// Open `new`, which is not open yet, as `flags` say.
-    fn open_new_file(&mut self, new: OpenFile, flags: u64) -> i64 {
+    /// Open `new`, which is not open yet, for `opening`.
+    fn open_new_file(&mut self, new: OpenFile, opening: Opening) -> i64 {
         let Some(file) = self.files.iter().position(Option::is_none) else {
             return -LINUX_ENFILE;
         };
         self.files[file] = Some(new);
-        let opened = self.open_file(file, flags);
+        let opened = self.open_file(file, opening);
         if opened < 0 {
             self.files[file] = None;
         }
@@ -12848,29 +12834,23 @@ impl LinuxProcState {
         (0..LOADED_SPARES).find(|slot| self.parked.iter().all(|parked| parked.slot != *slot))
     }
 
-    /// Whether `wait4(want)` is about a process of this `pid`.
-    fn wanted(&self, want: i32, pid: u64) -> bool {
-        let id = u64::from(want.unsigned_abs());
-        match want {
-            // All are in the first process's group.
-            -1 | 0 => true,
-            1.. => id == pid,
-            _ => id == self.first,
-        }
+    /// Whether `number` means the process `pid`. All are in the first one's group.
+    fn wanted(&self, number: i32, pid: u64) -> bool {
+        process_calls::names(number, self.first, (pid, self.first))
     }
 
-    /// Where in `ended` the child is that `wait4(want)` by `parent` returns.
-    fn ended_child(&self, parent: u64, want: i32) -> Option<usize> {
-        self.ended.iter().position(|child| {
-            child.is_some_and(|child| child.ppid == parent && self.wanted(want, child.pid))
-        })
-    }
-
-    /// Whether a child runs that `wait4(want)` by `parent` is about.
-    fn has_child(&self, parent: u64, want: i32) -> bool {
+    /// The children of the process `parent` that it has not waited for.
+    fn children_of(&self, parent: u64) -> impl Iterator<Item = process_calls::Child> {
         let parked = self.parked.iter().map(|parked| &parked.task);
-        let mut tasks = core::iter::once(&self.task).chain(parked);
-        tasks.any(|task| task.ppid == parent && self.wanted(want, task.pid))
+        let running = core::iter::once(&self.task).chain(parked);
+        let running = running.map(|task| (task.pid, task.ppid, None));
+        let ended = self.ended.iter().flatten();
+        let ended = ended.map(|child| (child.pid, child.ppid, Some(child.status)));
+        let group = self.first;
+        running
+            .chain(ended)
+            .filter(move |&(_, ppid, _)| ppid == parent)
+            .map(move |(pid, _, ended)| process_calls::Child { pid, group, ended })
     }
 
     /// The process that has waited longest of those that can go on.
@@ -12906,7 +12886,8 @@ impl LinuxProcState {
                     })
             }
             LinuxWake::Child(_, want) => {
-                self.ended_child(task.pid, *want).is_some() || !self.has_child(task.pid, *want)
+                let children = self.children_of(task.pid);
+                process_calls::find(children, self.first, *want) != process_calls::Found::Running
             }
         }
     }
@@ -13158,13 +13139,31 @@ fn linux_map_ext4_err(err: &'static str) -> i64 {
     }
 }
 
-/// Resolve an absolute or `AT_FDCWD`-relative path against `cwd` into a
+/// The directory in which a relative path starts (`openat(2)`): the working
+/// directory, or the one that `dirfd` has open. That may have been renamed since.
+/// If it was removed, nothing is in it any more.
+fn linux_start_of_path(proc: &LinuxProcState, dirfd: u64) -> Result<&[u8], i64> {
+    let (path, len) = if dirfd as i32 == LINUX_AT_FDCWD {
+        (&proc.task.cwd[..], proc.task.cwd_len)
+    } else {
+        let file = proc.file_of(dirfd).ok_or(-LINUX_EBADF)?;
+        match proc.fds.get(file) {
+            Some(Some(LinuxFd::Dir { gone: true, .. })) => return Err(-LINUX_ENOENT),
+            Some(Some(LinuxFd::Dir { path, path_len, .. })) => (&path[..], *path_len),
+            Some(Some(_)) => return Err(-LINUX_ENOTDIR),
+            _ => return Err(-LINUX_EBADF),
+        }
+    };
+    Ok(&path[..usize::from(len).min(path.len())])
+}
+
+/// Resolve the path that a program gave with `dirfd` into a
 /// normalized no-leading-slash byte buffer (`""` means `"/"`). Uses pure byte
 /// slicing (never `&str` indexing) so `aarch64` never pulls in `slice_error_fail`.
 /// Returns `Err((-LINUX_ENOENT, true))` if `..` attempts to climb above `/`.
 #[inline(never)]
 fn linux_resolve_path(
-    cwd: &[u8],
+    proc: &LinuxProcState,
     dirfd: u64,
     raw_path: &[u8],
     out: &mut [u8; 128],
@@ -13175,10 +13174,8 @@ fn linux_resolve_path(
     let mut parts: [&[u8]; 16] = [b""; 16];
     let mut depth = 0usize;
     if raw_path[0] != b'/' {
-        if (dirfd as i32) != LINUX_AT_FDCWD {
-            return Err((-LINUX_EBADF, false));
-        }
-        for comp in cwd.split(|&b| b == b'/') {
+        let start = linux_start_of_path(proc, dirfd).map_err(|errno| (errno, false))?;
+        for comp in start.split(|&b| b == b'/') {
             if comp.is_empty() {
                 continue;
             }
@@ -13359,40 +13356,29 @@ fn linux_landlock_finds<I: LoadedIo>(
     }
 }
 
-/// Whether the policies of the process let it open `norm` with the access mode `acc`, and with
-/// `O_CREAT`, `O_TRUNC` and `O_DIRECTORY` if they are set. What the path names decides which
-/// rights that takes.
+/// Whether the policies of the process let an `open` of `norm` take `step`, which nothing else
+/// stands in the way of. A directory takes a right of its own.
 #[inline(never)]
 fn linux_landlock_open<I: LoadedIo>(
     proc: &mut LinuxProcState,
-    mut services: Option<&mut I>,
+    services: Option<&mut I>,
     norm: &str,
-    acc: u64,
-    (creat, trunc, want_dir): (bool, bool, bool),
-    budget: &mut AllocBudget,
+    opening: Opening,
+    is_dir: bool,
+    step: Step,
 ) -> Result<(), i64> {
-    let found = linux_landlock_finds(proc, services.as_deref_mut(), norm, budget)?;
     let right = |on: bool, right: u64| if on { right } else { 0 };
-    // The fourth access mode reads and writes nothing, and needs no right.
-    let reads = acc == 0 || acc == LINUX_O_RDWR;
-    let writes = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
-    let ll_access = match found {
-        Some(stat) if is_directory(&stat) => {
-            if acc != 0 || creat || trunc {
-                return Err(-LINUX_EISDIR);
+    let ll_access = if is_dir {
+        LINUX_LANDLOCK_ACCESS_FS_READ_DIR
+    } else {
+        // The fourth access mode reads and writes nothing, and needs no right.
+        right(opening.reads(), LINUX_LANDLOCK_ACCESS_FS_READ_FILE)
+            | right(opening.writes(), LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE)
+            | match step {
+                Step::Open => 0,
+                Step::Empty => LINUX_LANDLOCK_ACCESS_FS_TRUNCATE,
+                Step::Create => LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
             }
-            LINUX_LANDLOCK_ACCESS_FS_READ_DIR
-        }
-        Some(_) if want_dir => return Err(-LINUX_ENOTDIR),
-        None if want_dir || !creat => return Err(-LINUX_ENOENT),
-        found => {
-            right(reads, LINUX_LANDLOCK_ACCESS_FS_READ_FILE)
-                | right(writes, LINUX_LANDLOCK_ACCESS_FS_WRITE_FILE)
-                | match found {
-                    Some(_) => right(trunc, LINUX_LANDLOCK_ACCESS_FS_TRUNCATE),
-                    None => LINUX_LANDLOCK_ACCESS_FS_MAKE_REG,
-                }
-        }
     };
     linux_landlock_check_path(proc, services, norm, ll_access)
 }
@@ -13715,12 +13701,11 @@ fn linux_fd_of_path(norm: &str) -> Option<u64> {
 fn linux_open_again<'a>(
     proc: &mut LinuxProcState,
     fd: u64,
-    access: u64,
-    (want_dir, excl): (bool, bool),
+    opening: Opening,
     path: &'a mut [u8; 69],
 ) -> Result<&'a str, i64> {
     let file = proc.file_of(fd).and_then(|file| proc.fds[file].as_ref());
-    let again = match (file, access) {
+    let again = match (file, opening.flags() & LINUX_O_ACCMODE) {
         (Some(LinuxFd::Memory { minor, .. }), _) => {
             let device = MEMORY_DEVICES.iter().find(|device| device.1 == *minor);
             let name = device.map_or("", |device| device.0);
@@ -13763,12 +13748,10 @@ fn linux_open_again<'a>(
         (None, _) => return Err(-LINUX_ENOENT),
         _ => return Err(-LINUX_ENXIO),
     };
-    if excl {
-        return Err(-LINUX_EEXIST);
-    }
-    if want_dir {
-        return Err(-LINUX_ENOTDIR);
-    }
+    opening.step(Found::File {
+        reads: Ok(()),
+        writes: Ok(()),
+    })?;
     let ends = match again {
         LinuxFd::PipeRead(pipe) => Some((pipe, 1, 0)),
         LinuxFd::PipeWrite(pipe) => Some((pipe, 0, 1)),
@@ -14137,90 +14120,19 @@ fn linux_open_dir<I: LoadedIo>(
     .map_or_else(|e| e, |f| f as i64)
 }
 
-/// The flags of `open` that `F_GETFL` does not report, or that have a place of
-/// their own.
-const OPEN_NOT_KEPT: u64 = LINUX_O_CREAT
-    | LINUX_O_EXCL
-    | LINUX_O_NOCTTY
-    | LINUX_O_TRUNC
-    | LINUX_O_NONBLOCK
-    | LINUX_O_CLOEXEC;
-
-/// The flags of `open` that have other bits on the other ISA.
-struct OpenBits {
-    directory: u64,
-    nofollow: u64,
-    largefile: u64,
-    /// More than one bit: `O_DIRECTORY` is in it.
-    tmpfile: u64,
-}
-
-impl OpenBits {
-    fn of(isa: TargetIsa) -> Self {
-        use linux_abi::{aarch64, x86_64};
-        match isa {
-            TargetIsa::X86_64 => Self {
-                directory: x86_64::open::O_DIRECTORY,
-                nofollow: x86_64::open::O_NOFOLLOW,
-                largefile: x86_64::open::O_LARGEFILE,
-                tmpfile: x86_64::open_whole::O_TMPFILE,
-            },
-            TargetIsa::Aarch64 => Self {
-                directory: aarch64::open::O_DIRECTORY,
-                nofollow: aarch64::open::O_NOFOLLOW,
-                largefile: aarch64::open::O_LARGEFILE,
-                tmpfile: aarch64::open_whole::O_TMPFILE,
-            },
-        }
-    }
-}
-
-/// The flags of an `open`, if this kernel does what each of them asks for. If
-/// not, the call fails as `open(2)` says for a file system without it, and the
-/// audit log gets a gap record (plan §14.12).
+/// What an `open` with these flags does, if this kernel does what each of them
+/// asks for. If not, the audit log gets a gap record (plan §14.12).
 #[inline(never)]
-fn linux_open_flags<I: LoadedIo>(
+fn linux_opening<I: LoadedIo>(
     proc: &mut LinuxProcState,
     services: Option<&mut I>,
-    bits: &OpenBits,
+    isa: TargetIsa,
     flags: u64,
-) -> Result<u64, i64> {
-    let flags = u64::from(flags as u32);
-    if flags & LINUX_O_PATH != 0 {
-        // `open(2)`: it ignores all others.
-        let with = LINUX_O_PATH | LINUX_O_CLOEXEC | bits.directory | bits.nofollow;
-        return Ok(flags & with);
-    }
-    // Nothing here has a time of last access or a controlling terminal, and
-    // every offset has 64 bits.
-    let honoured = LINUX_O_ACCMODE
-        | LINUX_O_CREAT
-        | LINUX_O_EXCL
-        | LINUX_O_NOCTTY
-        | LINUX_O_TRUNC
-        | LINUX_O_APPEND
-        | LINUX_O_NONBLOCK
-        | LINUX_O_SYNC
-        | LINUX_O_NOATIME
-        | LINUX_O_CLOEXEC
-        | bits.directory
-        | bits.nofollow
-        | bits.largefile;
-    let mut other = flags & !honoured;
-    if flags & LINUX_O_SYNC & !LINUX_O_DSYNC != 0 && flags & LINUX_O_DSYNC == 0 {
-        other |= flags & LINUX_O_SYNC;
-    }
-    if other == 0 {
-        // Linux does not make directories here, and refuses to be asked.
-        if flags & LINUX_O_CREAT != 0 && flags & bits.directory != 0 {
-            return Err(-LINUX_EINVAL);
-        }
-        return Ok(flags);
-    }
-    let errno = if flags & bits.tmpfile == bits.tmpfile {
-        -LINUX_EOPNOTSUPP
-    } else {
-        -LINUX_EINVAL
+) -> Result<Opening, i64> {
+    let (errno, other) = match Opening::new(isa, flags) {
+        Ok(opening) => return Ok(opening),
+        Err(BadFlags::Refused(errno)) => return Err(errno),
+        Err(BadFlags::Missing { errno, flags }) => (errno, flags),
     };
     let mut text = [0; 16];
     let mut bs = BoundedSlice::new(&mut text);
@@ -14266,36 +14178,244 @@ fn linux_open<I: LoadedIo>(
     (flags, mode): (u64, u64),
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
-    let bits = OpenBits::of(isa);
-    let flags = match linux_open_flags(proc, services.as_deref_mut(), &bits, flags) {
-        Ok(flags) => flags,
+    let opening = match linux_opening(proc, services.as_deref_mut(), isa, flags) {
+        Ok(opening) => opening,
         Err(errno) => return Ok(errno),
     };
-    let how = (flags, mode);
-    let opened = linux_openat(enter, proc, services, &bits, dirfd, path_va, how, budget)?;
+    let how = (opening, mode);
+    let opened = linux_openat(enter, proc, services, dirfd, path_va, how, budget)?;
     if let Ok(number) = u64::try_from(opened)
         && let Some(file) = proc.file_of(number)
     {
-        // Linux always reports the first, but for a path alone.
-        let large = match flags & LINUX_O_PATH {
-            0 => bits.largefile,
-            _ => 0,
-        };
-        proc.kept[file] = ((flags | large) & !OPEN_NOT_KEPT) as u32;
+        proc.kept[file] = opening.kept() as u32;
     }
     Ok(opened)
 }
 
+/// What an `open` of `norm` finds there, and its status if the volume has it.
+/// `None` if this kernel has no such path.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+fn linux_open_finds<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    norm: &str,
+    opening: Opening,
+) -> Result<Option<(Found, Option<Ext4Stat>)>, i64> {
+    const DEVICE: Found = Found::File {
+        reads: Ok(()),
+        writes: Ok(()),
+    };
+    // The kernel writes these, and nobody else.
+    const REPORT: Found = Found::File {
+        reads: Ok(()),
+        writes: Err(-LINUX_EROFS),
+    };
+    let rel = match norm {
+        "" | "dev" | "etc" | "proc" | "proc/self" => {
+            return Ok(Some((Found::Dir(Ok(())), None)));
+        }
+        "etc/os-release" | "proc/self/status" | "proc/self/witness" | "proc/self/warden"
+        | "proc/self/labels" | "proc/self/atlas" | "proc/self/mcp" | "proc/self/session" => {
+            return Ok(Some((REPORT, None)));
+        }
+        "data" => "",
+        _ if norm == "dev/mcp" || memory_device(norm).is_some() => {
+            return Ok(Some((DEVICE, None)));
+        }
+        _ => match norm.strip_prefix("data/") {
+            Some(rel) => rel,
+            None => return Ok(None),
+        },
+    };
+    let svc = services.ok_or(-LINUX_ENOENT)?;
+    linux_ext4_ready(proc, svc, false)?;
+    if !rel.is_empty() {
+        linux_data_path(proc, Some(&mut *svc), rel)?;
+    }
+    let changes = linux_ext4_ready(proc, svc, true);
+    // What its owner, who runs every program, may do with what is there.
+    let may = |mode: u16, need: u16| {
+        if mode & need == need {
+            Ok(())
+        } else {
+            Err(-LINUX_EACCES)
+        }
+    };
+    // One that is open may not be on the disk yet. A file that is gone has no
+    // name.
+    let held = proc.file_named(rel).filter(|_| !rel.is_empty());
+    let held = held.and_then(|at| proc.files[at].as_ref());
+    match held.map_or_else(|| svc.ext4_stat(rel), |file| Ok(file.stat)) {
+        Ok(stat) => {
+            let reads = may(stat.mode, 0o400);
+            let found = match stat.mode & 0xF000 {
+                0x4000 => Found::Dir(reads),
+                0x8000 => Found::File {
+                    reads,
+                    writes: changes.and(may(stat.mode, 0o200)),
+                },
+                0xA000 if !opening.follows() => Found::Link,
+                _ => return Err(-LINUX_EIO),
+            };
+            Ok(Some((found, Some(stat))))
+        }
+        // The directory matters only to one that makes the file.
+        Err("enoent") if !opening.creates() => Ok(Some((Found::Nothing(Ok(())), None))),
+        Err("enoent") => {
+            let (above, _) = ext4_split_parent(rel).ok_or(-LINUX_ENOENT)?;
+            if !above.is_empty() && proc.file_named(above).is_some() {
+                return Err(-LINUX_ENOTDIR);
+            }
+            let above = svc.ext4_stat(above).map_err(linux_map_ext4_err)?;
+            if !is_directory(&above) {
+                return Err(-LINUX_ENOTDIR);
+            }
+            let may_add = changes.and(may(above.mode, 0o300));
+            Ok(Some((Found::Nothing(may_add), None)))
+        }
+        Err(e) => Err(linux_path_error(proc, Some(svc), e, rel)),
+    }
+}
+
+/// Open `norm`, which is not on the volume, for an `open` that may.
+#[inline(never)]
+fn linux_open_virtual<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    services: Option<&mut I>,
+    norm: &str,
+    opening: Opening,
+    budget: &mut AllocBudget,
+) -> Result<i64, i64> {
+    let (readable, writable) = (opening.reads(), opening.writes());
+    let file = if let Some((stat, records)) = linux_virtual_dir(norm, budget)? {
+        let (path, path_len) = pack_dir_path(norm);
+        LinuxFd::Dir {
+            path,
+            path_len,
+            gone: false,
+            records,
+            pos: 0,
+            stat,
+        }
+    } else if let Some(minor) = memory_device(norm) {
+        LinuxFd::Memory {
+            minor,
+            readable,
+            writable,
+        }
+    } else if norm == "dev/mcp" {
+        LinuxFd::McpDevice {
+            reply_buf: Vec::new(),
+            reply_pos: 0,
+            readable,
+            writable,
+        }
+    } else {
+        let data = match norm {
+            "etc/os-release" => {
+                let bytes = services.and_then(|svc| svc.os_release());
+                linux_copy_vec(bytes.ok_or(-LINUX_ENOENT)?, budget)?
+            }
+            "proc/self/status" => linux_build_status(&proc.task, budget)?,
+            "proc/self/witness" => {
+                let svc = services.ok_or(-LINUX_ENOENT)?;
+                let mut log = alloc_zeroed_buf(3072, budget).ok_or(-LINUX_ENOMEM)?;
+                let (_, len) = svc.witness_read(&mut log).map_err(|err| match err {
+                    "no_dev" => -LINUX_ENOENT,
+                    _ => -LINUX_EIO,
+                })?;
+                log.truncate(len);
+                log
+            }
+            "proc/self/warden" => proc.warden.format_status(proc.audit_degraded, budget)?,
+            "proc/self/labels" => {
+                let binds = proc.task.binds;
+                proc.warden.format_labels(&proc.sandbox, binds, budget)?
+            }
+            "proc/self/atlas" => format_atlas_proc(services, budget)?,
+            "proc/self/mcp" => proc.agent.format_mcp(budget)?,
+            "proc/self/session" => proc.agent.format_session(budget)?,
+            _ => return Err(-LINUX_ENOENT),
+        };
+        LinuxFd::StaticFile { data, pos: 0 }
+    };
+    proc.alloc_fd(file).map(|number| number as i64)
+}
+
+/// Take `step` for an `open` of `norm` on the volume, which has the status `stat`
+/// there unless the file is new.
+#[inline(never)]
+fn linux_open_data<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    svc: &mut I,
+    (norm, stat): (&str, Option<Ext4Stat>),
+    step: Step,
+    (opening, mode): (Opening, u64),
+    budget: &mut AllocBudget,
+) -> Result<i64, i64> {
+    let rel = norm.strip_prefix("data/").unwrap_or("");
+    let Some(stat) = stat else {
+        let stat = Ext4Stat {
+            ino: 0,
+            mode: 0x8000 | mode as u16 & 0o7777 & !proc.task.umask,
+            nlink: 1,
+            size: 0,
+            blocks_512: 0,
+        };
+        let body = FileBody::Whole {
+            buf: Vec::new(),
+            owed: Owed::Bytes,
+        };
+        let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
+        return Ok(proc.open_new_file(file, opening));
+    };
+    match stat.mode & 0xF000 {
+        0x4000 => return Ok(linux_open_dir(proc, svc, norm, stat, budget)),
+        0x8000 => {}
+        _ => return Err(-LINUX_EIO),
+    }
+    let empties = step == Step::Empty;
+    if empties && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
+        linux_witness_record(
+            Some(svc),
+            WITNESS_KIND_POLICY_DENY,
+            WITNESS_DECISION_DENY,
+            LINUX_EACCES as u8,
+            rel,
+        )?;
+        return Err(-LINUX_EACCES);
+    }
+    if let Some(at) = proc.file_named(rel) {
+        return Ok(proc.open_file(at, opening));
+    }
+    let size = stat.size as usize;
+    let body = if size > EXT4_MAX_FILE_BYTES && !empties {
+        let map = svc.ext4_open_file(rel).map_err(linux_map_ext4_err)?;
+        FileBody::Large(LargeFile::new(map))
+    } else {
+        let mut buf = Vec::new();
+        if size > 0 && !empties {
+            // A sync writes the buffer back as the whole file, so this is only
+            // for a file that fits (`fos-tm82l`).
+            buf = alloc_zeroed_buf(size, budget).ok_or(-LINUX_ENOMEM)?;
+            let len = svc.ext4_read_file(rel, &mut buf);
+            buf.truncate(len.map_err(linux_map_ext4_err)?);
+        }
+        let owed = Owed::Nothing;
+        FileBody::Whole { buf, owed }
+    };
+    let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
+    Ok(proc.open_new_file(file, opening))
+}
+
+#[inline(never)]
 fn linux_openat<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
-    bits: &OpenBits,
     dirfd: u64,
     path_va: u64,
-    (flags, mode): (u64, u64),
+    (opening, mode): (Opening, u64),
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
     let Some(mut path_buf) = alloc_zeroed_buf(128, budget) else {
@@ -14309,8 +14429,7 @@ fn linux_openat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
         Err((errno, escaped)) => {
             if escaped
@@ -14330,375 +14449,67 @@ fn linux_openat<I: LoadedIo>(
     let Ok(norm) = core::str::from_utf8(&norm_buf[..norm_len]) else {
         return Ok(-LINUX_EINVAL);
     };
-    let acc = flags & LINUX_O_ACCMODE;
-    let path_only = flags & LINUX_O_PATH != 0;
-    let readable = (acc == 0 || acc == LINUX_O_RDWR) && !path_only;
-    let writable = acc == LINUX_O_WRONLY || acc == LINUX_O_RDWR;
-    let creat = (flags & LINUX_O_CREAT) != 0;
-    let trunc = (flags & LINUX_O_TRUNC) != 0;
-    // What it needs permission for. `open(2)`: the fourth access mode needs
-    // both and gives neither.
-    let reads = readable || acc == LINUX_O_ACCMODE;
-    let writes = writable || acc == LINUX_O_ACCMODE || trunc;
-    let want_dir = flags & bits.directory != 0;
-    let excl = creat && flags & LINUX_O_EXCL != 0;
-    // Each path that names a descriptor is a symbolic link.
-    if linux_fd_of_path(norm).is_some() && flags & (bits.nofollow | LINUX_O_PATH) != 0 {
-        if !path_only {
-            return Ok(-LINUX_ELOOP);
+    let opening = match opening.at(raw_path.as_bytes()) {
+        Ok(opening) => opening,
+        Err(errno) => return Ok(errno),
+    };
+    // Each path that names a descriptor is a symbolic link. Those in `/dev` are
+    // there whether it is open or not.
+    let fd = linux_fd_of_path(norm);
+    if fd.is_some_and(|fd| norm.starts_with("dev/std") || proc.file_of(fd).is_some()) {
+        if opening.path_only() {
+            let (gap, text) = (LinuxGap::OpenFlag, "open:O_PATH-link");
+            return Ok(linux_gap(proc, services, gap, -LINUX_EINVAL, text));
         }
-        let (gap, text) = (LinuxGap::OpenFlag, "open:O_PATH-link");
-        return Ok(linux_gap(proc, services, gap, -LINUX_EINVAL, text));
+        if !opening.follows() {
+            return Ok(opening.step(Found::Link).err().unwrap_or(-LINUX_ELOOP));
+        }
     }
     let mut named = [0u8; BOOT_MAX_NORM_PATH];
-    let norm = match linux_fd_of_path(norm) {
+    let norm = match fd {
         None => norm,
-        Some(fd) => match linux_open_again(proc, fd, acc, (want_dir, excl), &mut named) {
+        Some(fd) => match linux_open_again(proc, fd, opening, &mut named) {
             Ok(path) => path,
             Err(done) => return Ok(done),
         },
     };
-
-    if excl && linux_resolve_stat(proc, services.as_deref_mut(), norm, budget).is_ok() {
-        return Ok(-LINUX_EEXIST);
-    }
-    if !path_only && proc.sandbox.confines_paths(proc.task.binds) {
-        let how = (creat, trunc, want_dir);
+    let (found, stat) = match linux_open_finds(proc, services.as_deref_mut(), norm, opening) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            // Confinement (`FOS-INV-10`, Bet B4/B5): record Witness denial, fail
+            // closed if Witness corrupt.
+            let denied = linux_witness_record(
+                services,
+                WITNESS_KIND_POLICY_DENY,
+                WITNESS_DECISION_DENY,
+                LINUX_ENOENT as u8,
+                raw_path,
+            );
+            return Ok(denied.err().unwrap_or(-LINUX_ENOENT));
+        }
+        Err(errno) => return Ok(errno),
+    };
+    let step = match opening.step(found) {
+        Ok(step) => step,
+        Err(errno) => return Ok(errno),
+    };
+    if !opening.path_only() && proc.sandbox.confines_paths(proc.task.binds) {
+        let is_dir = matches!(found, Found::Dir(_));
         let io = services.as_deref_mut();
-        if let Err(errno) = linux_landlock_open(proc, io, norm, acc, how, budget) {
+        if let Err(errno) = linux_landlock_open(proc, io, norm, opening, is_dir, step) {
             return Ok(errno);
         }
     }
-
-    if let Some((stat, records)) = match linux_virtual_dir(norm, budget) {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
-    } {
-        if writes || creat {
-            return Ok(-LINUX_EISDIR);
+    let opened = if norm == "data" || norm.starts_with("data/") {
+        let there = (norm, stat);
+        match services {
+            Some(svc) => linux_open_data(proc, svc, there, step, (opening, mode), budget),
+            None => Err(-LINUX_ENOENT),
         }
-        let (path, path_len) = pack_dir_path(norm);
-        return Ok(proc
-            .alloc_fd(LinuxFd::Dir {
-                path,
-                path_len,
-                gone: false,
-                records,
-                pos: 0,
-                stat,
-            })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if let Some(minor) = memory_device(norm) {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        return Ok(proc
-            .alloc_fd(LinuxFd::Memory {
-                minor,
-                readable,
-                writable,
-            })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "dev/mcp" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        return Ok(proc
-            .alloc_fd(LinuxFd::McpDevice {
-                reply_buf: Vec::new(),
-                reply_pos: 0,
-                readable,
-                writable,
-            })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "etc/os-release" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let Some(bytes) = services.and_then(|s| s.os_release()) else {
-            return Ok(-LINUX_ENOENT);
-        };
-        let data = match linux_copy_vec(bytes, budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/status" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match linux_build_status(&proc.task, budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/witness" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let Some(svc) = services else {
-            return Ok(-LINUX_ENOENT);
-        };
-        let Some(mut tmp) = alloc_zeroed_buf(3072, budget) else {
-            return Ok(-LINUX_ENOMEM);
-        };
-        let (_, n) = match svc.witness_read(&mut tmp) {
-            Ok(pair) => pair,
-            Err("no_dev") => return Ok(-LINUX_ENOENT),
-            Err(_) => return Ok(-LINUX_EIO),
-        };
-        tmp.truncate(n);
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/warden" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match proc.warden.format_status(proc.audit_degraded, budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/labels" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match proc
-            .warden
-            .format_labels(&proc.sandbox, proc.task.binds, budget)
-        {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/atlas" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match format_atlas_proc(services, budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/mcp" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match proc.agent.format_mcp(budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "proc/self/session" {
-        if want_dir {
-            return Ok(-LINUX_ENOTDIR);
-        }
-        if writes || creat {
-            return Ok(-LINUX_EROFS);
-        }
-        let tmp = match proc.agent.format_session(budget) {
-            Ok(v) => v,
-            Err(e) => return Ok(e),
-        };
-        return Ok(proc
-            .alloc_fd(LinuxFd::StaticFile { data: tmp, pos: 0 })
-            .map_or_else(|e| e, |f| f as i64));
-    }
-    if norm == "data" {
-        if writes || creat {
-            return Ok(-LINUX_EISDIR);
-        }
-        let Some(svc) = services else {
-            return Ok(-LINUX_ENOENT);
-        };
-        if let Err(e) = linux_ext4_ready(proc, svc, false) {
-            return Ok(e);
-        }
-        let stat = match svc.ext4_stat("") {
-            Ok(s) => s,
-            Err(e) => return Ok(linux_map_ext4_err(e)),
-        };
-        return Ok(linux_open_dir(proc, svc, norm, stat, budget));
-    }
-    if let Some(rel) = norm.strip_prefix("data/") {
-        let Some(svc) = services else {
-            return Ok(-LINUX_ENOENT);
-        };
-        if let Err(e) = linux_ext4_ready(proc, svc, writes) {
-            return Ok(e);
-        }
-        if let Err(e) = linux_data_path(proc, Some(&mut *svc), rel) {
-            return Ok(e);
-        }
-        // What its owner, who runs every program, may do with what is there.
-        let needs = if reads { 0o400 } else { 0 } | if writes { 0o200 } else { 0 };
-        let refused = |mode: u16| mode & needs != needs;
-        if let Some(at) = proc.file_named(rel) {
-            if excl {
-                return Ok(-LINUX_EEXIST);
-            }
-            let mode = proc.files[at].as_ref().map_or(0, |file| file.stat.mode);
-            if want_dir {
-                return Ok(-LINUX_ENOTDIR);
-            }
-            if refused(mode) {
-                return Ok(-LINUX_EACCES);
-            }
-            if trunc && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
-                let denied = linux_witness_record(
-                    Some(svc),
-                    WITNESS_KIND_POLICY_DENY,
-                    WITNESS_DECISION_DENY,
-                    LINUX_EACCES as u8,
-                    rel,
-                );
-                return Ok(denied.err().unwrap_or(-LINUX_EACCES));
-            }
-            return Ok(proc.open_file(at, flags));
-        }
-        match svc.ext4_stat(rel) {
-            Ok(st) if st.mode & 0xF000 == 0xA000 && flags & bits.nofollow != 0 && !path_only => {
-                return Ok(-LINUX_ELOOP);
-            }
-            Ok(st) if refused(st.mode) && !(want_dir && st.mode & 0xF000 != 0x4000) => {
-                return Ok(-LINUX_EACCES);
-            }
-            Ok(st) if (st.mode & 0xF000) == 0x4000 => {
-                if writes || creat {
-                    return Ok(-LINUX_EISDIR);
-                }
-                return Ok(linux_open_dir(proc, svc, norm, st, budget));
-            }
-            Ok(st) if (st.mode & 0xF000) == 0x8000 => {
-                if want_dir {
-                    return Ok(-LINUX_ENOTDIR);
-                }
-                if trunc && (proc.audit_degraded || !proc.warden.may_write_fs(rel, budget)) {
-                    let denied = linux_witness_record(
-                        Some(svc),
-                        WITNESS_KIND_POLICY_DENY,
-                        WITNESS_DECISION_DENY,
-                        LINUX_EACCES as u8,
-                        rel,
-                    );
-                    return Ok(denied.err().unwrap_or(-LINUX_EACCES));
-                }
-                let size = st.size as usize;
-                let body = if size == 0 || trunc {
-                    FileBody::Whole {
-                        buf: Vec::new(),
-                        owed: Owed::Nothing,
-                    }
-                } else if size > EXT4_MAX_FILE_BYTES {
-                    match svc.ext4_open_file(rel) {
-                        Ok(map) => FileBody::Large(LargeFile::new(map)),
-                        Err(e) => return Ok(linux_map_ext4_err(e)),
-                    }
-                } else {
-                    // A sync writes the buffer back as the whole file, so this
-                    // is only for a file that fits (`fos-tm82l`).
-                    let Some(mut buf) = alloc_zeroed_buf(size, budget) else {
-                        return Ok(-LINUX_ENOMEM);
-                    };
-                    match svc.ext4_read_file(rel, &mut buf) {
-                        Ok(n) => buf.truncate(n),
-                        Err(e) => return Ok(linux_map_ext4_err(e)),
-                    }
-                    let owed = Owed::Nothing;
-                    FileBody::Whole { buf, owed }
-                };
-                let file = OpenFile::new(rel, st, proc.warden.is_secret_rel(rel), body);
-                return Ok(proc.open_new_file(file, flags));
-            }
-            Ok(_) => return Ok(-LINUX_EIO),
-            Err("enoent") => {
-                if want_dir || !creat {
-                    return Ok(-LINUX_ENOENT);
-                }
-                if let Some((parent, _)) = ext4_split_parent(rel)
-                    && !parent.is_empty()
-                {
-                    match svc.ext4_stat(parent) {
-                        Ok(pst) if (pst.mode & 0xF000) == 0x4000 => {}
-                        Ok(_) => return Ok(-LINUX_ENOTDIR),
-                        Err(e) => return Ok(linux_map_ext4_err(e)),
-                    }
-                }
-                if let Err(e) = linux_ext4_ready(proc, svc, true) {
-                    return Ok(e);
-                }
-                let stat = Ext4Stat {
-                    ino: 0,
-                    mode: 0x8000 | mode as u16 & 0o7777 & !proc.task.umask,
-                    nlink: 1,
-                    size: 0,
-                    blocks_512: 0,
-                };
-                let body = FileBody::Whole {
-                    buf: Vec::new(),
-                    owed: Owed::Bytes,
-                };
-                let file = OpenFile::new(rel, stat, proc.warden.is_secret_rel(rel), body);
-                return Ok(proc.open_new_file(file, flags));
-            }
-            Err(e) => return Ok(linux_path_error(proc, Some(svc), e, rel)),
-        }
-    }
-    // Confinement (`FOS-INV-10`, Bet B4/B5): record Witness denial, fail closed if Witness corrupt.
-    if let Err(e) = linux_witness_record(
-        services,
-        WITNESS_KIND_POLICY_DENY,
-        WITNESS_DECISION_DENY,
-        LINUX_ENOENT as u8,
-        raw_path,
-    ) {
-        return Ok(e);
-    }
-    Ok(-LINUX_ENOENT)
+    } else {
+        linux_open_virtual(proc, services, norm, opening, budget)
+    };
+    Ok(opened.unwrap_or_else(|errno| errno))
 }
 
 #[inline(never)]
@@ -15552,7 +15363,7 @@ fn linux_read_fd<I: LoadedIo>(
     fd: u64,
     buf_va: u64,
     count: u64,
-    explicit_off: Option<i64>,
+    explicit_off: Option<usize>,
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
     let want = usize::try_from(count)
@@ -15568,8 +15379,8 @@ fn linux_read_fd<I: LoadedIo>(
         _ => None,
     };
     if let Some(p_idx) = read_pipe_idx {
-        if explicit_off.is_some() {
-            return Ok(-LINUX_ESPIPE);
+        if want == 0 {
+            return Ok(0);
         }
         let Some(pipe) = proc.pipes.get_mut(p_idx).and_then(Option::as_mut) else {
             return Ok(-LINUX_EBADF);
@@ -15600,28 +15411,18 @@ fn linux_read_fd<I: LoadedIo>(
         }
         return Ok(if pipe.writers == 0 { 0 } else { -LINUX_EAGAIN });
     }
-    if matches!(proc.fds[idx], Some(LinuxFd::TimerFd { .. })) {
-        proc.read_clock(enter, 0)?;
-    }
-    let now = proc.now;
     let degraded = proc.audit_degraded;
     let warden = &mut proc.warden;
     let Some(entry) = proc.fds[idx].as_mut() else {
         return Ok(-LINUX_EBADF);
     };
     match entry {
-        LinuxFd::Memory {
-            readable: false, ..
-        } => Ok(-LINUX_EBADF),
         LinuxFd::Memory { minor, .. } => {
             let minor = *minor;
             linux_read_memory(enter, proc.csprng.as_mut(), minor, want, buf_va, budget)
         }
         LinuxFd::Console => Ok(0),
         LinuxFd::ConsoleIn => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if want == 0 {
                 return Ok(0);
             }
@@ -15644,66 +15445,19 @@ fn linux_read_fd<I: LoadedIo>(
                 Err(_) => Ok(-LINUX_EIO),
             }
         }
-        LinuxFd::Dir { .. } => Ok(-LINUX_EISDIR),
-        LinuxFd::PipeWrite(_)
+        LinuxFd::Dir { .. }
+        | LinuxFd::PipeWrite(_)
         | LinuxFd::PipeRead(_)
         | LinuxFd::UnixSocket { .. }
+        | LinuxFd::EventFd { .. }
+        | LinuxFd::TimerFd { .. }
         | LinuxFd::Epoll(_)
         | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
-        LinuxFd::EventFd {
-            counter, semaphore, ..
-        } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
-            if want < 8 {
-                return Ok(-LINUX_EINVAL);
-            }
-            if *counter == 0 {
-                return Ok(-LINUX_EAGAIN);
-            }
-            let (val, next_counter) = if *semaphore {
-                (1u64, *counter - 1)
-            } else {
-                (*counter, 0u64)
-            };
-            if let Err(errno) = linux_write_user(enter, buf_va, &val.to_le_bytes())? {
-                return Ok(errno);
-            }
-            *counter = next_counter;
-            Ok(8)
-        }
-        LinuxFd::TimerFd { next, interval, .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
-            if want < 8 {
-                return Ok(-LINUX_EINVAL);
-            }
-            let Some(first) = next.filter(|&at| at <= now) else {
-                return Ok(-LINUX_EAGAIN);
-            };
-            // A timer with no interval expires once.
-            let more = (now - first).checked_div(*interval);
-            let expiries = more.unwrap_or(0).saturating_add(1);
-            let next_at = more.map(|_| first.saturating_add(expiries.saturating_mul(*interval)));
-            if let Err(errno) = linux_write_user(enter, buf_va, &expiries.to_le_bytes())? {
-                return Ok(errno);
-            }
-            *next = next_at;
-            Ok(8)
-        }
-        LinuxFd::McpDevice {
-            readable: false, ..
-        } => Ok(-LINUX_EBADF),
         LinuxFd::McpDevice {
             reply_buf,
             reply_pos,
             ..
         } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if *reply_pos >= reply_buf.len() || want == 0 {
                 return Ok(0);
             }
@@ -15717,11 +15471,7 @@ fn linux_read_fd<I: LoadedIo>(
             Ok(take as i64)
         }
         LinuxFd::StaticFile { data, pos } => {
-            let start = match explicit_off {
-                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
-                Some(o) => o as usize,
-                None => *pos,
-            };
+            let start = explicit_off.unwrap_or(*pos);
             if start >= data.len() || want == 0 {
                 return Ok(0);
             }
@@ -15734,23 +15484,11 @@ fn linux_read_fd<I: LoadedIo>(
             }
             Ok(take as i64)
         }
-        LinuxFd::Ext4 {
-            file,
-            pos,
-            readable,
-            ..
-        } => {
+        LinuxFd::Ext4 { file, pos, .. } => {
             let Some(file) = proc.files.get_mut(*file).and_then(Option::as_mut) else {
                 return Ok(-LINUX_EBADF);
             };
-            if !*readable {
-                return Ok(-LINUX_EBADF);
-            }
-            let start = match explicit_off {
-                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
-                Some(o) => o as usize,
-                None => *pos,
-            };
+            let start = explicit_off.unwrap_or(*pos);
             let name = core::str::from_utf8(&file.name[..usize::from(file.name_len)]);
             let (Ok(name), is_secret) = (name, file.is_secret) else {
                 return Ok(-LINUX_EINVAL);
@@ -15794,8 +15532,8 @@ fn linux_read_fd<I: LoadedIo>(
             Ok(take as i64)
         }
         LinuxFd::TcpSocket { stream, .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
+            if want == 0 {
+                return Ok(0);
             }
             let Some(stream) = stream.first_mut() else {
                 return Ok(-LINUX_ENOTCONN);
@@ -15837,9 +15575,6 @@ fn linux_read_fd<I: LoadedIo>(
             Ok(take as i64)
         }
         LinuxFd::TcpServerConn { rx_buf, rx_pos, .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if *rx_pos >= rx_buf.len() || want == 0 {
                 return Ok(0);
             }
@@ -15862,9 +15597,6 @@ fn linux_read_fd<I: LoadedIo>(
             Ok(take as i64)
         }
         LinuxFd::UdpSocket { rx_buf, rx_pos, .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if *rx_pos >= rx_buf.len() || want == 0 {
                 return Ok(0);
             }
@@ -15888,9 +15620,6 @@ fn linux_read_fd<I: LoadedIo>(
         }
     }
 }
-
-/// The most parts of one `readv` or `writev`.
-const BOOT_MAX_PARTS: usize = 16;
 
 /// The pipe that a write to the open file `file` goes into, if that is the end
 /// of one or a socket of a pair. The errno is for one that no longer writes.
@@ -16010,6 +15739,73 @@ fn linux_read_parts(
     Ok(Ok(()))
 }
 
+/// Put `bytes` into `parts` in order, and say how many went in before a part
+/// that the program does not have. The errno is for the first part.
+fn linux_fill_parts(
+    enter: &mut LoadedEntry<'_>,
+    parts: &[Part],
+    bytes: &[u8],
+) -> Result<Result<usize, i64>, &'static str> {
+    let mut done = 0;
+    for &(va, len) in parts {
+        let left = &bytes[done..];
+        let take = usize::try_from(len).map_or(left.len(), |len| len.min(left.len()));
+        if let Err(errno) = linux_write_user(enter, va, &left[..take])? {
+            return Ok(if done > 0 { Ok(done) } else { Err(errno) });
+        }
+        done += take;
+    }
+    Ok(Ok(done))
+}
+
+/// Read an `eventfd` or a `timerfd`, which give eight bytes or nothing.
+#[inline(never)]
+fn linux_read_counter(
+    enter: &mut LoadedEntry<'_>,
+    proc: &mut LinuxProcState,
+    file: usize,
+    parts: &[Part],
+) -> Result<i64, &'static str> {
+    if parts.iter().map(|part| part.1).fold(0, u64::saturating_add) < 8 {
+        return Ok(-LINUX_EINVAL);
+    }
+    if matches!(proc.fds[file], Some(LinuxFd::TimerFd { .. })) {
+        proc.read_clock(enter, 0)?;
+    }
+    let now = proc.now;
+    let value = match &proc.fds[file] {
+        Some(LinuxFd::EventFd { counter: 0, .. }) => None,
+        Some(LinuxFd::EventFd {
+            semaphore: true, ..
+        }) => Some(1),
+        Some(LinuxFd::EventFd { counter, .. }) => Some(*counter),
+        Some(LinuxFd::TimerFd { next, interval, .. }) => {
+            let first = next.filter(|&at| at <= now);
+            // A timer with no interval expires once.
+            first.map(|first| {
+                let more = (now - first).checked_div(*interval);
+                more.unwrap_or(0).saturating_add(1)
+            })
+        }
+        _ => return Ok(-LINUX_EBADF),
+    };
+    let Some(value) = value else {
+        return Ok(-LINUX_EAGAIN);
+    };
+    if let Err(errno) = linux_fill_parts(enter, parts, &value.to_le_bytes())? {
+        return Ok(errno);
+    }
+    match &mut proc.fds[file] {
+        Some(LinuxFd::EventFd { counter, .. }) => *counter -= value,
+        Some(LinuxFd::TimerFd { next, interval, .. }) => {
+            let again = next.filter(|_| *interval > 0);
+            *next = again.map(|first| first.saturating_add(value.saturating_mul(*interval)));
+        }
+        _ => {}
+    }
+    Ok(8)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn linux_write_fd<I: LoadedIo>(
@@ -16019,7 +15815,7 @@ fn linux_write_fd<I: LoadedIo>(
     fd: u64,
     buf_va: u64,
     count: u64,
-    explicit_off: Option<i64>,
+    explicit_off: Option<usize>,
     budget: &mut AllocBudget,
 ) -> Result<i64, &'static str> {
     let want = usize::try_from(count)
@@ -16030,18 +15826,9 @@ fn linux_write_fd<I: LoadedIo>(
         _ => return Ok(-LINUX_EBADF),
     };
     if let Some(sink) = linux_sink(proc, fd) {
-        if explicit_off.is_some() {
-            return Ok(-LINUX_ESPIPE);
-        }
         return linux_pipe_write(enter, proc, (idx, sink), &[(buf_va, count)], budget);
     }
-    if let Some(LinuxFd::McpDevice { writable, .. }) = proc.fds[idx].as_ref() {
-        if !*writable {
-            return Ok(-LINUX_EBADF);
-        }
-        if explicit_off.is_some() {
-            return Ok(-LINUX_ESPIPE);
-        }
+    if matches!(proc.fds[idx], Some(LinuxFd::McpDevice { .. })) {
         let take = want.min(256);
         if take == 0 {
             return Ok(0);
@@ -16072,27 +15859,11 @@ fn linux_write_fd<I: LoadedIo>(
     };
     match entry {
         LinuxFd::Memory {
-            writable: false, ..
-        } => Ok(-LINUX_EBADF),
-        LinuxFd::Memory {
             minor: FULL_MINOR, ..
         } => Ok(-LINUX_ENOSPC),
-        LinuxFd::Memory { .. } => {
-            let probe = want.min(MAX_LOADED_IO);
-            if probe > 0 {
-                let Some(mut tmp) = alloc_zeroed_buf(probe, budget) else {
-                    return Ok(-LINUX_ENOMEM);
-                };
-                if let Err(errno) = linux_read_user(enter, buf_va, &mut tmp)? {
-                    return Ok(errno);
-                }
-            }
-            Ok(want as i64)
-        }
+        // They take it all without a look, even from where there is nothing.
+        LinuxFd::Memory { .. } => Ok(want as i64),
         LinuxFd::Console => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if want == 0 {
                 return Ok(0);
             }
@@ -16113,9 +15884,6 @@ fn linux_write_fd<I: LoadedIo>(
             }
         }
         LinuxFd::EventFd { counter, .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if want < 8 {
                 return Ok(-LINUX_EINVAL);
             }
@@ -16166,30 +15934,23 @@ fn linux_write_fd<I: LoadedIo>(
         | LinuxFd::Epoll(_)
         | LinuxFd::McpDevice { .. }
         | LinuxFd::LandlockRuleset(_) => Ok(-LINUX_EBADF),
-        LinuxFd::Ext4 {
-            file,
-            pos,
-            writable,
-            ..
-        } => {
+        LinuxFd::Ext4 { file, pos, .. } => {
             let Some(file) = proc.files.get_mut(*file).and_then(Option::as_mut) else {
                 return Ok(-LINUX_EBADF);
             };
-            if !*writable {
-                return Ok(-LINUX_EBADF);
+            if want == 0 {
+                return Ok(0);
             }
             let append = proc.kept[idx] & LINUX_O_APPEND as u32 != 0;
             let start = match explicit_off {
-                Some(o) if o < 0 => return Ok(-LINUX_EINVAL),
                 // `pwrite(2)`: on Linux this goes to the end as well.
                 _ if append => file.size(),
-                Some(o) => o as usize,
+                Some(start) => start,
                 None => *pos,
             };
             let mut services = services;
             let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
-            if want > 0
-                && start.saturating_add(want) > EXT4_MAX_FILE_BYTES
+            if start.saturating_add(want) > EXT4_MAX_FILE_BYTES
                 && matches!(file.body, FileBody::Whole { .. })
                 && let Err(errno) =
                     linux_make_large(file, warden, degraded, services.as_deref_mut(), budget)
@@ -16216,9 +15977,6 @@ fn linux_write_fd<I: LoadedIo>(
             let Some(end) = end.filter(|&end| end <= EXT4_MAX_FILE_BYTES) else {
                 return Ok(-LINUX_EFBIG);
             };
-            if want == 0 {
-                return Ok(0);
-            }
             if end > buf.len() {
                 let Some(mut grown) = alloc_zeroed_buf(end, budget) else {
                     return Ok(-LINUX_ENOMEM);
@@ -16250,9 +16008,6 @@ fn linux_write_fd<I: LoadedIo>(
             shutdown_wr,
             ..
         } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             let Some(stream) = stream.first_mut() else {
                 return Ok(-LINUX_ENOTCONN);
             };
@@ -16298,9 +16053,6 @@ fn linux_write_fd<I: LoadedIo>(
             replied,
             ..
         } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             if *replied {
                 return Ok(-LINUX_EPIPE);
             }
@@ -16340,9 +16092,6 @@ fn linux_write_fd<I: LoadedIo>(
             Ok(take as i64)
         }
         LinuxFd::UdpSocket { .. } => {
-            if explicit_off.is_some() {
-                return Ok(-LINUX_ESPIPE);
-            }
             linux_udp_sendto(enter, proc, services, idx, buf_va, count, 0, 0, budget)
         }
     }
@@ -17158,40 +16907,6 @@ fn linux_flush_server_reply<I: LoadedIo>(
     }
 }
 
-#[inline(never)]
-fn linux_uname(
-    enter: &mut LoadedEntry<'_>,
-    isa: TargetIsa,
-    buf_va: u64,
-    budget: &mut AllocBudget,
-) -> Result<i64, &'static str> {
-    let Some(mut uts) = alloc_zeroed_buf(6 * 65, budget) else {
-        return Ok(-LINUX_ENOMEM);
-    };
-    let put = |uts: &mut [u8], field: usize, text: &[u8]| {
-        let base = field * 65;
-        let n = text.len().min(64);
-        uts[base..base + n].copy_from_slice(&text[..n]);
-    };
-    put(&mut uts, 0, b"Linux");
-    put(&mut uts, 1, b"frankenos-zone");
-    put(&mut uts, 2, b"6.12.0-frankenos");
-    put(&mut uts, 3, b"#1 FrankenOS Graft");
-    put(
-        &mut uts,
-        4,
-        match isa {
-            TargetIsa::X86_64 => b"x86_64",
-            TargetIsa::Aarch64 => b"aarch64",
-        },
-    );
-    put(&mut uts, 5, b"(none)");
-    match linux_write_user(enter, buf_va, &uts)? {
-        Ok(()) => Ok(0),
-        Err(errno) => Ok(errno),
-    }
-}
-
 /// Ask the policy whether this process may write `payload` to the file `name`,
 /// and record a refusal. The permit is to be committed once the bytes are on
 /// the disk.
@@ -17383,8 +17098,7 @@ fn linux_newfstatat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
         Err((e, _)) => return Ok(e),
     };
@@ -17505,8 +17219,7 @@ fn linux_mkdirat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
         Err((e, _)) => return Ok(e),
     };
@@ -17605,8 +17318,7 @@ fn linux_chmodat<I: LoadedIo>(
         Err(e) => return Ok(e),
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, &path_buf[..len], &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, &path_buf[..len], &mut norm_buf) {
         Ok(n) => n,
         Err((e, _)) => return Ok(e),
     };
@@ -17758,8 +17470,7 @@ fn linux_unlinkat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
         Err((e, _)) => return Ok(e),
     };
@@ -17979,10 +17690,9 @@ fn linux_renameat<I: LoadedIo>(
     };
     let mut old_norm_buf = [0u8; 128];
     let mut new_norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
     let (old_norm_len, new_norm_len) = match (
-        linux_resolve_path(cwd_slice, olddirfd, old_raw.as_bytes(), &mut old_norm_buf),
-        linux_resolve_path(cwd_slice, newdirfd, new_raw.as_bytes(), &mut new_norm_buf),
+        linux_resolve_path(proc, olddirfd, old_raw.as_bytes(), &mut old_norm_buf),
+        linux_resolve_path(proc, newdirfd, new_raw.as_bytes(), &mut new_norm_buf),
     ) {
         (Ok(o), Ok(n)) => (o, n),
         (Err((e, _)), _) | (_, Err((e, _))) => return Ok(e),
@@ -18121,8 +17831,7 @@ fn linux_faccessat<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
-    let norm_len = match linux_resolve_path(cwd_slice, dirfd, raw_path.as_bytes(), &mut norm_buf) {
+    let norm_len = match linux_resolve_path(proc, dirfd, raw_path.as_bytes(), &mut norm_buf) {
         Ok(n) => n,
         Err((e, _)) => return Ok(e),
     };
@@ -18143,51 +17852,83 @@ fn linux_faccessat<I: LoadedIo>(
     Ok(if mode & !may == 0 { 0 } else { -LINUX_EACCES })
 }
 
-#[inline(never)]
-fn linux_pipe2(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    pipefd_va: u64,
-    flags: u64,
-) -> Result<i64, &'static str> {
-    if (flags & !(LINUX_O_CLOEXEC | LINUX_O_NONBLOCK)) != 0 {
-        return Ok(-LINUX_EINVAL);
-    }
-    let Some(p_idx) = proc.pipes.iter().position(Option::is_none) else {
-        return Ok(-LINUX_ENFILE);
-    };
+/// Open both ends of a new pipe on the two lowest free descriptors.
+fn linux_open_pipe(proc: &mut LinuxProcState, flags: u64) -> Result<[u32; 2], i64> {
+    let free = proc.pipes.iter().position(Option::is_none);
+    let pipe = free.ok_or(-LINUX_ENFILE)?;
     if proc.fds.iter().filter(|file| file.is_none()).count() < 2 {
-        return Ok(-LINUX_ENFILE);
+        return Err(-LINUX_ENFILE);
     }
-    let mut free_fds = [0usize; 2];
-    let mut found = 0usize;
-    for (idx, slot) in proc.task.numbers.iter().enumerate() {
-        if slot.is_none() {
-            free_fds[found] = idx;
-            found += 1;
-            if found == 2 {
-                break;
-            }
+    let numbers = proc.task.numbers.iter();
+    if numbers.filter(|number| number.is_none()).count() < 2 {
+        return Err(-LINUX_EMFILE);
+    }
+    proc.pipes[pipe] = Some(LinuxPipe::new(false));
+    let mut ends = [0; 2];
+    let files = [LinuxFd::PipeRead(pipe), LinuxFd::PipeWrite(pipe)];
+    for (end, file) in ends.iter_mut().zip(files) {
+        let number = proc.alloc_fd(file)?;
+        proc.flag_fd(number, flags);
+        *end = number as u32;
+    }
+    Ok(ends)
+}
+
+/// `ftruncate` of a file on the disk that is open for writing.
+#[inline(never)]
+fn linux_resize<I: LoadedIo>(
+    proc: &mut LinuxProcState,
+    mut services: Option<&mut I>,
+    fd: usize,
+    size: u64,
+    budget: &mut AllocBudget,
+) -> i64 {
+    let Ok(size) = u32::try_from(size) else {
+        return -LINUX_EFBIG;
+    };
+    let new_len = size as usize;
+    let file = match proc.fds.get(fd) {
+        Some(Some(LinuxFd::Ext4 { file, .. })) => proc.files.get_mut(*file),
+        _ => None,
+    };
+    let Some(Some(file)) = file else {
+        return -LINUX_EINVAL;
+    };
+    let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
+    if new_len > EXT4_MAX_FILE_BYTES
+        && matches!(file.body, FileBody::Whole { .. })
+        && let Err(errno) =
+            linux_make_large(file, warden, degraded, services.as_deref_mut(), budget)
+    {
+        return errno;
+    }
+    let Ok(name) = core::str::from_utf8(&file.name[..usize::from(file.name_len)]) else {
+        return -LINUX_EINVAL;
+    };
+    let (buf, owed) = match &mut file.body {
+        FileBody::Whole { buf, owed } => (buf, owed),
+        FileBody::Large(large) => {
+            let Some(svc) = services else {
+                return -LINUX_EIO;
+            };
+            let resize = Ext4Change::Resize(size);
+            let done = large
+                .flush(name, warden, degraded, svc, budget)
+                .and_then(|()| large.change(name, warden, degraded, svc, resize, budget));
+            return done.err().unwrap_or(0);
         }
+    };
+    if new_len <= buf.len() {
+        buf.truncate(new_len);
+    } else {
+        let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
+            return -LINUX_ENOMEM;
+        };
+        grown[..buf.len()].copy_from_slice(buf.as_slice());
+        *buf = grown;
     }
-    if found < 2 {
-        return Ok(-LINUX_EMFILE);
-    }
-    let mut wire = [0u8; 8];
-    wire[0..4].copy_from_slice(&(free_fds[0] as i32).to_le_bytes());
-    wire[4..8].copy_from_slice(&(free_fds[1] as i32).to_le_bytes());
-    if let Err(errno) = linux_write_user(enter, pipefd_va, &wire)? {
-        return Ok(errno);
-    }
-    proc.pipes[p_idx] = Some(LinuxPipe::new(false));
-    // The two lowest numbers, as written above.
-    for file in [LinuxFd::PipeRead(p_idx), LinuxFd::PipeWrite(p_idx)] {
-        match proc.alloc_fd(file) {
-            Ok(number) => proc.flag_fd(number, flags),
-            Err(errno) => return Ok(errno),
-        }
-    }
-    Ok(0)
+    *owed = Owed::Bytes;
+    0
 }
 
 /// What a file still owes when it closes or its program exits: the bytes
@@ -18222,22 +17963,21 @@ fn linux_settle_file<I: LoadedIo>(
     }
 }
 
-/// Give up descriptor `fd`, and its file with the last one.
+/// Give up descriptor `fd`, and its file with the last one, for
+/// [`file_calls::Files::close`] and for whatever else ends a descriptor.
 #[inline(never)]
 fn linux_close<I: LoadedIo>(
     proc: &mut LinuxProcState,
     mut services: Option<&mut I>,
     fd: u64,
     budget: &mut AllocBudget,
-) -> i64 {
-    let Some(file) = proc.file_of(fd) else {
-        return -LINUX_EBADF;
-    };
+) -> Option<i64> {
+    let file = proc.file_of(fd)?;
     let number = fd as u32 as usize;
     proc.task.numbers[number] = None;
     proc.task.cloexec &= !(1 << number);
     if proc.is_named(file) {
-        return 0;
+        return Some(0);
     }
     let settled = linux_settle_file(proc, services.as_deref_mut(), file, budget);
     let on_disk = match proc.fds.get(file) {
@@ -18252,7 +17992,7 @@ fn linux_close<I: LoadedIo>(
         // file stays in `files`, and the end of the instance tries once more.
         let _ = linux_lose_file(proc, services, file);
     }
-    settled
+    Some(settled)
 }
 
 /// `dup2` and `dup3`: make descriptor `new` name what `old` names, closing
@@ -18395,82 +18135,241 @@ fn linux_file_flags(entry: &LinuxFd) -> i64 {
     }
 }
 
-/// What the date clocks show when the machine's clock is at zero. Nothing here
-/// knows the date yet (`DRV.09`).
-const WALL_CLOCK_START: u64 = 1_766_000_000 * 1_000_000_000;
+/// The process in the window, for [`calls::answer`].
+struct GuestCaller<'a, 'b> {
+    enter: &'a mut LoadedEntry<'b>,
+    proc: &'a mut LinuxProcState,
+}
 
-/// What the clock `id` shows when the machine's is at zero, if there is such a
-/// clock. Nothing adjusts any of them, and the machine never sleeps.
-fn linux_clock_base(id: u64) -> Option<u64> {
-    match id {
-        LINUX_CLOCK_REALTIME | LINUX_CLOCK_REALTIME_COARSE => Some(WALL_CLOCK_START),
-        LINUX_CLOCK_MONOTONIC
-        | LINUX_CLOCK_MONOTONIC_RAW
-        | LINUX_CLOCK_MONOTONIC_COARSE
-        | LINUX_CLOCK_BOOTTIME => Some(0),
-        _ => None,
+impl calls::Program for GuestCaller<'_, '_> {
+    type Stop = &'static str;
+
+    fn isa(&self) -> TargetIsa {
+        self.proc.isa
+    }
+
+    fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Self::Stop> {
+        linux_read_user(self.enter, va, into)
+    }
+
+    fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Self::Stop> {
+        linux_write_user(self.enter, va, from)
     }
 }
 
-/// The nanoseconds in a `timespec`, or the most that fit.
-fn linux_from_timespec(wire: &[u8]) -> Option<u64> {
-    let (sec, nsec) = wire.split_first_chunk::<8>()?;
-    let sec = u64::try_from(i64::from_le_bytes(*sec)).ok()?;
-    let nsec = u64::from_le_bytes(nsec.try_into().ok()?);
-    let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
-    (nsec < 1_000_000_000).then_some(ns)
-}
+impl calls::Caller for GuestCaller<'_, '_> {
+    fn ids(&self) -> calls::Ids {
+        calls::Ids {
+            pid: self.proc.task.pid,
+            ppid: self.proc.task.ppid,
+            uid: GUEST_ID,
+            gid: GUEST_ID,
+        }
+    }
 
-fn linux_to_timespec(ns: u64) -> [u8; 16] {
-    let mut wire = [0u8; 16];
-    wire[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-    wire[8..].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-    wire
-}
+    fn now(&mut self) -> Result<u64, Self::Stop> {
+        self.proc.read_clock(self.enter, 0)?;
+        Ok(self.proc.now)
+    }
 
-#[inline(never)]
-fn linux_clock_gettime(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    clk_id: u64,
-    tp_va: u64,
-) -> Result<i64, &'static str> {
-    let Some(base) = linux_clock_base(clk_id) else {
-        return Ok(-LINUX_EINVAL);
-    };
-    proc.read_clock(enter, 0)?;
-    let wire = linux_to_timespec(base.saturating_add(proc.now));
-    match linux_write_user(enter, tp_va, &wire)? {
-        Ok(()) => Ok(0),
-        Err(errno) => Ok(errno),
+    fn until(&self) -> Option<u64> {
+        self.proc.until
+    }
+
+    fn wait(&mut self, until: u64) -> i64 {
+        self.proc.must_wait([0; BOOT_MAX_FDS], Some(until))
     }
 }
 
-/// `nanosleep`, and `clock_nanosleep` on the clock that starts at `base`.
-#[inline(never)]
-fn linux_sleep(
-    enter: &mut LoadedEntry<'_>,
-    proc: &mut LinuxProcState,
-    (base, absolute): (u64, bool),
-    time_va: u64,
-) -> Result<i64, &'static str> {
-    let mut wire = [0u8; 16];
-    if let Err(errno) = linux_read_user(enter, time_va, &mut wire)? {
-        return Ok(errno);
+impl process_calls::Parent for GuestCaller<'_, '_> {
+    fn group(&self) -> u64 {
+        self.proc.first
     }
-    let Some(time) = linux_from_timespec(&wire) else {
-        return Ok(-LINUX_EINVAL);
-    };
-    proc.read_clock(enter, 0)?;
-    let until = proc.until.unwrap_or(if absolute {
-        time.saturating_sub(base)
-    } else {
-        proc.now.saturating_add(time)
-    });
-    if until <= proc.now {
-        return Ok(0);
+
+    fn children(&self) -> impl Iterator<Item = process_calls::Child> {
+        self.proc.children_of(self.proc.task.pid)
     }
-    Ok(proc.must_wait([0; BOOT_MAX_FDS], Some(until)))
+
+    fn forget(&mut self, pid: u64) {
+        for child in &mut self.proc.ended {
+            if child.is_some_and(|child| child.pid == pid) {
+                *child = None;
+            }
+        }
+    }
+}
+
+/// The open files of the calling process, for [`file_calls::answer`]. What it
+/// takes for a descriptor is an index into [`LinuxProcState::fds`], but the
+/// ends of a new pipe are descriptors.
+struct GuestFiles<'a, 'b, I> {
+    enter: &'a mut LoadedEntry<'b>,
+    proc: &'a mut LinuxProcState,
+    services: Option<&'a mut I>,
+    budget: &'a mut AllocBudget,
+}
+
+impl<I> calls::Program for GuestFiles<'_, '_, I> {
+    type Stop = &'static str;
+
+    fn isa(&self) -> TargetIsa {
+        self.proc.isa
+    }
+
+    fn read(&mut self, va: u64, into: &mut [u8]) -> Result<Result<(), i64>, Self::Stop> {
+        linux_read_user(self.enter, va, into)
+    }
+
+    fn write(&mut self, va: u64, from: &[u8]) -> Result<Result<(), i64>, Self::Stop> {
+        linux_write_user(self.enter, va, from)
+    }
+}
+
+impl<I: LoadedIo> file_calls::Files for GuestFiles<'_, '_, I> {
+    fn open(&self, file: u32) -> Option<Open> {
+        let file = self.proc.fds.get(file as usize)?.as_ref()?;
+        let (kind, reads, writes) = match file {
+            LinuxFd::Memory {
+                readable, writable, ..
+            } => (Kind::Device, *readable, *writable),
+            LinuxFd::Ext4 {
+                readable, writable, ..
+            } => (Kind::File, *readable, *writable),
+            LinuxFd::StaticFile { .. } => (Kind::File, true, false),
+            LinuxFd::Dir { .. } => (Kind::Dir, true, false),
+            LinuxFd::ConsoleIn | LinuxFd::PipeRead(_) => (Kind::Stream, true, false),
+            LinuxFd::PipeWrite(_) => (Kind::Stream, false, true),
+            LinuxFd::Console
+            | LinuxFd::UnixSocket { .. }
+            | LinuxFd::TcpSocket { .. }
+            | LinuxFd::TcpServerConn { .. }
+            | LinuxFd::UdpSocket { .. } => (Kind::Stream, true, true),
+            LinuxFd::McpDevice {
+                readable, writable, ..
+            } => (Kind::Stream, *readable, *writable),
+            LinuxFd::EventFd { .. } => (Kind::Counter, true, true),
+            LinuxFd::LandlockRuleset(_) => (Kind::Counter, false, false),
+            // Linux tells a program that these can never do it.
+            LinuxFd::TimerFd { .. } => {
+                return Some(Open {
+                    writes: Err(-LINUX_EINVAL),
+                    ..Open::new(Kind::Counter, true, true)
+                });
+            }
+            LinuxFd::Epoll(_) => {
+                return Some(Open {
+                    kind: Kind::Counter,
+                    reads: Err(-LINUX_EINVAL),
+                    writes: Err(-LINUX_EINVAL),
+                });
+            }
+        };
+        Some(Open::new(kind, reads, writes))
+    }
+
+    fn place(&self, file: u32) -> (u64, u64) {
+        let (place, size) = match self.proc.fds.get(file as usize) {
+            Some(Some(LinuxFd::StaticFile { data, pos })) => (*pos, data.len()),
+            // `rewinddir` and `seekdir` come here with 0 or a `d_off`.
+            Some(Some(LinuxFd::Dir { pos, stat, .. })) => (*pos, stat.size as usize),
+            Some(Some(LinuxFd::Ext4 { file, pos, .. })) => {
+                let file = self.proc.files.get(*file).and_then(Option::as_ref);
+                (*pos, file.map_or(0, OpenFile::size))
+            }
+            _ => (0, 0),
+        };
+        (place as u64, size as u64)
+    }
+
+    fn set_place(&mut self, file: u32, place: u64) {
+        if let Some(Some(
+            LinuxFd::StaticFile { pos, .. } | LinuxFd::Dir { pos, .. } | LinuxFd::Ext4 { pos, .. },
+        )) = self.proc.fds.get_mut(file as usize)
+        {
+            *pos = place as usize;
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        file: u32,
+        way: Way,
+        at: Option<u64>,
+        parts: &[Part],
+    ) -> Result<i64, Self::Stop> {
+        let (index, fd) = (file as usize, u64::from(file));
+        let at = at.map(|at| at as usize);
+        let Self {
+            enter,
+            proc,
+            services,
+            budget,
+        } = self;
+        if way == Way::Write {
+            // All parts are one write to a pipe.
+            if let Some(sink) = linux_sink(proc, fd) {
+                return linux_pipe_write(enter, proc, (index, sink), parts, budget);
+            }
+            return part_by_part(parts, |(va, len)| {
+                let io = services.as_deref_mut();
+                linux_write_fd(enter, proc, io, fd, va, len, at, budget)
+            });
+        }
+        match proc.fds.get(index) {
+            Some(Some(LinuxFd::EventFd { .. } | LinuxFd::TimerFd { .. })) => {
+                return linux_read_counter(enter, proc, index, parts);
+            }
+            Some(&Some(LinuxFd::UnixSocket { rx_pipe, .. })) => {
+                let pipe = proc.pipes.get(rx_pipe).and_then(Option::as_ref);
+                if pipe.is_some_and(|pipe| pipe.messages) && parts.iter().any(|part| part.1 > 0) {
+                    return linux_read_message(enter, proc, rx_pipe, parts);
+                }
+            }
+            _ => {}
+        }
+        part_by_part(parts, |(va, len)| {
+            let io = services.as_deref_mut();
+            linux_read_fd(enter, proc, io, fd, va, len, at, budget)
+        })
+    }
+
+    fn resize(&mut self, file: u32, size: u64) -> Result<i64, Self::Stop> {
+        let io = self.services.as_deref_mut();
+        Ok(linux_resize(
+            self.proc,
+            io,
+            file as usize,
+            size,
+            self.budget,
+        ))
+    }
+
+    fn sync(&mut self, file: u32) -> Result<i64, Self::Stop> {
+        let io = self.services.as_deref_mut();
+        Ok(linux_fsync(self.proc, io, u64::from(file), self.budget))
+    }
+
+    fn directory(&self, into: &mut [u8; file_calls::MAX_DIRECTORY]) -> usize {
+        let task = &self.proc.task;
+        let path = task.cwd.get(..usize::from(task.cwd_len)).unwrap_or(&[]);
+        into[0] = b'/';
+        into[1..=path.len()].copy_from_slice(path);
+        1 + path.len()
+    }
+
+    fn open_pipe(&mut self, flags: u64) -> Result<[u32; 2], i64> {
+        linux_open_pipe(self.proc, flags)
+    }
+
+    /// This alone takes the program's own number and not that of an open file.
+    fn close(&mut self, fd: u32) -> Option<i64> {
+        let io = self.services.as_deref_mut();
+        linux_close(self.proc, io, u64::from(fd), self.budget)
+    }
+
+    fn budget(&mut self) -> &mut AllocBudget {
+        self.budget
+    }
 }
 
 #[inline(never)]
@@ -18869,32 +18768,6 @@ fn linux_landlock_restrict_self<I: LoadedIo>(
 }
 
 #[inline(never)]
-fn linux_getcwd(
-    enter: &mut LoadedEntry<'_>,
-    proc: &LinuxProcState,
-    buf_va: u64,
-    buf_len: u64,
-) -> Result<i64, &'static str> {
-    let cwd_len = usize::from(proc.task.cwd_len).min(proc.task.cwd.len());
-    let total = if cwd_len == 0 { 2 } else { cwd_len + 2 };
-    if buf_len < total as u64 {
-        return Ok(-LINUX_ERANGE);
-    }
-    let mut wire = [0u8; 66];
-    wire[0] = b'/';
-    if cwd_len > 0 {
-        wire[1..1 + cwd_len].copy_from_slice(&proc.task.cwd[..cwd_len]);
-        wire[1 + cwd_len] = 0;
-    } else {
-        wire[1] = 0;
-    }
-    match linux_write_user(enter, buf_va, &wire[..total])? {
-        Ok(()) => Ok(total as i64),
-        Err(errno) => Ok(errno),
-    }
-}
-
-#[inline(never)]
 fn linux_chdir<I: LoadedIo>(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
@@ -18913,9 +18786,8 @@ fn linux_chdir<I: LoadedIo>(
         return Ok(-LINUX_EINVAL);
     };
     let mut norm_buf = [0u8; 128];
-    let cwd_slice = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
     let norm_len = match linux_resolve_path(
-        cwd_slice,
+        proc,
         LINUX_AT_FDCWD as u64,
         raw_path.as_bytes(),
         &mut norm_buf,
@@ -19697,14 +19569,6 @@ fn linux_eventfd2(proc: &mut LinuxProcState, initval: u64, flags: u64) -> i64 {
     .map_or_else(|e| e, |f| f as i64)
 }
 
-/// [`linux_clock_base`] of a clock that a program can wait on.
-fn linux_waiting_clock(id: u64) -> Option<u64> {
-    match id {
-        LINUX_CLOCK_REALTIME | LINUX_CLOCK_MONOTONIC | LINUX_CLOCK_BOOTTIME => linux_clock_base(id),
-        _ => None,
-    }
-}
-
 /// The `itimerspec` of a timer: its interval, and the time to its next expiry.
 fn linux_timer_spec(next: Option<u64>, interval: u64, now: u64) -> [u8; 32] {
     let left = match next {
@@ -19716,14 +19580,14 @@ fn linux_timer_spec(next: Option<u64>, interval: u64, now: u64) -> [u8; 32] {
         None => 0,
     };
     let mut wire = [0u8; 32];
-    wire[..16].copy_from_slice(&linux_to_timespec(interval));
-    wire[16..].copy_from_slice(&linux_to_timespec(left));
+    wire[..16].copy_from_slice(&calls::to_timespec(interval));
+    wire[16..].copy_from_slice(&calls::to_timespec(left));
     wire
 }
 
 #[inline(never)]
 fn linux_timerfd_create(proc: &mut LinuxProcState, clockid: u64, flags: u64) -> i64 {
-    let Some(base) = linux_waiting_clock(clockid) else {
+    let Some(base) = calls::waiting_clock(clockid) else {
         return -LINUX_EINVAL;
     };
     if (flags & !(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) != 0 {
@@ -19754,7 +19618,7 @@ fn linux_timerfd_settime(
         return Ok(errno);
     }
     let (every, first) = raw.split_at(16);
-    let (Some(every), Some(first)) = (linux_from_timespec(every), linux_from_timespec(first))
+    let (Some(every), Some(first)) = (calls::from_timespec(every), calls::from_timespec(first))
     else {
         return Ok(-LINUX_EINVAL);
     };
@@ -20046,13 +19910,14 @@ fn linux_dispatch_syscall<I: LoadedIo>(
     };
     // Past here `args` holds an open file's index wherever the ABI passes a
     // descriptor, and no index at all for one that is not open. Only the
-    // calls that manage descriptors look at `raw`. One that was opened with
-    // `O_PATH` is not open for any other call but two (`open(2)`).
+    // calls that manage descriptors look at `raw`, and `close` finds its own
+    // descriptor in `args`. One that was opened with `O_PATH` is not open for
+    // any other call but two (`open(2)`).
     let mut args = raw;
     let kinds = linux_abi::syscall_meta(call).args;
     let of_path = matches!(call, LinuxSyscall::Fstat | LinuxSyscall::Fchdir);
     for (arg, kind) in args.iter_mut().zip(kinds) {
-        if matches!(kind, linux_abi::ArgKind::Fd) {
+        if matches!(kind, linux_abi::ArgKind::Fd) && call != LinuxSyscall::Close {
             let file = if of_path {
                 proc.file_of(*arg)
             } else {
@@ -20069,23 +19934,19 @@ fn linux_dispatch_syscall<I: LoadedIo>(
     {
         linux_flush_files(proc, services.as_deref_mut(), budget);
     }
+    if let Some(answer) = calls::answer(&mut GuestCaller { enter, proc }, call, args)? {
+        return Ok(answer);
+    }
+    let mut files = GuestFiles {
+        enter,
+        proc,
+        services: services.as_deref_mut(),
+        budget,
+    };
+    if let Some(answer) = file_calls::answer(&mut files, call, args)? {
+        return Ok(answer);
+    }
     match call {
-        LinuxSyscall::Getpid | LinuxSyscall::Gettid | LinuxSyscall::SetTidAddress => {
-            Ok(proc.task.pid as i64)
-        }
-        LinuxSyscall::Getppid => Ok(proc.task.ppid as i64),
-        LinuxSyscall::Getuid
-        | LinuxSyscall::Geteuid
-        | LinuxSyscall::Getgid
-        | LinuxSyscall::Getegid => Ok(GUEST_ID),
-        // Without privilege a process may only keep the IDs it has.
-        LinuxSyscall::Setuid | LinuxSyscall::Setgid => {
-            Ok(if i64::from(args[0] as u32) == GUEST_ID {
-                0
-            } else {
-                -LINUX_EPERM
-            })
-        }
         LinuxSyscall::Brk => {
             let req = args[0];
             if req != 0 && req >= proc.task.brk_base && req <= proc.task.brk_limit {
@@ -20093,8 +19954,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             }
             Ok(proc.task.brk_cur as i64)
         }
-        LinuxSyscall::Uname => linux_uname(enter, isa, args[0], budget),
-        LinuxSyscall::Getcwd => linux_getcwd(enter, proc, args[0], args[1]),
         LinuxSyscall::Chdir => linux_chdir(enter, proc, services, args[0], budget),
         LinuxSyscall::Fchdir => Ok(linux_fchdir(proc, args[0])),
         LinuxSyscall::Mmap => linux_mmap(
@@ -20157,7 +20016,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let cwd = LINUX_AT_FDCWD as u64;
             linux_open(enter, proc, services, isa, cwd, args[0], flags, budget)
         }
-        LinuxSyscall::Close => Ok(linux_close(proc, services, raw[0], budget)),
         LinuxSyscall::Stat | LinuxSyscall::Lstat => linux_newfstatat(
             enter,
             proc,
@@ -20248,8 +20106,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             let cwd = LINUX_AT_FDCWD as u64;
             linux_faccessat(enter, proc, services, cwd, args[0], args[1], budget)
         }
-        LinuxSyscall::Pipe => linux_pipe2(enter, proc, args[0], 0),
-        LinuxSyscall::Pipe2 => linux_pipe2(enter, proc, args[0], args[1]),
         LinuxSyscall::Socketpair => {
             linux_socketpair(enter, proc, args[0], args[1], args[2], args[3])
         }
@@ -20270,7 +20126,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 if let Err(errno) = linux_read_user(enter, args[2], &mut ts)? {
                     return Ok(errno);
                 }
-                let Some(timeout) = linux_from_timespec(&ts) else {
+                let Some(timeout) = calls::from_timespec(&ts) else {
                     return Ok(-LINUX_EINVAL);
                 };
                 Some(timeout)
@@ -20312,15 +20168,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
             Ok(_) => Ok(-LINUX_ENOTTY),
             Err(e) => Ok(e),
         },
-        LinuxSyscall::ClockGettime => linux_clock_gettime(enter, proc, args[0], args[1]),
-        LinuxSyscall::Nanosleep => linux_sleep(enter, proc, (0, false), args[0]),
-        LinuxSyscall::ClockNanosleep => match linux_waiting_clock(args[0]) {
-            Some(base) if args[1] & !LINUX_TIMER_ABSTIME == 0 => {
-                linux_sleep(enter, proc, (base, args[1] != 0), args[2])
-            }
-            None if linux_clock_base(args[0]).is_some() => Ok(-LINUX_EOPNOTSUPP),
-            _ => Ok(-LINUX_EINVAL),
-        },
         LinuxSyscall::Prctl => linux_prctl(
             enter, proc, services, args[0], args[1], args[2], args[3], args[4], budget,
         ),
@@ -20337,215 +20184,6 @@ fn linux_dispatch_syscall<I: LoadedIo>(
         LinuxSyscall::LandlockRestrictSelf => Ok(linux_landlock_restrict_self(
             proc, services, args[0], args[1], budget,
         )),
-        LinuxSyscall::Read => linux_read_fd(
-            enter, proc, services, args[0], args[1], args[2], None, budget,
-        ),
-        LinuxSyscall::Pread64 => linux_read_fd(
-            enter,
-            proc,
-            services,
-            args[0],
-            args[1],
-            args[2],
-            Some(args[3] as i64),
-            budget,
-        ),
-        LinuxSyscall::Write => linux_write_fd(
-            enter, proc, services, args[0], args[1], args[2], None, budget,
-        ),
-        LinuxSyscall::Pwrite64 => linux_write_fd(
-            enter,
-            proc,
-            services,
-            args[0],
-            args[1],
-            args[2],
-            Some(args[3] as i64),
-            budget,
-        ),
-        LinuxSyscall::Readv | LinuxSyscall::Writev => {
-            let is_write = call == LinuxSyscall::Writev;
-            let Ok(cnt) = usize::try_from(args[2]) else {
-                return Ok(-LINUX_EINVAL);
-            };
-            if cnt > BOOT_MAX_PARTS {
-                return Ok(-LINUX_EINVAL);
-            }
-            // All parts are one write to a pipe.
-            if is_write && let Some(sink) = linux_sink(proc, args[0]) {
-                let mut raw = [0; 16 * BOOT_MAX_PARTS];
-                let raw = &mut raw[..16 * cnt];
-                if let Err(errno) = linux_read_user(enter, args[1], raw)? {
-                    return Ok(errno);
-                }
-                let mut parts = [(0, 0); BOOT_MAX_PARTS];
-                for (part, raw) in parts.iter_mut().zip(raw.as_chunks::<16>().0) {
-                    let word = u128::from_le_bytes(*raw);
-                    *part = (word as u64, (word >> 64) as u64);
-                }
-                let file = args[0] as usize;
-                return linux_pipe_write(enter, proc, (file, sink), &parts[..cnt], budget);
-            }
-            // Message-mode `AF_UNIX` `readv` scatters ONE message across all iovecs without
-            // coalescing subsequent queued messages.
-            if !is_write
-                && let Ok(idx) = usize::try_from(args[0])
-                && let Some(LinuxFd::UnixSocket { rx_pipe, .. }) =
-                    proc.fds.get(idx).and_then(Option::as_ref)
-                && proc
-                    .pipes
-                    .get(*rx_pipe)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|p| p.messages)
-            {
-                return linux_unix_readv_msg(enter, proc, *rx_pipe, args[1], cnt);
-            }
-            let mut total = 0i64;
-            for idx in 0..cnt {
-                let mut iov = [0u8; 16];
-                let Some(ptr) = args[1].checked_add((idx * 16) as u64) else {
-                    return Ok(-LINUX_EFAULT);
-                };
-                if let Err(errno) = linux_read_user(enter, ptr, &mut iov)? {
-                    return Ok(if total > 0 { total } else { errno });
-                }
-                let base = u64::from_le_bytes([
-                    iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7],
-                ]);
-                let len = u64::from_le_bytes([
-                    iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15],
-                ]);
-                if len == 0 {
-                    continue;
-                }
-                let res = if is_write {
-                    linux_write_fd(
-                        enter,
-                        proc,
-                        services.as_deref_mut(),
-                        args[0],
-                        base,
-                        len,
-                        None,
-                        budget,
-                    )?
-                } else {
-                    linux_read_fd(
-                        enter,
-                        proc,
-                        services.as_deref_mut(),
-                        args[0],
-                        base,
-                        len,
-                        None,
-                        budget,
-                    )?
-                };
-                if res < 0 {
-                    return Ok(if total > 0 { total } else { res });
-                }
-                total += res;
-                if (res as u64) < len {
-                    break;
-                }
-            }
-            Ok(total)
-        }
-        LinuxSyscall::Lseek => {
-            let idx = usize::try_from(args[0]).unwrap_or(BOOT_MAX_FDS);
-            let Some(entry) = proc.fds.get_mut(idx).and_then(Option::as_mut) else {
-                return Ok(-LINUX_EBADF);
-            };
-            let (cur, len) = match entry {
-                // They have no place to be at, and Linux says that of any.
-                LinuxFd::Memory { .. } => {
-                    return Ok(if args[2] <= LINUX_SEEK_END {
-                        0
-                    } else {
-                        -LINUX_EINVAL
-                    });
-                }
-                LinuxFd::StaticFile { data, pos } => (pos, data.len()),
-                // `rewinddir` and `seekdir` come here with 0 or a `d_off`.
-                LinuxFd::Dir { pos, stat, .. } => (pos, stat.size as usize),
-                LinuxFd::Ext4 { file, pos, .. } => {
-                    let file = proc.files.get(*file).and_then(Option::as_ref);
-                    (pos, file.map_or(0, OpenFile::size))
-                }
-                _ => return Ok(-LINUX_ESPIPE),
-            };
-            let base = match args[2] {
-                LINUX_SEEK_SET => 0i64,
-                LINUX_SEEK_CUR => *cur as i64,
-                LINUX_SEEK_END => len as i64,
-                _ => return Ok(-LINUX_EINVAL),
-            };
-            let Some(next) = base.checked_add(args[1] as i64) else {
-                return Ok(-LINUX_EINVAL);
-            };
-            if next < 0 {
-                return Ok(-LINUX_EINVAL);
-            }
-            *cur = next as usize;
-            Ok(next)
-        }
-        LinuxSyscall::Ftruncate => {
-            if (args[1] as i64) < 0 {
-                return Ok(-LINUX_EINVAL);
-            }
-            let Ok(size) = u32::try_from(args[1]) else {
-                return Ok(-LINUX_EFBIG);
-            };
-            let new_len = size as usize;
-            let (file, writable) = match proc.fd_mut(args[0]) {
-                Ok(LinuxFd::Ext4 { file, writable, .. }) => (*file, *writable),
-                Ok(_) => return Ok(-LINUX_EINVAL),
-                Err(e) => return Ok(e),
-            };
-            // `ftruncate(2)`: EINVAL too for one that is not open for writing.
-            let Some(file) = proc.files[file].as_mut().filter(|_| writable) else {
-                return Ok(-LINUX_EINVAL);
-            };
-            let mut services = services;
-            let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
-            if new_len > EXT4_MAX_FILE_BYTES
-                && matches!(file.body, FileBody::Whole { .. })
-                && let Err(errno) =
-                    linux_make_large(file, warden, degraded, services.as_deref_mut(), budget)
-            {
-                return Ok(errno);
-            }
-            let Ok(name) = core::str::from_utf8(&file.name[..usize::from(file.name_len)]) else {
-                return Ok(-LINUX_EINVAL);
-            };
-            let (buf, owed) = match &mut file.body {
-                FileBody::Whole { buf, owed } => (buf, owed),
-                FileBody::Large(large) => {
-                    let Some(svc) = services else {
-                        return Ok(-LINUX_EIO);
-                    };
-                    let resize = Ext4Change::Resize(size);
-                    let done = large
-                        .flush(name, warden, degraded, svc, budget)
-                        .and_then(|()| large.change(name, warden, degraded, svc, resize, budget));
-                    return Ok(done.err().unwrap_or(0));
-                }
-            };
-            if new_len <= buf.len() {
-                buf.truncate(new_len);
-            } else {
-                let Some(mut grown) = alloc_zeroed_buf(new_len, budget) else {
-                    return Ok(-LINUX_ENOMEM);
-                };
-                grown[..buf.len()].copy_from_slice(buf.as_slice());
-                *buf = grown;
-            }
-            *owed = Owed::Bytes;
-            Ok(0)
-        }
-        LinuxSyscall::Fsync | LinuxSyscall::Fdatasync => {
-            Ok(linux_fsync(proc, services, args[0], budget))
-        }
         LinuxSyscall::Socket => {
             if args[0] != u64::from(LINUX_AF_INET) {
                 return Ok(-LINUX_EAFNOSUPPORT);
@@ -20676,7 +20314,7 @@ fn linux_dispatch_syscall<I: LoadedIo>(
                 _ => Ok(-LINUX_EINVAL),
             }
         }
-        LinuxSyscall::SchedYield | LinuxSyscall::Exit | LinuxSyscall::ExitGroup => Ok(0),
+        LinuxSyscall::SchedYield => Ok(0),
         other => match linux_abi::syscall_meta(other).disposition {
             linux_abi::SyscallDisposition::Refused("EPERM") => Ok(-LINUX_EPERM),
             _ => Ok(-LINUX_ENOSYS),
@@ -20690,13 +20328,14 @@ fn linux_from_ms(ms: u64) -> Option<u64> {
     Some(ms * 1_000_000)
 }
 
+/// Read one message of a pair of sockets that keeps them apart. It fills all of
+/// `parts` in turn, and the next message waits for the next read.
 #[inline(never)]
-fn linux_unix_readv_msg(
+fn linux_read_message(
     enter: &mut LoadedEntry<'_>,
     proc: &mut LinuxProcState,
     rx_pipe: usize,
-    iov_va: u64,
-    cnt: usize,
+    parts: &[Part],
 ) -> Result<i64, &'static str> {
     let Some(pipe) = proc.pipes.get_mut(rx_pipe).and_then(Option::as_mut) else {
         return Ok(-LINUX_EBADF);
@@ -20705,54 +20344,21 @@ fn linux_unix_readv_msg(
         return Ok(if pipe.writers == 0 { 0 } else { -LINUX_EAGAIN });
     }
     let next = pipe.next_read();
-    let mut off = next.start;
-    let mut total = 0i64;
-    for idx in 0..cnt {
-        let mut iov = [0u8; 16];
-        let Some(ptr) = iov_va.checked_add((idx * 16) as u64) else {
-            if total > 0 {
-                break;
-            }
-            return Ok(-LINUX_EFAULT);
-        };
-        if let Err(errno) = linux_read_user(enter, ptr, &mut iov)? {
-            if total > 0 {
-                break;
-            }
-            return Ok(errno);
-        }
-        let base = u64::from_le_bytes([
-            iov[0], iov[1], iov[2], iov[3], iov[4], iov[5], iov[6], iov[7],
-        ]);
-        let len = u64::from_le_bytes([
-            iov[8], iov[9], iov[10], iov[11], iov[12], iov[13], iov[14], iov[15],
-        ]);
-        let avail = next.end.saturating_sub(off);
-        let take = usize::try_from(len).unwrap_or(avail).min(avail);
-        if take == 0 {
-            continue;
-        }
-        let Some(bytes) = pipe.buf.get(off..off + take) else {
-            if total > 0 {
-                break;
-            }
-            return Ok(-LINUX_EIO);
-        };
-        if let Err(errno) = linux_write_user(enter, base, bytes)? {
-            if total > 0 {
-                break;
-            }
-            return Ok(errno);
-        }
-        off += take;
-        total += take as i64;
-    }
-    pipe.pos = next.end;
+    let end = next.end;
+    let Some(message) = pipe.buf.get(next) else {
+        return Ok(-LINUX_EIO);
+    };
+    let got = match linux_fill_parts(enter, parts, message)? {
+        Ok(got) => got,
+        Err(errno) => return Ok(errno),
+    };
+    // What is left of the message is lost.
+    pipe.pos = end;
     if pipe.pos >= pipe.buf.len() {
         pipe.buf = Vec::new();
         pipe.pos = 0;
     }
-    Ok(total)
+    Ok(got as i64)
 }
 
 impl LinuxProcState {
@@ -21132,8 +20738,7 @@ fn linux_release_lender(proc: &mut LinuxProcState) {
     }
 }
 
-/// `wait4`. No child ever stops, so nothing comes of the options that ask for
-/// those that did or that went on.
+/// `wait4` ([`process_calls::wait4`]).
 #[inline(never)]
 fn linux_wait4(
     enter: &mut LoadedEntry<'_>,
@@ -21141,34 +20746,11 @@ fn linux_wait4(
     args: &[u64; 6],
     call: LoadedStop,
 ) -> Result<LinuxTurn, &'static str> {
-    let (want, options) = (args[0] as i32, u64::from(args[2] as u32));
-    if options & !(LINUX_WNOHANG | LINUX_WUNTRACED | LINUX_WCONTINUED) != 0 {
-        return Ok(LinuxTurn::Return(-LINUX_EINVAL));
-    }
-    if args[3] != 0 {
-        // Nothing measures what one child used.
-        return Ok(LinuxTurn::Return(-LINUX_ENOSYS));
-    }
-    let parent = proc.task.pid;
-    let Some(at) = proc.ended_child(parent, want) else {
-        return Ok(if !proc.has_child(parent, want) {
-            LinuxTurn::Return(-LINUX_ECHILD)
-        } else if options & LINUX_WNOHANG != 0 {
-            LinuxTurn::Return(0)
-        } else {
-            LinuxTurn::Wait(LinuxWake::Child(call, want))
-        });
-    };
-    let Some(LinuxEnded { pid, status, .. }) = proc.ended[at] else {
-        return Err("reason=loaded_process");
-    };
-    if args[1] != 0
-        && let Err(errno) = linux_write_user(enter, args[1], &status.to_le_bytes())?
-    {
-        return Ok(LinuxTurn::Return(errno));
-    }
-    proc.ended[at] = None;
-    Ok(LinuxTurn::Return(pid as i64))
+    let waited = process_calls::wait4(&mut GuestCaller { enter, proc }, *args)?;
+    Ok(match waited {
+        process_calls::Outcome::Return(answer) => LinuxTurn::Return(answer),
+        process_calls::Outcome::Wait(want) => LinuxTurn::Wait(LinuxWake::Child(call, want)),
+    })
 }
 
 /// End the child in the window with `status`, and bring in the next process.
@@ -21337,9 +20919,8 @@ fn linux_exec_file<I: LoadedIo>(
     let Ok(raw_path) = core::str::from_utf8(&path_buf[..len]) else {
         return Ok(Err(-LINUX_EINVAL));
     };
-    let cwd = &proc.task.cwd[..usize::from(proc.task.cwd_len).min(proc.task.cwd.len())];
     let at = LINUX_AT_FDCWD as u64;
-    let len = match linux_resolve_path(cwd, at, raw_path.as_bytes(), norm_buf) {
+    let len = match linux_resolve_path(proc, at, raw_path.as_bytes(), norm_buf) {
         Ok(len) => len,
         Err((errno, false)) => return Ok(Err(errno)),
         Err((errno, true)) => {
@@ -21660,6 +21241,12 @@ fn run_linux_instance<I: LoadedIo>(
         else {
             break Err("reason=loaded_refused");
         };
+        // Frame names a call that ends the program too, and has not resumed it.
+        // With which code it ends is decided where the lab decides it.
+        let code = decode_linux_syscall(isa, nr).and_then(|call| calls::exit_code(call, args));
+        if code.is_some() != exit_status.is_some() {
+            break Err("reason=loaded_refused");
+        }
         if !proc.task.image.exec_contains(instruction) {
             break Err("reason=loaded_gateway");
         }
@@ -21768,7 +21355,7 @@ fn run_linux_instance<I: LoadedIo>(
                     {
                         break Err("reason=loaded_refused");
                     }
-                    if exit_status.is_some() {
+                    if code.is_some() {
                         if proc.task.pid != thread {
                             match linux_end_child(enter, proc, services.as_deref_mut(), 31, budget)
                             {
@@ -21812,17 +21399,17 @@ fn run_linux_instance<I: LoadedIo>(
                 }
             }
         }
-        if let Some(code) = exit_status
+        if let Some(code) = code
             && proc.task.pid != thread
         {
-            let status = (code as u32 & 0xFF) << 8;
+            let status = u32::from(code) << 8;
             match linux_end_child(enter, proc, services.as_deref_mut(), status, budget) {
                 Ok(next) => (stop, again) = next,
                 Err(reason) => break Err(reason),
             }
             continue;
         }
-        if let Some(code) = exit_status {
+        if let Some(code) = code {
             for file in 0..BOOT_MAX_FDS {
                 let _ = linux_settle_file(proc, services.as_deref_mut(), file, budget);
             }
@@ -23013,12 +22600,29 @@ mod tests {
     use super::*;
     use fos_frame_api::trap::{LOADED_BLOCKS, LoadedContext};
     use fos_nucleus_region::block_ring::{SimDisk, build_gpt_fixture, crc32_ieee};
+    use fos_nucleus_region::graft_tier0::linux_calls;
     use fos_nucleus_region::net_proto::{
         TCP_ACK, TCP_RST, TcpEndpoint, TcpHeader, TcpSegment, TcpState, decode_tcp_eth_frame,
         encode_tcp_eth_frame,
     };
     use fos_nucleus_region::virtqueue_guard::VirtioDeviceClass;
-    use linux_abi::common::signal::SIGPIPE;
+    use linux_abi::common::{
+        clock::{
+            CLOCK_MONOTONIC as LINUX_CLOCK_MONOTONIC,
+            CLOCK_MONOTONIC_COARSE as LINUX_CLOCK_MONOTONIC_COARSE,
+            CLOCK_MONOTONIC_RAW as LINUX_CLOCK_MONOTONIC_RAW,
+            CLOCK_REALTIME as LINUX_CLOCK_REALTIME,
+        },
+        errno::{ECHILD as LINUX_ECHILD, ESPIPE as LINUX_ESPIPE},
+        open::{O_EXCL as LINUX_O_EXCL, O_NOATIME as LINUX_O_NOATIME, O_NOCTTY as LINUX_O_NOCTTY},
+        // More than one bit: `O_DSYNC` is in it.
+        open_whole::O_SYNC as LINUX_O_SYNC,
+        seek::{
+            SEEK_CUR as LINUX_SEEK_CUR, SEEK_END as LINUX_SEEK_END, SEEK_SET as LINUX_SEEK_SET,
+        },
+        signal::SIGPIPE,
+        wait::WNOHANG as LINUX_WNOHANG,
+    };
 
     struct BootDisk {
         disk: SimDisk<SECTOR>,
@@ -31362,8 +30966,8 @@ mod tests {
 
             // Time passes while a program sleeps, and no more than it asked for.
             let spec = |every: u64, first: u64| {
-                let mut wire = linux_to_timespec(every).to_vec();
-                wire.extend_from_slice(&linux_to_timespec(first));
+                let mut wire = calls::to_timespec(every).to_vec();
+                wire.extend_from_slice(&calls::to_timespec(first));
                 wire
             };
             let (ms, sec) = (1_000_000, 1_000_000_000);
@@ -31380,7 +30984,7 @@ mod tests {
                 &[3, 0, 0, 0, LINUX_POLLIN as u8, 0, 0, 0],
             );
             let mono = |va: u64| sys(228, [LINUX_CLOCK_MONOTONIC, va, 0, 0, 0, 0]);
-            let time = |ram: &[u8], va: u64| linux_from_timespec(&ram[at(va)..at(va) + 16]);
+            let time = |ram: &[u8], va: u64| calls::from_timespec(&ram[at(va)..at(va) + 16]);
             let after = |ram: &[u8], from: u64, to: u64| {
                 (time(ram, to).unwrap() - time(ram, from).unwrap()) / ms
             };
@@ -31399,6 +31003,7 @@ mod tests {
                         [LINUX_CLOCK_MONOTONIC, LINUX_TIMER_ABSTIME, t_sec, 0, 0, 0],
                     ),
                     mono(b_t2),
+                    // Linux does not look at flags that mean nothing.
                     sys(230, [LINUX_CLOCK_MONOTONIC, 2, t_sec, 0, 0, 0]),
                     sys(230, [LINUX_CLOCK_MONOTONIC_COARSE, 0, t_sec, 0, 0, 0]),
                     sys(230, [LINUX_CLOCK_REALTIME, 0, 8, 0, 0, 0]),
@@ -31416,15 +31021,15 @@ mod tests {
             let mut want = std::vec![Seen::Start];
             want.extend([Seen::Linux(0); 3]);
             want.push(errno(LINUX_EINVAL));
-            want.extend([Seen::Linux(0); 2]);
-            want.extend([LINUX_EINVAL, LINUX_EOPNOTSUPP, LINUX_EFAULT, LINUX_EINVAL].map(errno));
+            want.extend([Seen::Linux(0); 3]);
+            want.extend([LINUX_EOPNOTSUPP, LINUX_EFAULT, LINUX_EINVAL].map(errno));
             want.extend([Seen::Linux(0); 3]);
             want.push(Seen::Retire);
             assert_eq!(seen, want);
             assert_eq!(time(&p_ram, b_t1).map(|at| at / sec), Some(1));
             assert!(after(&p_ram, b_t1, b_t2) < 10);
-            assert!((100..110).contains(&after(&p_ram, b_t2, b_t0)));
-            let date = time(&p_ram, b_in).unwrap() - WALL_CLOCK_START;
+            assert!((1100..1110).contains(&after(&p_ram, b_t2, b_t0)));
+            let date = time(&p_ram, b_in).unwrap() - calls::WALL_CLOCK_START;
             assert!(date < time(&p_ram, b_t0).unwrap());
 
             // While one process sleeps, others go on, and the one whose time comes
@@ -31559,6 +31164,115 @@ mod tests {
             assert_eq!(time(&p_ram, b_in - 16), Some(10 * ms));
             assert!((1..=10 * ms).contains(&time(&p_ram, b_in).unwrap()));
             assert_eq!(time(&p_ram, b_in + 16).map(|at| at / (10 * ms)), Some(100));
+
+            // The calls that the lab and the guest answer with the same code, at
+            // their edges and as a running Linux answers them (`fos-gmu0o.3.7`).
+            // The lab does not have the last kinds of file.
+            for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+                let who = linux_calls::Who {
+                    pid: 4,
+                    ppid: 1,
+                    uid: GUEST_ID,
+                    gid: GUEST_ID,
+                    children: [5, 6, 7],
+                };
+                let calls = [
+                    linux_calls::Calls::time_and_identity(),
+                    linux_calls::Calls::open_files(isa, "/data/calls", "/data"),
+                    linux_calls::Calls::other_files(),
+                    linux_calls::Calls::paths(isa, "/data"),
+                    linux_calls::Calls::trees(isa, "/data"),
+                ];
+                for asked in calls.into_iter().chain(linux_calls::Calls::families()) {
+                    let mut elf = linux_elf.clone();
+                    elf[18..20].copy_from_slice(&isa.elf_machine().to_le_bytes());
+                    // The segment for data, in the file and in memory.
+                    let data = asked.data(rw_va);
+                    elf.resize(0x2000 + data.len(), 0);
+                    for size in [32, 40] {
+                        let size = 64 + 56 * 2 + size;
+                        elf[size..size + 8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    }
+                    put_str(&mut elf, 0, &data);
+                    let mut script = Vec::new();
+                    let nr = |call| linux_calls::number(isa, call);
+                    let ends = |kid: linux_calls::Kid| {
+                        exit(nr(LinuxSyscall::ExitGroup), u64::from(kid.code()))
+                    };
+                    // It makes each child and lets it run. One that is not to end
+                    // yet reads a pipe until nobody can write to it.
+                    let yields = lsys(nr(LinuxSyscall::SchedYield), [0; 6], None, true);
+                    let closes = sys(nr(LinuxSyscall::Close), [4, 0, 0, 0, 0, 0]);
+                    let kids = asked.kids();
+                    if !kids.is_empty() {
+                        script.push(sys(nr(LinuxSyscall::Pipe2), [top - 64, 0, 0, 0, 0, 0]));
+                    }
+                    for &kid in kids {
+                        let fork = [LINUX_SIGCHLD, 0, 0, 0, 0, 0];
+                        script.extend([sys(nr(LinuxSyscall::Clone), fork), yields]);
+                        if matches!(kid, linux_calls::Kid::Ends(_)) {
+                            script.push(ends(kid));
+                        } else {
+                            let reads = [3, top - 64, 1, 0, 0, 0];
+                            script.extend([closes, sys(nr(LinuxSyscall::Read), reads)]);
+                        }
+                    }
+                    let last = |kid: &&_| matches!(kid, linux_calls::Kid::EndsLast(_));
+                    if let Some(&kid) = kids.iter().find(last) {
+                        script.extend([closes, yields, ends(kid)]);
+                    }
+                    for row in asked.rows() {
+                        script.push(sys(nr(row.call), row.args(rw_va, who)));
+                    }
+                    script.push(exit(nr(LinuxSyscall::ExitGroup), 0));
+                    let mut ram = Vec::new();
+                    let mut io = SimLoadedIo::new(os_rel);
+                    let ios = (Some(&mut io), Some(&mut ram));
+                    let (res, seen, _) = boot_linux(&elf, isa, &script, false, ios.0, ios.1);
+                    assert_eq!(res, Ok(()), "{isa:?} {kids:?}");
+                    let answers = seen.iter().filter_map(|step| match step {
+                        Seen::Linux(answer) => Some(*answer as i64),
+                        _ => None,
+                    });
+                    let mut answers = answers.collect::<Vec<_>>();
+                    if !kids.is_empty() {
+                        // The first are from the making of the children.
+                        answers.drain(..answers.len().saturating_sub(asked.rows().len()));
+                    }
+                    let left = (rw_va, &ram[at(rw_va)..][..data.len()]);
+                    let wrong = asked.wrong(&answers, left, who, isa, Some(calls::RELEASE));
+                    assert!(wrong.is_empty(), "{isa:?} {kids:?}: {wrong:#?}");
+                }
+                // The first process may end only with 0.
+                for (call, argument, code) in linux_calls::ENDINGS {
+                    let mut elf = linux_elf.clone();
+                    elf[18..20].copy_from_slice(&isa.elf_machine().to_le_bytes());
+                    let script = [exit(linux_calls::number(isa, call), argument)];
+                    let (res, ..) = boot_linux(&elf, isa, &script, false, None, None);
+                    let want = if code == 0 {
+                        Ok(())
+                    } else {
+                        Err("reason=loaded_status")
+                    };
+                    assert_eq!(res, want, "{isa:?} {call:?}({argument:#x})");
+                }
+            }
+            // A child's parent is told its code.
+            for (call, argument, code) in linux_calls::ENDINGS {
+                let child = exit(linux_calls::number(TargetIsa::X86_64, call), argument);
+                let script = [
+                    sys(57, [0; 6]),                  // fork
+                    sys(61, [any, b_st, 0, 0, 0, 0]), // wait4: waits
+                    child,
+                    exit(231, 0),
+                ];
+                let mut ram = Vec::new();
+                let isa = TargetIsa::X86_64;
+                let (res, ..) = boot_linux(&p_elf, isa, &script, false, None, Some(&mut ram));
+                assert_eq!(res, Ok(()));
+                let status = &ram[at(b_st)..at(b_st) + 4];
+                assert_eq!(status, [0, code, 0, 0], "{call:?}({argument:#x})");
+            }
 
             // aarch64 has only `clone`. A thread is refused, a process gets the
             // stack it names, and `sched_yield` takes turns.
