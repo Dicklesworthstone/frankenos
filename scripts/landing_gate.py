@@ -228,6 +228,7 @@ ISOLATED = {
                 "fos_gmu0o_8_exhaustive_small_case_4_frames_2_cpus_symmetry_reduced",
                 "fos_gmu0o_8_lab_multicpu_seeded_campaign_with_ram_above_512m",
                 "fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught",
+                "fos_ay93u_nobody_waits_long_for_a_free_lock_on_a_crowded_host",
             ],
             "nuc03_smp_lab": [
                 "fos_gmu0o_3_2_lab_seeded_multicpu_campaign_and_offline_topology",
@@ -317,6 +318,8 @@ ISOLATED = {
                 "irq_spinlock_tests::irq_spinlock_enforces_locking_spec_hierarchy_and_catches_unmasked_irq",
                 "irq_spinlock_tests::irq_spinlock_masks_and_restores_nested_irq_state",
                 "irq_spinlock_tests::irq_spinlock_valid_inside_irq_handler_and_preserves_outer_mask",
+                "irq_spinlock_tests::fos_ay93u_a_waiter_has_its_turn_by_order_or_by_time",
+                "irq_spinlock_tests::fos_ay93u_patience_ends_only_without_progress",
             ],
             "frm18": [
                 "fos_3s1_release_acquire_publication_and_mpsc_inbox_conservation",
@@ -675,6 +678,8 @@ ISOLATED = {
             "tests::carves_the_fixed_hole_from_every_free_frame_of_its_runs",
             "tests::carves_spare_runs_and_keeps_half_of_the_pool",
             "tests::covers_ram_above_512m_and_overflow_extents_with_quarantine_and_locking",
+            "tests::fos_ay93u_a_missing_processor_is_named_and_the_pool_left_alone",
+            "tests::fos_ay93u_the_check_waits_while_processors_arrive",
             "tests::holes_exhaustion_and_reuse",
             "tests::refuses_bad_ranges_and_detects_lost_page",
             "tests::seeded_fault_modes_trigger_detectable_violations",
@@ -981,6 +986,8 @@ ISOLATED = {
             ],
             "frm14_power": [
                 "fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions",
+                "fos_uf3v8_a_cancelled_wake_never_ends_the_rest",
+                "fos_uf3v8_the_guest_ends_as_asked_and_never_resets_after_a_failure",
             ],
             "frm15_granule16k": [
                 "fos_zshh_16k_tables_32m_l2_blocks_forbid_l1_and_split_boundary",

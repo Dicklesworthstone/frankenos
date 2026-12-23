@@ -24,7 +24,7 @@ use fos_frame_api::trap::{
 };
 use fos_frame_mm::{BootPages, BootStacks};
 const DEFAULT_PL011_BASE: u64 = 0x0900_0000;
-const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+const PSCI_SYSTEM_OFF: u64 = fos_frame_api::power::PSCI_SYSTEM_OFF as u64;
 
 #[repr(C, align(4096))]
 struct BootCell<T>(UnsafeCell<T>);
@@ -1005,7 +1005,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
     // FRM.07: start the other processors the description lists, then run the
     // FRM.04 concurrent SMP frame-allocator check (`fos-gmu0o.8`).
     let started = start_secondaries(&cfg, timer.frequency_hz);
-    emit_smp_and_mm(&cfg, &started);
+    let joined = emit_smp_and_mm(&cfg, &started, timer.frequency_hz);
     let _ = &started;
     // end smp + mm check
 
@@ -1015,7 +1015,8 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
 
     // Exercise the live pool with the new root active and IRQs masked.
     let mut ready = MarkerBuf::<READY_CAPACITY>::sized();
-    let result = cfg.frames.check_bootstrap(&mut ready).and_then(|()| {
+    let audited = joined.and_then(|()| cfg.frames.check_bootstrap(&mut ready));
+    let result = audited.and_then(|()| {
         run_workers(
             &cfg,
             enter,
@@ -1034,7 +1035,7 @@ pub fn early_bringup(mut cfg: HandoffConfig<'_>, heap: (u64, u64), enter: BspEnt
             emit_ready(cfg.attempt, reason, false);
         }
     }
-    psci_system_off();
+    finish(&cfg, resources.psci_hvc, timer.frequency_hz, result.is_ok());
 }
 
 /// Each listed processor's report word (`smp::slot`); slot *i* is listed
@@ -3478,15 +3479,50 @@ fn check_deadlines(attempt: &str, frequency_hz: u64) {
     }
 }
 
+/// Seconds in which another processor gets nothing done before the boot gives
+/// it up. A crowded host can leave a virtual processor standing for a good
+/// part of one.
+const STUCK_SECONDS: u64 = 20;
+
 /// Emit `FOS_SMP:start` and run the `FRM.04` concurrent SMP frame-allocator
 /// check (`fos-gmu0o.8`) across the boot CPU and all started secondaries.
+///
+/// # Errors
+///
+/// A processor is missing. It may still take and free frames, so the boot ends
+/// before anything counts the pool (`fos-ay93u`).
 #[inline(never)]
-fn emit_smp_and_mm(cfg: &HandoffConfig<'_>, started: &Result<smp::SmpReport, smp::SmpRefusal>) {
+fn emit_smp_and_mm(
+    cfg: &HandoffConfig<'_>,
+    started: &Result<smp::SmpReport, smp::SmpRefusal>,
+    frequency_hz: u64,
+) -> Result<(), &'static str> {
     if let Ok(line) = smp::smp_line(cfg.attempt, started) {
         pl011_write_str(line.as_str());
     }
     let expected_aps = started.as_ref().map_or(0, |r| r.started + r.mismatched);
-    let mm = cfg.frames.run_smp_check(expected_aps);
+    let patience = fos_frame_mm::Patience::new(
+        read_arm_clock_serialized,
+        STUCK_SECONDS.saturating_mul(frequency_hz),
+    );
+    let mm = match cfg.frames.run_smp_check(expected_aps, patience) {
+        Ok(mm) => mm,
+        Err(stuck) => {
+            SMP_CLOCK_PHASE.store(2, Ordering::Release);
+            let mut line = MarkerBuf::new();
+            if crate::markers::is_valid_attempt(cfg.attempt)
+                && writeln!(
+                    line,
+                    "FOS_MM:smp arch=aarch64 attempt={} cpus={} expected_cpus={} missing={} fail",
+                    cfg.attempt, stuck.cpus, stuck.expected_cpus, stuck.first_missing,
+                )
+                .is_ok()
+            {
+                pl011_write_str(line.as_str());
+            }
+            return Err(CPU_MISSING);
+        }
+    };
     if crate::markers::is_valid_attempt(cfg.attempt) {
         let mut line = MarkerBuf::new();
         if writeln!(
@@ -3511,8 +3547,10 @@ fn emit_smp_and_mm(cfg: &HandoffConfig<'_>, started: &Result<smp::SmpReport, smp
             pl011_write_str(line.as_str());
         }
     }
-    emit_cross_cpu_clock(cfg, expected_aps);
+    emit_cross_cpu_clock(cfg, expected_aps, patience)
 }
+
+const CPU_MISSING: &str = "reason=boot_cpu_missing";
 
 const CROSS_CPU_SAMPLES_PER_CPU: u32 = 64;
 const CROSS_CPU_MAX_ROUNDS: u32 = 2048;
@@ -3532,13 +3570,14 @@ static SMP_CLOCK_HINT: core::sync::atomic::AtomicUsize =
 
 /// Safe secondary-CPU work executed after reporting in `fos_aarch64_ap_main`:
 /// first `FRM.04` concurrent frame allocator exercise, then `FRM.06` (`fos-i1e28`)
-/// lock-serialized cross-CPU monotonic clock audit.
-fn ap_joined_work(cpu_id: usize) {
+/// lock-serialized cross-CPU monotonic clock audit, which gives this processor
+/// its dense logical ID (`1..`).
+fn ap_joined_work(cpu_id: usize) -> usize {
     let mut side = ProbeSide {
         timer: prepare_secondary(),
     };
     fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(cpu_id);
-    run_ap_cross_cpu_clock(&mut side);
+    run_ap_cross_cpu_clock(&mut side)
 }
 
 #[inline]
@@ -3623,35 +3662,36 @@ fn run_cross_cpu_clock_rounds(cpu_id: usize, is_ap: bool) {
     }
 }
 
-fn run_ap_cross_cpu_clock(side: &mut ProbeSide) {
+/// This waits for the boot processor without a limit. That one always answers:
+/// with the start, or with the end.
+fn run_ap_cross_cpu_clock(side: &mut ProbeSide) -> usize {
     let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut spins = 0u64;
-    loop {
-        let phase = SMP_CLOCK_PHASE.load(Ordering::Acquire);
-        if phase != 0 {
-            if phase == 1 && my_cpu < fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
-                run_cross_cpu_clock_rounds(my_cpu, true);
-            }
-            break;
+    let phase = loop {
+        match SMP_CLOCK_PHASE.load(Ordering::Acquire) {
+            0 => core::hint::spin_loop(),
+            phase => break phase,
         }
-        spins += 1;
-        if spins > 1_000_000_000 {
-            break;
-        }
-        core::hint::spin_loop();
+    };
+    if phase == 1 && my_cpu < fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
+        run_cross_cpu_clock_rounds(my_cpu, true);
     }
     SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
-    PROBE_GATE.follow(side, PROBE_FOLLOW_TURNS);
+    PROBE_GATE.follow(side, u64::MAX);
+    my_cpu
 }
 
 #[inline(never)]
-fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
-    let mut wait_ready = 0u64;
-    while SMP_CLOCK_READY.load(Ordering::Acquire) < expected_aps && wait_ready < 50_000_000 {
-        wait_ready += 1;
-        core::hint::spin_loop();
+fn emit_cross_cpu_clock(
+    cfg: &HandoffConfig<'_>,
+    expected_aps: usize,
+    patience: fos_frame_mm::Patience,
+) -> Result<(), &'static str> {
+    let ready = || SMP_CLOCK_READY.load(Ordering::Acquire);
+    if !patience.until(|| ready() >= expected_aps, || ready() as u64) {
+        SMP_CLOCK_PHASE.store(2, Ordering::Release);
+        return Err(CPU_MISSING);
     }
-    let ready_aps = SMP_CLOCK_READY.load(Ordering::Acquire);
+    let ready_aps = ready();
     let online_cpus = (1 + ready_aps).min(fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS);
     let expected_cpus = (1 + expected_aps).min(fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS);
 
@@ -3670,12 +3710,13 @@ fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
     SMP_CLOCK_PHASE.store(1, Ordering::Release);
     run_cross_cpu_clock_rounds(0, false);
 
-    let mut wait_done = 0u64;
-    while SMP_CLOCK_DONE.load(Ordering::Acquire) < ready_aps && wait_done < 200_000_000 {
-        wait_done += 1;
-        core::hint::spin_loop();
-    }
+    let done = || SMP_CLOCK_DONE.load(Ordering::Acquire);
+    let work = || SMP_CLOCK_LOCK.stats().acquires + done() as u64;
+    let all_done = patience.until(|| done() >= ready_aps, work);
     SMP_CLOCK_PHASE.store(2, Ordering::Release);
+    if !all_done {
+        return Err(CPU_MISSING);
+    }
 
     let after_stats = SMP_CLOCK_LOCK.stats();
     let summary = {
@@ -3728,16 +3769,17 @@ fn emit_cross_cpu_clock(cfg: &HandoffConfig<'_>, expected_aps: usize) {
             pl011_write_str(line.as_str());
         }
     }
-    emit_mmu_probe(cfg, expected_aps);
+    emit_mmu_probe(cfg, expected_aps, patience);
     if let Some(run_bsp) = cfg.smp_sched_bsp {
         run_bsp(
             ready_aps,
             expected_aps,
             cfg.attempt,
-            read_arm_clock_serialized,
+            patience,
             pl011_write_str,
         );
     }
+    Ok(())
 }
 
 static AP_ENTRY_FN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -3766,29 +3808,7 @@ pub fn ap_join_and_frame_work(slot: u64, generation: u64) -> Option<usize> {
         Ordering::Relaxed,
     )
     .ok()?;
-    let mut side = ProbeSide {
-        timer: prepare_secondary(),
-    };
-    fos_frame_mm::SMP_BOOT_FRAMES.smp_ap_worker(slot as usize + 1);
-    let my_cpu = SMP_CLOCK_READY.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut spins = 0u64;
-    loop {
-        let phase = SMP_CLOCK_PHASE.load(Ordering::Acquire);
-        if phase != 0 {
-            if phase == 1 && my_cpu < fos_frame_api::time::MAX_CROSS_CPU_CLOCK_CPUS {
-                run_cross_cpu_clock_rounds(my_cpu, true);
-            }
-            break;
-        }
-        spins += 1;
-        if spins > 1_000_000_000 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    SMP_CLOCK_DONE.fetch_add(1, Ordering::Release);
-    PROBE_GATE.follow(&mut side, PROBE_FOLLOW_TURNS);
-    Some(my_cpu)
+    Some(ap_joined_work(slot as usize + 1))
 }
 
 /// The image of the last program file that was staged and found right, as it
@@ -3873,10 +3893,8 @@ use fos_frame_api::trap::{CallReport, DebugRegs};
 /// The multi-CPU probe's address (`FRM.05`): the first page of the loaded
 /// program's window, which leads nowhere until Nucleus stages a program.
 const PROBE_AT: u64 = LOADED.base;
-/// Turns of a secondary's wait for the next step, and of the BSP's for the
-/// secondaries.
-const PROBE_FOLLOW_TURNS: u64 = 1_000_000_000;
-const PROBE_LEAD_TURNS: u64 = 100_000_000;
+/// Counts of the generic counter in one turn of a wait in the probe.
+const PROBE_TURN: u64 = 500;
 
 static PROBE_GATE: ProbeGate = ProbeGate::new();
 
@@ -3939,6 +3957,13 @@ impl ProbeCpu for ProbeSide {
         // It holds `mov w0, value; ret`, which changes only W0.
         unsafe { asm!("blr {at}", at = in(reg) PROBE_AT, lateout("w0") word, out("lr") _) };
         word
+    }
+
+    fn relax(&mut self) {
+        let from = read_arm_clock_serialized();
+        while read_arm_clock_serialized().wrapping_sub(from) < PROBE_TURN {
+            core::hint::spin_loop();
+        }
     }
 
     fn invalidate(&mut self) {
@@ -4041,10 +4066,11 @@ impl ProbeOwner for ProbeSide {
 /// `FRM.05` (`fos-0pmt`, `fos-okdo`): whether any processor used a stale
 /// translation or stale instructions, on one `FOS_MMU:probe` line.
 #[inline(never)]
-fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize) {
+fn emit_mmu_probe(cfg: &HandoffConfig<'_>, others: usize, patience: fos_frame_mm::Patience) {
     emit_return_probe(cfg);
     let mut side = ProbeSide { timer: true };
-    let report = PROBE_GATE.run(&mut side, others as u32, PROBE_LEAD_TURNS);
+    let turns = patience.turns(PROBE_TURN);
+    let report = PROBE_GATE.run(&mut side, others as u32, turns);
     let mut line = MarkerBuf::new();
     if crate::markers::is_valid_attempt(cfg.attempt)
         && writeln!(
@@ -4503,4 +4529,119 @@ fn probe_keys(mut tasks: [&mut TaskState; 2], report: &mut KeyReport) -> Option<
         *tasks[0] = whole;
     }
     Some(())
+}
+
+use fos_frame_api::mmu::{KERNEL_ONLY_ROOT, RootId};
+use fos_frame_api::power::{self, EndMethod, IdleDefect, LastCpu, PowerCaps};
+
+/// The boot processor once the guest is ready (`fos-uf3v8`).
+struct BootCpu<'a> {
+    cfg: &'a HandoffConfig<'a>,
+    clock: Result<MonotonicClock, TimeError>,
+}
+
+impl BootCpu<'_> {
+    fn clock(&mut self) -> Result<&mut MonotonicClock, TimeError> {
+        self.clock.as_mut().map_err(|e| *e)
+    }
+}
+
+impl LastCpu for BootCpu<'_> {
+    fn now(&mut self) -> Result<u64, TimeError> {
+        let (_, _, count) = timer_state();
+        self.clock()?.sample(0, count).map(|time| time.ns)
+    }
+
+    fn root(&mut self) -> RootId {
+        let kernel = EARLY_TABLES.get() as u64 + core::mem::offset_of!(EarlyArmTables, l1) as u64;
+        if active_root() == kernel {
+            KERNEL_ONLY_ROOT
+        } else {
+            RootId(1)
+        }
+    }
+
+    fn halt_for(&mut self, delay_ns: u64) -> Result<(), TimeError> {
+        let ticks = self.clock()?.ns_to_timer_ticks_ceil(delay_ns)?;
+        set_tick(Some(ticks.min(i32::MAX as u64)));
+        if self.cfg.after.idle_defect == Some(IdleDefect::Spin) {
+            while !BootTimer::pending(timer_state().0) {
+                core::hint::spin_loop();
+            }
+        } else {
+            wait_for_interrupt();
+        }
+        take_pending_irq();
+        Ok(())
+    }
+
+    fn print(&mut self, line: core::fmt::Arguments<'_>) {
+        let mut buffer = MarkerBuf::new();
+        if buffer.write_fmt(line).is_ok() {
+            pl011_write_str(buffer.as_str());
+        }
+    }
+
+    fn end(&mut self, method: EndMethod) {
+        match method {
+            EndMethod::PsciSystemOff => psci_system_off(),
+            EndMethod::PsciSystemReset => psci_system_reset(),
+            EndMethod::AcpiPm1a | EndMethod::FadtReset { .. } | EndMethod::ChipsetReset => {}
+        }
+    }
+}
+
+/// The physical address of the translation root in use.
+#[allow(unsafe_code)]
+fn active_root() -> u64 {
+    let root: u64;
+    // SAFETY: Reading TTBR0_EL1 at EL1 changes nothing.
+    unsafe {
+        asm!("mrs {}, ttbr0_el1", out(reg) root, options(nomem, nostack, preserves_flags));
+    }
+    root & 0x0000_FFFF_FFFF_F000
+}
+
+/// Halt until an interrupt is pending. IRQs stay masked, so the interrupt ends
+/// the wait but is not taken, and one that is pending already ends it at once.
+#[allow(unsafe_code)]
+fn wait_for_interrupt() {
+    // SAFETY: WFI only pauses this processor. The timer is armed.
+    unsafe {
+        asm!("dsb sy", "wfi", options(nostack, preserves_flags));
+    }
+}
+
+/// Reset the machine through PSCI `SYSTEM_RESET`. This returns only if the
+/// firmware refused.
+#[allow(unsafe_code)]
+fn psci_system_reset() {
+    pl011_flush();
+    // SAFETY: The platform description names HVC as the PSCI conduit. The call
+    // takes no pointer, and every register it may change is given up.
+    unsafe {
+        asm!(
+            "hvc #0",
+            inout("x0") u64::from(power::PSCI_SYSTEM_RESET) => _,
+            clobber_abi("C"),
+            options(nostack),
+        );
+    }
+}
+
+/// Do what BOOT.CFG asks of a guest that is ready, and power off.
+#[inline(never)]
+fn finish(cfg: &HandoffConfig<'_>, psci_hvc: bool, frequency_hz: u64, ready: bool) -> ! {
+    let caps = PowerCaps {
+        isa: fos_frame_api::trap::Isa::Aarch64,
+        fadt_reset: None,
+        psci_hvc,
+    };
+    let clock = BootTimer::clock(frequency_hz, Provenance::Native)
+        .map_err(|_| TimeError::NoTrustedClockSource);
+    let mut cpu = BootCpu { cfg, clock };
+    if crate::markers::is_valid_attempt(cfg.attempt) {
+        power::after_ready(&mut cpu, cfg.after, &caps, "aarch64", cfg.attempt, ready);
+    }
+    psci_system_off();
 }

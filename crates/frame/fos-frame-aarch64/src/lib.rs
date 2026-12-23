@@ -26,7 +26,7 @@ pub mod vectors;
 pub mod hw;
 
 /// Safe BSP multicore scheduler coordinator callback invoked after `FOS_CLOCK:cross_cpu`.
-pub type SmpSchedBspHook = fn(usize, usize, &str, fn() -> u64, fn(&str));
+pub type SmpSchedBspHook = fn(usize, usize, &str, fos_frame_mm::Patience, fn(&str));
 
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
@@ -48,6 +48,8 @@ pub struct HandoffConfig<'a> {
     pub text_end: u64,
     pub loader_scratch: &'a fos_frame_mm::LoaderScratch,
     pub disable_hw_rng: bool,
+    /// What to do once the guest is ready (`fos-uf3v8`).
+    pub after: fos_frame_api::power::AfterReady,
     /// Optional safe secondary-CPU entry override (`NUC.03` `fos-gmu0o.3.2`).
     #[cfg(all(target_arch = "aarch64", target_os = "uefi"))]
     pub ap_entry: Option<extern "C" fn(u64, u64)>,

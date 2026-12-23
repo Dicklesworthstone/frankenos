@@ -660,7 +660,7 @@ mod uefi_entry {
         [Option<fos_frame_pci::Ecam>; fos_frame_pci::MAX_ECAM],
         usize,
         Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>,
-        bool,
+        fos_frame_x86_64::acpi::Grants,
         Option<[fos_frame_x86_64::markers::MarkerBuf; 2]>,
         Result<fos_frame_x86_64::smp::ApPlan, fos_frame_x86_64::smp::SmpRefusal>,
     );
@@ -677,15 +677,15 @@ mod uefi_entry {
             let topology = topology_lines(attempt, &Err(TopologyError::NoMadt), &Ok(None)).ok();
             let smp = Err(SmpRefusal::NoTopology);
             let ecam = [None; fos_frame_pci::MAX_ECAM];
-            return Some((ecam, 0, lines, false, topology, smp));
+            return Some((ecam, 0, lines, acpi::Grants::default(), topology, smp));
         }
         with_map_buffer(|buf| {
             let (map, stride, _) = memory_map(bs, buf)?;
             let read = |addr, len| firmware_table(map, stride, addr, len, DiscoverySource::Acpi);
             let (ecam, windows) = super::gop_uefi::mcfg_or_probe(rsdp, read, probe)?;
-            let (lines, msi) = x86_platform(rsdp, read, attempt);
+            let (lines, grants) = x86_platform(rsdp, read, attempt);
             let (topology, smp) = x86_topology(rsdp, read, attempt);
-            Some((ecam, windows, lines, msi, topology, smp))
+            Some((ecam, windows, lines, grants, topology, smp))
         })
         .flatten()
     }
@@ -699,14 +699,14 @@ mod uefi_entry {
         rsdp: u64,
         read: impl Fn(u64, usize) -> Option<&'a [u8]>,
         attempt: &str,
-    ) -> (Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>, bool) {
+    ) -> (
+        Option<[fos_frame_x86_64::markers::MarkerBuf; 3]>,
+        fos_frame_x86_64::acpi::Grants,
+    ) {
         use fos_frame_x86_64::acpi;
         let platform = acpi::discover(rsdp, read);
         let lines = acpi::platform_lines(attempt, Some(platform.as_ref().map_err(|e| *e))).ok();
-        (
-            lines,
-            platform.as_ref().is_ok_and(acpi::Platform::msi_allowed),
-        )
+        (lines, acpi::Grants::of(&platform))
     }
 
     /// `FRM.07`: where the processors sit, from CPUID and the MADT, and the
@@ -1032,7 +1032,7 @@ mod uefi_entry {
         let firmware_tables = find_firmware_tables(st);
         let acpi_rsdp = firmware_tables.0;
         #[cfg(target_arch = "x86_64")]
-        let Some((ecam, ecam_windows, acpi_lines, msi, topology_lines, smp)) =
+        let Some((ecam, ecam_windows, acpi_lines, grants, topology_lines, smp)) =
             x86_ecam(bs, acpi_rsdp, boot_cfg.attempt(), boot_cfg.probe_firmware)
         else {
             emit_early_loader_marker(boot_cfg.attempt(), false, "reason=invalid_firmware_tables");
@@ -1205,7 +1205,7 @@ mod uefi_entry {
                     firmware_seed,
                     acpi_rsdp: core::num::NonZeroU64::new(acpi_rsdp),
                     ecam,
-                    msi,
+                    msi: grants.msi, reset: grants.reset, after: boot_cfg.after,
                     smp,
                     text_start, text_end,
                     loader_scratch: &scratch,
@@ -1240,7 +1240,7 @@ mod uefi_entry {
                     smp,
                     text_start, text_end,
                     loader_scratch: &scratch,
-                    disable_hw_rng: boot_cfg.disable_hw_rng,
+                    disable_hw_rng: boot_cfg.disable_hw_rng, after: boot_cfg.after,
                     ap_entry: Some(super::arm_boot_ap_main), smp_sched_bsp: Some(super::arm_bsp_smp_sched),
                 },
                 super::heap_range(),
@@ -3531,7 +3531,7 @@ fn x86_bsp_smp_sched(
     online_aps: usize,
     expected_aps: usize,
     attempt: &str,
-    read_clock: fn() -> u64,
+    patience: fos_frame_mm::Patience,
     write_line: fn(&str),
 ) {
     fos_boot::nucleus::run_bsp_smp_sched(
@@ -3539,7 +3539,7 @@ fn x86_bsp_smp_sched(
         online_aps,
         expected_aps,
         attempt,
-        read_clock,
+        patience,
         write_line,
     );
 }
@@ -3559,7 +3559,7 @@ fn arm_bsp_smp_sched(
     online_aps: usize,
     expected_aps: usize,
     attempt: &str,
-    read_clock: fn() -> u64,
+    patience: fos_frame_mm::Patience,
     write_line: fn(&str),
 ) {
     fos_boot::nucleus::run_bsp_smp_sched(
@@ -3567,7 +3567,7 @@ fn arm_bsp_smp_sched(
         online_aps,
         expected_aps,
         attempt,
-        read_clock,
+        patience,
         write_line,
     );
 }

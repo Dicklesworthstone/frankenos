@@ -877,7 +877,9 @@ def main(argv: list[str] | None = None) -> int:
                         "fixture_digest": img_sha,
                         "efi_sha256": efi_sha,
                         "expected": {"cpus": 2, "nmis_per_cpu": count, "fault": fault},
-                        "observed": {"rc": rc, "lines": lines, "accelerator": accel},
+                        # The end of the log tells a guest that hangs from one that was slow.
+                        "observed": {"rc": rc, "lines": lines, "accelerator": accel}
+                        | ({} if lines else {"last_output": serial.splitlines()[-3:]}),
                         "first_mismatch": divergence,
                         "status": "passed" if divergence is None else "failed",
                         "elapsed_ms": int((time.monotonic() - t0) * 1000),

@@ -30,7 +30,7 @@ pub mod user;
 pub mod hw;
 
 /// Safe BSP multicore scheduler coordinator callback invoked after `FOS_CLOCK:cross_cpu`.
-pub type SmpSchedBspHook = fn(usize, usize, &str, fn() -> u64, fn(&str));
+pub type SmpSchedBspHook = fn(usize, usize, &str, fos_frame_mm::Patience, fn(&str));
 
 /// Boot-time handoff parameters passed by `fos-boot` after `ExitBootServices`.
 /// Contains raw firmware entropy. Keep it out of diagnostics and move it once.
@@ -49,6 +49,10 @@ pub struct HandoffConfig<'a> {
     /// The FADT allows MSI (`acpi::Platform::msi_allowed`). False without
     /// ACPI; then no device interrupt is routed by message.
     pub msi: bool,
+    /// The FADT's reset register (`acpi::Platform::reset_port`).
+    pub reset: Option<(u16, u8)>,
+    /// What to do once the guest is ready (`fos-uf3v8`).
+    pub after: fos_frame_api::power::AfterReady,
     /// `FRM.07`: the other processors to start, with the page and stacks
     /// the loader reserved for them, or why none is started.
     pub smp: Result<smp::ApPlan, smp::SmpRefusal>,

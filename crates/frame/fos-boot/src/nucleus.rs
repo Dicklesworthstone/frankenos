@@ -22899,26 +22899,23 @@ static SMP_SCHED_DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::Ato
 
 /// Secondary-CPU scheduler idle/dispatch/steal loop invoked by `fos-boot`'s AP entry
 /// after `FRM.04` allocator and `FRM.06` cross-CPU clock checks complete.
-pub fn ap_smp_sched_worker(_cpu_id: usize, read_clock: fn() -> u64) {
+///
+/// It stays until all threads are done or the boot CPU ends the run. If it left
+/// when it found nothing to do, a CPU that the host runs late would send its
+/// thread to one that is gone (`fos-ay93u`).
+pub fn ap_smp_sched_worker(_cpu_id: usize, mut read_clock: fn() -> u64) {
     let sched_cpu_id = SMP_SCHED_READY.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut spins = 0u64;
-    loop {
-        let phase = SMP_SCHED_PHASE.load(Ordering::Acquire);
-        if phase != 0 {
-            if phase == 1 && sched_cpu_id < fos_nucleus_sched::smp::MAX_SMP_CPUS {
-                SMP_SCHED.run_cpu_loop(sched_cpu_id, 1_000_000, read_clock, || {
-                    for _ in 0..32 {
-                        core::hint::spin_loop();
-                    }
-                });
-            }
-            break;
-        }
-        spins += 1;
-        if spins > 1_000_000_000 {
-            break;
-        }
+    while SMP_SCHED_PHASE.load(Ordering::Acquire) == 0 {
         core::hint::spin_loop();
+    }
+    if sched_cpu_id < fos_nucleus_sched::smp::MAX_SMP_CPUS {
+        while SMP_SCHED_PHASE.load(Ordering::Acquire) == 1
+            && !SMP_SCHED.step_cpu(sched_cpu_id, &mut read_clock)
+        {
+            for _ in 0..32 {
+                core::hint::spin_loop();
+            }
+        }
     }
     SMP_SCHED_DONE.fetch_add(1, Ordering::Release);
 }
@@ -22933,17 +22930,14 @@ pub fn run_bsp_smp_sched(
     online_aps: usize,
     expected_aps: usize,
     attempt: &str,
-    read_clock: fn() -> u64,
+    patience: fos_frame_mm::Patience,
     write_line: fn(&str),
 ) {
     use fos_nucleus_sched::smp::{DiscoveredCpu, MAX_SMP_CPUS, SmpFault};
 
-    let mut wait_ready = 0u64;
-    while SMP_SCHED_READY.load(Ordering::Acquire) < online_aps && wait_ready < 200_000_000 {
-        wait_ready += 1;
-        core::hint::spin_loop();
-    }
-    let ready_aps = SMP_SCHED_READY.load(Ordering::Acquire);
+    let ready = || SMP_SCHED_READY.load(Ordering::Acquire);
+    let all_ready = patience.until(|| ready() >= online_aps, || ready() as u64);
+    let ready_aps = ready();
     let total_cpus = (1 + expected_aps.max(ready_aps)).min(MAX_SMP_CPUS);
     let online_limit = (1 + ready_aps).min(total_cpus);
 
@@ -22968,27 +22962,23 @@ pub fn run_bsp_smp_sched(
             .submit_work_program(threads_per_cpu, 4, SmpFault::None)
             .is_ok();
 
+    let mut finished = false;
     if configured_ok {
         SMP_SCHED_PHASE.store(1, Ordering::Release);
-        SMP_SCHED.run_cpu_loop(0, 1_000_000, read_clock, || {
-            for _ in 0..32 {
-                core::hint::spin_loop();
-            }
-        });
-    } else {
-        SMP_SCHED_PHASE.store(2, Ordering::Release);
-    }
-
-    let mut wait_done = 0u64;
-    while SMP_SCHED_DONE.load(Ordering::Acquire) < ready_aps && wait_done < 500_000_000 {
-        wait_done += 1;
-        core::hint::spin_loop();
+        // All of it together is less than a millisecond of work.
+        finished = patience.until(|| SMP_SCHED.step_cpu(0, &mut || patience.now()), || 0);
     }
     SMP_SCHED_PHASE.store(2, Ordering::Release);
+    let done = || SMP_SCHED_DONE.load(Ordering::Acquire);
+    let all_left = patience.until(|| done() >= ready_aps, || done() as u64);
 
     let summary = SMP_SCHED.summary();
     let mut line = fos_frame_x86_64::markers::MarkerBuf::new();
-    let passed = configured_ok && summary.passed() && summary.online_cpus == 1 + expected_aps;
+    let passed = all_ready
+        && finished
+        && all_left
+        && summary.passed()
+        && summary.online_cpus == 1 + expected_aps;
     if writeln!(
         line,
         "FOS_SCHED:smp arch={arch} attempt={attempt} cpus={} online={} offline={} unique_locks={} active_cpus={} min_disp={} dispatches={} work={}/{} counter={} steals={} migrations={} wakes={} lin_objs={}/{} reg_err={} dq_err={} drop_wake={} {}",

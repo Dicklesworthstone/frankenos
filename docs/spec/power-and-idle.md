@@ -4,59 +4,85 @@
 
 This specification fixes the `FRM.14` shutdown, reboot, and low-power idle contract (`fos-uf3v8`) under [the plan](../../COMPREHENSIVE_PLAN_FOR_FRANKENOS.md) §§6.12, 8.10, 9.6, 30.1 and `DEC-02`, `OQ-62`. First gate: `G1`.
 
-* **Principal:** Kernel Frame (`fos-frame-api::power`, `fos-frame-x86_64`, `fos-frame-aarch64`), invoked by the scheduler idle loop and system power manager after quiescing active work.
+* **Principal:** the boot processor of the EFI image, after the `FOS_BOOT:ready` line. Every device is given back by then and every other processor is parked.
 * **Supported increment:**
-  * Pre-idle safety protocol (`IdleController`): installs the safe replacement translation context (`KERNEL_ONLY_ROOT`, §9.6), arms a generation-stamped wake deadline, rechecks the CPU inbox before halting, and handles cancellation of a pending wake while one vCPU idles without losing the next live wake event (`fos-uf3v8`).
-  * Enumerated `MWAIT` substate admission with deterministic conservative fallback to `IdleMethod::PlainHalt` (`HLT` on `x86_64`, `WFI` on `aarch64`) when firmware, invariant timer behavior, measured wake bounds, or policy (`OQ-62`) do not authorize deeper states; reports actual idle residency and chosen method.
-  * Platform power-off and reset planner (`PowerController`): selects `AcpiFadtReset` or explicit `LastResort` fallback on `x86_64` and `PsciSystemOff` / `PsciSystemReset` on `aarch64`, enforces quiesced-system preconditions before power transitions, and tracks bounded reboot-loop counts.
-  * Dual-ISA QEMU E2E verifier (`scripts/test_frm14_e2e.py`) confirming clean QEMU exit on shutdown, a 3-iteration reboot loop on both `x86_64` and `aarch64`, bounded host CPU time on idle shutdown, and live-captured negative controls.
-* **Exclusions:** ACPI AML bytecode deeper C-states / S-states (`DRV.11`, G4), bare-metal Intel/AMD boost-headroom ABBA campaigns (§30.1), and multi-CPU coordinated ACPI S3 suspend/resume.
+  * One idle phase of a requested length. The processor halts on the kernel's own root (§9.6) with a timer armed, and a wake that was cancelled too late to stop its interrupt does not end the phase.
+  * Power-off and reset of the machine, by a method chosen from what the platform tables say.
+  * `scripts/test_frm14_e2e.py`, which judges both guests from outside: QEMU's own events and the processor time of the QEMU process.
+* **Exclusions:**
+  * The scheduler's idle loop (§8.10) does not use this yet, and the boot image gives its processors no inbox, so the inbox recheck has a unit test and no Native evidence.
+  * `MWAIT` stays off (`OQ-62`): nobody has measured the wake of a deeper state. `MwaitCaps::select_idle_method` is the rule for the day somebody has.
+  * Sleep states and AML (`DRV.11`, G4). The value written for S5 is the one of QEMU's q35, and a reset register in memory or PCI configuration space is not used.
+  * Bare-metal power measurements (§30.1).
 
 ## Objects and transitions
 
-1. **Per-CPU idle state machine (`IdleController`, `IdleMethod`, `WakeToken`).**
-   * *Owner:* Frame idle boundary (`fos-frame-api::power`).
-   * *Precondition:* Caller must install `KERNEL_ONLY_ROOT` (`safe_root_installed == true`) and verify the CPU inbox is empty before entering halt/MWAIT.
-   * *Linearization point:* `prepare_idle` validates `KERNEL_ONLY_ROOT`, arms a generation-stamped wake source, rechecks inbox emptiness, and selects `IdleMethod::Mwait(substate)` or conservative `IdleMethod::PlainHalt`. `cancel_pending_wake` retires a stale wake token while idle without waking early; `deliver_wake` transitions back to `Active` only on a live (non-cancelled) event or matching live generation.
-   * *Terminal state:* CPU returns to `Active` with updated residency counters (`idle_entries`, `cancelled_wakes`, `live_wakes`, `halt_ticks`) and zero missed inbox deliveries.
-   * *Recovery path:* Attempting idle without `KERNEL_ONLY_ROOT` fails with `PowerError::SafeRootNotInstalled`; finding a pending inbox item on recheck returns `PowerError::InboxNonEmpty` without halting; a cancelled wake leaves the CPU safely idle until the next live event arrives.
+1. **Idle phase (`IdleController`, `rest`).**
+   * *Owner:* the processor that rests.
+   * *Precondition:* the root in use, read back from `CR3` or `TTBR0_EL1`, is `KERNEL_ONLY_ROOT`, and the inbox is empty.
+   * *Linearization point:* `prepare_idle` checks both, gives the wake a generation and chooses the method. A wake counts only while its generation is the armed one.
+   * *Terminal state:* `Active` again, with the time rested, the number of halts and the number of ignored wakes.
+   * *Recovery path:* an interrupt that nobody asked for leads to another halt. After 1000 halts without the live wake the phase fails with `never_woke`, so a storm of interrupts cannot hold the machine.
 
-2. **Platform shutdown & reboot coordinator (`PowerController`, `ShutdownMethod`, `ResetMethod`).**
-   * *Owner:* Kernel Frame power transition seam (`fos-frame-api::power`).
-   * *Precondition:* System must be quiesced (`active_regions == 0`, `unflushed_writes == 0`); platform descriptor supplies either ACPI FADT reset/shutdown capability (`x86_64`) or validated PSCI conduit (`aarch64`).
-   * *Linearization point:* `request_shutdown` / `request_reset` validates quiescence and selects the primary or fallback platform method (`AcpiFadtReset` vs `LastResort`, `PsciSystemOff` vs `PsciSystemReset`), recording the exact method for boot/exit markers.
-   * *Terminal state:* Clean power-off exit (`PowerState::PoweredOff`) or bounded reboot cycle completion (`completed_reboots == target_reboots`).
-   * *Recovery path:* Unquiesced requests fail closed with `PowerError::SystemNotQuiesced`; missing Arm PSCI conduit fails with `PowerError::UnsupportedPlatformMethod` without jumping to an invalid conduit.
+   `HLT` runs in the shadow of `STI`, and `WFI` runs with IRQs masked, so an interrupt that comes just before the halt still ends it.
+
+2. **End of the machine (`PowerCaps::plan`, `after_ready`).**
+   * *Owner:* the boot processor, which does nothing else afterwards.
+   * *Precondition:* the guest came to be ready. A guest that failed is never reset: it would fail again, for ever. It powers off.
+   * *Method:* on `x86_64`, power-off through the PM1a control port and reset through the FADT's reset register if that is an I/O port, else through port `0xCF9`. On `aarch64`, PSCI `SYSTEM_OFF` and `SYSTEM_RESET` through `HVC`, if the platform description names that conduit.
+   * *Terminal state:* the machine is off or starts again. Nothing in memory survives a reset, so the guest keeps no count of its resets.
+   * *Recovery path:* if the machine goes on after the FADT's register, port `0xCF9` follows. If it goes on after the last method, the guest says so and powers off.
 
 ## Invariants
 
 | ID | Enforcement site | Independent check |
 |---|---|---|
-| `FOS-INV-01` | `fos-frame-api::power` is `#![forbid(unsafe_code)]`, pure `#![no_std]`, zero external dependencies. | `registry-check` (`GOV.02`) and MIR unsafe gate (`GOV.09`). |
-| No plan invariant (§8.10) | `IdleController` enforces inbox recheck before halting and generation-checked wake cancellation so no wake is silently lost and cancelled wakes do not spuriously terminate idle. | `fos_uf3v8_idle_cancel_wake_mwait_fallback_and_power_transitions` unit control. |
-| `FOS-INV-27` | `IdleController::prepare_idle` refuses entry unless `KERNEL_ONLY_ROOT` (`RootId(0)`) is installed, preserving §9.6 idle TLB-shootdown safety. | `SafeRootNotInstalled` negative control in `tests/frm14_power.rs`. |
+| `FOS-INV-01` | `fos-frame-api::power` forbids unsafe code. The five hardware sites are at the end of both `hw.rs` files. | `registry-check` and the unsafe ledger, `SITE-X86-080` and `-081`, `SITE-ARM-070` to `-072`. |
+| `FOS-INV-27` | `prepare_idle` refuses every root but `KERNEL_ONLY_ROOT`. | `SafeRootNotInstalled` and `not_kernel_root` controls in `tests/frm14_power.rs`. |
+| No plan invariant (§8.10) | Only the armed generation ends an idle phase. | `fos_uf3v8_a_cancelled_wake_never_ends_the_rest`; the `early` guest in the harness. |
 
 ## Failures
 
-* **Idle without safe root (`SafeRootNotInstalled`):** Refused immediately before arming wake or halting.
-* **Concurrent inbox arrival before halt (`InboxNonEmpty`):** Caught by the mandatory pre-halt inbox recheck; CPU stays active and dispatches work immediately with zero lost wakeup.
-* **Cancelled wake while idle (`fos-uf3v8`):** Stale/cancelled wake token delivery returns `WakeDelivery::IgnoredCancelled` and keeps the CPU idle until the next live event (`WakeDelivery::WokeLive`).
-* **Unquiesced shutdown/reboot (`SystemNotQuiesced`) or missing PSCI conduit (`UnsupportedPlatformMethod`):** Refused fail-closed before touching power hardware.
-* **QEMU hang / incomplete reboot loop (`scripts/test_frm14_e2e.py`):** Timeout or exit code mismatch fails the E2E run immediately; missing EFI binaries yield strict Doctrine C5 exit `2` (`did_not_run`).
+* **Foreign root or pending inbox:** the phase is refused before a timer is armed.
+* **Dead clock, or no live wake after 1000 halts:** the phase fails with its reason. The guest still ends as asked, because it came to be ready.
+* **Guest not ready:** no idle phase and no reset. The line says `not_quiesced`, and the machine powers off.
+* **No PSCI conduit:** `no_method`. Nothing jumps to a conduit that nobody named.
+* **A method without effect:** `went_on`, then the next method, then power-off.
 
 ## Nerve interface
 
-`FRM.14` is an internal Frame power/idle mechanism with no external Nerve RPC endpoint.
+There is no Nerve endpoint. The end of the machine is an `R3` effect, limited to the machine that the guest runs on.
 
-* **Caller:** Scheduler idle loop (`fos-nucleus-sched`), Frame bring-up (`fos-boot`), and `scripts/test_frm14_e2e.py`.
-* **Rights & effects:** Kernel-internal (`R0` residency/method query; `R1` bounded idle-state transition; `R3` platform power-off/reset execution in ledgered `hw.rs`).
-* **Evidence & fields exposed:** Machine-readable JSONL events carry `run_id`, `attempt`, `case_id`, `step`, `embedding`, `isa`, `idle_method`, `reset_method`, `reboot_iterations`, `host_cpu_ms`, `expected`, `observed`, and `first_divergence`.
+`BOOT.CFG` on the boot volume carries three optional keys. Without them the guest powers off and prints no `FOS_POWER:` line.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `idle` | `1` to `60000` | Rest this many milliseconds once the guest is ready |
+| `idle_defect` | `spin`, `early` | Seed a defect that the harness must catch. Refused without `idle` |
+| `power` | `off`, `reset` | How to end |
+
+An unknown value refuses the whole file, as for every other key. Each step prints one line, which carries the architecture and the attempt:
+
+* `FOS_POWER:rest … asked_ms=N ok` before the first halt.
+* `FOS_POWER:idle … method=halt idle_us=N halts=N ignored=N ok` after the live wake, or `reason=… fail`.
+* `FOS_POWER:end … want=off|reset method=… ok` before the method is carried out. This is the plan: only an observer outside the machine sees the end. `reason=not_quiesced|no_method|went_on fail` reports a refusal or a machine that went on.
 
 ## Lab scenarios
 
-1. **`fos-uf3v8` (Idle cancel-wake, MWAIT fallback & power transitions in `tests/frm14_power.rs`):** Refuse idle without `KERNEL_ONLY_ROOT` and when inbox is non-empty; enter idle with a pending timer wake, cancel that pending wake while idle, verify delivering the cancelled token keeps the CPU idle (`IgnoredCancelled`), then deliver a fresh live wake event and verify clean wakeup (`WokeLive`) and exact residency accounting; verify `MWAIT` falls back to `PlainHalt` whenever any eligibility gate fails (`OQ-62`); verify x86_64 FADT reset vs `LastResort` and aarch64 PSCI `SYSTEM_OFF` / `SYSTEM_RESET` + unquiesced refusal.
-2. **`scripts/test_frm14_e2e.py` (Dual-ISA QEMU shutdown, 3-step reboot loop & idle host-CPU check):** Run live `x86_64` (`q35`) and `aarch64` (`virt`) QEMU boots confirming clean QEMU exit with `FOS_BOOT:ready ... idle=1 ok`, complete a 3-iteration reboot loop on both architectures, verify host CPU time stays within the declared harness bound, and verify live-captured negative controls (hung/non-zero exit, missing `idle=1`, short reboot loop, and missing-EFI subprocess exit 2).
+1. **`tests/frm14_power.rs` (Simulated).** The state machine and its refusals; the whole sequence after `ready` on a simulated machine whose timer, root and power controls can fail: late and spurious interrupts, a storm, a foreign root, a dead clock, a register that does nothing, and a guest that failed.
+2. **`scripts/test_frm14_e2e.py` (Native, QEMU q35 and virt).** Per architecture:
+
+| Case | Passes when |
+|---|---|
+| `idle-off`, `idle-off-smp4` | While the guest rested, for as long as asked, QEMU used at most a tenth of one processor and at most a third of what a process got that spun beside it; one cancelled wake was ignored; QEMU reports a power-off by the guest and exits 0 |
+| `reset-loop` | In one QEMU process the guest resets the machine four times, by its own reset according to QEMU's events, and each of the four boots comes to be ready |
+| `neg-spin` | The harness refuses a guest that waits in a loop, by its processor time alone |
+| `neg-early` | The harness refuses a guest that a cancelled wake woke |
+| `neg-no-reset` | The harness refuses a guest that powers off where a reset was due |
+| `neg-failed` | A guest that fails before `ready` with `power=reset` does not reset and powers off |
+
+The limit on processor time is a harness threshold that tells rest from spinning. It is no performance claim. A missing image, QEMU or firmware gives exit 2: nothing ran. So does a host that gives the spinning process less than a twentieth of a processor: that case did not run.
 
 ## Open questions
 
-* **`OQ-62` (resolved default, owner: kernel):** Keep static deeper idle states behind explicit CPUID/firmware/policy checks with `PlainHalt` (`HLT`/`WFI`) as the deterministic conservative fallback; deeper AML states wait for `DRV.11` at G4, and lanes always report actual idle method and residency.
+* **`OQ-62` (resolved default, owner: kernel):** deeper idle states stay behind CPUID, firmware and policy checks, with `HLT` or `WFI` as the fallback. Every lane reports the method in use and the time rested.

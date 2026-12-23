@@ -1375,7 +1375,7 @@ impl SleepingLock {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Leaf IRQ-Safe FIFO Ticket Spin Lock (`IrqSpinLock`, `docs/spec/locking.md`)
+// 6. Leaf IRQ-Safe Ticket Spin Lock (`IrqSpinLock`, `docs/spec/locking.md`)
 // ---------------------------------------------------------------------------
 
 /// Hardware or simulated interrupt-masking backend for [`IrqSpinLock`].
@@ -1525,16 +1525,31 @@ pub struct IrqSpinStats {
 
 const NO_HOLDER_CPU: usize = usize::MAX;
 
-/// Leaf IRQ-safe FIFO ticket spin lock (`LockClass::IrqShared`, `docs/spec/locking.md`).
+/// Turns that a waiter gives each ticket in front of it before it stops
+/// waiting for them. Longer than a hand-over between running processors.
+pub const TURNS_PER_PLACE: u32 = 2048;
+
+/// Leaf IRQ-safe ticket spin lock (`LockClass::IrqShared`, `docs/spec/locking.md`).
 ///
 /// Masks interrupts via the caller-supplied [`IrqMask`] BEFORE taking a ticket
 /// and restores the previous interrupt mask AFTER releasing the ticket. Pure
 /// `#![no_std]` and `#![forbid(unsafe_code)]`: protected state `S` holds
 /// interior-mutable atomic fields accessible exclusively through [`IrqSpinGuard`].
+///
+/// `held` alone decides who is in. The tickets decide whose turn it is: a
+/// waiter may take a free lock once every earlier ticket is finished. That is
+/// the order of arrival. A virtual processor can stand still while its turn
+/// comes, though, because its host runs something else (`fos-ay93u`). So a
+/// waiter also takes a free lock after [`TURNS_PER_PLACE`] turns for each
+/// ticket that is still in front of it. Nobody is passed before someone has
+/// waited that long, and each such wait lets every processor pass once at most.
 pub struct IrqSpinLock<S = ()> {
     lock_id: u64,
+    held: AtomicBool,
     next_ticket: AtomicUsize,
-    serving: AtomicUsize,
+    /// Tickets that are over, in whatever order. At most `next_ticket`.
+    finished: AtomicUsize,
+    turns_per_place: u32,
     holder_cpu: AtomicUsize,
     acquires: AtomicU64,
     contended: AtomicU64,
@@ -1547,8 +1562,10 @@ impl<S> IrqSpinLock<S> {
     pub const fn new(lock_id: u64, state: S) -> Self {
         Self {
             lock_id,
+            held: AtomicBool::new(false),
             next_ticket: AtomicUsize::new(0),
-            serving: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+            turns_per_place: TURNS_PER_PLACE,
             holder_cpu: AtomicUsize::new(NO_HOLDER_CPU),
             acquires: AtomicU64::new(0),
             contended: AtomicU64::new(0),
@@ -1558,6 +1575,14 @@ impl<S> IrqSpinLock<S> {
         }
     }
 
+    /// The same lock with another wait for each ticket in front. The lab sets
+    /// it: few turns for short schedules, none or endless ones as defects.
+    #[must_use]
+    pub const fn with_turns_per_place(mut self, turns: u32) -> Self {
+        self.turns_per_place = turns;
+        self
+    }
+
     #[inline]
     pub const fn lock_id(&self) -> u64 {
         self.lock_id
@@ -1565,7 +1590,7 @@ impl<S> IrqSpinLock<S> {
 
     #[inline]
     pub fn is_locked(&self) -> bool {
-        self.next_ticket.load(Ordering::Acquire) != self.serving.load(Ordering::Acquire)
+        self.held.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1601,7 +1626,27 @@ impl<S> IrqSpinLock<S> {
         self.state
     }
 
-    /// Mask IRQs on the caller CPU and acquire the FIFO ticket spin lock.
+    /// Take the lock if it is free. Everything the last holder wrote is visible
+    /// after that.
+    #[inline]
+    fn enter(&self) -> bool {
+        !self.held.load(Ordering::Relaxed)
+            && self
+                .held
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Whether a waiter may take a free lock after `waited` turns. Once it may,
+    /// it always may: `finished` only grows. An old value of it makes the wait
+    /// longer and nothing else.
+    #[inline]
+    fn has_its_turn(&self, ticket: usize, waited: u64) -> bool {
+        let ahead = ticket.wrapping_sub(self.finished.load(Ordering::Relaxed)) as isize;
+        ahead <= 0 || waited >= (ahead as u64).saturating_mul(self.turns_per_place.into())
+    }
+
+    /// Mask IRQs on the caller CPU and acquire the ticket spin lock.
     pub fn lock<'a, M: IrqMask>(
         &'a self,
         cpu_id: usize,
@@ -1611,7 +1656,7 @@ impl<S> IrqSpinLock<S> {
         let prev_masked = mask.save_and_mask();
         let my_ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         let mut local_spins = 0u64;
-        while self.serving.load(Ordering::Acquire) != my_ticket {
+        while !(self.has_its_turn(my_ticket, local_spins) && self.enter()) {
             local_spins = local_spins.saturating_add(1);
             hook.yield_at("irq_spin_wait");
             core::hint::spin_loop();
@@ -1656,17 +1701,23 @@ impl<S> IrqSpinLock<S> {
         mask: &'a M,
     ) -> Option<IrqSpinGuard<'a, S, M>> {
         let prev_masked = mask.save_and_mask();
-        let current = self.serving.load(Ordering::Acquire);
+        let current = self.finished.load(Ordering::Acquire);
         if self
             .next_ticket
             .compare_exchange(
                 current,
                 current.wrapping_add(1),
-                Ordering::Acquire,
+                Ordering::Relaxed,
                 Ordering::Relaxed,
             )
             .is_err()
         {
+            mask.restore(prev_masked);
+            return None;
+        }
+        if !self.enter() {
+            // Someone who came later waited its time out and is in.
+            self.finished.fetch_add(1, Ordering::Release);
             mask.restore(prev_masked);
             return None;
         }
@@ -1722,8 +1773,8 @@ impl<S> IrqSpinLock<S> {
     }
 }
 
-/// Active guard for [`IrqSpinLock`]. Releases the ticket with `Ordering::Release`
-/// and restores the saved IRQ mask on drop.
+/// Active guard for [`IrqSpinLock`]. Frees the lock with `Ordering::Release`,
+/// finishes the ticket and restores the saved IRQ mask on drop.
 pub struct IrqSpinGuard<'a, S, M: IrqMask> {
     lock: &'a IrqSpinLock<S>,
     mask: &'a M,
@@ -1780,7 +1831,8 @@ impl<S, M: IrqMask> Drop for IrqSpinGuard<'_, S, M> {
             self.lock.irq_violations.fetch_add(1, Ordering::Relaxed);
         }
         self.lock.holder_cpu.store(NO_HOLDER_CPU, Ordering::Release);
-        self.lock.serving.fetch_add(1, Ordering::Release);
+        self.lock.held.store(false, Ordering::Release);
+        self.lock.finished.fetch_add(1, Ordering::Release);
         self.mask.restore(self.prev_masked);
     }
 }
@@ -1810,9 +1862,121 @@ impl<S, M: IrqMask> CheckedIrqSpinGuard<'_, S, M> {
     }
 }
 
+/// How long one processor waits for others.
+///
+/// The turns of a loop say nothing about the others: on a crowded host they can
+/// stand still while this one turns (`fos-ay93u`). Only time counts, and only
+/// time in which nothing happened. A leap of the clock from one turn to the
+/// next counts little: then this one stood still, and maybe the others too.
+#[derive(Clone, Copy, Debug)]
+pub struct Patience {
+    now: fn() -> u64,
+    ticks: u64,
+}
+
+impl Patience {
+    /// Give up after `ticks` of the clock `now` without any progress.
+    pub const fn new(now: fn() -> u64, ticks: u64) -> Self {
+        Self { now, ticks }
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.now)()
+    }
+
+    /// The same time in turns that last `ticks` each.
+    pub const fn turns(&self, ticks: u64) -> u64 {
+        self.ticks / ticks
+    }
+
+    /// Wait until `done`. `progress` is a number that changes with everything
+    /// the others get done. The answer is whether they are done.
+    #[must_use]
+    pub fn until(&self, done: impl Fn() -> bool, progress: impl Fn() -> u64) -> bool {
+        let (mut seen, mut last, mut waited) = (progress(), self.now(), 0u64);
+        while !done() {
+            let now = self.now();
+            waited += now.wrapping_sub(last).min(self.ticks / 64 + 1);
+            last = now;
+            let at = progress();
+            if at != seen {
+                (seen, waited) = (at, 0);
+            } else if waited >= self.ticks {
+                return done();
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod irq_spinlock_tests {
     use super::*;
+
+    /// A clock that goes on by one with each look at it.
+    fn looks() -> u64 {
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        LOOKS.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn fos_ay93u_patience_ends_only_without_progress() {
+        // One step in every 40 looks, 100 steps: 80 times the patience in all.
+        let turns = AtomicU64::new(0);
+        let steps = || turns.fetch_add(1, Ordering::Relaxed) / 40;
+        let slow = Patience::new(looks, 50);
+        assert!(slow.until(|| turns.load(Ordering::Relaxed) >= 4000, steps));
+
+        // Defect: it does not look at what the others do. The same wait fails.
+        let more = AtomicU64::new(0);
+        let late = || more.fetch_add(1, Ordering::Relaxed) >= 4000;
+        assert!(!slow.until(late, || 0));
+
+        // The clock leaps on every turn. That is not the patience of one turn.
+        let leaps = Patience::new(|| looks() * 1000, 50);
+        let few = AtomicU64::new(0);
+        assert!(leaps.until(|| few.fetch_add(1, Ordering::Relaxed) >= 40, || 0));
+        assert!(!leaps.until(|| false, || 0));
+
+        // The others stop after 3 steps. It goes on for its patience and no more.
+        turns.store(0, Ordering::Relaxed);
+        let stops = || steps().min(3);
+        assert!(!slow.until(|| false, stops));
+        let waited = turns.load(Ordering::Relaxed);
+        assert!((120 + 49..=120 + 52).contains(&waited), "{waited}");
+        assert!(Patience::new(looks, 0).until(|| true, || 0));
+    }
+
+    #[test]
+    fn fos_ay93u_a_waiter_has_its_turn_by_order_or_by_time() {
+        let lock = IrqSpinLock::new(7, ()).with_turns_per_place(10);
+        let mask = AtomicIrqMask::new(true);
+        let in_it = lock.lock(0, &mask, &NoopYield);
+        assert!(lock.has_its_turn(0, 0) && !lock.enter());
+        assert!(!lock.has_its_turn(1, 9) && lock.has_its_turn(1, 10));
+        assert!(!lock.has_its_turn(3, 29) && lock.has_its_turn(3, 30));
+        drop(in_it);
+        assert!(lock.has_its_turn(1, 0) && !lock.has_its_turn(2, 9));
+
+        // Someone takes a ticket and stands still. The next one waits its time
+        // out, and the lock still counts the first ticket as open.
+        lock.next_ticket.fetch_add(1, Ordering::Relaxed);
+        assert!(lock.try_lock(1, &mask).is_none());
+        drop(lock.lock(2, &mask, &NoopYield));
+        assert_eq!(lock.stats().spins, 10);
+        assert!(!lock.is_locked() && lock.has_its_turn(1, 0));
+
+        // The numbers may wrap around.
+        let old = IrqSpinLock::new(8, ());
+        old.next_ticket.store(usize::MAX, Ordering::Relaxed);
+        old.finished.store(usize::MAX, Ordering::Relaxed);
+        for _ in 0..3 {
+            drop(old.lock(0, &mask, &NoopYield));
+            drop(old.try_lock(0, &mask).expect("nobody else is there"));
+        }
+        assert_eq!((old.stats().acquires, old.stats().spins), (6, 0));
+    }
 
     #[test]
     fn irq_spinlock_masks_and_restores_nested_irq_state() {

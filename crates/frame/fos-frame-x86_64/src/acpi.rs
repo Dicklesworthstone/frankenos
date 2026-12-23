@@ -234,6 +234,37 @@ impl Platform {
     pub fn msi_allowed(&self) -> bool {
         matches!(self.fadt, Some(Ok(f)) if !f.msi_unsupported())
     }
+
+    /// The port and value of the FADT's reset register. A register in memory
+    /// or in PCI configuration space is not supported.
+    pub fn reset_port(&self) -> Option<(u16, u8)> {
+        let reset = self.fadt?.ok()?.reset.filter(|reset| reset.space == 1)?;
+        Some((u16::try_from(reset.address).ok()?, reset.value))
+    }
+
+    pub fn grants(&self) -> Grants {
+        Grants {
+            msi: self.msi_allowed(),
+            reset: self.reset_port(),
+        }
+    }
+}
+
+/// What the kernel may do with this platform. The default grants nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Grants {
+    /// Route a device interrupt by message ([`Platform::msi_allowed`]).
+    pub msi: bool,
+    /// Reset the machine through this port, with this value
+    /// ([`Platform::reset_port`]).
+    pub reset: Option<(u16, u8)>,
+}
+
+impl Grants {
+    /// Refused tables grant nothing.
+    pub fn of(platform: &Result<Platform, AcpiError>) -> Self {
+        platform.as_ref().map(Platform::grants).unwrap_or_default()
+    }
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {

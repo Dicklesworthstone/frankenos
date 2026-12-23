@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use fos_boot::nucleus::{AuditDegradedProbe, LoadedDefect, PairFault};
+use fos_frame_api::power::{AfterReady, Ending, IdleDefect, MAX_IDLE_MS};
 
 pub const DEFAULT_ATTEMPT_X86: &str = "frm02-g0";
 pub const DEFAULT_ATTEMPT_ARM: &str = "frm03-g0";
@@ -42,6 +43,9 @@ pub struct BootCfg {
     /// client of a console service that `init` supervises, whose first run
     /// stops, or is suspended, where the value says.
     pub service: Option<PairFault>,
+    /// `idle=<ms>`, `idle_defect=spin` or `early`, and `power=off` or `reset`
+    /// (`fos-uf3v8`): what the boot processor does once the guest is ready.
+    pub after: AfterReady,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,7 @@ impl BootCfg {
             net_http_port: None,
             probe_audit_degraded: None,
             service: None,
+            after: AfterReady::default(),
         }
     }
 
@@ -105,7 +110,7 @@ impl BootCfg {
         }
         let text = core::str::from_utf8(raw).map_err(|_| BootCfgError::InvalidUtf8)?;
         let mut cfg = Self::default_for_arch(is_aarch64);
-        let mut seen = 0u16;
+        let mut seen = 0u32;
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -216,6 +221,30 @@ impl BootCfg {
                         .ok_or(BootCfgError::InvalidFlag)?;
                     1 << 14
                 }
+                "idle" => {
+                    let ms: u32 = val.parse().map_err(|_| BootCfgError::InvalidFlag)?;
+                    if !(1..=MAX_IDLE_MS).contains(&ms) {
+                        return Err(BootCfgError::InvalidFlag);
+                    }
+                    cfg.after.idle_ms = Some(ms);
+                    1 << 15
+                }
+                "idle_defect" => {
+                    cfg.after.idle_defect = Some(match val {
+                        "spin" => IdleDefect::Spin,
+                        "early" => IdleDefect::Early,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    });
+                    1 << 16
+                }
+                "power" => {
+                    cfg.after.ending = Some(match val {
+                        "off" => Ending::Off,
+                        "reset" => Ending::Reset,
+                        _ => return Err(BootCfgError::InvalidFlag),
+                    });
+                    1 << 17
+                }
                 _ => return Err(BootCfgError::UnknownKey),
             };
             if seen & flag != 0 {
@@ -227,6 +256,9 @@ impl BootCfg {
         if cfg.service.is_some()
             && (cfg.supervise_restart || cfg.linux_personality || cfg.probe_loaded.is_some())
         {
+            return Err(BootCfgError::InvalidFlag);
+        }
+        if cfg.after.idle_defect.is_some() && cfg.after.idle_ms.is_none() {
             return Err(BootCfgError::InvalidFlag);
         }
         Ok(cfg)
@@ -473,6 +505,36 @@ mod tests {
             Err(BootCfgError::DuplicateKey)
         );
         assert_eq!(BootCfg::parse(b"", false).unwrap().probe_loaded, None);
+        assert_eq!(
+            BootCfg::parse(b"", true).unwrap().after,
+            AfterReady::default()
+        );
+        for is_aarch64 in [false, true] {
+            let parsed = BootCfg::parse(b"idle=2000\nidle_defect=early\npower=reset", is_aarch64);
+            let after = AfterReady {
+                idle_ms: Some(2_000),
+                idle_defect: Some(IdleDefect::Early),
+                ending: Some(Ending::Reset),
+            };
+            assert_eq!(parsed.unwrap().after, after);
+            let off = BootCfg::parse(b"power = off", is_aarch64).unwrap().after;
+            assert_eq!((off.idle_ms, off.ending), (None, Some(Ending::Off)));
+        }
+        for input in [
+            "idle=0",
+            "idle=60001",
+            "idle=-1",
+            "idle=",
+            "idle_defect=spin",
+            "idle=5\nidle_defect=1",
+            "power=on",
+            "power=",
+        ] {
+            let refused = BootCfg::parse(input.as_bytes(), false);
+            assert_eq!(refused, Err(BootCfgError::InvalidFlag), "{input}");
+        }
+        let twice = BootCfg::parse(b"power=off\npower=reset", false);
+        assert_eq!(twice, Err(BootCfgError::DuplicateKey));
         for (value, defect) in [
             ("wx", LoadedDefect::WriteExecute),
             ("entry", LoadedDefect::Entry),

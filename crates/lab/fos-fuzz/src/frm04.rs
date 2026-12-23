@@ -10,6 +10,8 @@
 //!    above 512 MiB and overflow extents above 2 GiB, recording real locked cost.
 //! 3. Four real seeded allocator faults (`ReturnFrameTwice`, `SkipLock`,
 //!    `ReuseQuarantined`, `UnmaskedIrqWhileHeld`) proved caught by the oracle.
+//! 4. The lock on a crowded host, which leaves virtual processors standing in
+//!    the middle of their wait or while they hold it (`fos-ay93u`).
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
@@ -51,6 +53,17 @@ impl<'a> LabYield<'a> {
 
     fn finish(&self) -> Result<(), Stop> {
         self.stop.get().map_or(Ok(()), Err)
+    }
+
+    /// The host runs something else on this processor for `ticks`.
+    fn nap(&self, ticks: u64) {
+        if self.stop.get().is_none() {
+            let mut cpu = self.cpu.borrow_mut();
+            let until = cpu.tick().saturating_add(ticks);
+            if let Err(stop) = cpu.sleep_until(until) {
+                self.stop.set(Some(stop));
+            }
+        }
     }
 }
 
@@ -1163,4 +1176,203 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     });
 
     FaultControlsReport { controls }
+}
+
+// ---------------------------------------------------------------------------
+// 4. The Lock on a Crowded Host (`fos-ay93u`)
+// ---------------------------------------------------------------------------
+
+/// A host that does not always run every virtual processor, and a lock on it.
+#[derive(Clone, Copy, Debug)]
+pub struct CrowdedHost {
+    pub cpus: usize,
+    /// How often each processor takes the lock.
+    pub rounds: usize,
+    /// Turns that the lock gives each ticket in front of a waiter.
+    pub lock_turns: u32,
+    /// Turns that the oracle allows it for each.
+    pub allowed_turns: u32,
+    /// How long a processor stands still, and in one of how many turns that
+    /// begins. With 0 ticks every processor runs.
+    pub nap_ticks: u64,
+    pub nap_one_in: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CrowdedHostReport {
+    pub seeds: u64,
+    pub acquisitions: usize,
+    pub contended: u64,
+    pub naps: usize,
+    /// Most turns that one waiter took while the lock was free.
+    pub longest_free_wait: u32,
+    /// How often someone got the lock before one that had come earlier.
+    pub passings: usize,
+    pub first_divergence: Option<String>,
+}
+
+impl CrowdedHostReport {
+    pub fn passed(&self) -> bool {
+        self.acquisitions > 0 && self.contended > 0 && self.first_divergence.is_none()
+    }
+
+    fn diverge(&mut self, what: impl FnOnce() -> String) {
+        self.first_divergence.get_or_insert_with(what);
+    }
+}
+
+/// One that waits for the lock, and who got it first.
+struct Waiter {
+    cpu: usize,
+    /// Those that had waited their time.
+    after_a_wait: usize,
+    /// Those that had not, for each processor.
+    at_once: Vec<usize>,
+}
+
+#[derive(Default)]
+struct CrowdLog {
+    inside: Option<usize>,
+    /// In the order they came.
+    waiting: Vec<Waiter>,
+    report: CrowdedHostReport,
+}
+
+struct CrowdedYield<'a> {
+    lab: LabYield<'a>,
+    log: &'a Mutex<CrowdLog>,
+    host: CrowdedHost,
+    rng: Cell<u64>,
+    /// Turns of the current wait, and those of them with a free lock.
+    turns: Cell<u32>,
+    free_turns: Cell<u32>,
+}
+
+impl CrowdedYield<'_> {
+    /// Take the lock once and check what that did to the others.
+    fn visit(&self, lock: &IrqSpinLock, mask: &AtomicIrqMask) {
+        let me = self.lab.id();
+        self.turns.set(0);
+        self.free_turns.set(0);
+        // No other processor runs before the lock hands out the ticket, so
+        // this is the order of the tickets.
+        self.log.lock().expect("log").waiting.push(Waiter {
+            cpu: me,
+            after_a_wait: 0,
+            at_once: vec![0; self.host.cpus],
+        });
+        let guard = lock.lock(me, mask, self);
+        self.entered(me);
+        self.yield_at("in_the_lock");
+        self.log.lock().expect("log").inside = None;
+        drop(guard);
+    }
+
+    fn entered(&self, me: usize) {
+        let mut log = self.log.lock().expect("log");
+        let CrowdLog {
+            inside,
+            waiting,
+            report,
+        } = &mut *log;
+        if let Some(other) = inside.replace(me) {
+            report.diverge(|| format!("cpu {me} and cpu {other} both hold the lock"));
+        }
+        report.acquisitions += 1;
+        let place = waiting.iter().position(|waiter| waiter.cpu == me);
+        let place = place.expect("a waiter");
+        waiting.remove(place);
+        report.passings += place;
+        for earlier in &mut waiting[..place] {
+            if self.turns.get() >= self.host.allowed_turns {
+                earlier.after_a_wait += 1;
+                continue;
+            }
+            // Each wait lets every processor pass once.
+            earlier.at_once[me] += 1;
+            if earlier.at_once[me] > earlier.after_a_wait {
+                let cpu = earlier.cpu;
+                report.diverge(|| format!("cpu {me} passed cpu {cpu} and nobody had waited"));
+            }
+        }
+    }
+}
+
+impl YieldHook for CrowdedYield<'_> {
+    fn yield_at(&self, point: &'static str) {
+        let mut rng = self.rng.get();
+        let draw = splitmix64(&mut rng);
+        self.rng.set(rng);
+        let naps = self.host.nap_ticks > 0 && draw.is_multiple_of(self.host.nap_one_in);
+        {
+            let mut log = self.log.lock().expect("log");
+            log.report.naps += usize::from(naps);
+            if point == "irq_spin_wait" {
+                self.turns.set(self.turns.get() + 1);
+                if log.inside.is_none() {
+                    let free = self.free_turns.get() + 1;
+                    self.free_turns.set(free);
+                    log.report.longest_free_wait = log.report.longest_free_wait.max(free);
+                    // Everybody else can be in front.
+                    let most = self.host.allowed_turns * (self.host.cpus as u32 - 1);
+                    if free > most {
+                        let me = self.lab.id();
+                        log.report.diverge(|| {
+                            format!("cpu {me} waited more than {most} turns for a free lock")
+                        });
+                    }
+                }
+            }
+        }
+        if naps {
+            self.lab.nap(self.host.nap_ticks);
+        } else {
+            self.lab.yield_at(point);
+        }
+    }
+}
+
+/// Have the processors of `host` take one real lock again and again. The
+/// oracle: one holder at a time, no long wait for a free lock, and nobody is
+/// passed before someone has waited, nor more than once by the same processor
+/// for each such wait.
+pub fn run_crowded_host_campaign(seeds: u64, host: CrowdedHost) -> CrowdedHostReport {
+    let mut total = CrowdedHostReport::default();
+    for seed in 0..seeds {
+        let lock = IrqSpinLock::new(55, ()).with_turns_per_place(host.lock_turns);
+        let log = Mutex::new(CrowdLog::default());
+        let run = cpu::explore(host.cpus, seed ^ 0xA193_0000, 1_000_000, |vcpu| {
+            let lab = LabYield::new(vcpu);
+            let mask = AtomicIrqMask::new(false);
+            let rng = seed ^ ((lab.id() as u64 + 1) << 32);
+            let hook = CrowdedYield {
+                lab,
+                log: &log,
+                host,
+                rng: Cell::new(rng),
+                turns: Cell::new(0),
+                free_turns: Cell::new(0),
+            };
+            for _ in 0..host.rounds {
+                hook.yield_at("between_visits");
+                hook.visit(&lock, &mask);
+            }
+            hook.lab.finish()
+        });
+        let mut one = log.into_inner().expect("log").report;
+        if let Err(stop) = run {
+            one.diverge(|| format!("the lab stopped: {stop:?}"));
+        }
+        total.seeds += 1;
+        total.acquisitions += one.acquisitions;
+        total.contended += lock.stats().contended;
+        total.naps += one.naps;
+        total.longest_free_wait = total.longest_free_wait.max(one.longest_free_wait);
+        total.passings += one.passings;
+        if let Some(what) = one.first_divergence {
+            total.first_divergence = Some(format!("seed={seed} {host:?}: {what}"));
+            break;
+        }
+    }
+    total
 }

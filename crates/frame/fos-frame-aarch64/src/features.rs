@@ -7,6 +7,7 @@ pub const GRANULE_16K: u32 = 16384;
 /// Relative CNTP_TVAL_EL0 counts for the masked probe and worker turns.
 /// CNTFRQ_EL0 supplies a 32-bit frequency. At most 5 ms of this counter
 /// always fits in a positive signed 32-bit TVAL.
+#[derive(Clone, Copy)]
 pub struct BootTimer {
     pub frequency_hz: u64,
     pub probe_ticks: u64,

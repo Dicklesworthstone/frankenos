@@ -36,10 +36,16 @@ Use stable object keys for identity, never host pointer order.
   queue work. A dedicated IRQ-shared spin lock (`fos_frame_sync::IrqSpinLock`,
   class `LockClass::IrqShared(lock_id)`) is a leaf. Every holder masks IRQs
   (`LockClass::MaskIrq`) before acquisition and restores the saved IRQ mask
-  only after releasing the lock, including handlers. `IrqSpinLock` uses a
-  FIFO ticket queue and records acquisition, contention and spin counts so
-  locked cost can be audited directly. No handler takes VM, queue or sleeping
-  locks. NMI takes no locks and never waits. Never nest a second
+  only after releasing the lock, including handlers. `IrqSpinLock` hands out
+  tickets and serves them in the order of arrival. A host may not run the
+  virtual processor whose turn it is, and the others must not wait for that
+  one while the lock is free (`fos-ay93u`). So a waiter also takes a free lock
+  after 2048 turns (`TURNS_PER_PLACE`) for each unfinished ticket in front of
+  it. Nobody is passed before someone has waited that long, and each such wait
+  lets every processor pass once at most. The holder can stand still too. Then
+  everybody waits, so keep the work under the lock short. The lock records
+  acquisition, contention and spin counts so locked cost can be audited
+  directly. No handler takes VM, queue or sleeping locks. NMI takes no locks and never waits. Never nest a second
   `IrqSpinLock`, never take an `IrqSpinLock` beneath `RunQueue`, and never
   deliver an unmasked interrupt while an `IrqSpinLock` is held.
   The physical frame allocator (`fos-frame-mm::BootFrames`) places its shared
@@ -88,6 +94,12 @@ are prerequisites for FOS-INV-08 and -25. Never wait for an IPI with any
 guard held. An allowed wait does not prove remote acknowledgement or
 authorize reuse under FOS-INV-27.
 
+A processor that waits for the others at boot counts time and not its own
+turns (`fos_frame_sync::Patience`). It gives up after 20 seconds on Arm, or 40
+billion counts of the time-stamp counter on x86_64, in which none of them got
+anything done. The boot ends there with `boot_cpu_missing`. The missing one may
+still take and free frames, so nothing counts the pool after that.
+
 ## Failures
 
 Refuse waits in a handler, with IRQs masked, while pinned or under a spin
@@ -123,6 +135,12 @@ and try to drain. Require a depth refusal before any handler runs. After
 unwinding, repeat a drain under a mask, then unmask and yield. Let priority
 10 fail after entry. Check that 9 and 1 run once in that order and no
 request survives. Repeat from a fresh CPU.
+
+Let four CPUs take the real `IrqSpinLock` while the host leaves some of them
+standing, in their wait and while they hold it (`fos-fuzz`,
+`tests/frm04_lab.rs`). Require one holder at a time, a bounded wait for a free
+lock and no passing before someone has waited. With every CPU running, require
+the order of arrival. Reject a strict queue and a lock that everybody may jump.
 
 ## Open questions
 

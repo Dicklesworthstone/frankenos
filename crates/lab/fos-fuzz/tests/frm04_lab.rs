@@ -5,8 +5,9 @@
 #![forbid(unsafe_code)]
 
 use fos_fuzz::frm04::{
-    DEFAULT_EXHAUSTIVE_DEPTH, DEFAULT_OPS_PER_SEED, DEFAULT_SEEDS, run_exhaustive_small_case,
-    run_lab_multicpu_campaign, run_seeded_fault_controls,
+    CrowdedHost, DEFAULT_EXHAUSTIVE_DEPTH, DEFAULT_OPS_PER_SEED, DEFAULT_SEEDS,
+    run_crowded_host_campaign, run_exhaustive_small_case, run_lab_multicpu_campaign,
+    run_seeded_fault_controls,
 };
 
 #[test]
@@ -74,5 +75,48 @@ fn fos_gmu0o_8_all_four_seeded_allocator_faults_are_caught() {
     );
     for ctrl in &report.controls {
         assert!(ctrl.caught, "control {} missed: {}", ctrl.name, ctrl.diagnostic);
+    }
+}
+
+/// The next in line stands still, because the host runs something else. The
+/// others get the lock all the same, and nobody passes them at will.
+#[test]
+fn fos_ay93u_nobody_waits_long_for_a_free_lock_on_a_crowded_host() {
+    let crowded = CrowdedHost {
+        cpus: 4,
+        rounds: 12,
+        lock_turns: 4,
+        allowed_turns: 4,
+        nap_ticks: 256,
+        nap_one_in: 64,
+    };
+    let report = run_crowded_host_campaign(64, crowded);
+    println!("crowded: {report:?}");
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(report.acquisitions, 64 * 4 * 12);
+    assert!(report.naps > 0 && report.passings > 0, "{report:?}");
+
+    // With every processor running, the order of arrival holds.
+    let calm = CrowdedHost {
+        lock_turns: 64,
+        allowed_turns: 64,
+        nap_ticks: 0,
+        ..crowded
+    };
+    let report = run_crowded_host_campaign(64, calm);
+    println!("calm: {report:?}");
+    assert!(report.passed(), "{report:?}");
+    assert_eq!(report.passings, 0, "{report:?}");
+
+    // Defects: the strict queue of before, and one that everybody may jump.
+    for (lock_turns, what) in [(u32::MAX, "for a free lock"), (0, "nobody had waited")] {
+        let planted = CrowdedHost {
+            lock_turns,
+            ..crowded
+        };
+        let report = run_crowded_host_campaign(64, planted);
+        println!("lock_turns={lock_turns}: {report:?}");
+        let found = report.first_divergence.unwrap_or_default();
+        assert!(found.contains(what), "{lock_turns}: `{found}`");
     }
 }

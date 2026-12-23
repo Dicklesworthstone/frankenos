@@ -3426,6 +3426,12 @@ fn fos_op9q_x86_acpi_lines_name_each_table_its_facts_or_its_refusal() {
     );
     let pci_reset = pci_reset.discover().unwrap();
     assert!(text(Some(Ok(&pci_reset)))[1].ends_with(" reset=pci:0xcf9/0xf ok\n"));
+    // The kernel resets the machine through a port alone (`fos-uf3v8`).
+    let grants = |msi, reset| acpi::Grants { msi, reset };
+    assert_eq!(pci_reset.grants(), grants(true, None));
+    assert_eq!(q35.grants(), grants(true, Some((0xCF9, 0x0F))));
+    let refused = Err(acpi::AcpiError::Checksum);
+    assert_eq!(acpi::Grants::of(&refused), grants(false, None));
     // No 8259s to mask.
     let mut no_pic = madt_table(1, 0xFEE0_0000, &q35_madt_entries());
     no_pic[40] = 0;

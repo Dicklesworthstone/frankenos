@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 use fos_frame_sync::{
     AllocBudget, CpuLockState, IrqMask, SyncError, UnmaskedFaultIrq, YieldHook,
 };
-pub use fos_frame_sync::{AlreadyMaskedIrq, IrqSpinLock, IrqSpinStats, NoopYield};
+pub use fos_frame_sync::{AlreadyMaskedIrq, IrqSpinLock, IrqSpinStats, NoopYield, Patience};
 
 pub const PAGE: u64 = 4096;
 pub const HEAP_PAGES: usize = 64;
@@ -311,6 +311,23 @@ impl SmpCheckReport {
             && (self.high_total == 0 || self.high_ops > 0)
     }
 }
+
+/// Processors that did not get through the check in time. They may still take
+/// and free frames, so nobody may count the pool after this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SmpCheckStuck {
+    /// Processors that did, with this one.
+    pub cpus: usize,
+    pub expected_cpus: usize,
+    /// The first of the others, numbered from 1.
+    pub first_missing: usize,
+}
+
+/// Processors that the check can tell apart, the boot processor included.
+const SMP_CHECK_CPUS: usize = 128;
+/// What a processor has done in the check: nothing, come, or finished.
+const SMP_READY: u8 = 1;
+const SMP_DONE: u8 = 2;
 
 struct ExtraExtent {
     start: AtomicU64,
@@ -891,8 +908,7 @@ impl BootFramesState {
 pub struct BootFrames {
     lock: IrqSpinLock<BootFramesState>,
     smp_phase: AtomicU32,
-    smp_ready_aps: AtomicUsize,
-    smp_done_aps: AtomicUsize,
+    smp_stage: [AtomicU8; SMP_CHECK_CPUS],
     smp_ops: AtomicU64,
     smp_high_ops: AtomicU64,
     smp_errors: AtomicUsize,
@@ -932,8 +948,7 @@ impl BootFrames {
         Self {
             lock: IrqSpinLock::new(FRAME_ALLOC_LOCK_ID, BootFramesState::empty()),
             smp_phase: AtomicU32::new(0),
-            smp_ready_aps: AtomicUsize::new(0),
-            smp_done_aps: AtomicUsize::new(0),
+            smp_stage: [const { AtomicU8::new(0) }; SMP_CHECK_CPUS],
             smp_ops: AtomicU64::new(0),
             smp_high_ops: AtomicU64::new(0),
             smp_errors: AtomicUsize::new(0),
@@ -974,8 +989,9 @@ impl BootFrames {
             return Err("unaligned_frame_window");
         }
         self.smp_phase.store(0, Ordering::Relaxed);
-        self.smp_ready_aps.store(0, Ordering::Relaxed);
-        self.smp_done_aps.store(0, Ordering::Relaxed);
+        for stage in &self.smp_stage {
+            stage.store(0, Ordering::Relaxed);
+        }
         self.smp_ops.store(0, Ordering::Relaxed);
         self.smp_high_ops.store(0, Ordering::Relaxed);
         self.smp_errors.store(0, Ordering::Relaxed);
@@ -1893,65 +1909,93 @@ impl BootFrames {
 
     /// Secondary-CPU entry point during live QEMU SMP frame-allocator exercise.
     /// Keeps stack usage tiny (< 512 bytes) to fit a 4 KiB secondary stack.
+    ///
+    /// It waits for the boot processor without a limit. That one always
+    /// answers: with the start, or with the end if it gave up or was done.
     pub fn smp_ap_worker(&self, cpu_id: usize) {
-        self.smp_ready_aps.fetch_add(1, Ordering::Release);
-        let mut spins = 0u64;
-        loop {
-            let phase = self.smp_phase.load(Ordering::Acquire);
-            if phase != 0 {
-                if phase == 1 {
-                    self.run_smp_cpu_rounds(cpu_id, 32);
-                }
-                break;
+        self.smp_reach(cpu_id, SMP_READY);
+        let phase = loop {
+            match self.smp_phase.load(Ordering::Acquire) {
+                0 => core::hint::spin_loop(),
+                phase => break phase,
             }
-            spins += 1;
-            if spins > 200_000_000 {
-                break;
-            }
-            core::hint::spin_loop();
+        };
+        if phase == 1 {
+            self.run_smp_cpu_rounds(cpu_id, 32);
+            self.smp_reach(cpu_id, SMP_DONE);
         }
-        self.smp_done_aps.fetch_add(1, Ordering::Release);
+    }
+
+    fn smp_reach(&self, cpu_id: usize, stage: u8) {
+        if let Some(own) = self.smp_stage.get(cpu_id) {
+            own.store(stage, Ordering::Release);
+        }
+    }
+
+    /// Other processors that have come at least as far as `stage`.
+    fn smp_reached(&self, stage: u8) -> usize {
+        let others = self.smp_stage.iter().skip(1);
+        others
+            .filter(|at| at.load(Ordering::Acquire) >= stage)
+            .count()
+    }
+
+    /// Wait until `expected_aps` processors have come to `stage`, for as long
+    /// as any of them arrives or works in the pool.
+    fn smp_await(
+        &self,
+        stage: u8,
+        expected_aps: usize,
+        patience: Patience,
+    ) -> Result<(), SmpCheckStuck> {
+        let work = || self.lock.stats().acquires + self.smp_reached(stage) as u64;
+        if patience.until(|| self.smp_reached(stage) >= expected_aps, work) {
+            return Ok(());
+        }
+        // Whoever comes later finds the check over and leaves the pool alone.
+        self.smp_phase.store(2, Ordering::Release);
+        let late = |cpu: &usize| self.smp_stage[*cpu].load(Ordering::Acquire) < stage;
+        Err(SmpCheckStuck {
+            cpus: 1 + self.smp_reached(SMP_DONE),
+            expected_cpus: 1 + expected_aps,
+            first_missing: (1..SMP_CHECK_CPUS).find(late).unwrap_or(0),
+        })
     }
 
     /// Boot-CPU coordinator for live SMP concurrent allocate/free exercise
     /// across `1 + expected_aps` CPUs (and RAM above 512 MiB when present).
-    pub fn run_smp_check(&self, expected_aps: usize) -> SmpCheckReport {
+    ///
+    /// # Errors
+    ///
+    /// A processor did nothing for the whole `patience`. The pool may still
+    /// change, so the boot has to end there.
+    pub fn run_smp_check(
+        &self,
+        expected_aps: usize,
+        patience: Patience,
+    ) -> Result<SmpCheckReport, SmpCheckStuck> {
         let before_free = self.available();
         let before_stats = self.lock.stats();
         let high_total = self.above_512m_total();
 
-        let mut wait_ready = 0u64;
-        while self.smp_ready_aps.load(Ordering::Acquire) < expected_aps
-            && wait_ready < 50_000_000
-        {
-            wait_ready += 1;
-            core::hint::spin_loop();
-        }
+        self.smp_await(SMP_READY, expected_aps, patience)?;
 
         self.smp_ops.store(0, Ordering::Relaxed);
         self.smp_high_ops.store(0, Ordering::Relaxed);
         self.smp_errors.store(0, Ordering::Relaxed);
-        self.smp_done_aps.store(0, Ordering::Relaxed);
 
         // Release all ready APs simultaneously with the BSP!
         self.smp_phase.store(1, Ordering::Release);
         self.run_smp_cpu_rounds(0, 32);
-
-        let mut wait_done = 0u64;
-        while self.smp_done_aps.load(Ordering::Acquire) < expected_aps
-            && wait_done < 200_000_000
-        {
-            wait_done += 1;
-            core::hint::spin_loop();
-        }
+        self.smp_await(SMP_DONE, expected_aps, patience)?;
         self.smp_phase.store(2, Ordering::Release);
 
-        let done_aps = self.smp_done_aps.load(Ordering::Acquire);
+        let done_aps = self.smp_reached(SMP_DONE);
         let after_free = self.available();
         let after_stats = self.lock.stats();
         let invariants_ok = self.verify_invariants().is_ok();
 
-        SmpCheckReport {
+        Ok(SmpCheckReport {
             cpus: 1 + done_aps,
             expected_cpus: 1 + expected_aps,
             ops: self.smp_ops.load(Ordering::Acquire),
@@ -1964,7 +2008,7 @@ impl BootFrames {
             lock_spins: after_stats.spins.saturating_sub(before_stats.spins),
             errors: self.smp_errors.load(Ordering::Acquire),
             invariants_ok,
-        }
+        })
     }
 
     fn run_smp_cpu_rounds(&self, cpu_id: usize, rounds: usize) {
@@ -2074,6 +2118,7 @@ impl BootFrames {
 #[cfg(test)]
 mod tests {
     extern crate alloc;
+    extern crate std;
     use alloc::boxed::Box;
     use fos_frame_sync::{AtomicIrqMask, LockClass};
 
@@ -2491,5 +2536,96 @@ mod tests {
         );
         pool.set_fault_mode(AllocFault::None);
         assert_eq!(pool.verify_invariants().unwrap().free, 4);
+    }
+
+    /// 64 low frames, free for the check.
+    fn checked_pool() -> Box<BootFrames> {
+        boxed_pool(0, core::iter::once(PAGE..65 * PAGE)).unwrap()
+    }
+
+    #[test]
+    fn fos_ay93u_the_check_waits_while_processors_arrive() {
+        // The clock goes on only when this test says so.
+        static CLOCK: AtomicU64 = AtomicU64::new(0);
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        fn clock() -> u64 {
+            LOOKS.fetch_add(1, Ordering::AcqRel);
+            CLOCK.load(Ordering::Acquire)
+        }
+        // After two more looks the boot processor has seen all there was.
+        let seen = || {
+            let from = LOOKS.load(Ordering::Acquire);
+            while LOOKS.load(Ordering::Acquire) < from + 2 {
+                std::thread::yield_now();
+            }
+        };
+        let pool = checked_pool();
+        let report = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for cpu in 1..=3 {
+                    // Never 100 without an arrival, but 270 in all.
+                    for _ in 0..90 {
+                        seen();
+                        CLOCK.fetch_add(1, Ordering::AcqRel);
+                    }
+                    seen();
+                    let pool = &pool;
+                    scope.spawn(move || pool.smp_ap_worker(cpu));
+                    // The clock stands still until this thread runs.
+                    while pool.smp_reached(SMP_READY) < cpu {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            pool.run_smp_check(3, Patience::new(clock, 100))
+        });
+        let report = report.expect("every processor came in time");
+        assert!(report.passed(), "{report:?}");
+        assert_eq!((report.cpus, report.before_free), (4, 64));
+    }
+
+    #[test]
+    fn fos_ay93u_a_missing_processor_is_named_and_the_pool_left_alone() {
+        // Goes on by one with each look, unless this test holds it.
+        static HELD: AtomicBool = AtomicBool::new(false);
+        static LOOKS: AtomicU64 = AtomicU64::new(0);
+        fn clock() -> u64 {
+            let goes_on = !HELD.load(Ordering::Acquire);
+            LOOKS.fetch_add(u64::from(goes_on), Ordering::Relaxed)
+        }
+        let patience = Patience::new(clock, 1000);
+        let stuck = |cpus, first_missing| SmpCheckStuck {
+            cpus,
+            expected_cpus: 3,
+            first_missing,
+        };
+
+        // The second one never comes. Nobody touches the pool then, not even
+        // one that comes after the end.
+        let pool = checked_pool();
+        std::thread::scope(|scope| {
+            scope.spawn(|| pool.smp_ap_worker(1));
+            while pool.smp_reached(SMP_READY) < 1 {
+                std::thread::yield_now();
+            }
+            let acquires = pool.lock_stats().acquires;
+            assert_eq!(pool.run_smp_check(2, patience), Err(stuck(1, 2)));
+            pool.smp_ap_worker(2);
+            assert_eq!(pool.smp_reached(SMP_DONE), 0);
+            // The boot processor's two looks at the pool before the start.
+            assert_eq!(pool.lock_stats().acquires, acquires + 2);
+        });
+
+        // The first one comes and then stands still. The other one is through.
+        let pool = checked_pool();
+        pool.smp_reach(1, SMP_READY);
+        HELD.store(true, Ordering::Release);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                pool.smp_ap_worker(2);
+                HELD.store(false, Ordering::Release);
+            });
+            assert_eq!(pool.run_smp_check(2, patience), Err(stuck(2, 1)));
+        });
     }
 }
