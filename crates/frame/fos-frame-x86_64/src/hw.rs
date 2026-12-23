@@ -1444,13 +1444,13 @@ fn install_checked_cr3(cfg: &HandoffConfig<'_>, heap: (u64, u64)) -> Result<u64,
             &tables.pds[2] as *const _ as u64,
             &tables.pds[3] as *const _ as u64,
         ];
-        let pt_a_phys = &tables.pt_a as *const _ as u64;
-        let pt_b_phys = &tables.pt_b as *const _ as u64;
+        // One leaf table for each 2 MiB block that needs 4 KiB pages.
+        let pts = &tables.pts;
+        let pts_phys = core::array::from_fn(|split| &pts[split] as *const _ as u64);
         let user = user_image(cfg.boot.is_some());
         tables
             .build_identity_4g(
-                pdpt_phys, pds_phys, pt_a_phys, pt_b_phys, text_start, text_end, guards, info_addr,
-                user.stack,
+                pdpt_phys, pds_phys, pts_phys, text_start, text_end, guards, info_addr, user.stack,
             )
             .map_err(|_| "early_page_table_build_failed")?;
         if !cfg.frames.excludes_boot_span(user.program, 4096)

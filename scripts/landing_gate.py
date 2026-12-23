@@ -756,6 +756,7 @@ ISOLATED = {
                 "fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows",
                 "fos_op9q_claim_maps_virtio_blk_bars_uncached_and_decodes_memory",
                 "fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window",
+                "fos_w6zq5_an_image_across_three_blocks_still_maps",
                 "fos_qjph_msix_table_page_alone_becomes_uncached_in_its_block",
                 "fos_op9q_x86_acpi_lists_processors_interrupt_controllers_and_timers",
                 "fos_op9q_x86_acpi_keeps_sparse_x2apic_numbering_up_to_its_bound",

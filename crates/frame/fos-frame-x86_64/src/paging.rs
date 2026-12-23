@@ -169,20 +169,26 @@ pub const fn validate_leaf_pte(pte: u64) -> Result<(), PagingError> {
     Ok(())
 }
 
+/// How many 2 MiB blocks of the early identity map can be split into 4 KiB
+/// pages: enough for text, guards, BootInfo and user data that span up to
+/// 6 MiB, wherever in a block the firmware loads the image.
+pub const EARLY_SPLITS: usize = 4;
+
 /// Static 4-level early identity page-table bundle covering `0..4 GiB` with strict W^X
 /// across every single leaf descriptor (FOS-INV-11, plan §6.5):
 /// - All unsplit 2 MiB pages are `RW + NX` (non-global, `PTE.G == 0`).
-/// - Up to two 2 MiB windows covering `[text_start, text_end)`, both guards,
-///   `boot_info` and the user data pages are split into 4 KiB pages. Text is
-///   RO + X, both guards are unmapped, all handoff pages are RO + NX and
-///   remaining data is RW + NX.
+/// - Up to [`EARLY_SPLITS`] 2 MiB windows covering `[text_start, text_end)`,
+///   both guards, `boot_info` and the user data pages are split into 4 KiB
+///   pages. Text is RO + X, both guards are unmapped, all handoff pages are
+///   RO + NX and remaining data is RW + NX.
 #[repr(C, align(4096))]
 pub struct EarlyPageTables {
     pub pml4: PageTable,
     pub pdpt: PageTable,
     pub pds: [PageTable; 4],
-    pub pt_a: PageTable,
-    pub pt_b: PageTable,
+    /// The leaf tables of the split windows, in the order the build found
+    /// them.
+    pub pts: [PageTable; EARLY_SPLITS],
     /// Device windows above the identity map share one directory, for one
     /// gigabyte at or above 4 GiB. Its own upper table serves a gigabyte at
     /// or above 512 GiB.
@@ -409,13 +415,10 @@ impl EarlyPageTables {
                 addr = (addr & ADDR_MASK_2M) + PAGE_SIZE_2M;
                 continue;
             }
-            let pt = if link(entry, core::mem::offset_of!(Self, pt_a)) {
-                &self.pt_a
-            } else if link(entry, core::mem::offset_of!(Self, pt_b)) {
-                &self.pt_b
-            } else {
+            let Some(split) = Self::split_of(root, entry) else {
                 return false;
             };
+            let pt = &self.pts[split];
             let leaf =
                 addr | PTE_PRESENT | PTE_NO_EXECUTE | if writable { PTE_WRITABLE } else { 0 };
             if pt.entries[((addr >> 12) & 511) as usize] != leaf {
@@ -441,16 +444,14 @@ impl EarlyPageTables {
         }
         for (addr, leaf) in pages {
             let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
-            let upper = self.pt_b_holds(root, addr);
+            // Its leaf was found above, so a split window holds it.
+            let Some(split) = self.split_holding(root, addr) else {
+                continue;
+            };
             self.pml4.entries[0] |= PTE_USER;
             self.pdpt.entries[gb] |= PTE_USER;
             self.pds[gb].entries[pd] |= PTE_USER;
-            let table = if upper {
-                &mut self.pt_b
-            } else {
-                &mut self.pt_a
-            };
-            table.entries[((addr >> 12) & 511) as usize] = leaf;
+            self.pts[split].entries[((addr >> 12) & 511) as usize] = leaf;
         }
         if !self.maps_user_image(root, image) {
             return Err(PagingError::WritableAndExecutable);
@@ -470,13 +471,11 @@ impl EarlyPageTables {
         for (i, &(addr, _)) in pages.iter().enumerate() {
             let supervisor = make_leaf_4k(addr, i >= 2, i < 2, false)?;
             let (gb, pd) = ((addr >> 30) as usize, ((addr >> 21) & 511) as usize);
-            let upper = self.pt_b_holds(root, addr);
-            let table = if upper {
-                &mut self.pt_b
-            } else {
-                &mut self.pt_a
+            // The image was checked mapped above, so a split window holds it.
+            let Some(split) = self.split_holding(root, addr) else {
+                continue;
             };
-            table.entries[((addr >> 12) & 511) as usize] = supervisor;
+            self.pts[split].entries[((addr >> 12) & 511) as usize] = supervisor;
             self.pds[gb].entries[pd] &= !PTE_USER;
         }
         let fixed_linked = (0..LOADED_BLOCKS).any(|block| {
@@ -496,10 +495,9 @@ impl EarlyPageTables {
     }
 
     fn has_bootstrap_user_leaves(&self) -> bool {
-        self.pt_a
-            .entries
+        self.pts
             .iter()
-            .chain(&self.pt_b.entries)
+            .flat_map(|pt| &pt.entries)
             .any(|&e| (e & (PTE_PRESENT | PTE_USER)) == (PTE_PRESENT | PTE_USER))
     }
 
@@ -855,19 +853,23 @@ impl EarlyPageTables {
             return None;
         }
         let entry = self.pds[gb].entries[((addr >> 21) & 511) as usize];
-        let table = if links(entry, root + core::mem::offset_of!(Self, pt_a) as u64) {
-            &self.pt_a
-        } else if links(entry, root + core::mem::offset_of!(Self, pt_b) as u64) {
-            &self.pt_b
-        } else {
-            return None;
-        };
-        Some(table.entries[((addr >> 12) & 511) as usize])
+        let split = Self::split_of(root, entry)?;
+        Some(self.pts[split].entries[((addr >> 12) & 511) as usize])
     }
 
-    fn pt_b_holds(&self, root: u64, addr: u64) -> bool {
+    /// Which of [`Self::pts`] the directory entry `entry` links, for a bundle
+    /// at `root`.
+    fn split_of(root: u64, entry: u64) -> Option<usize> {
+        (0..EARLY_SPLITS).find(|&split| {
+            let at = core::mem::offset_of!(Self, pts) + split * core::mem::size_of::<PageTable>();
+            links(entry, root + at as u64)
+        })
+    }
+
+    /// Which of [`Self::pts`] holds the leaf of `addr`, below 4 GiB.
+    fn split_holding(&self, root: u64, addr: u64) -> Option<usize> {
         let entry = self.pds[(addr >> 30) as usize].entries[((addr >> 21) & 511) as usize];
-        links(entry, root + core::mem::offset_of!(Self, pt_b) as u64)
+        Self::split_of(root, entry)
     }
 
     /// The identity directory entry for `addr` below 3 GiB, reached only
@@ -989,8 +991,7 @@ impl EarlyPageTables {
             pml4: PageTable::empty(),
             pdpt: PageTable::empty(),
             pds: [PageTable::empty(); 4],
-            pt_a: PageTable::empty(),
-            pt_b: PageTable::empty(),
+            pts: [PageTable::empty(); EARLY_SPLITS],
             hi_pdpt: PageTable::empty(),
             hi_pd: PageTable::empty(),
             pt_dev: PageTable::empty(),
@@ -1157,14 +1158,13 @@ impl EarlyPageTables {
     /// `[text_start, text_end)`, unmapped guard, RO + NX BootInfo, RW + NX elsewhere) and verify
     /// every leaf PTE against `validate_leaf_pte`. The [`USER_DATA_PAGES`] from `user_data` get
     /// 4 KiB leaves too, for [`Self::install_user_image`]. Everything is checked, including that
-    /// two windows suffice, before any table is written.
+    /// [`EARLY_SPLITS`] windows suffice, before any table is written.
     #[allow(clippy::too_many_arguments)]
     pub fn build_identity_4g(
         &mut self,
         pdpt_phys: u64,
         pds_phys: [u64; 4],
-        pt_a_phys: u64,
-        pt_b_phys: u64,
+        pts_phys: [u64; EARLY_SPLITS],
         text_start: u64,
         text_end: u64,
         guards: [u64; 2],
@@ -1177,8 +1177,7 @@ impl EarlyPageTables {
             || (text_start & (PAGE_SIZE_4K - 1)) != 0
             || (text_end & (PAGE_SIZE_4K - 1)) != 0
             || (pdpt_phys & !ADDR_MASK_4K) != 0
-            || (pt_a_phys & !ADDR_MASK_4K) != 0
-            || (pt_b_phys & !ADDR_MASK_4K) != 0
+            || pts_phys.iter().any(|&phys| phys & !ADDR_MASK_4K != 0)
         {
             return Err(PagingError::MisalignedAddress);
         }
@@ -1216,7 +1215,7 @@ impl EarlyPageTables {
 
         // Collect distinct 2 MiB blocks covering the guards, BootInfo, text and
         // user data.
-        let mut split_slots: [(usize, usize); 2] = [(usize::MAX, usize::MAX); 2];
+        let mut split_slots = [(usize::MAX, usize::MAX); EARLY_SPLITS];
         let mut split_count = 0usize;
         let mut push_window = |vaddr: u64| -> Result<(), PagingError> {
             let (pml4_i, pdpt_i, pd_i, _) = split_vaddr(vaddr)?;
@@ -1228,7 +1227,7 @@ impl EarlyPageTables {
                     return Ok(());
                 }
             }
-            if split_count >= 2 {
+            if split_count >= EARLY_SPLITS {
                 return Err(PagingError::OutOfEarlyIdentityRange);
             }
             split_slots[split_count] = (pdpt_i, pd_i);
@@ -1251,8 +1250,6 @@ impl EarlyPageTables {
 
         self.pml4 = PageTable::empty();
         self.pdpt = PageTable::empty();
-        self.pt_a = PageTable::empty();
-        self.pt_b = PageTable::empty();
         self.hi_pdpt = PageTable::empty();
         self.hi_pd = PageTable::empty();
         self.pt_dev = PageTable::empty();
@@ -1264,6 +1261,7 @@ impl EarlyPageTables {
         ]
         .into_iter()
         .chain(&mut self.user_pt)
+        .chain(&mut self.pts)
         {
             table.entries.fill(0);
         }
@@ -1310,15 +1308,9 @@ impl EarlyPageTables {
             Ok(())
         };
 
-        if split_count >= 1 {
-            let (pdpt_i, pd_i) = split_slots[0];
-            fill_pt(&mut self.pt_a, pdpt_i, pd_i)?;
-            self.pds[pdpt_i].entries[pd_i] = pt_a_phys | PTE_PRESENT | PTE_WRITABLE;
-        }
-        if split_count == 2 {
-            let (pdpt_i, pd_i) = split_slots[1];
-            fill_pt(&mut self.pt_b, pdpt_i, pd_i)?;
-            self.pds[pdpt_i].entries[pd_i] = pt_b_phys | PTE_PRESENT | PTE_WRITABLE;
+        for (split, &(pdpt_i, pd_i)) in split_slots[..split_count].iter().enumerate() {
+            fill_pt(&mut self.pts[split], pdpt_i, pd_i)?;
+            self.pds[pdpt_i].entries[pd_i] = pts_phys[split] | PTE_PRESENT | PTE_WRITABLE;
         }
 
         // Full-table W^X & non-global postcondition audit across ALL 4 GiB!
@@ -1330,21 +1322,16 @@ impl EarlyPageTables {
                 }
             }
         }
-        for &entry in &self.pt_a.entries {
-            validate_leaf_pte(entry)?;
-        }
-        for &entry in &self.pt_b.entries {
+        for &entry in self.pts.iter().flat_map(|pt| &pt.entries) {
             validate_leaf_pte(entry)?;
         }
 
         for guard in guards {
             let (_, g_pdpt, g_pd, g_pt) = split_vaddr(guard)?;
-            let guard_pte = if split_slots[0] == (g_pdpt, g_pd) {
-                self.pt_a.entries[g_pt]
-            } else {
-                self.pt_b.entries[g_pt]
-            };
-            if (guard_pte & PTE_PRESENT) != 0 {
+            let slots = &split_slots[..split_count];
+            let split = slots.iter().position(|&slot| slot == (g_pdpt, g_pd));
+            let split = split.ok_or(PagingError::GuardPageMapped)?;
+            if (self.pts[split].entries[g_pt] & PTE_PRESENT) != 0 {
                 return Err(PagingError::GuardPageMapped);
             }
         }

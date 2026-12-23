@@ -196,8 +196,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             text_start,
             text_end,
             [guard_vaddr, 0x0620_a000],
@@ -208,12 +207,12 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     let (_, _, _, text_idx) = split_vaddr(text_start).unwrap();
     let (_, _, _, guard_idx) = split_vaddr(guard_vaddr).unwrap();
     let (_, _, _, rw_idx) = split_vaddr(rw_vaddr).unwrap();
-    assert_eq!(tables.pt_a.entries[guard_idx] & PTE_PRESENT, 0);
-    assert_eq!(validate_leaf_pte(tables.pt_a.entries[text_idx]), Ok(()));
-    assert_eq!(tables.pt_a.entries[text_idx] & PTE_WRITABLE, 0);
-    assert_eq!(tables.pt_a.entries[text_idx] & PTE_NO_EXECUTE, 0);
-    assert_eq!(validate_leaf_pte(tables.pt_a.entries[rw_idx]), Ok(()));
-    assert_ne!(tables.pt_a.entries[rw_idx] & PTE_NO_EXECUTE, 0);
+    assert_eq!(tables.pts[0].entries[guard_idx] & PTE_PRESENT, 0);
+    assert_eq!(validate_leaf_pte(tables.pts[0].entries[text_idx]), Ok(()));
+    assert_eq!(tables.pts[0].entries[text_idx] & PTE_WRITABLE, 0);
+    assert_eq!(tables.pts[0].entries[text_idx] & PTE_NO_EXECUTE, 0);
+    assert_eq!(validate_leaf_pte(tables.pts[0].entries[rw_idx]), Ok(()));
+    assert_ne!(tables.pts[0].entries[rw_idx] & PTE_NO_EXECUTE, 0);
     let root = 0x000f_f000;
     let idx = split_vaddr(info).unwrap().3;
     assert!(tables.maps_boot_info(root, info));
@@ -224,18 +223,18 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         assert!(!tables.maps_boot_data(root, addr, 1));
         let slot = split_vaddr(addr).unwrap().3;
         assert_eq!(
-            tables.pt_a.entries[slot],
+            tables.pts[0].entries[slot],
             addr | PTE_PRESENT | PTE_NO_EXECUTE
         );
         for bit in [PTE_WRITABLE, PTE_USER, PTE_NO_EXECUTE, PAGE_SIZE_4K] {
-            tables.pt_a.entries[slot] ^= bit;
+            tables.pts[0].entries[slot] ^= bit;
             assert!(!tables.maps_boot_info(root, info));
-            tables.pt_a.entries[slot] ^= bit;
+            tables.pts[0].entries[slot] ^= bit;
         }
     }
     assert!(tables.maps_boot_data(root, info + 4 * PAGE_SIZE_4K, 1));
     assert!(!tables.maps_boot_data(root, 0x0620_9fff, 2));
-    assert_eq!(tables.pt_a.entries[10], 0);
+    assert_eq!(tables.pts[0].entries[10], 0);
     assert!(tables.maps_boot_data(root, 0x0620_b000, 4 * PAGE_SIZE_4K));
     for addr in [
         info + 1,
@@ -247,7 +246,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     ] {
         assert!(!tables.maps_boot_info(root, addr));
     }
-    let original = tables.pt_a.entries[idx];
+    let original = tables.pts[0].entries[idx];
     for bit in [
         PTE_PRESENT,
         PTE_NO_EXECUTE,
@@ -256,10 +255,10 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         PTE_GLOBAL,
         PAGE_SIZE_4K,
     ] {
-        tables.pt_a.entries[idx] = original ^ bit;
+        tables.pts[0].entries[idx] = original ^ bit;
         assert!(!tables.maps_boot_info(root, info));
     }
-    tables.pt_a.entries[idx] = original;
+    tables.pts[0].entries[idx] = original;
     assert!(!tables.maps_boot_info(root + PAGE_SIZE_4K, info));
     assert!(tables.maps_boot_data(root, rw_vaddr, 4097));
     assert!(tables.maps_boot_data(root, 0x3fff_ffff, 2));
@@ -270,7 +269,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
     assert!(!tables.maps_boot_data(root, u64::MAX, 2));
     assert!(!tables.maps_boot_data(root, rw_vaddr, 0));
     assert!(!tables.maps_boot_data(root + 4096, rw_vaddr, 1));
-    tables.pt_a.entries[rw_idx] ^= 4096;
+    tables.pts[0].entries[rw_idx] ^= 4096;
     assert!(!tables.maps_boot_data(root, rw_vaddr, 1));
     tables.pdpt.entries[1] = 0;
     assert!(!tables.maps_boot_data(root, 0x3fff_ffff, 2));
@@ -280,8 +279,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             0x061F_E000,
             0x0620_2000,
             [0x0620_5000, 0x061f_c000],
@@ -290,7 +288,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         )
         .unwrap();
     assert!(tables.maps_boot_data(root, 0x061f_d000, 4096));
-    assert_eq!(tables.pt_b.entries[508], 0);
+    assert_eq!(tables.pts[1].entries[508], 0);
     assert!(!tables.maps_boot_data(root, 0x061f_d000, 4097));
     assert!(tables.maps_boot_info(root, 0x0620_6000));
     // The handoff alone forces a second split. A huge RW leaf must not
@@ -299,8 +297,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             text_start,
             text_end,
             [guard_vaddr, 0x0620_a000],
@@ -326,8 +323,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                 .build_identity_4g(
                     0x0010_0000,
                     [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-                    0x0010_5000,
-                    0x0010_6000,
+                    [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
                     text_start,
                     text_end,
                     [guard_vaddr, 0x0620_a000],
@@ -343,8 +339,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
                 .build_identity_4g(
                     0x0010_0000,
                     [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-                    0x0010_5000,
-                    0x0010_6000,
+                    [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
                     text_start,
                     text_end,
                     [guard_vaddr, second],
@@ -359,8 +354,7 @@ fn fos_64e_paging_wx_non_global_canonicality_and_guard_page_unmap() {
         tables.build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             0x0620_1000,
             0x0620_6000,
             [0x0620_5000, 0x0620_a000],
@@ -625,8 +619,7 @@ fn early_tables() -> (Box<EarlyPageTables>, u64) {
         .build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             0x0620_1000,
             0x0620_4000,
             [0x0620_5000, 0x0620_a000],
@@ -649,16 +642,16 @@ fn image() -> UserImage {
 
 /// Every table of the bundle, to show a refusal changed none of them.
 fn snapshot(t: &EarlyPageTables) -> Vec<[u64; 512]> {
-    [
-        &t.pml4, &t.pdpt, &t.pt_a, &t.pt_b, &t.hi_pdpt, &t.hi_pd, &t.pt_dev,
-    ]
-    .into_iter()
-    .chain(&t.pds)
-    .chain([&t.fb_pdpt, &t.fb_pd])
-    .chain([&t.user_pdpt, &t.user_pd])
-    .chain(&t.user_pt)
-    .map(|table| table.entries)
-    .collect()
+    [&t.pml4, &t.pdpt]
+        .into_iter()
+        .chain(&t.pts)
+        .chain([&t.hi_pdpt, &t.hi_pd, &t.pt_dev])
+        .chain(&t.pds)
+        .chain([&t.fb_pdpt, &t.fb_pd])
+        .chain([&t.user_pdpt, &t.user_pd])
+        .chain(&t.user_pt)
+        .map(|table| table.entries)
+        .collect()
 }
 
 /// The fixture's layout with the user data at `user_data` and BootInfo at
@@ -667,8 +660,7 @@ fn build_with(t: &mut EarlyPageTables, info: u64, user_data: u64) -> Result<(), 
     t.build_identity_4g(
         0x0010_0000,
         [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
-        0x0010_5000,
-        0x0010_6000,
+        [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
         0x0620_1000,
         0x0620_4000,
         [0x0620_5000, 0x0620_a000],
@@ -699,12 +691,12 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
     assert!(tables.maps_boot_data(root, stack - PAGE_SIZE_4K, 3 * PAGE_SIZE_4K));
     assert!(tables.maps_boot_info(root, image.info));
     for guard in [0x0620_5000, 0x0620_a000] {
-        assert_eq!(tables.pt_a.entries[split_vaddr(guard).unwrap().3], 0);
+        assert_eq!(tables.pts[0].entries[split_vaddr(guard).unwrap().3], 0);
     }
     assert_eq!(tables.install_user_image(root, image), Ok(()));
     assert!(tables.maps_user_image(root, image));
     let user = PTE_PRESENT | PTE_USER;
-    let a = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    let a = |t: &EarlyPageTables, addr: u64| t.pts[0].entries[split_vaddr(addr).unwrap().3];
     assert_eq!(a(&tables, image.program), image.program | user);
     assert_eq!(a(&tables, image.gateway), image.gateway | user);
     assert_eq!(
@@ -718,7 +710,7 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
     // The file window aliases the sealed body; its neighbours stay kernel
     // data, and the handoff pages stay supervisor RO + NX.
     assert_eq!(
-        tables.pt_b.entries[0],
+        tables.pts[1].entries[0],
         (image.info + 3 * PAGE_SIZE_4K) | user | PTE_NO_EXECUTE
     );
     assert!(tables.maps_boot_data(root, window + PAGE_SIZE_4K, 511 * PAGE_SIZE_4K));
@@ -727,22 +719,35 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
     assert!(!tables.maps_boot_data(root, window, 1));
     assert_eq!(tables.pds[0].entries[block] & PTE_USER, PTE_USER);
 
-    // A third window is refused before anything is written: BootInfo ends
-    // in the next block, so user data two blocks on cannot be split.
+    // Up to four windows are split (fos-w6zq5): BootInfo ends in the next
+    // block, and the user data lies one or two blocks on.
     let good = snapshot(&tables);
+    let mut shared = EarlyPageTables::empty();
     for (info, user_data) in [
         (0x063f_e000, 0x0680_0000),
         (0x063f_e000, 0x063f_f000 + 0x20_0000),
+        (0x063f_e000, 0x067f_f000),
     ] {
-        assert_eq!(
-            build_with(&mut tables, info, user_data),
-            Err(PagingError::OutOfEarlyIdentityRange),
+        build_with(&mut shared, info, user_data).unwrap();
+        assert!(shared.maps_boot_info(root, info), "{user_data:#x}");
+        let bytes = USER_DATA_PAGES * PAGE_SIZE_4K;
+        assert!(
+            shared.maps_boot_data(root, user_data, bytes),
             "{user_data:#x}"
         );
-        assert!(snapshot(&tables) == good, "{user_data:#x}");
+        assert!(
+            shared.maps_boot_data(root, 0x0620_6000, PAGE_SIZE_4K),
+            "{user_data:#x}"
+        );
     }
+    // A fifth is refused before anything is written: BootInfo and the user
+    // data each cross into blocks of their own.
+    assert_eq!(
+        build_with(&mut tables, 0x065f_e000, 0x069f_f000),
+        Err(PagingError::OutOfEarlyIdentityRange)
+    );
+    assert!(snapshot(&tables) == good);
     // The same crossing beside BootInfo's block needs no third window.
-    let mut shared = EarlyPageTables::empty();
     build_with(&mut shared, 0x063f_e000, 0x0640_2000).unwrap();
     assert!(shared.maps_boot_info(root, 0x063f_e000));
     assert!(shared.maps_boot_data(root, 0x0640_2000, 3 * PAGE_SIZE_4K));
@@ -768,8 +773,7 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
         tables.build_identity_4g(
             0x0010_0000,
             [0x0010_1000, 0x0010_2000, 0x0010_3008, 0x0010_4000],
-            0x0010_5000,
-            0x0010_6000,
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
             0x0620_1000,
             0x0620_4000,
             [0x0620_5000, 0x0620_a000],
@@ -779,6 +783,60 @@ fn fos_anc01_user_data_across_a_2mib_boundary_gets_its_own_window() {
         Err(PagingError::MisalignedAddress)
     );
     assert!(snapshot(&tables) == good);
+}
+
+#[test]
+fn fos_w6zq5_an_image_across_three_blocks_still_maps() {
+    // The kernel loaded 1.5 MiB into a block: its text crosses into the next
+    // one, and its guards, BootInfo and user data lie in the third, as on the
+    // boots that stopped at `early_page_table_build_failed`.
+    let root = 0x000f_f000;
+    let (text_start, text_end) = (0x0618_1000, 0x062f_8000);
+    let guards = [0x0641_0000, 0x0642_0000];
+    let (info, user_data) = (0x0643_0000, 0x0644_0000);
+    let mut tables = EarlyPageTables::empty();
+    tables
+        .build_identity_4g(
+            0x0010_0000,
+            [0x0010_1000, 0x0010_2000, 0x0010_3000, 0x0010_4000],
+            [0x0010_5000, 0x0010_6000, 0x0010_7000, 0x0010_8000],
+            text_start,
+            text_end,
+            guards,
+            info,
+            user_data,
+        )
+        .unwrap();
+    // The guards' block was split first, then the two of the text.
+    let link = |split: u64| (0x0010_5000 + split * PAGE_SIZE_4K) | PTE_PRESENT | PTE_WRITABLE;
+    let block = |addr: u64| (addr >> 21) as usize;
+    assert_eq!(tables.pds[0].entries[block(guards[0])], link(0));
+    assert_eq!(tables.pds[0].entries[block(text_start)], link(1));
+    assert_eq!(tables.pds[0].entries[block(text_end)], link(2));
+    // Text is RO + X in both of its blocks, to its last page.
+    let leaf = |split: usize, addr: u64| tables.pts[split].entries[split_vaddr(addr).unwrap().3];
+    for (split, page) in [
+        (1, text_start),
+        (1, 0x061f_f000),
+        (2, 0x0620_0000),
+        (2, text_end - PAGE_SIZE_4K),
+    ] {
+        let pte = leaf(split, page);
+        let bits = PTE_PRESENT | PTE_WRITABLE | PTE_NO_EXECUTE;
+        assert_eq!(pte & bits, PTE_PRESENT, "{page:#x}");
+        assert_eq!(validate_leaf_pte(pte), Ok(()), "{page:#x}");
+    }
+    // What follows is RW + NX, the guards are unmapped and BootInfo is
+    // RO + NX.
+    assert!(tables.maps_boot_data(root, text_end, guards[0] - text_end));
+    assert!(!tables.maps_boot_data(root, text_end - PAGE_SIZE_4K, 1));
+    for guard in guards {
+        assert_eq!(leaf(0, guard), 0, "{guard:#x}");
+    }
+    assert!(tables.maps_boot_info(root, info));
+    let bytes = USER_DATA_PAGES * PAGE_SIZE_4K;
+    assert!(tables.maps_boot_data(root, user_data, bytes));
+    assert!(tables.pts[3].entries.iter().all(|&entry| entry == 0));
 }
 
 #[test]
@@ -821,8 +879,8 @@ fn fos_qjph_msix_table_page_alone_becomes_uncached_in_its_block() {
     let changed: Vec<usize> = (0..before.len())
         .filter(|&i| before[i] != after[i])
         .collect();
-    // pt_dev (6) and the gigabyte's directory (7 + 2).
-    assert_eq!(changed, [6, 9]);
+    // pt_dev (8) and the gigabyte's directory (9 + 2).
+    assert_eq!(changed, [8, 11]);
     // Accessed and dirty bits on the new leaves are the CPU's.
     let idx = ((page >> 12) & 511) as usize;
     tables.pt_dev.entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
@@ -925,7 +983,7 @@ fn fos_10ij_x86_user_leaves_convert_in_place_and_recheck_exactly() {
         boot_file: false,
         ..image
     };
-    let leaf = |t: &EarlyPageTables, addr: u64| t.pt_a.entries[split_vaddr(addr).unwrap().3];
+    let leaf = |t: &EarlyPageTables, addr: u64| t.pts[0].entries[split_vaddr(addr).unwrap().3];
     let window = image.stack + 2 * PAGE_SIZE_4K;
     let (mut empty, _) = early_tables();
     empty.install_user_image(root, bare).unwrap();
@@ -968,7 +1026,7 @@ fn fos_10ij_x86_user_leaves_convert_in_place_and_recheck_exactly() {
     assert_eq!(leaf(&tables, 0x0620_3000) & PTE_USER, 0);
     // The CPU sets accessed and dirty bits once CR3 is live. Only those are ignored.
     let idx = split_vaddr(image.stack).unwrap().3;
-    tables.pt_a.entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
+    tables.pts[0].entries[idx] |= PTE_ACCESSED | PTE_DIRTY;
     tables.pml4.entries[0] |= PTE_ACCESSED;
     assert!(tables.maps_user_image(root, image));
     // Every seeded change to a user leaf, its links or the handoff page is refused.
@@ -991,9 +1049,9 @@ fn fos_10ij_x86_user_leaves_convert_in_place_and_recheck_exactly() {
         (image.info + 3 * PAGE_SIZE_4K, PTE_USER),
     ] {
         let idx = split_vaddr(addr).unwrap().3;
-        tables.pt_a.entries[idx] ^= bit;
+        tables.pts[0].entries[idx] ^= bit;
         assert!(!tables.maps_user_image(root, image), "{addr:#x} ^ {bit:#x}");
-        tables.pt_a.entries[idx] ^= bit;
+        tables.pts[0].entries[idx] ^= bit;
     }
     assert!(tables.maps_user_image(root, image));
     tables.pdpt.entries[0] &= !PTE_USER;
@@ -1541,9 +1599,10 @@ fn fos_10ij_x86_gdt_tss_and_syscall_msrs_encode_the_ring_split() {
 
 fn same_tables(a: &EarlyPageTables, b: &EarlyPageTables) -> bool {
     let all = |t: &EarlyPageTables| {
-        [&t.pml4, &t.pdpt, &t.pt_a, &t.pt_b, &t.hi_pdpt, &t.hi_pd]
+        [&t.pml4, &t.pdpt, &t.hi_pdpt, &t.hi_pd]
             .into_iter()
             .chain(&t.pds)
+            .chain(&t.pts)
             .flat_map(|table| table.entries)
             .collect::<Vec<_>>()
     };
@@ -1969,7 +2028,7 @@ fn fos_op9q_ecam_scan_and_quiesce_touch_only_checked_uncached_windows() {
     assert!(!bar.maps_mmio(root, 0xC0_0020_0000, 0x1000));
     assert_eq!(
         bar.pml4.entries[1],
-        (root + 0x8000) | PTE_PRESENT | PTE_WRITABLE
+        (root + std::mem::offset_of!(EarlyPageTables, hi_pdpt) as u64) | PTE_PRESENT | PTE_WRITABLE
     );
     // Another gigabyte, whether under the identity map's upper table or a
     // second top slot, would alias the one directory: refused unwritten.
@@ -5861,7 +5920,7 @@ fn fos_jotdz_x86_loaded_leaves_install_recheck_and_retire_exactly() {
         assert!(!tables.holds_run(root, run));
     }
     assert_eq!(
-        tables.pt_a.entries[split_vaddr(frames.gateway).unwrap().3],
+        tables.pts[0].entries[split_vaddr(frames.gateway).unwrap().3],
         frames.gateway | PTE_PRESENT
     );
     // Every seeded change to a leaf, a link or Frame's block is refused.
@@ -6103,8 +6162,8 @@ fn fos_1njuo_x86_fixed_program_takes_the_hole_on_any_run() {
     // on the two links above. Below them ring 3 still reaches no other leaf.
     let mut others = snapshot(&tables);
     for entry in hole.into_iter().chain(runs) {
-        assert_ne!(others[7][entry], pristine[7][entry], "{entry}");
-        others[7][entry] = pristine[7][entry];
+        assert_ne!(others[9][entry], pristine[9][entry], "{entry}");
+        others[9][entry] = pristine[9][entry];
     }
     others[0][0] &= !PTE_USER;
     others[1][0] &= !PTE_USER;
@@ -6148,7 +6207,7 @@ fn fos_1njuo_x86_fixed_program_takes_the_hole_on_any_run() {
     // Around a copy Frame holds the runs and ring 3 nothing, then the reverse.
     assert_eq!(tables.hide_loaded(root, frames, &image), Ok(()));
     for entry in hole.into_iter().chain(runs) {
-        assert_eq!(tables.pds[0].entries[entry], pristine[7][entry], "{entry}");
+        assert_eq!(tables.pds[0].entries[entry], pristine[9][entry], "{entry}");
     }
     assert!(tables.holds_run(root, 0x0800_0000) && tables.holds_run(root, 0x0a00_0000));
     assert!(!tables.maps_loaded(root, frames, &image));
