@@ -44,7 +44,8 @@ use std::path::Path;
 pub const PROTECTED_SENTINEL: &str = "HST02_SECRET_PROMPT_DO_NOT_LEAK_9481";
 
 /// What two runs of the same requests have in common: every record, without the
-/// chain, and without the secret, the end and the processes of a session.
+/// chain, and without the secret, the end and the processes of a session. The receipt
+/// of a rebuild has a digest of the chain.
 fn repeatable_digest(records: &[WitnessRecord]) -> String {
     let mut lines = String::new();
     for rec in records {
@@ -54,6 +55,11 @@ fn repeatable_digest(records: &[WitnessRecord]) -> String {
             for key in ["secret_digest", "expires_ms", "peer"] {
                 fields.remove(key);
             }
+        }
+        if let JsonValue::Object(fields) = &mut payload
+            && let Some(JsonValue::Object(receipt)) = fields.get_mut("receipt")
+        {
+            receipt.remove("cut_digest");
         }
         let (kind, payload) = (rec.kind.as_str(), payload.to_canonical_string());
         lines += &format!("{kind}\0{}\0{}\0{payload}\n", rec.op_id, rec.principal);
@@ -580,6 +586,8 @@ pub fn run_hst02_integrated(
     );
 
     // --- Case fos-b327: empty Atlas view + populated isolated Witness log -> exact visible cut rebuild ---
+    durable::replace(&jail.resolve_rel("atlas.view")?, b"", Some(0o600))?;
+    let emptied = HostedAtlas::saved_seq(&jail, "atlas.view").is_none();
     let rebuild_res = fos.call(
         "agent-alpha",
         true,
@@ -611,13 +619,22 @@ pub fn run_hst02_integrated(
         "atlas_view_emptied",
         &format!("seq={seq_before},cut={cut_before}"),
         &format!("seq={seq_after},cut={cut_after},matched={matched_cut}"),
-        matched_cut && cut_after == cut_before && seq_after == seq_before && seq_before > 0,
+        emptied
+            && matched_cut
+            && cut_after == cut_before
+            && seq_after == seq_before
+            && seq_before > 0
+            && HostedAtlas::saved_seq(&jail, "atlas.view") == Some(seq_before),
     );
 
     // Clean teardown: stop threads & remove Unix sockets, then verify independent offline rebuild!
+    // The log has one more record by now, the receipt of the rebuild.
     let sockets_clean = server.shutdown()?;
     let offline_atlas = HostedAtlas::rebuild_from_witness(&jail, "witness.log", "atlas.view")?;
-    let offline_match = offline_atlas.cut_digest() == cut_before && offline_atlas.applied_seq == seq_before;
+    let records = HostedWitness::verify_and_read_all(&jail, "witness.log")?;
+    let same_cut = records.get(..seq_before as usize).map(HostedAtlas::rebuild_from_records);
+    let same_cut = same_cut.transpose()?.is_some_and(|atlas| atlas.cut_digest() == cut_before);
+    let offline_match = same_cut && offline_atlas.applied_seq == seq_before.saturating_add(1);
     push_step(
         &mut steps,
         &mut step_idx,

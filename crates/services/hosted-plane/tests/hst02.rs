@@ -174,7 +174,7 @@ fn fos_b327_isolated_witness_depot_and_empty_atlas_rebuild() {
     // 3. Start with an EMPTY Atlas view and populated isolated Witness log -> recover exact cut!
     let clean = server.shutdown().expect("clean shutdown");
     assert!(clean, "Unix sockets must be removed on shutdown");
-    HostedAtlas::reset_view_file(&jail, "atlas.view").expect("empty atlas view");
+    fs::write(jail.resolve_rel("atlas.view").expect("atlas path"), b"").expect("empty atlas view");
     assert_eq!(
         fs::metadata(jail.resolve_rel("atlas.view").expect("atlas path"))
             .expect("meta")
@@ -2894,13 +2894,15 @@ fn verify_operational_workspace_workflow() {
     let now = plane.done("operator", "workspace.situation", no_args());
     assert_eq!(at(&now, "active_edits"), &JsonValue::Int(3));
     assert_eq!(at(&now, "refused_exfil_count"), &JsonValue::Int(1));
-    let mut anew = on(app);
-    if let JsonValue::Object(fields) = &mut anew {
-        fields.insert("reset_view".into(), JsonValue::Bool(true));
-    }
-    let anew = plane.done("operator", "workspace.atlas", anew);
-    assert_eq!(at(&anew, "atlas.cut_digest"), at(&now, "atlas_cut_digest"));
-    assert!(at(&anew, "matched_records").as_u64().unwrap() >= 4);
+    let listed = plane.done("operator", "workspace.atlas", on(app));
+    assert_eq!(
+        at(&listed, "atlas.cut_digest"),
+        at(&now, "atlas_cut_digest")
+    );
+    assert!(at(&listed, "matched_records").as_u64().unwrap() >= 4);
+    let anew = plane.done("operator", "atlas.rebuild", no_args());
+    assert_eq!(at(&anew, "cut_digest"), at(&now, "atlas_cut_digest"));
+    assert_eq!(at(&anew, "matched_live_cut"), &JsonValue::Bool(true));
 
     // An undo of everything waits for the leases (`fos-zckc7.12`). It leaves the
     // tree as it was, byte for byte.

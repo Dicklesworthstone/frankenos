@@ -48,6 +48,8 @@ CRASHES = 10  # kills of the served plane, two for each log
 GROWTH = 1000  # requests before a kill, and again after it
 APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
 SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
+VIEW_RECORDS = 300  # messages before the first rebuild of the saved view, so that a rebuild takes a moment
+REBUILDS = 40  # rebuilds of the saved view, every fourth with a kill
 FEW_IDS = 400  # requests, with three operation ids for each 20 of them
 CERTIFICATES = 10  # edits, each with a kill
 CLIENTS = 32  # processes that go on while a request waits
@@ -618,7 +620,9 @@ def growing_log(binary, root, seed, steps):
                 plane.kill()
         rebuilt = plane.request("op", "rebuild", "atlas.rebuild")["data"]
         check("a rebuild gives the same view", rebuilt["matched_live_cut"], rebuilt)
-        check("a rebuild saves it", saved()[:2] == live() == (rebuilt["applied_seq"], rebuilt["cut_digest"]))
+        # Its receipt is the next record, and the only one that the saved view does not have.
+        check("a rebuild saves it", saved()[:2] == (rebuilt["applied_seq"], rebuilt["cut_digest"])
+              and live()[0] == rebuilt["applied_seq"] + 1, (rebuilt, saved(), live()))
         plane.kill()
 
         # A server that stops in the normal way saves what it did.
@@ -634,6 +638,145 @@ def growing_log(binary, root, seed, steps):
         check("every reply is in the log", all(op in ops or call.startswith("work") for op, _, call in replies))
         steps.append(("counts", True, {"replies": len(replies), "records": len(records)}))
     finally:
+        plane.close()
+
+
+def view_across_kills(binary, root, seed, steps):
+    """The saved view is whole at every moment. No reader writes it, and a server that dies during a rebuild leaves
+    the last one or the new one (fos-j446s)."""
+    rng = random.Random(f"{seed}-view")
+    (root / "vw").mkdir()
+    plane = Plane(binary, root / "vp", root / "vw")
+    view, seen, looks, stop = plane.profile / "atlas.view", [], [0], threading.Event()
+
+    def check(step, passed, detail=None):
+        steps.append((step, bool(passed), detail))
+        return bool(passed)
+
+    def trace():
+        """Which file it is and when it changed. The same bytes, written again, are another trace."""
+        of = view.stat()
+        return of.st_ino, of.st_ctime_ns, of.st_size
+
+    def whole(data, records):
+        """The record of the log at which this is its view, or nothing."""
+        try:
+            of = json.loads(data)
+            ends = data.endswith(b"\n") and records[of["applied_seq"] - 1]["record_hash"] == of["witness_head_hash"]
+            return of["applied_seq"] if ends else None
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None
+
+    def watch():
+        while not stop.is_set():
+            data = view.read_bytes()
+            looks[0] += 1
+            if not seen or data != seen[-1]:
+                seen.append(data)
+
+    def rebuild(op, **fields):
+        return plane.request("bob", op, "atlas.rebuild", **fields)
+
+    def live():
+        data = plane.request("op", "live", "atlas.query")["data"]
+        return data["applied_seq"], data["cut_digest"]
+
+    def mail(n):
+        return code(plane.request("ann", f"mail-{n}", "mail.send", recipient="bob", idempotency_key=str(n), subject="s", body="b"))
+
+    try:
+        plane.command("workspace-init", [], "--budget", "1000")
+        if not check("serve", plane.serve().get("ok") and all(plane.introduce(who) for who in ("op", "ann", "bob"))):
+            return
+        check("a longer log", {mail(n) for n in range(VIEW_RECORDS)} == {"ok"})
+
+        # What writes nothing.
+        before = trace()
+        old = plane.request("ann", "old", "workspace.atlas", reset_view=True)
+        check("the old argument is refused", code(old) == "INVALID_ARGUMENT", old)
+        check("a query answers", plane.request("ann", "new", "workspace.atlas").get("ok"))
+        nobody = plane.frame("bob", "nobody", "atlas.rebuild", {})
+        nobody.pop("session")
+        check("no session, no rebuild", code(json.loads(plane.send(nobody))) == "SESSION_REQUIRED")
+        tried, ahead = rebuild("try", dry_run=True), rebuild("ahead", through_seq=1 << 40)
+        check("a dry run compares", tried.get("ok") and tried["data"]["matched_live_cut"] and tried["data"].get("dry_run")
+              and tried["data"]["replaced_seq"] < tried["data"]["applied_seq"], tried)
+        check("a cut ahead of the log is refused", code(ahead) == "ATLAS_CUT_AHEAD", ahead)
+        check("none of them touches the file", trace() == before, (before, trace()))
+
+        # Somebody reads the file all the time, an agent writes to the log, and some of the servers die.
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        fates, long = [], 0.02
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                for n in range(REBUILDS):
+                    kills, began = n % 4 == 3, time.monotonic()
+                    other = pool.submit(mail, f"r{n}")
+                    asked = pool.submit(rebuild, f"r{n}")
+                    if kills:
+                        time.sleep(rng.uniform(0, 1.2 * long))
+                        plane.kill()
+                    lost = asked.exception() is not None
+                    if not kills:
+                        long = time.monotonic() - began
+                        check(f"rebuild {n}", not lost and asked.result().get("ok") and asked.result()["data"]["matched_live_cut"],
+                              repr(asked.exception() or asked.result()))
+                        check(f"mail {n}", other.exception() is None and other.result() == "ok")
+                        continue
+                    other.exception()
+                    left = view.read_bytes()  # The next server saves its own, and ends a torn line of the log.
+                    if not check(f"kill {n}: starts again", plane.serve().get("ok")):
+                        return
+                    check(f"kill {n}: the file was whole", whole(left, plane.chain()[0]), repr(left[:80]))
+                    # The same request again: it runs, or it gives the receipt. After that it is a repetition.
+                    again, third = rebuild(f"r{n}"), rebuild(f"r{n}")
+                    fates.append((lost, bool((again.get("data") or {}).get("replayed"))))
+                    check(f"kill {n}: the same request works", again.get("ok") and third.get("ok")
+                          and third["data"]["replayed"] and (lost or fates[-1][1]), (again, third))
+        finally:
+            stop.set()
+            watcher.join()
+        records, broken = plane.chain()
+        cuts = [whole(data, records) for data in seen]
+        check("every reader saw a whole view", all(cuts) and not broken, [repr(data[:80]) for data, cut in zip(seen, cuts) if not cut][:3])
+        check("and never an older one than before", cuts == sorted(cuts, key=lambda cut: cut or 0), cuts)
+        check("the reader saw the rebuilds", len(seen) > REBUILDS // 2 and looks[0] > len(seen), (looks[0], len(seen)))
+
+        # The rebuild is done, and its reply never arrives.
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(str(plane.profile / "nerve.sock"))
+            conn.sendall(json.dumps(plane.frame("bob", "lost", "atlas.rebuild", {"through_seq": 1})).encode() + b"\n")
+            until = time.monotonic() + 60
+            while not any(r["op_id"] == "lost" for r in plane.chain()[0]) and time.monotonic() < until:
+                time.sleep(0.05)
+        before, kept = trace(), len(plane.chain()[0])
+        again, other = rebuild("lost", through_seq=1), rebuild("lost", through_seq=2)
+        at = whole(view.read_bytes(), plane.chain()[0])
+        check("the lost reply comes back", again.get("ok") and again["data"]["replayed"]
+              and again["data"]["receipt"]["applied_seq"] == at, (at, again))
+        check("another request under its name is refused", code(other) == "IDEMPOTENCY_CONFLICT", other)
+        check("neither does anything", (trace(), len(plane.chain()[0])) == (before, kept))
+
+        # A damaged file is no damage: the log has everything.
+        for n, damage in enumerate((b"", b"{", b'{"applied_seq":"x"}\n', bytes(64))):
+            view.write_bytes(damage)
+            reply = rebuild(f"damaged-{n}")
+            check(f"damage {n}", reply.get("ok") and "replaced_seq" not in reply["data"]
+                  and whole(view.read_bytes(), plane.chain()[0]) == reply["data"]["applied_seq"], reply)
+
+        last = live()
+        plane.kill()
+        check("starts again", plane.serve().get("ok"))
+        check("the next server answers the same", live() == last, (last, live()))
+        found = [f for f in plane.request("op", "doctor", "plane.doctor")["data"]["findings"]
+                 if f["check_id"] == "atlas_witness_agreement"]
+        check("the doctor finds the view in order", len(found) == 1 and found[0]["status"].lower() == "passed", found)
+        steps.append(("counts", True, {"rebuilds": REBUILDS, "kills": len(fates), "without a reply": sum(lost for lost, _ in fates),
+                                       "done before the kill": sum(done for _, done in fates), "looks": looks[0],
+                                       "views seen": len(seen), "records": len(records)}))
+    finally:
+        stop.set()
         plane.close()
 
 
@@ -1724,7 +1867,7 @@ def every_method(binary, root, seed, steps, form=Plane):
     (root / "mw" / "layer.tar").write_bytes(tar_of({"name": b"zone"}))
     plane = form(binary, root / "mp", root / "mw")
     served = definitions()
-    asked, yes, no, taken, forms, changes, ignored = 0, set(), {}, [], [], [], []
+    asked, yes, no, taken, forms, changes, ignored, touched = 0, set(), {}, [], [], [], [], []
     digest = "blake3:" + "a" * 64
 
     def check(step, passed, detail=None):
@@ -1735,7 +1878,12 @@ def every_method(binary, root, seed, steps, form=Plane):
         nonlocal asked
         asked += 1
         op = f"walk-{asked}"
+        # The first request of a caller introduces it, which is a record.
+        before = traces() if served[method]["effect"] == "R0" and ("agent", who) in plane.secrets else None
         text = plane.raw(who, op, method, **fields)
+        if before is not None and (after := traces()) != before:
+            touched.append((method, sorted(str(path) for path in after.keys() | before.keys()
+                                           if after.get(path) != before.get(path))))
         faults = plane.faults(text, op)
         if faults:
             forms.append((method, faults))
@@ -1757,6 +1905,16 @@ def every_method(binary, root, seed, steps, form=Plane):
     def kept_files():
         return {path: path.read_bytes() for top in (root / "mp", root / "mw") for path in top.rglob("*") if path.is_file()}
 
+    def traces():
+        """Which file has each name, and when it changed. So a file that is emptied and gets the same bytes again is
+        another one (fos-j446s). Some reads leave a record, so the three logs do not count."""
+        found = {}
+        for path in kept_files():
+            of = path.stat()
+            if path.name not in LOGS[:3]:
+                found[path] = of.st_ino, of.st_ctime_ns, of.st_size
+        return found
+
     def both(who, method, wrong=None, new=(), **fields):
         """A refusal, the call with orders in each of its texts, and the call itself. A call that works once for
         each value of the fields `new` gets others with the orders."""
@@ -1774,7 +1932,7 @@ def every_method(binary, root, seed, steps, form=Plane):
             plane.introduce(who)
         before = kept_files()
         reply = send(who, method, {**fields, "dry_run": True})
-        asks = method == "workspace.edit" or served[method]["authority"] in ("always", "others")
+        asks = method in ("workspace.edit", "atlas.rebuild") or served[method]["authority"] in ("always", "others")
         previews = asks and (reply.get("data") or {}).get("dry_run") is True
         if not (previews or code(reply) in plane.NO_DRY_RUN) or kept_files() != before:
             ignored.append((method, code(reply)))
@@ -1985,7 +2143,7 @@ def every_method(binary, root, seed, steps, form=Plane):
         both("ann", "workspace.lease.release", {"path": "b"}, path="a")
         both("ann", "workspace.epoch.advance", {"epoch": -1}, epoch=2)
         both("ann", "workspace.idem.compact", {"compact_through_seq": -1}, compact_through_seq=1)
-        both("op", "atlas.rebuild")
+        both("op", "atlas.rebuild", {"through_seq": -1}, through_seq=1)
         repeat("the same server")
         plane.kill()
         check("starts again", plane.serve().get("ok"))
@@ -2000,6 +2158,14 @@ def every_method(binary, root, seed, steps, form=Plane):
         check("each refusal is one", "ok" not in no.values(), [m for m, why in no.items() if why == "ok"])
         check("each reply has the form", not forms, forms[:9])
         check("no dry run makes a change", not ignored, ignored)
+        view, files, before = root / "mp" / "atlas.view", kept_files(), traces()
+        saved = view.read_bytes()
+        view.write_bytes(b"")
+        view.write_bytes(saved)
+        now = traces()
+        check("a reader that empties a file and writes it again would be seen",
+              kept_files() == files and [path for path in now if now[path] != before[path]] == [view])
+        check("no read touches a file", not touched, touched[:9])
         check("one chain", not plane.chain()[1])
         steps.append(("counts", True, {"methods": len(served), "requests": asked, "texts taken": len(taken), "taken": taken}))
     except (IndexError, KeyError, TypeError) as stop:  # A reply lacks what the next call needs. An earlier one may say why.
@@ -2769,6 +2935,7 @@ def main():
                          ("fos-zckc7.15", settings_across_kills), ("fos-zckc7.16", few_operation_ids),
                          ("fos-zckc7.5", every_method), ("fos-hvqp0.1", certificates_across_kills),
                          ("fos-9is0m.1", callers_and_sessions), ("fos-zckc7.4", requests_that_wait),
+                         ("fos-j446s", view_across_kills),
                          ("fos-zckc7.8", crashed_profile), ("fos-zckc7.8", on_small_volume))
             with ThreadPoolExecutor(len(scenarios)) as pool:
                 found = list(pool.map(run, range(len(scenarios)), [scenario for _, scenario in scenarios]))

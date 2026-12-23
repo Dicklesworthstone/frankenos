@@ -3,14 +3,14 @@
 
 use crate::approvals::{receipt_of_request, receipt_of_vote};
 use crate::durable;
-use crate::json::JsonValue;
+use crate::json::{JsonValue, parse_json};
 use crate::witness::{
     DiskStep, GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
     disk, is_request_done, request_in,
 };
 use depotd::blake3_hex;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionProjection {
@@ -726,19 +726,11 @@ impl HostedAtlas {
             .map_err(|e| PlaneError::Io(e.to_string()))
     }
 
-    /// Zero out `atlas.view` on disk to simulate starting with an empty Atlas view (`fos-b327`).
-    pub fn reset_view_file(jail: &ProfileJail, atlas_file: &str) -> Result<(), PlaneError> {
-        let path = jail.resolve_rel(atlas_file)?;
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(PlaneError::InvalidInput(format!(
-                    "refusing to reset symlink atlas target `{atlas_file}`"
-                )));
-            }
-            let f = File::create(&path).map_err(|e| PlaneError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| PlaneError::Io(e.to_string()))?;
-        }
-        Ok(())
+    /// The last record in the saved view. Nothing if there is none or it cannot be
+    /// read, which is no damage: the log has everything.
+    pub fn saved_seq(jail: &ProfileJail, atlas_file: &str) -> Option<u64> {
+        let text = fs::read_to_string(jail.resolve_rel(atlas_file).ok()?).ok()?;
+        parse_json(&text).ok()?.get("applied_seq")?.as_u64()
     }
 }
 

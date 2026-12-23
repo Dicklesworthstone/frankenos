@@ -461,6 +461,7 @@ mod tests {
     };
     use crate::witness::settle_tests::profile;
     use crate::workflow::{WorkspaceJail, workspace_init};
+    use std::os::unix::fs::MetadataExt;
 
     const HOUR: Duration = Duration::from_secs(3600);
 
@@ -1046,6 +1047,53 @@ mod tests {
         plane.remove();
     }
 
+    /// The deadline of a rebuild passes while another request has its turn. The saved
+    /// view stays, no record says anything, and the same request works later
+    /// (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_rebuild_that_ends_early_changes_nothing() {
+        let plane = Running::new("t-view");
+        let view = plane.root.join("atlas.view");
+        let seen = || {
+            let of = fs::metadata(&view).unwrap();
+            let when = (of.ino(), of.ctime(), of.ctime_nsec());
+            (fs::read(&view).unwrap(), when)
+        };
+        let before = seen();
+        let ask = |deadline_ms| {
+            let frame = plane.frame(("ann", "view"), "atlas.rebuild", vec![], deadline_ms);
+            roundtrip_unix(plane.server.nerve_socket(), &frame).unwrap()
+        };
+        let busy = plane.server.state().lock().unwrap();
+        let end = busy.witness.head_seq();
+        let reply = thread::scope(|scope| {
+            let first = {
+                let args = vec![];
+                let frame =
+                    plane.frame(("bob", "b"), "workspace.lease.list", args, JsonValue::Null);
+                scope.spawn(|| roundtrip_unix(plane.server.nerve_socket(), &{ frame }).unwrap())
+            };
+            // Whoever comes second waits for the turn, which ends with the deadline.
+            thread::sleep(Duration::from_millis(200));
+            let late = scope.spawn(|| ask(JsonValue::Int(300)));
+            thread::sleep(Duration::from_millis(600));
+            drop(busy);
+            assert_eq!(code(&first.join().unwrap()), "ok");
+            late.join().unwrap()
+        });
+        assert_eq!(code(&reply), "DEADLINE_EXCEEDED", "{reply:?}");
+        let wrote = reply.get("error").and_then(|e| e.get("wrote"));
+        assert_eq!(wrote, Some(&text("none")), "{reply:?}");
+        assert_eq!(seen(), before);
+        let state = plane.server.state().lock().unwrap();
+        assert_eq!(state.witness.head_seq(), end);
+        drop(state);
+        let reply = ask(JsonValue::Null);
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        assert_ne!(seen(), before);
+        plane.remove();
+    }
+
     /// While one request has its turn, 40 more arrive.
     #[test]
     fn fos_zckc7_4_every_connection_gets_an_answer() {
@@ -1056,14 +1104,15 @@ mod tests {
             let (id, method) = (format!("list-{nth}"), "workspace.lease.list");
             let frame = plane.frame(("ann", &id), method, vec![], JsonValue::Null);
             let mut client = UnixStream::connect(plane.server.nerve_socket()).unwrap();
+            // macOS refuses this once the server has answered and closed its end.
+            let limit = Some(Duration::from_secs(25));
+            client.set_read_timeout(limit).unwrap();
             let line = format!("{}\n", frame.to_canonical_string());
             client.write_all(line.as_bytes()).unwrap();
             clients.push(client);
         }
         drop(busy);
         for (nth, client) in clients.into_iter().enumerate() {
-            let limit = Some(Duration::from_secs(25));
-            client.set_read_timeout(limit).unwrap();
             let mut line = String::new();
             BufReader::new(client).read_line(&mut line).unwrap();
             let reply = parse_json(&line).unwrap_or_else(|e| panic!("{nth}: {e}: {line:?}"));

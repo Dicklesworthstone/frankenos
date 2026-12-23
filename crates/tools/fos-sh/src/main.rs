@@ -892,14 +892,25 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
 
-        // 9. Atlas rebuild-from-empty-view query
-        let (code, out, err) =
+        // 9. An Atlas query, and a rebuild of the saved view, which a query never does
+        let (code, _, err) =
             eval_cmd(&mut sh, "fos atlas query --agent alice --reset-view --json")?;
-        let atlas_json = parse_json(out.trim()).map_err(|e| format!("T9 atlas json: {e}"))?;
-        let rebuilt = atlas_json
+        if code != 2 || !err.contains("unknown option") {
+            return Err(format!("T9 the old option: code={code} err={err}"));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos atlas rebuild --through 1 --json")?;
+        let rebuilt_json = parse_json(out.trim()).map_err(|e| format!("T9 rebuild json: {e}"))?;
+        let rebuilt = rebuilt_json
             .get("data")
-            .and_then(|d| d.get("rebuilt_from_empty_view"))
+            .and_then(|d| d.get("matched_live_cut"))
             .and_then(JsonVal::as_bool);
+        if code != 0 {
+            return Err(format!(
+                "T9 rebuild failed: code={code} out={out} err={err}"
+            ));
+        }
+        let (code, out, err) = eval_cmd(&mut sh, "fos atlas query --agent alice --json")?;
+        let atlas_json = parse_json(out.trim()).map_err(|e| format!("T9 atlas json: {e}"))?;
         let matches = atlas_json
             .get("data")
             .and_then(|d| d.get("matched_records"))

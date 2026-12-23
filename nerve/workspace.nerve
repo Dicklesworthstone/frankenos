@@ -143,7 +143,6 @@ record AtlasView {
 }
 
 record AtlasQueryReport {
-  rebuilt_from_empty_view: bool,
   matched_records: u64,
   records: [WitnessRow],
   atlas: AtlasView,
@@ -757,13 +756,13 @@ service Workspace {
     tier core;
   }
 
-  /// Query Witness records and derived Atlas state with optional filters or empty-view rebuild.
+  /// Query Witness records and derived Atlas state with optional filters. It writes nothing.
+  /// `atlas.rebuild` builds the saved view again.
   method atlas(
     workspace: DirHandle,
     kind: Option<Name>,
     agent: Option<PrincipalRef>,
-    path: Option<RelPath>,
-    reset_view: bool = false
+    path: Option<RelPath>
   ) -> AtlasQueryReport {
     effect R0;
     tier extended;

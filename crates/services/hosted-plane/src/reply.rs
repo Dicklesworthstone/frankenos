@@ -163,6 +163,7 @@ const CODES: &[(Class, &[&str])] = &[
         &[
             "ALREADY_HARVESTED",
             "APPROVAL_ALREADY_CONSUMED",
+            "ATLAS_CUT_AHEAD",
             "AUTHORITY_HEAD_MISMATCH",
             "BRANCH_ALREADY_EXISTS",
             "BRANCH_NOT_ACTIVE",
@@ -264,6 +265,7 @@ const CODES: &[(Class, &[&str])] = &[
     (
         Class::Unavailable,
         &[
+            "ATLAS_NOT_SAVED",
             "AUTHORITY_UNAVAILABLE",
             "CHANGES_REFUSED",
             "CUSTODY_UNAVAILABLE",
@@ -313,7 +315,6 @@ const CODES: &[(Class, &[&str])] = &[
         Class::Internal,
         &[
             "ANCHOR_ERROR",
-            "ATLAS_RESET_ERROR",
             "CAPSULE_ERROR",
             "CONSERVATION_VIOLATION",
             "DEPOT_IMPORT_ERROR",

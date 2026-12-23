@@ -465,6 +465,57 @@ impl HostedState {
         saved
     }
 
+    /// Build the view again from the whole log and compare it with the one in use. It
+    /// takes the place of the saved one in one step, so that one is never lost
+    /// (`fos-j446s`). The caller has locked the log, so nobody writes in between.
+    fn rebuild_view(&mut self, args: &JsonValue) -> Result<JsonValue, WorkflowError> {
+        let records = HostedWitness::verify_and_read_all(&self.jail, WITNESS_FILE);
+        let rebuilt = records.and_then(|records| HostedAtlas::rebuild_from_records(&records));
+        let rebuilt = rebuilt.map_err(WorkflowError::from_plane)?;
+        let last = rebuilt.applied_seq;
+        let wanted = args.get("through_seq").and_then(JsonValue::as_u64);
+        if let Some(wanted) = wanted.filter(|wanted| *wanted > last) {
+            return Err(WorkflowError::new(
+                "ATLAS_CUT_AHEAD",
+                format!("the log ends at record {last}, so no view can have record {wanted}"),
+                JsonValue::obj(vec![("applied_seq", JsonValue::Int(last as i64))]),
+            ));
+        }
+        let digest = rebuilt.cut_digest();
+        let matched = digest == self.atlas.cut_digest() && last == self.atlas.applied_seq;
+        let replaced = HostedAtlas::saved_seq(&self.jail, ATLAS_FILE);
+        let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
+        if !dry_run {
+            self.atlas = rebuilt;
+            if let Err(e) = self.save_view() {
+                // If the file has changed already, only the step failed that makes its
+                // name durable.
+                let kept = HostedAtlas::saved_seq(&self.jail, ATLAS_FILE) == replaced;
+                let (code, what) = if kept {
+                    ("ATLAS_NOT_SAVED", "the last saved view stays as it was")
+                } else {
+                    ("OUTCOME_UNKNOWN", "a power cut can bring back the last one")
+                };
+                return Err(WorkflowError::new(
+                    code,
+                    format!(
+                        "the new view is not saved for certain, and {what}. The plane tries again with the next request: {e}"
+                    ),
+                    JsonValue::obj(vec![("applied_seq", JsonValue::Int(last as i64))]),
+                ));
+            }
+        }
+        let mut report = vec![
+            ("applied_seq", JsonValue::Int(last as i64)),
+            ("cut_digest", JsonValue::str_val(digest)),
+            ("matched_live_cut", JsonValue::Bool(matched)),
+            ("isolated_only", JsonValue::Bool(true)),
+        ];
+        report.extend(replaced.map(|seq| ("replaced_seq", JsonValue::Int(seq as i64))));
+        report.extend(dry_run.then_some(("dry_run", JsonValue::Bool(true))));
+        Ok(JsonValue::obj(report))
+    }
+
     /// The next numbers follow everything in the log, also what others wrote.
     fn advance_counters(&mut self) {
         let after = |count: usize| (count as u64).saturating_add(1);
@@ -1057,11 +1108,11 @@ impl HostedState {
                 &format!("no interface here defines {asked}"),
             );
         };
-        // An edit has a preview, and so has a change that a person approves. Any other
-        // method would ignore the field and make the change (`fos-1hy83`).
+        // A method without a preview would ignore the field and make the change
+        // (`fos-1hy83`).
         let contract = method.contract();
         let previews =
-            method == Method::WorkspaceEdit || (contract.dry_run && contract.authority.asks());
+            contract.previews_itself() || (contract.dry_run && contract.authority.asks());
         match args.get("dry_run") {
             Some(JsonValue::Bool(true)) if !previews => {
                 let name = contract.name;
@@ -1150,7 +1201,7 @@ impl HostedState {
 
         let name = method.contract().name;
         let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
-        if dry_run && method != Method::WorkspaceEdit {
+        if dry_run && !method.contract().previews_itself() {
             return match self.effect_of(method, principal, args) {
                 Ok(effect) => DispatchOutcome::Reply(Self::ok_envelope(
                     request_id,
@@ -1171,7 +1222,8 @@ impl HostedState {
 
         // Guard against blindly repeating or conflicting an operation that already has
         // an existing Witness intent/commit record (`FOS-INV-16`).
-        let request = method.contract().repeats().then(|| Request {
+        let repeats = method.contract().repeats() && !dry_run;
+        let request = repeats.then(|| Request {
             op_id: op_id.to_owned(),
             principal: principal.to_owned(),
             method: name.to_owned(),
@@ -1289,14 +1341,19 @@ impl HostedState {
             args,
             approved.as_ref(),
         );
-        // A request that changed nothing has no record, and can be made again.
+        // A request that changed nothing has no record, and can be made again. No
+        // record speaks of the saved view, so its rebuild gets one here.
         if request.is_some()
-            && self.log_ends() != ends
+            && (self.log_ends() != ends || method == Method::AtlasRebuild)
             && let DispatchOutcome::Reply(reply) = &mut outcome
             && let Err(e) = self.keep_receipt(op_id, principal, name, reply)
         {
+            let again = match self.operation(op_id) {
+                Some(_) => "refused as unresolved",
+                None => "done again",
+            };
             let what = format!(
-                "This was done, but the log did not take the receipt for it. If you send it again, it is refused as unresolved: {e}"
+                "This was done, but the log did not take the receipt for it. If you send it again, it is {again}: {e}"
             );
             reply::warn(reply, "RECEIPT_NOT_RECORDED", &what);
         }
@@ -1775,51 +1832,12 @@ impl HostedState {
                 surface,
                 reply::mark_texts(self.atlas.to_query_json(), "hosted-plane"),
             )),
-            Method::AtlasRebuild => {
-                if let Err(e) = HostedAtlas::reset_view_file(&self.jail, ATLAS_FILE) {
-                    return DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "ATLAS_RESET_ERROR",
-                        &e.to_string(),
-                        JsonValue::Null,
-                    ));
+            Method::AtlasRebuild => match self.rebuild_view(args) {
+                Ok(report) => {
+                    DispatchOutcome::Reply(Self::ok_envelope(request_id, posture, surface, report))
                 }
-                let records = HostedWitness::verify_and_read_all(&self.jail, WITNESS_FILE);
-                match records.and_then(|records| HostedAtlas::rebuild_from_records(&records)) {
-                    Ok(rebuilt) => {
-                        let digest = rebuilt.cut_digest();
-                        let matched = digest == self.atlas.cut_digest()
-                            && rebuilt.applied_seq == self.atlas.applied_seq;
-                        self.atlas = rebuilt;
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "a full disk is no damage, and the next request saves the view"
-                        )]
-                        let _ = self.save_view();
-                        DispatchOutcome::Reply(Self::ok_envelope(
-                            request_id,
-                            posture,
-                            surface,
-                            JsonValue::obj(vec![
-                                ("applied_seq", JsonValue::Int(self.atlas.applied_seq as i64)),
-                                ("cut_digest", JsonValue::str_val(digest)),
-                                ("matched_live_cut", JsonValue::Bool(matched)),
-                                ("isolated_only", JsonValue::Bool(true)),
-                            ]),
-                        ))
-                    }
-                    Err(e) => DispatchOutcome::Reply(Self::err_envelope(
-                        request_id,
-                        posture,
-                        surface,
-                        "CHAIN_TAMPERED",
-                        &e.to_string(),
-                        JsonValue::Null,
-                    )),
-                }
-            }
+                Err(e) => Self::refusal(request_id, posture, surface, &e),
+            },
             Method::SessionReplay => {
                 let asked = args.get("name").and_then(JsonValue::as_str);
                 if asked.is_some_and(|name| name != principal) {
@@ -2175,19 +2193,7 @@ impl HostedState {
                         let kind = args.get("kind").and_then(JsonValue::as_str);
                         let agent = args.get("agent").and_then(JsonValue::as_str);
                         let path = args.get("path").and_then(JsonValue::as_str);
-                        match Self::parse_opt_bool(args, "reset_view") {
-                            Ok(opt) => query_workspace_records(
-                                profile,
-                                principal,
-                                kind,
-                                agent,
-                                path,
-                                opt.unwrap_or(false),
-                            ),
-                            Err(msg) => {
-                                Err(WorkflowError::new("INVALID_ARGUMENT", msg, JsonValue::Null))
-                            }
-                        }
+                        query_workspace_records(profile, principal, kind, agent, path)
                     }
                     Method::WorkspaceBudgetCarve => {
                         let agent = args
@@ -10959,12 +10965,15 @@ mod settle_tests {
         // The view cannot be saved. A change does not depend on it, the status
         // says so, and the first request that can saves it (`fos-zckc7.13`).
         let view = root.join(ATLAS_FILE);
+        let last = fs::read(&view).unwrap();
         fail(&[View, View, View]);
-        assert_eq!(code(&request(&mut state, "v1", "atlas.rebuild")), "ok");
+        let reply = request(&mut state, "v1", "atlas.rebuild");
+        assert_eq!(code(&reply), "ATLAS_NOT_SAVED");
+        assert!(!in_log(&state, "v1"));
         assert_eq!(code(&request(&mut state, "s4", "session.register")), "ok");
         assert!(in_log(&state, "s4"));
         assert_eq!(refusals(&mut state), [ATLAS_FILE]);
-        assert_eq!(fs::read(&view).unwrap(), b"");
+        assert_eq!(fs::read(&view).unwrap(), last);
         assert_eq!(refusals(&mut state), Vec::<String>::new());
         let whole = HostedAtlas::rebuild_from_records(state.witness.records()).unwrap();
         let whole = whole.to_query_json().to_canonical_string();
@@ -11037,8 +11046,11 @@ mod settle_tests {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+    use crate::witness::DiskStep::{Rename, Sync, SyncDir, View, Write};
     use crate::witness::settle_tests::{CLOCK, WHOLE_READS, profile, work_counts};
+    use crate::witness::settle_tests::{add, all_failed, fail, fail_after};
     use crate::workflow::workspace_init;
+    use std::os::unix::fs::MetadataExt;
 
     /// `lease.acquire`, and the three workspace commands.
     const CALLS: [&str; 4] = [
@@ -11184,8 +11196,6 @@ mod lease_tests {
             // Its own edits follow the epoch, which has moved by now.
             ("swarm.run", vec![run(), ("undo", JsonValue::Bool(true))]),
             ("swarm.status", vec![run()]),
-            // This one saves the view, which it builds from the records in memory.
-            ("atlas", vec![("reset_view", JsonValue::Bool(true))]),
         ];
         let mut plane = Plane::new("lent");
         let view = plane.root.join(ATLAS_FILE);
@@ -11211,8 +11221,127 @@ mod lease_tests {
             let own = is_server_operation(&rec.op_id);
             assert!(own || !operation || rec.op_id.starts_with("a-"), "{rec:?}");
         }
-        let whole = plane.state.atlas.to_query_json().to_canonical_string();
-        assert_eq!(fs::read_to_string(&view).unwrap(), whole + "\n");
+        assert_eq!(fs::read(&view).unwrap(), saved);
+        plane.remove();
+    }
+
+    /// The saved view is whole at every moment. No query writes it, and a rebuild that
+    /// fails leaves the last one (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_rebuild_never_loses_the_saved_view() {
+        let mut plane = Plane::new("view");
+        let view = plane.root.join(ATLAS_FILE);
+        // Its bytes, which file it is and when it changed: a reader that empties it and
+        // writes the same bytes again is seen too.
+        let seen = || {
+            let of = fs::metadata(&view).unwrap();
+            let when = (of.ino(), of.ctime(), of.ctime_nsec());
+            (fs::read(&view).unwrap(), when)
+        };
+        let send = |plane: &mut Plane, op_id: &str, args: Vec<(&str, JsonValue)>| {
+            let (who, args) = (Caller::local("a"), JsonValue::obj(args));
+            let method = "atlas.rebuild";
+            let args = as_sent(method, args);
+            let state = &mut plane.state;
+            match state.dispatch_method("fos", "r", &who, true, op_id, method, &args) {
+                DispatchOutcome::Reply(reply) => reply,
+                _ => panic!("no reply to {op_id}"),
+            }
+        };
+        let through = |n: u64| vec![("through_seq", JsonValue::Int(n as i64))];
+        let number = |reply: &JsonValue, key: &str| {
+            let data = reply.get("data").unwrap();
+            data.get(key).and_then(JsonValue::as_u64)
+        };
+        // The file is what the log gives at the record that it names.
+        let whole = |plane: &Plane| {
+            let saved = HostedAtlas::saved_seq(&plane.state.jail, ATLAS_FILE).unwrap();
+            let records = &plane.state.witness.records()[..saved as usize];
+            let atlas = HostedAtlas::rebuild_from_records(records).unwrap();
+            let expected = atlas.to_query_json().to_canonical_string() + "\n";
+            assert_eq!(fs::read_to_string(&view).unwrap(), expected);
+            saved
+        };
+        let head = |plane: &Plane| plane.state.witness.head_seq();
+
+        // What writes nothing.
+        assert_eq!(code(&plane.ask("a", "lease.acquire", "p")), "ok");
+        let (before, end) = (seen(), head(&plane));
+        let old = vec![("reset_view", JsonValue::Bool(true))];
+        let reply = plane.call("a", "workspace.atlas", old);
+        assert_eq!(code(&reply), "INVALID_ARGUMENT", "{reply:?}");
+        for method in ["atlas.query", "workspace.atlas", "workspace.situation"] {
+            assert_eq!(code(&plane.call("a", method, vec![])), "ok", "{method}");
+        }
+        let tried = send(&mut plane, "try", vec![("dry_run", JsonValue::Bool(true))]);
+        assert_eq!(number(&tried, "applied_seq"), Some(end), "{tried:?}");
+        assert!(number(&tried, "replaced_seq") < Some(end), "{tried:?}");
+        let ahead = send(&mut plane, "ahead", through(end + 1));
+        assert_eq!(code(&ahead), "ATLAS_CUT_AHEAD");
+        assert_eq!(reply::exit_code(&ahead), 4);
+        assert_eq!((seen(), head(&plane)), (before, end));
+
+        // A step fails before the new view has its name.
+        for (nth, step) in [View, Write, Sync, Rename].into_iter().enumerate() {
+            let path = format!("p{nth}");
+            assert_eq!(code(&plane.ask("a", "lease.acquire", &path)), "ok");
+            let (before, end) = (seen(), head(&plane));
+            fail(&[step]);
+            let reply = send(&mut plane, "fails", vec![]);
+            assert!(all_failed(), "{step:?}");
+            assert_eq!(code(&reply), "ATLAS_NOT_SAVED", "{step:?}: {reply:?}");
+            let wrote = reply.get("error").and_then(|e| e.get("wrote"));
+            assert_eq!(wrote, Some(&JsonValue::str_val("none")), "{step:?}");
+            assert_eq!((seen(), head(&plane)), (before, end), "{step:?}");
+            whole(&plane);
+        }
+        // And one after that.
+        assert_eq!(code(&plane.ask("a", "lease.acquire", "last")), "ok");
+        fail(&[SyncDir]);
+        let reply = send(&mut plane, "fails", vec![]);
+        assert!(all_failed());
+        assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply:?}");
+        assert_eq!(whole(&plane), head(&plane));
+
+        // The same request again gets its receipt, and nothing is done.
+        let end = head(&plane);
+        let first = send(&mut plane, "once", through(end));
+        assert_eq!(number(&first, "applied_seq"), Some(end), "{first:?}");
+        let matched = first.get("data").and_then(|d| d.get("matched_live_cut"));
+        assert_eq!(matched, Some(&JsonValue::Bool(true)));
+        assert_eq!((whole(&plane), head(&plane)), (end, end + 1));
+        let before = seen();
+        plane.restart();
+        let started = seen();
+        assert_ne!(before, started, "a server saves the view when it starts");
+        let again = send(&mut plane, "once", through(end));
+        let receipt = again.get("data").and_then(|d| d.get("receipt"));
+        assert_eq!(receipt, first.get("data"), "{again:?}");
+        let other = send(&mut plane, "once", through(1));
+        assert_eq!(code(&other), "IDEMPOTENCY_CONFLICT");
+        assert_eq!((seen(), head(&plane)), (started, end + 1));
+
+        // Without room for the receipt it is done, and can be done again.
+        fail_after(1, &[Write]);
+        let reply = send(&mut plane, "no-receipt", vec![]);
+        assert!(all_failed());
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        assert!(format!("{reply:?}").contains("RECEIPT_NOT_RECORDED"));
+        let reply = send(&mut plane, "no-receipt", vec![]);
+        assert_eq!(number(&reply, "replaced_seq"), Some(end + 1), "{reply:?}");
+
+        // Somebody else wrote to the log, and the file is damaged.
+        for damage in ["", "{", "{\"applied_seq\":\"x\"}\n", "\u{0}\u{0}"] {
+            let jail = ProfileJail::open(&plane.root).unwrap();
+            let mut log = HostedWitness::open(&jail, WITNESS_FILE).unwrap();
+            let end = add(&mut log, "other").unwrap();
+            drop(log);
+            fs::write(&view, damage).unwrap();
+            let reply = send(&mut plane, &format!("after-{end}"), vec![]);
+            assert_eq!(number(&reply, "applied_seq"), Some(end), "{reply:?}");
+            assert_eq!(number(&reply, "replaced_seq"), None, "{reply:?}");
+            assert_eq!(whole(&plane), end);
+        }
         plane.remove();
     }
 
@@ -13962,7 +14091,7 @@ mod recorded_tests {
             };
             args.push(("dry_run", JsonValue::Bool(true)));
             let reply = plane.call("ann", method, args);
-            if method == "workspace.edit" {
+            if contract.previews_itself() {
                 assert_eq!(code(&reply), "ok", "{method}: {reply:?}");
                 assert_eq!(
                     reply.get("data").and_then(|d| d.get("dry_run")),
@@ -13991,7 +14120,7 @@ mod recorded_tests {
             }
         }
         assert!(previewed.contains(&"workspace.edit"));
-        assert_eq!((previewed.len(), refused_count), (24, 65), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (25, 64), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(

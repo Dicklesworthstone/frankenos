@@ -4774,7 +4774,61 @@ impl ShellState {
                     Err(c) => c,
                 }
             }
+            "atlas" if filtered.first().map(String::as_str) == Some("rebuild") => {
+                let mut fields: Vec<(&str, JsonVal)> = Vec::new();
+                let mut options = filtered[1..].iter();
+                while let Some(option) = options.next() {
+                    let value = match option.as_str() {
+                        "--dry-run" => Some(("dry_run", JsonVal::Bool(true))),
+                        "--through" => options
+                            .next()
+                            .and_then(|seq| seq.parse().ok())
+                            .map(|seq| ("through_seq", JsonVal::wide(seq))),
+                        _ => None,
+                    };
+                    let Some(field) = value else {
+                        stderr.push_str(
+                            "usage: fos atlas rebuild [--through <record>] [--dry-run] [--json]\n",
+                        );
+                        return 2;
+                    };
+                    fields.push(field);
+                }
+                match self.call_hosted_plane(
+                    "operator",
+                    "atlas.rebuild",
+                    JsonVal::obj(fields),
+                    want_json,
+                    stdout,
+                    stderr,
+                ) {
+                    Ok(rep) => {
+                        if !want_json {
+                            let told = |name: &str| {
+                                let value = rep.data.get(name);
+                                value.and_then(JsonVal::as_i64).map(|seq| seq.to_string())
+                            };
+                            let is = |name: &str| rep.data.get(name) == Some(&JsonVal::Bool(true));
+                            stdout.push_str(&format!(
+                                "atlas {} seq={} replaced={} matched={}\n",
+                                if is("dry_run") {
+                                    "would be rebuilt"
+                                } else {
+                                    "rebuilt"
+                                },
+                                told("applied_seq").as_deref().unwrap_or("-"),
+                                told("replaced_seq").as_deref().unwrap_or("-"),
+                                is("matched_live_cut"),
+                            ));
+                        }
+                        0
+                    }
+                    Err(c) => c,
+                }
+            }
             "atlas" => {
+                const QUERY: &str =
+                    "usage: fos atlas [query] [--kind <k>] [--agent <a>] [--path <p>] [--json]\n";
                 let mut i = if filtered.first().map(String::as_str) == Some("query") {
                     1
                 } else {
@@ -4786,7 +4840,7 @@ impl ShellState {
                         "--kind" => {
                             i += 1;
                             let Some(v) = filtered.get(i) else {
-                                stderr.push_str("usage: fos atlas [query] [--kind <k>] [--agent <a>] [--path <p>] [--reset-view] [--json]\n");
+                                stderr.push_str(QUERY);
                                 return 2;
                             };
                             fields.push(("kind", JsonVal::s(v)));
@@ -4794,7 +4848,7 @@ impl ShellState {
                         "--agent" => {
                             i += 1;
                             let Some(v) = filtered.get(i) else {
-                                stderr.push_str("usage: fos atlas [query] [--kind <k>] [--agent <a>] [--path <p>] [--reset-view] [--json]\n");
+                                stderr.push_str(QUERY);
                                 return 2;
                             };
                             fields.push(("agent", JsonVal::s(v)));
@@ -4802,13 +4856,10 @@ impl ShellState {
                         "--path" => {
                             i += 1;
                             let Some(v) = filtered.get(i) else {
-                                stderr.push_str("usage: fos atlas [query] [--kind <k>] [--agent <a>] [--path <p>] [--reset-view] [--json]\n");
+                                stderr.push_str(QUERY);
                                 return 2;
                             };
                             fields.push(("path", JsonVal::s(v)));
-                        }
-                        "--reset-view" => {
-                            fields.push(("reset_view", JsonVal::Bool(true)));
                         }
                         other => {
                             stderr.push_str(&format!("fos atlas: unknown option `{other}`\n"));

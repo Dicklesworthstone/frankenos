@@ -170,7 +170,7 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
     ));
 
     // Batch N32: direct `HostedAtlas::apply` MUST reject tampered record hashes and
-    // `OpCommit` principal/method mismatches, and `persist`/`reset_view_file` MUST refuse symlinks.
+    // `OpCommit` principal/method mismatches, and `persist` MUST refuse symlinks.
     let mut bad_hash = witness.records().to_vec();
     bad_hash[0].record_hash =
         "blake3:1111111111111111111111111111111111111111111111111111111111111111".into();
@@ -188,10 +188,7 @@ fn fos_kv9h_fos_ppr6_as_of_anchor_replay_divergent_chain_and_unknown_reasons() {
         empty_atlas.persist(&sym_jail, "atlas.view"),
         Err(PlaneError::LivePathForbidden(_) | PlaneError::InvalidInput(_))
     ));
-    assert!(matches!(
-        HostedAtlas::reset_view_file(&sym_jail, "atlas.view"),
-        Err(PlaneError::LivePathForbidden(_) | PlaneError::InvalidInput(_))
-    ));
+    assert_eq!(HostedAtlas::saved_seq(&sym_jail, "atlas.view"), None);
     assert_eq!(fs::read(&outside_target).unwrap(), b"keep");
     let _ = fs::remove_file(&outside_target);
     let _ = fs::remove_dir_all(&sym_atlas_root);

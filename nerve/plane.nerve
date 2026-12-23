@@ -180,10 +180,13 @@ record AtlasReport {
   depot_roots: [AtlasRoot],
 }
 
+/// `replaced_seq` is the last record in the saved view that this one replaces. Without it there was
+/// no view that could be read.
 record AtlasRebuildReport {
   applied_seq: u64,
   cut_digest: Hash,
   matched_live_cut: bool,
+  replaced_seq: Option<u64>,
   isolated_only: bool,
 }
 
@@ -706,9 +709,11 @@ service Atlas {
     tier extended;
   }
 
-  /// Build the view again from the first record and compare it with the one in use.
-  method rebuild() -> AtlasRebuildReport {
+  /// Build the view again from the first record, compare it with the one in use and save it.
+  /// The saved view stays until the new one is whole. Refused if the log ends before `through_seq`.
+  method rebuild(through_seq: Option<u64>) -> AtlasRebuildReport {
     effect R1;
+    idempotency key;
     dry_run;
     tier extended;
   }

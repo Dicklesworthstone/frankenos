@@ -15,7 +15,7 @@ communicating over a live Unix domain socket (`nerve.sock`):
      - `fos fork exp-fast` + `fos fork-edit exp-fast alice src/app.rs "pub fn answer() -> u32 { 42 }\n"`
      - `fos compare exp-fast --json` + `fos promote exp-fast` (verified primary disk updated to 42!)
      - `fos swarm start --agents 12 --per-agent 10 --run-id demo12 --json` (12 isolated agents + real lease conflict handoff + 13 real files written!)
-     - `fos atlas query --agent alice --reset-view --json` (empty-view rebuild from real Witness!)
+     - `fos atlas query --agent alice --json`, and `fos atlas rebuild` with an empty file (from the real Witness)
      - `fos undo --agent alice` (verified real disk reverted!)
      - `fos fork exp-drop` + `fos discard exp-drop`
   4. Independent negative controls:
@@ -834,6 +834,21 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
         search = ann.tool("find", "fos_catalogue_search", {"query": "Rotate secret"})["data"]
         if "fos_secret_rotate" not in [tool["name"] for tool in search["tools"]]:
             raise ValueError(f"a search does not find its method: {search}")
+
+        # A query of the view once took an argument that emptied the file (fos-j446s).
+        view = (server.profile / "atlas.view").stat()
+        refused("socket", server.request("ann", "o1", "workspace.atlas", reset_view=True), "INVALID_ARGUMENT")
+        refused("mcp", ann.tool("o2", "fos_catalogue_invoke",
+                                {"name": "fos_workspace_atlas", "arguments": {"reset_view": True}}), "INVALID_ARGUMENT")
+        typed = subprocess.run([str(nervec), "fos", "--nerve", str(ROOT / "nerve/workspace.nerve"), "workspace", "atlas",
+                                "--reset-view", "true", "--principal", "ann", "--plane-socket",
+                                str(server.profile / "nerve.sock"), "--format", "json"],
+                               capture_output=True, text=True, timeout=60)
+        if typed.returncode != 2 or json.loads(typed.stdout)["ok"]:
+            raise ValueError(f"fos took the old argument: {typed.returncode} {typed.stdout[:300]}")
+        now = (server.profile / "atlas.view").stat()
+        if (now.st_ino, now.st_ctime_ns) != (view.st_ino, view.st_ctime_ns):
+            raise ValueError("a refused query touched the saved view")
 
         # A name that nobody defined, in the three forms. None leaves a record.
         kept = len(server.chain()[0])
@@ -2832,15 +2847,26 @@ def main() -> int:
                 if not (workspace / "swarm/demo12/agent-12.txt").is_file():
                     errors.append("swarm/demo12/agent-12.txt missing on workspace disk")
 
-            # 8. Live Atlas query with --reset-view (proves full rebuild from Witness!)
-            r_at = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --reset-view --json")
+            # 8. A query writes nothing. A rebuild makes the file again from the log (fos-j446s).
+            view = profile / "atlas.view"
+            view.write_bytes(b"")
+            r_old = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --reset-view --json")
+            r_dry = run_fos(fos_bin, nerve_sock, "fos atlas rebuild --dry-run")
+            kept = view.read_bytes()
+            r_new = run_fos(fos_bin, nerve_sock, "fos atlas rebuild --json")
+            made = hst02.read(r_new.stdout).get("data", {}) if r_new.returncode == 0 else {}
+            told = json.loads(view.read_text() or "{}")
+            if (r_old.returncode != 2 or r_dry.returncode != 0 or "would be rebuilt" not in r_dry.stdout or kept
+                    or not made.get("matched_live_cut") or told.get("cut_digest") != made.get("cut_digest")):
+                errors.append(f"atlas rebuild unexpected: {r_old!r} {r_dry!r} {kept[:80]!r} {r_new!r}")
+            r_at = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --json")
             if r_at.returncode != 0:
                 errors.append(f"fos atlas query failed: {r_at.stderr!r}")
             else:
                 at_env = hst02.read(r_at.stdout)
                 at_data = at_env.get("data", {})
                 results["atlas_alice_matches"] = at_data.get("matched_records")
-                if not at_data.get("rebuilt_from_empty_view") or (at_data.get("matched_records") or 0) < 3:
+                if (at_data.get("matched_records") or 0) < 3:
                     errors.append(f"atlas query unexpected: {at_data!r}")
 
             # 9. Live Undo restoring src/app.rs!

@@ -160,6 +160,12 @@ impl Contract {
         self.keyed && !compares
     }
 
+    /// Whether the handler itself shows what a call would do. For a change that a
+    /// person approves, the dispatcher does that. No other method has a preview.
+    pub(crate) fn previews_itself(&self) -> bool {
+        matches!(self.method, Method::AtlasRebuild | Method::WorkspaceEdit)
+    }
+
     fn is_secret(&self, name: &str) -> bool {
         let mut secrets = self.params.iter().filter(|param| param.is_secret());
         secrets.any(|param| param.name == name)

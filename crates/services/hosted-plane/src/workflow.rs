@@ -1931,23 +1931,6 @@ fn view_of<'a>(
     Ok(Store::Lent(atlas))
 }
 
-/// The view for a command that changes nothing. A command without a server also
-/// saves it, which a full disk may refuse.
-fn read_atlas<'a>(
-    profile: WorkspaceProfile<'a>,
-    jail: &ProfileJail,
-    records: &[WitnessRecord],
-) -> Result<Store<'a, HostedAtlas>, WorkflowError> {
-    let atlas = view_of(profile, records).map_err(WorkflowError::from_plane)?;
-    if let Store::Own(own) = &atlas
-        && let Err(e) = own.persist(jail, ATLAS_FILE)
-        && !matches!(e, PlaneError::Io(_))
-    {
-        return Err(WorkflowError::from_plane(e));
-    }
-    Ok(atlas)
-}
-
 /// The view after a change, which is in the log by now. A command without a
 /// server also saves it. A server does that when it stops.
 fn view_after_change<'a>(
@@ -4086,11 +4069,11 @@ pub fn workspace_situation<'a>(
 ) -> Result<JsonValue, WorkflowError> {
     let ws = WorkspaceJail::open(workspace_root)?;
     let profile = profile.into();
-    let (jail, records, _guard) = read_profile(profile)?;
+    let (_jail, records, _guard) = read_profile(profile)?;
     let proj = projection_of(profile, &records)?;
     proj.require_initialized(&ws)?;
     proj.verify_all_budgets_conserved()?;
-    let atlas = read_atlas(profile, &jail, &records)?;
+    let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     let (tree_digest, file_count) = profile.tree_digest(&ws)?;
     let confinement = probe_host_confinement(&ProbeOverrides {
         participating_tools: true,
@@ -4197,24 +4180,18 @@ pub fn workspace_situation<'a>(
 }
 
 /// The records of the log and the view of them, with optional filters (`kind`, `agent`, a part of the
-/// path). With `reset_view` the view is built again from the log alone. The caller is independent of
-/// the filter for an agent: it sees records of runs of a swarm only if they are its own.
+/// path). It writes nothing (`fos-j446s`). The caller is independent of the filter for an agent: it
+/// sees records of runs of a swarm only if they are its own.
 pub(crate) fn query_workspace_records<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
     viewer: &str,
     kind_filter: Option<&str>,
     agent_filter: Option<&str>,
     path_substr: Option<&str>,
-    reset_view: bool,
 ) -> Result<JsonValue, WorkflowError> {
-    let mut profile = profile.into();
-    let (jail, records, _guard) = read_profile(profile)?;
-    if reset_view {
-        HostedAtlas::reset_view_file(&jail, ATLAS_FILE).map_err(WorkflowError::from_plane)?;
-        // Not the server's view, but one from nothing, which is also saved.
-        profile.live = None;
-    }
-    let atlas = read_atlas(profile, &jail, &records)?;
+    let profile = profile.into();
+    let (_jail, records, _guard) = read_profile(profile)?;
+    let atlas = view_of(profile, &records).map_err(WorkflowError::from_plane)?;
     let matches: Vec<JsonValue> = records
         .iter()
         .filter(|rec| {
@@ -4244,7 +4221,6 @@ pub(crate) fn query_workspace_records<'a>(
     Ok(ok_envelope(
         "COOPERATIVE_GATE",
         JsonValue::obj(vec![
-            ("rebuilt_from_empty_view", JsonValue::Bool(reset_view)),
             (
                 "atlas",
                 reply::mark_texts(atlas.to_query_json(), "hosted-plane"),
