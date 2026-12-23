@@ -105,7 +105,11 @@ pub struct BootItemKey {
 
 impl fmt::Display for BootItemKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}::{}({})", self.file, self.module, self.name, self.kind)
+        write!(
+            f,
+            "{}:{}::{}({})",
+            self.file, self.module, self.name, self.kind
+        )
     }
 }
 
@@ -1069,7 +1073,10 @@ fn extract_items_from_tokens(
                         let mut bi = 0usize;
                         while bi < body.len() {
                             if matches!(body[bi].kind, TokKind::Eq)
-                                && matches!(body.get(bi + 1).map(|t| &t.kind), Some(TokKind::Other('>')))
+                                && matches!(
+                                    body.get(bi + 1).map(|t| &t.kind),
+                                    Some(TokKind::Other('>'))
+                                )
                                 && matches!(
                                     body.get(bi + 2).map(|t| &t.kind),
                                     Some(TokKind::LBrace | TokKind::LParen | TokKind::LBracket)
@@ -1173,10 +1180,8 @@ fn extract_items_from_tokens(
                         } else {
                             format!("{mname}!L{line}")
                         };
-                        let suspected = infer_suspected_owner_from_idents(
-                            &synth_name,
-                            arg_idents.into_iter(),
-                        );
+                        let suspected =
+                            infer_suspected_owner_from_idents(&synth_name, arg_idents.into_iter());
                         out.push(ObservedBootItem {
                             key: BootItemKey {
                                 file: file.to_owned(),
@@ -1383,7 +1388,8 @@ pub fn check_fos_boot_items(
                     removal_bead: entry.removal_bead.clone(),
                     cfg_gate: None,
                     via_macro: false,
-                    detail: "misplaced item must name a concrete `removal_bead` (fos-...)".to_owned(),
+                    detail: "misplaced item must name a concrete `removal_bead` (fos-...)"
+                        .to_owned(),
                 });
             }
             if entry.owner == "fos-boot" {

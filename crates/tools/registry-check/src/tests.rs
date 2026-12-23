@@ -3365,9 +3365,7 @@ reason = "Scheduled weekly."
 
     #[test]
     fn fos_gmu0o_3_1_boot_item_inventory_live_and_seeded_controls() {
-        use crate::boot_inventory::{
-            BootItemFindingKind, BootItemInventory, check_fos_boot_items,
-        };
+        use crate::boot_inventory::{BootItemFindingKind, BootItemInventory, check_fos_boot_items};
         use crate::placement::SourceFileUnit;
 
         // 1. Live workspace registries/fos_boot_item_inventory.toml reconciles every
@@ -3380,7 +3378,12 @@ reason = "Scheduled weekly."
         let live_inv = BootItemInventory::parse_toml(&inv_raw)
             .expect("parse live fos_boot_item_inventory.toml");
 
-        fn collect_boot_units(base: &Path, src_root: &Path, dir: &Path, out: &mut Vec<SourceFileUnit>) {
+        fn collect_boot_units(
+            base: &Path,
+            src_root: &Path,
+            dir: &Path,
+            out: &mut Vec<SourceFileUnit>,
+        ) {
             let mut entries: Vec<_> = fs::read_dir(dir)
                 .expect("read fos-boot src dir")
                 .map(|e| e.expect("entry").path())
@@ -3437,7 +3440,8 @@ reason = "Scheduled weekly."
         ];
         let live_rep = check_fos_boot_items(&live_files, &live_inv, &live_triples);
         assert_eq!(
-            live_rep.unclassified_items, 0,
+            live_rep.unclassified_items,
+            0,
             "unexpected unclassified items: {:?}",
             live_rep
                 .findings
@@ -3447,7 +3451,8 @@ reason = "Scheduled weekly."
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            live_rep.stale_entries, 0,
+            live_rep.stale_entries,
+            0,
             "unexpected stale entries: {:?}",
             live_rep
                 .findings
@@ -3466,11 +3471,21 @@ reason = "Scheduled weekly."
         assert!(live_rep.permitted_mechanism_items > 0);
         assert!(live_rep.open_misplaced_items > 0);
         assert!(
-            live_rep.open_findings_by_owner.get("ffsd").copied().unwrap_or(0) > 0,
+            live_rep
+                .open_findings_by_owner
+                .get("ffsd")
+                .copied()
+                .unwrap_or(0)
+                > 0,
             "inventory must report in-file ext4 items owned by ffsd"
         );
         assert!(
-            live_rep.open_findings_by_owner.get("netd").copied().unwrap_or(0) > 0,
+            live_rep
+                .open_findings_by_owner
+                .get("netd")
+                .copied()
+                .unwrap_or(0)
+                > 0,
             "inventory must report in-file TCP/HTTP items owned by netd"
         );
         assert!(
@@ -3677,8 +3692,14 @@ mod tests {
         }
         walk_rs(&root, &root.join("crates"), &mut live_files);
         let live_rep = check_page_size_literals(&live_files);
-        assert!(live_rep.files_scanned > 0, "must scan live crates above Frame");
-        assert!(live_rep.crates_scanned >= 8, "expected Nucleus, Driver, and Service crates");
+        assert!(
+            live_rep.files_scanned > 0,
+            "must scan live crates above Frame"
+        );
+        assert!(
+            live_rep.crates_scanned >= 8,
+            "expected Nucleus, Driver, and Service crates"
+        );
         assert!(
             live_rep.named_non_page_consts_accepted >= 10,
             "expected harmless named block/limit/bitflag constants to be accepted"
@@ -3752,7 +3773,12 @@ mod tests {
         let seeded_rep = check_page_size_literals(&seeded);
         assert_eq!(seeded_rep.files_scanned, 4);
         assert_eq!(seeded_rep.crates_scanned, 4);
-        assert_eq!(seeded_rep.findings.len(), 7, "findings={:?}", seeded_rep.findings);
+        assert_eq!(
+            seeded_rep.findings.len(),
+            7,
+            "findings={:?}",
+            seeded_rep.findings
+        );
         assert!(seeded_rep.findings.iter().any(|f| {
             f.layer == AuditedLayer::Nucleus
                 && f.spelling == LiteralSpelling::Decimal4096
@@ -3784,7 +3810,9 @@ mod tests {
                 && f.reason == PageSizeLintReason::BarePageSizeLiteral
         }));
         assert!(seeded_rep.findings.iter().any(|f| {
-            f.layer == AuditedLayer::Service && f.line == 5 && f.spelling == LiteralSpelling::Decimal4096
+            f.layer == AuditedLayer::Service
+                && f.line == 5
+                && f.spelling == LiteralSpelling::Decimal4096
         }));
     }
 }

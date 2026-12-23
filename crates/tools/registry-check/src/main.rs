@@ -916,7 +916,9 @@ fn run() -> ExitCode {
             }
             Some("--page-size-lint-json") => {
                 let Some(val) = args.next() else {
-                    eprintln!("registry-check status=unavailable reason=MissingPageSizeLintJsonArg");
+                    eprintln!(
+                        "registry-check status=unavailable reason=MissingPageSizeLintJsonArg"
+                    );
                     return ExitCode::from(2);
                 };
                 check_page_size_literals_flag = true;
@@ -952,8 +954,13 @@ fn run() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let evaluate_placement = |p_path: &Path|
-     -> Result<(registry_check::placement::PlacementReport, Option<BootItemReport>), ExitCode> {
+    let evaluate_placement = |p_path: &Path| -> Result<
+        (
+            registry_check::placement::PlacementReport,
+            Option<BootItemReport>,
+        ),
+        ExitCode,
+    > {
         let manifest = match placement_manifest_path {
             Some(ref m_path) => match fs::read_to_string(m_path) {
                 Ok(raw) => match PlacementBoundaryManifest::parse_toml(&raw) {
@@ -977,9 +984,7 @@ fn run() -> ExitCode {
         let rows = match parse_placement_targets_tsv(p_path) {
             Ok(v) => v,
             Err(_) => {
-                eprintln!(
-                    "registry-check status=unavailable group=Placement reason=MissingFile"
-                );
+                eprintln!("registry-check status=unavailable group=Placement reason=MissingFile");
                 return Err(ExitCode::from(2));
             }
         };
@@ -996,9 +1001,7 @@ fn run() -> ExitCode {
             if json_out.as_os_str() == "-" {
                 print!("{payload}");
             } else if fs::write(json_out, payload).is_err() {
-                eprintln!(
-                    "registry-check status=unavailable group=Placement reason=WriteError"
-                );
+                eprintln!("registry-check status=unavailable group=Placement reason=WriteError");
                 return Err(ExitCode::from(2));
             }
         }
@@ -1207,7 +1210,9 @@ fn run() -> ExitCode {
     {
         let scan_crates_root = crates_root.clone().unwrap_or_else(|| root.join("crates"));
         if !scan_crates_root.is_dir() {
-            eprintln!("registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir");
+            eprintln!(
+                "registry-check status=unavailable group=PageSizeLint reason=MissingCratesDir"
+            );
             return ExitCode::from(2);
         }
         let Ok(rs_files) = load_crates_rust_files(&scan_crates_root) else {
@@ -1220,9 +1225,7 @@ fn run() -> ExitCode {
             if jpath.as_os_str() == "-" {
                 print!("{payload}");
             } else if fs::write(jpath, payload).is_err() {
-                eprintln!(
-                    "registry-check status=unavailable group=PageSizeLint reason=WriteError"
-                );
+                eprintln!("registry-check status=unavailable group=PageSizeLint reason=WriteError");
                 return ExitCode::from(2);
             }
         }
@@ -1285,9 +1288,7 @@ fn run() -> ExitCode {
         let mut files = Vec::new();
         let mut rs_paths = BTreeMap::new();
         if collect_rust_files_recursive(&root, &boot_src, &mut rs_paths).is_err() {
-            eprintln!(
-                "registry-check status=unavailable group=BootItemInventory reason=ScanError"
-            );
+            eprintln!("registry-check status=unavailable group=BootItemInventory reason=ScanError");
             return ExitCode::from(2);
         }
         for (rel_path, source) in rs_paths {

@@ -304,11 +304,20 @@ fn parse_rust_int(raw: &str) -> Option<u128> {
     if clean.is_empty() {
         return None;
     }
-    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
         u128::from_str_radix(hex, 16).ok()
-    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
         u128::from_str_radix(bin, 2).ok()
-    } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
         u128::from_str_radix(oct, 8).ok()
     } else {
         clean.parse::<u128>().ok()
@@ -509,9 +518,7 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
                 i += 1;
             }
             // Skip fractional / float literals (e.g., `4096.0`) by consuming `.digits` if present
-            let is_float = i + 1 < n
-                && bytes[i] == b'.'
-                && bytes[i + 1].is_ascii_digit();
+            let is_float = i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit();
             if is_float {
                 i += 1;
                 while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -573,7 +580,10 @@ fn tokenize_rust(source: &str) -> Vec<Token> {
 /// Inspect an attribute `#[...]` starting at `#` (index `start`), returning `(end_exclusive, is_test_only_attr)`.
 /// Deliberately refuses to treat `#[cfg(any(..., test))]` or `#[cfg(not(test))]` as test-only!
 fn parse_attribute(tokens: &[Token], start: usize) -> Option<(usize, bool)> {
-    if !matches!(tokens.get(start).map(|t| &t.kind), Some(TokKind::Punct('#'))) {
+    if !matches!(
+        tokens.get(start).map(|t| &t.kind),
+        Some(TokKind::Punct('#'))
+    ) {
         return None;
     }
     let mut j = start + 1;
@@ -607,9 +617,7 @@ fn parse_attribute(tokens: &[Token], start: usize) -> Option<(usize, bool)> {
 
 fn is_test_only_attr_tokens(inner: &[Token]) -> bool {
     // `#[test]` or `#[core::prelude::v1::test]`
-    if inner.len() == 1
-        && matches!(&inner[0].kind, TokKind::Ident(s) if s == "test")
-    {
+    if inner.len() == 1 && matches!(&inner[0].kind, TokKind::Ident(s) if s == "test") {
         return true;
     }
     // `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` (never `any(...)` or `not(test)`)
@@ -694,10 +702,19 @@ fn skip_item(tokens: &[Token], mut i: usize) -> usize {
 
 fn parse_operand_int(tokens: &[Token], i: usize) -> Option<(usize, String, u128)> {
     match tokens.get(i).map(|t| &t.kind) {
-        Some(TokKind::Int { raw, value: Some(v) }) => Some((i + 1, raw.clone(), *v)),
+        Some(TokKind::Int {
+            raw,
+            value: Some(v),
+        }) => Some((i + 1, raw.clone(), *v)),
         Some(TokKind::Punct('(')) => {
-            if let Some(TokKind::Int { raw, value: Some(v) }) = tokens.get(i + 1).map(|t| &t.kind)
-                && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::Punct(')')))
+            if let Some(TokKind::Int {
+                raw,
+                value: Some(v),
+            }) = tokens.get(i + 1).map(|t| &t.kind)
+                && matches!(
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    Some(TokKind::Punct(')'))
+                )
             {
                 return Some((i + 3, format!("({raw})"), *v));
             }
@@ -712,7 +729,10 @@ fn parse_operand_int(tokens: &[Token], i: usize) -> Option<(usize, String, u128)
 fn match_4k_literal_at(tokens: &[Token], i: usize) -> Option<(usize, LiteralSpelling, String)> {
     if let Some((after_lhs, lhs_raw, lhs_val)) = parse_operand_int(tokens, i) {
         if lhs_val == 1
-            && matches!(tokens.get(after_lhs).map(|t| &t.kind), Some(TokKind::ShiftLeft))
+            && matches!(
+                tokens.get(after_lhs).map(|t| &t.kind),
+                Some(TokKind::ShiftLeft)
+            )
             && let Some((after_rhs, rhs_raw, 12)) = parse_operand_int(tokens, after_lhs + 1)
         {
             return Some((
@@ -835,7 +855,10 @@ fn scan_audited_file(
             && name != "fn"
             && name != "unsafe"
             && name != "_"
-            && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::Punct(':')))
+            && matches!(
+                tokens.get(i + 2).map(|t| &t.kind),
+                Some(TokKind::Punct(':'))
+            )
         {
             // Find the matching `=` and terminating `;` at brace/paren/bracket depth 0.
             let mut j = i + 3;
@@ -852,7 +875,9 @@ fn scan_audited_file(
                     TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
                     TokKind::Punct('{') => brace += 1,
                     TokKind::Punct('}') => brace = brace.saturating_sub(1),
-                    TokKind::Punct('=') if paren == 0 && bracket == 0 && brace == 0 && eq_idx.is_none() => {
+                    TokKind::Punct('=')
+                        if paren == 0 && bracket == 0 && brace == 0 && eq_idx.is_none() =>
+                    {
                         eq_idx = Some(j);
                     }
                     TokKind::Punct(';') if paren == 0 && bracket == 0 && brace == 0 => {
