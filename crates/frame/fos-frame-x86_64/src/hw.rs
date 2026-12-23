@@ -800,9 +800,9 @@ mod user_stubs {
         "ud2",
         ".balign {task_loop}, 0xcc",
         "3:",
-        "cmp r15, fs:[0]",
+        "mov rcx, fs:[{watched} + 8]", // before the check: a turn may end in between, and
+        "cmp r15, fs:[0]",             // the next begin with an FS base that is not the task's
         "jne 4f",
-        "mov rcx, fs:[{watched} + 8]",
         "mov rcx, [rcx]", // the other task's watched word
         "mov rcx, rax",
         ".irp r,rdx,rbx,rsp,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13",
