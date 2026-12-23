@@ -46,7 +46,7 @@ NEGATIVE_FAULTS = (
 SHARED_OPS = 8  # operations of each client on the shared profile
 CRASHES = 10  # kills of the served plane, two for each log
 GROWTH = 1000  # requests before a kill, and again after it
-APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time
+APPROVALS = 5  # one without a kill, two with a kill right after the spend, two at a random time. More if none came before the effect.
 SETTINGS = 24  # changes of the settings and the budget, each but the first with a kill at a random time
 VIEW_RECORDS = 300  # messages before the first rebuild of the saved view, so that a rebuild takes a moment
 REBUILDS = 40  # rebuilds of the saved view, every fourth with a kill
@@ -121,7 +121,7 @@ import socket, sys
 sock, *frames = sys.argv[1:]
 for frame in frames:
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(60)
+        conn.settimeout(600)
         conn.connect(sock)
         conn.sendall(frame.encode() + b"\\n")
         with conn.makefile("rb") as stream:
@@ -179,9 +179,9 @@ def ask(method, **fields):
     asked += 1
     op = f"{name}-{asked}"
     frame = {"request_id": op, "surface": "fos", "principal": name, "tool_participating": True, "op_id": op,
-             "method": method, "args": fields, "session": secret}
+             "method": method, "args": fields, "session": secret, "deadline_ms": 3600000}
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(60)
+        conn.settimeout(600)
         conn.connect(f"{profile}/oper.sock")
         conn.sendall(json.dumps(frame).encode() + b"\\n")
         with conn.makefile("rb") as stream:
@@ -217,11 +217,11 @@ def frame(who, secret, method, fields):
     global n
     n += 1
     return {"request_id": f"alone-{n}", "surface": "fos", "principal": who, "tool_participating": True,
-            "op_id": f"alone-{n}", "method": method, "args": fields, "session": secret}
+            "op_id": f"alone-{n}", "method": method, "args": fields, "session": secret, "deadline_ms": 3600000}
 
 def ask(sock, *of):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(60)
+        conn.settimeout(600)
         conn.connect(f"{profile}/{sock}")
         conn.sendall(json.dumps(frame(*of)).encode() + b"\\n")
         with conn.makefile("rb") as stream:
@@ -339,7 +339,8 @@ class Plane:
 
     def frame(self, who, op, method, fields, channel="agent"):
         return {"request_id": op, "surface": "fos", "principal": who, "tool_participating": True,
-                "op_id": op, "method": method, "args": as_sent(method, fields), "session": self.secret(who, channel)}
+                "op_id": op, "method": method, "args": as_sent(method, fields), "session": self.secret(who, channel),
+                "deadline_ms": AN_HOUR}
 
     def secret(self, who, channel="agent"):
         return self.secrets.setdefault((channel, who), "fos-session-" + os.urandom(32).hex())
@@ -347,7 +348,7 @@ class Plane:
     def faults(self, text, op):
         return form_faults(text, op)
 
-    def send(self, frame, sock="nerve.sock", timeout=60):
+    def send(self, frame, sock="nerve.sock", timeout=600):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(timeout)
             conn.connect(str(self.profile / sock))
@@ -1009,10 +1010,25 @@ def crashed_profile(binary, root, seed, steps):
 
 
 KILLED_WORKERS = 12
+MOST_KILLED_ENDS = 25
+
+
+def run_until(server, came, going):
+    """Let the server run in short steps, and leave it stopped once `came()` is true or `going()` is not. It is only
+    looked at while it stands still. Otherwise a fast computer is past a moment before anybody has seen it."""
+    step = 0.00005
+    while True:
+        server.send_signal(signal.SIGSTOP)
+        if came() or not going():
+            return
+        server.send_signal(signal.SIGCONT)
+        time.sleep(step)
+        step *= 1.01  # On a busy computer the server may not get to run in so short a time.
 
 
 def services_of_killed_servers(binary, root, seed, steps):
-    """A service ends with its server, however that ends, and a crash names its true cause (fos-zckc7.14)."""
+    """A service ends with its server, however that ends, and a crash names its true cause (fos-zckc7.14). The log
+    knows who ended a service, also when the server dies before the receipt (fos-zckc7.20)."""
     rng = random.Random(f"{seed}-services")
     (root / "xw").mkdir()
     plane = Plane(binary, root / "xp", root / "xw")
@@ -1098,6 +1114,52 @@ def services_of_killed_servers(binary, root, seed, steps):
         check("both causes are defined", not places, sorted(set(places)))
         plane.kill()
 
+        # The log says who ends a service before it ends, so a kill in between leaves an operation that began and has
+        # no end (fos-zckc7.20). The first server is stopped before it can read the request. The others are killed as
+        # soon as the log has the intent, until one of them died before the receipt.
+        log, fates = plane.profile / "witness.log", Counter()
+        while not fates["UnresolvedAfterDurableIntent"] and fates.total() < MOST_KILLED_ENDS:
+            n = fates.total()
+            if not check(f"serves to end one {n}", plane.serve().get("ok")):
+                return
+            web, _ = start("web")
+            method, size, answer = ("service.stop", "service.fault")[n % 2], log.stat().st_size, []
+
+            def end():
+                try:
+                    answer.append(json.loads(plane.raw("op", f"end-{n}", method, name="web")))
+                except (OSError, ValueError):
+                    pass  # Killed. The log has to say what is known.
+
+            def began():
+                with log.open("rb") as records:
+                    records.seek(size)
+                    return b'"OpIntent"' in records.read()
+
+            if n == 0:
+                plane.servers[-1].send_signal(signal.SIGSTOP)
+            client = threading.Thread(target=end)
+            client.start()
+            if n:
+                run_until(plane.servers[-1], began, client.is_alive)
+            plane.kill()
+            client.join(60)
+            check(f"it ends with the server or before {n}", ended([web]))
+            if not check(f"serves after the end {n}", plane.serve().get("ok")):
+                return
+            own = [r for r in plane.chain()[0] if r["op_id"] == f"end-{n}" and r["kind"] in ("OpIntent", "OpCommit")]
+            wanted = {0: "NotFound", 1: "UnresolvedAfterDurableIntent", 2: "Committed"}[len(own)]
+            fate = ask("op.reconcile", op_id=f"end-{n}").get("status")
+            check(f"the log knows what began {n}", fate == wanted and (n or not own) and all(
+                (r["principal"], r["payload"].get("method")) == ("op", method) for r in own), (fate, own))
+            check(f"no success without a receipt {n}", fate == "Committed" or not any(a.get("ok") for a in answer), answer)
+            if fate == "UnresolvedAfterDurableIntent":
+                again = plane.request("op", f"end-{n}", method, name="web")
+                check(f"it is not done again {n}", code(again) == "UNRESOLVED_OP_REQUIRES_RECONCILE", again)
+            fates[fate] += 1
+            plane.kill()
+        check("a kill between the intent and the receipt", fates["UnresolvedAfterDurableIntent"], fates)
+
         check("serves for a few requests", plane.serve("--max-requests", "3").get("ok"))
         last = [start(name)[0] for name in ("web", "db")]
         ask("service.list")
@@ -1146,6 +1208,18 @@ def requests_that_wait(binary, root, seed, steps):
     def leases():
         return plane.request("ann", f"leases-{os.urandom(4).hex()}", "workspace.lease.list")["data"]
 
+    def too_late(what, op, method, deadline_ms, **fields):
+        """A request that cannot be done in its time says so, and has done nothing."""
+        def seen():
+            return len(plane.chain()[0]), sorted(path.name for path in (plane.profile / "forks").glob("*"))
+
+        before = seen()
+        reply = json.loads(plane.send(frame("ann", op, method, deadline_ms, **fields)))
+        error = reply.get("error") or {}
+        check(f"the time of {what} is over", (error.get("code"), error.get("class"), error.get("wrote"), error.get("retryable"))
+              == ("DEADLINE_EXCEEDED", "deadline", "none", True), reply)
+        check(f"{what} has done nothing", seen() == before, (before, seen()))
+
     def meanwhile(op, method, **fields):
         """Its reply, how long it took, and how long each list of the leases took that was asked for until then."""
         reads, began = [], time.monotonic()
@@ -1190,18 +1264,8 @@ def requests_that_wait(binary, root, seed, steps):
         check("the one that waited is answered", pong.get("ok"), pong)
 
         halt(worker)
-        before = len(plane.chain()[0])
-        late = [json.loads(plane.send(frame("ann", "late", "service.ping", 1000, name="web"))),
-                json.loads(plane.send(frame("ann", "early", "workspace.fork", 1, branch="early")))]
+        too_late("a ping", "late", "service.ping", 1000, name="web")
         go_on(worker)
-        for reply in late:
-            error = reply.get("error") or {}
-            check("its time is over", (error.get("code"), error.get("class"), error.get("wrote"), error.get("retryable"))
-                  == ("DEADLINE_EXCEEDED", "deadline", "none", True), reply)
-        left = [path.name for path in (plane.profile / "forks").glob("*")]
-        check("it has done nothing", len(plane.chain()[0]) == before and not left, (before, len(plane.chain()[0]), left))
-        again = plane.request("ann", "early", "workspace.fork", branch="early")
-        check("the same request can be sent again", again.get("ok"), again)
         with ThreadPoolExecutor(2) as pool:
             both = list(pool.map(lambda who: code(plane.request(who, f"{who}-both", "workspace.fork", branch="both")), ("ann", "bob")))
         check("one of two forks wins", sorted(both) == ["BRANCH_ALREADY_EXISTS", "ok"], both)
@@ -1217,6 +1281,10 @@ def requests_that_wait(binary, root, seed, steps):
             if not check(f"a fork of {files} files", big.get("ok"), big):
                 return
         check("nobody waits for half as long as a fork takes", max(reads) < took / 2, {"files": files, "reads": len(reads)})
+        # So many files are not even listed in a millisecond, on any computer.
+        too_late("a fork", "early", "workspace.fork", 1, branch="early")
+        again = plane.request("ann", "early", "workspace.fork", branch="early")
+        check("the same request can be sent again", again.get("ok"), again)
 
         # These read every file. The new ones are holes, so they are as big as it takes and need no space.
         plane.request("ann", "a", "workspace.lease.acquire", path="src/a")
@@ -1563,10 +1631,10 @@ def certificates_across_kills(binary, root, seed, steps):
         came = (began, lambda: content(name) == f"{n}", lambda: bool(answer))[n % 3]
         client = threading.Thread(target=send)
         client.start()
-        deadline = time.monotonic() + 30
-        while n and not came() and client.is_alive() and time.monotonic() < deadline:
-            pass
-        if n % 3 == 0:
+        if n:
+            run_until(plane.servers[-1], came, client.is_alive)
+        if n and n % 3 == 0:
+            plane.servers[-1].send_signal(signal.SIGCONT)
             time.sleep(rng.choice((0, 0, 0.001, 0.005)))
         plane.kill()
         client.join(60)
@@ -2420,14 +2488,14 @@ def approvals_across_kills(binary, root, seed, steps):
     def promote(name):
         return ask("ann", "workspace.promote", branch=name, approval_op_id=name)
 
-    def kill_after_spend(name):
+    def kill_after_spend(size, over):
         """Wait for the record of the spend, not for the effect that follows it."""
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if any(b'"approval.spend"' in line and f'"{name}"'.encode() in line
-                   for line in log.read_bytes().splitlines()):
-                break
-            time.sleep(0.001)
+        def spent():
+            with log.open("rb") as records:
+                records.seek(size)
+                return b'"approval.spend"' in records.read()
+
+        run_until(plane.servers[-1], spent, lambda: not over.is_set())
         plane.servers[-1].kill()
 
     try:
@@ -2436,7 +2504,9 @@ def approvals_across_kills(binary, root, seed, steps):
             return
         whole = 0
         fork("spare")
-        for n in range(APPROVALS):
+        for n in range(3 * APPROVALS):
+            if n >= APPROVALS and seen.get("UNKNOWN"):
+                break
             name = f"b{n}"
             fork(name)
             terms = challenge(name)
@@ -2471,9 +2541,9 @@ def approvals_across_kills(binary, root, seed, steps):
             restart(f"{name} approved")
             check(f"{name}: still approved", status(name) == "ready")
 
-            start, killer = time.monotonic(), None
+            start, killer, over = time.monotonic(), None, threading.Event()
             if n % 2:
-                killer = threading.Thread(target=kill_after_spend, args=(name,))
+                killer = threading.Thread(target=kill_after_spend, args=(log.stat().st_size, over))
             elif n:
                 killer = threading.Timer(rng.uniform(0, 1.2 * whole), plane.servers[-1].kill)
             if killer:
@@ -2482,6 +2552,8 @@ def approvals_across_kills(binary, root, seed, steps):
                 answer = code(promote(name))
             except (OSError, ValueError):
                 answer = None  # Killed. The status has to say what is known.
+            finally:
+                over.set()
             whole = whole or time.monotonic() - start
             if killer:
                 killer.join()
@@ -2528,7 +2600,7 @@ def approvals_across_kills(binary, root, seed, steps):
         log.write_bytes(granted)
         restart("whole log")
         check("counts for nothing later", status("b0") == "COMMITTED")
-        steps.append(("counts", True, {"approvals": APPROVALS, "after_the_kill": seen, "requests": asked,
+        steps.append(("counts", True, {"approvals": sum(seen.values()), "after_the_kill": seen, "requests": asked,
                                        "other_effects_refused": refused}))
     finally:
         plane.close()

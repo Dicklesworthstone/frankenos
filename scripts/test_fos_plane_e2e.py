@@ -850,6 +850,25 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
         if (now.st_ino, now.st_ctime_ns) != (view.st_ino, view.st_ctime_ns):
             raise ValueError("a refused query touched the saved view")
 
+        # Everyone can read a credential reference, and it works for one session only (fos-zckc7.19). It has one use
+        # here, so ann could not sign if the refusal had counted.
+        server.introduce("bob")
+        bob = gateway("bob", server.secret("bob"))
+        for op, method, fields in (("v1", "secret.unlock", {"passphrase": hst02.PASSPHRASE}),
+                                   ("v2", "secret.add", {"secret_id": "s", "value": f"value-{uuid.uuid4().hex}"}),
+                                   ("v3", "secret.issue-ref", {"ref_id": "r", "client_id": "ann", "secret_id": "s",
+                                    "allowed_destination": "https://api.example", "remaining_uses": 1})):
+            reply = server.request("op", op, method, **fields)
+            if not reply["ok"]:
+                raise ValueError(f"no reference to sign with: {method} {reply['error']['code']}")
+        sign = {"name": "fos_secret_sign", "arguments": {"ref_id": "r", "destination": "https://api.example",
+                                                         "payload_digest": "blake3:" + "0" * 64}}
+        refused("mcp, the reference of ann", bob.tool("v4", "fos_catalogue_invoke", sign), "UNKNOWN_CREDENTIAL_REF")
+        signed = ann.tool("v5", "fos_catalogue_invoke", sign)
+        if not signed["ok"]:
+            raise ValueError(f"ann cannot use her reference: {signed['error']['code']}")
+        refused("mcp, a used reference", ann.tool("v6", "fos_catalogue_invoke", sign), "CREDENTIAL_REF_EXHAUSTED")
+
         # A name that nobody defined, in the three forms. None leaves a record.
         kept = len(server.chain()[0])
         refused("socket", server.request("ann", "u1", "workspace.nobody"), "UNKNOWN_METHOD")
@@ -937,20 +956,21 @@ def typed_at_terminal(steps: list[tuple[str, str]], *command: str) -> dict[str, 
 
 
 def commands_with_secrets(fos: Path | None, nervec: Path | None, sock: Path) -> list[tuple[list[str], list[str]]]:
-    """Every command that takes a secret, and the same with a word in place of the secret (`{}`)."""
+    """Every command that takes a secret, and the same with a word in place of the secret (`{}`). They wait long enough
+    for a busy computer to list its processes."""
     commands = []
     if fos:
         for given, word in (("secret unlock", " {}"), ("secret add held", " {}"), ("crash seal-core held", " {}"),
                             ("secret rotate held --expected-version 1", " {}"), ("crash unlock-vault", " {}"),
                             ("crash open-harvest held --key", " {}"), ("service check-auth held", " {}")):
             shell = [str(fos), "--nerve-sock", str(sock), "-c"]
-            commands.append(([*shell, f"fos {given}"], [*shell, f"fos {given}{word}"]))
+            commands.append(([*shell, f"fos {given} --deadline 1h"], [*shell, f"fos {given}{word} --deadline 1h"]))
     for method in hst02.definitions().values() if nervec else ():
         for secret in hst02.secrets_of(method):
             file = "workspace" if method["interface"].startswith("fos.workspace@") else "plane"
             words = [str(nervec), "fos", "--nerve", str(ROOT / f"nerve/{file}.nerve"),
                      *(name.lower().replace("_", "-") for name in method["command"]), "--principal", "operator",
-                     "--plane-socket", str(sock), "--format", "json"]
+                     "--plane-socket", str(sock), "--format", "json", "--deadline", "1h"]
             for name, (kind, default) in method["params"].items():
                 if name != secret and not default and not kind.startswith("Option<") and kind != "DirHandle":
                     words += ["--" + name.replace("_", "-"), "1" if kind == "u64" else "held"]

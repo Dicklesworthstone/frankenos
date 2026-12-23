@@ -31,6 +31,8 @@ pub fn approved(
         ("effect_args", effect_args),
         ("compensation_summary", JsonValue::str_val("undo it")),
         ("presence_nonce", JsonValue::str_val(&name)),
+        // The usual minute is too short for a person on a busy computer.
+        ("ttl_ms", JsonValue::str_val("3600000")),
     ]);
     let asked = send(&name, "approval.challenge", ask);
     assert_eq!(asked.get("ok"), Some(&JsonValue::Bool(true)), "{asked:?}");
