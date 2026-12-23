@@ -3,7 +3,7 @@
 //! two-barrier Sync append cost measurement tests.
 #![forbid(unsafe_code)]
 
-use hosted_plane::json::JsonValue;
+use hosted_plane::json::{JsonValue, parse_json};
 use hosted_plane::witness::{
     HOSTED_COMMIT_SLOT_BYTES, HOSTED_COMMIT_SLOT_MAX_BYTES, HostedWitness, PlaneError, ProfileJail,
     WitnessKind, bench_hosted_witness_sync, compute_hosted_mmr_frontier, parse_blake3_hex,
@@ -17,9 +17,12 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 fn fresh_profile_dir(tag: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("fos-sta01-hosted-{tag}-{pid}-{seq}"));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp profile dir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("fos-sta01-hosted-{tag}-{pid}-{seq}-{now}"));
+    fs::create_dir(&dir).expect("create fresh profile dir");
     dir
 }
 
@@ -111,6 +114,185 @@ fn fos_gmu0o_5_hosted_mmr_two_barrier_commit_and_reopen_parity() {
     // Opening with wrong stream_id fails closed.
     let wrong_stream = HostedWitness::open_with_mmr(&jail, "witness.jsonl", 8);
     assert!(matches!(wrong_stream, Err(PlaneError::ChainTampered(_))));
+}
+
+#[test]
+fn fos_im684_hosted_sync_survives_successive_torn_slot_repairs() {
+    // Tear both possible physical destinations. Exercise the repaired writer
+    // directly, then exercise a writer that inferred the slot from disk again.
+    for (first, reopen) in [(1_u64, false), (2, false), (1, true), (2, true)] {
+        let dir = fresh_profile_dir("successive-tears");
+        let jail = ProfileJail::open(&dir).unwrap();
+        let open = || HostedWitness::open_with_mmr(&jail, "sync.jsonl", 23);
+        let mut writer = open().unwrap();
+        let mut receipts = Vec::new();
+        let entry = |i: u64| {
+            (
+                format!("sync-{i}"),
+                String::from("svc:warden"),
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![("seq", JsonValue::Int(i as i64))]),
+            )
+        };
+        for i in 1..=first {
+            let (batch, _) = writer.append_batch_sync_with_mmr(&[entry(i)]).unwrap();
+            receipts.push(parse_blake3_hex(&batch[0].record_hash).unwrap());
+        }
+        let check = |log: &HostedWitness, accepted: &[[u8; 32]], generation| {
+            assert_eq!(log.commit_slot_gen(), generation);
+            assert_eq!(log.head_seq(), accepted.len() as u64);
+            assert_eq!(log.records().len(), accepted.len());
+            for (i, (record, hash)) in log.records().iter().zip(accepted).enumerate() {
+                assert_eq!(record.seq, i as u64 + 1);
+                assert_eq!(parse_blake3_hex(&record.record_hash).unwrap(), *hash);
+            }
+            let expected = compute_hosted_mmr_frontier(23, accepted).unwrap();
+            assert_eq!(log.mmr_root(), Some(expected.mmr_root));
+        };
+        let first_slot = writer.commit_slot_path(first as usize % 2);
+        let second_slot = writer.commit_slot_path(1 - first as usize % 2);
+        fs::write(&first_slot, b"torn first publication").unwrap();
+        let mut repaired = open().expect("first repair");
+        check(&repaired, &receipts, first + 1);
+        assert_eq!(repaired.recovery_events().len(), 1);
+        assert_eq!(repaired.recovery_events()[0].kind, "torn_slot_repaired");
+        let held = fs::read(&first_slot).unwrap();
+        if reopen {
+            repaired = open().expect("reopen the repaired stream");
+            check(&repaired, &receipts, first + 1);
+            assert!(repaired.recovery_events().is_empty());
+        }
+        // The second group spans two records, so batch size and generation
+        // cannot stand in for the physical slot number.
+        let (batch, slot) = repaired
+            .append_batch_sync_with_mmr(&[entry(first + 1), entry(first + 2)])
+            .unwrap();
+        assert_eq!(slot.slot_gen, first + 2);
+        assert_eq!(batch.len(), 2);
+        for rec in batch {
+            receipts.push(parse_blake3_hex(&rec.record_hash).unwrap());
+        }
+        assert_eq!(
+            fs::read(&first_slot).unwrap(),
+            held,
+            "overwrote repaired slot"
+        );
+        fs::write(&second_slot, b"torn second publication").unwrap();
+        let recovered = open().expect("second repair");
+        check(&recovered, &receipts, first + 3);
+        assert_eq!(recovered.recovery_events().len(), 1);
+        assert_eq!(recovered.recovery_events()[0].kind, "torn_slot_repaired");
+        let mut again = open().expect("stable after second repair");
+        check(&again, &receipts, first + 3);
+        assert!(again.recovery_events().is_empty());
+
+        // A valid shorter log and matching frontier cannot replace a lost
+        // acknowledged group when its slot is unreadable.
+        let prefix = fs::read(again.log_path()).unwrap();
+        let frontier = fs::read(again.frontier_path()).unwrap();
+        let (lost, _) = again
+            .append_batch_sync_with_mmr(&[entry(first + 3)])
+            .unwrap();
+        assert_eq!(lost[0].seq, receipts.len() as u64 + 1);
+        fs::write(again.log_path(), prefix).unwrap();
+        fs::write(again.frontier_path(), frontier).unwrap();
+        fs::write(&first_slot, b"lost newest group").unwrap();
+        assert!(matches!(
+            open(),
+            Err(PlaneError::ChainTampered(reason))
+                if reason.contains("without eligible successor group")
+        ));
+    }
+}
+
+#[test]
+fn fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot() {
+    let dir = fresh_profile_dir("pending-group");
+    let jail = ProfileJail::open(&dir).unwrap();
+    let open = || HostedWitness::open_with_mmr(&jail, "batch.jsonl", 29);
+    let mut log = open().unwrap();
+    let entry = |i: i64| {
+        (
+            format!("batch-{i}"),
+            String::from("svc:warden"),
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![("i", JsonValue::Int(i))]),
+        )
+    };
+    let slot0 = log.commit_slot_path(0);
+    let slot1 = log.commit_slot_path(1);
+    let frontier = log.frontier_path();
+    let path = log.log_path().to_owned();
+    log.append_batch_sync_with_mmr(&[entry(1)]).unwrap();
+    let genesis = fs::read(&slot0).unwrap();
+    let first = fs::read(&slot1).unwrap();
+    log.append_batch_sync_with_mmr(&[entry(2), entry(3)])
+        .unwrap();
+    let second = fs::read(&slot0).unwrap();
+    let root = log.mmr_root();
+
+    // Barrier one reached disk. The write of the second commitment did not.
+    fs::write(&slot0, &genesis).unwrap();
+    let recovered = open().expect("complete the missing publication");
+    assert_eq!(recovered.commit_slot_gen(), 2);
+    assert_eq!(recovered.head_seq(), 3);
+    assert_eq!(recovered.mmr_root(), root);
+    assert_eq!(recovered.recovery_events().len(), 1);
+    assert_eq!(recovered.recovery_events()[0].kind, "commit_rolled_forward");
+    assert_eq!(fs::read(&slot0).unwrap(), second);
+    assert_eq!(fs::read(&slot1).unwrap(), first);
+    let mut clean = open().unwrap();
+    assert!(clean.recovery_events().is_empty());
+    assert_eq!(clean.commit_slot_gen(), 2);
+
+    let snapshot = || {
+        [&path, &frontier, &slot0, &slot1, &log.recovery_log_path()]
+            .map(|file| fs::read(file).unwrap())
+    };
+    let refuse = || {
+        let before = snapshot();
+        assert!(matches!(open(), Err(PlaneError::ChainTampered(_))));
+        assert_eq!(snapshot(), before, "rejected history was modified");
+    };
+    // Two identical nonempty slots do not form a lineage.
+    fs::write(&slot1, &second).unwrap();
+    refuse();
+    fs::write(&slot1, &first).unwrap();
+
+    // A legacy frontier verifies the covered prefix. It cannot vouch for
+    // unpublished records. The next real publication upgrades the envelope.
+    let envelope = parse_json(&fs::read_to_string(&frontier).unwrap()).unwrap();
+    let old = envelope.get("frontier").unwrap().to_canonical_string();
+    fs::write(&frontier, format!("{old}\n")).unwrap();
+    assert_eq!(open().unwrap().mmr_root(), root);
+    fs::write(&slot0, &genesis).unwrap();
+    refuse();
+    fs::write(&slot0, &second).unwrap();
+    clean = open().unwrap();
+    clean.append_batch_sync_with_mmr(&[entry(4)]).unwrap();
+    let upgraded = parse_json(&fs::read_to_string(&frontier).unwrap()).unwrap();
+    assert_eq!(upgraded.get("schema").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(open().unwrap().records(), clean.records());
+
+    let third = fs::read(&slot1).unwrap();
+    let all = fs::read(&path).unwrap();
+    // A newline-terminated corrupt record is not a cut last line.
+    fs::write(&path, [all.as_slice(), b"{}\n"].concat()).unwrap();
+    refuse();
+    fs::write(&path, &all).unwrap();
+
+    // Both suffixes have valid chains, proofs and counts. The latest end
+    // marker belongs to slot two, not slot one. Neither intact nor damaged
+    // peers can convert two batches into one.
+    fs::write(&slot1, &first).unwrap();
+    fs::write(&slot0, &genesis).unwrap();
+    refuse();
+    fs::write(&slot0, b"torn").unwrap();
+    refuse();
+    fs::write(&path, [all.as_slice(), b"{\"seq\":5"].concat()).unwrap();
+    refuse();
+    fs::write(&slot1, &third).unwrap();
+    refuse();
 }
 
 #[test]
