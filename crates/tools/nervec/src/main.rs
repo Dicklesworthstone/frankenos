@@ -21,6 +21,7 @@ use nervec::hosted::{
 use nervec::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use nervec::parser::parse_and_validate;
 use nervec::plane_session::PlaneSession;
+use nervec::secret_input;
 use nervec::validator::validate_binding_trace_json;
 use std::collections::BTreeMap;
 use std::env;
@@ -764,13 +765,12 @@ fn cmd_hosted_sample(args: &[String]) -> ExitCode {
                     };
                     cfg.epoch = Some(ep);
                 }
-                "--session-secret" => {
+                "--session-secret-file" => {
                     i += 1;
-                    let Some(sec) = args.get(i) else {
-                        eprintln!("--session-secret requires a value");
-                        return ExitCode::from(2);
+                    cfg.session_secret = match secret_of("--session-secret-file", args.get(i)) {
+                        Ok(secret) => Some(secret),
+                        Err(refused) => return refused,
                     };
-                    cfg.session_secret = Some(sec.clone());
                 }
                 "--clock-ms" => {
                     i += 1;
@@ -1459,6 +1459,16 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
     }
 }
 
+/// The secret in the file that an option names, or the exit code of the refusal.
+fn secret_of(option: &str, path: Option<&String>) -> Result<String, ExitCode> {
+    let nowhere = || Err(std::io::Error::other("no file is named"));
+    let read = path.map_or_else(nowhere, |path| secret_input::from_file(path));
+    read.map_err(|why| {
+        eprintln!("no secret in the file of {option}: {why}");
+        ExitCode::from(2)
+    })
+}
+
 fn cmd_approve_challenge(args: &[String]) -> ExitCode {
     let mut sock_path: Option<PathBuf> = None;
     let mut challenge_id: Option<String> = None;
@@ -1504,13 +1514,17 @@ fn cmd_approve_challenge(args: &[String]) -> ExitCode {
                 i += 1;
                 epoch = args.get(i).and_then(|s| parse_canonical_u64_str(s).ok());
             }
-            "--session-mac" => {
+            option @ ("--session-mac-file" | "--session-secret-file") => {
                 i += 1;
-                session_mac = args.get(i).cloned();
-            }
-            "--session-secret" => {
-                i += 1;
-                session_secret = args.get(i).cloned();
+                let secret = match secret_of(option, args.get(i)) {
+                    Ok(secret) => Some(secret),
+                    Err(refused) => return refused,
+                };
+                if option == "--session-mac-file" {
+                    session_mac = secret;
+                } else {
+                    session_secret = secret;
+                }
             }
             _ => {
                 eprintln!("unknown approve-challenge option");

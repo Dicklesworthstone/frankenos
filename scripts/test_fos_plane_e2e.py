@@ -1067,6 +1067,8 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
         nobody = commands_with_secrets(fos, nervec, place / "nobody.sock")
         nobody += [(local, [*local[:-1], local[-1] + " {}"])] if fos else []
         refused = [([word.replace("{}", canary) for word in as_word], "") for _, as_word in nobody]
+        # This one takes no secret at all, whoever asks.
+        refused += [([*nobody[0][0][:-1], f"fos identity password-login root {canary}"], "")] if fos else []
         refused += [(command, given) for command, _ in nobody
                     for given in ("", "\n", f"{canary}\nmore", f"{canary}\x1b[A", f"{canary}\n\n", canary * 2000)]
         with ThreadPoolExecutor(8) as pool:
@@ -1105,7 +1107,7 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
             for stop in "\x03\x04\x1c":
                 at_terminal(130, [(shown, canary + stop)], *shell, "-c", "fos secret add held")
             at_terminal(2, [(shown, "\r")], *shell, "-c", "fos secret add held")
-            for sent in (signal.SIGTERM, signal.SIGKILL):
+            for sent in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
                 at_terminal(-sent, [(shown, int(sent))], *shell, "-c", "fos secret add held")
             # The commands of a script are no secrets, and a command must not take the next one for its own.
             script = run([*shell], f"fos secret add held\necho {canary}-next\n")
@@ -3188,7 +3190,7 @@ def main() -> int:
             r_ch = run_fos(
                 fos_bin,
                 nerve_sock,
-                "fos approval challenge op-e2e-1 service.fault '{\"name\":\"example\"}' rollback-restart nonce-e2e-1 --actor operator --json",
+                "fos approval challenge op-e2e-1 service.fault '{\"name\":\"example\"}' rollback-restart nonce-e2e-1 --actor operator --ttl 3600000 --json",
             )
             if r_ch.returncode != 0:
                 errors.append(f"approval challenge failed: {r_ch.stderr!r}")
@@ -3203,7 +3205,7 @@ def main() -> int:
                 r_self = subprocess.run([str(fos_bin), "--nerve-sock", str(nerve_sock), "-c", vote], capture_output=True, text=True,
                                         timeout=20, stdin=subprocess.DEVNULL, start_new_session=True)
                 # An agent that asks and then answers its own question at its own terminal.
-                asks = "fos approval challenge op-e2e-2 service.fault '{\"name\":\"example\"}' undo nonce-e2e-2 --actor carol --json"
+                asks = "fos approval challenge op-e2e-2 service.fault '{\"name\":\"example\"}' undo nonce-e2e-2 --actor carol --ttl 3600000 --json"
                 own = fos_at("approve", asks, "fos approval vote op-e2e-2 --reviewer op-carol")
                 unsure = fos_at("maybe", vote)
                 early = run_fos(fos_bin, nerve_sock, "fos approval status op-e2e-1")
@@ -3212,7 +3214,7 @@ def main() -> int:
                     "request_id": "hostile", "surface": "fos", "principal": "alice", "tool_participating": True,
                     "op_id": "op-hostile", "method": "approval.challenge",
                     "args": {"operation_id": "op-e2e-3", "effect_method": "service.fault", "effect_args": '{"name":"example"}',
-                             "compensation_summary": "undo\x1b[2K\u202e", "presence_nonce": "nonce-e2e-3"},
+                             "compensation_summary": "undo\x1b[2K\u202e", "presence_nonce": "nonce-e2e-3", "ttl_ms": hst02.AN_HOUR},
                 })
                 denied = fos_at("deny", "fos approval vote op-e2e-3 --reviewer op-bob")
                 r_okv = fos_at("approve", vote)

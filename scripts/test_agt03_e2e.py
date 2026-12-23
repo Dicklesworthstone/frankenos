@@ -1276,7 +1276,7 @@ def main() -> int:
                 rc_acq, out_acq, _, _, _ = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                     "lease", "acquire", "src/agt03", "--reason", s28_canary, "--idempotency-key", s28_k_acq,
-                    "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_mac,
+                    "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
                 s28_counts["cli"] += 1
                 p_acq = json.loads(out_acq)
@@ -1290,7 +1290,7 @@ def main() -> int:
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                     "lease", "revoke", lid, "--expected-token", tok, "--reason", "cli-race",
                     "--idempotency-key", s28_k_rev1, "--request-approval",
-                    "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_mac,
+                    "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
                 s28_counts["cli"] += 1
                 p_ch = json.loads(out_ch)
@@ -1306,7 +1306,7 @@ def main() -> int:
                 p_app = subprocess.run([
                     str(bin_path), "approve-challenge", "--socket", sock1, "--challenge-id", cid28,
                     "--decision", "approve", "--approver", "warden/Reviewer",
-                    "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_rev_mac,
+                    "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_rev_mac),
                 ], capture_output=True, text=True, timeout=20, check=False)
                 if p_app.returncode != 0:
                     raise ValueError("approve-challenge failed")
@@ -1320,8 +1320,8 @@ def main() -> int:
                     c, o, _, _, _ = run_bin(bin_path, [
                         "fos", "--nerve", str(LEASE_NERVE), "--socket", sock1, "--format", "json",
                         "lease", "revoke", lid, "--expected-token", tok, "--reason", "cli-race",
-                        "--idempotency-key", s28_k_rev1, "--approval-id", cid28, "--approval-token", s28_atok,
-                        "--drop-reply-on-commit", "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_mac,
+                        "--idempotency-key", s28_k_rev1, "--approval-id", cid28, "--approval-token-file", agt02_mod.secret_file(scratch, s28_atok),
+                        "--drop-reply-on-commit", "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                     ], canary=canary)
                     return s28_k_rev1, c, o
 
@@ -1357,7 +1357,7 @@ def main() -> int:
                 rc_cli_st, out_cli_st, _, _, _ = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--socket", sock2, "--format", "json",
                     "lease", "status", "--operation", "revoke", "--idempotency-key", win_k28,
-                    "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_mac,
+                    "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
                 s28_counts["cli"] += 1
                 v_st, _, _, _, _ = run_bin(bin_path, ["fos-verify-stream", "--format", "json", "--exit", "0", "--expected-embedding", "Hosted", "--expect-replayed"], stdin_bytes=out_cli_st.encode())
@@ -1378,7 +1378,7 @@ def main() -> int:
                 rc_nr, out_nr, _, _, _ = run_bin(bin_path, [
                     "fos", "--nerve", str(LEASE_NERVE), "--narrow-clearance", "--socket", sock2, "--format", "json",
                     "lease", "status", "--operation", "acquire", "--idempotency-key", s28_k_acq,
-                    "--session", "ses-agt03", "--epoch", "1", "--session-mac", s28_mac,
+                    "--session", "ses-agt03", "--epoch", "1", "--session-mac-file", agt02_mod.secret_file(scratch, s28_mac),
                 ], canary=canary)
                 s28_counts["cli"] += 1
                 env_nr = json.loads(out_nr)

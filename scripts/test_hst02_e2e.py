@@ -97,12 +97,33 @@ def run_cmd(cmd, timeout=60):
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip(), elapsed_ms
 
 
+def git_tree(folder):
+    """What `git rev-parse COMMIT:FOLDER` says, also where there is no git. Nothing that a build leaves here counts."""
+    def named(kind, body):
+        return hashlib.sha1(b"%s %d\0" % (kind, len(body)) + body, usedforsecurity=False)
+
+    entries = []
+    for path in folder.iterdir():
+        if path.is_symlink():
+            entries.append((path.name, b"120000", named(b"blob", os.readlink(path).encode()).digest()))
+        elif path.is_dir():
+            if path.name not in ("target", "__pycache__"):
+                entries.append((path.name + "/", b"40000", bytes.fromhex(git_tree(path))))
+        else:
+            mode = b"100755" if path.stat().st_mode & 0o100 else b"100644"
+            entries.append((path.name, mode, named(b"blob", path.read_bytes()).digest()))
+    body = b"".join(b"%s %s\0%s" % (mode, name.rstrip("/").encode(), at)
+                    for name, mode, at in sorted(entries, key=lambda entry: entry[0].encode()))
+    return named(b"tree", body).hexdigest()
+
+
 def code(reply):
     return "ok" if reply.get("ok") else reply["error"]["code"]
 
 
 PASSPHRASE = "passphrase-of-the-tests"
-PLANE_SOURCE = Path(__file__).resolve().parents[1] / "crates/services/hosted-plane/src/bus.rs"
+REPO, PLANE = Path(__file__).resolve().parents[1], "crates/services/hosted-plane"
+PLANE_SOURCE = REPO / PLANE / "src/bus.rs"
 # All that the socket for people serves.
 FOR_PEOPLE = {"approval.status", "approval.vote", "session.end", "session.register"}
 # A process at a terminal of its own, which this test did not start, because the first one ends at once.
@@ -2183,7 +2204,7 @@ def every_method(binary, root, seed, steps, form=Plane):
         setting = {"expected_head": head(), "changes": {"zone.hostname": "q"}}
         effect = {"effect_method": "config.commit", "effect_args": json.dumps(setting), "compensation_summary": "c"}
         challenge = both("admin:net", "approval.challenge", {"effect_method": "none"}, operation_id="o1", **effect,
-                         presence_nonce="n")
+                         presence_nonce="n", ttl_ms=AN_HOUR)
         both("op", "approval.status", {"operation_id": "no name"}, operation_id="o1")
         both("op", "approval.vote", {"presence_nonce": "none"}, operation_id="o1", presence_nonce="n",
              signed_challenge_digest=challenge.get("canonical_digest"), presented_compensation_summary="c")
@@ -2199,7 +2220,7 @@ def every_method(binary, root, seed, steps, form=Plane):
         held = send("bob", "workspace.promote", {"branch": "b3"})
         check("also from her own branch", code(held) == "LEASE_CONFLICT", held)
         summary = send("admin:net", "approval.challenge", {**effect, "operation_id": "o3", "presence_nonce": "n3",
-                                                           "compensation_summary": ORDERS})
+                                                           "compensation_summary": ORDERS, "ttl_ms": AN_HOUR})
         check("a summary is a text", summary["ok"], summary)
         for what, reply in (("caller", json.loads(plane.send(plane.introduction(ORDERS)))),
                             ("operation", plane.request("ann", ORDERS, "atlas.query"))):
@@ -2281,13 +2302,13 @@ def callers_and_sessions(binary, root, seed, steps):
 
     try:
         plane.command("workspace-init", [], "--budget", "1000")
-        if not check("serve", plane.serve().get("ok")):
+        if not answers("serve", "ok", plane.serve()):
             return
         # An agent asks for an approval and then tries to give it, under each name that it can think of.
         change, effect = request_for(1, "q")
         run = subprocess.run([sys.executable, "-Ic", ALONE, str(plane.profile), json.dumps(effect), CHILD],
                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
-        if not check("the agent ran", run.stdout, run.stderr[-300:]):
+        if not check("the agent ran", run.stdout, run.stderr[-300:], "the answers that it got"):
             return
         told = json.loads(run.stdout)
         replies += told["replies"].values()
@@ -2311,26 +2332,29 @@ def callers_and_sessions(binary, root, seed, steps):
                 replies.append(json.loads(plane.detached(unseen, script)))
                 check(f"nobody was asked, {why}: {method}", code(replies[-1]) == refused
                       and why in replies[-1]["error"]["message"], replies[-1], refused)
-        check("ann goes on", ask("ann", "still-here", "atlas.query").get("ok"))
+        answers("ann goes on", "ok", ask("ann", "still-here", "atlas.query"))
         state = ask("op", "state", "approval.status", operation_id="o1")["data"]
-        check("still not approved", not state["ready_for_execution"] and not state["consumed"], state)
+        check("still not approved", not state["ready_for_execution"] and not state["consumed"], state,
+              {"ready_for_execution": False, "consumed": False})
         reply = ask("bob", "v1", "approval.vote", **vote)
-        check("a person at another terminal approves", reply.get("ok"), reply)
+        answers("a person at another terminal approves", "ok", reply)
         plane.secrets["agent", "admin:net"] = told["secret"]
         reply = ask("admin:net", "commit", "config.commit", **change, approval_op_id="o1")
-        check("then the agent goes on", reply.get("ok"), reply)
+        answers("then the agent goes on", "ok", reply)
         # To stop a service is the same effect whoever does it. Only the approval says whose request it is.
         ask("op", "example", "service.start", name="example")
         effect = {"operation_id": "o3", "effect_method": "service.stop", "effect_args": '{"name": "example"}',
                   "compensation_summary": "undo it", "presence_nonce": "n3", "ttl_ms": AN_HOUR}
         terms = ask("admin:net", "ask3", "approval.challenge", **effect)
-        check("a person lets the service stop", terms.get("ok")
-              and ask("bob", "v3", "approval.vote", **yes_to(3, terms["data"]["canonical_digest"])).get("ok"), terms)
+        if not answers("an approval to stop the service", "ok", terms):
+            return
+        answers("a person lets the service stop", "ok",
+                ask("bob", "v3", "approval.vote", **yes_to(3, terms["data"]["canonical_digest"])))
         reply = ask("eve", "not-hers", "service.stop", name="example", approval_op_id="o3")
         check("nobody else uses the approval", code(reply) == "APPROVAL_EFFECT_MISMATCH"
               and reply["error"]["evidence"].get("asked_by") == "admin:net", reply, "APPROVAL_EFFECT_MISMATCH")
         reply = ask("admin:net", "stop", "service.stop", name="example", approval_op_id="o3")
-        check("who asked for it does", reply.get("ok"), reply)
+        answers("who asked for it does", "ok", reply)
 
         # Nobody gets a name by writing it, whatever the method.
         ask("ann", "first", "atlas.query")
@@ -2348,9 +2372,10 @@ def callers_and_sessions(binary, root, seed, steps):
                          sent(frame, sock, session=plane.secrets[other, "ann"]))):
                     if code(reply) != (wanted if here else "WRONG_CHANNEL"):
                         wrong[f"{method}, {channel}, {case}"] = code(reply)
-        check("each method asks who it is", len(served) > 80 and FOR_PEOPLE <= set(served) and not wrong, (len(served), wrong))
+        check("each method asks who it is", len(served) > 80 and FOR_PEOPLE <= set(served) and not wrong, (len(served), wrong),
+              "more than 80 methods and none that answers otherwise")
         after = len(plane.chain()[0])
-        check("a refused name changes nothing", after == before, (before, after))
+        check("a refused name changes nothing", after == before, after, before)
         reply = sent(plane.frame("ann", "made-up", "atlas.query", {}), session="fos-session-" + "0" * 64)
         answers("a secret that nobody introduced", "SESSION_UNKNOWN", reply)
         reply = sent(plane.introduction("ann"), session="fos-session-" + os.urandom(32).hex())
@@ -2359,7 +2384,7 @@ def callers_and_sessions(binary, root, seed, steps):
         # What the proposer starts is the proposer, also in a process that it did not start.
         _, effect = request_for(2, "r")
         terms = ask("admin:net", "ask2", "approval.challenge", **effect)
-        if not check("another request for approval", terms.get("ok"), terms):
+        if not answers("another request for approval", "ok", terms):
             return
         vote = yes_to(2, terms["data"]["canonical_digest"])
         started = {"spawner": plane.secrets["agent", "admin:net"]}
@@ -2368,20 +2393,21 @@ def callers_and_sessions(binary, root, seed, steps):
         check("no approval by a session that the proposer started", code(reply) == "DEPENDENT_REVIEWER_REFUSED"
               and "controlled by proposer" in reply["error"]["message"], reply, "DEPENDENT_REVIEWER_REFUSED")
         # What ann starts ends with her.
-        check("ann starts another", sent(plane.introduction("kid"), spawner=plane.secrets["agent", "ann"]).get("ok"))
+        answers("ann starts another", "ok", sent(plane.introduction("kid"), spawner=plane.secrets["agent", "ann"]))
         plane.kill()
-        check("starts again", plane.serve().get("ok"))
+        answers("starts again", "ok", plane.serve())
         known = sum(r["kind"] == "SessionRegister" for r in plane.chain()[0])
-        check("sessions outlive the server", ask("kid", "k1", "atlas.query").get("ok")
-              and known == sum(r["kind"] == "SessionRegister" for r in plane.chain()[0]), known)
+        answers("sessions outlive the server", "ok", ask("kid", "k1", "atlas.query"))
+        now = sum(r["kind"] == "SessionRegister" for r in plane.chain()[0])
+        check("nobody was introduced again", now == known, now, known)
         reply = ask("bob", "e0", "session.end", name="ann")
         answers("others do not end her session", "PERMISSION_DENIED", reply)
-        check("ann ends", ask("ann", "e1", "session.end").get("ok"))
+        answers("ann ends", "ok", ask("ann", "e1", "session.end"))
         for who in ("ann", "kid"):
             answers(f"{who}: over", "SESSION_ENDED", ask(who, f"{who}-late", "atlas.query"))
         answers("a used secret stays used", "SESSION_ENDED", sent(plane.introduction("ann")))
         used = [plane.secrets.pop(("agent", "ann"))]
-        check("a new one gets the name", ask("ann", "new", "atlas.query").get("ok"))
+        answers("a new one gets the name", "ok", ask("ann", "new", "atlas.query"))
 
         # A credential reference works for the session that has the name when it is issued. Everyone can read the
         # reference and the number of that session, so neither proves anything (fos-zckc7.19).
@@ -2418,24 +2444,25 @@ def callers_and_sessions(binary, root, seed, steps):
                 ("the next session of that name", "SESSION_BINDING_MISMATCH", signs("ann", "sign-next")),
                 ("the next session names the first", "INVALID_ARGUMENT", signs("ann", "sign-claim", session_binding=number))):
             answers(step, wanted, reply)
-        check("a reference for the next session", reference("again", "ann").get("ok") and signs("ann", "sign-own").get("ok"))
+        answers("a reference for the next session", "ok", reference("again", "ann"))
+        answers("the next session signs with its own", "ok", signs("ann", "sign-own"))
         plane.kill()
-        check("starts once more", plane.serve().get("ok"))
-        check("opens again", ask("op", "open-2", "secret.unlock", passphrase=PASSPHRASE).get("ok"))
+        answers("starts once more", "ok", plane.serve())
+        answers("opens again", "ok", ask("op", "open-2", "secret.unlock", passphrase=PASSPHRASE))
         reply = signs("ann", "sign-late")
         answers("no reference outlives the server", "UNKNOWN_CREDENTIAL_REF", reply)
 
         # Knowing the callers makes the plane no stronger than it was.
         postures = {(r["meta"]["posture"], r["meta"]["kernel_fencing"]) for r in replies}
-        check("the posture is the same", postures == {("COOPERATIVE_GATE", False)}, sorted(postures))
+        check("the posture is the same", postures == {("COOPERATIVE_GATE", False)}, sorted(postures), [("COOPERATIVE_GATE", False)])
         secrets = {*used, told["secret"], *told["others"], *plane.secrets.values()}
         files = [plane.errors, *(path for path in plane.profile.rglob("*") if path.is_file())]
         shown = [str(path) for path in files if any(s.encode() in path.read_bytes() for s in secrets)]
         shown += [code(r) for r in replies if any(s in json.dumps(r) for s in secrets)]
         check("no secret in a file or a reply", len(files) > 3 and len(secrets) > 9 and not shown,
-              (len(files), len(secrets), shown[:5]))
+              (len(files), len(secrets), shown[:5]), "more than 3 files, more than 9 secrets and none of them in a file")
         records, broken = plane.chain()
-        check("one chain", not broken, broken[:1])
+        check("one chain", not broken, broken[:1], [])
         steps.append(("counts", True, {"methods": len(served), "requests": len(replies), "records": len(records)}))
     finally:
         plane.close()
@@ -3051,7 +3078,7 @@ def main():
             summary = {
                 "run": run_id,
                 "target": "hosted-plane/hst02",
-                "source_tree": os.getenv("FOS_SOURCE_TREE", "unbound"),
+                "source_tree": os.getenv("FOS_SOURCE_TREE") or f"{PLANE}:{git_tree(REPO / PLANE)}",
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "seed": args.seed,
                 **counts,

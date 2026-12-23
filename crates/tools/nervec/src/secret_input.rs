@@ -3,16 +3,31 @@
 //! A secret is never a word of a command. Every process of the computer can read those
 //! words, a shell keeps them in its history and an agent in the log of its session.
 
+use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 
 /// No secret is longer.
 pub const MOST_BYTES: usize = 64 * 1024;
 
+const NO_WORD: &str =
+    "a secret cannot be a word of a command, because every process can read those";
+
 /// What to say to somebody who gave a secret as a word. It does not repeat the word.
 pub fn not_a_word(command: &str) -> String {
-    format!(
-        "a secret cannot be a word of a command, because every process can read those. Give it on standard input: {command} < file"
-    )
+    format!("{NO_WORD}. Give it on standard input: {command} < file")
+}
+
+/// The same for an option of a command that may need more than one secret.
+pub fn not_an_option(option: &str) -> String {
+    format!("{NO_WORD}. Give it in a file: {option}-file <file>")
+}
+
+/// The secret in a file that an option names. `/dev/stdin` and `/dev/fd/N` are files, too.
+pub fn from_file(path: &str) -> io::Result<String> {
+    let mut given = Vec::new();
+    let most = MOST_BYTES as u64 + 1;
+    File::open(path)?.take(most).read_to_end(&mut given)?;
+    one_line(given)
 }
 
 /// The secret on the standard input of this process. Nobody is asked at a terminal.

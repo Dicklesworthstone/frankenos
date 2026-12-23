@@ -371,10 +371,10 @@ pub fn option_takes_value(flag: &str) -> bool {
             | "--idempotency-key"
             | "--operation"
             | "--approval-id"
-            | "--approval-token"
+            | "--approval-token-file"
             | "--session"
             | "--epoch"
-            | "--session-mac"
+            | "--session-mac-file"
             | "--socket"
             | "--deadline"
             | "--embedding"
@@ -543,7 +543,7 @@ fn build_command_tree(
             flags.push("--stale-authority".into());
             flags.push("--session".into());
             flags.push("--epoch".into());
-            flags.push("--session-mac".into());
+            flags.push("--session-mac-file".into());
             let extra: &[&str] = match m.name.as_str() {
                 "list" => &[
                     "--limit",
@@ -562,7 +562,7 @@ fn build_command_tree(
                 "revoke" => &[
                     "--request-approval",
                     "--approval-id",
-                    "--approval-token",
+                    "--approval-token-file",
                     "--challenge-ttl",
                     "--key-ttl",
                     "--simulate-lost-reply",
@@ -634,7 +634,7 @@ fn build_command_tree(
                 "--stale-authority".into(),
                 "--session".into(),
                 "--epoch".into(),
-                "--session-mac".into(),
+                "--session-mac-file".into(),
             ],
             method: "status".into(),
             summary: "Look up the original acquire by saved key without dispatch".into(),
@@ -731,7 +731,7 @@ fn build_dynamic_command_tree(
                 "--stale-authority",
                 "--session",
                 "--epoch",
-                "--session-mac",
+                "--session-mac-file",
             ] {
                 if !flags.iter().any(|f| f == extra) {
                     flags.push(extra.to_string());
@@ -1066,12 +1066,8 @@ impl FosRuntime {
     }
 
     pub fn execute(&mut self, args: &[String], foreign_stdin: Option<&str>) -> FosReply {
-        if self.dynamic_iface.is_some() {
-            return self.execute_dynamic(args, foreign_stdin);
-        }
         // Only an actual transport exchange can upgrade this operation's origin.
         self.embedding = "Simulated";
-        let mut requested_embedding = None;
         // Parse standard flags without ever reading a TTY/prompt in robot mode.
         // Even an early usage error must respect a trailing --format json.
         let mut format = args
@@ -1079,6 +1075,17 @@ impl FosRuntime {
             .find(|pair| pair[0] == "--format")
             .and_then(|pair| OutputFormat::parse(&pair[1]).ok())
             .unwrap_or(OutputFormat::Toon);
+        // These two took the secret itself.
+        for word in args {
+            let option = word.split('=').next().unwrap_or_default();
+            if matches!(option, "--session-mac" | "--approval-token") {
+                return self.secret_in_command(&secret_input::not_an_option(option), format, false);
+            }
+        }
+        if self.dynamic_iface.is_some() {
+            return self.execute_dynamic(args, foreign_stdin);
+        }
+        let mut requested_embedding = None;
         let mut meta_full = false;
         let mut dry_run = false;
         let mut uncounted = false;
@@ -1285,9 +1292,12 @@ impl FosRuntime {
                     i += 1;
                     approval_id = args.get(i).cloned();
                 }
-                "--approval-token" => {
+                "--approval-token-file" => {
                     i += 1;
-                    approval_token = args.get(i).cloned();
+                    approval_token = match self.secret_of(a, args.get(i), format, meta_full) {
+                        Ok(secret) => Some(secret),
+                        Err(refused) => return *refused,
+                    };
                 }
                 "--session" => {
                     i += 1;
@@ -1303,9 +1313,12 @@ impl FosRuntime {
                     }
                     epoch_arg = Some(ep);
                 }
-                "--session-mac" => {
+                "--session-mac-file" => {
                     i += 1;
-                    session_mac = args.get(i).cloned();
+                    session_mac = match self.secret_of(a, args.get(i), format, meta_full) {
+                        Ok(secret) => Some(secret),
+                        Err(refused) => return *refused,
+                    };
                 }
                 "--holder" => {
                     i += 1;
@@ -1639,6 +1652,48 @@ impl FosRuntime {
         }
     }
 
+    /// The refusal of a command with a secret among its words. It does not repeat it.
+    fn secret_in_command(&self, how: &str, format: OutputFormat, meta_full: bool) -> FosReply {
+        self.err_reply(
+            2,
+            "SECRET_IN_COMMAND",
+            "usage",
+            how,
+            "cli.flags",
+            "none",
+            false,
+            "Change the secret if others use this computer",
+            format,
+            meta_full,
+        )
+    }
+
+    /// The secret in the file that an option names.
+    fn secret_of(
+        &self,
+        option: &str,
+        path: Option<&String>,
+        format: OutputFormat,
+        meta_full: bool,
+    ) -> Result<String, Box<FosReply>> {
+        let nowhere = || Err(io::Error::other("no file is named"));
+        let read = path.map_or_else(nowhere, |path| secret_input::from_file(path));
+        read.map_err(|why| {
+            Box::new(self.err_reply(
+                2,
+                "INVALID_ARGUMENT",
+                "usage",
+                &format!("no secret in the file of `{option}`: {why}"),
+                "cli.flags",
+                "none",
+                false,
+                "Name a file with the secret as its one line",
+                format,
+                meta_full,
+            ))
+        })
+    }
+
     fn invalid_options(&self, format: OutputFormat, meta_full: bool) -> FosReply {
         self.err_reply(
             2,
@@ -1687,7 +1742,7 @@ impl FosRuntime {
                         | "--idempotency-key"
                         | "--session"
                         | "--epoch"
-                        | "--session-mac"
+                        | "--session-mac-file"
                 ) {
                     i += 2;
                     continue;
@@ -1973,18 +2028,15 @@ impl FosRuntime {
                     };
                     epoch_arg = Some(v);
                 }
-                "--session-mac" => {
+                "--session-mac-file" => {
                     if spec.local_r0_discovery {
                         return self.invalid_options(format, meta_full);
                     }
                     j += 1;
-                    let Some(v) = args
-                        .get(j)
-                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
-                    else {
-                        return self.invalid_options(format, meta_full);
+                    session_mac = match self.secret_of(tok, args.get(j), format, meta_full) {
+                        Ok(secret) => Some(secret),
+                        Err(refused) => return *refused,
                     };
-                    session_mac = Some(v.clone());
                 }
                 other => {
                     let Some((_, m)) = matched_ast else {
@@ -2024,15 +2076,9 @@ impl FosRuntime {
                             global.contains(&word) || spec.flags.iter().any(|f| f == word)
                         };
                         if !joined.is_empty() || next.is_some_and(|word| !option(word)) {
-                            return self.err_reply(
-                                2,
-                                "SECRET_IN_COMMAND",
-                                "usage",
-                                &secret_input::not_a_word(&format!("{} {name}", spec.cli_form())),
-                                "cli.flags",
-                                "none",
-                                false,
-                                "Change the secret if others use this computer",
+                            let command = format!("{} {name}", spec.cli_form());
+                            return self.secret_in_command(
+                                &secret_input::not_a_word(&command),
                                 format,
                                 meta_full,
                             );
@@ -4179,7 +4225,7 @@ impl FosRuntime {
                 "none",
                 false,
                 if code == 91 {
-                    "Approve challenge via warden and retry continuation with --approval-id and --approval-token"
+                    "Approve challenge via warden and retry continuation with --approval-id and --approval-token-file"
                 } else {
                     "fos capabilities"
                 },

@@ -7693,7 +7693,13 @@ impl ShellState {
                         }
                     }
                     "password-login" => {
-                        let user = idargs.first().map(String::as_str).unwrap_or("admin");
+                        let user = match idargs {
+                            [] => "admin",
+                            [user] => user.as_str(),
+                            _ => {
+                                return secret_as_word("fos identity password-login <user>", stderr);
+                            }
+                        };
                         match self.call_hosted_plane(
                             user,
                             "identity.password-login",

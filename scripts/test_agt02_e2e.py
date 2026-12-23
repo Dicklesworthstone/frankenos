@@ -100,6 +100,15 @@ D2_CLASSES: dict[int, str] = {
 }
 
 
+def secret_file(folder: Path, secret: str) -> str:
+    """A file that only this user can read, with a secret for a command. No command line has one (fos-zckc7.21)."""
+    path = folder / f"secret-{hashlib.sha256(secret.encode()).hexdigest()[:16]}"
+    if not path.exists():
+        with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600), encoding="utf-8") as file:
+            file.write(secret + "\n")
+    return str(path)
+
+
 def _sign_session_mac(secret: str, principal: str, session: str, epoch: int) -> str:
     raw = f"fos.session.v1\n{secret}\n{principal}\n{session}\n{epoch}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -381,8 +390,8 @@ def _start_durable_server(
         session,
         "--epoch",
         str(epoch),
-        "--session-secret",
-        secret,
+        "--session-secret-file",
+        secret_file(store_path.parent, secret),
         "--clock-ms",
         str(clock_ms),
     ]
@@ -798,7 +807,7 @@ def run_suite(run: Cases) -> None:
                         "--socket", sock1, "--format", "json",
                         "lease", "revoke", lease_id, "--expected-token", token_str,
                         "--reason", "fence-race", "--idempotency-key", k_rev_ipc,
-                        "--request-approval", "--session", session_a, "--epoch", str(epoch), "--session-mac", mac_a,
+                        "--request-approval", "--session", session_a, "--epoch", str(epoch), "--session-mac-file", secret_file(scratch, mac_a),
                     ],
                     capture_output=True, text=True, timeout=20, check=False,
                 )
@@ -815,7 +824,7 @@ def run_suite(run: Cases) -> None:
                         str(run.binary), "approve-challenge", "--socket", sock1,
                         "--challenge-id", challenge_id, "--decision", "approve",
                         "--approver", "warden/Reviewer", "--session", session_a,
-                        "--epoch", str(epoch), "--session-mac", mac_rev,
+                        "--epoch", str(epoch), "--session-mac-file", secret_file(scratch, mac_rev),
                     ],
                     capture_output=True, text=True, timeout=20, check=False,
                 )
@@ -847,8 +856,8 @@ def run_suite(run: Cases) -> None:
                             "--socket", sock1, "--format", "json",
                             "lease", "revoke", lease_id, "--expected-token", token_str,
                             "--reason", "fence-race", "--idempotency-key", k_rev_cli,
-                            "--approval-id", challenge_id, "--approval-token", approval_token,
-                            "--drop-reply-on-commit", "--session", session_a, "--epoch", str(epoch), "--session-mac", mac_a,
+                            "--approval-id", challenge_id, "--approval-token-file", secret_file(scratch, approval_token),
+                            "--drop-reply-on-commit", "--session", session_a, "--epoch", str(epoch), "--session-mac-file", secret_file(scratch, mac_a),
                         ],
                         capture_output=True, text=True, timeout=20, check=False,
                     )
@@ -909,7 +918,7 @@ def run_suite(run: Cases) -> None:
                         str(run.binary), "fos", "--nerve", str(nerve_dir / "lease.nerve"),
                         "--socket", sock2, "--format", "json",
                         "lease", "status", "--operation", "revoke", "--idempotency-key", winner_key,
-                        "--session", session_a, "--epoch", str(epoch), "--session-mac", mac_a,
+                        "--session", session_a, "--epoch", str(epoch), "--session-mac-file", secret_file(scratch, mac_a),
                     ],
                     capture_output=True, text=True, timeout=20, check=False,
                 )
@@ -960,7 +969,7 @@ def run_suite(run: Cases) -> None:
                         str(run.binary), "fos", "--nerve", str(nerve_dir / "lease.nerve"),
                         "--narrow-clearance", "--socket", sock2, "--format", "json",
                         "lease", "status", "--operation", "acquire", "--idempotency-key", k_acq,
-                        "--session", session_a, "--epoch", str(epoch), "--session-mac", mac_a,
+                        "--session", session_a, "--epoch", str(epoch), "--session-mac-file", secret_file(scratch, mac_a),
                     ],
                     capture_output=True, text=True, timeout=20, check=False,
                 )

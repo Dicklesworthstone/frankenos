@@ -5039,7 +5039,7 @@ fn fos_zckc7_4_every_command_can_name_a_deadline() {
 /// elsewhere is refused, and so is a command with one among its words (`fos-zckc7.21`).
 #[test]
 fn fos_zckc7_21_a_secret_is_no_word_of_a_command() {
-    use nervec::secret_input::{MOST_BYTES, one_line};
+    use nervec::secret_input::{MOST_BYTES, from_file, one_line};
 
     let plane = include_str!("../../../../nerve/plane.nerve");
     let workspace = include_str!("../../../../nerve/workspace.nerve");
@@ -5082,6 +5082,35 @@ fn fos_zckc7_21_a_secret_is_no_word_of_a_command() {
         assert!(said.contains(code), "{words:?}: {said}");
         assert!(!said.contains("CANARY"), "{words:?}: {said}");
     }
+    // These options once took the secret itself. Now they name its file, wherever they stand.
+    let lease = include_str!("../../../../nerve/lease.nerve");
+    let mut leases = nervec::fos_cli::FosRuntime::from_nerve(lease, false).expect("commands");
+    for (words, code) in [
+        ("--session-mac CANARY lease list", "SECRET_IN_COMMAND"),
+        ("lease list --session-mac CANARY", "SECRET_IN_COMMAND"),
+        ("lease list --approval-token=CANARY", "SECRET_IN_COMMAND"),
+        ("secret list --session-mac CANARY", "SECRET_IN_COMMAND"),
+        ("lease list --session-mac-file /CANARY", "INVALID_ARGUMENT"),
+        ("secret list --session-mac-file /CANARY", "INVALID_ARGUMENT"),
+    ] {
+        let of_the_plane = words.starts_with("secret");
+        let cli = if of_the_plane { &mut cli } else { &mut leases };
+        let list: Vec<String> = words.split(' ').map(String::from).collect();
+        let reply = cli.execute(&list, None);
+        let said = reply.rendered;
+        assert_eq!(reply.exit_code, 2, "{words}: {said}");
+        assert!(!reply.dispatched && said.contains(code), "{words}: {said}");
+        assert!(!said.contains("CANARY"), "{words}: {said}");
+    }
+    let file = std::env::temp_dir().join(format!("nervec-secret-{}", std::process::id()));
+    let path = file.to_str().expect("a path");
+    fs::write(&file, "a b\n").expect("written");
+    assert_eq!(from_file(path).unwrap(), "a b");
+    fs::write(&file, "CANARY\nb").expect("written");
+    let why = from_file(path).expect_err("two lines").to_string();
+    let told = why.contains("line break") && !why.contains("CANARY");
+    assert!(told, "{why}");
+
     // A method that only reads has no dry run, and nobody took that option for the secret.
     let words = "service check-auth --name x --token --dry-run".split(' ');
     let words: Vec<String> = words.map(String::from).collect();
