@@ -177,6 +177,30 @@ retains the same required inventory. Verify its saved report with
 `--staged` first to both commands for an index preview. Missing builds
 and a zero-test run remain unrun. The scaffold cannot qualify G0.
 
+## Cumulative G1 checks (GOV.02, fos-im684)
+
+Use `bash scripts/check.sh --g1-invariants` and replay its report with the
+same selector and `--verify REPORT`. The eight G0 decisions come from the
+existing execution check, including M1 and M2. For each of the next 24,
+compare the class, first gate, owner and extensions against Appendix C in
+the export. Keep the 25 later entries visible. An extension cannot stand
+in for the first check. In particular the G1 filesystem and Witness cuts
+remain independent of G3 boot-slot recovery.
+
+A missing checker must name an open implementation or qualification issue
+on a blocking path to G1 in the exported `.beads/issues.jsonl`. A closed
+owner, a label alone, a related edge or an unrelated blocker fails this
+check. Repair the reference when work moves. Preserve the closed record.
+
+Compare the actual clean transition and the first observed refusal of
+each planted fault with independent expectations. Bind them to the
+original target, test, embedding, tree and run. Keep the worker's source
+receipt and the caller's observations. Report an absent, timed-out or
+empty experiment as unrun. An observed wrong result still fails when
+another observation is absent. A test name, registry flag, successful
+build or tracker entry supplies no experimental credit. A staged preview
+cannot qualify a commit.
+
 ## Cargo inventory (§§32.1 and 32.3)
 
 Use locked offline Cargo metadata. For the scaffold, reconcile the package
