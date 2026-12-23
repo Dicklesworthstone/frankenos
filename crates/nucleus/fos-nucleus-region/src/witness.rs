@@ -1051,6 +1051,30 @@ impl CommitSlot {
         }
     }
 
+    fn from_frontier(slot_gen: u64, head_hash: [u8; 32], front: &MmrFrontier) -> Self {
+        Self {
+            slot_gen,
+            stream_id: front.stream_id,
+            committed_seq: front.leaf_count,
+            head_hash,
+            leaf_count: front.leaf_count,
+            mmr_root: front.mmr_root,
+            frontier_hash: front.frontier_hash,
+            has_mmr_root: true,
+            digest: Self::compute_mmr_digest(
+                slot_gen,
+                front.stream_id,
+                front.leaf_count,
+                head_hash,
+                front.leaf_count,
+                front.mmr_root,
+                front.frontier_hash,
+            ),
+            valid_written: true,
+            damaged: false,
+        }
+    }
+
     fn compute_legacy_digest(slot_gen: u64, committed_seq: u64, head_hash: [u8; 32]) -> [u8; 32] {
         let mut buf = [0u8; 96];
         let mut p = 0usize;
@@ -1196,7 +1220,6 @@ pub struct WitnessStore {
     frontier_flushed_seq: u64,
     /// Dual atomic commitment slots (`slot[0]`, `slot[1]`) alternating per publish!
     commit_slots: [CommitSlot; 2],
-    next_slot_gen: u64,
     current_flush_group: u64,
     media_fault_count: u64,
     ring_capacity: usize,
@@ -1243,7 +1266,6 @@ impl WitnessStore {
             persisted_frontier: None,
             frontier_flushed_seq: 0,
             commit_slots: [CommitSlot::empty(), CommitSlot::empty()],
-            next_slot_gen: 1,
             current_flush_group: 1,
             media_fault_count: 0,
             ring_capacity: usize::MAX,
@@ -1498,6 +1520,9 @@ impl WitnessStore {
         if payload.len() > WITNESS_PAYLOAD_MAX {
             return Err(WitnessError::InvalidConfig);
         }
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let is_containment = matches!(kind, WitnessKind::Containment | WitnessKind::GapRecord(_));
         if is_containment {
             if self.reserve_used >= self.reserve_capacity {
@@ -1582,6 +1607,9 @@ impl WitnessStore {
 
     /// Flush a specific sequence record and advance the proof frontier if contiguous (`fos-coi0`, `fos-1zpm`).
     pub fn flush_record(&mut self, seq: u64) -> Result<(), WitnessError> {
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let pos = self
             .records
             .as_slice()
@@ -1606,6 +1634,9 @@ impl WitnessStore {
     /// Explicitly write and flush the MMR frontier + proof nodes for the contiguous flushed prefix
     /// BEFORE publishing the covering commitment slot (`§20.1`, `fos-gmu0o.5`).
     pub fn flush_frontier_prefix(&mut self) -> Result<MmrFrontier, WitnessError> {
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
         let (flushed_seq, _) = self.contiguous_flushed_prefix();
         if flushed_seq == 0 {
             return Err(WitnessError::PrefixNotStable);
@@ -1683,6 +1714,57 @@ impl WitnessStore {
         (last_seq, last_hash)
     }
 
+    /// Publication and crash recovery must agree on the same group boundary.
+    /// A retry must not join two separately sealed groups after a refusal.
+    fn check_successor_group(&self, committed: u64, flushed: u64) -> Result<(), WitnessError> {
+        let mut group = None;
+        let mut end = committed;
+        for record in self.records.as_slice() {
+            if record.seq <= committed || record.seq > flushed {
+                continue;
+            }
+            if record.seq != end.saturating_add(1)
+                || record.flush_group_id == 0
+                || group.is_some_and(|id| id != record.flush_group_id)
+            {
+                return Err(WitnessError::IntegrityRepairRequired);
+            }
+            group = Some(record.flush_group_id);
+            end = record.seq;
+        }
+        if end != flushed {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        Ok(())
+    }
+
+    /// A repair writes S + 2 into the peer of S. Both generations then have
+    /// the same parity. Only their physical positions identify the safe target.
+    fn next_commit_slot(&self, flushed_seq: u64) -> Result<(usize, u64), WitnessError> {
+        let mut target = 0;
+        let mut generation = None;
+        let mut committed = 0;
+        for (index, slot) in self.commit_slots.iter().enumerate() {
+            if !slot.valid_written {
+                continue;
+            }
+            if !slot.is_intact() || Some(slot.slot_gen) == generation {
+                return Err(WitnessError::IntegrityRepairRequired);
+            }
+            if Some(slot.slot_gen) > generation {
+                generation = Some(slot.slot_gen);
+                committed = slot.committed_seq;
+                target = 1 - index;
+            }
+        }
+        self.check_successor_group(committed, flushed_seq)?;
+        let next = generation
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(WitnessError::IntegrityRepairRequired)?;
+        Ok((target, next))
+    }
+
     /// `fos-coi0` + `fos-cvnm` + `fos-gmu0o.5`: Publish the next alternating atomic commitment slot
     /// covering the largest contiguous flushed prefix AFTER verifying its flushed MMR frontier!
     pub fn publish_commit_slot(&mut self, update_warm_journal: bool) -> Result<u64, WitnessError> {
@@ -1700,30 +1782,14 @@ impl WitnessStore {
         if persisted.leaf_count != flushed_seq || persisted != expected_front {
             return Err(WitnessError::IntegrityRepairRequired);
         }
-        let slot_gen = self.next_slot_gen;
-        let idx = ((slot_gen - 1) as usize) % 2;
-        self.commit_slots[idx] = CommitSlot {
-            slot_gen,
-            stream_id: self.stream_id,
-            committed_seq: flushed_seq,
-            head_hash: flushed_hash,
-            leaf_count: flushed_seq,
-            mmr_root: expected_front.mmr_root,
-            frontier_hash: expected_front.frontier_hash,
-            has_mmr_root: true,
-            digest: CommitSlot::compute_mmr_digest(
-                slot_gen,
-                self.stream_id,
-                flushed_seq,
-                flushed_hash,
-                flushed_seq,
-                expected_front.mmr_root,
-                expected_front.frontier_hash,
-            ),
-            valid_written: true,
-            damaged: false,
-        };
-        self.next_slot_gen += 1;
+        let (idx, slot_gen) = self.next_commit_slot(flushed_seq)?;
+        // The first publication needs a surviving predecessor too. Write it
+        // before the first commitment, never as a guess during recovery.
+        if slot_gen == 1 && !self.commit_slots[1 - idx].valid_written {
+            self.commit_slots[1 - idx] =
+                CommitSlot::from_frontier(0, [0; 32], &MmrFrontier::empty(self.stream_id));
+        }
+        self.commit_slots[idx] = CommitSlot::from_frontier(slot_gen, flushed_hash, &expected_front);
         self.current_flush_group = self.current_flush_group.saturating_add(1);
         if update_warm_journal {
             self.journal.warm_seq = flushed_seq;
@@ -1742,10 +1808,9 @@ impl WitnessStore {
         if flushed_seq == 0 {
             return Err(WitnessError::PrefixNotStable);
         }
+        let (idx, slot_gen) = self.next_commit_slot(flushed_seq)?;
         self.persisted_frontier = None;
         self.frontier_flushed_seq = 0;
-        let slot_gen = self.next_slot_gen;
-        let idx = ((slot_gen - 1) as usize) % 2;
         self.commit_slots[idx] = CommitSlot {
             slot_gen,
             stream_id: self.stream_id,
@@ -1759,7 +1824,6 @@ impl WitnessStore {
             valid_written: true,
             damaged: false,
         };
-        self.next_slot_gen += 1;
         self.current_flush_group = self.current_flush_group.saturating_add(1);
         if update_warm_journal {
             self.journal.warm_seq = flushed_seq;
@@ -1806,20 +1870,87 @@ impl WitnessStore {
             .any(|s| s.valid_written && !s.is_intact())
     }
 
+    /// Check the stored commitment against the recovered records and proof
+    /// nodes. A reclaimed record still carries its hash. Only the initial
+    /// commitment can cover the empty stream.
+    fn verified_frontier(&self, slot: CommitSlot) -> Result<Option<MmrFrontier>, WitnessError> {
+        let head = if slot.committed_seq == 0 {
+            if slot.slot_gen != 0 || !slot.has_mmr_root {
+                return Err(WitnessError::IntegrityRepairRequired);
+            }
+            [0; 32]
+        } else {
+            self.records
+                .as_slice()
+                .iter()
+                .find(|r| r.seq == slot.committed_seq)
+                .ok_or(WitnessError::IntegrityRepairRequired)?
+                .record_hash
+        };
+        if head != slot.head_hash || (slot.committed_seq != 0 && slot.slot_gen == 0) {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        if !slot.has_mmr_root {
+            return Ok(None);
+        }
+        let committed = self
+            .mmr
+            .frontier_at(slot.committed_seq)
+            .map_err(|_| WitnessError::IntegrityRepairRequired)?;
+        if slot.stream_id != self.stream_id
+            || slot.leaf_count != slot.committed_seq
+            || slot.mmr_root != committed.mmr_root
+            || slot.frontier_hash != committed.frontier_hash
+        {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        Ok(Some(committed))
+    }
+
+    /// A provisional frontier may be ahead of the commitment. Verify both
+    /// prefixes independently, including after reopening a legacy stream.
+    fn sync_prefix(&self) -> Result<u64, WitnessError> {
+        if self.has_damaged_commit_slot() {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        let Some(slot) = self.highest_intact_slot() else {
+            return Ok(0);
+        };
+        let Some(committed) = self.verified_frontier(slot)? else {
+            return Ok(0);
+        };
+        if self.frontier_flushed_seq < slot.committed_seq {
+            return Err(WitnessError::FrontierNotFlushed);
+        }
+        let persisted = self
+            .persisted_frontier
+            .ok_or(WitnessError::FrontierNotFlushed)?;
+        let expected = if persisted.leaf_count == slot.committed_seq {
+            committed
+        } else {
+            self.mmr.frontier_at(persisted.leaf_count)?
+        };
+        if persisted.leaf_count != self.frontier_flushed_seq
+            || persisted != expected
+            || self.contiguous_flushed_prefix().0 < slot.committed_seq
+        {
+            return Err(WitnessError::IntegrityRepairRequired);
+        }
+        Ok(slot.committed_seq)
+    }
+
     /// `fos-coi0` (`FOS-INV-37`): Acknowledge a `Sync` append ONLY if EVERY lower sequence `1..=seq`
     /// is flushed AND the highest intact published commitment slot covers `>= seq`!
     pub fn acknowledge_sync(&mut self, seq: u64) -> Result<(), WitnessError> {
         if seq == 0 {
             return Err(WitnessError::InvalidSequence);
         }
-        if self.has_damaged_commit_slot() {
-            return Err(WitnessError::IntegrityRepairRequired);
-        }
-        let (flushed_prefix, _) = self.contiguous_flushed_prefix();
-        let highest_slot = self.highest_intact_slot().map_or(0, |s| s.committed_seq);
-        if flushed_prefix < seq || highest_slot < seq {
+        if self.sync_prefix()? < seq {
             return Err(WitnessError::PrefixNotStable);
         }
+        // The slot and proof nodes can still agree after a record was
+        // damaged. Never acknowledge a successor of a broken chain.
+        self.verify_chain()?;
         let pos = self
             .records
             .as_slice()
@@ -1965,23 +2096,8 @@ impl WitnessStore {
             if pf.leaf_count != flushed_seq || self.frontier_flushed_seq < flushed_seq {
                 return Err(WitnessError::IntegrityRepairRequired);
             }
-            let mut single_group: Option<u64> = None;
-            for r in self.records.as_slice() {
-                if r.seq > committed_seq && r.seq <= flushed_seq {
-                    if r.flush_group_id == 0 {
-                        return Err(WitnessError::IntegrityRepairRequired);
-                    }
-                    match single_group {
-                        None => single_group = Some(r.flush_group_id),
-                        Some(gid) if gid == r.flush_group_id => {}
-                        Some(_) => return Err(WitnessError::IntegrityRepairRequired),
-                    }
-                }
-            }
-            if single_group.is_none() {
-                return Err(WitnessError::IntegrityRepairRequired);
-            }
         }
+        self.check_successor_group(committed_seq, flushed_seq)?;
         // 2. Discard any un-flushed volatile records strictly above `flushed_seq` (with exact quota rollback)!
         while let Some(&last) = self.records.as_slice().last() {
             if last.seq > flushed_seq {
@@ -2079,32 +2195,11 @@ impl WitnessStore {
         // 5. Verify the surviving chain AND recomputed MMR match the latest intact commitment slot!
         let mut slot_has_mmr = false;
         let mut recovered_mmr_root = [0u8; 32];
-        if let Some(slot) = best_slot {
-            let slot_rec = self
-                .records
-                .as_slice()
-                .iter()
-                .find(|r| r.seq == slot.committed_seq)
-                .ok_or(WitnessError::IntegrityRepairRequired)?;
-            if slot_rec.record_hash != slot.head_hash {
-                return Err(WitnessError::IntegrityRepairRequired);
-            }
-            if slot.has_mmr_root {
-                if slot.stream_id != self.stream_id || slot.leaf_count != slot.committed_seq {
-                    return Err(WitnessError::IntegrityRepairRequired);
-                }
-                let expected_slot_front = self
-                    .mmr
-                    .frontier_at(slot.committed_seq)
-                    .map_err(|_| WitnessError::IntegrityRepairRequired)?;
-                if slot.mmr_root != expected_slot_front.mmr_root
-                    || slot.frontier_hash != expected_slot_front.frontier_hash
-                {
-                    return Err(WitnessError::IntegrityRepairRequired);
-                }
-                slot_has_mmr = true;
-                recovered_mmr_root = expected_slot_front.mmr_root;
-            }
+        if let Some(slot) = best_slot
+            && let Some(front) = self.verified_frontier(slot)?
+        {
+            slot_has_mmr = true;
+            recovered_mmr_root = front.mmr_root;
         }
         let rolled_forward = flushed_seq.saturating_sub(committed_seq);
         let mut repaired_torn_slot = false;
@@ -2117,28 +2212,8 @@ impl WitnessStore {
                 .checked_add(2)
                 .ok_or(WitnessError::IntegrityRepairRequired)?;
             self.media_fault_count = self.media_fault_count.saturating_add(1);
-            self.commit_slots[damaged_idx] = CommitSlot {
-                slot_gen: new_gen,
-                stream_id: self.stream_id,
-                committed_seq: flushed_seq,
-                head_hash: flushed_hash,
-                leaf_count: flushed_seq,
-                mmr_root: recomputed_root,
-                frontier_hash: recomputed_fhash,
-                has_mmr_root: true,
-                digest: CommitSlot::compute_mmr_digest(
-                    new_gen,
-                    self.stream_id,
-                    flushed_seq,
-                    flushed_hash,
-                    flushed_seq,
-                    recomputed_root,
-                    recomputed_fhash,
-                ),
-                valid_written: true,
-                damaged: false,
-            };
-            self.next_slot_gen = new_gen.saturating_add(1);
+            self.commit_slots[damaged_idx] =
+                CommitSlot::from_frontier(new_gen, flushed_hash, &engine_front);
             self.current_flush_group = self.current_flush_group.saturating_add(1);
             self.journal.warm_seq = flushed_seq;
             self.journal.warm_head_hash = flushed_hash;
@@ -2381,15 +2456,9 @@ impl WitnessStore {
                 "Witness ordinary or reserve capacity exceeded",
             ));
         }
-        let highest_slot = self
-            .commit_slots
-            .iter()
-            .filter(|s| s.is_intact())
-            .map(|s| s.committed_seq)
-            .max()
-            .unwrap_or(0);
+        let covered = self.sync_prefix()?;
         for r in self.records.as_slice() {
-            if r.sync_acknowledged && (!r.flushed || r.seq > highest_slot) {
+            if r.sync_acknowledged && (!r.flushed || r.seq > covered) {
                 return Err(WitnessError::InvariantViolation(
                     "acknowledged Sync exceeds flushed/committed frontier (FOS-INV-37)",
                 ));

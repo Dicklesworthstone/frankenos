@@ -311,6 +311,8 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     assert_eq!(premature, Err(WitnessError::FrontierNotFlushed));
     let _ = ws.flush_frontier_prefix().expect("flush frontier");
     assert_eq!(ws.publish_commit_slot(true), Ok(5));
+    ws.acknowledge_sync(5).expect("covered prefix");
+    ws.verify_invariants().expect("verified Sync");
     let root5 = ws.committed_mmr_root().expect("committed mmr root");
     let h3 = ws.record_hash_at(3).expect("record 3 hash");
     let p3 = ws.mmr_inclusion_proof_at(3, 5).expect("proof 3");
@@ -320,6 +322,14 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     // 2. Recovery recomputes count/frontier/root and rejects tampered or truncated frontier!
     ws.inject_corrupt_persisted_frontier()
         .expect("corrupt frontier");
+    let invariant = ws.verify_invariants();
+    let ack = ws.acknowledge_sync(4);
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!("row=g1-observation {run} witness-proof 5 5 {invariant:?}-{ack:?}");
+    }
+    assert_eq!(invariant, Err(WitnessError::IntegrityRepairRequired));
+    assert_eq!(ack, Err(WitnessError::IntegrityRepairRequired));
+    assert!(!ws.records_slice()[3].sync_acknowledged);
     let damaged = ws.recover_after_power_loss();
     if let Ok(run) = std::env::var("FOS_G1_RUN") {
         let refusal = damaged.as_ref().err();
@@ -345,6 +355,23 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     assert_eq!(rep.recovered_seq, 5);
     assert!(rep.has_mmr_root);
     assert_eq!(rep.mmr_root, root5);
+    let verified = ws.verify_chain().expect("chain after recovery");
+    assert_eq!(verified, 5);
+    ws.inject_corrupt_record_hash(2).expect("break lower link");
+    let broken = ws.verify_chain().unwrap_err();
+    let refused = ws.acknowledge_sync(4).unwrap_err();
+    let WitnessError::IntegrityBrokenChain { seq } = broken else {
+        panic!("damaged record was not identified");
+    };
+    if let Ok(run) = std::env::var("FOS_G1_RUN") {
+        println!(
+            "row=g1-observation {run} witness-chain {verified} {seq} broken-link-ack-refused-{}",
+            refused == broken
+        );
+    }
+    assert_eq!(seq, 2);
+    assert_eq!(refused, broken);
+    assert!(!ws.records_slice()[3].sync_acknowledged);
 
     // 3. Legacy pre-MMR log still opens cleanly and reports NO root (`has_mmr_root == false`)!
     let mut legacy = WitnessStore::new_for_stream(12, 42, 32, 8);
@@ -373,6 +400,146 @@ fn fos_gmu0o_5_witness_store_frontier_ordering_recovery_recompute_and_legacy_no_
     assert_eq!(legacy_rep.recovered_seq, 3);
     assert!(!legacy_rep.has_mmr_root);
     assert_eq!(legacy_rep.mmr_root, [0u8; 32]);
+    assert_eq!(
+        legacy.acknowledge_sync(3),
+        Err(WitnessError::PrefixNotStable)
+    );
+    legacy.flush_frontier_prefix().expect("rebuild proofs");
+    assert_eq!(legacy.publish_commit_slot(true), Ok(3));
+    legacy.acknowledge_sync(3).expect("new covering commitment");
+    legacy.verify_invariants().expect("verified legacy prefix");
+}
+
+#[test]
+fn fos_im684_sync_survives_successive_torn_slot_repairs() {
+    // Retain the client's receipts independently of the slots and the recovered log.
+    // Start the first fault on each physical slot. After a repair the generation
+    // advances twice but the location of the newest slot has changed only once.
+    for first in [1_u64, 2, 3] {
+        let mut alloc = AllocBudget::unlimited();
+        let mut store = WitnessStore::new_for_stream(23, 42, 16, 2);
+        let mut receipts = Vec::new();
+        for seq in 1..=first + 2 {
+            let appended = store
+                .append_framed(
+                    42,
+                    42,
+                    1,
+                    1,
+                    0,
+                    DurabilityClass::Sync,
+                    WitnessKind::Ordinary,
+                    &seq.to_le_bytes(),
+                    true,
+                    &mut alloc,
+                )
+                .expect("flush record and frontier");
+            assert_eq!(appended, seq);
+            if seq > 1 {
+                // The new group's durable proof cannot authorize this record yet,
+                // and must not invalidate the previous commitment.
+                store.verify_invariants().expect("frontier ahead of slot");
+                assert_eq!(
+                    store.acknowledge_sync(seq),
+                    Err(WitnessError::PrefixNotStable)
+                );
+            }
+            assert_eq!(store.publish_commit_slot(true), Ok(seq));
+            store.acknowledge_sync(seq).expect("client saw success");
+            receipts.push(store.record_hash_at(seq).expect("hash at acknowledgement"));
+            if seq < first {
+                continue;
+            }
+            let slot = ((seq - 1) % 2) as usize;
+            if seq == first + 2 {
+                // A genuinely missing acknowledged record must not pass as a shorter
+                // verified history, even when the remaining chain is self-consistent.
+                store
+                    .inject_damage_peer_slot_and_lose_tail(slot)
+                    .expect("drop acknowledged group");
+                let intact = store.verify_chain().expect("older prefix still valid");
+                let missing = receipts
+                    .iter()
+                    .enumerate()
+                    .find(|(i, hash)| store.record_hash_at(*i as u64 + 1).as_ref() != Some(*hash))
+                    .map_or(0, |(i, _)| i + 1);
+                let checked = store.verify_invariants().err();
+                let rejected = store.recover_after_power_loss().err();
+                if let Ok(run) = std::env::var("FOS_G1_RUN") {
+                    println!(
+                        "row=g1-observation {run} sync-lost-{first} {} {missing} {intact}-{checked:?}-{rejected:?}",
+                        receipts.len()
+                    );
+                }
+                assert_eq!(intact + 1, seq);
+                assert_eq!(missing as u64, seq);
+                assert_eq!(checked, Some(WitnessError::IntegrityRepairRequired));
+                assert_eq!(rejected, Some(WitnessError::IntegrityRepairRequired));
+                // A retry cannot replace the missing receipt with a new record
+                // and declare it the eligible successor of the surviving slot.
+                assert_eq!(
+                    store.append_framed(
+                        42,
+                        42,
+                        1,
+                        1,
+                        0,
+                        DurabilityClass::Sync,
+                        WitnessKind::Ordinary,
+                        b"replacement",
+                        true,
+                        &mut alloc,
+                    ),
+                    Err(WitnessError::IntegrityRepairRequired)
+                );
+                assert_eq!(store.verify_chain(), Ok(intact));
+                break;
+            }
+            store
+                .inject_torn_peer_slot_preserving_group(slot)
+                .expect("tear newest slot");
+            for refused in [
+                store.publish_commit_slot(true),
+                store.publish_legacy_commit_slot(true),
+                store.flush_record(seq).map(|()| seq),
+                store.flush_frontier_prefix().map(|front| front.leaf_count),
+            ] {
+                assert_eq!(refused, Err(WitnessError::IntegrityRepairRequired));
+            }
+            let report = store
+                .recover_after_power_loss()
+                .expect("repair eligible group");
+            let observed: Vec<_> = store
+                .records_slice()
+                .iter()
+                .map(|r| r.record_hash)
+                .collect();
+            let repairs = seq - first + 1;
+            let generation = report.repaired_slot_gen;
+            let head = report.recovered_seq;
+            let checked = store.verify_invariants();
+            let preserved = observed == receipts;
+            if let Ok(run) = std::env::var("FOS_G1_RUN") {
+                println!(
+                    "row=g1-observation {run} sync-repair-{first}-{repairs} {} 0 {head}-{generation}-{preserved}-{checked:?}",
+                    receipts.len()
+                );
+            }
+            assert!(preserved);
+            assert_eq!(checked, Ok(()));
+            assert!(report.repaired_torn_slot && report.media_fault_recorded);
+            assert_eq!(report.rolled_forward_count, 1);
+            assert_eq!(head, seq);
+            assert_eq!(generation, seq + repairs);
+            assert_eq!(store.media_fault_count(), repairs);
+            let oracle = compute_mmr_full_tree(23, &receipts, &mut alloc).expect("receipt tree");
+            assert_eq!(store.committed_mmr_root(), Some(oracle.mmr_root));
+            let again = store.recover_after_power_loss().expect("second recovery");
+            assert_eq!(again.recovered_seq, seq);
+            assert!(!again.repaired_torn_slot);
+            assert_eq!(again.rolled_forward_count, 0);
+        }
+    }
 }
 
 #[test]
@@ -723,6 +890,24 @@ fn fos_gmu0o_5_multi_group_crash_cuts_torn_slot_repair_and_ring_overflow_gap() {
         )
         .expect("gB");
     let _ = ambig.flush_frontier_prefix().expect("front");
+    // An intact predecessor does not authorize collapsing two different
+    // successor groups into a single publication.
+    let before = ambig.committed_mmr_root();
+    assert_eq!(
+        ambig.recover_after_power_loss(),
+        Err(WitnessError::IntegrityRepairRequired)
+    );
+    assert_eq!(ambig.committed_mmr_root(), before);
+    assert_eq!(ambig.media_fault_count(), 0);
+    assert_eq!(
+        ambig.publish_commit_slot(true),
+        Err(WitnessError::IntegrityRepairRequired)
+    );
+    assert_eq!(
+        ambig.publish_legacy_commit_slot(true),
+        Err(WitnessError::IntegrityRepairRequired)
+    );
+    assert_eq!(ambig.committed_mmr_root(), before);
     ambig
         .inject_torn_peer_slot_preserving_group(1)
         .expect("torn slot 1");
