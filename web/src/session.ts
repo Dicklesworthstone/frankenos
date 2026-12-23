@@ -2,6 +2,8 @@
  * One recorded session with the kernel's console: x86_64 under QEMU, 2026-12-21, run
  * desk-858aa52e90e0. The replies are copied from its console log. The guest does not echo what is
  * typed, so the commands are the ones that produce each reply, and `inspect` is shortened here.
+ * Since then `atlas 2` also says which records it knows. Its reply is the one of run
+ * desk-33c23ed8edb1 (x86_64, 2026-12-23), whose log holds the same seven records.
  */
 export interface Line {
   cmd: string;
@@ -75,7 +77,7 @@ export const session: Line[] = [
   {
     cmd: "atlas 2",
     note: "Ask for the state as it was after event 2",
-    out: ["OK atlas seq=6 cut=2 visible=2 scanned=2 digest=d8d6209a5d95ffc1 replay=1"],
+    out: ["OK atlas seq=6 from=1 cut=2 history=complete scope=z1:l0 visible=2 scanned=2 digest=d8d6209a5d95ffc1 replay=1"],
   },
 ];
 

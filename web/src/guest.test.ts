@@ -63,6 +63,27 @@ test("the same commands leave the same audit log as the recorded x86-64 run", as
   expect(entries(trace).map((e) => e.hash)).toEqual(records.filter((r) => r.kind === 2).map((r) => r.hash));
 });
 
+test("Atlas answers for the records that the log still has, and refuses the ones it has lost", async () => {
+  // This disk has room for 28 records, and each answer adds one. So by now the first seven are gone.
+  const cuts = [0, 6, 7, 8, 29, 99];
+  const asks = cuts.flatMap((cut) => ["witness", `atlas ${cut}`]);
+  const before = ["save plan fresh", ...Array<string>(28).fill("atlas 1")];
+  const { text } = await run("console", { args: ["console"] }, `${[...before, ...asks, "reboot", ...asks].join("\n")}\n`);
+  if (process.env.SHOW) console.log(text);
+  const answers = text.split("fos> ").slice(1);
+  expect(answers[1]).toContain(" from=1 cut=1 history=complete scope=z1:l0 visible=1 scanned=1 ");
+  for (const [at, cut] of [...cuts, ...cuts].entries()) {
+    const [log, answer] = answers.slice(before.length + 2 * at + (at < cuts.length ? 0 : 1)) as [string, string];
+    const known = [...log.matchAll(/seq=(\d+) kind=/g)].map((m) => Number(m[1]));
+    const [from, to] = [known[0]!, known.at(-1)!];
+    expect([from, known.length]).toEqual([8, to - 7]);
+    const rows = known.filter((seq) => seq <= cut).length;
+    if (cut < from) expect(answer).toContain(`no longer holds the records before ${from}, so Atlas cannot tell; ask for ${from} to ${to}`);
+    else if (cut > to) expect(answer).toContain(`record ${to} is the newest; ask for ${from} to ${to}`);
+    else expect(answer).toContain(` from=${from} cut=${cut} history=partial scope=z1:l0 visible=${rows} scanned=${rows} `);
+  }
+});
+
 test("one flipped bit anywhere in a program keeps it from starting", async () => {
   const size = disk("lab")[0].bytes;
   for (const byte of [0, 4096, size >> 1, size - 1]) {
