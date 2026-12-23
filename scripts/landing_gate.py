@@ -427,6 +427,10 @@ ISOLATED = {
         },
         cases={
             "fos-nucleus-region": [
+                "atlas::tests::fos_im684_last_sequence_commits_once_and_never_wraps",
+                "atlas::tests::fos_im684_projector_resumes_at_every_cut_and_allocation_refusal",
+                "atlas::tests::fos_im684_rebuild_detects_changed_history_and_row_state",
+                "atlas::tests::fos_im684_transactor_refusal_precedes_append_and_retry_matches_precondition",
                 "atlas::tests::fos_z2sjt_a_hole_inside_the_log_is_never_a_lost_prefix",
                 "atlas::tests::fos_z2sjt_a_lost_past_is_refused_and_a_known_one_answered",
                 "atlas::tests::fos_z2sjt_nothing_seen_is_not_nothing_kept",
@@ -1266,6 +1270,7 @@ ISOLATED = {
                 "shadow::tests::fos_lfrzt_2_each_day_that_is_over_is_recorded_once",
                 "shadow::tests::fos_lfrzt_2_it_stops_itself_and_loses_no_day",
                 "shadow::tests::fos_lfrzt_2_the_host_is_read_as_it_says",
+                "witness::settle_tests::fos_im684_mmr_failed_publication_fences_the_writer_until_reopen",
                 "witness::settle_tests::fos_zckc7_8_a_log_goes_on_after_each_step_fails",
             ],
             "agt08_agt09": [
@@ -1346,6 +1351,7 @@ ISOLATED = {
                 "fos_gmu0o_5_hosted_mmr_two_barrier_commit_and_reopen_parity",
                 "fos_im684_hosted_sync_survives_successive_torn_slot_repairs",
                 "fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot",
+                "fos_im684_atlas_rebuild_uses_only_the_verified_mmr_cut",
                 "fos_gmu0o_5_hosted_legacy_pre_mmr_log_opens_without_fabricating_root",
                 "fos_gmu0o_5_hosted_reopen_rejects_tampered_and_truncated_frontier_and_slot",
                 "fos_gmu0o_5_hosted_torn_last_line_recovery_and_whole_slot_removal_detection",
