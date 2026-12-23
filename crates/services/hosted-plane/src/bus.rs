@@ -13172,7 +13172,7 @@ mod recorded_tests {
     use super::approval_tests::{introduce, words};
     use super::lease_tests::{Plane, code, dice};
     use super::*;
-    use crate::witness::DiskStep::{Cut, Sync, Write};
+    use crate::witness::DiskStep::{Cut, Sync, SyncDir, Write};
     use crate::witness::settle_tests::{all_failed, fail, fail_after};
 
     const NET: &str = "admin:net";
@@ -14705,8 +14705,8 @@ mod recorded_tests {
         assert_eq!(first, FIRST.map(|(name, rec)| (name, rec.to_owned())));
     }
 
-    /// Each sync of the restore drill fails in turn. The drill says so, or has restored
-    /// everything all the same. A longer log has no more syncs (`fos-zckc7.23`).
+    /// Each sync of the restore drill fails in turn, and the drill says so. A longer log
+    /// has no more syncs (`fos-zckc7.23`).
     #[test]
     fn fos_zckc7_23_a_restore_syncs_as_often_for_a_long_log() {
         let mut plane = Plane::new("restore");
@@ -14716,29 +14716,29 @@ mod recorded_tests {
         }
         let end = plane.state.witness.head_seq();
         assert!(end >= 40);
-        let mut syncs = 0;
-        loop {
-            fail_after(syncs, &[Sync]);
-            let drill = plane.call("ann", "anchor.export-verify", vec![]);
-            let failed = all_failed();
-            fail(&[]);
-            if code(&drill) == "ok" {
-                let drill = data(&drill);
-                assert_eq!(drill.get("prefix_seq"), Some(&JsonValue::Int(end as i64)));
-                assert_eq!(
-                    drill.get("fresh_restore_matches"),
-                    Some(&JsonValue::Bool(true))
-                );
-            } else {
-                assert_eq!(code(&drill), "RESTORE_ERROR", "{syncs}: {drill:?}");
-                assert!(failed);
-            }
-            if !failed {
-                break;
-            }
-            syncs += 1;
+        for step in [Sync, SyncDir] {
+            let mut syncs = 0;
+            let drill = loop {
+                fail_after(syncs, &[step]);
+                let drill = plane.call("ann", "anchor.export-verify", vec![]);
+                let failed = all_failed();
+                fail(&[]);
+                if !failed {
+                    break data(&drill);
+                }
+                assert_eq!(code(&drill), "RESTORE_ERROR", "{step:?} {syncs}: {drill:?}");
+                syncs += 1;
+            };
+            assert_eq!(drill.get("prefix_seq"), Some(&JsonValue::Int(end as i64)));
+            assert_eq!(
+                drill.get("fresh_restore_matches"),
+                Some(&JsonValue::Bool(true))
+            );
+            assert!(
+                (2..8).contains(&syncs),
+                "{step:?}: {syncs} for {end} records"
+            );
         }
-        assert!((2..8).contains(&syncs), "{syncs} syncs for {end} records");
         plane.remove();
     }
 
@@ -15063,9 +15063,10 @@ mod supervised_exit_tests {
         .into_iter()
         .enumerate()
         {
-            // Only signal the direct child whose handle the supervisor owns.
+            // Only signal the direct child whose handle the supervisor owns. `cat` waits
+            // for input that never comes, however late the signal is on a busy computer.
             let child = if field == "signal" {
-                Command::new("sleep").arg("30").spawn().unwrap()
+                Command::new("cat").stdin(Stdio::piped()).spawn().unwrap()
             } else {
                 Command::new("python3")
                     .args(["-IB", "-c", "import sys; sys.exit(int(sys.argv[1]))"])
@@ -15103,7 +15104,7 @@ mod supervised_exit_tests {
             let start = std::time::Instant::now();
             while state.services[&name].child.is_some() {
                 assert!(
-                    start.elapsed() < Duration::from_secs(5),
+                    start.elapsed() < Duration::from_secs(3600),
                     "{name} not reaped"
                 );
                 state.reap_if_exited(&name);

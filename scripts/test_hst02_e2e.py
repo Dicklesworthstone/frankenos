@@ -2253,9 +2253,12 @@ def callers_and_sessions(binary, root, seed, steps):
     plane = Plane(binary, root / "ip", root / "iw")
     replies = []
 
-    def check(step, passed, detail=None):
-        steps.append((step, bool(passed), detail))
+    def check(step, passed, detail=None, expected=None):
+        steps.append((step, bool(passed), detail, expected))
         return bool(passed)
+
+    def answers(step, expected, reply):
+        return check(step, code(reply) == expected, reply, expected)
 
     def ask(who, op, method, **fields):
         replies.append(plane.request(who, op, method, **fields))
@@ -2291,7 +2294,7 @@ def callers_and_sessions(binary, root, seed, steps):
         for step, reply in told["replies"].items():
             why = "WRONG_CHANNEL" if step.startswith("agent") else "DEPENDENT_REVIEWER_REFUSED"
             shared = "one process or one terminal" in json.dumps(reply)
-            check(f"no approval of its own: {step}", code(reply) == why and shared == step.endswith("other name"), reply)
+            check(f"no approval of its own: {step}", code(reply) == why and shared == step.endswith("other name"), reply, why)
         vote = yes_to(1, told["digest"])
         # A command of a service that has no terminal. Nobody was asked.
         # Then one at a terminal, which a program at another terminal opened, and one where an agent works that has
@@ -2307,7 +2310,7 @@ def callers_and_sessions(binary, root, seed, steps):
                     unseen.insert(0, plane.introduction(f"agent-{who}"))
                 replies.append(json.loads(plane.detached(unseen, script)))
                 check(f"nobody was asked, {why}: {method}", code(replies[-1]) == refused
-                      and why in replies[-1]["error"]["message"], replies[-1])
+                      and why in replies[-1]["error"]["message"], replies[-1], refused)
         check("ann goes on", ask("ann", "still-here", "atlas.query").get("ok"))
         state = ask("op", "state", "approval.status", operation_id="o1")["data"]
         check("still not approved", not state["ready_for_execution"] and not state["consumed"], state)
@@ -2325,7 +2328,7 @@ def callers_and_sessions(binary, root, seed, steps):
               and ask("bob", "v3", "approval.vote", **yes_to(3, terms["data"]["canonical_digest"])).get("ok"), terms)
         reply = ask("eve", "not-hers", "service.stop", name="example", approval_op_id="o3")
         check("nobody else uses the approval", code(reply) == "APPROVAL_EFFECT_MISMATCH"
-              and reply["error"]["evidence"].get("asked_by") == "admin:net", reply)
+              and reply["error"]["evidence"].get("asked_by") == "admin:net", reply, "APPROVAL_EFFECT_MISMATCH")
         reply = ask("admin:net", "stop", "service.stop", name="example", approval_op_id="o3")
         check("who asked for it does", reply.get("ok"), reply)
 
@@ -2349,9 +2352,9 @@ def callers_and_sessions(binary, root, seed, steps):
         after = len(plane.chain()[0])
         check("a refused name changes nothing", after == before, (before, after))
         reply = sent(plane.frame("ann", "made-up", "atlas.query", {}), session="fos-session-" + "0" * 64)
-        check("a secret that nobody introduced", code(reply) == "SESSION_UNKNOWN", reply)
+        answers("a secret that nobody introduced", "SESSION_UNKNOWN", reply)
         reply = sent(plane.introduction("ann"), session="fos-session-" + os.urandom(32).hex())
-        check("a name that somebody has", code(reply) == "SESSION_NAME_TAKEN", reply)
+        answers("a name that somebody has", "SESSION_NAME_TAKEN", reply)
 
         # What the proposer starts is the proposer, also in a process that it did not start.
         _, effect = request_for(2, "r")
@@ -2363,7 +2366,7 @@ def callers_and_sessions(binary, root, seed, steps):
         reply = json.loads(plane.detached([{**plane.introduction("helper", "operator"), **started},
                                            plane.frame("helper", "v2", "approval.vote", vote, "operator")]))
         check("no approval by a session that the proposer started", code(reply) == "DEPENDENT_REVIEWER_REFUSED"
-              and "controlled by proposer" in reply["error"]["message"], reply)
+              and "controlled by proposer" in reply["error"]["message"], reply, "DEPENDENT_REVIEWER_REFUSED")
         # What ann starts ends with her.
         check("ann starts another", sent(plane.introduction("kid"), spawner=plane.secrets["agent", "ann"]).get("ok"))
         plane.kill()
@@ -2372,11 +2375,11 @@ def callers_and_sessions(binary, root, seed, steps):
         check("sessions outlive the server", ask("kid", "k1", "atlas.query").get("ok")
               and known == sum(r["kind"] == "SessionRegister" for r in plane.chain()[0]), known)
         reply = ask("bob", "e0", "session.end", name="ann")
-        check("others do not end her session", code(reply) == "PERMISSION_DENIED", reply)
+        answers("others do not end her session", "PERMISSION_DENIED", reply)
         check("ann ends", ask("ann", "e1", "session.end").get("ok"))
         for who in ("ann", "kid"):
-            check(f"{who}: over", code(ask(who, f"{who}-late", "atlas.query")) == "SESSION_ENDED")
-        check("a used secret stays used", code(sent(plane.introduction("ann"))) == "SESSION_ENDED")
+            answers(f"{who}: over", "SESSION_ENDED", ask(who, f"{who}-late", "atlas.query"))
+        answers("a used secret stays used", "SESSION_ENDED", sent(plane.introduction("ann")))
         used = [plane.secrets.pop(("agent", "ann"))]
         check("a new one gets the name", ask("ann", "new", "atlas.query").get("ok"))
 
@@ -2393,7 +2396,7 @@ def callers_and_sessions(binary, root, seed, steps):
         ask("op", "open", "secret.unlock", passphrase=PASSPHRASE)
         ask("op", "add", "secret.add", secret_id="s", value=f"value-{seed}-long-enough")
         reply = reference("nobody", "zoe")
-        check("no reference for a name without a session", code(reply) == "SESSION_NOT_FOUND", reply)
+        answers("no reference for a name without a session", "SESSION_NOT_FOUND", reply)
         reply = reference("issue", "ann")
         if not check("a reference for ann", reply.get("ok") and reply["data"]["session_id"], reply):
             return
@@ -2402,25 +2405,25 @@ def callers_and_sessions(binary, root, seed, steps):
                 ("bob has read the reference", "UNKNOWN_CREDENTIAL_REF", signs("bob", "sign-bob")),
                 ("bob names her session", "INVALID_ARGUMENT", signs("bob", "sign-as", session_binding=number)),
                 ("ann signs", "ok", signs("ann", "sign-ann"))):
-            check(step, code(reply) == wanted, reply)
+            answers(step, wanted, reply)
         there = json.loads(plane.person("op-bob", "sign-person", "secret.sign", ref_id="r", destination="https://api.example",
                                         payload_digest="blake3:" + "0" * 64))
         replies.append(there)
-        check("the socket for people signs nothing", code(there) == "WRONG_CHANNEL", there)
+        answers("the socket for people signs nothing", "WRONG_CHANNEL", there)
         ask("ann", "e2", "session.end")
         reply = signs("ann", "sign-ended")
-        check("her session is over", code(reply) == "SESSION_ENDED", reply)
+        answers("her session is over", "SESSION_ENDED", reply)
         used.append(plane.secrets.pop(("agent", "ann")))
         for step, wanted, reply in (
                 ("the next session of that name", "SESSION_BINDING_MISMATCH", signs("ann", "sign-next")),
                 ("the next session names the first", "INVALID_ARGUMENT", signs("ann", "sign-claim", session_binding=number))):
-            check(step, code(reply) == wanted, reply)
+            answers(step, wanted, reply)
         check("a reference for the next session", reference("again", "ann").get("ok") and signs("ann", "sign-own").get("ok"))
         plane.kill()
         check("starts once more", plane.serve().get("ok"))
         check("opens again", ask("op", "open-2", "secret.unlock", passphrase=PASSPHRASE).get("ok"))
         reply = signs("ann", "sign-late")
-        check("no reference outlives the server", code(reply) == "UNKNOWN_CREDENTIAL_REF", reply)
+        answers("no reference outlives the server", "UNKNOWN_CREDENTIAL_REF", reply)
 
         # Knowing the callers makes the plane no stronger than it was.
         postures = {(r["meta"]["posture"], r["meta"]["kernel_fencing"]) for r in replies}
@@ -2821,6 +2824,7 @@ def main():
     parser.add_argument("--bin", help="Path to compiled hosted-plane binary")
     parser.add_argument("--seed", type=int, default=time.time_ns() % 1_000_000,
                         help="Seed of the shared-profile clients")
+    parser.add_argument("--log", type=Path, help="Keep every step in this new file")
     parser.add_argument("--approve", type=Path, metavar="PROFILE",
                         help="Only be a person at another terminal, who approves what the input names line by line")
     parser.add_argument("--full-volume", type=Path, help=argparse.SUPPRESS)
@@ -2850,7 +2854,7 @@ def main():
     replay_cmd = f"python3 -B scripts/test_hst02_e2e.py --bin {binary} --seed {args.seed}"
     # Keep temp dir short for POSIX sun_path limits (<104 bytes on macOS).
     root = Path(tempfile.mkdtemp(prefix="fos-h2e-", dir="/tmp")).resolve()
-    events_path = root / "events.jsonl"
+    events_path = args.log or root / "events.jsonl"
 
     attempt_digests = []
     all_ok = True
@@ -2861,7 +2865,7 @@ def main():
     unrun_total = 0
 
     try:
-        with events_path.open("w", encoding="utf-8") as stream:
+        with events_path.open("x", encoding="utf-8") as stream:
             for attempt in (1, 2):
                 prof = root / f"a{attempt}"
                 rc, out, err, elapsed_ms = run_cmd(
@@ -2993,6 +2997,7 @@ def main():
                     adapter="unix-domain-socket",
                     posture="COOPERATIVE_GATE",
                     kernel_fencing=False,
+                    expected="the fault is detected",
                     detected=neg.get("detected"),
                     reason=neg.get("reason"),
                     elapsed_ms=elapsed_ms,
@@ -3025,7 +3030,7 @@ def main():
                 counts[scenario.__name__] = steps[-1][2] if steps else None
                 if not steps:
                     steps = [(f"{scenario.__name__} has no steps", None, None)]
-                for step, passed, detail in steps:
+                for step, passed, detail, *expected in steps:
                     expected_total += 1
                     passed_total += passed is True
                     failed_total += passed is False
@@ -3035,8 +3040,10 @@ def main():
                         why = f"{case}:{step}: {detail}"[:600]
                         first_divergence = first_divergence or why
                         print(why, file=sys.stderr)
-                    stream.write(json.dumps({"case": case, "step_name": step, "passed": passed,
-                                             "observed": detail, "replay_cmd": replay_cmd}) + "\n")
+                    # The name of a step says what has to hold. A step that waits for one answer names it.
+                    stream.write(json.dumps({"run": run_id, "case": case, "step_name": step, "passed": passed,
+                                             "expected": next(iter(expected), None) or step, "observed": detail,
+                                             "replay_cmd": replay_cmd}) + "\n")
 
             verdict = "passed" if (all_ok and expected_total > 0 and failed_total == 0 and unrun_total == 0) else (
                 "failed" if failed_total > 0 else "did_not_run"

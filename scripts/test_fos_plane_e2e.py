@@ -868,6 +868,25 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
         if not signed["ok"]:
             raise ValueError(f"ann cannot use her reference: {signed['error']['code']}")
         refused("mcp, a used reference", ann.tool("v6", "fos_catalogue_invoke", sign), "CREDENTIAL_REF_EXHAUSTED")
+        # The next session of a name has none of the references of the one before, and no reference outlives the server.
+        server.introduce("eve")
+        first = gateway("eve", server.secret("eve"))
+        issue = {"ref_id": "r", "client_id": "eve", "secret_id": "s", "allowed_destination": "https://api.example",
+                 "remaining_uses": 9}
+        if not server.request("op", "v7", "secret.issue-ref", **issue)["ok"] or not server.request("eve", "v8", "session.end")["ok"]:
+            raise ValueError("no reference of a session that has ended")
+        # The server closes the channel of an ended session, so the gateway answers and no tool does.
+        late = first.ask("v9", "tools/call", name="fos_catalogue_invoke", arguments=sign)
+        if not late.get("error", {}).get("message", "").startswith("SESSION_ENDED"):
+            raise ValueError(f"mcp, an ended session: {late}")
+        del server.secrets["agent", "eve"]
+        server.introduce("eve")
+        eve = gateway("eve", server.secret("eve"))
+        refused("mcp, the next session", eve.tool("v10", "fos_catalogue_invoke", sign), "SESSION_BINDING_MISMATCH")
+        if not server.request("op", "v11", "secret.issue-ref", **issue)["ok"]:
+            raise ValueError("no reference for the next session")
+        if not eve.tool("v12", "fos_catalogue_invoke", sign)["ok"]:
+            raise ValueError("the next session cannot use its own reference")
 
         # A name that nobody defined, in the three forms. None leaves a record.
         kept = len(server.chain()[0])
@@ -897,6 +916,9 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
             replies = list(pool.map(lambda one: one.tool("s", "fos_workspace_situation", {"workspace": "bound"}), swarm))
         if not all(reply["ok"] for reply in replies):
             raise ValueError(f"a harness of the swarm got no answer: {replies}")
+        if not server.request("op", "v13", "secret.unlock", passphrase=hst02.PASSPHRASE)["ok"]:
+            raise ValueError("the vault does not open after the restart")
+        refused("mcp, after a restart", eve.tool("v14", "fos_catalogue_invoke", sign), "UNKNOWN_CREDENTIAL_REF")
 
         observer = gateway().ask("list", "tools/list")["result"]["tools"]
         if [tool["name"] for tool in observer] != ["fos_workspace_situation"]:
@@ -915,6 +937,7 @@ def check_gateway(plane: Path, nervec: Path, root: Path) -> dict[str, object]:
 
 
 # A command at a terminal of its own. Each time it shows what the next step waits for, somebody types the keys of that step.
+# A number is a signal that somebody sends to the command.
 TYPED = hst02.DETACHED.replace("os.openpty()[1]", "own", 1).replace("os.setsid()", "os.setsid()\nthere, own = os.openpty()") + """
 import json, select, sys
 steps, command = json.loads(sys.argv[1]), sys.argv[2:]
@@ -929,25 +952,31 @@ if not child:
     for fd in range(3):
         os.dup2(own, fd)
     os.execv(command[0], command)
-seen, read, code, end = "", 0, None, time.monotonic() + 60
+seen, read, code, end, killed = "", 0, None, time.monotonic() + 60, False
 while time.monotonic() < end:
     if select.select([there], [], [], 0.1)[0]:
         seen += os.read(there, 4096).decode("utf-8", "replace")
     elif code is not None:
         break
     if steps and steps[0][0] in seen[read:]:
-        read = len(seen)
-        os.write(there, steps.pop(0)[1].encode())
+        read, keys = len(seen), steps.pop(0)[1]
+        if isinstance(keys, int):
+            killed = not os.kill(child, keys)
+        else:
+            os.write(there, keys.encode())
     if code is None:
         ended, status = os.waitpid(child, os.WNOHANG)
         code = os.waitstatus_to_exitcode(status) if ended else None
 if code is None:
     os.kill(child, 9)
+# Nobody waits for the one that puts the terminal back after a kill.
+while killed and settings() != before and time.monotonic() < end:
+    time.sleep(0.01)
 print(json.dumps({"code": code, "seen": seen, "not typed": steps, "as before": settings() == before}))
 """
 
 
-def typed_at_terminal(steps: list[tuple[str, str]], *command: str) -> dict[str, object]:
+def typed_at_terminal(steps: list[tuple[str, str | int]], *command: str) -> dict[str, object]:
     run = subprocess.run([sys.executable, "-I", "-c", TYPED, json.dumps(steps), *command], stdin=subprocess.DEVNULL,
                          capture_output=True, text=True, timeout=90)
     if not run.stdout:
@@ -1000,6 +1029,8 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
         sock = server.profile / "nerve.sock"
         session_secret(sock, "operator")
         commands = commands_with_secrets(fos, nervec, sock)
+        # The one command that takes a secret and asks no server. It waits for the end of its input.
+        local = [str(fos), "-c", "fos zone check-auth held"] if fos else None
 
         # A server that is stopped does not answer, so all commands run at the same time and have read their secret.
         server.servers[-1].send_signal(signal.SIGSTOP)
@@ -1010,6 +1041,10 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
                 process.stdin.write(canary + "\n")
                 process.stdin.close()
                 process.stdin = None
+            waits = local and subprocess.Popen(local, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if waits:
+                waits.stdin.write(canary + "\n")
+                waits.stdin.flush()
             time.sleep(1)
             listed = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
             ended = [process.args for process in held if process.poll() is not None]
@@ -1022,10 +1057,15 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
             # The list shows whole command lines: the last word of each command is there.
             need(command[-1] in lines.get(process.pid, ""), "a running command is not in the list", command)
             need(process.returncode not in (0, 2) and canary not in text, "not the answer of the plane", (command, text))
+        if waits:
+            running = waits.poll() is None and local[-1] in lines.get(waits.pid, "")
+            text = waits.communicate(timeout=60)[0]
+            need(running and (waits.returncode, text) == (5, "DENIED held\n"), "the token of a zone", (waits.returncode, text))
         need(canary not in listed, "a process shows the secret", [line for line in listed.splitlines() if canary in line])
 
         # No server is there. A command that sends anything would say so with another code.
         nobody = commands_with_secrets(fos, nervec, place / "nobody.sock")
+        nobody += [(local, [*local[:-1], local[-1] + " {}"])] if fos else []
         refused = [([word.replace("{}", canary) for word in as_word], "") for _, as_word in nobody]
         refused += [(command, given) for command, _ in nobody
                     for given in ("", "\n", f"{canary}\nmore", f"{canary}\x1b[A", f"{canary}\n\n", canary * 2000)]
@@ -1046,7 +1086,7 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
             # Mistakes that somebody corrects with Ctrl-U and Backspace.
             keys = f"wrong\x15{hst02.PASSPHRASE}é\x7f\r"
 
-            def at_terminal(code: int, steps: list[tuple[str, str]], *command: str) -> str:
+            def at_terminal(code: int, steps: list[tuple[str, str | int]], *command: str) -> str:
                 nonlocal terminals
                 terminals += 1
                 done = typed_at_terminal(steps, *command)
@@ -1065,6 +1105,8 @@ def check_secret_input(plane: Path, root: Path, *, fos: Path | None = None, nerv
             for stop in "\x03\x04\x1c":
                 at_terminal(130, [(shown, canary + stop)], *shell, "-c", "fos secret add held")
             at_terminal(2, [(shown, "\r")], *shell, "-c", "fos secret add held")
+            for sent in (signal.SIGTERM, signal.SIGKILL):
+                at_terminal(-sent, [(shown, int(sent))], *shell, "-c", "fos secret add held")
             # The commands of a script are no secrets, and a command must not take the next one for its own.
             script = run([*shell], f"fos secret add held\necho {canary}-next\n")
             need(f"{canary}-next" in script.stdout and "commands come on standard input" in script.stdout, "a script", script)
@@ -1165,6 +1207,52 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
         server.close()
         if full_disk:
             subprocess.run(unmount, check=False, capture_output=True, timeout=60)
+
+
+def check_ends_without_a_receipt(plane: Path, fos: Path, root: Path) -> dict[str, object]:
+    """A server dies after the log says that it ends a service, and before the receipt. The command says that nobody knows
+    the outcome, and what it tells its user to ask finds what began (fos-zckc7.20)."""
+    place, tries = root / "ends", {}
+    (place / "w").mkdir(parents=True)
+    server, log = hst02.Plane(plane, place / "p", place / "w"), place / "p" / "witness.log"
+    sock = server.profile / "nerve.sock"
+    try:
+        if not server.command("workspace-init", [], "--budget", "1000")["ok"]:
+            raise ValueError("no profile for the ends")
+        for action in ("stop", "fault", "restart"):
+            status = "Committed"
+            for tries[action] in range(1, hst02.MOST_KILLED_ENDS + 1):
+                if not server.serve()["ok"] or run_fos(fos, sock, "fos service start web").returncode:
+                    raise ValueError(f"no service to {action}")
+                size = log.stat().st_size
+
+                def began() -> bool:
+                    with log.open("rb") as records:
+                        records.seek(size)
+                        return b'"OpIntent"' in records.read()
+
+                command = subprocess.Popen([str(fos), "--nerve-sock", str(sock), "-c", f"fos service {action} web"],
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                hst02.run_until(server.servers[-1], began, lambda: command.poll() is None)
+                server.kill()
+                said = command.communicate(timeout=60)[0]
+                if command.returncode == 0:
+                    continue  # The receipt was faster.
+                ask = re.search(r"fos op status \S+ \S+", said)
+                if command.returncode != 11 or "OUTCOME_UNKNOWN" not in said or not ask or not server.serve()["ok"]:
+                    raise ValueError(f"a {action} whose server died: {command.returncode} {said}")
+                found = run_fos(fos, sock, ask[0])
+                server.kill()
+                status, method = re.fullmatch(r"op=\S+ status=(\w+) method=(\S+)\n", found.stdout).groups()
+                if status == "UnresolvedAfterDurableIntent" and method == f"service.{action}":
+                    break
+                if status != "Committed":
+                    raise ValueError(f"{ask[0]}: {found.stdout} {found.stderr}")
+            else:
+                raise ValueError(f"no kill between the record of a {action} and its receipt")
+        return {"status": "passed", "tries": tries}
+    finally:
+        server.close()
 
 
 def check_deadlines(plane: Path, root: Path, *, fos: Path | None = None, nervec: Path | None = None) -> dict[str, object]:
@@ -3159,6 +3247,7 @@ def main() -> int:
                 deadlines = pool.submit(check_deadlines, plane_bin, tmp_path, fos=fos_bin)
                 results["secret_input"] = check_secret_input(plane_bin, tmp_path, fos=fos_bin)
                 results["lost_receipt"] = check_lost_receipt(plane_bin, tmp_path, fos=fos_bin)
+                results["ends_without_a_receipt"] = check_ends_without_a_receipt(plane_bin, fos_bin, tmp_path)
                 results["deadlines"] = deadlines.result()
 
             # 24-27. Live SecretsVault custody broker + zero canary leakage (SEC.05 / fos-phl4l)

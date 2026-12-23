@@ -668,15 +668,22 @@ pub fn restore_into_fresh_profile(
     fresh_profile_root: &Path,
 ) -> Result<RestoredProfile, PlaneError> {
     let verified = verify_export_closure(raw_bytes)?;
-    let jail = ProfileJail::open(fresh_profile_root)?;
+    ProfileJail::validate_root_path(fresh_profile_root)?;
     // The log of a server has another name than the one that is written here, so
-    // looking for one of them is not enough.
-    let mut there = fs::read_dir(jail.root()).map_err(|e| PlaneError::Io(e.to_string()))?;
-    if there.next().is_some() {
-        return Err(PlaneError::InvalidInput(
-            "restore target profile must be completely empty".into(),
-        ));
+    // looking for one of them is not enough. This comes first, because opening a
+    // profile changes the mode of its directory.
+    match fs::read_dir(fresh_profile_root).map(|mut there| there.next().is_some()) {
+        Ok(true) => {
+            return Err(PlaneError::InvalidInput(
+                "restore target profile must be completely empty".into(),
+            ));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(PlaneError::Io(e.to_string()));
+        }
+        Ok(false) | Err(_) => {}
     }
+    let jail = ProfileJail::open(fresh_profile_root)?;
     // All in one step. With a sync for each record, a client stops waiting before
     // a long log is restored (`fos-zckc7.23`). Opening it checks every line.
     let mut lines = String::new();

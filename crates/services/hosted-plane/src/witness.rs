@@ -206,7 +206,7 @@ impl ProfileJail {
         }
     }
 
-    fn validate_root_path(root: &Path) -> Result<(), PlaneError> {
+    pub(crate) fn validate_root_path(root: &Path) -> Result<(), PlaneError> {
         if root.as_os_str().is_empty() || root.to_string_lossy().contains('\0') {
             return Err(PlaneError::LivePathForbidden(
                 "empty or nul profile root".into(),

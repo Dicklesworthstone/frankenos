@@ -14,7 +14,9 @@ use nervec::secret_input;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 
 const SERVICES_STATE_PATH: &str = "/var/lib/fos/services.state";
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
@@ -101,27 +103,37 @@ impl Terminal {
     }
 }
 
-/// A terminal that shows no key and passes each one on. So Ctrl-C does not end this process
-/// before the terminal is as it was. A signal from another process still can.
+/// A terminal that shows no key and passes each one on, so Ctrl-C does not end this
+/// process here. Another process puts the old state back when its input ends. That
+/// happens on every way out, also when a signal kills this process.
 struct Quiet {
-    terminal: File,
-    before: String,
+    back: std::process::Child,
 }
 
 impl Quiet {
     fn new(terminal: File) -> io::Result<Self> {
         let before = stty(&terminal, &["-g"])?;
-        let quiet = Self { terminal, before };
+        // No signal to the group of this process reaches a group of its own. From there
+        // it may change the terminal only if it ignores TTOU.
+        let back = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TTOU; cat; stty \"$0\" <&2", before.trim()])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(terminal.try_clone()?)
+            .spawn()?;
+        let quiet = Self { back };
         let keys = ["-echo", "-icanon", "-isig", "min", "1", "time", "0"];
-        stty(&quiet.terminal, &keys)?;
+        stty(&terminal, &keys)?;
         Ok(quiet)
     }
 }
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        if let Err(why) = stty(&self.terminal, &[self.before.trim()]) {
-            eprintln!("fos-sh: the terminal is not as it was, try `stty sane`: {why}");
+        // `wait` closes its input first.
+        if !self.back.wait().is_ok_and(|status| status.success()) {
+            eprintln!("fos-sh: the terminal is not as it was, try `stty sane`");
         }
     }
 }

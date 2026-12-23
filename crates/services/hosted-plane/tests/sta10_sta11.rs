@@ -13,6 +13,7 @@ use hosted_plane::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind}
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -289,7 +290,9 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
     // whether a restore or a server wrote its log.
     let served = temp_profile("sta11-served");
     fs::write(served.join("witness.log"), "a record\n").unwrap();
+    fs::set_permissions(&served, fs::Permissions::from_mode(0o755)).unwrap();
     for used in [&restore_root, &served] {
+        let mode = || fs::metadata(used).unwrap().permissions().mode();
         let files = || {
             let names = fs::read_dir(used)
                 .unwrap()
@@ -297,13 +300,13 @@ fn fos_2abt_fos_c42v_deterministic_export_omitted_component_and_lost_reply_resto
             let read = names.map(|path| (fs::read(&path).unwrap(), path));
             read.collect::<BTreeSet<_>>()
         };
-        let before = files();
-        assert!(!before.is_empty());
+        let before = (files(), mode());
+        assert!(!before.0.is_empty());
         assert!(matches!(
             restore_into_fresh_profile(&e1.canonical_bytes, used),
             Err(PlaneError::InvalidInput(ref m)) if m.contains("completely empty")
         ));
-        assert_eq!(files(), before);
+        assert_eq!((files(), mode()), before);
     }
     // Attempting another spend after restore MUST be refused (`AllowanceExhausted`)!
     assert!(matches!(
