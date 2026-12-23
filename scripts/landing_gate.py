@@ -1299,6 +1299,8 @@ ISOLATED = {
             ],
             "sta01_hosted_mmr": [
                 "fos_gmu0o_5_hosted_mmr_two_barrier_commit_and_reopen_parity",
+                "fos_im684_hosted_sync_survives_successive_torn_slot_repairs",
+                "fos_im684_hosted_only_one_linked_publication_can_follow_the_last_slot",
                 "fos_gmu0o_5_hosted_legacy_pre_mmr_log_opens_without_fabricating_root",
                 "fos_gmu0o_5_hosted_reopen_rejects_tampered_and_truncated_frontier_and_slot",
                 "fos_gmu0o_5_hosted_torn_last_line_recovery_and_whole_slot_removal_detection",
