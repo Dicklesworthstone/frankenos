@@ -419,6 +419,9 @@ ISOLATED = {
         },
         cases={
             "fos-nucleus-region": [
+                "atlas::tests::fos_z2sjt_a_hole_inside_the_log_is_never_a_lost_prefix",
+                "atlas::tests::fos_z2sjt_a_lost_past_is_refused_and_a_known_one_answered",
+                "atlas::tests::fos_z2sjt_nothing_seen_is_not_nothing_kept",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_a_call_made_again_waits_no_longer",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_each_id_is_its_own",
                 "graft_tier0::calls::tests::fos_gmu0o_3_7_the_check_notices_each_wrong_answer",

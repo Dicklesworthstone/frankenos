@@ -32,6 +32,8 @@ pub enum AtlasError {
     OutOfMemory,
     InvalidConfig,
     SequenceGap,
+    /// The query is about a time that the replica's log no longer covers.
+    HistoryLost,
     BatchAborted,
     ProjectorHalted,
     NeverSkippableUnknownVersion,
@@ -126,6 +128,11 @@ pub struct QueryResult {
     pub value_sum: u64,
     pub scanned_cost: usize,
     pub cut_seq: u64,
+    /// The oldest record that the replica could have known, 1 in a whole log.
+    pub first_seq: u64,
+    /// Records are missing from the replica, whatever the caller may see: the
+    /// answer is about those from `first_seq` to `cut_seq`, and no others.
+    pub incomplete: bool,
 }
 
 fn mix_u64(mut acc: u64, v: u64) -> u64 {
@@ -163,7 +170,9 @@ impl AtlasReplica {
     }
 
     /// A replica of a log that keeps only its newest records, all those after
-    /// `base_seq`. It is incomplete, and refuses a query about a time before.
+    /// `base_seq`. It is incomplete, and refuses a query about a time before
+    /// the first of them. The time right after `base_seq` is such a time: what
+    /// was there then is gone as well (`fos-z2sjt`).
     pub const fn after(base_seq: u64) -> Self {
         Self {
             base_seq,
@@ -178,6 +187,11 @@ impl AtlasReplica {
 
     pub const fn applied_seq(&self) -> u64 {
         self.applied_seq
+    }
+
+    /// The oldest record that the replica can have, 1 in a whole log.
+    pub const fn first_seq(&self) -> u64 {
+        self.base_seq + 1
     }
 
     pub const fn chain_hash(&self) -> u64 {
@@ -418,8 +432,12 @@ impl AtlasReplica {
             return Err(AtlasError::NonSelectStatementRefused);
         }
         let cut = as_of_seq.unwrap_or(self.applied_seq);
-        if cut > self.applied_seq || cut < self.base_seq {
+        if cut > self.applied_seq {
             return Err(AtlasError::SequenceGap);
+        }
+        // Only a whole log is known to have been empty before its first record.
+        if self.base_seq > 0 && cut < self.first_seq() {
+            return Err(AtlasError::HistoryLost);
         }
         // Step 1: Physical scope-first partition lookup — hidden zones are NEVER even visited!
         let mut authorized_rows: FallibleVec<AtlasRow> = FallibleVec::new();
@@ -472,6 +490,8 @@ impl AtlasReplica {
             value_sum,
             scanned_cost,
             cut_seq: cut,
+            first_seq: self.first_seq(),
+            incomplete: self.incomplete,
         })
     }
 
@@ -708,5 +728,143 @@ impl AtlasTransactor {
             prev = c.owner_gen;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::vec::Vec;
+
+    const OPEN: CallerScope = CallerScope {
+        allowed_zone: 1,
+        max_label: 0,
+        budget_rows: 100,
+    };
+    const SECRET: CallerScope = CallerScope {
+        allowed_zone: 2,
+        max_label: 2,
+        budget_rows: 100,
+    };
+
+    /// The records with these numbers. Each third one is a secret, and each
+    /// ends the row of the one 15 before it.
+    fn log(numbers: impl IntoIterator<Item = u64>) -> Vec<AtlasLogRecord> {
+        let record = |seq: u64| {
+            let secret = seq.is_multiple_of(3);
+            AtlasLogRecord {
+                seq,
+                schema_ver: SUPPORTED_SCHEMA_VERSION,
+                kind: AtlasRecordKind::RowUpsert,
+                optional_hint: false,
+                row_id: seq % 15,
+                zone_id: if secret { 2 } else { 1 },
+                principal_id: 1,
+                label_level: if secret { 2 } else { 0 },
+                join_key: 7,
+                value: 1 << seq,
+                poison_predicate: false,
+            }
+        };
+        numbers.into_iter().map(record).collect()
+    }
+
+    fn replica(first: u64, last: u64) -> AtlasReplica {
+        let mut replica = AtlasReplica::after(first - 1);
+        let budget = &mut AllocBudget::unlimited();
+        let applied = replica.apply_batch_with_cut(&log(first..=last), None, budget);
+        assert_eq!(applied, Ok(last));
+        replica
+    }
+
+    fn ask(
+        replica: &AtlasReplica,
+        scope: CallerScope,
+        cut: Option<u64>,
+    ) -> Result<QueryResult, AtlasError> {
+        let budget = &mut AllocBudget::unlimited();
+        replica.execute_scoped_query(StatementKind::Select, scope, None, cut, budget)
+    }
+
+    /// The values of the rows in `scope` that live after record `cut`, worked
+    /// out from the records alone: each number stands for one bit.
+    fn rows(scope: CallerScope, first: u64, cut: u64) -> u64 {
+        let of_scope = |seq: &u64| seq.is_multiple_of(3) == (scope.allowed_zone == 2);
+        let newest = |seq: &u64| seq + 15 > cut;
+        let live = (first..=cut).filter(of_scope).filter(newest);
+        live.map(|seq| 1 << seq).sum()
+    }
+
+    #[test]
+    fn fos_z2sjt_a_lost_past_is_refused_and_a_known_one_answered() {
+        for first in 1..=12 {
+            for last in first..=first + 25 {
+                let replica = replica(first, last);
+                assert_eq!((replica.first_seq(), replica.applied_seq()), (first, last));
+                assert_eq!(replica.is_incomplete(), first > 1);
+                for scope in [OPEN, SECRET] {
+                    for cut in 0..=last + 2 {
+                        let want = if cut > last {
+                            Err(AtlasError::SequenceGap)
+                        } else if first > 1 && cut < first {
+                            Err(AtlasError::HistoryLost)
+                        } else {
+                            let value_sum = rows(scope, first, cut);
+                            let visible_count = value_sum.count_ones() as usize;
+                            Ok(QueryResult {
+                                visible_count,
+                                join_match_count: 0,
+                                value_sum,
+                                scanned_cost: visible_count,
+                                cut_seq: cut,
+                                first_seq: first,
+                                incomplete: first > 1,
+                            })
+                        };
+                        let got = ask(&replica, scope, Some(cut));
+                        assert_eq!(got, want, "{first} to {last}, after {cut}, {scope:?}");
+                    }
+                    let now = ask(&replica, scope, Some(last));
+                    assert_eq!(ask(&replica, scope, None), now);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fos_z2sjt_nothing_seen_is_not_nothing_kept() {
+        // Records 4 and 5 are open ones. For the other scope that interval is
+        // empty, and the answer is about it, not about the lost records.
+        let replica = replica(4, 5);
+        let secret = ask(&replica, SECRET, None).unwrap();
+        assert_eq!((secret.visible_count, secret.scanned_cost), (0, 0));
+        assert_eq!((secret.first_seq, secret.incomplete), (4, true));
+        // Before the first record of a whole log there was nothing, and that
+        // is known. After a lost one it is not, for no scope, even if no
+        // record is left.
+        let whole = AtlasReplica::new();
+        let empty = ask(&whole, OPEN, Some(0)).unwrap();
+        assert_eq!((empty.visible_count, empty.incomplete), (0, false));
+        let gone = AtlasReplica::after(3);
+        for scope in [OPEN, SECRET] {
+            for cut in [None, Some(0), Some(3)] {
+                assert_eq!(ask(&gone, scope, cut), Err(AtlasError::HistoryLost));
+            }
+            assert_eq!(ask(&gone, scope, Some(4)), Err(AtlasError::SequenceGap));
+        }
+    }
+
+    #[test]
+    fn fos_z2sjt_a_hole_inside_the_log_is_never_a_lost_prefix() {
+        let budget = &mut AllocBudget::unlimited();
+        for numbers in [&[4, 6][..], &[5, 6], &[3, 4], &[4, 4], &[4, 5, 7]] {
+            let mut replica = AtlasReplica::after(3);
+            let got = replica.apply_batch_with_cut(&log(numbers.iter().copied()), None, budget);
+            assert_eq!(got, Err(AtlasError::SequenceGap), "{numbers:?}");
+            assert_eq!(replica.applied_seq(), 3);
+            assert_eq!(ask(&replica, OPEN, None), Err(AtlasError::HistoryLost));
+        }
     }
 }

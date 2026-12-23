@@ -20,6 +20,7 @@ This specification covers work item `STA.03`, design decision `DEC-42`, and firs
 * **`CallerScope` & `ScopedQuery` (`FOS-INV-32`):**
   * Non-`SELECT` statements (`INSERT`, `UPDATE`, `DELETE`, `PRAGMA`, `ATTACH`) are rejected before planning.
   * Physical scope partitioning selects only rows in authorized `(allowed_zones, max_label, cut_seq)` before evaluating user predicates, joins, aggregates, or charging the caller's row budget.
+  * Every result names its interval: `first_seq` is the oldest record that the replica has, `cut_seq` the last one that counts, and `incomplete` says that records before `first_seq` are missing. A replica of a whole log answers a cut at 0 with no rows.
 
 ## Invariants
 
@@ -32,6 +33,7 @@ This specification covers work item `STA.03`, design decision `DEC-42`, and firs
 * **Mid-batch crash or cancellation (`BatchAborted`):** Leaves `applied_seq` at the prior complete cut with zero partial rows and accurate lag visibility.
 * **Unknown never-skippable authority version (`NeverSkippableUnknownVersion` / `ProjectorHalted`):** Halts projector before advancing past the record and refuses subsequent batch application until a compatible image runs.
 * **Conflicting transactor commit / fenced appender (`StaleOwnerGeneration` / `FencedAppender` / `ConflictingPayload` / `SyncReplyLost`):** Prevents split-brain writes across stalled projection, lost replies, and appender takeover.
+* **Cut outside the replica's interval (`HistoryLost` / `SequenceGap`):** A cut before `first_seq` of an incomplete replica, `first_seq - 1` included, is refused for every scope: what was true then is unknown, not empty (`fos-z2sjt`). A cut above `applied_seq` is refused as a gap.
 * **Disallowed statement or exhausted budget (`NonSelectStatementRefused` / `QueryBudgetExceeded`):** Fails closed without exposing hidden rows or charging hidden-row work.
 
 ## Nerve interface

@@ -198,9 +198,27 @@ trust exists (boot.md). Frame's contract is `LoadedImage` in `fos-frame-api`:
   is gone. Nucleus checks the whole log before the first record of a boot and
   whenever `/proc/self/witness` is read, which shows the newest records that
   fit 3 KiB. After that it checks the block it appends to. A log that does not
-  check is refused, and so is every call that has to record something. The
-  Atlas view is built from the same text: it keeps the records' own numbers
-  and refuses a query about a time before the oldest of them.
+  check is refused, and so is every call that has to record something.
+* The Atlas view is built from the text of that log and keeps the records' own
+  numbers. Two limits can take the oldest records from it, each without the
+  other: the ring, which goes on over them, and the 3 KiB of the text. So every
+  answer says what it is about (`fos-z2sjt`). `seq` is the newest record, `from`
+  the oldest one the view has, and `history` is `complete` only if that is
+  record 1. A query about the time after record `n` is
+
+  | `n` | Answer |
+  |---|---|
+  | from `from` to `seq` | `OK`. With `history=partial`, the rows are those since `from`, and older ones are unknown |
+  | 0, on a complete history | `OK` with no rows: nothing had happened yet |
+  | below `from` on a partial history, `from - 1` too | `ERR atlas_history_lost`, with `from` and `seq` |
+  | above `seq` | `ERR atlas_cut_ahead`, with `from` and `seq` |
+  | not a number | `ERR atlas_bad_argument`. Without `n` the query is about now |
+
+  `visible` counts the rows in the `scope` that the answer names, so 0 means
+  none there, not that nothing happened. `from`, `seq` and `history` are about
+  the log and are the same for every scope. A line of the text that cannot be
+  read, a missing record between two others, or a newest record that is not the
+  log's own newest gives `EIO` and no view.
 * A program may change its own volume as often as it likes (`fos-bsitw`).
   Only that program can reach the volume, so by C11 a change to it is R1: what
   bounds it is the size of the volume, not a counted grant. Each `mkdir`,

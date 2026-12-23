@@ -230,12 +230,13 @@ def check_inspection(text, jobs, effects):
 def check_atlas(answer, seq, snapshot=None):
     view, sep, query = answer.partition("   OK atlas ")
     projection = re.fullmatch(
-        rf"   applied_seq={seq}\n   chain_hash=[0-9a-f]{{16}}\n   canonical_digest=([0-9a-f]{{16}})\n"
+        rf"   applied_seq={seq}\n   first_seq=1\n   history=complete\n"
+        rf"   chain_hash=[0-9a-f]{{16}}\n   canonical_digest=([0-9a-f]{{16}})\n"
         rf"   replay_match=1\n   zone1_pub={seq}\n   zone1_all={seq}\n   zone2_sec=0\n"
         r"   mutation_refused=1\n   invariants=ok\n", view)
     require(projection and (snapshot is None or view == snapshot), "Atlas replay mismatch")
-    require(sep and query == f"seq={seq} cut=2 visible=2 scanned=2 digest={projection[1]} replay=1\n",
-            "wrong Atlas cut")
+    require(sep and query == f"seq={seq} from=1 cut=2 history=complete scope=z1:l0 visible=2 scanned=2 "
+            f"digest={projection[1]} replay=1\n", "wrong Atlas cut")
 
 
 def live(label, generation, ids):
@@ -506,6 +507,191 @@ def storage_tour(guest, variables, event):
                 "1;32"))
 
 
+LOG_BLOCKS = 63
+LOG_TEXT = 3072
+KINDS = {1: "ext4_fsync", 2: "ext4_mkdir", 7: "policy_deny", 10: "label_raise", 14: "atlas_query"}
+
+
+def read_log(log):
+    """The records that a log holds, by number, read from its blocks alone. The blocks are a ring. The
+    head of each has the number of its first record and the hash of what came before."""
+    require(len(log) == LOG_BLOCKS * 512, "wrong Witness size")
+    found, before = {}, {}
+    for index in range(LOG_BLOCKS):
+        block = log[index*512:(index+1)*512]
+        if not any(block):
+            continue
+        first, link = int.from_bytes(block[8:12], "little"), block[32:64]
+        require(block[:8] == b"FOSWITS1" and not any(block[12:32]) and first % 7 == 1 and
+                first // 7 % LOG_BLOCKS == index, f"wrong head in Witness block {index}")
+        before[first] = link
+        for place in range(1, 8):
+            record = block[place*64:(place+1)*64]
+            if not any(record):
+                require(not any(block[place*64:]), f"a gap in Witness block {index}")
+                break
+            magic, number, kind, decision, outcome, target = struct.unpack("<8sIHBB16s", record[:32])
+            link = hashlib.sha256(link + record[:32]).digest()
+            require(magic == b"FOSWIT01" and number == first + place - 1 and record[32:] == link,
+                    f"Witness record {first + place - 1} is damaged")
+            found[number] = (kind, decision, outcome, target.rstrip(b"\0")), link
+    require(sorted(found) == list(range(min(found), max(found) + 1)), "the Witness lacks a record")
+    for first, link in before.items():
+        require(first == min(found) or link == found[first-1][1], "the Witness blocks do not join")
+    return found
+
+
+class Past:
+    """What the guest must say of its past, worked out from every record there ever was. The guest
+    keeps the records that the ring has, and shows the newest of them that fit its text."""
+
+    def __init__(self, records):
+        self.lines, self.scopes, self.records, self.link = [], [], [], bytes(32)
+        for record in records:
+            self.add(*record)
+
+    def add(self, kind, decision, outcome, target):
+        number = len(self.lines) + 1
+        body = struct.pack("<8sIHBB16s", b"FOSWIT01", number, kind, decision, outcome, target)
+        self.link = hashlib.sha256(self.link + body).digest()
+        self.lines.append(f"seq={number} kind={KINDS[kind]} dec={('ALLOW', 'DENY')[decision-1]} out={outcome} "
+                          f"target={target.decode('ascii')} hash={self.link.hex()[:16]}\n")
+        self.records.append(((kind, decision, outcome, target), self.link))
+        secret = decision == 2 or kind == 7 or target.startswith(b"conf=secret")
+        self.scopes.append((2, 2) if secret else (1, int(kind == 10)))
+
+    def limits(self):
+        """The oldest record in the ring, and the oldest that the text would show of a whole log."""
+        ring = max(0, (len(self.lines) - 1) // 7 + 1 - LOG_BLOCKS) * 7 + 1
+        text, room = len(self.lines) + 1, LOG_TEXT
+        while text > 1 and len(self.lines[text-2]) <= room:
+            text -= 1
+            room -= len(self.lines[text-1])
+        return ring, text
+
+    def seen(self, zone, label, cut):
+        return sum(z == zone and own <= label for z, own in self.scopes[max(self.limits())-1:cut])
+
+    def answer(self, cut):
+        """The shell's answer to `atlas CUT`, with a # for each digit of a hash."""
+        newest, first, digest = len(self.lines), max(self.limits()), "#" * 16
+        history = "partial" if first > 1 else "complete"
+        view = (f"   applied_seq={newest}\n   first_seq={first}\n   history={history}\n   chain_hash={digest}\n"
+                f"   canonical_digest={digest}\n   replay_match=1\n   zone1_pub={self.seen(1, 0, newest)}\n"
+                f"   zone1_all={self.seen(1, 2, newest)}\n   zone2_sec={self.seen(2, 2, newest)}\n"
+                "   mutation_refused=1\n   invariants=ok\n")
+        if cut > newest:
+            return view + f"   error: record {newest} is the newest; ask for {first} to {newest}\n"
+        if first > 1 and cut < first:
+            return view + (f"   error: the log no longer holds the records before {first}, so Atlas cannot tell; "
+                           f"ask for {first} to {newest}\n")
+        seen = self.seen(1, 0, cut)
+        self.add(14, 1, 0, b"atlas:z1:l0")
+        return view + (f"   OK atlas seq={newest} from={first} cut={cut} history={history} scope=z1:l0 "
+                       f"visible={seen} scanned={seen} digest={digest} replay=1\n")
+
+    def witness(self):
+        shown = [f"   {line}" for line in self.lines[max(self.limits())-1:]]
+        return "".join(shown) + f"   witness matched={len(shown)} scope=retained\n"
+
+
+def history_steps(past, note, text):
+    """The commands of one boot, with the answers that `past` gives. It goes on with each."""
+    steps = []
+
+    def ask(cut):
+        steps.append((f"atlas {cut}", past.answer(cut)))
+
+    if note:
+        steps.append((f"save {note} {text}",
+                      f"   saved name={note} bytes={len(text) + 1} synced=1 readback=1\n"))
+        past.add(1, 1, 0, b"note-" + note.encode("ascii"))
+    ask(0)
+    for step in (-2, -1, 0, 1):
+        ask(max(0, max(past.limits()) + step))
+    ask(len(past.lines))
+    ask(len(past.lines) + 1)
+    steps.append(("witness", past.witness()))
+    steps.append(("reboot", "   reboot jobs=0\n") if note else ("quit", "   closed jobs=0\n"))
+    return steps
+
+
+def check_history(trace, steps, log, past):
+    """Say the first thing in which the guest differs from what must be answered."""
+    require([q for q, _ in trace] == [q for q, _ in steps], "missing or reordered command")
+    for (query, got), (_, want) in zip(trace, steps):
+        digests = re.findall(r"digest=([0-9a-f]{16})\b", got)
+        masked = re.sub(r"(digest|chain_hash)=[0-9a-f]{16}\b", r"\1=" + "#" * 16, got)
+        require(masked == want, f"wrong answer to {query}: {got!r}, not {want!r}")
+        require(len(set(digests)) <= 1, f"{query} is not about the view it shows")
+    held = read_log(log)
+    first = past.limits()[0]
+    want = dict(enumerate(past.records[first-1:], first))
+    require(held == want, f"the disk holds {min(held)} to {max(held)}, not {first} to {len(past.records)}, "
+                          "or another record")
+
+
+def history_tour(guest, variables, event, count):
+    """Ask about each side of the oldest record that is known, before and after a restart, on a log that
+    had `count` records. Then damage one record that is left, and ask again."""
+    records = []
+    for number in range(1, count + 1):
+        records.append([(7, 2, 0, b"port-%d" % number), (10, 1, 0, b"raise-%d" % number),
+                        (2, 1, 0, b"conf=secret-%d" % number),
+                        (2, 1, 0, b"d" * (1 + number % 16))][min(number % 5, 3)])
+    disk = rel.audited(guest.before, tuple((k, d, o, t.ljust(16, b"\0")) for k, d, o, t in records))
+    guest.image.write_bytes(disk)
+    event.update(before_sha256=hashlib.sha256(disk).hexdigest(), records_before=count, scope="z1:l0")
+    past, start = Past(records), rel.partition_start(disk, "WITNESS") + 512
+    controls = event["rejected_controls"] = []
+    kept = []
+    for generation, note in enumerate(("n" + secrets.token_hex(4), None), 1):
+        steps = history_steps(past, note, "FrankenOS " + secrets.token_hex(8))
+        restarts = boot(guest, variables, event, [query for query, _ in steps])
+        require(restarts == (generation == 1), "wrong restart boundary")
+        event["boots"][-1].update(ring_first=past.limits()[0], text_first=past.limits()[1], newest=len(past.lines))
+        disk = guest.image.read_bytes()
+        log, trace = disk[start:start+LOG_BLOCKS*512], event["boots"][-1]["steps"]
+        check_history(trace, steps, log, past)
+        kept.append(past.limits())
+        # Each change of a copy must be noticed. The first is what the guest said before `fos-z2sjt`.
+        lost = next((i for i, (_, answer) in enumerate(steps) if "no longer holds" in answer), None)
+        known = next(i for i, (_, answer) in enumerate(steps) if "OK atlas" in answer)
+        edits = [("another count", known, "visible=", "visible=1"), ("another start", known, "from=", "from=1"),
+                 ("another coverage", known, " history=", " history=in"), ("a lost line", -2, "   seq=", "   ")]
+        if lost is not None:
+            edits.append(("an empty past", lost, trace[lost][1][trace[lost][1].index("   error:"):],
+                          "   OK atlas visible=0 scanned=0 replay=1\n"))
+        cases = [("a damaged record", trace, log[:100] + bytes([log[100] ^ 1]) + log[101:]),
+                 ("a lost block", trace, log[:-512*8] + bytes(512*8) if count > 440 else bytes(512) + log[512:])]
+        for name, index, old, new in edits:
+            changed = trace.copy()
+            query, answer = changed[index]
+            require(old in answer, f"nothing to change for {name}")
+            changed[index] = query, answer.replace(old, new, 1)
+            cases.append((name, changed, log))
+        for name, changed, blocks in cases:
+            try:
+                check_history(changed, steps, blocks, past)
+            except ValueError:
+                controls.append(f"boot {generation}: {name}")
+            else:
+                raise ValueError(f"history tour accepted {name}")
+    # The newest record is in every view. With one bit of it changed there is none.
+    at = start + (len(past.lines) - 1) // 7 % LOG_BLOCKS * 512 + ((len(past.lines) - 1) % 7 + 1) * 64 + 16
+    disk = disk[:at] + bytes([disk[at] ^ 1]) + disk[at+1:]
+    guest.image.write_bytes(disk)
+    event["boots"][-1].update(undamaged=event["boots"][-1]["after"], after=hashlib.sha256(disk).hexdigest())
+    queries = [f"atlas {len(past.lines)}", "atlas 0", "witness"]
+    require(not boot(guest, variables, event, [*queries, "quit"]), "unexpected reboot")
+    for query, answer in event["boots"][-1]["steps"][:-1]:
+        require(re.fullmatch(r"   error: [^\n]*\(os error 5\)\n", answer), f"{query} is told of a damaged log: {answer!r}")
+    require(guest.image.read_bytes()[start:start+LOG_BLOCKS*512] == disk[start:start+LOG_BLOCKS*512],
+            "the guest changed a damaged log")
+    print(color(f"   Verified {count} records before, {len(past.lines)} after, known from {max(kept[-1])} "
+                f"(ring {kept[-1][0]}, text {kept[-1][1]}), and {len(controls)} negative controls.", "1;32"))
+
+
 def launch(args, event):
     for path in (args.bin, args.efi, args.program):
         if not path.is_file():
@@ -531,6 +717,8 @@ def launch(args, event):
                     f"{len(event['rejected_controls'])} negative controls.", "1;32"))
     elif args.storage_tour:
         storage_tour(guest, variables, event)
+    elif args.history_tour is not None:
+        history_tour(guest, variables, event, args.history_tour)
     else:
         while boot(guest, variables, event, None):
             print(color("   Jobs drained. Starting a fresh VM on the same disk.", "1;32"))
@@ -546,6 +734,9 @@ def main():
     tours = parser.add_mutually_exclusive_group()
     tours.add_argument("--tour", action="store_true", help="drive and verify all six actions")
     tours.add_argument("--storage-tour", action="store_true", help="verify saved data over two boots")
+    tours.add_argument("--history-tour", type=int, choices=(0, 45, 441), metavar="RECORDS",
+                       help="ask Atlas about the past of a log that had 0 records, 45 (more than its text has "
+                       "room for) or 441 (as many as it holds)")
     args = parser.parse_args()
     if args.artifacts:
         if args.bin or args.efi or args.program:
@@ -558,8 +749,10 @@ def main():
                         f"{args.arch}-unknown-linux-musl/release/examples/guest")
     if not (args.bin and args.efi and args.program):
         parser.error("supply --artifacts or --bin, --efi and --program")
-    mode = "tour" if args.tour else "interactive"
-    event = {"embedding": "Native", "arch": args.arch, "mode": "storage" if args.storage_tour else mode}
+    mode = "tour" if args.tour else "storage" if args.storage_tour else "interactive"
+    if args.history_tour is not None:
+        mode = f"history-{args.history_tour}"
+    event = {"embedding": "Native", "arch": args.arch, "mode": mode}
     try:
         launch(args, event)
         code = 0

@@ -12425,16 +12425,52 @@ fn parse_hex_u32_prefix(hex: &[u8]) -> u32 {
     out
 }
 
+/// The record that a line of the log's text is about, or `None` if it is not
+/// `seq=<n> kind=<k> dec=<ALLOW|DENY> out=<o> target=<t> hash=<h>`.
+fn atlas_record(line: &[u8]) -> Option<AtlasLogRecord> {
+    let at = line.windows(6).rposition(|w| w == b" hash=")?;
+    let (line, hash_hex) = (&line[..at], &line[at + 6..]);
+    let at = line.windows(8).position(|w| w == b" target=")?;
+    let (head, target) = (&line[..at], &line[at + 8..]);
+    let mut parts = head.split(|&b| b == b' ');
+    let seq = parse_u64_ascii(parts.next()?.strip_prefix(b"seq=")?).filter(|&seq| seq > 0)?;
+    let kind_code = parse_witness_kind_code(parts.next()?.strip_prefix(b"kind=")?);
+    let is_deny = parts.next()?.strip_prefix(b"dec=")? == b"DENY";
+    let is_secret_target = target.starts_with(b"conf=secret");
+    let restricted = is_deny || kind_code == WITNESS_KIND_POLICY_DENY || is_secret_target;
+    let label_level = if restricted {
+        2
+    } else {
+        u8::from(kind_code == WITNESS_KIND_LABEL_RAISE)
+    };
+    Some(AtlasLogRecord {
+        seq,
+        schema_ver: SUPPORTED_SCHEMA_VERSION,
+        kind: AtlasRecordKind::RowUpsert,
+        optional_hint: false,
+        row_id: seq,
+        zone_id: if restricted { 2 } else { 1 },
+        principal_id: 100,
+        label_level,
+        join_key: u64::from(kind_code),
+        value: u64::from(parse_hex_u32_prefix(hash_hex)),
+        poison_predicate: false,
+    })
+}
+
+/// How an answer of the Atlas view names what it knows of the log.
+fn atlas_history(incomplete: bool) -> &'static [u8] {
+    if incomplete { b"partial" } else { b"complete" }
+}
+
 /// Rebuild a fresh `AtlasReplica` (`STA.03 G1`, `FOS-INV-14`, `FOS-INV-15`, `FOS-INV-32`)
 /// strictly from the durable on-disk SHA-256 hash-chained `FOSWIT01` Witness log,
 /// or from the newest records that fit the text of it.
-/// Also independently replays into a second clean `AtlasReplica` (plus a mid-batch crash
-/// cut check when >= 2 records exist) to verify deterministic canonical-digest equality.
 #[inline(never)]
 fn atlas_rebuild_from_witness<I: LoadedIo>(
     services: Option<&mut I>,
     budget: &mut AllocBudget,
-) -> Result<(AtlasReplica, bool, u32), i64> {
+) -> Result<(AtlasReplica, bool), i64> {
     let Some(svc) = services else {
         return Err(-LINUX_ENOENT);
     };
@@ -12446,76 +12482,32 @@ fn atlas_rebuild_from_witness<I: LoadedIo>(
         Err("no_dev") => return Err(-LINUX_ENOENT),
         Err(_) => return Err(-LINUX_EIO),
     };
+    atlas_from_log(&raw[..n.min(raw.len())], summary.count, budget)
+}
+
+/// The view of a log's text that ends with record `newest`. The ring or the room
+/// for the text may have cost the oldest records, and the replica then knows that
+/// it lacks them (`fos-z2sjt`). A text that lacks any other gives no view.
+/// Also independently replays into a second clean `AtlasReplica` (plus a mid-batch crash
+/// cut check when >= 2 records exist) to verify deterministic canonical-digest equality.
+#[inline(never)]
+fn atlas_from_log(
+    text: &[u8],
+    newest: u32,
+    budget: &mut AllocBudget,
+) -> Result<(AtlasReplica, bool), i64> {
     let mut records: Vec<AtlasLogRecord> = Vec::new();
-    let text = &raw[..n.min(raw.len())];
     for line in text.split(|&b| b == b'\n') {
         if line.is_empty() {
             continue;
         }
-        // Parse positionally: `seq=<n> kind=<k> dec=<ALLOW|DENY> out=<o> target=<t> hash=<h>`.
-        let Some((before_hash, hash_hex)) = line
-            .windows(6)
-            .rposition(|w| w == b" hash=")
-            .map(|i| (&line[..i], &line[i + 6..]))
-        else {
-            continue;
-        };
-        let Some((head, target)) = before_hash
-            .windows(8)
-            .position(|w| w == b" target=")
-            .map(|i| (&before_hash[..i], &before_hash[i + 8..]))
-        else {
-            continue;
-        };
-        let mut parts = head.split(|&b| b == b' ');
-        let Some(seq) = parts
-            .next()
-            .and_then(|t| t.strip_prefix(b"seq="))
-            .and_then(parse_u64_ascii)
-            .filter(|&s| s > 0)
-        else {
-            continue;
-        };
-        let Some(kind_code) = parts
-            .next()
-            .and_then(|t| t.strip_prefix(b"kind="))
-            .map(parse_witness_kind_code)
-        else {
-            continue;
-        };
-        let Some(is_deny) = parts
-            .next()
-            .and_then(|t| t.strip_prefix(b"dec="))
-            .map(|v| v == b"DENY")
-        else {
-            continue;
-        };
-        let is_secret_target = target.starts_with(b"conf=secret");
-        let hash_val = u64::from(parse_hex_u32_prefix(hash_hex));
-        let restricted = is_deny || kind_code == WITNESS_KIND_POLICY_DENY || is_secret_target;
-        let zone_id = if restricted { 2 } else { 1 };
-        let label_level = if restricted {
-            2
-        } else if kind_code == WITNESS_KIND_LABEL_RAISE {
-            1
-        } else {
-            0
-        };
+        let record = atlas_record(line).ok_or(-LINUX_EIO)?;
         budget.charge().map_err(|_| -LINUX_ENOMEM)?;
         records.try_reserve(1).map_err(|_| -LINUX_ENOMEM)?;
-        records.push(AtlasLogRecord {
-            seq,
-            schema_ver: SUPPORTED_SCHEMA_VERSION,
-            kind: AtlasRecordKind::RowUpsert,
-            optional_hint: false,
-            row_id: seq,
-            zone_id,
-            principal_id: 100,
-            label_level,
-            join_key: u64::from(kind_code),
-            value: hash_val,
-            poison_predicate: false,
-        });
+        records.push(record);
+    }
+    if records.last().map_or(0, |last| last.seq) != u64::from(newest) {
+        return Err(-LINUX_EIO);
     }
     let before = records.first().map_or(0, |oldest| oldest.seq - 1);
     let mut atlas_a = AtlasReplica::after(before);
@@ -12536,7 +12528,7 @@ fn atlas_rebuild_from_witness<I: LoadedIo>(
             && atlas_cut.applied_seq() == before;
         replay_match = replay_match && cut_ok;
     }
-    Ok((atlas_a, replay_match, summary.count))
+    Ok((atlas_a, replay_match))
 }
 
 #[inline(never)]
@@ -12544,7 +12536,7 @@ fn format_atlas_proc<I: LoadedIo>(
     services: Option<&mut I>,
     budget: &mut AllocBudget,
 ) -> Result<Vec<u8>, i64> {
-    let (atlas, replay_match, _wit_count) = atlas_rebuild_from_witness(services, budget)?;
+    let (atlas, replay_match) = atlas_rebuild_from_witness(services, budget)?;
     let q_z1_pub = atlas
         .execute_scoped_query(
             StatementKind::Select,
@@ -12602,6 +12594,10 @@ fn format_atlas_proc<I: LoadedIo>(
     let mut bs = BoundedSlice::new(&mut tmp);
     bs.push_bytes(b"applied_seq=");
     bs.push_u64(atlas.applied_seq());
+    bs.push_bytes(b"\nfirst_seq=");
+    bs.push_u64(atlas.first_seq());
+    bs.push_bytes(b"\nhistory=");
+    bs.push_bytes(atlas_history(atlas.is_incomplete()));
     bs.push_bytes(b"\nchain_hash=");
     push_hex8(&mut bs, &atlas.chain_hash().to_be_bytes());
     bs.push_bytes(b"\ncanonical_digest=");
@@ -15228,37 +15224,38 @@ fn linux_mcp_execute<I: LoadedIo>(
             }
         }
         b"atlas_query" => {
-            let zone = parts
-                .next()
-                .and_then(parse_u64_ascii)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(1);
-            let max_label = parts
-                .next()
-                .and_then(parse_u64_ascii)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(0);
-            let as_of = parts.next().and_then(parse_u64_ascii);
-            let (atlas, replay_match, _cnt) =
-                atlas_rebuild_from_witness(services.as_deref_mut(), budget)?;
-            match atlas.execute_scoped_query(
-                StatementKind::Select,
-                CallerScope {
-                    allowed_zone: zone,
+            // An argument that cannot be read is refused. Who asks for the
+            // past must not be told about now.
+            let mut number = |missing: Option<u64>| match parts.next() {
+                Some(text) => parse_u64_ascii(text).map(Some),
+                None => Some(missing),
+            };
+            let (zone, label, as_of) = (number(Some(1)), number(Some(0)), number(None));
+            let zone = zone.flatten().and_then(|v| u32::try_from(v).ok());
+            let label = label.flatten().and_then(|v| u8::try_from(v).ok());
+            let scope = zone
+                .zip(label)
+                .map(|(allowed_zone, max_label)| CallerScope {
+                    allowed_zone,
                     max_label,
                     budget_rows: 64,
-                },
-                None,
-                as_of,
-                budget,
-            ) {
-                Ok(res) => {
+                });
+            let (atlas, replay_match) =
+                atlas_rebuild_from_witness(services.as_deref_mut(), budget)?;
+            let found = match (scope, as_of) {
+                (Some(scope), Some(as_of)) => atlas
+                    .execute_scoped_query(StatementKind::Select, scope, None, as_of, budget)
+                    .map(|res| (scope, res)),
+                _ => Err(AtlasError::InvalidConfig),
+            };
+            match found {
+                Ok((scope, res)) => {
                     let mut tbuf = [0u8; 24];
                     let mut tbs = BoundedSlice::new(&mut tbuf);
                     tbs.push_bytes(b"atlas:z");
-                    tbs.push_u64(u64::from(zone));
+                    tbs.push_u64(u64::from(scope.allowed_zone));
                     tbs.push_bytes(b":l");
-                    tbs.push_u64(u64::from(max_label));
+                    tbs.push_u64(u64::from(scope.max_label));
                     let target = core::str::from_utf8(tbs.as_slice()).unwrap_or("atlas");
                     linux_witness_record(
                         services.as_deref_mut(),
@@ -15269,8 +15266,15 @@ fn linux_mcp_execute<I: LoadedIo>(
                     )?;
                     bs.push_bytes(b"OK atlas seq=");
                     bs.push_u64(atlas.applied_seq());
+                    bs.push_bytes(b" from=");
+                    bs.push_u64(res.first_seq);
                     bs.push_bytes(b" cut=");
                     bs.push_u64(res.cut_seq);
+                    bs.push_bytes(b" history=");
+                    bs.push_bytes(atlas_history(res.incomplete));
+                    bs.push_bytes(b" scope=");
+                    let scope = target.strip_prefix("atlas:").unwrap_or(target);
+                    bs.push_bytes(scope.as_bytes());
                     bs.push_bytes(b" visible=");
                     bs.push_u64(res.visible_count as u64);
                     bs.push_bytes(b" scanned=");
@@ -15281,11 +15285,23 @@ fn linux_mcp_execute<I: LoadedIo>(
                     bs.push_u64(u64::from(replay_match));
                     bs.push_bytes(b"\n");
                 }
+                Err(why @ (AtlasError::HistoryLost | AtlasError::SequenceGap)) => {
+                    bs.push_bytes(if why == AtlasError::HistoryLost {
+                        b"ERR atlas_history_lost from="
+                    } else {
+                        b"ERR atlas_cut_ahead from="
+                    });
+                    bs.push_u64(atlas.first_seq());
+                    bs.push_bytes(b" seq=");
+                    bs.push_u64(atlas.applied_seq());
+                    bs.push_bytes(b"\n");
+                }
+                Err(AtlasError::InvalidConfig) => bs.push_bytes(b"ERR atlas_bad_argument\n"),
                 Err(_) => bs.push_bytes(b"ERR atlas_query_failed\n"),
             }
         }
         b"atlas_mutate" => {
-            let (atlas, _, _) = atlas_rebuild_from_witness(services, budget)?;
+            let (atlas, _) = atlas_rebuild_from_witness(services, budget)?;
             match atlas.execute_scoped_query(
                 StatementKind::Insert,
                 CallerScope {
@@ -23263,7 +23279,8 @@ mod tests {
         assert_eq!(append(&mut disk, known, 61).unwrap().count, 61);
 
         // The view built from the log is of the records its text has room for,
-        // under their own numbers, and says nothing about those before them.
+        // under their own numbers. It refuses to speak of those before them,
+        // and of the time right after them too (`fos-z2sjt`).
         let mut io = SimLoadedIo::new(b"NAME=FrankenOS\n");
         let (kind, allow) = (WITNESS_KIND_EXT4_MKDIR, WITNESS_DECISION_ALLOW);
         for _ in 0..50 {
@@ -23271,9 +23288,9 @@ mod tests {
         }
         // Four blocks of 7: records 29 to 49 are in three, and 50 is in the
         // one that held 22 to 28.
-        let (atlas, replayed, count) = atlas_rebuild_from_witness(Some(&mut io), budget).unwrap();
-        assert_eq!((atlas.applied_seq(), replayed, count), (50, true, 50));
-        assert!(atlas.is_incomplete());
+        let (atlas, replayed) = atlas_rebuild_from_witness(Some(&mut io), budget).unwrap();
+        assert_eq!((atlas.applied_seq(), replayed), (50, true));
+        assert_eq!((atlas.first_seq(), atlas.is_incomplete()), (29, true));
         let scope = CallerScope {
             allowed_zone: 1,
             max_label: 2,
@@ -23286,8 +23303,159 @@ mod tests {
         };
         assert_eq!(seen(None), Ok((50, 22)));
         assert_eq!(seen(Some(30)), Ok((30, 2)));
-        assert_eq!(seen(Some(28)), Ok((28, 0)));
-        assert_eq!(seen(Some(27)), Err(AtlasError::SequenceGap));
+        assert_eq!(seen(Some(29)), Ok((29, 1)));
+        for lost in [28, 27, 0] {
+            assert_eq!(seen(Some(lost)), Err(AtlasError::HistoryLost), "{lost}");
+        }
+        assert_eq!(seen(Some(51)), Err(AtlasError::SequenceGap));
+
+        // A text that lacks anything but the oldest records gives no view.
+        let line = |number: u32| {
+            std::format!("seq={number} kind=ext4_mkdir dec=ALLOW out=0 target=app hash=00000000\n")
+        };
+        let mut view = |numbers: &[u32], newest| {
+            let text: std::string::String = numbers.iter().map(|&n| line(n)).collect();
+            atlas_from_log(text.as_bytes(), newest, budget)
+                .map(|(atlas, _)| (atlas.first_seq(), atlas.applied_seq()))
+        };
+        assert_eq!(view(&[], 0), Ok((1, 0)));
+        assert_eq!(view(&[1, 2, 3], 3), Ok((1, 3)));
+        assert_eq!(view(&[3, 4], 4), Ok((3, 4)));
+        for (numbers, newest) in [
+            (&[][..], 3),
+            (&[1, 2], 3),
+            (&[1, 3], 3),
+            (&[2, 1], 1),
+            (&[0, 1], 1),
+            (&[1, 2, 3], 2),
+        ] {
+            let got = view(numbers, newest);
+            assert_eq!(got, Err(-LINUX_EIO), "{numbers:?} {newest}");
+        }
+        let good = [1, 2, 3].map(line).concat();
+        for (part, other) in [
+            ("seq=1", "seq=x"),
+            ("seq=3", "Seq=3"),
+            ("kind=", "kin="),
+            ("dec=", "de="),
+            (" target=", " targe="),
+            (" hash=", " has="),
+        ] {
+            let bad = good.replacen(part, other, 1);
+            let got = atlas_from_log(bad.as_bytes(), 3, budget).map(|_| ());
+            assert_eq!(got, Err(-LINUX_EIO), "{bad}");
+        }
+    }
+
+    /// What a program must be told about the past, worked out from what was
+    /// recorded and from nothing that the kernel says (`fos-z2sjt`).
+    struct KnownPast {
+        /// How many blocks the log has.
+        blocks: usize,
+        /// The length of each record's line, and the record's zone and label.
+        records: Vec<(usize, (u32, u8))>,
+        /// The numbers of the records in each block that is left.
+        ring: std::collections::VecDeque<Vec<usize>>,
+    }
+
+    impl KnownPast {
+        fn record(&mut self, kind: &str, decision: &str, target: &str, scope: (u32, u8)) {
+            let number = self.records.len() + 1;
+            let line = std::format!(
+                "seq={number} kind={kind} dec={decision} out=0 target={target} hash={:016x}\n",
+                0
+            );
+            self.records.push((line.len(), scope));
+            if self.ring.back().is_none_or(|block| block.len() == 7) {
+                self.ring.push_back(Vec::new());
+                if self.ring.len() > self.blocks {
+                    self.ring.pop_front();
+                }
+            }
+            self.ring.back_mut().unwrap().push(number);
+        }
+
+        /// The oldest record that the ring still has, and the oldest that the
+        /// text of 3 KiB would show if the ring had them all.
+        fn oldest(&self) -> [usize; 2] {
+            let ring = self.ring.front().map_or(1, |block| block[0]);
+            let (mut text, mut room) = (self.records.len() + 1, 3072);
+            while text > 1 && self.records[text - 2].0 <= room {
+                text -= 1;
+                room -= self.records[text - 1].0;
+            }
+            [ring, text]
+        }
+
+        fn from(&self) -> usize {
+            let [ring, text] = self.oldest();
+            ring.max(text)
+        }
+
+        fn seen(&self, (zone, label): (u32, u8), cut: usize) -> usize {
+            let known = self.from()..=cut;
+            known
+                .filter(|&number| {
+                    let of = self.records[number - 1].1;
+                    of.0 == zone && of.1 <= label
+                })
+                .count()
+        }
+
+        fn history(&self) -> &'static str {
+            if self.from() > 1 {
+                "partial"
+            } else {
+                "complete"
+            }
+        }
+
+        /// The answer to a query, with a `#` for each digit of the digest.
+        fn answer(&self, scope: (u32, u8), cut: &str) -> std::string::String {
+            let (seq, from) = (self.records.len(), self.from());
+            let cut = if cut.is_empty() { Ok(seq) } else { cut.parse() };
+            let Ok(cut) = cut else {
+                return "ERR atlas_bad_argument\n".into();
+            };
+            if cut > seq {
+                return std::format!("ERR atlas_cut_ahead from={from} seq={seq}\n");
+            }
+            if from > 1 && cut < from {
+                return std::format!("ERR atlas_history_lost from={from} seq={seq}\n");
+            }
+            let (seen, history) = (self.seen(scope, cut), self.history());
+            let ((zone, label), digest) = (scope, "#".repeat(16));
+            std::format!(
+                "OK atlas seq={seq} from={from} cut={cut} history={history} scope=z{zone}:l{label} \
+                 visible={seen} scanned={seen} digest={digest} replay=1\n"
+            )
+        }
+
+        /// The text of `/proc/self/atlas`, with the same signs.
+        fn view(&self) -> std::string::String {
+            let (seq, digest) = (self.records.len(), "#".repeat(16));
+            let [open, all, secret] = [(1, 0), (1, 2), (2, 2)].map(|scope| self.seen(scope, seq));
+            std::format!(
+                "applied_seq={seq}\nfirst_seq={}\nhistory={}\nchain_hash={digest}\n\
+                 canonical_digest={digest}\nreplay_match=1\nzone1_pub={open}\nzone1_all={all}\n\
+                 zone2_sec={secret}\nmutation_refused=1\ninvariants=ok\n",
+                self.from(),
+                self.history(),
+            )
+        }
+
+        /// `text` with the digits of its hashes replaced by a `#` each.
+        fn masked(text: &[u8]) -> std::string::String {
+            let mut text = std::string::String::from(core::str::from_utf8(text).unwrap());
+            for name in ["digest=", "chain_hash="] {
+                if let Some(at) = text.find(name).map(|at| at + name.len()) {
+                    let hash = text[at..at + 16].bytes();
+                    assert!(hash.into_iter().all(|b| b.is_ascii_hexdigit()), "{text}");
+                    text.replace_range(at..at + 16, &"#".repeat(16));
+                }
+            }
+            text
+        }
     }
 
     /// Every block in use belongs to the volume's own tables or to one extent
@@ -25555,6 +25723,8 @@ mod tests {
         ext4_first_lba: u64,
         ext4_data_blocks: u64,
         audit_refused: bool,
+        /// The blocks of a partition for the audit log, if the disk has one.
+        own_log: Option<(u64, u32)>,
     }
 
     /// The far side of the policy. What arrives must be what the intent of `leave` holds: leave for
@@ -25639,9 +25809,11 @@ mod tests {
 
     impl SimLoadedIo {
         fn audit_area(&self) -> AuditArea {
+            let in_data = self.ext4_first_lba + WITNESS_DATA_OFFSET_SECTORS;
+            let (first_lba, blocks) = self.own_log.unwrap_or((in_data, WITNESS_SECTORS as u32));
             AuditArea {
-                first_lba: self.ext4_first_lba + WITNESS_DATA_OFFSET_SECTORS,
-                blocks: WITNESS_SECTORS as u32,
+                first_lba,
+                blocks,
                 known: None,
                 refused: self.audit_refused,
             }
@@ -25697,6 +25869,7 @@ mod tests {
                 ext4_first_lba,
                 ext4_data_blocks,
                 audit_refused: false,
+                own_log: None,
             }
         }
     }
@@ -32293,6 +32466,7 @@ mod tests {
                     linux_calls::Calls::other_files(),
                     linux_calls::Calls::paths(isa, "/data"),
                     linux_calls::Calls::trees(isa, "/data"),
+                    linux_calls::Calls::flags_refused_here(isa, "/data/none"),
                 ];
                 for asked in calls.into_iter().chain(linux_calls::Calls::families()) {
                     let mut elf = linux_elf.clone();
@@ -32368,6 +32542,163 @@ mod tests {
                     assert_eq!(res, want, "{isa:?} {call:?}({argument:#x})");
                 }
             }
+            // A program that asks about the past is told what the log has lost,
+            // to its ring, to the 3 KiB of its text or to both (`fos-z2sjt`).
+            // An answer is a new record, so the ring moves as it asks.
+            let cases = [
+                (4, 0, [false, false]),
+                (4, 22, [false, false]),
+                (4, 29, [true, false]),
+                (63, 12, [false, false]),
+                (63, 60, [false, true]),
+                (63, 450, [true, true]),
+            ];
+            for (blocks, count, lost) in cases {
+                let mut io = SimLoadedIo::new(os_rel);
+                io.own_log = (blocks != 4).then_some((739, blocks));
+                let mut past = KnownPast {
+                    blocks: blocks as usize,
+                    records: Vec::new(),
+                    ring: std::collections::VecDeque::new(),
+                };
+                let (allow, deny) = (WITNESS_DECISION_ALLOW, WITNESS_DECISION_DENY);
+                for number in 1..=count {
+                    let (kind, name, decision, target, scope) = match number % 5 {
+                        1 => (
+                            WITNESS_KIND_POLICY_DENY,
+                            "policy_deny",
+                            deny,
+                            std::format!("port-{number}"),
+                            (2, 2),
+                        ),
+                        2 => (
+                            WITNESS_KIND_LABEL_RAISE,
+                            "label_raise",
+                            allow,
+                            std::format!("raise-{number}"),
+                            (1, 1),
+                        ),
+                        3 => (
+                            WITNESS_KIND_EXT4_MKDIR,
+                            "ext4_mkdir",
+                            allow,
+                            std::format!("conf=secret-{number}"),
+                            (2, 2),
+                        ),
+                        _ => (
+                            WITNESS_KIND_EXT4_MKDIR,
+                            "ext4_mkdir",
+                            allow,
+                            "d".repeat(1 + number % 16),
+                            (1, 0),
+                        ),
+                    };
+                    io.witness_append(kind, decision, 0, &target).unwrap();
+                    let decision = if decision == deny { "DENY" } else { "ALLOW" };
+                    past.record(name, decision, &target, scope);
+                }
+                assert_eq!(past.oldest().map(|first| first > 1), lost);
+
+                // Each scope in a program of its own, on the disk as the one
+                // before left it.
+                for scope in [(1, 0), (2, 2), (1, 2)] {
+                    let mut asked = std::vec::Vec::new();
+                    for step in 0..9 {
+                        let (seq, from) = (past.records.len(), past.from());
+                        let cut = match step {
+                            0 => 0,
+                            1 => from.saturating_sub(2),
+                            2 => from - 1,
+                            3 => from,
+                            4 => from + 1,
+                            5 => seq,
+                            _ => seq + 1,
+                        };
+                        let cut = match step {
+                            0..=6 => std::format!("{cut}"),
+                            7 => std::string::String::from("7x"),
+                            _ => std::string::String::new(),
+                        };
+                        let answer = past.answer(scope, &cut);
+                        if answer.starts_with("OK ") {
+                            let target = std::format!("atlas:z{}:l{}", scope.0, scope.1);
+                            past.record("atlas_query", "ALLOW", &target, (1, 0));
+                        }
+                        asked.push((
+                            std::format!("atlas_query {} {} {cut}", scope.0, scope.1),
+                            answer,
+                        ));
+                    }
+                    let mut data = std::vec![0u8; 0x1000];
+                    data[..9].copy_from_slice(b"/dev/mcp\0");
+                    data[0x10..0x21].copy_from_slice(b"/proc/self/atlas\0");
+                    let mut script = std::vec![sys(2, [rw_va, 2, 0, 0, 0, 0])];
+                    for (index, (command, _)) in asked.iter().enumerate() {
+                        let (from, to) = (0x40 + index * 0x20, 0x400 + index * 0x100);
+                        data[from..from + command.len()].copy_from_slice(command.as_bytes());
+                        let [from, to] = [from, to].map(|at| rw_va + at as u64);
+                        script.push(sys(1, [3, from, command.len() as u64, 0, 0, 0]));
+                        script.push(sys(0, [3, to, 0x100, 0, 0, 0]));
+                    }
+                    script.push(sys(2, [rw_va + 0x10, 0, 0, 0, 0, 0]));
+                    script.push(sys(0, [4, rw_va + 0xD00, 0x300, 0, 0, 0]));
+                    script.push(exit(231, 0));
+                    let mut elf = linux_elf.clone();
+                    elf.resize(0x2000 + data.len(), 0);
+                    for size in [32, 40] {
+                        let size = 64 + 56 * 2 + size;
+                        elf[size..size + 8].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    }
+                    put_str(&mut elf, 0, &data);
+                    let mut ram = Vec::new();
+                    let ios = (Some(&mut io), Some(&mut ram));
+                    let isa = TargetIsa::X86_64;
+                    let (res, seen, _) = boot_linux(&elf, isa, &script, false, ios.0, ios.1);
+                    let view = past.view();
+                    let mut want = std::vec![Seen::Start, Seen::Linux(3)];
+                    for (command, answer) in &asked {
+                        want.push(Seen::Linux(command.len() as u64));
+                        want.push(Seen::Linux(answer.len() as u64));
+                    }
+                    want.extend([4, view.len() as u64].map(Seen::Linux));
+                    want.push(Seen::Retire);
+                    let told = |from: usize, len: usize| {
+                        KnownPast::masked(&ram[at(rw_va) + from..][..len])
+                    };
+                    for (index, (command, answer)) in asked.iter().enumerate() {
+                        let got = told(0x400 + index * 0x100, answer.len());
+                        assert_eq!(got, *answer, "{blocks} blocks, {count} records: {command}");
+                    }
+                    assert_eq!(told(0xD00, view.len()), view);
+                    assert_eq!((res, seen), (Ok(()), want));
+                }
+
+                // A log that does not check is no lost history.
+                let lba = io.audit_area().first_lba;
+                let mut block = [[0u8; SECTOR]];
+                io.ext4_disk.read_blocks(lba, &mut block).unwrap();
+                block[0][40] ^= 1;
+                io.ext4_disk.write_blocks(lba, &block).unwrap();
+                let mut elf = linux_elf.clone();
+                let [device, view, ask] = [
+                    (0, &b"/dev/mcp\0"[..]),
+                    (0x10, b"/proc/self/atlas\0"),
+                    (0x40, b"atlas_query 1 0 0"),
+                ]
+                .map(|(at, text)| put_str(&mut elf, at, text));
+                let script = [
+                    sys(2, [device, 2, 0, 0, 0, 0]),
+                    sys(1, [3, ask, 17, 0, 0, 0]),
+                    sys(2, [view, 0, 0, 0, 0, 0]),
+                    exit(231, 0),
+                ];
+                let isa = TargetIsa::X86_64;
+                let (res, seen, _) = boot_linux(&elf, isa, &script, false, Some(&mut io), None);
+                let (eio, told) = (errno(LINUX_EIO), Seen::Linux(3));
+                assert_eq!(seen, [Seen::Start, told, eio, eio, Seen::Retire]);
+                assert_eq!(res, Ok(()));
+            }
+
             // A child's parent is told its code.
             for (call, argument, code) in linux_calls::ENDINGS {
                 let child = exit(linux_calls::number(TargetIsa::X86_64, call), argument);

@@ -375,11 +375,11 @@ impl Desk {
                     dev.write_all(format!("atlas_query 1 0 {cut}").as_bytes())?;
                     let mut answer = String::new();
                     dev.take(385).read_to_string(&mut answer)?;
-                    if !answer.starts_with("OK atlas ")
-                        || answer.len() > 384
-                        || !answer.ends_with('\n')
-                    {
+                    if answer.len() > 384 || !answer.ends_with('\n') {
                         return Err(io::Error::other("Atlas query refused"));
+                    }
+                    if !answer.starts_with("OK atlas ") {
+                        return Err(io::Error::other(atlas_refusal(&answer)));
                     }
                     print!("   {answer}");
                 }
@@ -387,6 +387,25 @@ impl Desk {
             Command::Quit | Command::Reboot => self.shutdown()?,
         }
         Ok(())
+    }
+}
+
+/// What a refused `atlas_query` says to a person, and what to ask instead.
+fn atlas_refusal(answer: &str) -> String {
+    let told = |name| {
+        let word = answer.split(' ').find_map(|word| word.strip_prefix(name))?;
+        word.trim_end().parse::<u64>().ok()
+    };
+    let why = answer.trim_end().split(' ').nth(1);
+    match (why, told("from="), told("seq=")) {
+        (Some("atlas_history_lost"), Some(from), Some(seq)) => format!(
+            "the log no longer holds the records before {from}, so Atlas cannot tell; \
+             ask for {from} to {seq}"
+        ),
+        (Some("atlas_cut_ahead"), Some(from), Some(seq)) => {
+            format!("record {seq} is the newest; ask for {from} to {seq}")
+        }
+        _ => "Atlas query refused".into(),
     }
 }
 

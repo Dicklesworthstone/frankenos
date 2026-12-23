@@ -49,6 +49,8 @@ Both architectures support both modes. Without `--tour`, type commands at `fos>`
 
 The [tour](./scripts/guest_console.py) drives the same prompt with a fresh numeric challenge. It checks both child results, PIDs and wait statuses, budget changes, Atlas replay and all seven Witness records against the disk. It also checks that the judge rejects damaged observations. The final line points to a private scratch directory with `report.json`, `console.log` and `serial.log`. Keep that directory private because the image builder also uses it for development signing material. A missing prerequisite exits 2.
 
+`--history-tour 0`, `45` or `441` starts on a journal that already has that many records. It asks Atlas about each side of the oldest record it still knows, restarts, asks again and compares every answer with the records on the disk. Atlas refuses a time whose records are gone and says which ones it can still answer for.
+
 The job owns a fixed two-stage pipeline. Its reservations count application buffers. The kernel accounts for pages separately. Witness records the actual filesystem checkpoints and the Atlas query. The wait results establish which processes exited. This [bounded interface](./docs/spec/shell.md) exposes the guest's scoped Atlas view, with no arbitrary SQL or host command execution.
 
 <details>
