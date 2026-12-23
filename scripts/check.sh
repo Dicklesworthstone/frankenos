@@ -3,7 +3,17 @@
 set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo" || exit 2
-base=$(git rev-parse --verify HEAD)
+# The job that judges every commit (scripts/gate_runs.py) names the one it wants.
+rev=HEAD
+if [[ ${1:-} == --commit ]]; then
+    rev=${2:?--commit needs a revision}
+    shift 2
+    if [[ ${1:-} == --staged ]]; then
+        echo "--staged is a preview on top of HEAD, so it takes no --commit" >&2
+        exit 2
+    fi
+fi
+base=$(git rev-parse --verify "$rev^{commit}")
 tree=$(git rev-parse "$base^{tree}")
 mode=committed
 if [[ ${1:-} == --staged ]]; then

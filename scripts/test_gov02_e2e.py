@@ -201,8 +201,8 @@ CASES = {
         (
             "status=passed",
             "group=ScriptDispositions",
-            "total=164",
-            "gated=122",
+            "total=165",
+            "gated=123",
             "scheduled=34",
             "superseded=8",
             "overdue=0",

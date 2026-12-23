@@ -702,6 +702,12 @@ owner = "GOV.05"
 entry = "import:scripts/test_landing_gate.py"
 
 [[scripts]]
+path = "scripts/test_gate_runs.py"
+disposition = "gated"
+owner = "GOV.05"
+entry = "exec:scripts/landing_gate.py"
+
+[[scripts]]
 path = "scripts/test_landing_gate.py"
 disposition = "gated"
 owner = "GOV.05"

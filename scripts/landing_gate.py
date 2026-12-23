@@ -44,6 +44,8 @@ PASS, FAIL, MISSING = "passed", "failed", "did not run"
 # rch keeps a job it lost contact with for recovery and exits 1 (fos-xstdl). Such a
 # run has no terminal result, so its exit status is not the command's.
 RCH_UNCONFIRMED = re.compile(r"(?m)^\[RCH\] remote \S+ completion unconfirmed; ")
+# How long the command ran on its worker, without the queue and the transfer.
+RCH_RAN = re.compile(r"(?m)^\[RCH\] remote \S+ \((\d+(?:\.\d+)?)s\)")
 GOV01_LANE = "GOV.01 workspace lint"
 LAB10_LANE = "LAB.10 bounded readiness"
 # GOV.09 G2 runs GenMC on this host, so it judges a host fos-mir-gate built from
@@ -1373,6 +1375,8 @@ ISOLATED = {
 }
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 89),
+    "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 4),
+    "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 5),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 5),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 26),
     # The default GOV.07 command also compiles for two targets. Keep the
@@ -1430,6 +1434,8 @@ PENDING_G0_OBLIGATIONS = {
 
 PYTHON_INCREMENTS = {
     "runner-controls": ("G0", "GOV.05"),
+    "gate-runs": ("G1", "GOV.05"),
+    "gate-runs-repository": ("G1", "GOV.05"),
     "security-spec": ("G0", "SEC.01"),
     "graft-spec": ("G0", "GFT.01"),
     "graft-generator": ("G0", "GOV.07"),
@@ -4448,9 +4454,16 @@ def build_environment(name, manifest):
     return env
 
 
-def offload(name, command, manifest, paths, timeout):
+def tell_times(name, since, ran):
+    """Say how long a lane waited since the gate began and how long it ran. No verdict looks at this."""
+    waited = max(0, time.monotonic() - since - ran)
+    print("times=" + json.dumps(dict(lane=name, ran_s=round(ran), waited_s=round(waited))), flush=True)
+
+
+def offload(name, command, manifest, paths, timeout, since=None):
     """Run one lane on the build workers. A refusal has started nothing, so it is asked again, up to OFFLOAD_TRIES."""
     env = build_environment(name, manifest)
+    since = time.monotonic() if since is None else since
     for attempt in range(1, OFFLOAD_TRIES + 1):
         if not matching_overlay(paths):
             raise OSError("working overlay differs from staged tree")
@@ -4470,6 +4483,8 @@ def offload(name, command, manifest, paths, timeout):
             except (OSError, subprocess.TimeoutExpired):
                 pass
         time.sleep(max(0, OFFLOAD_PAUSE - took))
+    ran = RCH_RAN.findall(log)
+    tell_times(name, since, float(ran[-1]) if ran else 0 if refused else took)
     if not matching_overlay(paths):
         return log + "\nworking overlay changed during transfer", None
     return log, rc
@@ -4501,8 +4516,9 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
 
     # The build workers take several lanes at once. This machine runs its own one after the other,
     # each after the builds whose products it uses.
+    since = time.monotonic()
     pool = ThreadPoolExecutor(OFFLOAD_AT_ONCE)
-    offloaded = {name: pool.submit(offload, name, command, manifest, paths, timeout)
+    offloaded = {name: pool.submit(offload, name, command, manifest, paths, timeout, since)
                  for name, command in manifest["commands"].items() if not is_local(name) and not skipped(name)}
     for name, command in manifest["commands"].items():
         if reason := skipped(name):
@@ -4538,8 +4554,12 @@ def execute(manifest, paths, *, timeout=1800, static_only=False, frame_only=Fals
                 log, rc = offloaded[name].result()
             else:
                 print(f"running {name}", flush=True)
-                p = subprocess.run(command, cwd=cwd, timeout=timeout,
-                                   stdout=subprocess.PIPE, stderr=stderr, env=env)
+                began = time.monotonic()
+                try:
+                    p = subprocess.run(command, cwd=cwd, timeout=timeout,
+                                       stdout=subprocess.PIPE, stderr=stderr, env=env)
+                finally:
+                    tell_times(name, since, time.monotonic() - began)
                 output = p.stderr if name in PYTHON_SUITES else p.stdout
                 log, rc = output.decode(errors="replace"), p.returncode
             if name in frame.BUILDS and rc == 0:
@@ -4868,6 +4888,15 @@ def build_manifest(base, tree, mode, run, lab02_target, remote, *,
     )
 
 
+def announce(results):
+    """Print each verdict and their counts. `gate_runs.py` reads these lines. Returns the exit code."""
+    for name, result in results.items():
+        print(f"{result}  {name}")
+    counts = Counter(results.values())
+    print("  ".join(f"{key}={counts[key]}" for key in (PASS, FAIL, MISSING)))
+    return verdict(list(results.values()))
+
+
 def main():
     if sys.argv[1:2] == ["--run-python-suite"]:
         return run_python_suite(sys.argv[2:])
@@ -4936,11 +4965,7 @@ def main():
         print(f"lab04 cases={len(lab04.CASES)} passed={len(lab04.CASES)}")
     if results.get(lab09.OBLIGATION) == PASS:
         print(f"lab09 cases={len(lab09.CASES)} passed={len(lab09.CASES)}")
-    for name, result in results.items():
-        print(f"{result}  {name}")
-    counts = Counter(results.values())
-    print("  ".join(f"{key}={counts[key]}" for key in (PASS, FAIL, MISSING)))
-    return verdict(list(results.values()))
+    return announce(results)
 
 
 if __name__ == "__main__":

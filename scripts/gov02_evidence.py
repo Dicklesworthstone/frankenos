@@ -83,7 +83,7 @@ CASES = (
     (
         "g1-scripts-disposition-clean",
         0,
-        "group=ScriptDispositions total=164 gated=122 scheduled=34 superseded=8 overdue=0",
+        "group=ScriptDispositions total=165 gated=123 scheduled=34 superseded=8 overdue=0",
     ),
     (
         "g1-scripts-planted-unreferenced",

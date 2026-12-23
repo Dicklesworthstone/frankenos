@@ -4,7 +4,7 @@ Drives the real manifest builder (`landing_gate.build_manifest`) and offline jud
 (`landing_gate.judge`) on controlled exports plus real committed/staged `scripts/check.sh`
 runs and offline `--verify` replays:
 
-  1. Independently pins all 5 outstanding G0 obligations plus all 16 other due cells
+  1. Independently pins all 5 outstanding G0 obligations plus all other due cells
      and verifies the 5 independent producer tasks remain required for real G0.
   2. Varies all 32 subsets (2^5) of those 5 obligations on a complete controlled
      manifest built by the real manifest builder; reaches exit 0 ONLY at mask 31
@@ -53,6 +53,8 @@ INDEPENDENT_PENDING_G0 = (
 
 INDEPENDENT_OTHER_DUE = (
     "runner-controls",
+    "gate-runs",
+    "gate-runs-repository",
     "security-spec",
     "graft-spec",
     "graft-generator",
@@ -63,6 +65,16 @@ INDEPENDENT_OTHER_DUE = (
     "lab11-integration",
     "divergences-registry",
     "spec-template",
+    "gov08-graph",
+    "gov03-constellation",
+    "sec01-controls",
+    "rel02-status",
+    "gft01-abi",
+    "lab01-seam",
+    "lab09-g1-fuzz",
+    "lab13-oracle",
+    "lab14-contracts",
+    "agt14-eval",
     gate.GOV01_LANE,
     gate.LAB10_LANE,
     gate.mir.LANE,
@@ -691,11 +703,11 @@ def main():
     )
     record_event(
         "independent-obligation-pinning",
-        dict(pending_g0=0, other_due=25, total=25, product_qualified_g0=5),
+        dict(pending_g0=0, other_due=37, total=37, product_qualified_g0=5),
         dict(pending_g0=len(gate.G0), other_due=len(gate.FROZEN_OBLIGATIONS) - len(gate.G0),
              total=len(gate.FROZEN_OBLIGATIONS), product_qualified_g0=len(gate.QUALIFIED_G0_VERIFIERS)),
         pin_ok,
-        "all 5 G0 obligations qualified with independent verifiers + 20 other due cells pinned independently",
+        "all 5 G0 obligations qualified with independent verifiers + 32 other due cells pinned independently",
         "python3 -IB scripts/test_gov05_e2e.py",
     )
 

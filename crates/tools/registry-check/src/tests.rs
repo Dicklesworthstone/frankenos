@@ -3318,7 +3318,7 @@ reason = "Scheduled weekly."
         );
         assert_eq!(overdue.overdue_scheduled[0].age_days, 8);
 
-        // 5. Live workspace registries/script_dispositions.toml reconciles all 158 scripts.
+        // 5. Live workspace registries/script_dispositions.toml reconciles every script.
         let root = repo_root();
         let live_disp = fs::read_to_string(root.join("registries/script_dispositions.toml"))
             .expect("read script_dispositions.toml");
@@ -3356,8 +3356,8 @@ reason = "Scheduled weekly."
         walk_rs(&root, &root.join("crates"), &mut live_rs);
         let rep = check_script_dispositions(&live_disp, &live_scripts, &live_rs, "2026-12-22")
             .expect("live workspace script dispositions must pass");
-        assert_eq!(rep.total, 164);
-        assert_eq!(rep.gated, 122);
+        assert_eq!(rep.total, 165);
+        assert_eq!(rep.gated, 123);
         assert_eq!(rep.scheduled, 34);
         assert_eq!(rep.superseded, 8);
         assert!(rep.overdue_scheduled.is_empty());
